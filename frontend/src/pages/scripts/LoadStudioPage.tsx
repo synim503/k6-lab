@@ -8,13 +8,21 @@ import {
   Legend,
   LinearScale,
   LineElement,
-  Plugin,
   PointElement,
   Title,
   Tooltip,
 } from 'chart.js';
 import { Line } from 'react-chartjs-2';
 import { apiFetch, apiUpload } from '@/lib/api';
+import { useTheme } from '@/context/ThemeContext';
+import {
+  buildUnifiedLineOptions,
+  createLinearZonesAndStepsPlugin,
+  hexToRgba,
+  type LinearStepSpan,
+  type LinearZoneBand,
+  UNIFIED_CHART_COLORS,
+} from '@/lib/chartTheme';
 import {
   Badge,
   Button,
@@ -31,6 +39,7 @@ import {
 import { useConfirm } from '@/components/ui/ConfirmContext';
 import { MonacoEditor } from '@/components/ui/MonacoEditor';
 import { PromqlEditor } from '@/components/ui/PromqlEditor';
+import { BatchScheduleModal, type BatchInitialSelection } from '@/components/schedule/BatchScheduleModal';
 import { FormulaInput } from '@/components/load/FormulaInput';
 import {
   K6Stage,
@@ -78,7 +87,7 @@ import { toast } from 'sonner';
 
 ChartJS.register(CategoryScale, LinearScale, PointElement, LineElement, Title, Tooltip, Filler, Legend);
 
-const COLORS = ['#4f46e5', '#10b981', '#f59e0b', '#ef4444', '#8b5cf6', '#06b6d4', '#ec4899', '#84cc16'];
+const COLORS = UNIFIED_CHART_COLORS;
 
 const EXECUTORS = [
   { value: 'constant-arrival-rate', short: 'Постоянная оп/с', label: 'constant-arrival-rate — постоянная интенсивность' },
@@ -346,22 +355,115 @@ interface TrajectoryPoint {
   v: number;
 }
 
-function sampleTrajectoryAt(pts: TrajectoryPoint[], tSec: number): number {
+function sampleTrajectoryLeft(pts: TrajectoryPoint[], tSec: number): number {
   if (!pts.length) return 0;
   if (tSec < pts[0].t - 1e-6) return 0;
   if (tSec > pts[pts.length - 1].t + 1e-6) return 0;
 
+  for (let i = 0; i < pts.length; i++) {
+    if (Math.abs(pts[i].t - tSec) <= 1e-6) {
+      return pts[i].v;
+    }
+  }
+
   for (let i = 0; i < pts.length - 1; i++) {
     const a = pts[i];
     const b = pts[i + 1];
-    if (tSec >= a.t - 1e-6 && tSec <= b.t + 1e-6) {
-      const span = b.t - a.t;
-      if (span <= 1e-6) return b.v;
-      const ratio = Math.max(0, Math.min(1, (tSec - a.t) / span));
+    if (b.t - a.t > 1e-6 && tSec > a.t && tSec < b.t) {
+      const ratio = (tSec - a.t) / (b.t - a.t);
       return a.v + (b.v - a.v) * ratio;
     }
   }
   return pts[pts.length - 1].v;
+}
+
+function sampleTrajectoryRight(pts: TrajectoryPoint[], tSec: number, globalMaxEndSec: number): number {
+  if (!pts.length) return 0;
+  if (tSec < pts[0].t - 1e-6) return 0;
+  const seriesEnd = pts[pts.length - 1].t;
+  if (tSec > seriesEnd + 1e-6) return 0;
+  if (Math.abs(tSec - seriesEnd) <= 1e-6 && seriesEnd < globalMaxEndSec - 1e-3) {
+    return 0;
+  }
+
+  let lastMatch = -1;
+  for (let i = 0; i < pts.length; i++) {
+    if (Math.abs(pts[i].t - tSec) <= 1e-6) {
+      lastMatch = i;
+    }
+  }
+  if (lastMatch >= 0) {
+    return pts[lastMatch].v;
+  }
+
+  for (let i = 0; i < pts.length - 1; i++) {
+    const a = pts[i];
+    const b = pts[i + 1];
+    if (b.t - a.t > 1e-6 && tSec > a.t && tSec < b.t) {
+      const ratio = (tSec - a.t) / (b.t - a.t);
+      return a.v + (b.v - a.v) * ratio;
+    }
+  }
+  return pts[pts.length - 1].v;
+}
+
+function extractLinearStepsFromOp(op: any, fallbackWarmDur: string): LinearStepSpan[] {
+  const ex = op?.executor || 'ramping-arrival-rate';
+  if (!isRampingExecutor(ex)) return [];
+  const sc = op?.scenario || {};
+  const stages: K6Stage[] = Array.isArray(sc.stages) ? sc.stages : [];
+  if (!stages.length) return [];
+
+  const startSec = parseDurationToSec(sc.startTime);
+  const warmN = Math.min(Number(sc.warmup?.stages) > 0 ? 1 : 0, stages.length);
+  const warmSec = warmN > 0 ? parseDurationToSec(stages[0]?.duration || fallbackWarmDur) : 0;
+  const main = stages.slice(warmN);
+  let prev =
+    warmN > 0
+      ? Number(stages[0]?.target) || 0
+      : Number(ex.includes('arrival') ? sc.startRate : sc.startVUs) || 0;
+  let cur = startSec + warmSec;
+
+  const rawSpans: { fromSec: number; toSec: number }[] = [];
+  let i = 0;
+  while (i < main.length) {
+    const s = main[i];
+    const sd = parseDurationToSec(s.duration);
+    const st = Number(s.target) || 0;
+
+    if (sd > 0 && st > 0 && Math.abs(st - prev) < 1e-9) {
+      rawSpans.push({ fromSec: cur, toSec: cur + sd });
+      cur += sd;
+      prev = st;
+      i += 1;
+      continue;
+    }
+    if (i + 1 < main.length) {
+      const n = main[i + 1];
+      const nd = parseDurationToSec(n.duration);
+      const nt = Number(n.target) || 0;
+      if (nd > 0 && nt > 0 && Math.abs(nt - st) < 1e-9) {
+        rawSpans.push({ fromSec: cur, toSec: cur + sd + nd });
+        cur += sd + nd;
+        prev = nt;
+        i += 2;
+        continue;
+      }
+    }
+    if (sd > 0 && st > 0) {
+      rawSpans.push({ fromSec: cur, toSec: cur + sd });
+    }
+    cur += Math.max(0, sd);
+    prev = st;
+    i += 1;
+  }
+
+  return rawSpans.map((sp, idx) => ({
+    stepNo: idx + 1,
+    from: sp.fromSec / 60,
+    to: sp.toSec / 60,
+    label: `С${idx + 1}`,
+  }));
 }
 
 function buildOpSummary(op: any, globalWarmDur: string) {
@@ -490,6 +592,8 @@ function formatEnvRows(rows: { k: string; v: string }[]): string {
 
 export function LoadStudioPage() {
   const { id } = useParams<{ id: string }>();
+  const { resolvedTheme } = useTheme();
+  const isDark = resolvedTheme === 'dark';
   const [searchParams, setSearchParams] = useSearchParams();
   const navigate = useNavigate();
   const confirm = useConfirm();
@@ -546,6 +650,8 @@ export function LoadStudioPage() {
   const [chartStacked, setChartStacked] = useState(true);
   const [chartUnitMode, setChartUnitMode] = useState<'rate' | 'vu'>('rate');
   const [profilesModalOpen, setProfilesModalOpen] = useState(false);
+  const [batchSchedOpen, setBatchSchedOpen] = useState(false);
+  const [batchInitialItems, setBatchInitialItems] = useState<BatchInitialSelection[]>([]);
   const [profSearch, setProfSearch] = useState('');
   const [activeFolderFilter, setActiveFolderFilter] = useState<string>('__all__');
   const [customFolders, setCustomFolders] = useState<string[]>([]);
@@ -829,11 +935,15 @@ export function LoadStudioPage() {
     const rateSeries: BuiltSeries[] = [];
     const vuSeries: BuiltSeries[] = [];
     const breakpointsSec = new Set<number>([0]);
+    const cliffSec = new Set<number>();
 
     const addBreakpoint = (sec: number, isCliff = false) => {
       if (!Number.isFinite(sec) || sec < 0) return;
-      if (isCliff && sec > 0.05) breakpointsSec.add(sec - 0.01);
-      breakpointsSec.add(sec);
+      const rounded = Math.round(sec * 1000) / 1000;
+      breakpointsSec.add(rounded);
+      if (isCliff && rounded > 0) {
+        cliffSec.add(rounded);
+      }
     };
 
     active.forEach((o, idx) => {
@@ -857,7 +967,7 @@ export function LoadStudioPage() {
         totalPreVus += Number(sc.preAllocatedVUs || 0) * Math.max(1, generatorCount);
         totalMaxVus += Number(sc.maxVUs || sc.preAllocatedVUs || 0) * Math.max(1, generatorCount);
         pts.push({ t: startSec, v: r }, { t: startSec + mainDur, v: r });
-        addBreakpoint(startSec + mainDur);
+        addBreakpoint(startSec + mainDur, true);
         rateSeries.push({ name: label, color, kind: 'rate', pts });
       } else if (ex === 'ramping-arrival-rate') {
         const tu = Math.max(1, parseDurationToSec(sc.timeUnit || '1s'));
@@ -881,6 +991,7 @@ export function LoadStudioPage() {
           }
           if (target > opPeak) opPeak = target;
         });
+        addBreakpoint(curT, true);
         peakRate += opPeak;
         maxDurSec = Math.max(maxDurSec, curT);
         totalPreVus += Number(sc.preAllocatedVUs || 0) * Math.max(1, generatorCount);
@@ -907,6 +1018,7 @@ export function LoadStudioPage() {
           }
           if (target > opPeakV) opPeakV = target;
         });
+        addBreakpoint(curT, true);
         totalMaxVus += opPeakV;
         maxDurSec = Math.max(maxDurSec, curT);
         vuSeries.push({ name: label, color, kind: 'vu', pts });
@@ -918,7 +1030,7 @@ export function LoadStudioPage() {
         totalMaxVus += Number(sc.maxVUs || v);
         maxDurSec = Math.max(maxDurSec, startSec + d);
         pts.push({ t: startSec, v }, { t: startSec + d, v });
-        addBreakpoint(startSec + d);
+        addBreakpoint(startSec + d, true);
         vuSeries.push({ name: label, color, kind: 'vu', pts });
       }
     });
@@ -932,20 +1044,72 @@ export function LoadStudioPage() {
     const targetSeries = effectiveMode === 'rate' ? rateSeries : vuSeries;
 
     const sortedSec = Array.from(breakpointsSec).sort((a, b) => a - b);
+    const timelineSamples: { xMin: number; sec: number; side: 'left' | 'right' }[] = [];
+    for (const sec of sortedSec) {
+      const isGlobalEnd = Math.abs(sec - maxDurSec) <= 1e-3;
+      if (isGlobalEnd && sec > 0) {
+        timelineSamples.push({
+          xMin: Math.round((sec / 60) * 100000) / 100000,
+          sec,
+          side: 'left',
+        });
+      } else if (cliffSec.has(sec) && sec > 0) {
+        timelineSamples.push({
+          xMin: Math.round(((sec - 0.001) / 60) * 100000) / 100000,
+          sec,
+          side: 'left',
+        });
+        timelineSamples.push({
+          xMin: Math.round((sec / 60) * 100000) / 100000,
+          sec,
+          side: 'right',
+        });
+      } else {
+        timelineSamples.push({
+          xMin: Math.round((sec / 60) * 100000) / 100000,
+          sec,
+          side: 'right',
+        });
+      }
+    }
+
+    const fillAlpha = chartStacked ? (isDark ? 0.24 : 0.18) : isDark ? 0.14 : 0.10;
     const datasets = targetSeries.map((sr) => ({
       label: sr.name,
-      data: sortedSec.map((sec) => ({
-        x: Math.round((sec / 60) * 10000) / 10000,
-        y: Math.round(sampleTrajectoryAt(sr.pts, sec) * 100) / 100,
+      data: timelineSamples.map((smp) => ({
+        x: smp.xMin,
+        y:
+          Math.round(
+            (smp.side === 'left'
+              ? sampleTrajectoryLeft(sr.pts, smp.sec)
+              : sampleTrajectoryRight(sr.pts, smp.sec, maxDurSec)) * 100
+          ) / 100,
       })),
       borderColor: sr.color,
-      backgroundColor: sr.color + '28',
-      borderWidth: 2,
-      fill: chartStacked,
+      backgroundColor: hexToRgba(sr.color, fillAlpha),
+      borderWidth: 2.2,
+      fill: chartStacked ? true : 'origin',
       tension: 0,
-      pointRadius: sortedSec.length > 24 ? 0 : 2,
+      pointRadius: timelineSamples.length > 28 ? 0 : 2.5,
       pointHoverRadius: 4,
     }));
+
+    // Разметка ступеней: выбираем операцию с наибольшим числом ступеней для активной шкалы
+    let stepSpans: LinearStepSpan[] = [];
+    for (const o of active) {
+      const ex = o.executor || 'ramping-arrival-rate';
+      if (!isRampingExecutor(ex)) continue;
+      const matchesMode = effectiveMode === 'rate' ? ex.includes('arrival') : !ex.includes('arrival');
+      if (!matchesMode) continue;
+      const cand = extractLinearStepsFromOp(o, warmupDur);
+      if (cand.length > stepSpans.length) {
+        stepSpans = cand;
+      }
+    }
+
+    const warmupMin = maxWarmupSec > 0 ? maxWarmupSec / 60 : 0;
+    const zones: LinearZoneBand[] =
+      warmupMin > 0 ? [{ from: 0, to: warmupMin, kind: 'warmup', label: 'Прогрев' }] : [];
 
     return {
       activeCount: active.length,
@@ -953,45 +1117,33 @@ export function LoadStudioPage() {
       maxDurSec,
       totalMaxVus,
       totalPreVus,
-      warmupMin: maxWarmupSec > 0 ? maxWarmupSec / 60 : 0,
+      warmupMin,
+      zones,
+      stepSpans,
       hasBothUnits: hasBoth,
       effectiveMode,
       datasets,
     };
-  }, [ops, chartStacked, chartUnitMode, warmupOn, warmupDur, generatorCount]);
+  }, [ops, chartStacked, chartUnitMode, warmupOn, warmupDur, generatorCount, isDark]);
 
-  // Chart.js plugin for amber Warmup zone band
-  const warmupBandPlugin = useMemo<Plugin<'line'>>(
-    () => ({
-      id: 'ldWarmupBand',
-      beforeDatasetsDraw(chart) {
-        const wMin = kpiAndChart.warmupMin;
-        if (!wMin || wMin <= 0) return;
-        const { ctx, chartArea, scales } = chart;
-        if (!chartArea || !scales.x) return;
-        const x0 = Math.max(chartArea.left, scales.x.getPixelForValue(0));
-        const x1 = Math.min(chartArea.right, scales.x.getPixelForValue(wMin));
-        if (x1 <= x0 + 2) return;
-        ctx.save();
-        ctx.fillStyle = 'rgba(245, 158, 11, 0.10)';
-        ctx.fillRect(x0, chartArea.top, x1 - x0, chartArea.bottom - chartArea.top);
-        ctx.strokeStyle = 'rgba(217, 119, 6, 0.55)';
-        ctx.setLineDash([4, 4]);
-        ctx.lineWidth = 1;
-        ctx.beginPath();
-        ctx.moveTo(x1, chartArea.top);
-        ctx.lineTo(x1, chartArea.bottom);
-        ctx.stroke();
-        ctx.setLineDash([]);
-        ctx.fillStyle = '#b45309';
-        ctx.font = '600 10px Inter, system-ui, sans-serif';
-        if (x1 - x0 > 46) {
-          ctx.fillText('Прогрев', x0 + 6, chartArea.top + 13);
-        }
-        ctx.restore();
-      },
-    }),
-    [kpiAndChart.warmupMin]
+  // Единый плагин зон прогрева и разметки ступеней (С1, С2, С3...)
+  const chartZonesPlugin = useMemo(
+    () => createLinearZonesAndStepsPlugin(kpiAndChart.zones, kpiAndChart.stepSpans, isDark),
+    [kpiAndChart.zones, kpiAndChart.stepSpans, isDark]
+  );
+
+  const loadChartOptions = useMemo(
+    () =>
+      buildUnifiedLineOptions({
+        isDark,
+        xType: 'linear',
+        xTitle: 'Время, мин',
+        yTitle: kpiAndChart.effectiveMode === 'rate' ? 'Интенсивность, оп/с' : 'Виртуальные пользователи (VU)',
+        stacked: chartStacked,
+        showBottomLegend: true,
+        animate: true,
+      }),
+    [isDark, kpiAndChart.effectiveMode, chartStacked]
   );
 
   if (isLoading || !loadState) return <Spinner label="Загрузка конструктора нагрузки…" />;
@@ -1339,9 +1491,12 @@ export function LoadStudioPage() {
       <div id="sec-chart" className="grid grid-cols-1 lg:grid-cols-12 gap-4 scroll-mt-4">
         <Card className="lg:col-span-8 p-4 flex flex-col">
           <div className="flex flex-wrap items-center justify-between gap-2 mb-3">
-            <div className="text-xs font-semibold text-slate-800 flex items-center gap-1.5">
+            <div className="text-xs font-semibold text-slate-800 flex flex-wrap items-center gap-1.5">
               <Activity className="h-4 w-4 text-indigo-600" />
-              Визуальный профиль нагрузки (обновляется на лету)
+              Визуальный профиль нагрузки
+              {kpiAndChart.stepSpans.length >= 2 && (
+                <Badge variant="info">Ступеней: {kpiAndChart.stepSpans.length}</Badge>
+              )}
               {kpiAndChart.warmupMin > 0 && (
                 <Badge variant="warning">Прогрев {warmupDur}</Badge>
               )}
@@ -1381,34 +1536,10 @@ export function LoadStudioPage() {
               </div>
             ) : (
               <Line
-                key={`ld-chart-${kpiAndChart.warmupMin}-${chartStacked}-${kpiAndChart.effectiveMode}`}
+                key={`ld-chart-${isDark}-${kpiAndChart.warmupMin}-${kpiAndChart.stepSpans.map((s) => `${s.from}-${s.to}`).join(',')}-${chartStacked}-${kpiAndChart.effectiveMode}`}
                 data={{ datasets: kpiAndChart.datasets }}
-                plugins={[warmupBandPlugin]}
-                options={{
-                  responsive: true,
-                  maintainAspectRatio: false,
-                  parsing: false,
-                  interaction: { mode: 'index', intersect: false },
-                  scales: {
-                    x: {
-                      type: 'linear',
-                      min: 0,
-                      title: { display: true, text: 'Время, мин', font: { size: 11 } },
-                    },
-                    y: {
-                      stacked: chartStacked,
-                      beginAtZero: true,
-                      title: {
-                        display: true,
-                        text: kpiAndChart.effectiveMode === 'rate' ? 'Интенсивность, оп/с' : 'Виртуальные пользователи (VU)',
-                        font: { size: 11 },
-                      },
-                    },
-                  },
-                  plugins: {
-                    legend: { position: 'bottom', labels: { boxWidth: 10, font: { size: 11 } } },
-                  },
-                }}
+                plugins={[chartZonesPlugin]}
+                options={loadChartOptions}
               />
             )}
           </div>
@@ -3004,6 +3135,26 @@ export function LoadStudioPage() {
                     <div className="flex items-center gap-1 shrink-0">
                       <button
                         type="button"
+                        title={`Запланировать все профили папки «${fn}»`}
+                        onClick={(ev) => {
+                          ev.stopPropagation();
+                          const sid = Number(id);
+                          const inFolder = sortProfilesSmart<any>(
+                            profiles.filter((p: any) => (p.folder || '').trim() === fn)
+                          );
+                          setBatchInitialItems(
+                            inFolder.map((p: any) => ({ scriptId: sid, profileId: Number(p.id), repeatCount: 1 }))
+                          );
+                          setBatchSchedOpen(true);
+                        }}
+                        className={`opacity-0 group-hover:opacity-100 rounded p-0.5 cursor-pointer ${
+                          isSel ? 'hover:bg-indigo-500 text-white' : 'hover:bg-slate-200 text-indigo-600'
+                        }`}
+                      >
+                        <CalendarPlus className="h-3 w-3" />
+                      </button>
+                      <button
+                        type="button"
                         title="Переименовать или расформировать папку"
                         onClick={(ev) => {
                           ev.stopPropagation();
@@ -3051,12 +3202,48 @@ export function LoadStudioPage() {
                   />
                   Все видимые ({filteredProfiles.length})
                 </label>
+                {selectedProfIds.size === 0 && filteredProfiles.length > 0 && (
+                  <Button
+                    variant="secondary"
+                    size="xs"
+                    onClick={() => {
+                      const sid = Number(id);
+                      const initial =
+                        activeFolderFilter !== '__all__' && activeFolderFilter !== '__root__'
+                          ? filteredProfiles.map((p: any) => ({ scriptId: sid, profileId: Number(p.id), repeatCount: 1 }))
+                          : [];
+                      setBatchInitialItems(initial);
+                      setBatchSchedOpen(true);
+                    }}
+                  >
+                    <CalendarPlus className="h-3.5 w-3.5 text-indigo-600 dark:text-indigo-400" />
+                    {activeFolderFilter !== '__all__' && activeFolderFilter !== '__root__'
+                      ? `Запланировать папку (${filteredProfiles.length})`
+                      : 'Пакетно в расписание…'}
+                  </Button>
+                )}
 
                 {selectedProfIds.size > 0 && (
                   <div className="flex flex-wrap items-center gap-1.5 w-full rounded-xl border border-indigo-200 bg-indigo-50/60 px-3 py-2">
                     <span className="text-xs font-semibold text-indigo-950 mr-1">
                       Выбрано: {selectedProfIds.size}
                     </span>
+                    <Button
+                      size="xs"
+                      onClick={() => {
+                        const sid = Number(id);
+                        const orderedSelected = sortProfilesSmart<any>(
+                          profiles.filter((p: any) => selectedProfIds.has(p.id))
+                        );
+                        setBatchInitialItems(
+                          orderedSelected.map((p: any) => ({ scriptId: sid, profileId: Number(p.id), repeatCount: 1 }))
+                        );
+                        setBatchSchedOpen(true);
+                      }}
+                    >
+                      <CalendarPlus className="h-3.5 w-3.5" />
+                      В расписание ({selectedProfIds.size})
+                    </Button>
                     <Input
                       list="load-profile-folders-datalist"
                       value={moveFolderTarget}
@@ -3594,6 +3781,18 @@ export function LoadStudioPage() {
           </div>
         </form>
       </Modal>
+
+      <BatchScheduleModal
+        open={batchSchedOpen}
+        onClose={() => setBatchSchedOpen(false)}
+        defaultScriptId={Number(id)}
+        initialItems={batchInitialItems}
+        onScheduled={() => {
+          setSelectedProfIds(new Set());
+          qc.invalidateQueries({ queryKey: ['schedule'] });
+          qc.invalidateQueries({ queryKey: ['schedule-catalog-for-batch'] });
+        }}
+      />
     </div>
   );
 }

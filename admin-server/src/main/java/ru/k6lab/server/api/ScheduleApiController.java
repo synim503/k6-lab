@@ -12,24 +12,31 @@ import org.springframework.web.multipart.MultipartFile;
 import ru.k6lab.server.generator.Generator;
 import ru.k6lab.server.generator.GeneratorRepository;
 import ru.k6lab.server.load.LoadProfileStore;
+import ru.k6lab.server.load.LoadService;
 import ru.k6lab.server.load.ProfileImportService;
+import ru.k6lab.server.load.RunPlan;
+import ru.k6lab.server.load.RunPlanner;
 import ru.k6lab.server.schedule.ScheduleGuardService;
 import ru.k6lab.server.schedule.ScheduleGuardStore;
 import ru.k6lab.server.schedule.ScheduleImportService;
 import ru.k6lab.server.schedule.ScheduleTimelineService;
 import ru.k6lab.server.schedule.ScheduledRunService;
 import ru.k6lab.server.schedule.ScheduledRunStore;
+import ru.k6lab.server.script.Script;
 import ru.k6lab.server.script.ScriptService;
+import ru.k6lab.server.script.ScriptVersion;
 import ru.k6lab.server.ssh.SshCredentialService;
 
 import java.io.IOException;
 import java.nio.charset.StandardCharsets;
 import java.security.Principal;
+import java.time.Instant;
 import java.util.Comparator;
 import java.util.HashMap;
 import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
+import java.util.concurrent.ConcurrentHashMap;
 
 /** REST API планировщика очереди тестов и автопроверок метрик Prometheus/SSH. */
 @RestController
@@ -43,15 +50,23 @@ public class ScheduleApiController {
     private final ScheduleGuardService guards;
     private final ScriptService scripts;
     private final LoadProfileStore profiles;
+    private final LoadService load;
+    private final RunPlanner planner;
     private final GeneratorRepository generators;
     private final SshCredentialService sshCreds;
     private final ru.k6lab.server.run.RunService runService;
 
+    private record CachedProfileMeta(long profileUpdatedMs, long versionId, int durationSec,
+                                     Integer generatorCount, boolean valid, int opsCount) {
+    }
+
+    private final ConcurrentHashMap<Long, CachedProfileMeta> profileMetaCache = new ConcurrentHashMap<>();
+
     public ScheduleApiController(ScheduledRunService schedule, ScheduleTimelineService timeline,
                                  ScheduleImportService scheduleImport, ProfileImportService profileImport,
                                  ScheduleGuardService guards, ScriptService scripts,
-                                 LoadProfileStore profiles, GeneratorRepository generators,
-                                 SshCredentialService sshCreds,
+                                 LoadProfileStore profiles, LoadService load, RunPlanner planner,
+                                 GeneratorRepository generators, SshCredentialService sshCreds,
                                  ru.k6lab.server.run.RunService runService) {
         this.schedule = schedule;
         this.timeline = timeline;
@@ -60,6 +75,8 @@ public class ScheduleApiController {
         this.guards = guards;
         this.scripts = scripts;
         this.profiles = profiles;
+        this.load = load;
+        this.planner = planner;
         this.generators = generators;
         this.sshCreds = sshCreds;
         this.runService = runService;
@@ -72,6 +89,14 @@ public class ScheduleApiController {
     }
 
     public record ShiftReq(boolean shiftForward) {
+    }
+
+    public record BatchItemReq(Long scriptId, Long profileId, Integer repeatCount, Double intensityScalePct) {
+    }
+
+    public record BatchScheduleReq(List<BatchItemReq> items, String mode, String firstRunAt,
+                                   List<Long> generatorIds, Integer count, Integer gapMinutes,
+                                   Double intensityScalePct, Map<String, String> env, Boolean shiftForward) {
     }
 
     public record GuardReq(Long id, String name, Boolean enabled, String promql, String cmp,
@@ -119,16 +144,7 @@ public class ScheduleApiController {
         out.put("items", items);
         out.put("timeline", timeline.overview());
         out.put("guards", guards.list().stream().map(ScheduleApiController::toGuardDto).toList());
-        out.put("scripts", scripts.list().stream().map(s -> Map.of(
-                "id", s.getId(),
-                "name", s.getName(),
-                "generatorCount", s.getGeneratorCount(),
-                "profiles", profiles.list(s.getId()).stream().map(p -> Map.of(
-                        "id", p.id(),
-                        "name", p.name(),
-                        "folder", p.folder() != null ? p.folder() : ""
-                )).toList()
-        )).toList());
+        out.put("scripts", scripts.list().stream().map(this::toScriptScheduleDto).toList());
         out.put("generators", allGens.stream().map(g -> Map.of(
                 "id", g.getId(),
                 "name", g.getName(),
@@ -276,6 +292,136 @@ public class ScheduleApiController {
             msg += ". Запланировано последовательно: " + scheduledCount;
         }
         return Map.of("ok", true, "count", done.size(), "scheduledCount", scheduledCount, "message", msg);
+    }
+
+    @PostMapping("/batch")
+    public Map<String, Object> scheduleBatch(@RequestBody BatchScheduleReq req, Principal user) {
+        String by = user != null ? user.getName() : "system";
+        if (req == null || req.items() == null || req.items().isEmpty()) {
+            throw new IllegalArgumentException("Выберите хотя бы один профиль для планирования");
+        }
+        List<ScheduledRunService.BatchItemSpec> specs = req.items().stream()
+                .map(it -> {
+                    if (it == null || it.scriptId() == null) {
+                        throw new IllegalArgumentException("Не указан scriptId у элемента пакета");
+                    }
+                    return new ScheduledRunService.BatchItemSpec(
+                            it.scriptId(),
+                            it.profileId(),
+                            it.repeatCount(),
+                            it.intensityScalePct()
+                    );
+                })
+                .toList();
+
+        ScheduledRunService.BatchMode mode = ScheduledRunService.BatchMode.BACK;
+        if (req.mode() != null && !req.mode().isBlank()) {
+            mode = switch (req.mode().strip().toUpperCase()) {
+                case "FRONT" -> ScheduledRunService.BatchMode.FRONT;
+                case "AUTO" -> ScheduledRunService.BatchMode.AUTO;
+                case "AT_TIME" -> ScheduledRunService.BatchMode.AT_TIME;
+                default -> ScheduledRunService.BatchMode.BACK;
+            };
+        }
+        Instant firstRunAt = (req.firstRunAt() != null && !req.firstRunAt().isBlank())
+                ? Instant.parse(req.firstRunAt().strip())
+                : null;
+        int gapSec = (req.gapMinutes() != null ? Math.max(5, req.gapMinutes()) : 5) * 60;
+        boolean shift = req.shiftForward() == null || req.shiftForward();
+
+        var res = schedule.scheduleBatch(
+                specs,
+                mode,
+                firstRunAt,
+                req.generatorIds(),
+                req.count(),
+                gapSec,
+                req.intensityScalePct(),
+                req.env(),
+                shift,
+                by
+        );
+
+        List<Map<String, Object>> scheduledItems = res.items().stream().map(it -> {
+            Map<String, Object> m = new LinkedHashMap<>();
+            m.put("scheduleId", it.scheduleId());
+            m.put("scriptId", it.scriptId());
+            m.put("scriptName", it.scriptName());
+            m.put("profileId", it.profileId());
+            m.put("profileName", it.profileName());
+            m.put("runAt", it.runAt());
+            m.put("durationSec", it.durationSec());
+            m.put("generatorIds", it.generatorIds());
+            return m;
+        }).toList();
+
+        Map<String, Object> out = new LinkedHashMap<>();
+        out.put("ok", true);
+        out.put("count", res.items().size());
+        out.put("shiftedCount", res.shiftedCount());
+        out.put("firstRunAt", res.firstRunAt());
+        out.put("lastFinishAt", res.lastFinishAt());
+        out.put("items", scheduledItems);
+        out.put("message", "В расписание добавлено прогонов: " + res.items().size()
+                + (res.shiftedCount() > 0 ? " (сдвинуто записей очереди: " + res.shiftedCount() + ")" : ""));
+        return out;
+    }
+
+    private Map<String, Object> toScriptScheduleDto(Script s) {
+        long sid = s.getId();
+        long versionId = scripts.latest(sid).map(ScriptVersion::getId).orElse(0L);
+        int defaultGens = Math.max(1, s.getGeneratorCount());
+        boolean baseOk = false;
+        int baseDurSec = 0;
+        try {
+            RunPlan bp = planner.plan(sid, defaultGens);
+            baseOk = bp.ok();
+            baseDurSec = bp.totalSec() > 0 ? bp.totalSec() : 0;
+        } catch (RuntimeException ignored) {
+        }
+
+        List<Map<String, Object>> profDtos = profiles.list(sid).stream().map(p -> {
+            long updMs = p.updatedAt() != null ? p.updatedAt().toEpochMilli() : 0L;
+            CachedProfileMeta meta = profileMetaCache.compute(p.id(), (pid, prev) -> {
+                if (prev != null && prev.profileUpdatedMs() == updMs && prev.versionId() == versionId) {
+                    return prev;
+                }
+                Integer pgc = load.profileGeneratorCount(sid, p.id());
+                int gens = pgc != null && pgc >= 1 ? pgc : defaultGens;
+                try {
+                    var built = load.fromProfile(sid, p.id());
+                    RunPlan pp = planner.plan(sid, gens, built);
+                    return new CachedProfileMeta(
+                            updMs,
+                            versionId,
+                            pp.totalSec() > 0 ? pp.totalSec() : 0,
+                            pgc,
+                            pp.ok(),
+                            pp.operations() != null ? pp.operations().size() : 0
+                    );
+                } catch (RuntimeException e) {
+                    return new CachedProfileMeta(updMs, versionId, 0, pgc, false, 0);
+                }
+            });
+            Map<String, Object> pm = new LinkedHashMap<>();
+            pm.put("id", p.id());
+            pm.put("name", p.name());
+            pm.put("folder", p.folder() != null ? p.folder() : "");
+            pm.put("durationSec", meta.durationSec());
+            pm.put("generatorCount", meta.generatorCount() != null ? meta.generatorCount() : defaultGens);
+            pm.put("valid", meta.valid());
+            pm.put("opsCount", meta.opsCount());
+            return pm;
+        }).toList();
+
+        Map<String, Object> sm = new LinkedHashMap<>();
+        sm.put("id", sid);
+        sm.put("name", s.getName());
+        sm.put("generatorCount", defaultGens);
+        sm.put("baseOk", baseOk);
+        sm.put("baseDurationSec", baseDurSec);
+        sm.put("profiles", profDtos);
+        return sm;
     }
 
     // ---------- Prometheus / SSH Guards ----------

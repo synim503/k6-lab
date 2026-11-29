@@ -18,6 +18,7 @@ import {
 } from 'lucide-react';
 import { apiFetch } from '@/lib/api';
 import { Badge, Button, Card, CardBody, CardHeader, Input, Select, Spinner, Switch, Textarea } from '@/components/ui/primitives';
+import { BatchScheduleModal } from '@/components/schedule/BatchScheduleModal';
 import { ScheduleTimeline, toLocalDatetimeValue } from '@/components/schedule/ScheduleTimeline';
 import { groupProfilesByFolder } from '@/lib/utils';
 import { ScriptHead } from '../scripts/ScriptHead';
@@ -40,6 +41,7 @@ export function ScriptRunPage() {
   const [httpDebug, setHttpDebug] = useState('');
   const [selectedFlags, setSelectedFlags] = useState<string[]>([]);
   const [submitting, setSubmitting] = useState(false);
+  const [batchOpen, setBatchOpen] = useState(false);
 
   // Schedule fields
   const [timePreset, setTimePreset] = useState<TimePreset>('auto');
@@ -495,14 +497,26 @@ export function ScriptRunPage() {
                       <Calendar className="h-4 w-4 text-indigo-600" />
                       Запланировать запуск
                     </h2>
-                    {pendingScheduleCount > 0 && (
-                      <span className="text-xs text-slate-500">
-                        Уже в расписании: <strong className="text-slate-800">{pendingScheduleCount}</strong> ·{' '}
-                        <Link to="/schedule" className="text-indigo-600 hover:underline">
-                          открыть список
-                        </Link>
-                      </span>
-                    )}
+                    <div className="flex flex-wrap items-center gap-2">
+                      {profiles.length > 0 && (
+                        <Button
+                          variant="secondary"
+                          size="xs"
+                          onClick={() => setBatchOpen(true)}
+                        >
+                          <Layers className="h-3.5 w-3.5 text-indigo-600 dark:text-indigo-400" />
+                          Пакет профилей ({profiles.length})
+                        </Button>
+                      )}
+                      {pendingScheduleCount > 0 && (
+                        <span className="text-xs text-slate-500">
+                          Уже в расписании: <strong className="text-slate-800">{pendingScheduleCount}</strong> ·{' '}
+                          <Link to="/schedule" className="text-indigo-600 hover:underline">
+                            открыть список
+                          </Link>
+                        </span>
+                      )}
+                    </div>
                   </div>
 
                   {/* Интерактивный таймлайн занятости генераторов */}
@@ -596,10 +610,19 @@ export function ScriptRunPage() {
 
                   {profiles.length > 0 && (
                     <div>
-                      <label className="flex items-center gap-1.5 text-sm font-semibold text-slate-800 mb-1">
-                        <Layers className="h-4 w-4 text-indigo-600" />
-                        Профиль нагрузки
-                      </label>
+                      <div className="flex flex-wrap items-center justify-between gap-2 max-w-md mb-1">
+                        <label className="flex items-center gap-1.5 text-sm font-semibold text-slate-800">
+                          <Layers className="h-4 w-4 text-indigo-600" />
+                          Профиль нагрузки
+                        </label>
+                        <button
+                          type="button"
+                          onClick={() => setBatchOpen(true)}
+                          className="text-xs font-medium text-indigo-600 dark:text-indigo-400 hover:underline cursor-pointer"
+                        >
+                          Выбрать несколько профилей →
+                        </button>
+                      </div>
                       <Select
                         value={profileId}
                         onChange={(e) => handleProfileChange(e.target.value)}
@@ -864,6 +887,19 @@ export function ScriptRunPage() {
           </Card>
         </div>
       </div>
+
+      <BatchScheduleModal
+        open={batchOpen}
+        onClose={() => setBatchOpen(false)}
+        defaultScriptId={Number(script.id)}
+        preloadedGenerators={generators}
+        onScheduled={() => {
+          qc.invalidateQueries({ queryKey: ['script-run-init', id] });
+          qc.invalidateQueries({ queryKey: ['schedule-timeline'] });
+          qc.invalidateQueries({ queryKey: ['schedule'] });
+          qc.invalidateQueries({ queryKey: ['schedule-catalog-for-batch'] });
+        }}
+      />
     </div>
   );
 }

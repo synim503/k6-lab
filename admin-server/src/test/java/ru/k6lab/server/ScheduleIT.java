@@ -708,4 +708,88 @@ class ScheduleIT extends AbstractIT {
             runService.update(activeRun.getId(), r -> r.setStatus(ru.k6lab.core.runstate.RunStatus.FINISHED));
         }
     }
+
+    @Test
+    void batchScheduleApiQueuesProfilesInOrderAndReflows() throws Exception {
+        Script s = scriptWithLoad();
+        long profA = saveProfile(s, "Шаг-1", 20, "STEP=1");
+        long profB = saveProfile(s, "Шаг-2", 40, "STEP=2");
+        Generator g = generator();
+
+        mvc.perform(post("/schedule/cancel-all-pending").with(csrf()));
+        try {
+            // 1. Проверяем, что GET /api/v1/schedule отдаёт durationSec и valid для профилей скрипта
+            mvc.perform(get("/api/v1/schedule"))
+                    .andExpect(status().isOk())
+                    .andExpect(content().string(containsString("\"name\":\"Шаг-1\"")))
+                    .andExpect(content().string(containsString("\"durationSec\":180")))
+                    .andExpect(content().string(containsString("\"valid\":true")));
+
+            // 2. Пакетное планирование ко времени (AT_TIME) с repeatCount=2 для второго профиля, gapMinutes=10 и масштабом 120%
+            Instant targetStart = Instant.now().plusSeconds(3600).truncatedTo(java.time.temporal.ChronoUnit.MILLIS);
+            String atTimeBody = """
+                    {
+                      "items": [
+                        {"scriptId": %d, "profileId": %d, "repeatCount": 1},
+                        {"scriptId": %d, "profileId": %d, "repeatCount": 2}
+                      ],
+                      "mode": "AT_TIME",
+                      "firstRunAt": "%s",
+                      "generatorIds": [%d],
+                      "gapMinutes": 10,
+                      "intensityScalePct": 120,
+                      "shiftForward": true
+                    }
+                    """.formatted(s.getId(), profA, s.getId(), profB, targetStart.toString(), g.getId());
+
+            mvc.perform(post("/api/v1/schedule/batch").with(csrf())
+                            .contentType(org.springframework.http.MediaType.APPLICATION_JSON)
+                            .content(atTimeBody))
+                    .andExpect(status().isOk())
+                    .andExpect(content().string(containsString("\"count\":3")));
+
+            List<ScheduledRunStore.Item> afterAtTime = store.active();
+            assertThat(afterAtTime).hasSize(3);
+            assertThat(afterAtTime.get(0).profileId()).isEqualTo(profA);
+            assertThat(afterAtTime.get(1).profileId()).isEqualTo(profB);
+            assertThat(afterAtTime.get(2).profileId()).isEqualTo(profB);
+            // Первый элемент при AT_TIME прибит к targetStart (shiftForward=false), последующие — shiftForward=true с шагом 180с + 600с = 780с
+            assertThat(afterAtTime.get(0).runAt()).isEqualTo(targetStart);
+            assertThat(afterAtTime.get(0).shiftForward()).isFalse();
+            assertThat(afterAtTime.get(1).shiftForward()).isTrue();
+            assertThat(afterAtTime.get(1).runAt()).isEqualTo(targetStart.plusSeconds(780));
+            assertThat(afterAtTime.get(2).runAt()).isEqualTo(targetStart.plusSeconds(1560));
+            assertThat(afterAtTime.get(0).intensity()).containsEntry("work", 120.0);
+
+            // 3. Вставка пакета в НАЧАЛО очереди (FRONT) ставит новый пакет перед существующими и сдвигает их при пересечении
+            mvc.perform(post("/schedule/cancel-all-pending").with(csrf()));
+            long existingEarly = schedule.schedule(s.getId(), Instant.now().plusSeconds(120), List.of(g.getId()), null, null, Map.of(), profA, "tester");
+
+            String frontBody = """
+                    {
+                      "items": [
+                        {"scriptId": %d, "profileId": %d, "repeatCount": 1}
+                      ],
+                      "mode": "FRONT",
+                      "generatorIds": [%d],
+                      "gapMinutes": 5,
+                      "shiftForward": true
+                    }
+                    """.formatted(s.getId(), profB, g.getId());
+
+            mvc.perform(post("/api/v1/schedule/batch").with(csrf())
+                            .contentType(org.springframework.http.MediaType.APPLICATION_JSON)
+                            .content(frontBody))
+                    .andExpect(status().isOk())
+                    .andExpect(content().string(containsString("\"shiftedCount\":1")));
+
+            List<ScheduledRunStore.Item> afterFront = store.active();
+            assertThat(afterFront).hasSize(2);
+            assertThat(afterFront.get(0).profileId()).isEqualTo(profB);
+            assertThat(afterFront.get(1).id()).isEqualTo(existingEarly);
+            assertThat(afterFront.get(1).runAt()).isAfterOrEqualTo(afterFront.get(0).runAt().plusSeconds(480));
+        } finally {
+            mvc.perform(post("/schedule/cancel-all-pending").with(csrf()));
+        }
+    }
 }

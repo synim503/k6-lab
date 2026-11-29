@@ -627,6 +627,22 @@ public class LoadService {
         return out;
     }
 
+    /** Сохранённое число генераторов профиля (null, если в профиле не задано или профиль повреждён). */
+    @Transactional(readOnly = true)
+    public Integer profileGeneratorCount(Long scriptId, Long profileId) {
+        if (profileId == null) {
+            return null;
+        }
+        return profiles.find(scriptId, profileId).map(p -> {
+            try {
+                Integer gc = LoadJson.fromJson(p.data()).getGeneratorCount();
+                return gc != null && gc >= 1 ? gc : null;
+            } catch (RuntimeException e) {
+                return null;
+            }
+        }).orElse(null);
+    }
+
     /** Интенсивность в оп/с для constant-arrival-rate (rate за timeUnit); для остальных исполнителей плана по оп/с нет. */
     static double effectiveRate(String executor, Map<String, Object> scenario) {
         if (!"constant-arrival-rate".equals(executor) || !(scenario.get("rate") instanceof Number n)) {

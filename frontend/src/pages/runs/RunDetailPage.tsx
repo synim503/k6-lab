@@ -60,50 +60,19 @@ import {
 import { apiFetch } from '@/lib/api';
 import { Badge, Button, Card, CardBody, CardHeader, Input, Modal, Select, Spinner, Textarea } from '@/components/ui/primitives';
 import { useConfirm } from '@/components/ui/ConfirmContext';
+import { useTheme } from '@/context/ThemeContext';
+import {
+  buildUnifiedLineOptions,
+  type CategoryStepSpan,
+  createCategoryPhasesAndStepsPlugin,
+  hexToRgba,
+  UNIFIED_CHART_COLORS,
+} from '@/lib/chartTheme';
 import { conclusionVariant, runStatusMeta } from '@/lib/utils';
 
 ChartJS.register(CategoryScale, LinearScale, PointElement, LineElement, Title, Tooltip, Legend, Filler);
 
-const PALETTE = ['#4f46e5', '#16a34a', '#dc2626', '#ea580c', '#9333ea', '#0891b2', '#64748b', '#db2777'];
-
-const PHASES_META: Record<string, { fill: string; text: string; title: string }> = {
-  init: { fill: 'rgba(100, 116, 139, .14)', text: '#475569', title: 'Инициализация' },
-  warmup: { fill: 'rgba(245, 158, 11, .14)', text: '#b45309', title: 'Прогрев' },
-};
-
-function makePhasePlugin(phases: string[]) {
-  return {
-    id: 'k6Phases',
-    beforeDatasetsDraw(chart: any) {
-      const xs = chart.scales?.x;
-      const area = chart.chartArea;
-      if (!xs || !area || !phases.length) return;
-      const ctx = chart.ctx;
-      let i = 0;
-      while (i < phases.length) {
-        const pKey = phases[i];
-        if (!pKey || !PHASES_META[pKey]) {
-          i++;
-          continue;
-        }
-        let j = i;
-        while (j + 1 < phases.length && phases[j + 1] === pKey) j++;
-        const x0 = xs.getPixelForValue(i);
-        const x1 = xs.getPixelForValue(Math.min(j + 1, Math.max(0, phases.length - 1)));
-        ctx.save();
-        ctx.fillStyle = PHASES_META[pKey].fill;
-        ctx.fillRect(x0, area.top, Math.max(2, x1 - x0), area.bottom - area.top);
-        ctx.fillStyle = PHASES_META[pKey].text;
-        ctx.font = '600 11px sans-serif';
-        if (x1 - x0 >= ctx.measureText(PHASES_META[pKey].title).width + 12) {
-          ctx.fillText(PHASES_META[pKey].title, x0 + 6, area.top + 14);
-        }
-        ctx.restore();
-        i = j + 1;
-      }
-    },
-  };
-}
+const PALETTE = UNIFIED_CHART_COLORS;
 
 function fmtClock(sec?: number | null): string {
   const s = Math.max(0, Math.floor(sec || 0));
@@ -188,8 +157,8 @@ function GrafanaMetricCard({
   decimals = 1,
   labels,
   phases,
+  stepSpans,
   series,
-  firstColTitle = 'Операция',
   selectable = true,
   selectedOps,
   onToggleOp,
@@ -200,6 +169,7 @@ function GrafanaMetricCard({
   decimals?: number;
   labels: string[];
   phases: string[];
+  stepSpans: CategoryStepSpan[];
   series: GrafanaChartSeries[];
   firstColTitle?: string;
   selectable?: boolean;
@@ -207,7 +177,25 @@ function GrafanaMetricCard({
   onToggleOp?: (op: string, multi: boolean) => void;
   onResetOps?: () => void;
 }) {
-  const plugin = useMemo(() => makePhasePlugin(phases), [phases]);
+  const { resolvedTheme } = useTheme();
+  const isDark = resolvedTheme === 'dark';
+
+  const plugin = useMemo(
+    () => createCategoryPhasesAndStepsPlugin(phases, stepSpans, isDark),
+    [phases, stepSpans, isDark]
+  );
+
+  const chartOptions = useMemo(
+    () =>
+      buildUnifiedLineOptions({
+        isDark,
+        xType: 'category',
+        yTitle: unit,
+        showBottomLegend: false,
+        animate: false,
+      }),
+    [isDark, unit]
+  );
 
   const calcStats = (arr: (number | null)[]) => {
     let n = 0;
@@ -224,93 +212,86 @@ function GrafanaMetricCard({
     return { last, mean: n > 0 ? sum / n : null, max };
   };
 
+  const fillAlpha = isDark ? 0.14 : 0.10;
   const datasets = series.map((s) => ({
     label: s.label,
     data: s.data,
     borderColor: s.color,
-    backgroundColor: s.color,
-    borderDash: s.dashed ? [6, 4] : [],
-    borderWidth: s.dashed ? 1.5 : 2,
+    backgroundColor: s.dashed ? 'transparent' : hexToRgba(s.color, fillAlpha),
+    fill: s.dashed ? false : ('origin' as const),
+    borderDash: s.dashed ? [5, 4] : [],
+    borderWidth: s.dashed ? 1.5 : 2.2,
+    tension: 0,
     hidden: selectable && !!selectedOps && !selectedOps.has(s.group),
   }));
 
   const legendSeries = series.filter((s) => (s.inLegend === undefined ? !s.dashed : s.inLegend));
 
   return (
-    <Card className="overflow-hidden">
-      <CardHeader className="py-2.5">
-        <span className="text-xs font-semibold text-slate-800">{title}</span>
-        {selectable && selectedOps && onResetOps && (
-          <Button variant="outline" size="xs" onClick={onResetOps}>
-            Показать все
-          </Button>
-        )}
-      </CardHeader>
-      <div className="grid grid-cols-1 lg:grid-cols-12">
-        <div className="lg:col-span-8 h-64 p-3">
-          <Line
-            key={`${title}-${phases.length}`}
-            plugins={[plugin]}
-            data={{ labels, datasets }}
-            options={{
-              animation: false,
-              responsive: true,
-              maintainAspectRatio: false,
-              spanGaps: true,
-              interaction: { mode: 'index', intersect: false },
-              plugins: { legend: { display: false } },
-              scales: {
-                y: { beginAtZero: true, title: { display: !!unit, text: unit } },
-                x: { ticks: { maxTicksLimit: 10, font: { size: 10 } } },
-              },
-              elements: { point: { radius: 0, hoverRadius: 3 } },
-            }}
-          />
+    <Card className="p-4 flex flex-col">
+      <div className="flex flex-wrap items-center justify-between gap-2 mb-3">
+        <div className="text-xs font-semibold text-slate-800 flex items-center gap-1.5 min-w-0">
+          <Activity className="h-4 w-4 text-indigo-600 shrink-0" />
+          <span className="truncate" title={title}>
+            {title}
+          </span>
         </div>
-        <div className="lg:col-span-4 border-t lg:border-t-0 lg:border-l border-slate-100 p-2.5 flex flex-col justify-between max-h-64 overflow-y-auto">
-          <table className="w-full text-xs">
-            <thead className="text-[11px] text-slate-400 border-b border-slate-100">
-              <tr>
-                <th className="w-4 py-1" />
-                <th className="text-left py-1 font-medium">{firstColTitle}</th>
-                <th className="text-right py-1 font-medium">Last</th>
-                <th className="text-right py-1 font-medium">Mean</th>
-                <th className="text-right py-1 font-medium">Max</th>
-              </tr>
-            </thead>
-            <tbody className="divide-y divide-slate-50">
-              {legendSeries.map((s) => {
-                const st = calcStats(s.data);
-                const off = selectable && !!selectedOps && !selectedOps.has(s.group);
-                return (
-                  <tr
-                    key={s.label}
-                    onClick={(e) => selectable && onToggleOp?.(s.group, e.ctrlKey || e.metaKey || e.shiftKey)}
-                    className={`${selectable ? 'cursor-pointer hover:bg-slate-50' : ''} ${
-                      off ? 'opacity-40' : selectedOps ? 'font-semibold bg-indigo-50/40' : ''
-                    }`}
-                  >
-                    <td className="py-1 pr-1.5">
-                      <span className="inline-block h-2.5 w-2.5 rounded-xs" style={{ background: s.color }} />
-                    </td>
-                    <td className="py-1 pr-2 truncate max-w-[140px] text-slate-800" title={s.label}>
-                      {s.group}
-                    </td>
-                    <td className="py-1 px-1 text-right font-mono text-slate-700">{fmtNum(st.last, decimals)}</td>
-                    <td className="py-1 px-1 text-right font-mono text-slate-700">{fmtNum(st.mean, decimals)}</td>
-                    <td className="py-1 pl-1 text-right font-mono text-slate-700">{fmtNum(st.max, decimals)}</td>
-                  </tr>
-                );
-              })}
-            </tbody>
-          </table>
-          {selectable && (
-            <div className="text-[10px] text-slate-400 pt-2">
-              Клик — только эта операция. Ctrl/Cmd+клик — добавить к выбору.
-            </div>
+        <div className="flex items-center gap-1.5 shrink-0">
+          {unit && <Badge variant="neutral">{unit}</Badge>}
+          {selectable && selectedOps && onResetOps && (
+            <Button variant="outline" size="xs" onClick={onResetOps}>
+              Показать все
+            </Button>
           )}
         </div>
       </div>
+
+      <div className="h-60 w-full">
+        <Line
+          key={`${title}-${isDark}-${phases.length}-${stepSpans.length}`}
+          plugins={[plugin]}
+          data={{ labels, datasets }}
+          options={chartOptions}
+        />
+      </div>
+
+      {legendSeries.length > 0 && (
+        <div className="mt-3 pt-2.5 border-t border-slate-100 flex flex-wrap items-center gap-1.5">
+          {legendSeries.map((s) => {
+            const st = calcStats(s.data);
+            const off = selectable && !!selectedOps && !selectedOps.has(s.group);
+            const highlighted = selectable && !!selectedOps && selectedOps.has(s.group);
+            return (
+              <button
+                key={s.label}
+                type="button"
+                disabled={!selectable}
+                title={
+                  selectable
+                    ? `${s.label} — клик: изолировать операцию, Ctrl/Cmd+клик: добавить к выбору`
+                    : s.label
+                }
+                onClick={(e) => selectable && onToggleOp?.(s.group, e.ctrlKey || e.metaKey || e.shiftKey)}
+                className={`inline-flex items-center gap-1.5 rounded-lg border px-2.5 py-1 text-[11px] transition-colors ${
+                  selectable ? 'cursor-pointer' : 'cursor-default'
+                } ${
+                  off
+                    ? 'opacity-40 border-slate-200 bg-slate-50 text-slate-500'
+                    : highlighted
+                      ? 'border-indigo-400 bg-indigo-50/80 text-indigo-950 font-semibold'
+                      : 'border-slate-200 bg-slate-50/70 text-slate-700 hover:bg-slate-100'
+                }`}
+              >
+                <span className="h-2.5 w-2.5 rounded-xs shrink-0" style={{ background: s.color }} />
+                <span className="font-medium truncate max-w-[140px]">{s.group}</span>
+                <span className="font-mono text-[10px] text-slate-500">
+                  {fmtNum(st.last, decimals)} · ср. {fmtNum(st.mean, decimals)} · макс. {fmtNum(st.max, decimals)}
+                </span>
+              </button>
+            );
+          })}
+        </div>
+      )}
     </Card>
   );
 }
@@ -814,6 +795,7 @@ export function RunDetailPage() {
   const parsedMetrics = useMemo(() => {
     const labels: string[] = [];
     const phases: string[] = [];
+    const pointTimesMs: number[] = [];
     const vusActual: (number | null)[] = [];
     const vusMax: (number | null)[] = [];
     const opOrder: string[] = [];
@@ -861,6 +843,7 @@ export function RunDetailPage() {
       if (m.phase === 'init') {
         labels.push(stampMs(m.ts));
         phases.push('init');
+        pointTimesMs.push(Number(m.ts) || 0);
         vusActual.push(null);
         vusMax.push(null);
         for (const op of opOrder) {
@@ -878,6 +861,7 @@ export function RunDetailPage() {
 
       labels.push(stampMs(m.dataTs || m.ts));
       phases.push(m.phase === 'warmup' ? 'warmup' : '');
+      pointTimesMs.push(Number(m.dataTs || m.ts) || 0);
       vusActual.push(m.vus ?? null);
       vusMax.push(m.vusMax ?? null);
 
@@ -937,15 +921,44 @@ export function RunDetailPage() {
     });
 
     const vusSeries: GrafanaChartSeries[] = [
-      { group: 'Задействовано', label: 'Задействовано', color: '#4f46e5', inLegend: true, data: vusActual },
-      { group: 'Максимум', label: 'Максимум', color: '#16a34a', dashed: true, inLegend: true, data: vusMax },
+      { group: 'Задействовано', label: 'Задействовано', color: '#6366f1', inLegend: true, data: vusActual },
+      { group: 'Максимум', label: 'Максимум', color: '#10b981', dashed: true, inLegend: true, data: vusMax },
     ];
+
+    const stepSpans: CategoryStepSpan[] = [];
+    const rawRunSteps: any[] = detail?.steps || [];
+    if (rawRunSteps.length >= 1 && pointTimesMs.length > 0) {
+      for (const st of rawRunSteps) {
+        const startMs = new Date(st.rampStartAt || st.holdStartAt || 0).getTime();
+        const endMs = new Date(st.holdEndAt || 0).getTime();
+        if (!Number.isFinite(startMs) || !Number.isFinite(endMs) || endMs <= startMs) continue;
+        let fromIdx = -1;
+        let toIdx = -1;
+        for (let k = 0; k < pointTimesMs.length; k++) {
+          if (phases[k] !== '') continue;
+          const tMs = pointTimesMs[k];
+          if (tMs >= startMs - 1500 && tMs <= endMs + 1500) {
+            if (fromIdx < 0) fromIdx = k;
+            toIdx = k;
+          }
+        }
+        if (fromIdx >= 0 && toIdx >= fromIdx) {
+          stepSpans.push({
+            stepNo: st.stepNo,
+            fromIdx,
+            toIdx,
+            label: `С${st.stepNo}`,
+          });
+        }
+      }
+    }
 
     return {
       hasData: deduped.some((m) => m.phase !== 'init'),
       lastPoint,
       labels,
       phases,
+      stepSpans,
       rateSeries,
       pctSeries,
       iterSeries,
@@ -953,7 +966,7 @@ export function RunDetailPage() {
       vusSeries,
       dropSeries,
     };
-  }, [metricsPoints]);
+  }, [metricsPoints, detail?.steps]);
 
   const allLogLines: any[] = (logsData?.lines || []).slice(clearedBeforeIdx);
   const logCounts = useMemo(() => {
@@ -1651,48 +1664,52 @@ export function RunDetailPage() {
             </Card>
           )}
 
-          {/* 4 графика с правой легендой как в Grafana */}
+          {/* 4 живых графика в едином стиле конструктора нагрузки */}
           {parsedMetrics.hasData && (
-            <div className="space-y-3">
+            <div className="grid grid-cols-1 xl:grid-cols-2 gap-4">
               <GrafanaMetricCard
-                title="Интенсивность, оп/с: факт (сплошная) и план (пунктир)"
+                title="Интенсивность: факт (сплошная) и план (пунктир)"
                 unit="оп/с"
                 decimals={1}
                 labels={parsedMetrics.labels}
                 phases={parsedMetrics.phases}
+                stepSpans={parsedMetrics.stepSpans}
                 series={parsedMetrics.rateSeries}
                 selectedOps={selectedOps}
                 onToggleOp={handleToggleOp}
                 onResetOps={() => setSelectedOps(null)}
               />
               <GrafanaMetricCard
-                title="Время запросов (HTTP), мс: перцентиль SLA (сплошная) и порог (пунктир)"
+                title="Время запросов (HTTP): перцентиль SLA и порог"
                 unit="мс"
                 decimals={0}
                 labels={parsedMetrics.labels}
                 phases={parsedMetrics.phases}
+                stepSpans={parsedMetrics.stepSpans}
                 series={parsedMetrics.pctSeries}
                 selectedOps={selectedOps}
                 onToggleOp={handleToggleOp}
                 onResetOps={() => setSelectedOps(null)}
               />
               <GrafanaMetricCard
-                title="Время метода целиком (итерация: запросы, паузы, работа генератора), мс — перцентиль SLA"
+                title="Время метода целиком (итерация k6) — перцентиль SLA"
                 unit="мс"
                 decimals={0}
                 labels={parsedMetrics.labels}
                 phases={parsedMetrics.phases}
+                stepSpans={parsedMetrics.stepSpans}
                 series={parsedMetrics.iterSeries}
                 selectedOps={selectedOps}
                 onToggleOp={handleToggleOp}
                 onResetOps={() => setSelectedOps(null)}
               />
               <GrafanaMetricCard
-                title="Ошибки, %: факт (сплошная) и допустимый порог (пунктир)"
+                title="Ошибки: факт (сплошная) и порог SLA (пунктир)"
                 unit="%"
                 decimals={2}
                 labels={parsedMetrics.labels}
                 phases={parsedMetrics.phases}
+                stepSpans={parsedMetrics.stepSpans}
                 series={parsedMetrics.errSeries}
                 selectedOps={selectedOps}
                 onToggleOp={handleToggleOp}
@@ -1707,31 +1724,30 @@ export function RunDetailPage() {
       {tab === 'system' && (
         <div className="space-y-3">
           <p className="text-xs text-slate-500">
-            Состояние самого k6 по всем генераторам: сколько VU задействовано и сколько их доступно, сколько итераций k6
-            не успел запустить (dropped). Рост dropped при упирающемся в максимум числе VU означает, что нагрузка не
-            достигает заданной интенсивности.
+            Состояние самого k6 по всем генераторам: задействованные и доступные VU, а также пропущенные итерации (dropped).
           </p>
           {!parsedMetrics.hasData ? (
             <Card className="p-8 text-center text-xs text-slate-400">Ожидание данных из Prometheus…</Card>
           ) : (
-            <div className="space-y-3">
+            <div className="grid grid-cols-1 xl:grid-cols-2 gap-4">
               <GrafanaMetricCard
-                title="Виртуальные пользователи (VU) по всем генераторам: задействованные и максимум"
+                title="Виртуальные пользователи (VU): активные и максимум"
                 unit="VU"
                 decimals={0}
                 labels={parsedMetrics.labels}
                 phases={parsedMetrics.phases}
+                stepSpans={parsedMetrics.stepSpans}
                 series={parsedMetrics.vusSeries}
-                firstColTitle="Показатель"
                 selectable={false}
                 selectedOps={null}
               />
               <GrafanaMetricCard
-                title="Dropped iterations: итерации, которые k6 не успел запустить, в секунду"
+                title="Пропущенные итерации (Dropped iterations)"
                 unit="ит/с"
                 decimals={2}
                 labels={parsedMetrics.labels}
                 phases={parsedMetrics.phases}
+                stepSpans={parsedMetrics.stepSpans}
                 series={parsedMetrics.dropSeries}
                 selectedOps={selectedOps}
                 onToggleOp={handleToggleOp}

@@ -17,6 +17,7 @@ import {
   Textarea,
 } from '@/components/ui/primitives';
 import { PromqlEditor } from '@/components/ui/PromqlEditor';
+import { BatchScheduleModal } from '@/components/schedule/BatchScheduleModal';
 import { ScheduleTimeline } from '@/components/schedule/ScheduleTimeline';
 import { useConfirm } from '@/components/ui/ConfirmContext';
 import { useAuth } from '@/context/AuthContext';
@@ -126,6 +127,8 @@ export function SchedulePage() {
 
   // Quick add modal
   const [quickOpen, setQuickOpen] = useState(false);
+  const [batchOpen, setBatchOpen] = useState(false);
+  const [batchDefaultScriptId, setBatchDefaultScriptId] = useState<number | null>(null);
   const [qmScriptId, setQmScriptId] = useState('');
   const [qmProfileId, setQmProfileId] = useState('');
   const [qmCount, setQmCount] = useState(1);
@@ -634,6 +637,18 @@ export function SchedulePage() {
             size="sm"
             disabled={scripts.length === 0}
             onClick={() => {
+              setBatchDefaultScriptId(null);
+              setBatchOpen(true);
+            }}
+          >
+            <Layers className="h-4 w-4" />
+            Пакет профилей
+          </Button>
+          <Button
+            variant="outline"
+            size="sm"
+            disabled={scripts.length === 0}
+            onClick={() => {
               const first = scripts[0];
               if (first) {
                 setQmScriptId(String(first.id));
@@ -643,7 +658,7 @@ export function SchedulePage() {
             }}
           >
             <Plus className="h-4 w-4" />
-            Запланировать тест
+            Один тест
           </Button>
           <Button variant="outline" size="sm" onClick={() => setImpOpen(true)}>
             <Upload className="h-3.5 w-3.5" />
@@ -1247,14 +1262,17 @@ export function SchedulePage() {
             </div>
           </div>
           <div className="flex justify-end gap-2 pt-2 flex-wrap items-center">
-            {qmScriptId && (
-              <Link
-                to={`/scripts/${qmScriptId}/run${qmProfileId ? `?profile=${qmProfileId}` : ''}#schedule`}
-                className="text-indigo-600 hover:underline mr-auto"
-              >
-                Расширенные параметры (время на шкале, env, %) →
-              </Link>
-            )}
+            <button
+              type="button"
+              onClick={() => {
+                setQuickOpen(false);
+                setBatchDefaultScriptId(qmScriptId ? Number(qmScriptId) : null);
+                setBatchOpen(true);
+              }}
+              className="text-indigo-600 dark:text-indigo-400 hover:underline mr-auto cursor-pointer font-medium"
+            >
+              Несколько профилей (пакетно) →
+            </button>
             <Button variant="outline" size="sm" onClick={() => setQuickOpen(false)}>
               Отмена
             </Button>
@@ -1666,6 +1684,21 @@ export function SchedulePage() {
           </form>
         )}
       </Modal>
+
+      {/* Пакетное добавление профилей в планировщик */}
+      <BatchScheduleModal
+        open={batchOpen}
+        onClose={() => setBatchOpen(false)}
+        defaultScriptId={batchDefaultScriptId}
+        preloadedScripts={scripts}
+        preloadedGenerators={generators}
+        preloadedQueueItems={items}
+        preloadedActiveRuns={activeRuns}
+        onScheduled={() => {
+          refresh();
+          qc.invalidateQueries({ queryKey: ['schedule-catalog-for-batch'] });
+        }}
+      />
     </div>
   );
 }

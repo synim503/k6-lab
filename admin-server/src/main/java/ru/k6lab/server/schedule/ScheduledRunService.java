@@ -71,6 +71,33 @@ public class ScheduledRunService {
     /** Позиция при постановке запуска в очередь расписания: FRONT — в начало очереди (сразу после текущего запуска), BACK — в конец очереди. */
     public enum QueuePosition { FRONT, BACK }
 
+    /** Режим размещения пакета профилей в расписании. */
+    public enum BatchMode {
+        /** После всех уже запланированных ожидающих записей (по умолчанию). */
+        BACK,
+        /** Сразу после текущего идущего теста со сдвигом существующей очереди ожидающих записей следом. */
+        FRONT,
+        /** В ближайшее свободное окно генераторов. */
+        AUTO,
+        /** Начиная с явно заданного времени {@code firstRunAt}. */
+        AT_TIME
+    }
+
+    /** Элемент пакета планирования: скрипт, профиль нагрузки (null = базовая нагрузка скрипта), число повторов подряд и масштаб интенсивности (%). */
+    public record BatchItemSpec(long scriptId, Long profileId, Integer repeatCount, Double intensityScalePct) {
+    }
+
+    /** Созданная запись расписания внутри пакета. */
+    public record BatchScheduledItem(long scheduleId, long scriptId, String scriptName,
+                                     Long profileId, String profileName,
+                                     Instant runAt, int durationSec, List<Long> generatorIds) {
+    }
+
+    /** Итог пакетного планирования серии профилей. */
+    public record BatchScheduleResult(List<BatchScheduledItem> items, int shiftedCount,
+                                      Instant firstRunAt, Instant lastFinishAt) {
+    }
+
     /** Результат постановки в очередь (или перемещения в очереди): id созданной/перемещённой записи, назначенное время и сколько других записей сдвинуто. */
     public record EnqueueResult(long scheduleId, Instant runAt, String title, int shiftedCount) {
     }
@@ -276,6 +303,225 @@ public class ScheduledRunService {
                 return created;
             } catch (RuntimeException e) {
                 created.forEach(id -> cancel(id, user));
+                throw e;
+            }
+        }
+    }
+
+    /**
+     * Пакетное планирование выбранных профилей (одного или нескольких скриптов) в едином порядке:
+     * - {@link BatchMode#BACK}: ставит серию строго после всех ожидающих записей очереди;
+     * - {@link BatchMode#FRONT}: ставит серию сразу после текущего идущего теста и автоматически сдвигает существующие ожидающие записи следом;
+     * - {@link BatchMode#AUTO}: ставит серию в ближайшее свободное окно генераторов;
+     * - {@link BatchMode#AT_TIME}: ставит серию начиная с {@code firstRunAt} (первый элемент фиксирован на заданном времени, следующие могут подтягиваться).
+     * Всё или ничего: при любой ошибке все записи пакета откатываются.
+     */
+    public BatchScheduleResult scheduleBatch(List<BatchItemSpec> rawSpecs,
+                                             BatchMode mode,
+                                             Instant firstRunAt,
+                                             List<Long> generatorIds,
+                                             Integer countOverride,
+                                             int gapSec,
+                                             Double globalScalePct,
+                                             Map<String, String> envOverride,
+                                             boolean shiftForward,
+                                             String user) {
+        synchronized (schedulerLock) {
+            if (rawSpecs == null || rawSpecs.isEmpty()) {
+                throw new IllegalArgumentException("Выберите хотя бы один профиль для планирования");
+            }
+            BatchMode effectiveMode = mode == null ? BatchMode.BACK : mode;
+            List<BatchItemSpec> expanded = new ArrayList<>();
+            for (BatchItemSpec s : rawSpecs) {
+                if (s == null) {
+                    continue;
+                }
+                int reps = s.repeatCount() == null ? 1 : s.repeatCount();
+                if (reps < 1 || reps > 20) {
+                    throw new IllegalArgumentException("Число повторов одного профиля должно быть от 1 до 20");
+                }
+                for (int r = 0; r < reps; r++) {
+                    expanded.add(new BatchItemSpec(s.scriptId(), s.profileId(), 1, s.intensityScalePct()));
+                    if (expanded.size() > 200) {
+                        throw new IllegalArgumentException("За один раз можно запланировать не более 200 прогонов");
+                    }
+                }
+            }
+            if (expanded.isEmpty()) {
+                throw new IllegalArgumentException("Выберите хотя бы один профиль для планирования");
+            }
+
+            if (effectiveMode == BatchMode.AT_TIME) {
+                if (firstRunAt == null) {
+                    throw new IllegalArgumentException("Укажите дату и время старта серии");
+                }
+                if (firstRunAt.isBefore(Instant.now().plus(MIN_LEAD))) {
+                    throw new IllegalArgumentException("Время запуска должно быть в будущем, не раньше чем через " + MIN_LEAD.toSeconds() + " секунд");
+                }
+            }
+            if (countOverride != null && countOverride < 1) {
+                throw new IllegalArgumentException("Число генераторов должно быть не меньше 1");
+            }
+            List<Long> explicitGenIds = new ArrayList<>();
+            if (generatorIds != null) {
+                for (Long gid : generatorIds) {
+                    if (gid == null) {
+                        continue;
+                    }
+                    if (!generators.existsById(gid)) {
+                        throw new IllegalArgumentException("Генератор #" + gid + " не найден");
+                    }
+                    if (!explicitGenIds.contains(gid)) {
+                        explicitGenIds.add(gid);
+                    }
+                }
+                explicitGenIds.sort(Comparator.naturalOrder());
+            }
+            Map<String, String> cleanEnv = (envOverride == null || envOverride.isEmpty()) ? null : cleanEnv(envOverride);
+            if (cleanEnv != null) {
+                secrets.requireExist(SecretService.referencedNames(cleanEnv));
+            }
+
+            int pauseSec = Math.max(ScheduleTimelineService.TAIL_SEC, Math.min(24 * 3600, gapSec));
+            Instant minStart = Instant.now().plus(MIN_LEAD).plusSeconds(30);
+            List<ScheduledRunStore.Item> existingPendingToReflow;
+            ScheduleTimelineService.Snapshot snap;
+            Instant cursor;
+
+            if (effectiveMode == BatchMode.FRONT) {
+                existingPendingToReflow = store.active().stream()
+                        .filter(ScheduledRunStore.Item::pending)
+                        .toList();
+                snap = timeline.snapshotRunningWithCooldown();
+                cursor = minStart;
+            } else {
+                existingPendingToReflow = List.of();
+                snap = timeline.snapshot();
+                if (effectiveMode == BatchMode.AT_TIME) {
+                    cursor = firstRunAt;
+                } else if (effectiveMode == BatchMode.BACK) {
+                    cursor = minStart;
+                    List<ScheduledRunStore.Item> pending = store.active().stream()
+                            .filter(ScheduledRunStore.Item::pending)
+                            .toList();
+                    for (ScheduledRunStore.Item it : pending) {
+                        Instant itemEnd = it.runAt().plusSeconds((long) timeline.durationSecFor(it) + pauseSec);
+                        if (itemEnd.isAfter(cursor)) {
+                            cursor = itemEnd;
+                        }
+                    }
+                } else {
+                    cursor = minStart;
+                }
+            }
+
+            Map<Long, ru.k6lab.server.script.Script> scriptCache = new java.util.HashMap<>();
+            Map<String, LoadService.BuiltLoad> builtCache = new java.util.HashMap<>();
+            Map<String, Integer> profGenCache = new java.util.HashMap<>();
+            Map<String, RunPlan> planCache = new java.util.HashMap<>();
+            List<BatchScheduledItem> created = new ArrayList<>(expanded.size());
+            List<Long> prevBooked = List.of();
+
+            try {
+                for (BatchItemSpec spec : expanded) {
+                    var script = scriptCache.computeIfAbsent(spec.scriptId(), scripts::get);
+                    String builtKey = script.getId() + ":" + spec.profileId();
+                    LoadService.BuiltLoad built = spec.profileId() == null ? null
+                            : builtCache.computeIfAbsent(builtKey, k -> load.fromProfile(script.getId(), spec.profileId()));
+
+                    int n;
+                    if (!explicitGenIds.isEmpty()) {
+                        n = explicitGenIds.size();
+                    } else if (countOverride != null) {
+                        n = countOverride;
+                    } else {
+                        Integer profGens = spec.profileId() == null ? null
+                                : profGenCache.computeIfAbsent(builtKey, k -> load.profileGeneratorCount(script.getId(), spec.profileId()));
+                        n = (profGens != null && profGens >= 1) ? profGens : Math.max(1, script.getGeneratorCount());
+                    }
+
+                    String planKey = builtKey + ":" + n;
+                    RunPlan plan = planCache.computeIfAbsent(planKey, k -> planner.plan(script.getId(), n, built));
+                    if (!plan.ok()) {
+                        String label = built != null && built.profileName() != null
+                                ? "«" + built.profileName() + "»" : "«" + script.getName() + "»";
+                        throw new IllegalArgumentException("Профиль " + label + " нельзя запустить: " + String.join("; ", plan.errors()));
+                    }
+
+                    double scale = spec.intensityScalePct() != null ? spec.intensityScalePct()
+                            : (globalScalePct != null ? globalScalePct : 100.0);
+                    if (!Double.isFinite(scale) || scale < MIN_PCT || scale > MAX_PCT) {
+                        throw new IllegalArgumentException("Масштаб интенсивности должен быть от " + (int) MIN_PCT + " до " + (int) MAX_PCT + " %");
+                    }
+                    Map<String, Double> pct = new LinkedHashMap<>();
+                    if (Math.abs(scale - 100.0) > 1e-9) {
+                        plan.operations().forEach(op -> pct.put(op.getName(), scale));
+                    }
+
+                    List<Long> targetIds;
+                    if (!explicitGenIds.isEmpty()) {
+                        targetIds = explicitGenIds;
+                    } else if (!prevBooked.isEmpty() && n <= prevBooked.size()) {
+                        targetIds = prevBooked.subList(0, n);
+                    } else {
+                        targetIds = List.of();
+                    }
+
+                    int dur = plan.totalSec() > 0 ? plan.totalSec() : ScheduleTimelineService.FALLBACK_SEC;
+                    Instant slot = timeline.earliestSlot(snap, targetIds, n, dur, cursor);
+                    List<Long> bookedIds = !targetIds.isEmpty() ? targetIds
+                            : timeline.pickFree(snap, slot, dur, n).stream().sorted().toList();
+
+                    // При AT_TIME первый элемент прибит к выбранному пользователем времени старта (например, 22:00),
+                    // а следующие элементы пакета могут подтягиваться раньше при досрочной остановке предыдущего
+                    boolean itemShift = shiftForward
+                            && (effectiveMode != BatchMode.AT_TIME || !created.isEmpty())
+                            && (created.isEmpty() || !targetIds.isEmpty() || !explicitGenIds.isEmpty());
+
+                    String profName = built == null ? null : built.profileName();
+                    long id = store.create(script.getId(), script.getName(), slot, user, bookedIds, null, cleanEnv, pct,
+                            spec.profileId(), profName, itemShift);
+                    snap.book(id, bookedIds, n, slot, dur);
+
+                    created.add(new BatchScheduledItem(id, script.getId(), script.getName(),
+                            spec.profileId(), profName, slot, dur, bookedIds));
+                    if (!bookedIds.isEmpty()) {
+                        prevBooked = bookedIds;
+                    }
+                    cursor = slot.plusSeconds((long) dur + pauseSec);
+                }
+
+                int shifted = 0;
+                if (effectiveMode == BatchMode.FRONT && !existingPendingToReflow.isEmpty()) {
+                    Instant prevEnd = cursor;
+                    for (ScheduledRunStore.Item item : existingPendingToReflow) {
+                        int itemN = !item.generatorIds().isEmpty() ? item.generatorIds().size()
+                                : item.generatorCount() == null ? 1 : item.generatorCount();
+                        int itemDur = timeline.durationSecFor(item);
+                        Instant notBefore = item.runAt().isAfter(prevEnd) ? item.runAt() : prevEnd;
+                        Instant slot = findSlotOrFallback(snap, item.generatorIds(), itemN, itemDur, notBefore);
+                        if (!slot.equals(item.runAt()) && store.reschedule(item.id(), slot)) {
+                            shifted++;
+                        }
+                        snap.book(item.id(), item.generatorIds(), itemN, slot, itemDur);
+                        prevEnd = slot.plusSeconds((long) itemDur + ScheduleTimelineService.TAIL_SEC);
+                    }
+                }
+
+                BatchScheduledItem first = created.get(0);
+                BatchScheduledItem last = created.get(created.size() - 1);
+                Instant lastFinishAt = last.runAt().plusSeconds(last.durationSec());
+                audit.record("run.schedule_batch", "schedule", 0L, Map.of(
+                        "count", created.size(),
+                        "mode", effectiveMode.name(),
+                        "firstRunAt", first.runAt().toString(),
+                        "lastFinishAt", lastFinishAt.toString(),
+                        "shifted", shifted,
+                        "by", String.valueOf(user)
+                ));
+                return new BatchScheduleResult(created, shifted, first.runAt(), lastFinishAt);
+            } catch (RuntimeException e) {
+                created.forEach(it -> cancel(it.scheduleId(), user));
                 throw e;
             }
         }
