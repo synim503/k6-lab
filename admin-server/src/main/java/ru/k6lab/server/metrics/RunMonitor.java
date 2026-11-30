@@ -246,11 +246,16 @@ public class RunMonitor {
         broadcaster.publishMetrics(run.getId(), json.toString());
     }
 
+    boolean hasEffectiveCustomChecks(Run run, RunSnapshot snap) {
+        return !stepResults.getEffectiveCustomChecks(run, snap).isEmpty();
+    }
+
     List<ru.k6lab.core.analysis.StepAnalysis.CustomCheckResult> evaluateAndPutCustomChecks(
             ObjectNode json, Run run, RunSnapshot snap, Instant winStart, Instant winEnd, long windowSec,
             boolean warm, SettingsService.Prometheus p) {
         List<ru.k6lab.core.analysis.StepAnalysis.CustomCheck> customRules = stepResults.getEffectiveCustomChecks(run, snap);
         if (customRules.isEmpty()) {
+            json.remove("customChecks");
             return List.of();
         }
         Map<String, String> vars = stepResults.varsForRun(run, snap);

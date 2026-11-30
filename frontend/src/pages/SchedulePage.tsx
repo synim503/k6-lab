@@ -1,6 +1,6 @@
-import React, { useMemo, useState } from 'react';
+import React, { useCallback, useMemo, useRef, useState } from 'react';
 import { Link, useNavigate } from 'react-router-dom';
-import { useMutation, useQuery, useQueryClient } from '@tanstack/react-query';
+import { keepPreviousData, useMutation, useQuery, useQueryClient } from '@tanstack/react-query';
 import { apiFetch, apiUpload } from '@/lib/api';
 import {
   Badge,
@@ -53,45 +53,6 @@ import {
   Zap,
 } from 'lucide-react';
 import { toast } from 'sonner';
-
-const GUARD_PRESETS = [
-  {
-    key: 'diskPct',
-    label: 'Заполнение диска %',
-    name: 'Заполнение диска серверов',
-    promql: '100 * (1 - node_filesystem_avail_bytes{mountpoint="/"} / node_filesystem_size_bytes{mountpoint="/"})',
-    cmp: 'GT',
-    threshold: 85,
-    unit: '%',
-  },
-  {
-    key: 'diskFreeGb',
-    label: 'Свободно на диске ГБ',
-    name: 'Мало свободного места на /',
-    promql: 'node_filesystem_avail_bytes{mountpoint="/"} / 1024 / 1024 / 1024',
-    cmp: 'LT',
-    threshold: 10,
-    unit: 'ГБ',
-  },
-  {
-    key: 'ramPct',
-    label: 'Использование RAM %',
-    name: 'Высокое потребление RAM',
-    promql: '100 * (1 - node_memory_MemAvailable_bytes / node_memory_MemTotal_bytes)',
-    cmp: 'GT',
-    threshold: 90,
-    unit: '%',
-  },
-  {
-    key: 'cpuPct',
-    label: 'Загрузка CPU %',
-    name: 'Высокая загрузка CPU перед стартом',
-    promql: '100 - (avg by (instance) (rate(node_cpu_seconds_total{mode="idle"}[2m])) * 100)',
-    cmp: 'GT',
-    threshold: 80,
-    unit: '%',
-  },
-];
 
 function fmtCountdown(runAt?: string | null): string {
   if (!runAt) return 'скоро';
@@ -155,6 +116,7 @@ export function SchedulePage() {
     queryKey: ['schedule'],
     queryFn: () => apiFetch('/api/v1/schedule'),
     refetchInterval: 5000,
+    placeholderData: keepPreviousData,
   });
 
   const refresh = () => {
@@ -257,7 +219,7 @@ export function SchedulePage() {
     [items, selectedIds]
   );
 
-  const handleJumpToRow = (scheduleId: number) => {
+  const handleJumpToRow = useCallback((scheduleId: number) => {
     setFilter('all');
     setSearch('');
     setHighlightId(scheduleId);
@@ -265,7 +227,25 @@ export function SchedulePage() {
       const el = document.getElementById(`sch-row-${scheduleId}`);
       el?.scrollIntoView({ behavior: 'smooth', block: 'center' });
     }, 60);
-  };
+  }, []);
+
+  // Стабилизируем объект timeline между 5-секундными опросами, если полосы и генераторы не изменились (исключает лишние ре-рендеры таймлайна)
+  const prevTimelineSnapRef = useRef<{ sig: string; val: any } | null>(null);
+  const stableTimeline = useMemo(() => {
+    const tl = data?.timeline;
+    if (!tl) return null;
+    const minuteBucket = Math.floor((tl.nowMs || 0) / 60_000);
+    const genSig = (tl.generators || []).map((g: any) => `${g.id}:${g.online ? 1 : 0}:${g.slots}`).join(',');
+    const barSig = (tl.bars || [])
+      .map((b: any) => `${b.kind}:${b.runId ?? ''}:${b.scheduleId ?? ''}:${b.generatorId ?? ''}:${b.from}:${b.to}:${b.status ?? ''}`)
+      .join(';');
+    const sig = `${minuteBucket}|${genSig}|${barSig}`;
+    if (prevTimelineSnapRef.current && prevTimelineSnapRef.current.sig === sig) {
+      return prevTimelineSnapRef.current.val;
+    }
+    prevTimelineSnapRef.current = { sig, val: tl };
+    return tl;
+  }, [data?.timeline]);
 
   const handleDropReorder = (targetId: number) => {
     if (!dragScheduleId || dragScheduleId === targetId) {
@@ -287,7 +267,8 @@ export function SchedulePage() {
 
   if (isLoading || !data) return <Spinner label="Загрузка расписания…" />;
 
-  const { paused, pauseReason, timeline } = data;
+  const { paused, pauseReason } = data;
+  const timeline = stableTimeline;
   const selectedScriptObj = scripts.find((s: any) => String(s.id) === qmScriptId);
 
   const renderScheduleRow = (it: any) => {
@@ -1426,7 +1407,7 @@ export function SchedulePage() {
               }
             }}
           >
-            <div className="grid grid-cols-1 sm:grid-cols-3 gap-3">
+            <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
               <div>
                 <label className="block font-medium text-slate-700 mb-1">Название *</label>
                 <Input
@@ -1444,31 +1425,6 @@ export function SchedulePage() {
                   <option value="BEFORE_START">Перед стартом теста</option>
                   <option value="AFTER_RUN">После завершения теста</option>
                   <option value="BOTH">До и после теста</option>
-                </Select>
-              </div>
-              <div>
-                <label className="block font-medium text-slate-700 mb-1">Шаблон метрики</label>
-                <Select
-                  value=""
-                  onChange={(e) => {
-                    const pr = GUARD_PRESETS.find((p) => p.key === e.target.value);
-                    if (!pr) return;
-                    setGuardModal({
-                      ...guardModal,
-                      name: guardModal.name || pr.name,
-                      promql: pr.promql,
-                      cmp: pr.cmp,
-                      threshold: pr.threshold,
-                      unit: pr.unit,
-                    });
-                  }}
-                >
-                  <option value="">+ Из шаблона…</option>
-                  {GUARD_PRESETS.map((pr) => (
-                    <option key={pr.key} value={pr.key}>
-                      {pr.label}
-                    </option>
-                  ))}
                 </Select>
               </div>
             </div>

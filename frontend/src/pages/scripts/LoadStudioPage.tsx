@@ -40,6 +40,12 @@ import { useConfirm } from '@/components/ui/ConfirmContext';
 import { MonacoEditor } from '@/components/ui/MonacoEditor';
 import { PromqlEditor } from '@/components/ui/PromqlEditor';
 import { BatchScheduleModal, type BatchInitialSelection } from '@/components/schedule/BatchScheduleModal';
+import {
+  BasePushModal,
+  type BasePushSectionKey,
+  type BasePushSectionsState,
+  type BasePushSyncMode,
+} from '@/components/load/BasePushModal';
 import { FormulaInput } from '@/components/load/FormulaInput';
 import {
   K6Stage,
@@ -99,74 +105,90 @@ const EXECUTORS = [
   { value: 'externally-controlled', short: 'REST API k6', label: 'externally-controlled — через REST API' },
 ];
 
-const CC_PRESETS = [
-  {
-    key: 'cpu',
-    label: 'CPU хостов (rate)',
-    name: 'Утилизация CPU серверов',
-    promql: '100 - (avg by (instance) (rate(node_cpu_seconds_total{mode="idle"}[{range}])) * 100)',
-    cmp: 'LTE',
-    threshold: 80,
-    unit: '%',
-    stepSla: true,
-    autoStop: false,
-  },
-  {
-    key: 'cpuIrate',
-    label: 'CPU хостов (irate)',
-    name: 'Утилизация CPU (irate)',
-    promql: '100 * (1 - avg by (instance) (irate(node_cpu_seconds_total{mode="idle"}[{range}])))',
-    cmp: 'LTE',
-    threshold: 80,
-    unit: '%',
-    stepSla: true,
-    autoStop: false,
-  },
-  {
-    key: 'ram',
-    label: 'RAM серверов',
-    name: 'Использование RAM серверов',
-    promql: '(1 - (node_memory_MemAvailable_bytes / node_memory_MemTotal_bytes)) * 100',
-    cmp: 'LTE',
-    threshold: 85,
-    unit: '%',
-    stepSla: true,
-    autoStop: false,
-  },
-  {
-    key: 'disk',
-    label: 'Диск I/O',
-    name: 'Утилизация диска (I/O)',
-    promql: 'max by (instance) (rate(node_disk_io_time_seconds_total[{range}])) * 100',
-    cmp: 'LTE',
-    threshold: 85,
-    unit: '%',
-    stepSla: true,
-    autoStop: false,
-  },
-  {
-    key: 'jvm',
-    label: 'JVM Heap Used',
-    name: 'JVM Heap Used',
-    promql: 'sum by (instance) (jvm_memory_used_bytes{area="heap"}) / sum by (instance) (jvm_memory_max_bytes{area="heap"}) * 100',
-    cmp: 'LTE',
-    threshold: 85,
-    unit: '%',
-    stepSla: true,
-    autoStop: false,
-  },
-  {
-    key: 'db',
-    label: 'HikariCP соединения БД',
-    name: 'Активные соединения БД (HikariCP)',
-    promql: 'hikaricp_connections_active / hikaricp_connections_max * 100',
-    cmp: 'LTE',
-    threshold: 90,
-    unit: '%',
-    stepSla: true,
-    autoStop: false,
-  },
-];
+const CHART_VAR_TOKEN_RE =
+  /\$\{([A-Za-z_][A-Za-z0-9_]*)(?::[^}]*)?\}|\$([A-Za-z_][A-Za-z0-9_]*)|\[\[([A-Za-z_][A-Za-z0-9_]*)(?::\w+)?\]\]/g;
+
+function buildMergedChartVars(
+  globalVars: Record<string, string>,
+  chartLocalVars?: Record<string, unknown> | null
+): Record<string, string> {
+  const out: Record<string, string> = {};
+  for (const [k, v] of Object.entries(globalVars)) {
+    const clean = k.trim().replace(/^\$/, '');
+    if (clean) out[clean] = v ?? '';
+  }
+  if (chartLocalVars && typeof chartLocalVars === 'object') {
+    for (const [k, v] of Object.entries(chartLocalVars)) {
+      const clean = k.trim().replace(/^\$/, '');
+      if (clean && v !== undefined && v !== null) {
+        out[clean] = String(v);
+      }
+    }
+  }
+  return out;
+}
+
+function expandChartPromqlWithValues(
+  promql: string,
+  vars: Record<string, string>
+): { promql: string; unresolvedVars: string[] } {
+  if (!promql) return { promql: '', unresolvedVars: [] };
+
+  const matcherUpgraded = promql.replace(
+    /([a-zA-Z_][a-zA-Z0-9_]*\s*)(!?)=(?!~)(\s*)(["'])(\$\{([A-Za-z_][A-Za-z0-9_]*)(?::[^}]*)?\}|\$([A-Za-z_][A-Za-z0-9_]*)|\[\[([A-Za-z_][A-Za-z0-9_]*)(?::\w+)?\]\])\4/g,
+    (full, lhs, bang, sp, quote, varExpr, g1, g2, g3) => {
+      const name = g1 || g2 || g3;
+      if (name && Object.prototype.hasOwnProperty.call(vars, name)) {
+        const rawVal = vars[name] ?? '';
+        const val = rawVal === '$__all' ? '.*' : rawVal;
+        if (val === '.*' || val === '.+' || val.includes('|')) {
+          return `${lhs}${bang}=~${sp}${quote}${varExpr}${quote}`;
+        }
+      }
+      return full;
+    }
+  );
+
+  const unresolved = new Set<string>();
+  const expanded = matcherUpgraded.replace(CHART_VAR_TOKEN_RE, (full, g1, g2, g3) => {
+    const name: string = g1 || g2 || g3;
+    if (name === '__interval' || name === '__rate_interval' || name === '__range') {
+      return '{range}';
+    }
+    if (name === '__range_s') {
+      return '{range_s}';
+    }
+    if (name === '__interval_ms' || name === '__range_ms') {
+      return '{range_ms}';
+    }
+    if (name === '__all') {
+      return '.*';
+    }
+    if (Object.prototype.hasOwnProperty.call(vars, name)) {
+      const val = vars[name] ?? '';
+      return val === '$__all' ? '.*' : val;
+    }
+    unresolved.add(name);
+    return full;
+  });
+
+  return { promql: expanded, unresolvedVars: Array.from(unresolved) };
+}
+
+function expandChartTitleWithValues(title: string, vars: Record<string, string>): string {
+  if (!title) return '';
+  return title.replace(CHART_VAR_TOKEN_RE, (full, g1, g2, g3) => {
+    const name: string = g1 || g2 || g3;
+    if (Object.prototype.hasOwnProperty.call(vars, name)) {
+      const rawVal = vars[name];
+      if (rawVal !== undefined && rawVal !== null && !rawVal.includes('{')) {
+        const val = rawVal === '$__all' ? '.*' : rawVal;
+        return val === '.*' ? 'все' : val;
+      }
+    }
+    return full;
+  });
+}
 
 const EXAMPLE_IMPORT_JSON = JSON.stringify(
   {
@@ -632,10 +654,19 @@ export function LoadStudioPage() {
     }
   });
 
-  // Base push checkboxes
-  const [pushOpts, setPushOpts] = useState({
+  // Base push checkboxes & modal state
+  const [pushOpts, setPushOpts] = useState<BasePushSectionsState>({
     env: true,
     stop: true,
+    sla: false,
+    warmup: false,
+    data: false,
+    generators: false,
+  });
+  const [basePushModalOpen, setBasePushModalOpen] = useState(false);
+  const [basePushInitialSections, setBasePushInitialSections] = useState<BasePushSectionsState>({
+    env: true,
+    stop: false,
     sla: false,
     warmup: false,
     data: false,
@@ -828,6 +859,9 @@ export function LoadStudioPage() {
       } else {
         qc.setQueryData(['script-load', id, profileParam], res);
       }
+      qc.invalidateQueries({ queryKey: ['run'] });
+      qc.invalidateQueries({ queryKey: ['run-results'] });
+      qc.invalidateQueries({ queryKey: ['run-metrics-history'] });
     } catch (err: any) {
       toast.error(err.message);
     } finally {
@@ -859,6 +893,9 @@ export function LoadStudioPage() {
       const pidStr = String(res.savedProfileId);
       setSearchParams({ profile: pidStr });
       qc.setQueryData(['script-load', id, pidStr], res);
+      qc.invalidateQueries({ queryKey: ['run'] });
+      qc.invalidateQueries({ queryKey: ['run-results'] });
+      qc.invalidateQueries({ queryKey: ['run-metrics-history'] });
     } catch (err: any) {
       toast.error(err.message);
     } finally {
@@ -885,9 +922,38 @@ export function LoadStudioPage() {
     return () => window.removeEventListener('keydown', onKeyDown);
   }, []);
 
-  const handleApplyBaseToProfiles = async () => {
+  const openPushFor = (section?: BasePushSectionKey) => {
+    if (section) {
+      setBasePushInitialSections({
+        sla: section === 'sla',
+        env: section === 'env',
+        stop: section === 'stop',
+        warmup: section === 'warmup',
+        data: section === 'data',
+        generators: section === 'generators',
+      });
+    } else {
+      const anyChecked = Object.values(pushOpts).some(Boolean);
+      setBasePushInitialSections(
+        anyChecked
+          ? { ...pushOpts }
+          : { sla: true, env: true, stop: true, warmup: false, data: false, generators: false }
+      );
+    }
+    setBasePushModalOpen(true);
+  };
+
+  const handleSubmitBasePush = async ({
+    sections,
+    mode,
+    targetProfileIds,
+  }: {
+    sections: BasePushSectionsState;
+    mode: BasePushSyncMode;
+    targetProfileIds: number[] | null;
+  }) => {
     if (!validateWarmupDuration()) return;
-    if (!Object.values(pushOpts).some(Boolean)) {
+    if (!Object.values(sections).some(Boolean)) {
       toast.warning('Отметьте хотя бы один раздел для отправки в профили');
       return;
     }
@@ -898,17 +964,33 @@ export function LoadStudioPage() {
         method: 'POST',
         body: {
           ...payload,
-          baseOverrideEnv: pushOpts.env,
-          baseOverrideStop: pushOpts.stop,
-          baseOverrideSla: pushOpts.sla,
-          baseOverrideWarmup: pushOpts.warmup,
-          baseOverrideData: pushOpts.data,
-          baseOverrideGenerators: pushOpts.generators,
+          baseOverrideEnv: sections.env,
+          baseOverrideStop: sections.stop,
+          baseOverrideSla: sections.sla,
+          baseOverrideWarmup: sections.warmup,
+          baseOverrideData: sections.data,
+          baseOverrideGenerators: sections.generators,
+          mode,
+          targetProfileIds,
         },
       });
+      setPushOpts(sections);
+      setBasePushModalOpen(false);
       toast.success(res.message);
       setDirty(false);
       qc.setQueryData(['script-load', id, profileParam], res);
+      qc.invalidateQueries({
+        predicate: (q) =>
+          Array.isArray(q.queryKey) &&
+          q.queryKey[0] === 'script-load' &&
+          q.queryKey[1] === id &&
+          Boolean(q.queryKey[2]),
+      });
+      qc.invalidateQueries({ queryKey: ['schedule'] });
+      qc.invalidateQueries({ queryKey: ['schedule-catalog-for-batch'] });
+      qc.invalidateQueries({ queryKey: ['run'] });
+      qc.invalidateQueries({ queryKey: ['run-results'] });
+      qc.invalidateQueries({ queryKey: ['run-metrics-history'] });
     } catch (err: any) {
       toast.error(err.message);
     } finally {
@@ -1411,6 +1493,17 @@ export function LoadStudioPage() {
                 }}
                 className="w-20"
               />
+              {loadedProfileId == null && profiles.length > 0 && (
+                <button
+                  type="button"
+                  title="Отправить число генераторов во все или выбранные профили"
+                  onClick={() => openPushFor('generators')}
+                  className="inline-flex items-center gap-1 rounded-md border border-indigo-200 dark:border-indigo-500/40 bg-indigo-50/70 dark:bg-indigo-500/15 px-2 py-1 text-[11px] font-medium text-indigo-700 dark:text-indigo-200 hover:bg-indigo-100 dark:hover:bg-indigo-500/25 cursor-pointer"
+                >
+                  <Send className="h-3 w-3" />
+                  В профили
+                </button>
+              )}
             </div>
             <Button variant="outline" size="sm" onClick={() => setImportModalOpen(true)}>
               <ArrowDownUp className="h-3.5 w-3.5" />
@@ -1445,45 +1538,35 @@ export function LoadStudioPage() {
         </div>
       </Card>
 
-      {/* Разовая отправка из базового профиля в остальные */}
+      {/* Быстрая адресная отправка разделов базового профиля во все или выбранные профили */}
       {loadedProfileId == null && profiles.length > 0 && (
-        <Card className="p-3 bg-indigo-50/40 border-indigo-200/70">
-          <details className="group">
-            <summary className="flex flex-wrap items-center gap-2 cursor-pointer list-none text-xs">
-              <ChevronRight className="h-4 w-4 text-indigo-600 transition-transform group-open:rotate-90" />
+        <Card className="p-3 bg-indigo-50/40 dark:bg-indigo-500/10 border-indigo-200/70 dark:border-indigo-500/30">
+          <div className="flex flex-wrap items-center justify-between gap-2 text-xs">
+            <div className="flex flex-wrap items-center gap-2">
               <Badge variant="info">
                 <Send className="h-3 w-3" />
-                Отправка в остальные профили ({profiles.length})
+                Базовый профиль → в профили ({profiles.length})
               </Badge>
-              <span className="text-slate-600">
-                Разово перенести выбранные разделы из базового профиля во все профили (без постоянной привязки)
+              <span className="text-slate-600 dark:text-slate-300">
+                Отправьте нужный раздел во все или выбранные профили (с добавлением/перезаписью или полной заменой):
               </span>
-            </summary>
-            <div className="mt-3 pt-3 border-t border-indigo-200/60 flex flex-wrap items-center gap-4 text-xs">
-              {[
-                { key: 'env', label: 'Переменные (env)' },
-                { key: 'stop', label: 'Автостоп и метрики Prometheus' },
-                { key: 'sla', label: 'SLA операций' },
-                { key: 'warmup', label: 'Общий прогрев' },
-                { key: 'data', label: 'Тестовые данные (CSV)' },
-                { key: 'generators', label: 'Генераторы' },
-              ].map((opt) => (
-                <label key={opt.key} className="inline-flex items-center gap-1.5 cursor-pointer">
-                  <input
-                    type="checkbox"
-                    checked={(pushOpts as any)[opt.key]}
-                    onChange={(e) => setPushOpts((p) => ({ ...p, [opt.key]: e.target.checked }))}
-                    className="rounded border-slate-300 text-indigo-600"
-                  />
-                  <span>{opt.label}</span>
-                </label>
-              ))}
-              <Button size="xs" className="ml-auto" loading={saving} onClick={handleApplyBaseToProfiles}>
+            </div>
+            <div className="flex flex-wrap items-center gap-1.5">
+              <Button variant="outline" size="xs" onClick={() => openPushFor('sla')}>
+                SLA операций
+              </Button>
+              <Button variant="outline" size="xs" onClick={() => openPushFor('env')}>
+                Переменные
+              </Button>
+              <Button variant="outline" size="xs" onClick={() => openPushFor('stop')}>
+                Автостоп и PromQL
+              </Button>
+              <Button size="xs" onClick={() => openPushFor()}>
                 <Send className="h-3.5 w-3.5" />
-                Отправить в профили ({profiles.length})
+                Настроить отправку…
               </Button>
             </div>
-          </details>
+          </div>
         </Card>
       )}
 
@@ -1599,13 +1682,26 @@ export function LoadStudioPage() {
                   </span>
                 }
               />
-              <Input
-                value={warmupDur}
-                disabled={!warmupOn}
-                onChange={(e) => changeGlobalWarmupDur(e.target.value)}
-                placeholder="2m"
-                className="h-7 w-24 text-xs font-mono"
-              />
+              <div className="flex items-center gap-1.5">
+                <Input
+                  value={warmupDur}
+                  disabled={!warmupOn}
+                  onChange={(e) => changeGlobalWarmupDur(e.target.value)}
+                  placeholder="2m"
+                  className="h-7 w-20 text-xs font-mono"
+                />
+                {loadedProfileId == null && profiles.length > 0 && (
+                  <button
+                    type="button"
+                    title="Отправить настройку общего прогрева во все или выбранные профили"
+                    onClick={() => openPushFor('warmup')}
+                    className="inline-flex items-center gap-1 rounded-md border border-indigo-200 dark:border-indigo-500/40 bg-indigo-50/70 dark:bg-indigo-500/15 px-2 py-1 text-[11px] font-medium text-indigo-700 dark:text-indigo-200 hover:bg-indigo-100 dark:hover:bg-indigo-500/25 cursor-pointer"
+                  >
+                    <Send className="h-3 w-3" />
+                    В профили
+                  </button>
+                )}
+              </div>
             </div>
             <div className="flex items-center gap-1.5">
               {['30s', '1m', '2m', '5m'].map((p) => (
@@ -1644,6 +1740,12 @@ export function LoadStudioPage() {
         <div className="flex flex-wrap items-center justify-between gap-2">
           <h2 className="text-base font-bold text-slate-900">Операции и сценарии ({ops.length})</h2>
           <div className="flex flex-wrap items-center gap-2">
+            {loadedProfileId == null && profiles.length > 0 && (
+              <Button variant="secondary" size="xs" onClick={() => openPushFor('sla')}>
+                <Send className="h-3.5 w-3.5 text-indigo-600 dark:text-indigo-400" />
+                Отправить SLA в профили ({profiles.length})
+              </Button>
+            )}
             <div className="inline-flex rounded-lg border border-slate-200 bg-white p-0.5 text-xs">
               <button
                 type="button"
@@ -2046,6 +2148,17 @@ export function LoadStudioPage() {
                         <option value="HTTP">Ошибки HTTP</option>
                         <option value="CHECKS">Провалы check()</option>
                       </Select>
+                      {loadedProfileId == null && profiles.length > 0 && (
+                        <button
+                          type="button"
+                          onClick={() => openPushFor('sla')}
+                          title="Разослать SLA операций во все или выбранные профили"
+                          className="inline-flex items-center gap-1 rounded-md border border-indigo-200 dark:border-indigo-500/40 bg-indigo-50/70 dark:bg-indigo-500/15 px-2 py-1 text-[11px] font-medium text-indigo-700 dark:text-indigo-200 hover:bg-indigo-100 dark:hover:bg-indigo-500/25 cursor-pointer"
+                        >
+                          <Send className="h-3 w-3" />
+                          В профили…
+                        </button>
+                      )}
 
                       <button
                         type="button"
@@ -2217,7 +2330,13 @@ export function LoadStudioPage() {
             </div>
           </div>
 
-          <div className="flex items-center gap-2">
+          <div className="flex flex-wrap items-center gap-2">
+            {loadedProfileId == null && profiles.length > 0 && (
+              <Button variant="secondary" size="xs" onClick={() => openPushFor('env')}>
+                <Send className="h-3.5 w-3.5 text-indigo-600 dark:text-indigo-400" />
+                Отправить в профили ({profiles.length})
+              </Button>
+            )}
             <Link to="/secrets" className="text-xs text-indigo-600 hover:underline inline-flex items-center gap-1">
               <KeyRound className="h-3.5 w-3.5" />
               Хранилище секретов
@@ -2328,6 +2447,12 @@ export function LoadStudioPage() {
             </div>
           </div>
           <div className="flex flex-wrap items-center gap-2">
+            {loadedProfileId == null && profiles.length > 0 && (
+              <Button variant="secondary" size="xs" onClick={() => openPushFor('stop')}>
+                <Send className="h-3.5 w-3.5 text-indigo-600 dark:text-indigo-400" />
+                Отправить в профили ({profiles.length})
+              </Button>
+            )}
             <Badge variant="info">
               Реакция ≈ {stopEtaSec} с ({stop.consecutive ?? 4} × 15 с)
             </Badge>
@@ -2529,7 +2654,7 @@ export function LoadStudioPage() {
             </div>
           </div>
 
-          {/* Кастомные PromQL проверки + готовые инфраструктурные пресеты */}
+          {/* Кастомные PromQL проверки */}
           <div className="rounded-xl border border-slate-200 bg-slate-50/60 p-4 space-y-3">
             <div className="flex flex-wrap items-center justify-between gap-2">
               <div>
@@ -2538,52 +2663,45 @@ export function LoadStudioPage() {
                 </div>
               </div>
               <div className="flex flex-wrap items-center gap-1.5">
-                <Select
-                  value=""
-                  onChange={(e) => {
-                    const pr = CC_PRESETS.find((p) => p.key === e.target.value);
-                    if (!pr) return;
-                    setStop({
-                      ...stop,
-                      customChecks: [
-                        ...(stop.customChecks || []),
-                        {
-                          name: pr.name,
-                          promql: pr.promql,
-                          cmp: pr.cmp,
-                          threshold: pr.threshold,
-                          unit: pr.unit,
-                          stepSla: pr.stepSla,
-                          autoStop: pr.autoStop,
-                        },
-                      ],
-                    });
-                    setDirty(true);
-                  }}
-                  className="h-8 text-xs w-44 bg-white"
-                >
-                  <option value="">+ Из шаблона…</option>
-                  {CC_PRESETS.map((pr) => (
-                    <option key={pr.key} value={pr.key}>
-                      {pr.label} ({pr.cmp === 'LTE' ? '≤' : ''}{pr.threshold}{pr.unit})
-                    </option>
-                  ))}
-                </Select>
-
-                {scriptCharts.length > 0 && (
+                {scriptCharts.some((c: any) => Array.isArray(c.queries) && c.queries.some((q: any) => q?.promql?.trim())) && (
                   <Select
                     value=""
                     onChange={(e) => {
-                      const ch = scriptCharts.find((c: any) => String(c.id) === e.target.value);
+                      const raw = e.target.value;
+                      if (!raw) return;
+                      const sepIdx = raw.lastIndexOf(':');
+                      const chartId = sepIdx >= 0 ? raw.slice(0, sepIdx) : raw;
+                      const qIdx = sepIdx >= 0 ? Number(raw.slice(sepIdx + 1)) : 0;
+                      const ch = scriptCharts.find((c: any) => String(c.id) === chartId);
                       if (!ch) return;
-                      const q = ch.queries?.[0]?.promql || '';
+                      const validQueries = (ch.queries || []).filter((q: any) => q?.promql?.trim());
+                      const targetQuery = ch.queries?.[qIdx] || validQueries[0];
+                      if (!targetQuery) return;
+
+                      const mergedVars = buildMergedChartVars(chartVarsMap, ch.variables);
+                      const { promql: expandedPromql, unresolvedVars } = expandChartPromqlWithValues(
+                        targetQuery.promql || '',
+                        mergedVars
+                      );
+                      const baseTitle = expandChartTitleWithValues(ch.name || '', mergedVars);
+                      let ruleName = baseTitle;
+                      if (validQueries.length > 1) {
+                        const legendClean = expandChartTitleWithValues(targetQuery.legend || '', mergedVars)
+                          .replace(/\{\{\s*[A-Za-z0-9_]+\s*\}\}/g, '')
+                          .replace(/^[\s\-–—:|/]+|[\s\-–—:|/]+$/g, '')
+                          .trim();
+                        ruleName = legendClean
+                          ? `${baseTitle} — ${legendClean}`
+                          : `${baseTitle} (запрос #${qIdx + 1})`;
+                      }
+
                       setStop({
                         ...stop,
                         customChecks: [
                           ...(stop.customChecks || []),
                           {
-                            name: ch.name,
-                            promql: q,
+                            name: ruleName,
+                            promql: expandedPromql,
                             cmp: 'LTE',
                             threshold: 80,
                             unit: ch.unit || '%',
@@ -2593,15 +2711,49 @@ export function LoadStudioPage() {
                         ],
                       });
                       setDirty(true);
+                      if (unresolvedVars.length > 0) {
+                        toast.warning(
+                          `Не заданы значения переменных: ${unresolvedVars.map((v) => `$${v}`).join(', ')} — укажите значения меток в PromQL вручную`
+                        );
+                      }
                     }}
-                    className="h-8 text-xs w-48 bg-white"
+                    className="h-8 text-xs w-56 bg-white"
                   >
                     <option value="">+ Из графика скрипта…</option>
-                    {scriptCharts.map((c: any) => (
-                      <option key={c.id} value={c.id}>
-                        {c.name}
-                      </option>
-                    ))}
+                    {scriptCharts.map((c: any) => {
+                      const indexedQueries = (c.queries || [])
+                        .map((q: any, idx: number) => ({ q, idx }))
+                        .filter(({ q }: { q: any }) => q?.promql?.trim());
+                      if (indexedQueries.length === 0) return null;
+                      const mergedVars = buildMergedChartVars(chartVarsMap, c.variables);
+                      const resolvedTitle = expandChartTitleWithValues(c.name || '', mergedVars);
+                      if (indexedQueries.length === 1) {
+                        const onlyIdx = indexedQueries[0].idx;
+                        return (
+                          <option key={c.id} value={`${c.id}:${onlyIdx}`}>
+                            {resolvedTitle}
+                          </option>
+                        );
+                      }
+                      return (
+                        <optgroup key={c.id} label={resolvedTitle}>
+                          {indexedQueries.map(({ q, idx }: { q: any; idx: number }) => {
+                            const legendClean = expandChartTitleWithValues(q.legend || '', mergedVars)
+                              .replace(/\{\{\s*[A-Za-z0-9_]+\s*\}\}/g, '')
+                              .replace(/^[\s\-–—:|/]+|[\s\-–—:|/]+$/g, '')
+                              .trim();
+                            const optLabel = legendClean
+                              ? `${resolvedTitle} — ${legendClean}`
+                              : `${resolvedTitle} (запрос #${idx + 1})`;
+                            return (
+                              <option key={`${c.id}:${idx}`} value={`${c.id}:${idx}`}>
+                                {optLabel}
+                              </option>
+                            );
+                          })}
+                        </optgroup>
+                      );
+                    })}
                   </Select>
                 )}
 
@@ -2804,6 +2956,12 @@ export function LoadStudioPage() {
         <Card id="sec-data" className="scroll-mt-4">
           <CardHeader>
             <span className="font-semibold text-sm">Тестовые данные ({dataFiles.length})</span>
+            {loadedProfileId == null && profiles.length > 0 && (
+              <Button variant="secondary" size="xs" onClick={() => openPushFor('data')}>
+                <Send className="h-3.5 w-3.5 text-indigo-600 dark:text-indigo-400" />
+                Отправить в профили ({profiles.length})
+              </Button>
+            )}
           </CardHeader>
           <CardBody className="p-0">
             <table className="w-full text-xs">
@@ -3781,6 +3939,19 @@ export function LoadStudioPage() {
           </div>
         </form>
       </Modal>
+
+      <BasePushModal
+        open={basePushModalOpen}
+        onClose={() => setBasePushModalOpen(false)}
+        profiles={profiles}
+        initialSections={basePushInitialSections}
+        baseSummary={{
+          envCount: (envMode === 'raw' ? parseEnvText(envRawText) : envRows).filter((r) => r.k.trim()).length,
+          customChecksCount: (stop.customChecks || []).filter((c: any) => c.name?.trim() || c.promql?.trim()).length,
+        }}
+        loading={saving}
+        onSubmit={handleSubmitBasePush}
+      />
 
       <BatchScheduleModal
         open={batchSchedOpen}

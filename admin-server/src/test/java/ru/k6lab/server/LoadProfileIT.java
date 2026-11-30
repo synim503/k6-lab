@@ -40,6 +40,12 @@ class LoadProfileIT extends AbstractIT {
     @Autowired
     ru.k6lab.server.run.RunRepository runRepo;
     @Autowired
+    ru.k6lab.server.run.RunService runService;
+    @Autowired
+    ru.k6lab.server.generator.GeneratorRepository generators;
+    @Autowired
+    ru.k6lab.server.result.StepResultService stepResults;
+    @Autowired
     MockMvc mvc;
 
     private static final String SCRIPT = """
@@ -488,6 +494,217 @@ class LoadProfileIT extends AbstractIT {
         assertThat(res2.body()).contains("Профиль «TomcatMultipart» сохранён");
         assertThat(profiles.list(s.getId())).extracting(LoadProfileStore.Profile::name)
                 .contains("TomcatUrlEncoded", "TomcatMultipart");
+    }
+
+    @Test
+    @org.springframework.security.test.context.support.WithMockUser(roles = "ADMIN")
+    void applyBaseSupportsTargetedProfilesAndMergeVsReplaceModes() throws Exception {
+        Script s = script();
+        String sc = "{\"rate\":10,\"timeUnit\":\"1s\",\"duration\":\"2m\",\"preAllocatedVUs\":2,\"maxVUs\":10}";
+
+        // Создаём 2 профиля с уникальными env и собственными правилами PromQL
+        LoadForm pf1 = new LoadForm();
+        LoadForm.OpForm o1 = new LoadForm.OpForm();
+        o1.setName("work");
+        o1.setExecFn("work");
+        o1.setEnabled(true);
+        o1.setExecutor("constant-arrival-rate");
+        o1.setScenarioJson(sc);
+        o1.setSlaPercentile(95);
+        o1.setSlaThresholdMs(900.0);
+        o1.setMaxErrorPct(2.0);
+        pf1.getOps().add(o1);
+        pf1.setEnvText("SHARED_KEY=old1\nONLY_P1=keep_me");
+        LoadForm.CustomCheckForm c1 = new LoadForm.CustomCheckForm();
+        c1.setName("CPU");
+        c1.setPromql("cpu_old");
+        c1.setThreshold(95.0);
+        LoadForm.CustomCheckForm c1Extra = new LoadForm.CustomCheckForm();
+        c1Extra.setName("KafkaLag");
+        c1Extra.setPromql("kafka_lag");
+        c1Extra.setThreshold(500.0);
+        pf1.getStop().getCustomChecks().add(c1);
+        pf1.getStop().getCustomChecks().add(c1Extra);
+        long p1 = profiles.save(s.getId(), "Prof-1", "Regress", ru.k6lab.server.load.LoadJson.toJson(pf1), "admin").id();
+
+        LoadForm pf2 = ru.k6lab.server.load.LoadJson.fromJson(ru.k6lab.server.load.LoadJson.toJson(pf1));
+        pf2.setEnvText("SHARED_KEY=old2\nONLY_P2=untouched");
+        long p2 = profiles.save(s.getId(), "Prof-2", "Regress", ru.k6lab.server.load.LoadJson.toJson(pf2), "admin").id();
+
+        // 1. Отправляем ТОЛЬКО в p1 в режиме MERGE («добавить с перезаписью существующих»)
+        String mergePayload = """
+                {
+                  "form": {
+                    "generatorCount": 2,
+                    "ops": [{
+                      "name": "work",
+                      "execFn": "work",
+                      "enabled": true,
+                      "executor": "constant-arrival-rate",
+                      "scenario": {"rate": 10, "timeUnit": "1s", "duration": "2m", "preAllocatedVUs": 2, "maxVUs": 10},
+                      "slaPercentile": 99,
+                      "slaThresholdMs": 350,
+                      "maxErrorPct": 0.5,
+                      "failureSource": "HTTP"
+                    }],
+                    "stop": {
+                      "consecutive": 4,
+                      "windowSec": 60,
+                      "minRatePct": 90,
+                      "maxDroppedPct": 1,
+                      "slaMultiplier": 1.5,
+                      "customChecks": [
+                        {"name": "CPU", "promql": "cpu_new", "cmp": "LTE", "threshold": 80, "unit": "%%", "stepSla": true, "autoStop": true},
+                        {"name": "RAM", "promql": "ram_new", "cmp": "LTE", "threshold": 85, "unit": "%%", "stepSla": true, "autoStop": false}
+                      ]
+                    }
+                  },
+                  "env": {"SHARED_KEY": "from_base", "NEW_BASE": "yes"},
+                  "baseOverrideEnv": true,
+                  "baseOverrideSla": true,
+                  "baseOverrideStop": true,
+                  "mode": "MERGE",
+                  "targetProfileIds": [%d]
+                }
+                """.formatted(p1);
+
+        mvc.perform(post("/api/v1/scripts/" + s.getId() + "/load/apply-base").with(csrf())
+                        .contentType(org.springframework.http.MediaType.APPLICATION_JSON)
+                        .content(mergePayload))
+                .andExpect(status().isOk());
+
+        LoadForm afterMergeP1 = ru.k6lab.server.load.LoadJson.fromJson(profiles.find(s.getId(), p1).orElseThrow().data());
+        java.util.Map<String, String> envP1 = LoadForm.parseKv(afterMergeP1.getEnvText());
+        // В p1: SHARED_KEY перезаписан, NEW_BASE добавлен, ONLY_P1 сохранён!
+        assertThat(envP1).containsEntry("SHARED_KEY", "from_base")
+                .containsEntry("NEW_BASE", "yes")
+                .containsEntry("ONLY_P1", "keep_me");
+        assertThat(afterMergeP1.getOps().get(0).getSlaPercentile()).isEqualTo(99);
+        assertThat(afterMergeP1.getOps().get(0).getSlaThresholdMs()).isEqualTo(350.0);
+        // В p1 PromQL: CPU обновлён до 80, KafkaLag сохранён, RAM добавлен!
+        assertThat(afterMergeP1.getStop().getCustomChecks()).extracting(LoadForm.CustomCheckForm::getName)
+                .containsExactly("CPU", "KafkaLag", "RAM");
+        assertThat(afterMergeP1.getStop().getCustomChecks().get(0).getThreshold()).isEqualTo(80.0);
+
+        // А p2 вообще не тронут, т.к. targetProfileIds содержал только p1!
+        LoadForm afterMergeP2 = ru.k6lab.server.load.LoadJson.fromJson(profiles.find(s.getId(), p2).orElseThrow().data());
+        assertThat(LoadForm.parseKv(afterMergeP2.getEnvText()))
+                .containsEntry("SHARED_KEY", "old2")
+                .containsEntry("ONLY_P2", "untouched")
+                .doesNotContainKey("NEW_BASE");
+
+        // 2. Теперь отправляем ВО ВСЕ профили (targetProfileIds = null) в режиме REPLACE («заменить полностью»)
+        String replacePayload = mergePayload
+                .replace("\"mode\": \"MERGE\"", "\"mode\": \"REPLACE\"")
+                .replace("\"targetProfileIds\": [" + p1 + "]", "\"targetProfileIds\": null");
+
+        mvc.perform(post("/api/v1/scripts/" + s.getId() + "/load/apply-base").with(csrf())
+                        .contentType(org.springframework.http.MediaType.APPLICATION_JSON)
+                        .content(replacePayload))
+                .andExpect(status().isOk());
+
+        for (long pid : java.util.List.of(p1, p2)) {
+            LoadForm replaced = ru.k6lab.server.load.LoadJson.fromJson(profiles.find(s.getId(), pid).orElseThrow().data());
+            // Лишние ключи ONLY_P1 / ONLY_P2 удалены, остались ровно переменные базы
+            assertThat(LoadForm.parseKv(replaced.getEnvText()))
+                    .containsOnlyKeys("SHARED_KEY", "NEW_BASE");
+            // Лишнее правило KafkaLag удалено, остались ровно CPU и RAM
+            assertThat(replaced.getStop().getCustomChecks()).extracting(LoadForm.CustomCheckForm::getName)
+                    .containsExactly("CPU", "RAM");
+        }
+
+        // 3. Проверяем:
+        //    а) SLA операции other, которая в базе ВЫКЛЮЧЕНА (enabled=false), но включена в профиле p1, передаётся в режиме MERGE;
+        //    б) очистка всех customChecks ([]) и отправка REPLACE только в p1 обнуляет метрики p1 (включая прошлый прогон p1!),
+        //       но НЕ затрагивает p2 и не подтягивает чужие customChecks из базы в профиль без метрик.
+        LoadForm p1WithOther = ru.k6lab.server.load.LoadJson.fromJson(profiles.find(s.getId(), p1).orElseThrow().data());
+        LoadForm.OpForm oOther = new LoadForm.OpForm();
+        oOther.setName("other");
+        oOther.setExecFn("other");
+        oOther.setEnabled(true);
+        oOther.setExecutor("constant-arrival-rate");
+        oOther.setScenarioJson(sc);
+        oOther.setSlaPercentile(90);
+        oOther.setSlaThresholdMs(1200.0);
+        oOther.setMaxErrorPct(3.0);
+        p1WithOther.getOps().add(oOther);
+        profiles.save(s.getId(), "Prof-1", "Regress", ru.k6lab.server.load.LoadJson.toJson(p1WithOther), "admin");
+
+        ru.k6lab.server.generator.Generator g = new ru.k6lab.server.generator.Generator();
+        g.setName("gen-lp-" + UUID.randomUUID().toString().substring(0, 8));
+        g.setHost("127.0.0.1");
+        g.setInstallDir("/opt/k6-agent");
+        g.setServerUrl("ws://127.0.0.1:1/agent/ws");
+        g.setStatus(ru.k6lab.server.generator.Generator.Status.INSTALLING);
+        g = generators.save(g);
+
+        var runP1 = runService.create(new ru.k6lab.server.run.RunService.CreateRequest(
+                s.getId(),
+                java.util.List.of(new ru.k6lab.server.run.RunService.GeneratorSel(g.getId(), 1)),
+                ru.k6lab.server.run.Run.FailurePolicy.CONTINUE,
+                60,
+                java.util.List.of(),
+                new ru.k6lab.server.run.RunService.Overrides(null, null, null, null, p1, "Prof-1")));
+        assertThat(stepResults.getEffectiveCustomChecks(runP1, runService.snapshot(runP1)))
+                .extracting(ru.k6lab.core.analysis.StepAnalysis.CustomCheck::name)
+                .containsExactly("CPU", "RAM");
+
+        // Передаём SLA для выключенной в базе операции other в p1 (MERGE)
+        String disabledOpSlaPayload = """
+                {
+                  "form": {
+                    "generatorCount": 2,
+                    "ops": [
+                      {
+                        "name": "work", "execFn": "work", "enabled": true, "executor": "constant-arrival-rate",
+                        "scenario": {"rate": 10, "timeUnit": "1s", "duration": "2m", "preAllocatedVUs": 2, "maxVUs": 10},
+                        "slaPercentile": 99, "slaThresholdMs": 350, "maxErrorPct": 0.5, "failureSource": "HTTP"
+                      },
+                      {
+                        "name": "other", "execFn": "other", "enabled": false, "executor": "constant-arrival-rate",
+                        "scenario": {"rate": 5, "timeUnit": "1s", "duration": "2m", "preAllocatedVUs": 2, "maxVUs": 10},
+                        "slaPercentile": 95, "slaThresholdMs": 180, "maxErrorPct": 0.2, "failureSource": "CHECKS"
+                      }
+                    ],
+                    "stop": {"consecutive": 4, "windowSec": 60, "minRatePct": 90, "maxDroppedPct": 1, "slaMultiplier": 1.5, "customChecks": []}
+                  },
+                  "env": {"SHARED_KEY": "from_base"},
+                  "baseOverrideSla": true,
+                  "baseOverrideStop": true,
+                  "mode": "REPLACE",
+                  "targetProfileIds": [%d]
+                }
+                """.formatted(p1);
+
+        mvc.perform(post("/api/v1/scripts/" + s.getId() + "/load/apply-base").with(csrf())
+                        .contentType(org.springframework.http.MediaType.APPLICATION_JSON)
+                        .content(disabledOpSlaPayload))
+                .andExpect(status().isOk());
+
+        LoadForm afterClearP1 = ru.k6lab.server.load.LoadJson.fromJson(profiles.find(s.getId(), p1).orElseThrow().data());
+        assertThat(afterClearP1.getStop().getCustomChecks()).isEmpty();
+        var otherInP1 = afterClearP1.getOps().stream().filter(op -> "other".equals(op.getName())).findFirst().orElseThrow();
+        assertThat(otherInP1.getSlaThresholdMs()).isEqualTo(180.0);
+        assertThat(otherInP1.getMaxErrorPct()).isEqualTo(0.2);
+
+        // В уже прошедшем прогоне runP1 теперь тоже 0 кастомных метрик (без накопительного хвоста из snapshot!), а p2 сохранил свои CPU и RAM!
+        assertThat(stepResults.getEffectiveCustomChecks(runP1, runService.snapshot(runP1))).isEmpty();
+        LoadForm untouchedP2 = ru.k6lab.server.load.LoadJson.fromJson(profiles.find(s.getId(), p2).orElseThrow().data());
+        assertThat(untouchedP2.getStop().getCustomChecks()).extracting(LoadForm.CustomCheckForm::getName)
+                .containsExactly("CPU", "RAM");
+
+        // И в режиме MERGE выключенная в базе операция other тоже передаёт обновлённый SLA (220 мс) в p1!
+        String mergeDisabledSla = disabledOpSlaPayload
+                .replace("\"slaThresholdMs\": 180", "\"slaThresholdMs\": 220")
+                .replace("\"baseOverrideStop\": true", "\"baseOverrideStop\": false")
+                .replace("\"mode\": \"REPLACE\"", "\"mode\": \"MERGE\"");
+        mvc.perform(post("/api/v1/scripts/" + s.getId() + "/load/apply-base").with(csrf())
+                        .contentType(org.springframework.http.MediaType.APPLICATION_JSON)
+                        .content(mergeDisabledSla))
+                .andExpect(status().isOk());
+        LoadForm afterMergeDisabled = ru.k6lab.server.load.LoadJson.fromJson(profiles.find(s.getId(), p1).orElseThrow().data());
+        assertThat(afterMergeDisabled.getOps().stream().filter(op -> "other".equals(op.getName())).findFirst().orElseThrow().getSlaThresholdMs())
+                .isEqualTo(220.0);
     }
 
     private static String extractCsrf(String html) {

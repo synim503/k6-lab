@@ -60,7 +60,11 @@ public class ScheduleApiController {
                                      Integer generatorCount, boolean valid, int opsCount) {
     }
 
+    private record CachedBaseMeta(long scriptUpdatedMs, long versionId, boolean baseOk, int baseDurSec) {
+    }
+
     private final ConcurrentHashMap<Long, CachedProfileMeta> profileMetaCache = new ConcurrentHashMap<>();
+    private final ConcurrentHashMap<Long, CachedBaseMeta> baseMetaCache = new ConcurrentHashMap<>();
 
     public ScheduleApiController(ScheduledRunService schedule, ScheduleTimelineService timeline,
                                  ScheduleImportService scheduleImport, ProfileImportService profileImport,
@@ -370,15 +374,21 @@ public class ScheduleApiController {
     private Map<String, Object> toScriptScheduleDto(Script s) {
         long sid = s.getId();
         long versionId = scripts.latest(sid).map(ScriptVersion::getId).orElse(0L);
+        long scriptUpdMs = s.getUpdatedAt() != null ? s.getUpdatedAt().toEpochMilli() : 0L;
         int defaultGens = Math.max(1, s.getGeneratorCount());
-        boolean baseOk = false;
-        int baseDurSec = 0;
-        try {
-            RunPlan bp = planner.plan(sid, defaultGens);
-            baseOk = bp.ok();
-            baseDurSec = bp.totalSec() > 0 ? bp.totalSec() : 0;
-        } catch (RuntimeException ignored) {
-        }
+        CachedBaseMeta baseMeta = baseMetaCache.compute(sid, (k, prev) -> {
+            if (prev != null && prev.scriptUpdatedMs() == scriptUpdMs && prev.versionId() == versionId) {
+                return prev;
+            }
+            try {
+                RunPlan bp = planner.plan(sid, defaultGens);
+                return new CachedBaseMeta(scriptUpdMs, versionId, bp.ok(), bp.totalSec() > 0 ? bp.totalSec() : 0);
+            } catch (RuntimeException e) {
+                return new CachedBaseMeta(scriptUpdMs, versionId, false, 0);
+            }
+        });
+        boolean baseOk = baseMeta.baseOk();
+        int baseDurSec = baseMeta.baseDurSec();
 
         List<Map<String, Object>> profDtos = profiles.list(sid).stream().map(p -> {
             long updMs = p.updatedAt() != null ? p.updatedAt().toEpochMilli() : 0L;

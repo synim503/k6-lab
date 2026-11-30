@@ -88,7 +88,8 @@ public class LoadApiController {
 
     public record SaveLoadPayload(LoadForm form, Map<String, String> env, String baseWarmupDuration,
                                   Boolean baseOverrideEnv, Boolean baseOverrideStop, Boolean baseOverrideSla,
-                                  Boolean baseOverrideWarmup, Boolean baseOverrideData, Boolean baseOverrideGenerators) {
+                                  Boolean baseOverrideWarmup, Boolean baseOverrideData, Boolean baseOverrideGenerators,
+                                  String mode, List<Long> targetProfileIds) {
     }
 
     public record SaveProfilePayload(String profileName, String folder, Long profileId, LoadForm form, Map<String, String> env,
@@ -146,26 +147,50 @@ public class LoadApiController {
     @PostMapping("/apply-base")
     public Map<String, Object> applyBase(@PathVariable Long id, @RequestBody SaveLoadPayload req, Principal user) {
         LoadForm f = prepareForm(req.form(), req.env(), req.baseWarmupDuration());
-        f.setBaseOverrideEnv(Boolean.TRUE.equals(req.baseOverrideEnv()));
-        f.setBaseOverrideStop(Boolean.TRUE.equals(req.baseOverrideStop()));
-        f.setBaseOverrideSla(Boolean.TRUE.equals(req.baseOverrideSla()));
-        f.setBaseOverrideWarmup(Boolean.TRUE.equals(req.baseOverrideWarmup()));
-        f.setBaseOverrideData(Boolean.TRUE.equals(req.baseOverrideData()));
-        f.setBaseOverrideGenerators(Boolean.TRUE.equals(req.baseOverrideGenerators()));
-        boolean any = f.isBaseOverrideEnv() || f.isBaseOverrideStop() || f.isBaseOverrideSla()
-                || f.isBaseOverrideWarmup() || f.isBaseOverrideData() || f.isBaseOverrideGenerators();
-        if (!any) {
-            throw new IllegalArgumentException("Выберите хотя бы один раздел для отправки в остальные профили");
+        boolean envFlag = Boolean.TRUE.equals(req.baseOverrideEnv());
+        boolean stopFlag = Boolean.TRUE.equals(req.baseOverrideStop());
+        boolean slaFlag = Boolean.TRUE.equals(req.baseOverrideSla());
+        boolean warmupFlag = Boolean.TRUE.equals(req.baseOverrideWarmup());
+        boolean dataFlag = Boolean.TRUE.equals(req.baseOverrideData());
+        boolean gensFlag = Boolean.TRUE.equals(req.baseOverrideGenerators());
+
+        f.setBaseOverrideEnv(envFlag);
+        f.setBaseOverrideStop(stopFlag);
+        f.setBaseOverrideSla(slaFlag);
+        f.setBaseOverrideWarmup(warmupFlag);
+        f.setBaseOverrideData(dataFlag);
+        f.setBaseOverrideGenerators(gensFlag);
+
+        LoadService.SyncMode syncMode = "REPLACE".equalsIgnoreCase(req.mode() == null ? "" : req.mode().strip())
+                ? LoadService.SyncMode.REPLACE
+                : LoadService.SyncMode.MERGE;
+        LoadService.BaseSyncOptions syncOpts = new LoadService.BaseSyncOptions(
+                envFlag,
+                stopFlag,
+                slaFlag,
+                warmupFlag,
+                dataFlag,
+                gensFlag,
+                syncMode,
+                req.targetProfileIds()
+        );
+        if (!syncOpts.hasAnySection()) {
+            throw new IllegalArgumentException("Выберите хотя бы один раздел для отправки в профили");
         }
         f.setBaseConfigSubmitted(true);
         f.setBaseProfileActive(false);
         load.save(id, f);
-        int updated = load.syncBaseToAllProfiles(id, user != null ? user.getName() : "system");
+        int totalProfiles = profiles.list(id).size();
+        int updated = load.syncBaseToProfiles(id, f, syncOpts, user != null ? user.getName() : "system");
         Script s = scripts.get(id);
         Map<String, Object> state = buildLoadState(s, load.toForm(id), s.getGeneratorCount(), null, null);
         state.put("ok", true);
+        String modeTitle = syncMode == LoadService.SyncMode.REPLACE ? "замена полностью" : "добавление с перезаписью";
+        String targetTitle = req.targetProfileIds() == null
+                ? "во все профили (" + updated + ")"
+                : "в выбранные профили (" + updated + " из " + totalProfiles + ")";
         state.put("message", updated > 0
-                ? "Выбранные параметры отправлены в профили (" + updated + ")"
+                ? "Параметры отправлены " + targetTitle + " · " + modeTitle
                 : "Базовая нагрузка сохранена");
         return state;
     }

@@ -40,7 +40,6 @@ import {
   Save,
   Search,
   Settings,
-  Sparkles,
   Trash2,
   Upload,
   Variable,
@@ -59,135 +58,6 @@ const BUILTIN_VARS = new Set([
 ]);
 
 const VAR_RE = /\$\{([A-Za-z_][A-Za-z0-9_]*)(?::[^}]*)?}|\$([A-Za-z_][A-Za-z0-9_]*)|\[\[([A-Za-z_][A-Za-z0-9_]*)(?::\w+)?]]/g;
-
-const CHART_PRESETS = [
-  {
-    group: 'k6 (нагрузка)',
-    items: [
-      {
-        name: 'HTTP RPS по статусам',
-        unit: 'оп/с',
-        queries: [
-          {
-            promql: 'sum by (status) (rate(k6_http_reqs_total{test_run_id="{run_id}"}[{range}]))',
-            legend: 'HTTP {{status}}',
-          },
-        ],
-      },
-      {
-        name: 'Время ответа HTTP (p50 / p95 / p99)',
-        unit: 'мс',
-        queries: [
-          {
-            promql:
-              'histogram_quantile(0.50, sum by (le) (rate(k6_http_req_duration_seconds_bucket{test_run_id="{run_id}"}[{range}]))) * 1000',
-            legend: 'p50',
-          },
-          {
-            promql:
-              'histogram_quantile(0.95, sum by (le) (rate(k6_http_req_duration_seconds_bucket{test_run_id="{run_id}"}[{range}]))) * 1000',
-            legend: 'p95',
-          },
-          {
-            promql:
-              'histogram_quantile(0.99, sum by (le) (rate(k6_http_req_duration_seconds_bucket{test_run_id="{run_id}"}[{range}]))) * 1000',
-            legend: 'p99',
-          },
-        ],
-      },
-      {
-        name: 'Активные виртуальные пользователи (VUs)',
-        unit: 'шт',
-        queries: [{ promql: 'sum(k6_vus{test_run_id="{run_id}"})', legend: 'VUs' }],
-      },
-      {
-        name: 'Сетевой трафик k6 (генераторы)',
-        unit: 'Б/с',
-        queries: [
-          { promql: 'sum(rate(k6_data_sent_total{test_run_id="{run_id}"}[{range}]))', legend: 'Отправлено' },
-          { promql: 'sum(rate(k6_data_received_total{test_run_id="{run_id}"}[{range}]))', legend: 'Получено' },
-        ],
-      },
-    ],
-  },
-  {
-    group: 'Серверы (Node Exporter)',
-    items: [
-      {
-        name: 'Утилизация CPU серверов',
-        unit: '%',
-        queries: [
-          {
-            promql: '100 - (avg by (instance) (rate(node_cpu_seconds_total{mode="idle"}[{range}])) * 100)',
-            legend: '{{instance}}',
-          },
-        ],
-      },
-      {
-        name: 'Использование RAM (%)',
-        unit: '%',
-        queries: [
-          {
-            promql: '(1 - (node_memory_MemAvailable_bytes / node_memory_MemTotal_bytes)) * 100',
-            legend: '{{instance}}',
-          },
-        ],
-      },
-      {
-        name: 'Доступная память (RAM)',
-        unit: 'Б',
-        queries: [{ promql: 'node_memory_MemAvailable_bytes', legend: '{{instance}}' }],
-      },
-      {
-        name: 'Load Average (1m / 5m)',
-        unit: '',
-        queries: [
-          { promql: 'node_load1', legend: '1m {{instance}}' },
-          { promql: 'node_load5', legend: '5m {{instance}}' },
-        ],
-      },
-      {
-        name: 'Сеть серверов (вх. / исх.)',
-        unit: 'Б/с',
-        queries: [
-          {
-            promql: 'sum by (instance) (rate(node_network_receive_bytes_total{device!="lo"}[{range}]))',
-            legend: 'RX {{instance}}',
-          },
-          {
-            promql: 'sum by (instance) (rate(node_network_transmit_bytes_total{device!="lo"}[{range}]))',
-            legend: 'TX {{instance}}',
-          },
-        ],
-      },
-    ],
-  },
-  {
-    group: 'Приложения (JVM / Go)',
-    items: [
-      {
-        name: 'JVM Heap (используется / максимум)',
-        unit: 'Б',
-        queries: [
-          { promql: 'sum by (instance) (jvm_memory_used_bytes{area="heap"})', legend: 'Used {{instance}}' },
-          { promql: 'sum by (instance) (jvm_memory_max_bytes{area="heap"})', legend: 'Max {{instance}}' },
-        ],
-      },
-      {
-        name: 'JVM GC Pause',
-        unit: 'с',
-        queries: [
-          { promql: 'sum by (instance) (rate(jvm_gc_pause_seconds_sum[{range}]))', legend: '{{instance}}' },
-        ],
-      },
-      {
-        name: 'Go Goroutines',
-        unit: 'шт',
-        queries: [{ promql: 'go_goroutines', legend: '{{instance}}' }],
-      },
-    ],
-  },
-];
 
 function extractVarRefs(texts: string[]): string[] {
   const found = new Set<string>();
@@ -796,7 +666,7 @@ export function ChartsStudioPage() {
               onClick={async () => {
                 const ok = await confirm({
                   title: 'Удалить ВСЕ свои графики этого скрипта?',
-                  message: 'Все шаблоны графиков этого скрипта будут удалены безвозвратно.',
+                  message: 'Все графики отчёта этого скрипта будут удалены безвозвратно.',
                 });
                 if (!ok) return;
                 const res = await apiFetch(`/api/v1/scripts/${id}/charts/delete-all`, { method: 'POST' });
@@ -1054,23 +924,9 @@ export function ChartsStudioPage() {
               <div className="p-6 text-center space-y-3">
                 <div className="text-xs font-semibold text-slate-700">Своих графиков отчёта пока нет</div>
                 <p className="text-[11px] text-slate-500">
-                  Выберите готовый шаблон метрики (CPU, RAM, JVM, RPS), импортируйте дашборд Grafana или скопируйте графики из другого скрипта.
+                  Создайте график вручную в конструкторе справа, импортируйте дашборд Grafana или скопируйте графики из другого скрипта.
                 </p>
                 <div className="flex flex-wrap justify-center gap-1.5">
-                  <Button
-                    variant="outline"
-                    size="xs"
-                    onClick={() => {
-                      const cpuPreset = CHART_PRESETS[1].items[0];
-                      setSelectedId(null);
-                      setName(cpuPreset.name);
-                      setUnit(cpuPreset.unit);
-                      setQueries(cpuPreset.queries.map((q) => ({ ...q })));
-                    }}
-                  >
-                    <Sparkles className="h-3.5 w-3.5 text-indigo-600" />
-                    Шаблон CPU серверов
-                  </Button>
                   <Button variant="outline" size="xs" onClick={() => setGrafanaOpen(true)}>
                     Импорт Grafana
                   </Button>
@@ -1091,32 +947,6 @@ export function ChartsStudioPage() {
             </div>
 
             <div className="flex flex-wrap items-center gap-1.5">
-              {/* Выпадающий список 12 готовых шаблонов графиков */}
-              <Select
-                value=""
-                onChange={(e) => {
-                  const [gIdx, iIdx] = e.target.value.split(':').map(Number);
-                  const preset = CHART_PRESETS[gIdx]?.items?.[iIdx];
-                  if (!preset) return;
-                  setName(preset.name);
-                  setUnit(preset.unit);
-                  setQueries(preset.queries.map((q) => ({ ...q })));
-                  toast.info(`Подставлен шаблон «${preset.name}»`);
-                }}
-                className="h-7 text-xs w-52"
-              >
-                <option value="">⚡ Шаблон графика (12)…</option>
-                {CHART_PRESETS.map((grp, gIdx) => (
-                  <optgroup key={grp.group} label={grp.group}>
-                    {grp.items.map((it, iIdx) => (
-                      <option key={it.name} value={`${gIdx}:${iIdx}`}>
-                        {it.name}
-                      </option>
-                    ))}
-                  </optgroup>
-                ))}
-              </Select>
-
               {isDirty && (
                 <Button
                   variant="outline"
@@ -1929,7 +1759,7 @@ export function ChartsStudioPage() {
                       onClick={() => {
                         loadIntoEditor({ ...t, id: null }, false);
                         setCopyOpen(false);
-                        toast.info(`Шаблон «${t.name}» открыт в конструкторе как черновик`);
+                        toast.info(`График «${t.name}» открыт в конструкторе как черновик`);
                       }}
                     >
                       В конструктор

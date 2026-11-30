@@ -258,17 +258,10 @@ public class RunService {
         List<RunSnapshot.DataFileInfo> data = (built != null ? built.dataFiles() : load.dataFiles(script.getId())).stream()
                 .map(d -> new RunSnapshot.DataFileInfo(d.getPath(), d.getMode().name(), d.isHasHeader(), d.isConsumed())).toList();
         Map<String, Object> rawStop = new LinkedHashMap<>();
-        if (script.getStopCriteria() != null) {
-            rawStop.putAll(script.getStopCriteria());
-        }
         if (built != null && built.stop() != null) {
             rawStop.putAll(built.stop());
-            // Если в профиле нет customChecks, но они настроены в базовом скрипте — всегда наследуем их!
-            Object profCustom = built.stop().get("customChecks");
-            boolean emptyProfCustom = !(profCustom instanceof List<?> l) || l.isEmpty();
-            if (emptyProfCustom && script.getStopCriteria() != null && script.getStopCriteria().containsKey("customChecks")) {
-                rawStop.put("customChecks", script.getStopCriteria().get("customChecks"));
-            }
+        } else if (script.getStopCriteria() != null) {
+            rawStop.putAll(script.getStopCriteria());
         }
         return new RunSnapshot(
                 new RunSnapshot.ScriptInfo(script.getId(), script.getName(), v.getId(), v.getNumber(), v.getSha256(), v.getEntrypoint(),
@@ -446,6 +439,24 @@ public class RunService {
 
     public List<RunGenerator> generatorsOf(Long runId) {
         return runGenerators.findByRunIdOrderBySeqIndexAsc(runId);
+    }
+
+    /** Пакетная загрузка генераторов для набора запусков одним SQL-запросом (без N+1 на таймлайне). */
+    public Map<Long, List<RunGenerator>> generatorsByRunIds(java.util.Collection<Long> runIds) {
+        if (runIds == null || runIds.isEmpty()) {
+            return Map.of();
+        }
+        Map<Long, List<RunGenerator>> out = new java.util.HashMap<>();
+        for (RunGenerator rg : runGenerators.findByRunIdIn(runIds)) {
+            out.computeIfAbsent(rg.getRunId(), k -> new ArrayList<>()).add(rg);
+        }
+        out.values().forEach(list -> list.sort(java.util.Comparator.comparingInt(RunGenerator::getSeqIndex)));
+        return out;
+    }
+
+    /** Завершившиеся запуски начиная с указанного момента (с ограничением сверху). */
+    public List<Run> finishedSince(Instant cutoff, int limit) {
+        return runs.findFinishedSince(cutoff, PageRequest.of(0, Math.max(1, Math.min(500, limit))));
     }
 
     public List<RunStep> stepsOf(Long runId) {

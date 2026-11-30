@@ -7,11 +7,16 @@ import jakarta.annotation.PreDestroy;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 import org.slf4j.MDC;
+import org.springframework.beans.factory.annotation.Autowired;
 import org.springframework.context.event.EventListener;
 import org.springframework.jdbc.core.JdbcTemplate;
 import org.springframework.stereotype.Service;
 import ru.k6lab.core.analysis.StepAnalysis;
 import ru.k6lab.core.prom.PromQueries;
+import ru.k6lab.server.load.LoadCriteria;
+import ru.k6lab.server.load.LoadForm;
+import ru.k6lab.server.load.LoadJson;
+import ru.k6lab.server.load.LoadProfileStore;
 import ru.k6lab.server.metrics.MetricNamesService;
 import ru.k6lab.server.metrics.PrometheusClient;
 import ru.k6lab.server.run.Run;
@@ -20,7 +25,6 @@ import ru.k6lab.server.run.RunOrchestrator;
 import ru.k6lab.server.run.RunService;
 import ru.k6lab.server.run.RunSnapshot;
 import ru.k6lab.server.run.RunStep;
-import ru.k6lab.server.load.LoadCriteria;
 import ru.k6lab.server.settings.SettingsService;
 
 import java.io.IOException;
@@ -72,6 +76,7 @@ public class StepResultService {
     private final ChartVariableStore chartVariables;
     private final ChartTemplateStore chartTemplates;
     private final ru.k6lab.server.script.ScriptService scripts;
+    private final LoadProfileStore profiles;
     private final JdbcTemplate jdbc;
     private final ObjectMapper mapper;
     private final java.util.concurrent.ScheduledExecutorService worker = Executors.newScheduledThreadPool(2, r -> {
@@ -84,6 +89,14 @@ public class StepResultService {
                              ChartVariableStore chartVariables, ChartTemplateStore chartTemplates,
                              ru.k6lab.server.script.ScriptService scripts,
                              JdbcTemplate jdbc, ObjectMapper mapper) {
+        this(runService, prom, settings, names, chartVariables, chartTemplates, scripts, null, jdbc, mapper);
+    }
+
+    @Autowired
+    public StepResultService(RunService runService, PrometheusClient prom, SettingsService settings, MetricNamesService names,
+                             ChartVariableStore chartVariables, ChartTemplateStore chartTemplates,
+                             ru.k6lab.server.script.ScriptService scripts, LoadProfileStore profiles,
+                             JdbcTemplate jdbc, ObjectMapper mapper) {
         this.runService = runService;
         this.prom = prom;
         this.settings = settings;
@@ -91,6 +104,7 @@ public class StepResultService {
         this.chartVariables = chartVariables;
         this.chartTemplates = chartTemplates;
         this.scripts = scripts;
+        this.profiles = profiles;
         this.jdbc = jdbc;
         this.mapper = mapper;
     }
@@ -174,8 +188,45 @@ public class StepResultService {
             if (d.prometheusOk() && !needsCustomChecksRecompute(d, expected, vars)) {
                 return d;
             }
+            ResultData rebuilt = build(run, snap);
+            if (!rebuilt.prometheusOk() && d.prometheusOk()) {
+                // Если Prometheus временно недоступен, не затираем ранее сохранённые метрики ступеней k6:
+                // при удалении всех кастомных правил очищаем их локально в сохранённом результате.
+                if (expected.isEmpty()) {
+                    ResultData stripped = stripCustomChecksFromResult(d);
+                    saveResultData(runId, stripped);
+                    return stripped;
+                }
+                return d;
+            }
+            saveResultData(runId, rebuilt);
+            return rebuilt;
         }
         return compute(runId);
+    }
+
+    private static ResultData stripCustomChecksFromResult(ResultData d) {
+        if (d.steps() == null || d.steps().isEmpty()) {
+            return d;
+        }
+        List<ResultData.StepRow> cleaned = d.steps().stream()
+                .map(s -> new ResultData.StepRow(
+                        s.stepNo(), s.label(), s.levelPct(), s.status(),
+                        s.holdStart(), s.holdEnd(), s.windowStart(), s.windowEnd(),
+                        s.reliable(), s.genCpuMax(), s.genOverloaded(),
+                        s.reasons(), s.ops(), List.of()))
+                .toList();
+        return new ResultData(cleaned, d.prometheusOk(), d.error(), d.computedAt(), d.generators());
+    }
+
+    private void saveResultData(long runId, ResultData data) {
+        previewCache.remove(runId);
+        try {
+            jdbc.update("insert into run_result (run_id, data, computed_at) values (?, ?::jsonb, now()) "
+                    + "on conflict (run_id) do update set data = excluded.data, computed_at = now()", runId, mapper.writeValueAsString(data));
+        } catch (JsonProcessingException e) {
+            throw new IllegalStateException(e);
+        }
     }
 
     private static boolean needsCustomChecksRecompute(ResultData d, List<StepAnalysis.CustomCheck> expected, Map<String, String> vars) {
@@ -208,29 +259,73 @@ public class StepResultService {
     }
 
     /**
-     * Извлекает кастомные правила проверки метрик: объединяет правила из снимка запуска (snap.stopCriteria)
-     * и текущей конфигурации скрипта (новые или обновлённые по имени правила из скрипта сразу подхватываются в отчёте).
+     * Извлекает актуальные кастомные правила проверки метрик Prometheus без накопительного объединения со старым снимком:
+     * 1) если прогон запускался по профилю нагрузки и этот профиль существует — берём актуальный список правил этого профиля
+     *    (включая пустой список, если все правила удалены);
+     * 2) иначе если существует скрипт — берём актуальный список правил базовой нагрузки скрипта (включая пустой список);
+     * 3) только если скрипт недоступен (удалён или unit-тест без БД) — используем снимок прогона.
      */
     public List<StepAnalysis.CustomCheck> getEffectiveCustomChecks(Run run, RunSnapshot snap) {
-        Map<String, StepAnalysis.CustomCheck> merged = new java.util.LinkedHashMap<>();
-        if (snap != null && snap.stopCriteria() != null) {
-            for (StepAnalysis.CustomCheck cc : LoadCriteria.customChecks(snap.stopCriteria())) {
-                merged.put(cc.name(), cc);
-            }
-        }
-        if (run != null && run.getScriptId() != null && scripts != null) {
-            try {
-                ru.k6lab.server.script.Script s = scripts.get(run.getScriptId());
-                if (s != null && s.getStopCriteria() != null) {
-                    for (StepAnalysis.CustomCheck cc : LoadCriteria.customChecks(s.getStopCriteria())) {
-                        merged.put(cc.name(), cc);
+        if (run != null && run.getScriptId() != null) {
+            long scriptId = run.getScriptId();
+            if (profiles != null) {
+                Optional<LoadProfileStore.Profile> profOpt = findRunProfile(scriptId, run);
+                if (profOpt.isPresent()) {
+                    try {
+                        LoadForm pf = LoadJson.fromJson(profOpt.get().data());
+                        return pf.getStop() == null ? List.of() : LoadCriteria.customChecks(pf.getStop().toMap());
+                    } catch (RuntimeException e) {
+                        log.debug("Не удалось прочитать кастомные проверки профиля {} скрипта {}: {}",
+                                profOpt.get().id(), scriptId, e.toString());
                     }
                 }
-            } catch (RuntimeException e) {
-                log.debug("Не удалось загрузить кастомные проверки скрипта {}: {}", run.getScriptId(), e.toString());
+            }
+            if (scripts != null) {
+                try {
+                    ru.k6lab.server.script.Script s = scripts.get(scriptId);
+                    if (s != null) {
+                        return s.getStopCriteria() == null ? List.of() : LoadCriteria.customChecks(s.getStopCriteria());
+                    }
+                } catch (RuntimeException e) {
+                    log.debug("Не удалось загрузить кастомные проверки скрипта {}: {}", scriptId, e.toString());
+                }
             }
         }
-        return List.copyOf(merged.values());
+        if (snap != null && snap.stopCriteria() != null) {
+            return LoadCriteria.customChecks(snap.stopCriteria());
+        }
+        return List.of();
+    }
+
+    private Optional<LoadProfileStore.Profile> findRunProfile(long scriptId, Run run) {
+        Map<String, Object> req = run.getRequest();
+        if (req == null || req.isEmpty()) {
+            return Optional.empty();
+        }
+        Object rawId = req.get("loadProfileId");
+        Long pid = null;
+        if (rawId instanceof Number n) {
+            pid = n.longValue();
+        } else if (rawId instanceof String s && !s.isBlank()) {
+            try {
+                pid = Long.parseLong(s.strip());
+            } catch (NumberFormatException ignored) {
+            }
+        }
+        if (pid != null) {
+            Optional<LoadProfileStore.Profile> byId = profiles.find(scriptId, pid);
+            if (byId.isPresent()) {
+                return byId;
+            }
+        }
+        Object rawName = req.get("loadProfileName");
+        if (rawName instanceof String pname && !pname.isBlank()) {
+            String trimmed = pname.strip();
+            return profiles.list(scriptId).stream()
+                    .filter(p -> trimmed.equals(p.name()))
+                    .findFirst();
+        }
+        return Optional.empty();
     }
 
     /** Переменные для подстановки в PromQL кастомных метрик: переменные графиков скрипта, локальные переменные шаблонов графиков и env запуска. */
@@ -282,16 +377,10 @@ public class StepResultService {
 
     /** Пересчёт итогов (кнопка «Пересчитать» и автоматически после завершения). */
     public ResultData compute(long runId) {
-        previewCache.remove(runId);
         Run run = runService.get(runId);
         RunSnapshot snap = runService.snapshot(run);
         ResultData data = build(run, snap);
-        try {
-            jdbc.update("insert into run_result (run_id, data, computed_at) values (?, ?::jsonb, now()) "
-                    + "on conflict (run_id) do update set data = excluded.data, computed_at = now()", runId, mapper.writeValueAsString(data));
-        } catch (JsonProcessingException e) {
-            throw new IllegalStateException(e);
-        }
+        saveResultData(runId, data);
         return data;
     }
 

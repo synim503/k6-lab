@@ -90,7 +90,7 @@ public class RunHistoryService {
             return withLatestCustomChecks(run, rebuild(run));
         }
         if (run.getPlannedStartAt() == null || !settings.prometheus().configured()) {
-            return memory;
+            return withLatestCustomChecks(run, memory);
         }
         long first = tsOf(memory.get(0));
         long gapMs = first - run.getPlannedStartAt().toEpochMilli();
@@ -116,19 +116,30 @@ public class RunHistoryService {
         if (points == null || points.isEmpty()) {
             return List.of();
         }
-        SettingsService.Prometheus p = settings.prometheus();
-        if (!p.configured()) {
-            return points;
-        }
         try {
             ObjectNode last = (ObjectNode) MAPPER.readTree(points.get(points.size() - 1));
             RunSnapshot snap = runService.snapshot(run);
+            SettingsService.Prometheus p = settings.prometheus();
+            if (!p.configured()) {
+                if (!monitor.hasEffectiveCustomChecks(run, snap) && last.has("customChecks")) {
+                    last.remove("customChecks");
+                    List<String> copy = new ArrayList<>(points);
+                    copy.set(copy.size() - 1, last.toString());
+                    return copy;
+                }
+                return points;
+            }
             Instant start = run.getPlannedStartAt() != null ? run.getPlannedStartAt() : run.getStartedAt();
             Instant end = run.getFinishedAt() != null ? run.getFinishedAt() : Instant.now();
             if (start != null && end != null && end.isAfter(start)) {
                 long stopWin = Math.max(15L, ru.k6lab.server.load.LoadCriteria.stop(snap.stopCriteria()).windowSec());
                 long winSec = Math.max(15L, Math.min(stopWin, end.getEpochSecond() - start.getEpochSecond()));
                 monitor.evaluateAndPutCustomChecks(last, run, snap, end.minusSeconds(winSec), end, winSec, false, p);
+                List<String> copy = new ArrayList<>(points);
+                copy.set(copy.size() - 1, last.toString());
+                return copy;
+            } else if (!monitor.hasEffectiveCustomChecks(run, snap) && last.has("customChecks")) {
+                last.remove("customChecks");
                 List<String> copy = new ArrayList<>(points);
                 copy.set(copy.size() - 1, last.toString());
                 return copy;

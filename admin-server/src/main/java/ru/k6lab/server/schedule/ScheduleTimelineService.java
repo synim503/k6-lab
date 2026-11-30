@@ -75,6 +75,12 @@ public class ScheduleTimelineService {
     private final LoadService load;
     private final ScriptService scripts;
 
+    private record CachedPlanDuration(long expiresAtMs, int sec) {
+    }
+
+    private final java.util.concurrent.ConcurrentHashMap<String, CachedPlanDuration> durationCache =
+            new java.util.concurrent.ConcurrentHashMap<>();
+
     public ScheduleTimelineService(RunService runs, ScheduledRunStore store, GeneratorRepository generators, RunPlanner planner,
                                    LoadService load, ScriptService scripts) {
         this.runs = runs;
@@ -127,18 +133,28 @@ public class ScheduleTimelineService {
 
         List<Map<String, Object>> bars = new ArrayList<>();
         java.util.Set<Long> seenRuns = new java.util.HashSet<>();
-        for (Run r : runs.activeAndQueuedRuns()) {
+        List<Run> activeList = runs.activeAndQueuedRuns();
+        List<Run> finishedList = runs.finishedSince(Instant.ofEpochMilli(historyCutoff), 300);
+
+        List<Long> allRunIds = new ArrayList<>(activeList.size() + finishedList.size());
+        activeList.forEach(r -> allRunIds.add(r.getId()));
+        finishedList.forEach(r -> allRunIds.add(r.getId()));
+        Map<Long, List<RunGenerator>> gensByRun = runs.generatorsByRunIds(allRunIds);
+
+        for (Run r : activeList) {
             seenRuns.add(r.getId());
             long from = (r.getPlannedStartAt() != null ? r.getPlannedStartAt() : r.getStartedAt() != null ? r.getStartedAt() : r.getQueuedAt())
                     .toEpochMilli();
             long span = ConfigDuration.of(r.getK6Config()).totalSec();
-            long to = Math.max(now + 30_000, from + (span + TAIL_SEC) * 1000);
+            long runEnd = Math.max(now + 15_000, from + Math.max(15L, span) * 1000L);
+            long busyTo = Math.max(now + 30_000, from + (span + TAIL_SEC) * 1000L);
             Object pn = r.getRequest() == null ? null : r.getRequest().get("loadProfileName");
             String profile = pn == null ? null : String.valueOf(pn);
-            List<Long> genIds = activeGeneratorIdsOf(r);
+            List<Long> genIds = activeGeneratorIdsOf(r, gensByRun.getOrDefault(r.getId(), List.of()));
             String genNames = genIds.stream().map(gid -> names.getOrDefault(gid, "#" + gid)).collect(Collectors.joining(", "));
             for (Long gid : genIds) {
-                Map<String, Object> b = bar("run", gid, 1, r.getScriptName(), profile, from, to, r.getId(), null);
+                Map<String, Object> b = bar("run", gid, 1, r.getScriptName(), profile, from, runEnd, r.getId(), null);
+                b.put("busyTo", busyTo);
                 b.put("by", r.getCreatedBy());
                 b.put("status", r.getStatus().name());
                 b.put("genCount", genIds.size());
@@ -148,8 +164,8 @@ public class ScheduleTimelineService {
             }
         }
 
-        // Недавние и исторические завершённые запуски (для прокрутки таймлайна назад)
-        for (Run r : runs.search(null, null, 200)) {
+        // Недавние и исторические завершённые запуски (одним пакетным чтением без N+1 запросов)
+        for (Run r : finishedList) {
             if (seenRuns.contains(r.getId()) || r.getFinishedAt() == null) {
                 continue;
             }
@@ -165,7 +181,7 @@ public class ScheduleTimelineService {
             long endMs = Math.max(startMs + 15_000L, finMs);
             Object pn = r.getRequest() == null ? null : r.getRequest().get("loadProfileName");
             String profile = pn == null ? null : String.valueOf(pn);
-            List<Long> genIds = runs.generatorsOf(r.getId()).stream()
+            List<Long> genIds = gensByRun.getOrDefault(r.getId(), List.of()).stream()
                     .map(RunGenerator::getGeneratorId)
                     .filter(java.util.Objects::nonNull)
                     .distinct()
@@ -174,6 +190,7 @@ public class ScheduleTimelineService {
             List<Long> targets = genIds.isEmpty() ? java.util.Collections.singletonList(null) : genIds;
             for (Long gid : targets) {
                 Map<String, Object> b = bar("run", gid, 1, r.getScriptName(), profile, startMs, endMs, r.getId(), null);
+                b.put("busyTo", endMs);
                 b.put("by", r.getCreatedBy());
                 b.put("status", r.getStatus().name());
                 b.put("genCount", Math.max(1, genIds.size()));
@@ -190,7 +207,8 @@ public class ScheduleTimelineService {
             int sec = durations.computeIfAbsent(it.scriptId() + ":" + it.profileId() + ":" + n,
                     k -> durationSec(it.scriptId(), it.profileId(), n));
             long from = it.runAt().toEpochMilli();
-            long to = from + (sec + TAIL_SEC) * 1000L;
+            long runEnd = from + Math.max(15L, sec) * 1000L;
+            long busyTo = from + (sec + TAIL_SEC) * 1000L;
             String intensity = it.intensity().entrySet().stream()
                     .map(e -> e.getKey() + " " + java.math.BigDecimal.valueOf(e.getValue()).stripTrailingZeros().toPlainString() + "%")
                     .collect(Collectors.joining(", "));
@@ -198,7 +216,8 @@ public class ScheduleTimelineService {
                     .collect(Collectors.joining(", "));
             List<Long> targets = it.generatorIds().isEmpty() ? java.util.Collections.singletonList(null) : it.generatorIds();
             for (Long id : targets) {
-                Map<String, Object> b = bar("scheduled", id, id == null ? n : 1, it.scriptName(), it.profileName(), from, to, null, it.id());
+                Map<String, Object> b = bar("scheduled", id, id == null ? n : 1, it.scriptName(), it.profileName(), from, runEnd, null, it.id());
+                b.put("busyTo", busyTo);
                 b.put("by", it.createdBy());
                 b.put("status", it.status().name());
                 b.put("genCount", n);
@@ -229,19 +248,26 @@ public class ScheduleTimelineService {
         }
         List<Snapshot.SlotBar> bars = new ArrayList<>();
         java.util.Set<Long> activeRunIds = new java.util.HashSet<>();
-        for (Run r : runs.activeAndQueuedRuns()) {
+        List<Run> activeList = runs.activeAndQueuedRuns();
+        long cooldownCutoff = now - TAIL_SEC * 1000L;
+        List<Run> cooldownRuns = runs.finishedSince(Instant.ofEpochMilli(cooldownCutoff), 30);
+
+        List<Long> batchIds = new ArrayList<>(activeList.size() + cooldownRuns.size());
+        activeList.forEach(r -> batchIds.add(r.getId()));
+        cooldownRuns.forEach(r -> batchIds.add(r.getId()));
+        Map<Long, List<RunGenerator>> gensByRun = runs.generatorsByRunIds(batchIds);
+
+        for (Run r : activeList) {
             activeRunIds.add(r.getId());
             long from = (r.getPlannedStartAt() != null ? r.getPlannedStartAt() : r.getStartedAt() != null ? r.getStartedAt() : r.getQueuedAt())
                     .toEpochMilli();
             long span = ConfigDuration.of(r.getK6Config()).totalSec();
             long to = Math.max(now + 30_000, from + (span + TAIL_SEC) * 1000L);
-            for (Long gid : activeGeneratorIdsOf(r)) {
+            for (Long gid : activeGeneratorIdsOf(r, gensByRun.getOrDefault(r.getId(), List.of()))) {
                 bars.add(new Snapshot.SlotBar(from, to, gid, null, 1));
             }
         }
-        // недавно завершившиеся запуски держат паузу TAIL_SEC (5 мин) на своих генераторах, чтобы shiftQueue не запускал следующий тест без перерыва
-        long cooldownCutoff = now - TAIL_SEC * 1000L;
-        for (Run r : runs.search(null, null, 20)) {
+        for (Run r : cooldownRuns) {
             if (activeRunIds.contains(r.getId()) || r.getFinishedAt() == null) {
                 continue;
             }
@@ -250,7 +276,7 @@ public class ScheduleTimelineService {
                 continue;
             }
             long to = fin + TAIL_SEC * 1000L;
-            for (RunGenerator rg : runs.generatorsOf(r.getId())) {
+            for (RunGenerator rg : gensByRun.getOrDefault(r.getId(), List.of())) {
                 if (rg.getGeneratorId() != null) {
                     bars.add(new Snapshot.SlotBar(fin, to, rg.getGeneratorId(), null, 1));
                 }
@@ -288,12 +314,14 @@ public class ScheduleTimelineService {
                     Math.max(1, g.getMaxConcurrentRuns())));
         }
         List<Snapshot.SlotBar> bars = new ArrayList<>();
-        for (Run r : runs.activeAndQueuedRuns()) {
+        List<Run> activeList = runs.activeAndQueuedRuns();
+        Map<Long, List<RunGenerator>> gensByRun = runs.generatorsByRunIds(activeList.stream().map(Run::getId).toList());
+        for (Run r : activeList) {
             long from = (r.getPlannedStartAt() != null ? r.getPlannedStartAt() : r.getStartedAt() != null ? r.getStartedAt() : r.getQueuedAt())
                     .toEpochMilli();
             long span = ConfigDuration.of(r.getK6Config()).totalSec();
             long to = Math.max(now + 30_000, from + (span + TAIL_SEC) * 1000L);
-            for (Long gid : activeGeneratorIdsOf(r)) {
+            for (Long gid : activeGeneratorIdsOf(r, gensByRun.getOrDefault(r.getId(), List.of()))) {
                 bars.add(new Snapshot.SlotBar(from, to, gid, null, 1));
             }
         }
@@ -302,8 +330,12 @@ public class ScheduleTimelineService {
 
     /** Идентификаторы генераторов активного запуска: из run_generator, а если они ещё не созданы — из request["generators"]. */
     List<Long> activeGeneratorIdsOf(Run r) {
+        return activeGeneratorIdsOf(r, runs.generatorsOf(r.getId()));
+    }
+
+    private List<Long> activeGeneratorIdsOf(Run r, List<RunGenerator> assigned) {
         List<Long> out = new ArrayList<>();
-        for (RunGenerator rg : runs.generatorsOf(r.getId())) {
+        for (RunGenerator rg : assigned) {
             if (rg.getGeneratorId() != null && !rg.getStatus().isDone()) {
                 out.add(rg.getGeneratorId());
             }
@@ -328,7 +360,9 @@ public class ScheduleTimelineService {
         java.util.Set<Long> activeRunIds = new java.util.HashSet<>();
         runs.activeAndQueuedRuns().forEach(r -> activeRunIds.add(r.getId()));
         long cooldownCutoff = now - TAIL_SEC * 1000L;
-        for (Run r : runs.search(null, null, 20)) {
+        List<Run> cooldownRuns = runs.finishedSince(Instant.ofEpochMilli(cooldownCutoff), 30);
+        Map<Long, List<RunGenerator>> gensByRun = runs.generatorsByRunIds(cooldownRuns.stream().map(Run::getId).toList());
+        for (Run r : cooldownRuns) {
             if (activeRunIds.contains(r.getId()) || r.getFinishedAt() == null) {
                 continue;
             }
@@ -337,7 +371,7 @@ public class ScheduleTimelineService {
                 continue;
             }
             long to = fin + TAIL_SEC * 1000L;
-            for (RunGenerator rg : runs.generatorsOf(r.getId())) {
+            for (RunGenerator rg : gensByRun.getOrDefault(r.getId(), List.of())) {
                 if (rg.getGeneratorId() != null) {
                     snap.bars.add(new Snapshot.SlotBar(fin, to, rg.getGeneratorId(), null, 1));
                 }
@@ -568,14 +602,26 @@ public class ScheduleTimelineService {
     }
 
     private int durationSec(long scriptId, Long profileId, int n) {
+        String key = scriptId + ":" + profileId + ":" + n;
+        long now = System.currentTimeMillis();
+        CachedPlanDuration hit = durationCache.get(key);
+        if (hit != null && hit.expiresAtMs() > now) {
+            return hit.sec();
+        }
+        int computed;
         try {
             LoadService.BuiltLoad built = profileId == null ? null : load.fromProfile(scriptId, profileId);
             RunPlan plan = planner.plan(scriptId, n, built);
             int sec = plan.totalSec();
-            return sec > 0 ? sec : FALLBACK_SEC;
+            computed = sec > 0 ? sec : FALLBACK_SEC;
         } catch (RuntimeException e) {
-            return FALLBACK_SEC;
+            computed = FALLBACK_SEC;
         }
+        if (durationCache.size() > 2000) {
+            durationCache.clear();
+        }
+        durationCache.put(key, new CachedPlanDuration(now + 5_000L, computed));
+        return computed;
     }
 
     private static Map<String, Object> bar(String kind, Long generatorId, int count, String script, String profile, long from, long to,

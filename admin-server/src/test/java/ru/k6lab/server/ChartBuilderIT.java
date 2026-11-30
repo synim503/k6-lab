@@ -554,6 +554,24 @@ class ChartBuilderIT extends AbstractIT {
         mvc.perform(get("/runs/" + run.getId() + "/results"))
                 .andExpect(status().isOk())
                 .andExpect(content().string(containsString("CPU unix")));
+
+        // При переименовании/изменении или полном удалении всех кастомных метрик в скрипте старые метрики
+        // НЕ должны накапливаться из снимка прогона: после очистки в скрипте (0 метрик) в прогоне и отчёте остаётся 0 метрик.
+        LoadForm clearedForm = load.toForm(s.getId());
+        clearedForm.getStop().getCustomChecks().clear();
+        load.save(s.getId(), clearedForm);
+
+        assertThat(stepResults.getEffectiveCustomChecks(runService.get(run.getId()), runService.snapshot(runService.get(run.getId()))))
+                .isEmpty();
+        var clearedRes = stepResults.getOrCompute(run.getId());
+        assertThat(clearedRes.steps()).isNotEmpty();
+        assertThat(clearedRes.steps().get(0).customChecks()).isEmpty();
+
+        String clearedHtml = reports.renderHtml(run.getId());
+        assertThat(clearedHtml)
+                .doesNotContain("Утилизация CPU сервера")
+                .doesNotContain("Использование RAM сервера")
+                .doesNotContain("CPU unix");
     }
 
     @Test

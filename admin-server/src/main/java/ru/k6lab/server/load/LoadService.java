@@ -282,7 +282,7 @@ public class LoadService {
             sc.put("baseOverrideGenerators", f.isBaseOverrideGenerators());
         }
         String warmDur = f.getBaseWarmupDuration() == null ? "" : f.getBaseWarmupDuration().strip();
-        if (warmDur.isEmpty()) {
+        if (!f.isBaseConfigSubmitted() && warmDur.isEmpty()) {
             warmDur = extractWarmupDurationFromOps(f.getOps());
         }
         if (!warmDur.isEmpty()) {
@@ -478,23 +478,251 @@ public class LoadService {
         }
     }
 
-    /** Прописывает базовые параметры скрипта напрямую во все сохранённые профили скрипта (чтобы и в БД, и при JSON-экспорте 40 профилей были актуальные данные). */
+    /** Режим рассылки разделов из базового профиля в целевые профили. */
+    public enum SyncMode {
+        /** Добавить новые элементы и перезаписать совпадающие, сохранив уникальные настройки целевого профиля. */
+        MERGE,
+        /** Полностью заменить раздел копией из базового профиля (удалив лишние ключи/правила целевого профиля). */
+        REPLACE
+    }
+
+    /** Параметры адресной рассылки разделов базового профиля. targetProfileIds == null означает все профили скрипта. */
+    public record BaseSyncOptions(
+            boolean env,
+            boolean stop,
+            boolean sla,
+            boolean warmup,
+            boolean data,
+            boolean generators,
+            SyncMode mode,
+            List<Long> targetProfileIds
+    ) {
+        public boolean hasAnySection() {
+            return env || stop || sla || warmup || data || generators;
+        }
+    }
+
+    /** Прописывает базовые параметры скрипта напрямую во все сохранённые профили скрипта (в режиме слияния по умолчанию). */
     @Transactional
     public int syncBaseToAllProfiles(Long scriptId, String user) {
         Script script = scripts.get(scriptId);
+        LoadForm f = toForm(scriptId);
+        readBaseConfigIntoForm(script, f);
+        BaseSyncOptions opts = new BaseSyncOptions(
+                f.isBaseOverrideEnv(),
+                f.isBaseOverrideStop(),
+                f.isBaseOverrideSla(),
+                f.isBaseOverrideWarmup(),
+                f.isBaseOverrideData(),
+                f.isBaseOverrideGenerators(),
+                SyncMode.MERGE,
+                null
+        );
+        return syncBaseToProfiles(scriptId, null, opts, user);
+    }
+
+    /**
+     * Адресная рассылка выбранных разделов базового профиля во все или выбранные профили
+     * с поддержкой режимов {@link SyncMode#MERGE} («добавить с перезаписью существующих») и {@link SyncMode#REPLACE} («заменить полностью»).
+     */
+    @Transactional
+    public int syncBaseToProfiles(Long scriptId, LoadForm submittedBaseForm, BaseSyncOptions opts, String user) {
+        if (opts == null || !opts.hasAnySection()) {
+            throw new IllegalArgumentException("Выберите хотя бы один раздел для отправки в профили");
+        }
+        if (opts.targetProfileIds() != null && opts.targetProfileIds().isEmpty()) {
+            throw new IllegalArgumentException("Выберите хотя бы один целевой профиль");
+        }
+        Script script = scripts.get(scriptId);
+        SyncMode mode = opts.mode() == null ? SyncMode.MERGE : opts.mode();
+        Set<Long> filterIds = opts.targetProfileIds() == null ? null : new HashSet<>(opts.targetProfileIds());
+
+        List<LoadForm.OpForm> sourceOps = submittedBaseForm != null && submittedBaseForm.getOps() != null
+                ? submittedBaseForm.getOps()
+                : toForm(scriptId).getOps();
+
+        String warmDur;
+        if (submittedBaseForm != null && submittedBaseForm.getBaseWarmupDuration() != null) {
+            warmDur = submittedBaseForm.getBaseWarmupDuration().strip();
+        } else if (script.getSuccessCriteria() != null && script.getSuccessCriteria().get("baseWarmupDuration") instanceof String ws) {
+            warmDur = ws.strip();
+        } else {
+            warmDur = extractWarmupDurationFromOps(sourceOps);
+        }
+
+        List<LoadForm.DataForm> baseDataRows = opts.data() ? dataRows(scriptId, dataFiles(scriptId)) : List.of();
+        String who = user == null || user.isBlank() ? "system" : user;
         int updated = 0;
+
         for (var p : profiles.list(scriptId)) {
+            if (filterIds != null && !filterIds.contains(p.id())) {
+                continue;
+            }
             try {
                 LoadForm pf = LoadJson.fromJson(p.data());
-                applyBaseOverridesToProfileForm(script, pf, true);
-                profiles.save(scriptId, p.name(), LoadJson.toJson(pf), user == null ? "system" : user);
+                applySelectedSectionsToProfile(script, sourceOps, warmDur, baseDataRows, pf, opts, mode);
+                profiles.save(scriptId, p.name(), LoadJson.toJson(pf), who);
                 updated++;
             } catch (IllegalArgumentException e) {
                 org.slf4j.LoggerFactory.getLogger(LoadService.class)
                         .warn("Скрипт {}: не удалось синхронизировать базовые параметры в профиль «{}»: {}", scriptId, p.name(), e.getMessage());
             }
         }
+        audit.record("script.load_sync_profiles", "script", scriptId, Map.of(
+                "updated", updated,
+                "mode", mode.name(),
+                "targeted", filterIds != null
+        ));
         return updated;
+    }
+
+    private void applySelectedSectionsToProfile(Script script,
+                                                List<LoadForm.OpForm> baseOps,
+                                                String baseWarmupDur,
+                                                List<LoadForm.DataForm> baseDataRows,
+                                                LoadForm pf,
+                                                BaseSyncOptions opts,
+                                                SyncMode mode) {
+        if (opts.generators()) {
+            pf.setGeneratorCount(script.getGeneratorCount());
+        }
+
+        if (opts.env()) {
+            Map<String, String> baseEnv = script.getEnv() == null ? Map.of() : script.getEnv();
+            if (mode == SyncMode.REPLACE) {
+                pf.setEnvText(LoadForm.formatKv(baseEnv));
+            } else {
+                Map<String, String> mergedEnv = new java.util.LinkedHashMap<>(LoadForm.parseKv(pf.getEnvText()));
+                mergedEnv.putAll(baseEnv);
+                pf.setEnvText(LoadForm.formatKv(mergedEnv));
+            }
+        }
+
+        if (opts.stop()) {
+            LoadForm.StopForm baseStop = LoadForm.StopForm.of(script.getStopCriteria());
+            if (mode == SyncMode.REPLACE || pf.getStop() == null) {
+                pf.setStop(baseStop);
+            } else {
+                LoadForm.StopForm cur = pf.getStop();
+                cur.setRateEnabled(baseStop.isRateEnabled());
+                cur.setMinRatePct(baseStop.getMinRatePct());
+                cur.setDroppedEnabled(baseStop.isDroppedEnabled());
+                cur.setMaxDroppedPct(baseStop.getMaxDroppedPct());
+                cur.setErrorsEnabled(baseStop.isErrorsEnabled());
+                cur.setPercentileEnabled(baseStop.isPercentileEnabled());
+                cur.setSlaMultiplier(baseStop.getSlaMultiplier());
+                cur.setConsecutive(baseStop.getConsecutive());
+                cur.setWindowSec(baseStop.getWindowSec());
+                cur.setExtraStepOnMaxSearch(baseStop.isExtraStepOnMaxSearch());
+
+                List<LoadForm.CustomCheckForm> mergedChecks = new ArrayList<>();
+                if (cur.getCustomChecks() != null) {
+                    for (LoadForm.CustomCheckForm ex : cur.getCustomChecks()) {
+                        if (ex != null && !ex.blank()) {
+                            mergedChecks.add(ex);
+                        }
+                    }
+                }
+                if (baseStop.getCustomChecks() != null) {
+                    for (LoadForm.CustomCheckForm bc : baseStop.getCustomChecks()) {
+                        if (bc == null || bc.blank()) {
+                            continue;
+                        }
+                        String bName = bc.getName() == null ? "" : bc.getName().strip().toLowerCase();
+                        String bQuery = bc.getPromql() == null ? "" : bc.getPromql().strip();
+                        int matchIdx = -1;
+                        for (int i = 0; i < mergedChecks.size(); i++) {
+                            LoadForm.CustomCheckForm item = mergedChecks.get(i);
+                            String iName = item.getName() == null ? "" : item.getName().strip().toLowerCase();
+                            String iQuery = item.getPromql() == null ? "" : item.getPromql().strip();
+                            if ((!bName.isEmpty() && bName.equals(iName))
+                                    || (bName.isEmpty() && !bQuery.isEmpty() && bQuery.equals(iQuery))) {
+                                matchIdx = i;
+                                break;
+                            }
+                        }
+                        LoadForm.CustomCheckForm copy = LoadForm.CustomCheckForm.of(bc.toSpec());
+                        if (matchIdx >= 0) {
+                            mergedChecks.set(matchIdx, copy);
+                        } else {
+                            mergedChecks.add(copy);
+                        }
+                    }
+                }
+                cur.setCustomChecks(mergedChecks);
+            }
+        }
+
+        if (opts.sla()) {
+            completeWithScriptFunctions(script.getId(), pf);
+            applySlaWithMode(script, baseOps, pf, mode);
+        }
+
+        if (opts.warmup()) {
+            applyBaseWarmupToProfileOps(baseWarmupDur, pf.getOps());
+        }
+
+        if (opts.data()) {
+            if (mode == SyncMode.REPLACE || pf.getDataFiles() == null || pf.getDataFiles().isEmpty()) {
+                pf.setDataFiles(new ArrayList<>(baseDataRows));
+            } else {
+                Map<String, LoadForm.DataForm> byPath = new java.util.LinkedHashMap<>();
+                for (LoadForm.DataForm existing : pf.getDataFiles()) {
+                    if (existing != null && existing.getPath() != null) {
+                        byPath.put(existing.getPath(), existing);
+                    }
+                }
+                for (LoadForm.DataForm bd : baseDataRows) {
+                    if (bd != null && bd.getPath() != null) {
+                        byPath.put(bd.getPath(), bd);
+                    }
+                }
+                pf.setDataFiles(new ArrayList<>(byPath.values()));
+            }
+        }
+    }
+
+    private void applySlaWithMode(Script script, List<LoadForm.OpForm> baseOps, LoadForm pf, SyncMode mode) {
+        if (pf.getOps() == null || pf.getOps().isEmpty()) {
+            return;
+        }
+        List<LoadForm.OpForm> effectiveSource = baseOps == null ? List.of()
+                : baseOps.stream().filter(o -> o != null && !o.blank()).toList();
+
+        if (mode == SyncMode.REPLACE) {
+            applyBaseSlaToFormOps(script, pf);
+        }
+
+        for (LoadForm.OpForm po : pf.getOps()) {
+            if (po == null || po.blank()) {
+                continue;
+            }
+            String pName = po.getName() == null ? "" : po.getName().strip();
+            String pFn = po.getExecFn() == null ? "" : po.getExecFn().strip();
+            LoadForm.OpForm match = effectiveSource.stream()
+                    .filter(bo -> {
+                        String bName = bo.getName() == null ? "" : bo.getName().strip();
+                        if (!bName.isEmpty() && bName.equals(pName)) {
+                            return true;
+                        }
+                        String bFn = bo.getExecFn() == null ? "" : bo.getExecFn().strip();
+                        return !bFn.isEmpty() && bFn.equals(pFn);
+                    })
+                    .findFirst()
+                    .orElse(null);
+
+            if (match != null) {
+                po.setSlaPercentile(match.getSlaPercentile());
+                po.setSlaThresholdMs(match.getSlaThresholdMs() == null ? 1000.0 : match.getSlaThresholdMs());
+                po.setMaxErrorPct(match.getMaxErrorPct() == null ? 1.0 : match.getMaxErrorPct());
+                po.setFailureSource(match.getFailureSource() == null ? OperationSpec.FailureSource.HTTP : match.getFailureSource());
+            } else if (mode == SyncMode.REPLACE) {
+                po.setSlaPercentile(95);
+                po.setSlaThresholdMs(1000.0);
+                po.setMaxErrorPct(1.0);
+                po.setFailureSource(OperationSpec.FailureSource.HTTP);
+            }
+        }
     }
 
     /** Проверяет форму нагрузки и собирает из неё операции, переменные и режимы файлов данных, ничего не сохраняя (общая часть сохранения и запуска по профилю). */

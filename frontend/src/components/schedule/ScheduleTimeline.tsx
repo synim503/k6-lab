@@ -1,6 +1,6 @@
-import React, { useEffect, useMemo, useRef, useState } from 'react';
+import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { Link } from 'react-router-dom';
-import { useQuery } from '@tanstack/react-query';
+import { keepPreviousData, useQuery } from '@tanstack/react-query';
 import {
   BarChart3,
   ChevronLeft,
@@ -29,6 +29,7 @@ export interface TimelineBar {
   count: number;
   from: number;
   to: number;
+  busyTo?: number | null;
   label: string;
   script: string;
   profile?: string | null;
@@ -76,6 +77,7 @@ interface ScheduleTimelineProps {
 
 const STEP_MS = 5 * 60_000;
 const LEAD_MS = 60_000;
+const RANGE_BUCKET_MS = 6 * 3_600_000;
 const SCALES = [
   { h: 1, label: '1 ч' },
   { h: 3, label: '3 ч' },
@@ -109,30 +111,59 @@ function ceil5(ms: number): number {
   return Math.ceil(ms / STEP_MS) * STEP_MS;
 }
 
-function overlap(b: TimelineBar, s: number, e: number): boolean {
-  return b.from < e && b.to > s;
+function barBusyEnd(b: TimelineBar): number {
+  return b.busyTo != null && b.busyTo > b.to ? b.busyTo : b.to;
 }
 
-function barVisualStyle(b: TimelineBar): { bg: string; badgeLabel: string } {
+function overlapBusy(b: TimelineBar, s: number, e: number): boolean {
+  return b.from < e && barBusyEnd(b) > s;
+}
+
+function barUniqueKey(b: TimelineBar): string {
+  return `${b.kind}-${b.runId ?? ''}-${b.scheduleId ?? ''}-${b.generatorId ?? 'pool'}`;
+}
+
+/**
+ * Сплошная заливка с мягким вертикальным градиентом без узкой диагональной штриховки:
+ * диагональный repeating-linear-gradient давал муар и мерцание при субпиксельном сдвиге шкалы.
+ */
+function barVisualStyle(b: TimelineBar): { bg: string; borderCls: string; badgeLabel: string } {
   if (b.kind === 'scheduled') {
     return {
-      bg: 'repeating-linear-gradient(45deg, #c2410c, #c2410c 6px, #9a3412 6px, #9a3412 12px)',
+      bg: 'linear-gradient(180deg, #ea580c 0%, #c2410c 100%)',
+      borderCls: 'ring-1 ring-inset ring-orange-300/35',
       badgeLabel: 'Запланирован',
     };
   }
   if (b.historical) {
     if (b.status === 'FAILED') {
-      return { bg: '#dc2626', badgeLabel: 'Завершён с ошибкой' };
+      return {
+        bg: 'linear-gradient(180deg, #ef4444 0%, #dc2626 100%)',
+        borderCls: 'ring-1 ring-inset ring-rose-300/30',
+        badgeLabel: 'Завершён с ошибкой',
+      };
     }
-    if (b.status === 'STOPPED' || b.status === 'CANCELLED') {
-      return { bg: '#64748b', badgeLabel: 'Остановлен' };
+    if (b.status === 'STOPPED' || b.status === 'CANCELLED' || b.status === 'ABORTED') {
+      return {
+        bg: 'linear-gradient(180deg, #64748b 0%, #475569 100%)',
+        borderCls: 'ring-1 ring-inset ring-slate-300/25',
+        badgeLabel: 'Остановлен',
+      };
     }
-    return { bg: '#059669', badgeLabel: 'Завершён' };
+    return {
+      bg: 'linear-gradient(180deg, #10b981 0%, #059669 100%)',
+      borderCls: 'ring-1 ring-inset ring-emerald-300/30',
+      badgeLabel: 'Завершён',
+    };
   }
-  return { bg: '#4f46e5', badgeLabel: 'Идёт сейчас' };
+  return {
+    bg: 'linear-gradient(180deg, #6366f1 0%, #4f46e5 100%)',
+    borderCls: 'ring-1 ring-inset ring-indigo-300/40',
+    badgeLabel: 'Идёт сейчас',
+  };
 }
 
-export function ScheduleTimeline({
+export const ScheduleTimeline = React.memo(function ScheduleTimeline({
   initialData,
   endpointUrl,
   defaultHours = 12,
@@ -145,8 +176,11 @@ export function ScheduleTimeline({
   onJumpToScheduleRow,
 }: ScheduleTimelineProps) {
   const [hours, setHours] = useState(defaultHours);
-  /** Смещение начала видимого окна относительно «сейчас» (мс) */
-  const [offsetMs, setOffsetMs] = useState(0);
+  /**
+   * null = режим слежения за «сейчас»;
+   * число = зафиксированный пользователем старт видимого окна (чтобы фоновый опрос не дёргал шкалу при сдвиге).
+   */
+  const [pinnedStartMs, setPinnedStartMs] = useState<number | null>(null);
   const [shownKey, setShownKey] = useState<string | null>(null);
   const [hoverInfo, setHoverInfo] = useState<{ bar: TimelineBar; x: number; y: number } | null>(null);
   const [pickingTime, setPickingTime] = useState(false);
@@ -154,69 +188,117 @@ export function ScheduleTimeline({
   const [extraWarn, setExtraWarn] = useState<string | null>(null);
 
   const containerRef = useRef<HTMLDivElement>(null);
+  const canvasBoxRef = useRef<HTMLDivElement>(null);
   const trackAreaRef = useRef<HTMLDivElement>(null);
-  const panStartRef = useRef<{ clientX: number; startOffsetMs: number; moved: boolean } | null>(null);
+
+  // Замораживаем базовые данные на время перетаскивания, чтобы 5-секундный фоновый пуллинг не вызывал рывков
+  const frozenBaseRef = useRef<TimelineData | null | undefined>(null);
+  // Накопительный кэш исторических полос в рамках сессии компонента (исключает исчезновение полос при смене бакета)
+  const historyBarsCacheRef = useRef<Map<string, TimelineBar>>(new Map());
 
   const { data: fetchedData, isError } = useQuery<TimelineData>({
     queryKey: ['schedule-timeline', endpointUrl],
     queryFn: () => apiFetch(endpointUrl!),
     enabled: !!endpointUrl,
     refetchInterval: 20_000,
+    placeholderData: keepPreviousData,
   });
 
-  const baseData = endpointUrl ? fetchedData || initialData : initialData;
+  const rawBaseData = endpointUrl ? fetchedData || initialData : initialData;
+  if (!panning && !pickingTime && rawBaseData) {
+    frozenBaseRef.current = rawBaseData;
+  }
+  const baseData = (panning || pickingTime) && frozenBaseRef.current ? frozenBaseRef.current : rawBaseData;
+
   const spanMs = hours * 3_600_000;
-
-  // Небольшой отступ слева в режиме обзора (-5% окна), чтобы линия «сейчас» и текущие тесты были отлично видны
-  const anchorNowMs = useMemo(() => {
-    if (!baseData?.nowMs) return Math.floor(Date.now() / 60_000) * 60_000;
-    return Math.floor(baseData.nowMs / 60_000) * 60_000;
-  }, [baseData?.nowMs]);
-
+  const liveNowMs = baseData?.nowMs || Date.now();
+  const anchorNowMs = Math.floor(liveNowMs / 60_000) * 60_000;
   const defaultLeadBack = interactive ? 0 : Math.min(30 * 60_000, Math.round(spanMs * 0.06));
-  const w0 = anchorNowMs - defaultLeadBack + offsetMs;
+  const defaultStartMs = anchorNowMs - defaultLeadBack;
+
+  const w0 = pinnedStartMs !== null ? pinnedStartMs : defaultStartMs;
   const w1 = w0 + spanMs;
 
-  // Если пользователь прокрутил шкалу далеко в прошлое (> 20 ч назад), подгружаем архивный диапазон с бэкенда
-  const needRangeFetch = !endpointUrl && w0 < anchorNowMs - 20 * 3_600_000;
-  const rangeFromBucket = Math.floor((w0 - 6 * 3_600_000) / (3 * 3_600_000)) * (3 * 3_600_000);
-  const rangeToBucket = Math.ceil((w1 + 6 * 3_600_000) / (3 * 3_600_000)) * (3 * 3_600_000);
+  // Отложенный (debounced) расчёт диапазона подгрузки истории — не спамит запросами во время перетаскивания
+  const [debouncedBounds, setDebouncedBounds] = useState<{ from: number; to: number; active: boolean }>({
+    from: 0,
+    to: 0,
+    active: false,
+  });
+
+  useEffect(() => {
+    if (endpointUrl) {
+      setDebouncedBounds((prev) => (prev.active ? { from: 0, to: 0, active: false } : prev));
+      return;
+    }
+    const needHistory = w0 < anchorNowMs - 20 * 3_600_000;
+    if (!needHistory) {
+      return;
+    }
+    const nextFrom = Math.floor((w0 - 12 * 3_600_000) / RANGE_BUCKET_MS) * RANGE_BUCKET_MS;
+    const nextTo = Math.ceil((w1 + 12 * 3_600_000) / RANGE_BUCKET_MS) * RANGE_BUCKET_MS;
+    const delay = panning ? 220 : 80;
+    const timer = window.setTimeout(() => {
+      setDebouncedBounds((prev) =>
+        prev.active && prev.from === nextFrom && prev.to === nextTo
+          ? prev
+          : { from: nextFrom, to: nextTo, active: true }
+      );
+    }, delay);
+    return () => window.clearTimeout(timer);
+  }, [endpointUrl, w0, w1, anchorNowMs, panning]);
 
   const { data: rangeData } = useQuery<TimelineData>({
-    queryKey: ['schedule-timeline-range', rangeFromBucket, rangeToBucket],
-    queryFn: () => apiFetch(`/api/v1/schedule/timeline?from=${rangeFromBucket}&to=${rangeToBucket}`),
-    enabled: needRangeFetch,
-    staleTime: 30_000,
+    queryKey: ['schedule-timeline-range', debouncedBounds.from, debouncedBounds.to],
+    queryFn: () => apiFetch(`/api/v1/schedule/timeline?from=${debouncedBounds.from}&to=${debouncedBounds.to}`),
+    enabled: !endpointUrl && debouncedBounds.active && debouncedBounds.to > debouncedBounds.from,
+    staleTime: 60_000,
+    placeholderData: keepPreviousData,
   });
+
+  useEffect(() => {
+    if (!rangeData?.bars?.length) return;
+    for (const b of rangeData.bars) {
+      if (b.historical) {
+        historyBarsCacheRef.current.set(barUniqueKey(b), b);
+      }
+    }
+  }, [rangeData]);
 
   const data = useMemo<TimelineData | null | undefined>(() => {
     if (!baseData) return rangeData;
-    if (!rangeData?.bars?.length) return baseData;
-    const map = new Map<string, TimelineBar>();
-    for (const b of rangeData.bars) {
-      map.set(`${b.kind}-${b.runId ?? ''}-${b.scheduleId ?? ''}-${b.generatorId ?? 'pool'}`, b);
+    if (historyBarsCacheRef.current.size === 0 && !rangeData?.bars?.length) {
+      return baseData;
+    }
+    const map = new Map<string, TimelineBar>(historyBarsCacheRef.current);
+    if (rangeData?.bars) {
+      for (const b of rangeData.bars) {
+        if (b.historical) {
+          map.set(barUniqueKey(b), b);
+        }
+      }
     }
     for (const b of baseData.bars) {
-      map.set(`${b.kind}-${b.runId ?? ''}-${b.scheduleId ?? ''}-${b.generatorId ?? 'pool'}`, b);
+      map.set(barUniqueKey(b), b);
     }
     return { ...baseData, bars: Array.from(map.values()) };
   }, [baseData, rangeData]);
 
   const ticks = useMemo(() => {
-    let stepMs =
+    const stepMs =
       hours <= 1
         ? 600_000
         : hours <= 3
-        ? 1_800_000
-        : hours <= 6
-        ? 3_600_000
-        : hours <= 12
-        ? 7_200_000
-        : hours <= 24
-        ? 10_800_000
-        : hours <= 72
-        ? 43_200_000
-        : 86_400_000;
+          ? 1_800_000
+          : hours <= 6
+            ? 3_600_000
+            : hours <= 12
+              ? 7_200_000
+              : hours <= 24
+                ? 10_800_000
+                : hours <= 72
+                  ? 43_200_000
+                  : 86_400_000;
     const mid = new Date(w0);
     mid.setHours(0, 0, 0, 0);
     let t = mid.getTime() + Math.ceil((w0 - mid.getTime()) / stepMs) * stepMs;
@@ -225,66 +307,81 @@ export function ScheduleTimeline({
     return out;
   }, [w0, w1, hours]);
 
-  const pct = (ms: number) => ((ms - w0) / spanMs) * 100;
+  const pct = useCallback((ms: number) => ((ms - w0) / spanMs) * 100, [w0, spanMs]);
 
-  const poolRows = useMemo(() => {
-    if (!data?.bars) return [];
-    const seen = new Set<number>();
-    const out: TimelineBar[] = [];
+  // Предварительная группировка полос по генераторам один раз при обновлении данных (вместо .filter на каждый кадр сдвига)
+  const { poolRows, barsByGenerator } = useMemo(() => {
+    const pools: TimelineBar[] = [];
+    const byGen = new Map<number, TimelineBar[]>();
+    if (!data?.bars) return { poolRows: pools, barsByGenerator: byGen };
+
+    const seenPool = new Set<number>();
     for (const b of data.bars) {
-      if (b.generatorId == null && b.scheduleId != null && !seen.has(b.scheduleId)) {
-        seen.add(b.scheduleId);
-        out.push(b);
+      if (b.generatorId == null) {
+        if (b.scheduleId != null && !seenPool.has(b.scheduleId)) {
+          seenPool.add(b.scheduleId);
+          pools.push(b);
+        }
+      } else {
+        const list = byGen.get(b.generatorId);
+        if (list) list.push(b);
+        else byGen.set(b.generatorId, [b]);
       }
     }
-    return out;
+    return { poolRows: pools, barsByGenerator: byGen };
   }, [data?.bars]);
 
-  const freeAt = (startMs: number) => {
-    if (!data) {
-      return { ok: true, avail: 0, need: 1, online: 0, bad: [] as number[], pool: 0, end: startMs };
-    }
-    const endMs = startMs + ((data.durationSec || 0) + (data.tailSec || 0)) * 1000;
-    const needN = pickedGeneratorIds.length > 0 ? pickedGeneratorIds.length : Math.max(1, neededCount || 1);
-    let free = 0;
-    const freeIds = new Set<number>();
-    let online = 0;
+  const freeAt = useCallback(
+    (startMs: number) => {
+      if (!data) {
+        return { ok: true, avail: 0, need: 1, online: 0, bad: [] as number[], pool: 0, end: startMs, runEnd: startMs };
+      }
+      const runDurSec = Math.max(15, data.durationSec || 0);
+      const runEndMs = startMs + runDurSec * 1000;
+      const busyEndMs = startMs + ((data.durationSec || 0) + (data.tailSec || 0)) * 1000;
+      const needN = pickedGeneratorIds.length > 0 ? pickedGeneratorIds.length : Math.max(1, neededCount || 1);
+      let free = 0;
+      const freeIds = new Set<number>();
+      let online = 0;
 
-    for (const g of data.generators) {
-      if (!g.online) continue;
-      online++;
-      let n = 0;
+      for (const g of data.generators) {
+        if (!g.online) continue;
+        online++;
+        let n = 0;
+        const gBars = barsByGenerator.get(g.id) || [];
+        for (const b of gBars) {
+          if (!b.historical && overlapBusy(b, startMs, busyEndMs)) n++;
+        }
+        if (n < g.slots) {
+          free++;
+          freeIds.add(g.id);
+        }
+      }
+
+      let pool = 0;
+      const seen = new Set<number>();
       for (const b of data.bars) {
-        if (!b.historical && b.generatorId === g.id && overlap(b, startMs, endMs)) n++;
+        if (b.generatorId == null && b.scheduleId != null && overlapBusy(b, startMs, busyEndMs) && !seen.has(b.scheduleId)) {
+          seen.add(b.scheduleId);
+          pool += b.count || 1;
+        }
       }
-      if (n < g.slots) {
-        free++;
-        freeIds.add(g.id);
-      }
-    }
 
-    let pool = 0;
-    const seen = new Set<number>();
-    for (const b of data.bars) {
-      if (b.generatorId == null && b.scheduleId != null && overlap(b, startMs, endMs) && !seen.has(b.scheduleId)) {
-        seen.add(b.scheduleId);
-        pool += b.count || 1;
+      const avail = Math.max(0, free - pool);
+      const bad: number[] = [];
+      let ok: boolean;
+      if (pickedGeneratorIds.length > 0) {
+        for (const id of pickedGeneratorIds) {
+          if (!freeIds.has(id)) bad.push(id);
+        }
+        ok = bad.length === 0;
+      } else {
+        ok = avail >= needN;
       }
-    }
-
-    const avail = Math.max(0, free - pool);
-    const bad: number[] = [];
-    let ok: boolean;
-    if (pickedGeneratorIds.length > 0) {
-      for (const id of pickedGeneratorIds) {
-        if (!freeIds.has(id)) bad.push(id);
-      }
-      ok = bad.length === 0;
-    } else {
-      ok = avail >= needN;
-    }
-    return { ok, avail, need: needN, online, bad, pool, end: endMs };
-  };
+      return { ok, avail, need: needN, online, bad, pool, end: busyEndMs, runEnd: runEndMs };
+    },
+    [data, barsByGenerator, neededCount, pickedGeneratorIds]
+  );
 
   const chosenMs = useMemo(() => {
     if (!interactive || !selectedLocalAt) return null;
@@ -296,49 +393,96 @@ export function ScheduleTimeline({
     if (!interactive || !data || chosenMs === null) return null;
     const f = freeAt(chosenMs);
     const l = pct(chosenMs);
-    const r = pct(f.end);
+    const r = pct(f.runEnd);
     return { ...f, startMs: chosenMs, l, r };
-  }, [interactive, data, chosenMs, hours, w0, neededCount, pickedGeneratorIds]);
+  }, [interactive, data, chosenMs, freeAt, pct]);
 
-  const getTrackRect = () => {
+  const measureTrackRect = useCallback(() => {
     if (!trackAreaRef.current) return null;
     const full = trackAreaRef.current.getBoundingClientRect();
-    // Вычитаем левую колонку с именами генераторов (w-40 = 160px / sm:w-48 = 192px)
     const labelCol = window.innerWidth >= 640 ? 192 : 160;
     return { left: full.left + labelCol, width: Math.max(1, full.width - labelCol) };
-  };
+  }, []);
 
-  const pickTimeFromClientX = (clientX: number) => {
-    if (!interactive || !onSelectLocalAt) return;
-    const rect = getTrackRect();
+  // Актуальные параметры в ref, чтобы обработчики pointermove/wheel никогда не пересоздавались на каждом пикселе сдвига
+  const stateRef = useRef({
+    w0,
+    spanMs,
+    hours,
+    defaultStartMs,
+    interactive,
+    onSelectLocalAt,
+  });
+  stateRef.current = { w0, spanMs, hours, defaultStartMs, interactive, onSelectLocalAt };
+
+  const panStartRef = useRef<{
+    clientX: number;
+    startW0: number;
+    rectLeft: number;
+    rectWidth: number;
+    moved: boolean;
+  } | null>(null);
+
+  const rafPanRef = useRef<number | null>(null);
+  const pendingStartMsRef = useRef<number | null>(null);
+  const wheelAccumMsRef = useRef<number>(0);
+  const rafWheelRef = useRef<number | null>(null);
+
+  const schedulePinnedUpdate = useCallback((nextStartMs: number) => {
+    pendingStartMsRef.current = nextStartMs;
+    if (rafPanRef.current !== null) return;
+    rafPanRef.current = window.requestAnimationFrame(() => {
+      rafPanRef.current = null;
+      if (pendingStartMsRef.current !== null) {
+        setPinnedStartMs(pendingStartMsRef.current);
+      }
+    });
+  }, []);
+
+  useEffect(() => {
+    return () => {
+      if (rafPanRef.current !== null) window.cancelAnimationFrame(rafPanRef.current);
+      if (rafWheelRef.current !== null) window.cancelAnimationFrame(rafWheelRef.current);
+    };
+  }, []);
+
+  const pickTimeFromClientX = useCallback((clientX: number, cachedRect?: { left: number; width: number } | null) => {
+    const { w0: curW0, spanMs: curSpan, interactive: isInter, onSelectLocalAt: cb } = stateRef.current;
+    if (!isInter || !cb) return;
+    const rect = cachedRect || measureTrackRect();
     if (!rect || rect.width <= 0) return;
     const frac = Math.min(1, Math.max(0, (clientX - rect.left) / rect.width));
-    const rawMs = Math.round((w0 + frac * spanMs) / STEP_MS) * STEP_MS;
+    const rawMs = Math.round((curW0 + frac * curSpan) / STEP_MS) * STEP_MS;
     const clamped = Math.max(rawMs, ceil5(Date.now() + LEAD_MS));
     setExtraWarn(null);
-    onSelectLocalAt(toLocalDatetimeValue(clamped));
-  };
+    cb(toLocalDatetimeValue(clamped));
+  }, [measureTrackRect]);
 
-  // Перетаскивание шкалы мышью / тачем (drag-to-pan) и выбор времени
+  // Плавное перетаскивание шкалы через rAF без переподписки listener'ов на каждом кадре
   useEffect(() => {
     if (!pickingTime && !panning) return;
+
     const onMove = (e: PointerEvent) => {
       if (panning && panStartRef.current) {
-        const rect = getTrackRect();
-        if (!rect) return;
-        const dx = e.clientX - panStartRef.current.clientX;
+        const { clientX: startX, startW0, rectWidth } = panStartRef.current;
+        const dx = e.clientX - startX;
         if (Math.abs(dx) > 3) panStartRef.current.moved = true;
-        const deltaMs = Math.round((-dx / rect.width) * spanMs);
-        setOffsetMs(panStartRef.current.startOffsetMs + deltaMs);
-      } else if (pickingTime) {
-        pickTimeFromClientX(e.clientX);
+        const deltaMs = Math.round((-dx / rectWidth) * stateRef.current.spanMs);
+        schedulePinnedUpdate(startW0 + deltaMs);
+      } else if (pickingTime && panStartRef.current) {
+        pickTimeFromClientX(e.clientX, {
+          left: panStartRef.current.rectLeft,
+          width: panStartRef.current.rectWidth,
+        });
       }
     };
+
     const onUp = () => {
       setPickingTime(false);
       setPanning(false);
     };
-    window.addEventListener('pointermove', onMove);
+
+    window.addEventListener('pointermove', onMove, { passive: true });
     window.addEventListener('pointerup', onUp);
     window.addEventListener('pointercancel', onUp);
     return () => {
@@ -346,29 +490,61 @@ export function ScheduleTimeline({
       window.removeEventListener('pointerup', onUp);
       window.removeEventListener('pointercancel', onUp);
     };
-  }, [pickingTime, panning, spanMs, w0]);
+  }, [pickingTime, panning, pickTimeFromClientX, schedulePinnedUpdate]);
 
-  // Горизонтальная прокрутка тачпадом или Shift + колесо мыши / зум Ctrl + колесо
-  const handleWheel = (e: React.WheelEvent<HTMLDivElement>) => {
-    if (e.ctrlKey || e.metaKey) {
-      e.preventDefault();
-      const idx = SCALES.findIndex((s) => s.h === hours);
-      if (idx >= 0) {
-        const nextIdx = e.deltaY > 0 ? Math.min(SCALES.length - 1, idx + 1) : Math.max(0, idx - 1);
-        if (nextIdx !== idx) setHours(SCALES[nextIdx].h);
+  // Нативный non-passive обработчик колеса/тачпада с rAF-коалесингом (исключает предупреждения passive event и рывки)
+  useEffect(() => {
+    const el = canvasBoxRef.current;
+    if (!el) return;
+
+    const onWheel = (e: WheelEvent) => {
+      const { hours: curHours, spanMs: curSpan, w0: curW0 } = stateRef.current;
+      if (e.ctrlKey || e.metaKey) {
+        e.preventDefault();
+        const idx = SCALES.findIndex((s) => s.h === curHours);
+        if (idx >= 0) {
+          const nextIdx = e.deltaY > 0 ? Math.min(SCALES.length - 1, idx + 1) : Math.max(0, idx - 1);
+          if (nextIdx !== idx) {
+            const nextH = SCALES[nextIdx].h;
+            const centerMs = curW0 + curSpan * 0.5;
+            setHours(nextH);
+            setPinnedStartMs((prev) => (prev === null ? null : Math.round(centerMs - nextH * 3_600_000 * 0.5)));
+          }
+        }
+        return;
       }
-      return;
-    }
-    const delta = Math.abs(e.deltaX) > Math.abs(e.deltaY) ? e.deltaX : e.shiftKey ? e.deltaY : 0;
-    if (delta !== 0) {
-      e.preventDefault();
-      const step = Math.round((delta / 400) * spanMs);
-      setOffsetMs((prev) => prev + step);
-    }
-  };
+
+      const delta = Math.abs(e.deltaX) > Math.abs(e.deltaY) ? e.deltaX : e.shiftKey ? e.deltaY : 0;
+      if (delta !== 0) {
+        e.preventDefault();
+        setHoverInfo(null);
+        wheelAccumMsRef.current += Math.round((delta / 420) * curSpan);
+        if (rafWheelRef.current === null) {
+          rafWheelRef.current = window.requestAnimationFrame(() => {
+            rafWheelRef.current = null;
+            const step = wheelAccumMsRef.current;
+            wheelAccumMsRef.current = 0;
+            if (step !== 0) {
+              setPinnedStartMs((prev) => (prev !== null ? prev : stateRef.current.defaultStartMs) + step);
+            }
+          });
+        }
+      }
+    };
+
+    el.addEventListener('wheel', onWheel, { passive: false });
+    return () => el.removeEventListener('wheel', onWheel);
+  }, []);
 
   const shiftWindow = (fraction: number) => {
-    setOffsetMs((prev) => prev + Math.round(spanMs * fraction));
+    setHoverInfo(null);
+    const step = Math.round(spanMs * fraction);
+    setPinnedStartMs((prev) => (prev !== null ? prev : defaultStartMs) + step);
+  };
+
+  const handleResetToNow = () => {
+    setHoverInfo(null);
+    setPinnedStartMs(null);
   };
 
   const handleFindNextFree = () => {
@@ -379,8 +555,8 @@ export function ScheduleTimeline({
       const f = freeAt(t);
       if (f.ok) {
         onSelectLocalAt(toLocalDatetimeValue(t));
-        if (t < w0 || f.end > w1) {
-          setOffsetMs(Math.max(0, t - anchorNowMs - Math.round(spanMs * 0.15)));
+        if (t < w0 || f.runEnd > w1) {
+          setPinnedStartMs(Math.max(defaultStartMs, t - Math.round(spanMs * 0.15)));
         }
         setExtraWarn(null);
         return;
@@ -395,6 +571,24 @@ export function ScheduleTimeline({
     return data.bars.find((b) => (b.runId ? `r${b.runId}` : `s${b.scheduleId}`) === shownKey) || null;
   }, [shownKey, data?.bars]);
 
+  const beginTrackDrag = (clientX: number, mode: 'pan' | 'pick') => {
+    const rect = measureTrackRect() || { left: 0, width: 600 };
+    setHoverInfo(null);
+    panStartRef.current = {
+      clientX,
+      startW0: w0,
+      rectLeft: rect.left,
+      rectWidth: rect.width,
+      moved: false,
+    };
+    if (mode === 'pan') {
+      setPanning(true);
+    } else {
+      setPickingTime(true);
+      pickTimeFromClientX(clientX, rect);
+    }
+  };
+
   const renderBar = (b: TimelineBar, customText?: string) => {
     const l = Math.max(0, pct(b.from));
     const r = Math.min(100, pct(b.to));
@@ -406,22 +600,31 @@ export function ScheduleTimeline({
 
     return (
       <div
-        key={`${key}-${b.generatorId ?? 'pool'}`}
-        onPointerDown={(e) => e.stopPropagation()}
+        key={barUniqueKey(b)}
+        onPointerDown={(e) => {
+          // Если зажат Shift — позволяем тянуть шкалу даже поверх полосы
+          if (e.shiftKey) return;
+          e.stopPropagation();
+        }}
         onMouseEnter={(e) => {
+          if (panning || pickingTime) return;
           const box = containerRef.current?.getBoundingClientRect();
           if (box) {
             setHoverInfo({ bar: b, x: e.clientX - box.left, y: e.clientY - box.top });
           }
         }}
         onMouseMove={(e) => {
+          if (panning || pickingTime) return;
           const box = containerRef.current?.getBoundingClientRect();
           if (box) {
             setHoverInfo({ bar: b, x: e.clientX - box.left, y: e.clientY - box.top });
           }
         }}
-        onMouseLeave={() => setHoverInfo(null)}
+        onMouseLeave={() => {
+          if (hoverInfo) setHoverInfo(null);
+        }}
         onClick={(e) => {
+          if (panStartRef.current?.moved) return;
           e.stopPropagation();
           const next = shownKey === key ? null : key;
           setShownKey(next);
@@ -434,9 +637,11 @@ export function ScheduleTimeline({
           width: `${Math.min(100 - l, widthPct)}%`,
           background: vis.bg,
         }}
-        className={`absolute top-[3px] bottom-[3px] z-10 rounded px-1.5 text-[11px] leading-[22px] font-medium text-white truncate cursor-pointer select-none transition-shadow hover:brightness-110 ${
-          b.historical ? 'opacity-80' : 'shadow-2xs'
-        } ${isSel ? 'ring-2 ring-slate-900 z-20 opacity-100' : ''}`}
+        className={`absolute top-[3px] bottom-[3px] z-10 rounded px-1.5 text-[11px] leading-[22px] font-medium text-white truncate select-none ${
+          vis.borderCls
+        } ${panning || pickingTime ? 'pointer-events-none' : 'cursor-pointer hover:brightness-110'} ${
+          b.historical ? 'opacity-85' : 'shadow-2xs'
+        } ${isSel ? 'ring-2 ring-slate-900 dark:ring-white z-20 opacity-100' : ''}`}
       >
         {customText || b.label}
       </div>
@@ -444,33 +649,35 @@ export function ScheduleTimeline({
   };
 
   const durationSecVal = data?.durationSec || 0;
-  const isPanned = Math.abs(offsetMs) >= 60_000;
+  const isPanned = pinnedStartMs !== null && Math.abs(pinnedStartMs - defaultStartMs) >= 60_000;
+  const nowVisible = !!data && data.nowMs >= w0 && data.nowMs <= w1;
+  const nowLeftPct = data ? pct(data.nowMs) : 0;
 
   return (
     <div ref={containerRef} className="relative space-y-2">
       {/* Шапка таймлайна с навигацией по времени и масштабом */}
       <div className="flex flex-wrap items-center justify-between gap-2">
         <div className="flex flex-wrap items-center gap-2">
-          <div className="text-sm font-semibold text-slate-900 flex items-center gap-1.5">
-            <BarChart3 className="h-4 w-4 text-indigo-600" />
+          <div className="text-sm font-semibold text-slate-900 dark:text-slate-100 flex items-center gap-1.5">
+            <BarChart3 className="h-4 w-4 text-indigo-600 dark:text-indigo-400" />
             <span>Занятость генераторов</span>
           </div>
-          <span className="rounded-md bg-slate-100 px-2 py-0.5 font-mono text-[11px] font-medium text-slate-700">
+          <span className="rounded-md bg-slate-100 dark:bg-[#1f2940] px-2 py-0.5 font-mono text-[11px] font-medium text-slate-700 dark:text-slate-200 tabular-nums">
             {dm(w0)} — {dm(w1)}
           </span>
-          <span className="hidden xl:inline text-[11px] text-slate-400">
+          <span className="hidden xl:inline text-[11px] text-slate-400 dark:text-slate-500">
             {interactive ? 'клик — старт · Shift+тянуть — прокрутка' : 'тяните мышью или Shift+колесо для прокрутки'}
           </span>
         </div>
 
         <div className="flex flex-wrap items-center gap-1.5">
           {/* Кнопки прокрутки по времени */}
-          <div className="inline-flex items-center rounded-lg border border-slate-300 bg-white overflow-hidden">
+          <div className="inline-flex items-center rounded-lg border border-slate-300 dark:border-[#344262] bg-white dark:bg-[#182032] overflow-hidden">
             <button
               type="button"
               title="Назад на целый экран"
               onClick={() => shiftWindow(-1)}
-              className="px-1.5 py-1 text-slate-600 hover:bg-slate-50 border-r border-slate-200 cursor-pointer"
+              className="px-1.5 py-1 text-slate-600 dark:text-slate-300 hover:bg-slate-50 dark:hover:bg-[#232f48] border-r border-slate-200 dark:border-[#2d3a56] cursor-pointer"
             >
               <ChevronsLeft className="h-3.5 w-3.5" />
             </button>
@@ -478,15 +685,17 @@ export function ScheduleTimeline({
               type="button"
               title="Назад на четверть окна"
               onClick={() => shiftWindow(-0.25)}
-              className="px-1.5 py-1 text-slate-600 hover:bg-slate-50 border-r border-slate-200 cursor-pointer"
+              className="px-1.5 py-1 text-slate-600 dark:text-slate-300 hover:bg-slate-50 dark:hover:bg-[#232f48] border-r border-slate-200 dark:border-[#2d3a56] cursor-pointer"
             >
               <ChevronLeft className="h-3.5 w-3.5" />
             </button>
             <button
               type="button"
-              onClick={() => setOffsetMs(0)}
-              className={`inline-flex items-center gap-1 px-2.5 py-1 text-xs font-medium border-r border-slate-200 transition-colors cursor-pointer ${
-                isPanned ? 'bg-indigo-50 text-indigo-700 font-semibold hover:bg-indigo-100' : 'text-slate-600 hover:bg-slate-50'
+              onClick={handleResetToNow}
+              className={`inline-flex items-center gap-1 px-2.5 py-1 text-xs font-medium border-r border-slate-200 dark:border-[#2d3a56] transition-colors cursor-pointer ${
+                isPanned
+                  ? 'bg-indigo-50 text-indigo-700 dark:bg-indigo-500/20 dark:text-indigo-200 font-semibold hover:bg-indigo-100 dark:hover:bg-indigo-500/30'
+                  : 'text-slate-600 dark:text-slate-300 hover:bg-slate-50 dark:hover:bg-[#232f48]'
               }`}
             >
               <Crosshair className="h-3 w-3" />
@@ -496,7 +705,7 @@ export function ScheduleTimeline({
               type="button"
               title="Вперёд на четверть окна"
               onClick={() => shiftWindow(0.25)}
-              className="px-1.5 py-1 text-slate-600 hover:bg-slate-50 border-r border-slate-200 cursor-pointer"
+              className="px-1.5 py-1 text-slate-600 dark:text-slate-300 hover:bg-slate-50 dark:hover:bg-[#232f48] border-r border-slate-200 dark:border-[#2d3a56] cursor-pointer"
             >
               <ChevronRight className="h-3.5 w-3.5" />
             </button>
@@ -504,21 +713,23 @@ export function ScheduleTimeline({
               type="button"
               title="Вперёд на целый экран"
               onClick={() => shiftWindow(1)}
-              className="px-1.5 py-1 text-slate-600 hover:bg-slate-50 cursor-pointer"
+              className="px-1.5 py-1 text-slate-600 dark:text-slate-300 hover:bg-slate-50 dark:hover:bg-[#232f48] cursor-pointer"
             >
               <ChevronsRight className="h-3.5 w-3.5" />
             </button>
           </div>
 
           {/* Переключатель масштаба */}
-          <div className="inline-flex rounded-lg border border-slate-300 bg-white overflow-hidden">
+          <div className="inline-flex rounded-lg border border-slate-300 dark:border-[#344262] bg-white dark:bg-[#182032] overflow-hidden">
             {SCALES.map((s) => (
               <button
                 key={s.h}
                 type="button"
                 onClick={() => setHours(s.h)}
-                className={`px-2 py-1 text-xs font-medium transition-colors border-r last:border-r-0 border-slate-200 cursor-pointer ${
-                  hours === s.h ? 'bg-slate-800 text-white' : 'text-slate-600 hover:bg-slate-50'
+                className={`px-2 py-1 text-xs font-medium transition-colors border-r last:border-r-0 border-slate-200 dark:border-[#2d3a56] cursor-pointer ${
+                  hours === s.h
+                    ? 'bg-slate-800 text-white dark:bg-indigo-500 dark:text-white'
+                    : 'text-slate-600 dark:text-slate-300 hover:bg-slate-50 dark:hover:bg-[#232f48]'
                 }`}
               >
                 {s.label}
@@ -527,7 +738,7 @@ export function ScheduleTimeline({
           </div>
 
           {interactive && (
-            <Button variant="outline" size="xs" onClick={handleFindNextFree} className="border-indigo-300 text-indigo-700">
+            <Button variant="outline" size="xs" onClick={handleFindNextFree} className="border-indigo-300 text-indigo-700 dark:text-indigo-300">
               <Search className="h-3 w-3" />
               Ближайшее свободное
             </Button>
@@ -537,8 +748,8 @@ export function ScheduleTimeline({
 
       {/* Полотно таймлайна */}
       <div
-        onWheel={handleWheel}
-        className="rounded-xl border border-slate-200 bg-white p-1 select-none overflow-hidden"
+        ref={canvasBoxRef}
+        className="rounded-xl border border-slate-200 dark:border-[#2b3752] bg-white dark:bg-[#111724] p-1 select-none overflow-hidden"
       >
         {!data ? (
           <div className="p-3 text-xs text-slate-400">
@@ -546,33 +757,32 @@ export function ScheduleTimeline({
           </div>
         ) : (
           <div ref={trackAreaRef} className="relative max-h-[520px] overflow-y-auto text-xs">
-            {/* Верхняя ось времени (также можно тянуть мышью для прокрутки) */}
+            {/* Верхняя ось времени */}
             <div
               onPointerDown={(e) => {
                 if (e.button !== 0 && e.pointerType === 'mouse') return;
-                panStartRef.current = { clientX: e.clientX, startOffsetMs: offsetMs, moved: false };
-                setPanning(true);
+                beginTrackDrag(e.clientX, 'pan');
               }}
-              className={`sticky top-0 z-20 flex h-[28px] items-stretch bg-slate-50/95 border-b border-slate-200 ${
+              className={`sticky top-0 z-20 flex h-[28px] items-stretch bg-slate-50/95 dark:bg-[#182032]/95 border-b border-slate-200 dark:border-[#2b3752] ${
                 panning ? 'cursor-grabbing' : 'cursor-grab'
               }`}
             >
-              <div className="w-40 sm:w-48 shrink-0 px-2 pt-1.5 text-[11px] font-semibold text-slate-500 border-r border-slate-200/80">
+              <div className="w-40 sm:w-48 shrink-0 px-2 pt-1.5 text-[11px] font-semibold text-slate-500 dark:text-slate-400 border-r border-slate-200/80 dark:border-[#2b3752]">
                 Генератор
               </div>
               <div className="relative flex-1 min-w-0 overflow-hidden">
-                {ticks.map((t) => (
+                {ticks.map((t, idx) => (
                   <div
-                    key={t}
+                    key={`axis-tick-${idx}`}
                     style={{ left: `${pct(t)}%` }}
-                    className="absolute top-1.5 -translate-x-1/2 text-[11px] font-medium text-slate-600 whitespace-nowrap"
+                    className="absolute top-1.5 -translate-x-1/2 text-[11px] font-medium text-slate-600 dark:text-slate-300 whitespace-nowrap tabular-nums pointer-events-none"
                   >
                     {hours >= 24 ? dm(t) : hm(t)}
                   </div>
                 ))}
-                {data.nowMs >= w0 && data.nowMs <= w1 && (
+                {nowVisible && (
                   <div
-                    style={{ left: `${pct(data.nowMs)}%` }}
+                    style={{ left: `${nowLeftPct}%` }}
                     className="absolute top-0.5 -translate-x-1/2 rounded bg-rose-600 px-1 py-0 text-[9px] font-bold text-white shadow-2xs pointer-events-none"
                   >
                     сейчас
@@ -581,46 +791,49 @@ export function ScheduleTimeline({
               </div>
             </div>
 
-            {/* Область строк + интерактивный оверлей прокрутки / выбора старта */}
+            {/* Область строк с единым общим слоем вертикальной сетки (в 10 раз меньше DOM-узлов при сдвиге) */}
             <div
               onPointerDown={(e) => {
                 if (e.button !== 0 && e.pointerType === 'mouse') return;
-                // В режиме просмотра (или при зажатом Shift) перетаскивание двигает шкалу
                 if (!interactive || e.shiftKey) {
-                  panStartRef.current = { clientX: e.clientX, startOffsetMs: offsetMs, moved: false };
-                  setPanning(true);
+                  beginTrackDrag(e.clientX, 'pan');
                 } else {
-                  setPickingTime(true);
-                  pickTimeFromClientX(e.clientX);
+                  beginTrackDrag(e.clientX, 'pick');
                 }
               }}
               className={`relative ${
                 interactive ? 'cursor-crosshair' : panning ? 'cursor-grabbing' : 'cursor-grab'
               } touch-none`}
             >
+              {/* Единый сквозной слой сетки и маркера «сейчас» поверх дорожек */}
+              {(poolRows.length > 0 || data.generators.length > 0) && (
+                <div className="pointer-events-none absolute inset-y-0 left-40 sm:left-48 right-0 z-[5] overflow-hidden">
+                  {ticks.map((t, idx) => (
+                    <div
+                      key={`grid-line-${idx}`}
+                      style={{ left: `${pct(t)}%` }}
+                      className="absolute inset-y-0 w-px bg-slate-200/80 dark:bg-[#243049]"
+                    />
+                  ))}
+                  {nowVisible && (
+                    <div
+                      style={{ left: `${nowLeftPct}%` }}
+                      className="absolute inset-y-0 w-[2px] bg-rose-600/85 z-20"
+                    />
+                  )}
+                </div>
+              )}
+
               {/* Запланированные «любые свободные» */}
               {poolRows.map((b) => (
                 <div key={`pool-${b.scheduleId}`} className="flex h-[28px] items-stretch">
                   <div
-                    className="w-40 sm:w-48 shrink-0 truncate px-2 pt-1.5 font-semibold text-amber-700 border-r border-slate-200/70 bg-amber-50/30"
+                    className="w-40 sm:w-48 shrink-0 truncate px-2 pt-1.5 font-semibold text-amber-700 dark:text-amber-300 border-r border-slate-200/70 dark:border-[#2b3752] bg-amber-50/30 dark:bg-amber-500/10"
                     title="Запись расписания займёт любые свободные генераторы на момент старта"
                   >
                     любые свободные ×{b.count}
                   </div>
-                  <div className="relative flex-1 min-w-0 bg-slate-50/90 border-b border-slate-200/70 overflow-hidden">
-                    {ticks.map((t) => (
-                      <div
-                        key={t}
-                        style={{ left: `${pct(t)}%` }}
-                        className="absolute inset-y-0 w-px bg-slate-200/80 pointer-events-none"
-                      />
-                    ))}
-                    {data.nowMs >= w0 && data.nowMs <= w1 && (
-                      <div
-                        style={{ left: `${pct(data.nowMs)}%` }}
-                        className="absolute inset-y-0 w-[2px] bg-rose-600/85 z-10 pointer-events-none"
-                      />
-                    )}
+                  <div className="relative flex-1 min-w-0 bg-slate-50/90 dark:bg-[#131b2b] border-b border-slate-200/70 dark:border-[#232e46] overflow-hidden">
                     {renderBar(b, `${b.label} · ×${b.count}`)}
                   </div>
                 </div>
@@ -630,49 +843,35 @@ export function ScheduleTimeline({
               {data.generators.length === 0 ? (
                 <div className="p-3 text-xs text-slate-400">Серверов нет.</div>
               ) : (
-                data.generators.map((g) => (
-                  <div key={g.id} className="flex h-[28px] items-stretch">
-                    <div
-                      className={`w-40 sm:w-48 shrink-0 truncate px-2 pt-1.5 font-medium text-slate-700 border-r border-slate-200/70 flex items-center gap-1.5 ${
-                        g.online ? '' : 'opacity-60 bg-slate-50'
-                      }`}
-                      title={`${g.name}${g.online ? '' : ' (не в сети / обслуживание)'}`}
-                    >
-                      <span
-                        className={`h-1.5 w-1.5 rounded-full shrink-0 ${
-                          g.online ? 'bg-emerald-500' : 'bg-slate-300'
+                data.generators.map((g) => {
+                  const rowBars = barsByGenerator.get(g.id) || [];
+                  return (
+                    <div key={g.id} className="flex h-[28px] items-stretch">
+                      <div
+                        className={`w-40 sm:w-48 shrink-0 truncate px-2 pt-1.5 font-medium text-slate-700 dark:text-slate-200 border-r border-slate-200/70 dark:border-[#2b3752] flex items-center gap-1.5 ${
+                          g.online ? 'bg-white dark:bg-[#141c2c]' : 'opacity-60 bg-slate-100 dark:bg-[#0e1420]'
                         }`}
-                      />
-                      <span className="truncate">{g.name}</span>
-                    </div>
-                    <div
-                      style={
-                        g.online
-                          ? undefined
-                          : {
-                              background:
-                                'repeating-linear-gradient(45deg, #f1f3f9, #f1f3f9 6px, #e5e8f2 6px, #e5e8f2 12px)',
-                            }
-                      }
-                      className="relative flex-1 min-w-0 bg-slate-50/70 border-b border-slate-200/70 overflow-hidden"
-                    >
-                      {ticks.map((t) => (
-                        <div
-                          key={t}
-                          style={{ left: `${pct(t)}%` }}
-                          className="absolute inset-y-0 w-px bg-slate-200/80 pointer-events-none"
+                        title={`${g.name}${g.online ? '' : ' (не в сети / обслуживание)'}`}
+                      >
+                        <span
+                          className={`h-1.5 w-1.5 rounded-full shrink-0 ${
+                            g.online ? 'bg-emerald-500' : 'bg-slate-400'
+                          }`}
                         />
-                      ))}
-                      {data.nowMs >= w0 && data.nowMs <= w1 && (
-                        <div
-                          style={{ left: `${pct(data.nowMs)}%` }}
-                          className="absolute inset-y-0 w-[2px] bg-rose-600/85 z-10 pointer-events-none"
-                        />
-                      )}
-                      {data.bars.filter((b) => b.generatorId === g.id).map((b) => renderBar(b))}
+                        <span className="truncate">{g.name}</span>
+                      </div>
+                      <div
+                        className={`relative flex-1 min-w-0 border-b border-slate-200/70 dark:border-[#232e46] overflow-hidden ${
+                          g.online
+                            ? 'bg-slate-50/70 dark:bg-[#121928]'
+                            : 'bg-slate-100/90 dark:bg-[#0c111b]'
+                        }`}
+                      >
+                        {rowBars.map((b) => renderBar(b))}
+                      </div>
                     </div>
-                  </div>
-                ))
+                  );
+                })
               )}
 
               {/* Оверлей выбранного интервала в режиме планирования */}
@@ -697,7 +896,7 @@ export function ScheduleTimeline({
       </div>
 
       {/* Всплывающий тултип при наведении на полосу */}
-      {hoverInfo && (
+      {hoverInfo && !panning && !pickingTime && (
         <div
           style={{
             left: Math.min(Math.max(12, hoverInfo.x + 12), (containerRef.current?.clientWidth || 600) - 290),
@@ -726,15 +925,15 @@ export function ScheduleTimeline({
         <div className="text-xs">
           {selectionState ? (
             selectionState.ok ? (
-              <span className="text-emerald-700 font-medium">
-                ✓ {dm(selectionState.startMs)} — {hm(selectionState.end)} (~{Math.round(durationSecVal / 60)} мин):
+              <span className="text-emerald-700 dark:text-emerald-400 font-medium">
+                ✓ {dm(selectionState.startMs)} — {hm(selectionState.runEnd)} (~{Math.round(durationSecVal / 60)} мин):
                 свободно {selectionState.avail} из {selectionState.online} генераторов в сети, нужно {selectionState.need}
                 {selectionState.pool > 0 ? ` (уже запланировано на это время: ${selectionState.pool})` : ''}.
                 {(selectionState.r < 0 || selectionState.l > 100) && ' (выбранное время вне текущего экрана)'}
               </span>
             ) : (
-              <span className="text-rose-600 font-medium">
-                ✗ {dm(selectionState.startMs)} — {hm(selectionState.end)} (~{Math.round(durationSecVal / 60)} мин):{' '}
+              <span className="text-rose-600 dark:text-rose-400 font-medium">
+                ✗ {dm(selectionState.startMs)} — {hm(selectionState.runEnd)} (~{Math.round(durationSecVal / 60)} мин):{' '}
                 {selectionState.bad.length > 0
                   ? `заняты или не в сети: ${selectionState.bad
                       .map((gid) => data.generators.find((g) => g.id === gid)?.name || `#${gid}`)
@@ -746,48 +945,38 @@ export function ScheduleTimeline({
               </span>
             )
           ) : queuePosition === 'front' ? (
-            <span className="text-indigo-700 font-medium">
+            <span className="text-indigo-700 dark:text-indigo-300 font-medium">
               Тест встанет в начало очереди сразу после текущего запуска (~{Math.round(durationSecVal / 60)} мин).
             </span>
           ) : queuePosition === 'back' ? (
-            <span className="text-indigo-700 font-medium">
+            <span className="text-indigo-700 dark:text-indigo-300 font-medium">
               Тест встанет в конец очереди после всех ожидающих (~{Math.round(durationSecVal / 60)} мин).
             </span>
           ) : (
-            <span className="text-slate-500">
+            <span className="text-slate-500 dark:text-slate-400">
               Время не выбрано — подберётся ближайшее свободное окно. Длительность: ~{Math.round(durationSecVal / 60)} мин.
             </span>
           )}
-          {extraWarn && <div className="text-amber-700 mt-0.5">{extraWarn}</div>}
+          {extraWarn && <div className="text-amber-700 dark:text-amber-400 mt-0.5">{extraWarn}</div>}
         </div>
       )}
 
       {/* Легенда */}
-      <div className="flex flex-wrap items-center gap-3.5 text-[11px] text-slate-500">
+      <div className="flex flex-wrap items-center gap-3.5 text-[11px] text-slate-500 dark:text-slate-400">
         <span className="inline-flex items-center gap-1">
           <i className="inline-block w-3.5 h-2.5 rounded-[2px] bg-indigo-600" />
           идёт сейчас
         </span>
         <span className="inline-flex items-center gap-1">
-          <i
-            className="inline-block w-3.5 h-2.5 rounded-[2px]"
-            style={{
-              background: 'repeating-linear-gradient(45deg, #c2410c, #c2410c 4px, #9a3412 4px, #9a3412 8px)',
-            }}
-          />
+          <i className="inline-block w-3.5 h-2.5 rounded-[2px] bg-orange-600" />
           запланирован
         </span>
         <span className="inline-flex items-center gap-1">
-          <i className="inline-block w-3.5 h-2.5 rounded-[2px] bg-emerald-600 opacity-80" />
+          <i className="inline-block w-3.5 h-2.5 rounded-[2px] bg-emerald-600 opacity-85" />
           завершён (история)
         </span>
         <span className="inline-flex items-center gap-1">
-          <i
-            className="inline-block w-3.5 h-2.5 rounded-[2px] border border-slate-300"
-            style={{
-              background: 'repeating-linear-gradient(45deg, #f1f3f9, #f1f3f9 3px, #e5e8f2 3px, #e5e8f2 6px)',
-            }}
-          />
+          <i className="inline-block w-3.5 h-2.5 rounded-[2px] border border-slate-300 dark:border-[#344262] bg-slate-200 dark:bg-[#0c111b]" />
           не в сети / обслуживание
         </span>
         {interactive && (
@@ -804,7 +993,7 @@ export function ScheduleTimeline({
 
       {/* Карточка подробностей выбранной полосы */}
       {selectedBar && (
-        <div className="rounded-xl border border-slate-200 bg-slate-50/80 px-3.5 py-2.5 text-xs">
+        <div className="rounded-xl border border-slate-200 dark:border-[#2c3854] bg-slate-50/80 dark:bg-[#151d2e] px-3.5 py-2.5 text-xs">
           <div className="flex items-center justify-between gap-2 mb-2">
             <div className="flex items-center gap-2">
               <Badge
@@ -812,39 +1001,39 @@ export function ScheduleTimeline({
                   selectedBar.kind === 'scheduled'
                     ? 'warning'
                     : selectedBar.historical
-                    ? selectedBar.status === 'FAILED'
-                      ? 'danger'
-                      : 'success'
-                    : 'info'
+                      ? selectedBar.status === 'FAILED'
+                        ? 'danger'
+                        : 'success'
+                      : 'info'
                 }
               >
                 {barVisualStyle(selectedBar).badgeLabel}
               </Badge>
-              <strong className="text-slate-900">{selectedBar.script}</strong>
+              <strong className="text-slate-900 dark:text-slate-100">{selectedBar.script}</strong>
             </div>
             <button
               type="button"
               onClick={() => setShownKey(null)}
-              className="rounded p-1 text-slate-400 hover:bg-slate-200 hover:text-slate-700 cursor-pointer"
+              className="rounded p-1 text-slate-400 hover:bg-slate-200 dark:hover:bg-[#25314a] hover:text-slate-700 dark:hover:text-slate-200 cursor-pointer"
               aria-label="Закрыть"
             >
               <X className="h-3.5 w-3.5" />
             </button>
           </div>
           <dl className="grid grid-cols-[135px_1fr] gap-x-3 gap-y-1">
-            <dt className="text-slate-500 font-medium">Профиль нагрузки</dt>
-            <dd className="text-slate-800">{selectedBar.profile || 'нагрузка скрипта'}</dd>
+            <dt className="text-slate-500 dark:text-slate-400 font-medium">Профиль нагрузки</dt>
+            <dd className="text-slate-800 dark:text-slate-200">{selectedBar.profile || 'нагрузка скрипта'}</dd>
 
-            <dt className="text-slate-500 font-medium">Интервал</dt>
-            <dd className="text-slate-800">
+            <dt className="text-slate-500 dark:text-slate-400 font-medium">Интервал</dt>
+            <dd className="text-slate-800 dark:text-slate-200">
               {dm(selectedBar.from)} — {dm(selectedBar.to)} (~
               {Math.max(1, Math.round((selectedBar.to - selectedBar.from) / 60_000))} мин)
             </dd>
 
             {!!selectedBar.genCount && (
               <>
-                <dt className="text-slate-500 font-medium">Генераторов</dt>
-                <dd className="text-slate-800">
+                <dt className="text-slate-500 dark:text-slate-400 font-medium">Генераторов</dt>
+                <dd className="text-slate-800 dark:text-slate-200">
                   {selectedBar.genCount}
                   {selectedBar.genNames ? `: ${selectedBar.genNames}` : ' (любые свободные на момент старта)'}
                 </dd>
@@ -853,31 +1042,31 @@ export function ScheduleTimeline({
 
             {selectedBar.intensity && (
               <>
-                <dt className="text-slate-500 font-medium">Интенсивность</dt>
-                <dd className="text-slate-800 font-mono">{selectedBar.intensity}</dd>
+                <dt className="text-slate-500 dark:text-slate-400 font-medium">Интенсивность</dt>
+                <dd className="text-slate-800 dark:text-slate-200 font-mono">{selectedBar.intensity}</dd>
               </>
             )}
 
             {selectedBar.env && (
               <>
-                <dt className="text-slate-500 font-medium">Переменные</dt>
-                <dd className="text-slate-800 font-mono whitespace-pre-wrap">{selectedBar.env}</dd>
+                <dt className="text-slate-500 dark:text-slate-400 font-medium">Переменные</dt>
+                <dd className="text-slate-800 dark:text-slate-200 font-mono whitespace-pre-wrap">{selectedBar.env}</dd>
               </>
             )}
 
             {selectedBar.by && (
               <>
-                <dt className="text-slate-500 font-medium">Назначил</dt>
-                <dd className="text-slate-800">{selectedBar.by}</dd>
+                <dt className="text-slate-500 dark:text-slate-400 font-medium">Назначил</dt>
+                <dd className="text-slate-800 dark:text-slate-200">{selectedBar.by}</dd>
               </>
             )}
 
             {(selectedBar.runId || selectedBar.scheduleId) && (
               <>
-                <dt className="text-slate-500 font-medium">Переход</dt>
+                <dt className="text-slate-500 dark:text-slate-400 font-medium">Переход</dt>
                 <dd>
                   {selectedBar.runId ? (
-                    <Link to={`/runs/${selectedBar.runId}`} className="text-indigo-600 hover:underline font-semibold">
+                    <Link to={`/runs/${selectedBar.runId}`} className="text-indigo-600 dark:text-indigo-400 hover:underline font-semibold">
                       Открыть отчёт запуска #{selectedBar.runId} →
                     </Link>
                   ) : selectedBar.scheduleId ? (
@@ -885,12 +1074,12 @@ export function ScheduleTimeline({
                       <button
                         type="button"
                         onClick={() => onJumpToScheduleRow(selectedBar.scheduleId!)}
-                        className="text-indigo-600 hover:underline font-semibold cursor-pointer"
+                        className="text-indigo-600 dark:text-indigo-400 hover:underline font-semibold cursor-pointer"
                       >
                         Перейти к строке #{selectedBar.scheduleId} в очереди ↓
                       </button>
                     ) : (
-                      <Link to="/schedule" className="text-indigo-600 hover:underline font-semibold">
+                      <Link to="/schedule" className="text-indigo-600 dark:text-indigo-400 hover:underline font-semibold">
                         Запись расписания #{selectedBar.scheduleId}
                       </Link>
                     )
@@ -903,4 +1092,4 @@ export function ScheduleTimeline({
       )}
     </div>
   );
-}
+});
