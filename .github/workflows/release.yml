@@ -30,13 +30,19 @@ jobs:
       - name: Сборка (jar, Go-агенты, k6, JRE, архивы)
         # тесты прогоняются локально; в релизной сборке они не нужны и могут задержать публикацию
         run: bash ./build.sh
+      - name: Нарезка k6-lab-linux-amd64.tar.gz частями ≤ 20 МБ
+        run: |
+          cd portable
+          split -b 19M --numeric-suffixes=1 --suffix-length=2 k6-lab-linux-amd64.tar.gz k6-lab-linux-amd64.tar.gz.part
+          ls -lh k6-lab-linux-amd64.tar.gz.part*
       - name: Контрольные суммы
-        run: cd portable && sha256sum k6-lab-linux-amd64.tar.gz k6-lab-linux-arm64.tar.gz k6-lab-portable.zip > SHA256SUMS
+        run: cd portable && sha256sum k6-lab-linux-amd64.tar.gz k6-lab-linux-arm64.tar.gz k6-lab-portable.zip k6-lab-linux-amd64.tar.gz.part* > SHA256SUMS
       - uses: actions/upload-artifact@v4
         with:
           name: k6-lab
           path: |
             portable/k6-lab-linux-amd64.tar.gz
+            portable/k6-lab-linux-amd64.tar.gz.part*
             portable/k6-lab-linux-arm64.tar.gz
             portable/k6-lab-portable.zip
             portable/SHA256SUMS
@@ -49,11 +55,18 @@ jobs:
             **Linux** — `k6-lab-linux-amd64.tar.gz` / `k6-lab-linux-arm64.tar.gz`: JRE 17 внутри, Java ставить не нужно.
             `tar -xzf k6-lab-linux-amd64.tar.gz && cd k6-lab && ./start.sh`, затем в браузере мастер настройки PostgreSQL.
 
+            **По частям ≤ 20 МБ (`k6-lab-linux-amd64.tar.gz.part01`…`partNN`):**
+            ```bash
+            cat k6-lab-linux-amd64.tar.gz.part* > k6-lab-linux-amd64.tar.gz
+            sha256sum -c SHA256SUMS --ignore-missing
+            ```
+
             **Windows** — `k6-lab-portable.zip` (нужна Java 17+): `start.bat`.
 
             В каждом архиве: админка, агенты на Go (linux-amd64/arm64), k6 и k6 с расширениями xk6. Интернет при развёртывании не нужен.
             Контрольные суммы — `SHA256SUMS`.
           files: |
+            portable/k6-lab-linux-amd64.tar.gz.part*
             portable/k6-lab-linux-amd64.tar.gz
             portable/k6-lab-linux-arm64.tar.gz
             portable/k6-lab-portable.zip
