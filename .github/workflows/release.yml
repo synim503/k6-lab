@@ -30,17 +30,25 @@ jobs:
       - name: Сборка (jar, Go-агенты, k6, JRE, архивы)
         # тесты прогоняются локально; в релизной сборке они не нужны и могут задержать публикацию
         run: bash ./build.sh
-      - name: Нарезка k6-lab-linux-amd64.tar.gz частями ≤ 20 МБ
+      - name: Нарезка архивов частями ≤ 20 МБ (облегчённый slim без JRE и полный с JRE)
         run: |
           cd portable
+          split -b 19M --numeric-suffixes=1 --suffix-length=2 k6-lab-linux-amd64-slim.tar.gz k6-lab-linux-amd64-slim.tar.gz.part
           split -b 19M --numeric-suffixes=1 --suffix-length=2 k6-lab-linux-amd64.tar.gz k6-lab-linux-amd64.tar.gz.part
-          ls -lh k6-lab-linux-amd64.tar.gz.part*
+          ls -lh k6-lab-linux-amd64*.tar.gz*
       - name: Контрольные суммы
-        run: cd portable && sha256sum k6-lab-linux-amd64.tar.gz k6-lab-linux-arm64.tar.gz k6-lab-portable.zip k6-lab-linux-amd64.tar.gz.part* > SHA256SUMS
+        run: |
+          cd portable
+          sha256sum k6-lab-linux-amd64-slim.tar.gz k6-lab-linux-arm64-slim.tar.gz \
+                    k6-lab-linux-amd64.tar.gz k6-lab-linux-arm64.tar.gz k6-lab-portable.zip \
+                    k6-lab-linux-amd64-slim.tar.gz.part* k6-lab-linux-amd64.tar.gz.part* > SHA256SUMS
       - uses: actions/upload-artifact@v4
         with:
           name: k6-lab
           path: |
+            portable/k6-lab-linux-amd64-slim.tar.gz
+            portable/k6-lab-linux-amd64-slim.tar.gz.part*
+            portable/k6-lab-linux-arm64-slim.tar.gz
             portable/k6-lab-linux-amd64.tar.gz
             portable/k6-lab-linux-amd64.tar.gz.part*
             portable/k6-lab-linux-arm64.tar.gz
@@ -52,28 +60,39 @@ jobs:
         with:
           generate_release_notes: true
           body: |
-            **Linux (штатная установка с `sudo` или полностью БЕЗ `sudo`)** — `k6-lab-linux-amd64.tar.gz` / `k6-lab-linux-arm64.tar.gz` (JRE 17 внутри, Java ставить не нужно):
+            ### 1. Облегчённая готовая сборка БЕЗ встроенной JRE (когда Java 17+ уже есть на сервере админки)
+            - **`k6-lab-linux-amd64-slim.tar.gz`** (и части ≤ 19 МБ: `k6-lab-linux-amd64-slim.tar.gz.part01`…`partNN`)
+            - Внутри уже всё скомпилировано: `k6-lab-admin.jar`, статический Go-агент `k6-agent`, `k6` и `xk6` для `linux-amd64`. Не тянет встроенную JRE и ARM64-бинари.
+            - На сервере админки нужна **только Java 17+**. На серверах-генераторах **не нужны ни Java, ни Go, ни `sudo`**.
             ```bash
-            tar -xzf k6-lab-linux-amd64.tar.gz && cd k6-lab
-            ./install.sh                # без sudo -> установит в ~/k6-lab и настроит автозапуск; от root -> в /opt/k6-lab
-            # или в произвольный доступный каталог без root:
-            ./install.sh --dir /data/k6-lab --setup-host 0.0.0.0
-            ```
-            Управление сервисом: `~/k6-lab/ctl.sh status | restart | stop | logs`. Разовый запуск в терминале: `./start.sh`.
+            # Если скачивали частями .part*:
+            cat k6-lab-linux-amd64-slim.tar.gz.part* > k6-lab-linux-amd64-slim.tar.gz
+            sha256sum -c SHA256SUMS --ignore-missing
 
-            **По частям ≤ 20 МБ (`k6-lab-linux-amd64.tar.gz.part01`…`partNN`):**
+            # Штатная установка (работает КАК с sudo, ТАК И БЕЗ sudo):
+            tar -xzf k6-lab-linux-amd64-slim.tar.gz && cd k6-lab
+            ./install.sh --setup-host 0.0.0.0
+            ```
+
+            ### 2. Полная сборка со встроенной JRE 17 (если Java на сервере админки не установлена)
+            - **`k6-lab-linux-amd64.tar.gz`** / **`k6-lab-linux-arm64.tar.gz`** (и части ≤ 19 МБ: `k6-lab-linux-amd64.tar.gz.part01`…`partNN`):
             ```bash
             cat k6-lab-linux-amd64.tar.gz.part* > k6-lab-linux-amd64.tar.gz
-            sha256sum -c SHA256SUMS --ignore-missing
+            tar -xzf k6-lab-linux-amd64.tar.gz && cd k6-lab
+            ./install.sh --setup-host 0.0.0.0
             ```
+            Управление сервисом: `~/k6-lab/ctl.sh status | restart | stop | logs`.
 
-            **Windows** — `k6-lab-portable.zip` (нужна Java 17+): `start.bat`.
+            ### 3. Windows
+            - **`k6-lab-portable.zip`** (нужна Java 17+): `start.bat`.
 
-            В каждом архиве: админка, агенты на Go (linux-amd64/arm64), k6 и k6 с расширениями xk6. Интернет при развёртывании не нужен.
-            Контрольные суммы — `SHA256SUMS`.
+            Контрольные суммы всех файлов и частей — в `SHA256SUMS`.
           files: |
-            portable/k6-lab-linux-amd64.tar.gz.part*
+            portable/k6-lab-linux-amd64-slim.tar.gz
+            portable/k6-lab-linux-amd64-slim.tar.gz.part*
+            portable/k6-lab-linux-arm64-slim.tar.gz
             portable/k6-lab-linux-amd64.tar.gz
+            portable/k6-lab-linux-amd64.tar.gz.part*
             portable/k6-lab-linux-arm64.tar.gz
             portable/k6-lab-portable.zip
             portable/SHA256SUMS

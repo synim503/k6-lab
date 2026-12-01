@@ -117,7 +117,26 @@ func main() {
 	}
 	st, _ := os.Stat(out)
 	fmt.Printf("Готово: %s (%d МБ, дистрибутивов: %d)\n", out, st.Size()/1e6, len(items))
-	// Linux-сборки со встроенной JRE: четвёртый аргумент - каталог с temurin-jre17-linux-<arch>.tar.gz
+	// Облегчённые готовые сборки для Linux БЕЗ встроенной JRE (когда Java 17+ уже установлена на сервере)
+	// и только под нужную архитектуру (без балласта чужой архитектуры и .bat-скриптов):
+	for _, pair := range [][2]string{{"amd64", "LINUX_AMD64"}, {"arm64", "LINUX_ARM64"}} {
+		a, archEnum := pair[0], pair[1]
+		var archItems []item
+		for _, it := range items {
+			if it.Arch == archEnum && it.Kind != "JRE" {
+				archItems = append(archItems, it)
+			}
+		}
+		if len(archItems) == 0 {
+			continue
+		}
+		slimOut := filepath.Join(root, "k6-lab-linux-"+a+"-slim.tar.gz")
+		if err := buildLinuxSlimTar(root, a, archItems, slimOut); err != nil {
+			fmt.Fprintln(os.Stderr, err)
+			os.Exit(1)
+		}
+	}
+	// Полные Linux-сборки со встроенной JRE: четвёртый аргумент - каталог с temurin-jre17-linux-<arch>.tar.gz
 	if len(os.Args) > 4 {
 		for _, a := range []string{"amd64", "arm64"} {
 			jre := filepath.Join(os.Args[4], "temurin-jre17-linux-"+a+".tar.gz")

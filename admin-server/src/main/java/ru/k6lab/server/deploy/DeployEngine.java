@@ -474,17 +474,23 @@ public class DeployEngine {
         return install(run, t, agentArtifactId, k6ArtifactId);
     }
 
-    /** Убирает все следы агента независимо от того, как он был установлен (systemd, systemd --user, cron). */
+    /** Убирает все следы агента независимо от того, как он был установлен (systemd, systemd --user, cron, daemon). */
     private void wipeAgent(Remote r, Target old, String home) {
+        boolean touchSystem = old.system() || r.target.system();
         java.util.Set<String> dirs = new java.util.LinkedHashSet<>();
-        for (String d : new String[]{old.dir(), "/opt/k6-agent", "~/k6-agent"}) {
+        String[] candidates = touchSystem
+                ? new String[]{old.dir(), "/opt/k6-agent", "~/k6-agent"}
+                : new String[]{old.dir(), "~/k6-agent"};
+        for (String d : candidates) {
             if (d != null && !d.isBlank()) {
                 dirs.add(d.startsWith("~") ? home + d.substring(1) : d);
             }
         }
-        // 1. все способы запуска: системная служба, пользовательская служба, cron-супервизор
-        r.trySudo("systemctl disable --now k6-agent; rm -f /etc/systemd/system/k6-agent.service; "
-                + "systemctl daemon-reload; systemctl reset-failed k6-agent", MEDIUM);
+        // 1. все способы запуска: системная служба (только при наличии прав system), пользовательская служба, cron/daemon-супервизор
+        if (touchSystem) {
+            r.trySudo("systemctl disable --now k6-agent; rm -f /etc/systemd/system/k6-agent.service; "
+                    + "systemctl daemon-reload; systemctl reset-failed k6-agent", MEDIUM);
+        }
         r.tryExec("export XDG_RUNTIME_DIR=/run/user/$(id -u); systemctl --user disable --now k6-agent; "
                 + "rm -f \"$HOME/.config/systemd/user/k6-agent.service\"; systemctl --user daemon-reload; "
                 + "systemctl --user reset-failed k6-agent", MEDIUM);
@@ -503,7 +509,9 @@ public class DeployEngine {
             r.priv("if [ -f " + abs + "/agent.jar ] || [ -f " + abs + "/k6-agent ] || [ -f " + abs + "/agent.properties ]; "
                     + "then rm -rf " + abs + "; else echo 'в " + d.replace("'", "") + " файлов агента нет - пропускаем'; fi", SHORT);
         }
-        r.trySudo("rm -f " + Units.SYSCTL_FILE, SHORT);
+        if (touchSystem) {
+            r.trySudo("rm -f " + Units.SYSCTL_FILE, SHORT);
+        }
         r.tryExec("find /tmp -maxdepth 1 -name 'k6lab-stage-*' -mmin +60 -exec rm -rf {} + 2>/dev/null || true", SHORT);
     }
 

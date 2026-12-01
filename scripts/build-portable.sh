@@ -188,6 +188,8 @@ echo "== manifest.json и архив"
 (cd agent-go && GOFLAGS=-mod=vendor go run ./tools/pack "../portable" "$K6_NUM" "$AGENT_VERSION" "../vendor/jre")
 echo
 echo "Готово:"
-echo "  portable/k6-lab-portable.zip           - для Windows (нужна Java 17+) и любой ОС с Java"
-echo "  portable/k6-lab-linux-amd64.tar.gz     - для Linux x86_64, JRE внутри (Java ставить не нужно)"
-echo "  portable/k6-lab-linux-arm64.tar.gz     - для Linux ARM64, JRE внутри"
+echo "  portable/k6-lab-linux-amd64-slim.tar.gz - облегчённая сборка для Linux x86_64 БЕЗ JRE (когда Java 17+ уже стоит на сервере)"
+echo "  portable/k6-lab-linux-arm64-slim.tar.gz - облегчённая сборка для Linux ARM64 БЕЗ JRE"
+echo "  portable/k6-lab-linux-amd64.tar.gz      - полная сборка для Linux x86_64 (JRE 17 внутри, Java ставить не нужно)"
+echo "  portable/k6-lab-linux-arm64.tar.gz      - полная сборка для Linux ARM64 (JRE 17 внутри)"
+echo "  portable/k6-lab-portable.zip            - для Windows (нужна Java 17+) и любой ОС с Java"

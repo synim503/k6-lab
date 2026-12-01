@@ -283,18 +283,21 @@ else
 fi
 
 copy_if_different "portable/k6-lab/k6-lab-admin.jar" "$OUT_DIR/k6-lab-admin.jar"
+if [ -f "portable/k6-lab-linux-amd64-slim.tar.gz" ]; then
+  copy_if_different "portable/k6-lab-linux-amd64-slim.tar.gz" "$OUT_DIR/k6-lab-linux-amd64-slim.tar.gz"
+fi
 if [ -f "portable/k6-lab-linux-amd64.tar.gz" ]; then
   copy_if_different "portable/k6-lab-linux-amd64.tar.gz" "$OUT_DIR/k6-lab-linux-amd64.tar.gz"
   if command -v sha256sum >/dev/null 2>&1; then
-    (cd "$OUT_DIR" && sha256sum k6-lab-linux-amd64.tar.gz > SHA256SUMS)
+    (cd "$OUT_DIR" && sha256sum k6-lab-linux-amd64*.tar.gz > SHA256SUMS)
   fi
   echo
   echo "Готово:"
-  ls -lh "$OUT_DIR/k6-lab-linux-amd64.tar.gz" "$OUT_DIR/k6-lab-admin.jar"
+  ls -lh "$OUT_DIR"/k6-lab-linux-amd64*.tar.gz "$OUT_DIR/k6-lab-admin.jar"
   [ -f "$OUT_DIR/SHA256SUMS" ] && cat "$OUT_DIR/SHA256SUMS"
 else
   copy_if_different "portable/k6-lab-portable.zip" "$OUT_DIR/k6-lab-portable.zip"
   echo
   echo "Готово (без встроенной JRE, т.к. архив JRE не найден):"
-  ls -lh "$OUT_DIR/k6-lab-portable.zip" "$OUT_DIR/k6-lab-admin.jar"
+  ls -lh "$OUT_DIR"/k6-lab-* "$OUT_DIR/k6-lab-admin.jar"
 fi
