@@ -198,6 +198,16 @@ export function GeneratorDetailPage() {
     onError: (e: Error) => toast.error(e.message),
   });
 
+  const forceDeleteMut = useMutation({
+    mutationFn: () => apiFetch(`/api/v1/generators/${id}/uninstall?force=true`, { method: 'POST' }),
+    onSuccess: () => {
+      toast.success('Генератор удалён из базы');
+      qc.invalidateQueries({ queryKey: ['generators'] });
+      navigate('/generators');
+    },
+    onError: (e: Error) => toast.error(e.message),
+  });
+
   if (isLoading || !data) return <Spinner label="Загрузка генератора…" />;
 
   const g = data.generator;
@@ -224,6 +234,16 @@ export function GeneratorDetailPage() {
       variant: 'danger',
     });
     if (ok) uninstallMut.mutate();
+  };
+
+  const handleForceDelete = async () => {
+    const ok = await confirm({
+      title: 'Удалить запись генератора из базы',
+      message: `Генератор «${g.name}» (${g.host}) будет сразу удалён из базы админки без подключения по SSH и без sudo.`,
+      confirmText: 'Удалить из базы',
+      variant: 'danger',
+    });
+    if (ok) forceDeleteMut.mutate();
   };
 
   return (
@@ -289,6 +309,18 @@ export function GeneratorDetailPage() {
               <Wrench className="h-3.5 w-3.5" />
               Редеплой
             </Button>
+            {(g.status === 'ERROR' || g.status === 'OFFLINE') && (
+              <Button
+                variant="outline"
+                size="sm"
+                loading={forceDeleteMut.isPending}
+                disabled={g.busy}
+                onClick={handleForceDelete}
+              >
+                <Trash2 className="h-3.5 w-3.5 text-rose-600" />
+                Удалить из базы
+              </Button>
+            )}
             <Button
               variant="danger"
               size="sm"

@@ -215,11 +215,18 @@ public class DeployEngine {
     /** Шаги 1-2: подключение и проверки. Соединение возвращается открытым вызывающему. */
     PreflightReport preflight(DeployRun run, Target t, boolean strict, java.util.function.Consumer<SshConnection> keep,
                               long requiredKb) throws Exception {
+        return preflight(run, t, strict, false, false, keep, requiredKb);
+    }
+
+    PreflightReport preflight(DeployRun run, Target t, boolean strict, boolean requireSystemAlways,
+                              boolean requireSystemIfInstalled, java.util.function.Consumer<SshConnection> keep,
+                              long requiredKb) throws Exception {
         DeployLog log = run.log();
         SshConnection ssh = run.step("Подключение по SSH, проверка ключа хоста", () -> connect(t, log));
         keep.accept(ssh);
         Remote r = new Remote(ssh, log, t);
-        PreflightReport rep = run.step("Pre-flight проверки хоста", () -> doPreflight(r, t, requiredKb));
+        PreflightReport rep = run.step("Pre-flight проверки хоста",
+                () -> doPreflight(r, t, requiredKb, requireSystemAlways, requireSystemIfInstalled));
         for (String w : rep.warnings) {
             log.line("⚠ " + w);
         }
@@ -232,7 +239,8 @@ public class DeployEngine {
         return rep;
     }
 
-    private PreflightReport doPreflight(Remote r, Target t, long requiredKb) {
+    private PreflightReport doPreflight(Remote r, Target t, long requiredKb,
+                                        boolean requireSystemAlways, boolean requireSystemIfInstalled) {
         PreflightReport rep = new PreflightReport();
         String uname = r.exec("uname -s -m", SHORT);
         rep.uname = uname;
@@ -255,25 +263,59 @@ public class DeployEngine {
             }
         }
 
+        String requestedDir = t.dir().startsWith("~") ? rep.home + t.dir().substring(1) : t.dir();
+        rep.effectiveMode = t.mode();
+        rep.effectiveDir = requestedDir;
+
         if (t.system()) {
-            if (!rep.systemd) {
-                rep.error("Системный режим требует systemd (каталог /run/systemd/system не найден)");
-            }
             ExecResult sudo = r.trySudo("id -u", SHORT);
-            if (!sudo.ok() || !sudo.stdoutTrim().equals("0")) {
-                rep.sudoOk = false;
-                rep.error("sudo не работает для этой учётки (" + (sudo.stderr().isBlank() ? "код " + sudo.exitCode()
-                        : sudo.stderr().strip()) + "). Агент ставится системным сервисом systemd и требует root или sudo: "
-                        + "проверьте пароль sudo в SSH-учётке или права в sudoers (допустим sudo без пароля, NOPASSWD). "
-                        + "Без sudo установите агент в пользовательском режиме («Расширенно»).");
-            }
-            for (String tool : new String[]{"useradd", "install", "systemctl"}) {
-                if (rep.sudoOk && !r.trySudo("command -v " + tool, SHORT).ok()) {
-                    rep.error("На хосте нет утилиты " + tool);
+            boolean hasSudo = sudo.ok() && sudo.stdoutTrim().equals("0");
+            rep.sudoOk = hasSudo;
+            boolean missingSysTools = false;
+            String missingToolName = null;
+            if (rep.systemd && hasSudo) {
+                for (String tool : new String[]{"useradd", "install", "systemctl"}) {
+                    if (!r.trySudo("command -v " + tool, SHORT).ok()) {
+                        missingSysTools = true;
+                        missingToolName = tool;
+                        break;
+                    }
                 }
             }
-            rep.supervisor = Generator.Supervisor.SYSTEMD;
-        } else {
+
+            if (rep.systemd && hasSudo && !missingSysTools) {
+                rep.supervisor = Generator.Supervisor.SYSTEMD;
+            } else {
+                boolean existingRootAgent = requireSystemIfInstalled && r.tryExec(
+                        "test -f /etc/systemd/system/k6-agent.service || test -f /opt/k6-agent/agent.jar || test -f /opt/k6-agent/k6-agent || test -f /opt/k6-agent/agent.properties",
+                        SHORT).ok();
+                if (requireSystemAlways || existingRootAgent) {
+                    if (!rep.systemd) {
+                        rep.error("Системный режим требует systemd (каталог /run/systemd/system не найден)");
+                    }
+                    if (!hasSudo) {
+                        rep.error("sudo не работает для этой учётки (" + (sudo.stderr().isBlank() ? "код " + sudo.exitCode()
+                                : sudo.stderr().strip()) + "): невозможно управлять уже установленным системным сервисом /opt/k6-agent без прав root/sudo.");
+                    }
+                    if (missingSysTools) {
+                        rep.error("На хосте нет утилиты " + missingToolName);
+                    }
+                } else {
+                    // Автоматический переход на установку БЕЗ sudo в пользовательский режим (~/k6-agent)
+                    rep.effectiveMode = Generator.InstallMode.USER;
+                    boolean customDirWritable = !"/opt/k6-agent".equals(requestedDir)
+                            && r.tryExec("d=" + q(requestedDir) + "; while [ ! -e \"$d\" ]; do d=$(dirname \"$d\"); done; test -w \"$d\"", SHORT).ok();
+                    rep.effectiveDir = customDirWritable ? requestedDir : rep.home + "/k6-agent";
+                    String reason = !hasSudo
+                            ? "нет прав root/sudo у пользователя " + r.ssh.credential().username()
+                            : (!rep.systemd ? "нет системного systemd" : "нет системной утилиты " + missingToolName);
+                    rep.warn("Автоматический переход на установку БЕЗ sudo (" + reason
+                            + "): агент устанавливается в пользовательском режиме в " + rep.effectiveDir);
+                }
+            }
+        }
+
+        if (rep.effectiveMode == Generator.InstallMode.USER) {
             String l = r.tryExec("loginctl show-user \"$(id -un)\" -p Linger 2>/dev/null", SHORT).stdoutTrim();
             rep.linger = l.contains("Linger=yes");
             rep.cron = r.tryExec("command -v crontab", SHORT).ok();
@@ -294,8 +336,8 @@ public class DeployEngine {
             }
         }
 
-        // свободное место (на ближайшем существующем предке каталога установки)
-        String dir = t.dir().startsWith("~") ? rep.home + t.dir().substring(1) : t.dir();
+        // свободное место (на ближайшем существующем предке фактического каталога установки)
+        String dir = rep.effectiveDir;
         String df = r.tryExec("d=" + q(dir) + "; while [ ! -e \"$d\" ]; do d=$(dirname \"$d\"); done; df -Pk \"$d\" | awk 'NR==2{print $4}'",
                 SHORT).stdoutTrim();
         try {
@@ -447,31 +489,32 @@ public class DeployEngine {
         }
     }
 
-    /** Результат установки: режим запуска, определённый pre-flight. */
-    public record InstallResult(Generator.Supervisor supervisor, Arch arch, String osName, String dir) {
+    /** Результат установки: фактический режим (SYSTEM или авто-переход в USER без sudo) и способ запуска. */
+    public record InstallResult(Generator.InstallMode mode, Generator.Supervisor supervisor, Arch arch, String osName, String dir) {
     }
 
     /**
-     * Жёсткий редеплой: сначала проверяется, что новая установка возможна (SSH, sudo, systemd), потом со старого агента
-     * снимается всё (сервис systemd системный и пользовательский, cron, процессы агента и k6, каталоги установки, sysctl),
-     * затем агент ставится с нуля системным сервисом systemd. Если проверка не пройдена, старый агент не трогается.
-     *
-     * @param old состояние как есть на хосте (режим, каталог, способ запуска), чтобы найти и убрать прежнюю установку
-     * @param t   желаемая установка (системный режим)
+     * Жёсткий редеплой: сначала проверяется доступность хоста, со старого агента снимается всё, затем агент ставится с нуля.
+     * Если на хосте не было работающего системного сервиса /opt/k6-agent и у учётки нет sudo, установка автоматически
+     * переключится в пользовательский режим без sudo (~/k6-agent).
      */
     public InstallResult hardRedeploy(DeployRun run, Target old, Target t, Long agentArtifactId, Long k6ArtifactId) throws Exception {
         validate(t);
         SshConnection[] holder = new SshConnection[1];
+        Target resolvedTarget = t;
         try {
-            PreflightReport rep = preflight(run, t, true, c -> holder[0] = c, 600 * 1024);
-            Remote r = new Remote(holder[0], run.log(), t);
+            PreflightReport rep = preflight(run, t, true, false, old.system(), c -> holder[0] = c, 600 * 1024);
+            resolvedTarget = new Target(t.generatorId(), t.name(), t.host(), t.port(), t.credentialId(),
+                    rep.effectiveMode, rep.effectiveDir, t.serverUrl(),
+                    t.tuneOs() && rep.effectiveMode == Generator.InstallMode.SYSTEM, rep.supervisor);
+            Remote r = new Remote(holder[0], run.log(), resolvedTarget);
             run.stage("Снос старого агента: сервисы, процессы, файлы", () -> wipeAgent(r, old, rep.home));
         } finally {
             if (holder[0] != null) {
                 holder[0].close();
             }
         }
-        return install(run, t, agentArtifactId, k6ArtifactId);
+        return install(run, resolvedTarget, agentArtifactId, k6ArtifactId);
     }
 
     /** Убирает все следы агента независимо от того, как он был установлен (systemd, systemd --user, cron, daemon). */
@@ -524,16 +567,16 @@ public class DeployEngine {
         Remote remote = null;
         String dir = t.dir();
         String stage = null;
+        Target effectiveTarget = t;
         try {
-            rep = preflight(run, t, true, c -> holder[0] = c, 600 * 1024);
+            rep = preflight(run, t, true, false, false, c -> holder[0] = c, 600 * 1024);
             final PreflightReport report = rep;
-            remote = new Remote(holder[0], log, t);
+            final Target target = new Target(t.generatorId(), t.name(), t.host(), t.port(), t.credentialId(),
+                    report.effectiveMode, report.effectiveDir, t.serverUrl(),
+                    t.tuneOs() && report.effectiveMode == Generator.InstallMode.SYSTEM, report.supervisor);
+            effectiveTarget = target;
+            remote = new Remote(holder[0], log, target);
             final Remote r = remote;
-            final Target target = t.dir().startsWith("~")
-                    ? new Target(t.generatorId(), t.name(), t.host(), t.port(), t.credentialId(), t.mode(),
-                    rep.home + t.dir().substring(1), t.serverUrl(), t.tuneOs(), rep.supervisor)
-                    : new Target(t.generatorId(), t.name(), t.host(), t.port(), t.credentialId(), t.mode(),
-                    t.dir(), t.serverUrl(), t.tuneOs(), rep.supervisor);
             dir = target.dir();
             final String d = dir;
             Artifacts arts = pickArtifacts(rep.arch, agentArtifactId, k6ArtifactId, true);
@@ -616,11 +659,11 @@ public class DeployEngine {
 
             run.stage("Ожидание регистрации агента (до " + props.getDeploy().getRegistrationTimeout().toSeconds() + " с)",
                     () -> awaitRegistration(r, target, since));
-            log.line("Установка завершена: агент " + target.name() + " онлайн");
-            return new InstallResult(report.supervisor, report.arch, report.osName, d);
+            log.line("Установка завершена: агент " + target.name() + " онлайн (" + target.mode() + ", " + d + ")");
+            return new InstallResult(target.mode(), report.supervisor, report.arch, report.osName, d);
         } catch (Exception e) {
             if (serviceTouched && remote != null) {
-                rollbackInstall(remote, run, t, dir, rep == null ? null : rep.supervisor);
+                rollbackInstall(remote, run, effectiveTarget, dir, rep == null ? null : rep.supervisor);
                 throw new RolledBack(e);
             }
             throw e;
@@ -770,7 +813,7 @@ public class DeployEngine {
         Remote remote = null;
         String stage = null;
         try {
-            PreflightReport rep = preflight(run, t, true, c -> holder[0] = c, 600 * 1024);
+            PreflightReport rep = preflight(run, t, true, t.system(), t.system(), c -> holder[0] = c, 600 * 1024);
             remote = new Remote(holder[0], log, t);
             final Remote r = remote;
             Artifacts arts = pickArtifacts(rep.arch, agentArtifactId, k6ArtifactId, true);
@@ -924,16 +967,46 @@ public class DeployEngine {
             holder[0] = run.step("Подключение по SSH, проверка ключа хоста", () -> connect(t, run.log()));
             Remote r = new Remote(holder[0], run.log(), t);
             String d = resolveDir(r, t.dir());
+            String abs = q(d);
+            boolean filesExist = r.tryExec("[ -f " + abs + "/agent.jar ] || [ -f " + abs + "/k6-agent ] || [ -f " + abs + "/agent.properties ]", SHORT).ok();
+            boolean sysUnitExists = t.system() && r.tryExec("test -f /etc/systemd/system/k6-agent.service", SHORT).ok();
+
+            boolean canUseSudo = false;
+            if (t.system()) {
+                ExecResult sudo = r.trySudo("id -u", SHORT);
+                canUseSudo = sudo.ok() && sudo.stdoutTrim().equals("0");
+            }
+
+            if (t.system() && !canUseSudo) {
+                if (!filesExist && !sysUnitExists) {
+                    run.log().line("На хосте в " + d + " нет установленного системного агента — sudo не требуется, очищаем пользовательские следы.");
+                    Target userFallback = new Target(t.generatorId(), t.name(), t.host(), t.port(), t.credentialId(),
+                            Generator.InstallMode.USER, d, t.serverUrl(), false, Generator.Supervisor.CRON);
+                    Remote ur = new Remote(holder[0], run.log(), userFallback);
+                    ur.tryExec("export XDG_RUNTIME_DIR=/run/user/$(id -u); systemctl --user disable --now k6-agent 2>/dev/null || true; "
+                            + "rm -f \"$HOME/.config/systemd/user/k6-agent.service\"", SHORT);
+                    ur.tryExec("crontab -l 2>/dev/null | grep -v " + q(Units.CRON_MARK) + " | crontab -", SHORT);
+                    return;
+                }
+                if (t.supervisor() == null) {
+                    run.log().line("⚠ Этот генератор не завершил установку и у учётки нет sudo — системный каталог " + d + " не затрагиваем.");
+                    return;
+                }
+                throw new SshFailure("Не удалось остановить системный сервис /opt/k6-agent без прав sudo. "
+                        + "Либо укажите учётку с sudo, либо нажмите «Удалить из базы (без SSH)».");
+            }
+
             Generator.Supervisor sup = t.supervisor() != null ? t.supervisor()
                     : (t.system() ? Generator.Supervisor.SYSTEMD : Generator.Supervisor.CRON);
             Target target = new Target(t.generatorId(), t.name(), t.host(), t.port(), t.credentialId(), t.mode(),
                     d, t.serverUrl(), t.tuneOs(), sup);
             run.stage("Остановка и удаление сервиса", () -> disableService(r, target));
             run.stage("Удаление файлов агента", () -> {
-                String abs = q(d);
-                // защита от катастрофы: удаляем только каталог, где реально лежит агент
-                r.priv("[ -f " + abs + "/agent.jar ] || [ -f " + abs + "/k6-agent ] || [ -f " + abs + "/agent.properties ] || "
-                        + "{ echo 'в каталоге нет файлов агента - не удаляем'; exit 0; }; rm -rf " + abs, SHORT);
+                if (!filesExist) {
+                    run.log().line("В каталоге " + d + " нет файлов агента — удаление каталога пропущено");
+                } else {
+                    r.priv("rm -rf " + abs, SHORT);
+                }
                 if (target.system() && target.tuneOs()) {
                     r.trySudo("rm -f " + Units.SYSCTL_FILE, SHORT);
                 }

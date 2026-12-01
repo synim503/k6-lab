@@ -276,7 +276,12 @@ public class InfraApiController {
 
     @PostMapping("/generators/{id}/uninstall")
     @PreAuthorize("hasRole('ADMIN')")
-    public Map<String, Object> uninstall(@PathVariable Long id) {
+    public Map<String, Object> uninstall(@PathVariable Long id,
+                                         @RequestParam(defaultValue = "false") boolean force) {
+        if (force) {
+            deploy.forceDelete(id);
+            return Map.of("ok", true, "forceDeleted", true);
+        }
         Deployment d = deploy.startUninstall(id);
         return Map.of("ok", true, "deploymentId", d.getId());
     }

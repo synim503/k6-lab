@@ -21,6 +21,8 @@ public class PreflightReport {
     public Boolean portReachable;
     public Long clockSkewMs;
     public boolean existingInstall;
+    public Generator.InstallMode effectiveMode;
+    public String effectiveDir;
     public Generator.Supervisor supervisor;
     public final List<String> warnings = new ArrayList<>();
     public final List<String> errors = new ArrayList<>();

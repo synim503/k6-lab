@@ -193,6 +193,20 @@ public class DeployService {
         }
     }
 
+    /** Принудительное удаление записи генератора из БД без подключения по SSH (если хост недоступен или нет прав на хосте). */
+    public void forceDelete(Long generatorId) {
+        synchronized (lockForGen(generatorId)) {
+            Generator g = idle(generatorId, "удалить из базы");
+            audit.record("generator.force_delete", "generator", generatorId, Map.of("name", g.getName(), "host", g.getHost()));
+            sessions.get(g.getId()).ifPresent(s -> {
+                sessions.unregister(s);
+                s.close("generator force-deleted");
+            });
+            metrics.forget(g.getId());
+            store.deleteGenerator(g.getId());
+        }
+    }
+
     /**
      * Жёсткий редеплой: со старого агента снимается всё (любой способ запуска, процессы, каталоги), затем агент ставится
      * заново системным сервисом systemd с актуальными дистрибутивами. Запись генератора, его имя и история сохраняются.
@@ -276,6 +290,8 @@ public class DeployService {
                     DeployEngine.InstallResult res = engine.install(run, targetOf(g),
                             asLong(d.getParams().get("agentArtifactId")), asLong(d.getParams().get("k6ArtifactId")));
                     store.updateGenerator(g.getId(), x -> {
+                        x.setInstallMode(res.mode());
+                        x.setTuneOs(x.isTuneOs() && res.mode() == Generator.InstallMode.SYSTEM);
                         x.setSupervisor(res.supervisor());
                         x.setArch(res.arch() == null ? null : res.arch().name());
                         x.setOsName(res.osName());
@@ -285,8 +301,8 @@ public class DeployService {
                 case REDEPLOY -> {
                     Generator g = store.loadGenerator(d.getGeneratorId());
                     Target old = targetOf(g);
-                    // жёсткий редеплой - всегда системный сервис systemd в стандартном каталоге; повтор установки после ошибки
-                    // сохраняет режим и каталог, выбранные для генератора
+                    // жёсткий редеплой пытается поставить системный сервис (с авто-переходом в USER, если прав sudo нет и старого /opt/k6-agent нет);
+                    // повтор установки после ошибки сохраняет выбранный режим и каталог
                     boolean keep = Boolean.TRUE.equals(d.getParams().get("keepMode"));
                     Generator.InstallMode freshMode = keep ? g.getInstallMode() : Generator.InstallMode.SYSTEM;
                     String freshDir = keep && g.getInstallDir() != null && !g.getInstallDir().isBlank() ? g.getInstallDir()
@@ -296,7 +312,8 @@ public class DeployService {
                     store.updateGenerator(g.getId(), x -> x.setStatus(Generator.Status.INSTALLING));
                     DeployEngine.InstallResult res = engine.hardRedeploy(run, old, fresh, null, null);
                     store.updateGenerator(g.getId(), x -> {
-                        x.setInstallMode(freshMode);
+                        x.setInstallMode(res.mode());
+                        x.setTuneOs(x.isTuneOs() && res.mode() == Generator.InstallMode.SYSTEM);
                         x.setSupervisor(res.supervisor());
                         x.setArch(res.arch() == null ? null : res.arch().name());
                         x.setOsName(res.osName());
@@ -308,7 +325,17 @@ public class DeployService {
                 case RESTART -> engine.restart(run, targetOf(store.loadGenerator(d.getGeneratorId())));
                 case UNINSTALL -> {
                     Generator g = store.loadGenerator(d.getGeneratorId());
-                    engine.uninstall(run, targetOf(g));
+                    boolean neverInstalled = g.getSupervisor() == null && g.getLastHelloAt() == null;
+                    try {
+                        engine.uninstall(run, targetOf(g));
+                    } catch (Exception ex) {
+                        if (neverInstalled) {
+                            dlog.line("⚠ Очистка на хосте пропущена (" + dlog.masker().mask(String.valueOf(ex.getMessage()))
+                                    + "), так как агент не был установлен — удаляем запись генератора из базы.");
+                        } else {
+                            throw ex;
+                        }
+                    }
                     // закрываем активную WebSocket-сессию, чистим метрики и удаляем запись: агент больше не подключится
                     sessions.get(g.getId()).ifPresent(s -> {
                         sessions.unregister(s);

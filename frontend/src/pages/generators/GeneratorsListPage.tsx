@@ -112,7 +112,6 @@ export function GeneratorsListPage() {
   const [qPort, setQPort] = useState('22');
   const [qUser, setQUser] = useState('root');
   const [qMode, setQMode] = useState<'SYSTEM' | 'USER'>('SYSTEM');
-  const [qModeTouched, setQModeTouched] = useState(false);
   const [qDir, setQDir] = useState('');
   const [qAuthType, setQAuthType] = useState<'PASSWORD' | 'KEY'>('PASSWORD');
   const [qPassword, setQPassword] = useState('');
@@ -707,17 +706,7 @@ export function GeneratorsListPage() {
                 </div>
                 <div>
                   <label className="block text-xs font-medium text-slate-700 mb-1">Пользователь SSH *</label>
-                  <Input
-                    value={qUser}
-                    onChange={(e) => {
-                      const val = e.target.value;
-                      setQUser(val);
-                      if (!qModeTouched && !qSudo) {
-                        setQMode(val.trim() && val.trim() !== 'root' ? 'USER' : 'SYSTEM');
-                      }
-                    }}
-                    placeholder="root / ubuntu"
-                  />
+                  <Input value={qUser} onChange={(e) => setQUser(e.target.value)} placeholder="root / ubuntu" />
                 </div>
               </div>
               <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
@@ -725,13 +714,10 @@ export function GeneratorsListPage() {
                   <label className="block text-xs font-medium text-slate-700 mb-1">Режим установки на хосте</label>
                   <Select
                     value={qMode}
-                    onChange={(e) => {
-                      setQModeTouched(true);
-                      setQMode(e.target.value as 'SYSTEM' | 'USER');
-                    }}
+                    onChange={(e) => setQMode(e.target.value as 'SYSTEM' | 'USER')}
                   >
-                    <option value="SYSTEM">Системный (/opt/k6-agent, root или sudo)</option>
-                    <option value="USER">Без sudo (пользовательский, в ~/k6-agent)</option>
+                    <option value="SYSTEM">Авто (с sudo — системный; нет прав — без sudo в ~/k6-agent)</option>
+                    <option value="USER">Сразу без sudo (пользовательский, в ~/k6-agent)</option>
                   </Select>
                 </div>
                 <div>
@@ -744,8 +730,8 @@ export function GeneratorsListPage() {
               </div>
               {qMode === 'SYSTEM' ? (
                 <div>
-                  <label className="block text-xs font-medium text-slate-700 mb-1">Пароль sudo (если не root и нет NOPASSWD)</label>
-                  <Input type="password" value={qSudo} onChange={(e) => setQSudo(e.target.value)} placeholder="Необязательно" />
+                  <label className="block text-xs font-medium text-slate-700 mb-1">Пароль sudo (если есть права sudo с паролем)</label>
+                  <Input type="password" value={qSudo} onChange={(e) => setQSudo(e.target.value)} placeholder="Оставьте пустым — если прав нет, агент встанет без sudo" />
                 </div>
               ) : (
                 <div>
@@ -826,8 +812,8 @@ export function GeneratorsListPage() {
                 <div>
                   <label className="block text-xs font-medium text-slate-700 mb-1">Режим установки</label>
                   <Select value={bMode} onChange={(e) => setBMode(e.target.value as 'SYSTEM' | 'USER')}>
-                    <option value="SYSTEM">SYSTEM (systemd, root/sudo)</option>
-                    <option value="USER">USER (без sudo, в домашний каталог)</option>
+                    <option value="SYSTEM">Авто / SYSTEM (если нет sudo — ставит в ~/k6-agent)</option>
+                    <option value="USER">USER (сразу без sudo, в ~/k6-agent)</option>
                   </Select>
                 </div>
               </div>
@@ -872,8 +858,8 @@ export function GeneratorsListPage() {
                 <div>
                   <label className="block text-xs font-medium text-slate-700 mb-1">Режим установки</label>
                   <Select value={aMode} onChange={(e) => setAMode(e.target.value as 'SYSTEM' | 'USER')}>
-                    <option value="SYSTEM">SYSTEM (systemd)</option>
-                    <option value="USER">USER (без root)</option>
+                    <option value="SYSTEM">Авто / SYSTEM (если нет sudo — ставит в ~/k6-agent)</option>
+                    <option value="USER">USER (сразу без sudo)</option>
                   </Select>
                 </div>
               </div>
