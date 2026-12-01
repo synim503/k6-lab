@@ -106,7 +106,7 @@ final class Units {
                   rm -f "$STOPFILE"
                   is_running && return 0
                   cd "$DIR" || exit 1
-                  nohup @@CMD@@ </dev/null >>"$DIR/logs/agent-stderr.log" 2>&1 &
+                  nohup @@CMD@@ </dev/null >>"$DIR/logs/agent-stderr.log" 2>&1 9>&- &
                   echo $! > "$PIDFILE"
                 }
                 ensure() {
@@ -115,7 +115,8 @@ final class Units {
                 }
                 daemon_loop() {
                   echo $$ > "$SUP_PIDFILE"
-                  trap 'rm -f "$SUP_PIDFILE"; exit 0' INT TERM EXIT
+                  child=""
+                  trap '[ -n "$child" ] && kill "$child" 2>/dev/null || true; rm -f "$SUP_PIDFILE"; exit 0' INT TERM EXIT
                   while [ ! -f "$STOPFILE" ]; do
                     if ! is_running; then
                       cd "$DIR" || exit 1
@@ -123,6 +124,7 @@ final class Units {
                       child=$!
                       echo "$child" > "$PIDFILE"
                       wait "$child" 2>/dev/null || true
+                      child=""
                     else
                       sleep 3
                       continue
@@ -135,9 +137,9 @@ final class Units {
                   rm -f "$STOPFILE"
                   if ! is_sup_running; then
                     if command -v setsid >/dev/null 2>&1; then
-                      nohup setsid "$DIR/bin/agent-ctl.sh" daemon-loop >/dev/null 2>&1 </dev/null &
+                      nohup setsid "$DIR/bin/agent-ctl.sh" daemon-loop >/dev/null 2>&1 </dev/null 9>&- &
                     else
-                      nohup "$DIR/bin/agent-ctl.sh" daemon-loop >/dev/null 2>&1 </dev/null &
+                      nohup "$DIR/bin/agent-ctl.sh" daemon-loop >/dev/null 2>&1 </dev/null 9>&- &
                     fi
                   fi
                   i=0
@@ -148,6 +150,8 @@ final class Units {
                   if is_sup_running; then
                     spid="$(cat "$SUP_PIDFILE" 2>/dev/null)"
                     [ -n "$spid" ] && kill "$spid" 2>/dev/null
+                    sleep 1
+                    [ -n "$spid" ] && kill -9 "$spid" 2>/dev/null
                   fi
                   if is_running; then
                     pid="$(cat "$PIDFILE")"
@@ -156,7 +160,7 @@ final class Units {
                     while is_running && [ $i -lt 20 ]; do sleep 1; i=$((i+1)); done
                     is_running && kill -9 "$pid" 2>/dev/null
                   fi
-                  rm -f "$PIDFILE" "$SUP_PIDFILE"
+                  rm -f "$PIDFILE" "$SUP_PIDFILE" "$LOCKFILE"
                 }
                 if [ "$1" = "daemon-loop" ]; then
                   daemon_loop
@@ -173,11 +177,18 @@ final class Units {
                     *) echo "usage: $0 {start|stop|restart|ensure|daemon|status}"; exit 2 ;;
                   esac
                 }
-                if command -v flock >/dev/null 2>&1 && [ "$1" != "status" ]; then
-                  ( flock -w 15 9 || exit 1; run_cmd "$1" ) 9>"$LOCKFILE"
-                else
-                  run_cmd "$1"
-                fi
+                case "$1" in
+                  start|ensure|daemon)
+                    if command -v flock >/dev/null 2>&1; then
+                      ( flock -n 9 || exit 0; run_cmd "$1" ) 9>"$LOCKFILE"
+                    else
+                      run_cmd "$1"
+                    fi
+                    ;;
+                  *)
+                    run_cmd "$1"
+                    ;;
+                esac
                 """.replace("@@MARKER@@", marker).replace("@@CMD@@", nativeAgent ? "\"$DIR/k6-agent\" --agent.home=\"$DIR\""
                 : "\"$DIR/jre/bin/java\" -Xmx256m -XX:+ExitOnOutOfMemoryError -jar \"$DIR/agent.jar\" --agent.home=\"$DIR\"");
     }

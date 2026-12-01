@@ -91,18 +91,22 @@ OWNER="$( [ -d "$DIR" ] && stat -c %U "$DIR" 2>/dev/null || id -un )"
 stop_app() {
   if has_system_unit; then
     $SUDO systemctl stop "$SERVICE" || true
+  fi
+  if [ -z "$SUDO" ] && [ -x "$NEW/ctl.sh" ]; then
+    "$NEW/ctl.sh" stop-all || true
   elif [ -z "$SUDO" ] && [ -x "$DIR/ctl.sh" ]; then
-    "$DIR/ctl.sh" stop || true
+    "$DIR/ctl.sh" stop-all || "$DIR/ctl.sh" stop || true
   elif has_user_unit; then
     XDG_RUNTIME_DIR="${XDG_RUNTIME_DIR:-/run/user/$(id -u)}" systemctl --user stop "$SERVICE" || true
-  else
-    $SUDO pkill -f "[k]6-lab-admin.jar" 2>/dev/null || true
-    for _ in $(seq 1 20); do
-      pgrep -f "[k]6-lab-admin.jar" >/dev/null 2>&1 || break
-      sleep 1
-    done
-    $SUDO pkill -9 -f "[k]6-lab-admin.jar" 2>/dev/null || true
   fi
+  $SUDO pkill -f "[c]tl.sh (daemon|watchdog)-loop" 2>/dev/null || true
+  $SUDO pkill -f "[k]6-lab-admin.jar" 2>/dev/null || true
+  for _ in $(seq 1 15); do
+    pgrep -f "[k]6-lab-admin.jar" >/dev/null 2>&1 || break
+    sleep 1
+  done
+  $SUDO pkill -9 -f "[c]tl.sh (daemon|watchdog)-loop" 2>/dev/null || true
+  $SUDO pkill -9 -f "[k]6-lab-admin.jar" 2>/dev/null || true
 }
 
 start_app() {
@@ -171,7 +175,13 @@ fi
 
 echo "== Замена и запуск"
 $SUDO rm -rf "$PREV"
-[ -d "$DIR" ] && $SUDO mv "$DIR" "$PREV"
+if [ -d "$DIR" ]; then
+  $SUDO mv "$DIR" "$PREV"
+  $SUDO rm -rf "$PREV/run" 2>/dev/null || true
+  $SUDO mkdir -p "$PREV/run" 2>/dev/null || true
+  $SUDO sh -c ": > $(printf "'%s'" "$PREV/run/stopped")" 2>/dev/null || true
+  $SUDO chmod -x "$PREV/ctl.sh" "$PREV/start.sh" 2>/dev/null || true
+fi
 $SUDO mv "$NEW" "$DIR"
 start_app
 if healthy; then
@@ -181,7 +191,11 @@ else
   echo "✖ Новая версия не поднялась за ${WAIT} с — откат"
   stop_app
   $SUDO rm -rf "$DIR"
-  [ -d "$PREV" ] && $SUDO mv "$PREV" "$DIR"
+  if [ -d "$PREV" ]; then
+    $SUDO mv "$PREV" "$DIR"
+    $SUDO chmod +x "$DIR"/*.sh 2>/dev/null || true
+    $SUDO rm -f "$DIR/run/stopped" 2>/dev/null || true
+  fi
   start_app || true
   exit 1
 fi

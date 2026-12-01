@@ -1,13 +1,6 @@
 #!/bin/sh
-# Штатная установка портативной сборки k6-lab ОДНОЙ КОМАНДОЙ — как с root/sudo, так и полностью БЕЗ sudo!
-#
-# Примеры:
-#   ./install.sh                                  # без root -> поставит в ~/k6-lab; от root -> в /opt/k6-lab
-#   ./install.sh --dir /data/k6-lab               # установка в произвольный доступный каталог (без sudo)
-#   ./install.sh --port 8080 --agent-port 47331   # задать порты веб-интерфейса и агентов
-#   ./install.sh --setup-host 0.0.0.0             # разрешить открыть мастер первого запуска по сети с другого ПК
-#   ./install.sh --user                           # принудительно пользовательский режим (даже если запущено от root)
-#   ./install.sh --in-place                       # установить прямо в текущем распакованном каталоге без копирования
+# Штатная установка или обновление портативной сборки k6-lab ОДНОЙ КОМАНДОЙ — с root/sudo или полностью БЕЗ sudo.
+# Гарантированно останавливает прежние экземпляры (включая <каталог>.prev) перед запуском новой версии.
 set -eu
 
 SRC_DIR="$(cd "$(dirname "$0")" && pwd)"
@@ -24,13 +17,13 @@ JAVA_OPTS_ARG=""
 
 usage() {
   cat <<'EOF'
-Штатная установка k6-lab (работает с root/sudo и БЕЗ sudo/root):
+Штатная установка / обновление k6-lab (работает с root/sudo и БЕЗ sudo/root):
 
   ./install.sh [параметры]
 
 Параметры:
   --dir ПУТЬ           Каталог установки (по умолчанию: ~/k6-lab без root, /opt/k6-lab от root)
-  --in-place           Установить прямо в текущем каталоге архива (не копировать файлы)
+  --in-place           Установить прямо в текущем распакованном каталоге без копирования
   --user               Пользовательский режим без системного systemd
   --port ПОРТ          HTTP-порт веб-интерфейса (по умолчанию 8080)
   --agent-port ПОРТ    Порт подключения генераторов (по умолчанию 47331)
@@ -64,6 +57,7 @@ done
   echo "✖ В каталоге $SRC_DIR не найден k6-lab-admin.jar. Запускайте install.sh из распакованного архива k6-lab." >&2
   exit 1
 }
+chmod +x "$SRC_DIR"/*.sh 2>/dev/null || true
 
 IS_ROOT=0
 [ "$(id -u)" -eq 0 ] && [ "$FORCE_USER" -eq 0 ] && IS_ROOT=1
@@ -104,8 +98,7 @@ fi
 
 if ! is_writable_target "$TARGET_DIR"; then
   echo "✖ Нет прав на запись в каталог '$TARGET_DIR' (пользователь $(id -un), без sudo)." >&2
-  echo "  Укажите доступный для записи каталог, например:" >&2
-  echo "    ./install.sh --dir \"\$HOME/k6-lab\"" >&2
+  echo "  Укажите доступный для записи каталог, например: ./install.sh --dir \"\$HOME/k6-lab\"" >&2
   exit 1
 fi
 
@@ -124,6 +117,15 @@ else
 fi
 echo "   Каталог: $TARGET_ABS"
 
+# ВАЖНО: Сначала временно убираем cron-автозапуск и останавливаем ВСЕ старые процессы k6-lab (и в $TARGET_ABS, и в .prev!)
+# через НОВЫЙ ctl.sh из архива (в котором нет зависания на flock старой версии!).
+if command -v crontab >/dev/null 2>&1; then
+  if crontab -l 2>/dev/null | grep -Fq "k6-lab"; then
+    (crontab -l 2>/dev/null | grep -Fv "# k6-lab-admin" | grep -Fv "/ctl.sh ensure" | grep -Fv "/ctl.sh start" || true) | crontab - 2>/dev/null || true
+  fi
+fi
+"$SRC_DIR/ctl.sh" stop-all
+
 if [ "$SRC_DIR" != "$TARGET_ABS" ]; then
   NEW_DIR="${TARGET_ABS}.new"
   PREV_DIR="${TARGET_ABS}.prev"
@@ -132,14 +134,7 @@ if [ "$SRC_DIR" != "$TARGET_ABS" ]; then
   cp -a "$SRC_DIR/." "$NEW_DIR/"
 
   if [ -d "$TARGET_ABS" ]; then
-    echo "== Обнаружена прежняя установка в $TARGET_ABS — останавливаем и сохраняем config/ и data/"
-    if [ -x "$TARGET_ABS/ctl.sh" ]; then
-      "$TARGET_ABS/ctl.sh" stop 2>/dev/null || true
-    elif [ "$IS_ROOT" -eq 1 ] && command -v systemctl >/dev/null 2>&1; then
-      systemctl stop k6-lab 2>/dev/null || true
-    elif command -v systemctl >/dev/null 2>&1; then
-      XDG_RUNTIME_DIR="${XDG_RUNTIME_DIR:-/run/user/$(id -u)}" systemctl --user stop k6-lab 2>/dev/null || true
-    fi
+    echo "== Перенос настроек (config/) и данных (data/) из прежней установки"
     for keep in config data logs; do
       if [ -d "$TARGET_ABS/$keep" ]; then
         mkdir -p "$NEW_DIR/$keep"
@@ -148,9 +143,17 @@ if [ "$SRC_DIR" != "$TARGET_ABS" ]; then
     done
     rm -rf "$PREV_DIR"
     mv "$TARGET_ABS" "$PREV_DIR"
-    echo "   Резервная копия прежней версии сохранена в $PREV_DIR"
+    # Помечаем .prev остановленным и убираем PID/lock файлы внутри .prev, чтобы оттуда никогда ничего не поднималось
+    rm -rf "$PREV_DIR/run" 2>/dev/null || true
+    mkdir -p "$PREV_DIR/run" 2>/dev/null || true
+    : > "$PREV_DIR/run/stopped" 2>/dev/null || true
+    chmod -x "$PREV_DIR/ctl.sh" "$PREV_DIR/start.sh" 2>/dev/null || true
+    echo "   Резервная копия данных сохранена в $PREV_DIR (запуск из .prev заблокирован)"
   fi
+  rm -rf "$NEW_DIR/run"
   mv "$NEW_DIR" "$TARGET_ABS"
+else
+  rm -f "$TARGET_ABS/run/k6-lab.pid" "$TARGET_ABS/run/supervisor.pid" "$TARGET_ABS/run/watchdog.pid" "$TARGET_ABS/run/ctl.lock" 2>/dev/null || true
 fi
 
 mkdir -p "$TARGET_ABS/config" "$TARGET_ABS/data" "$TARGET_ABS/logs" "$TARGET_ABS/run"
@@ -236,6 +239,7 @@ fi
 echo
 echo "====================================================================="
 echo " k6-lab установлен: $TARGET_ABS"
+echo " Статус процесса:   $("$TARGET_ABS/ctl.sh" status || true)"
 echo " Веб-интерфейс:     http://127.0.0.1:$EFF_PORT  (порт агентов: $EFF_AGENT_PORT)"
 if [ ! -f "$TARGET_ABS/config/k6lab.properties" ] && [ -z "${K6LAB_DB_URL:-}" ]; then
   echo " Первичная настройка PostgreSQL:"
@@ -246,6 +250,6 @@ if [ ! -f "$TARGET_ABS/config/k6lab.properties" ] && [ -z "${K6LAB_DB_URL:-}" ];
     echo "   - откройте в браузере http://<адрес-хоста>:$EFF_PORT"
   fi
 fi
-echo " Управление:        $TARGET_ABS/ctl.sh status | restart | stop | logs"
-echo " Снять автозапуск:  $TARGET_ABS/uninstall-service.sh"
+echo " Управление:        $TARGET_ABS/ctl.sh status | restart | stop | stop-all | logs"
+echo " Полная остановка:  $TARGET_ABS/uninstall-service.sh"
 echo "====================================================================="
