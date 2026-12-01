@@ -2,17 +2,17 @@
 # Обновление установленной админки ПРЯМО НА ХОСТЕ: обновить исходники, собрать, заменить установленную версию, перезапустить.
 # Всё нужное для сборки лежит в репозитории (vendor/), интернет не нужен.
 #
-#   ./update.sh                       # git pull + сборка + замена в /opt/k6-lab (служба k6-lab)
+#   ./update.sh                       # git pull + сборка + замена (от root: /opt/k6-lab; без sudo: ~/k6-lab)
 #   ./update.sh --no-pull             # исходники уже обновлены вручную (например, скопированы с другой машины)
 #   ./update.sh --no-build            # использовать уже собранный portable/k6-lab-linux-<arch>.tar.gz
-#   ./update.sh --dir /srv/k6-lab --service k6-lab --port 8080
+#   ./update.sh --dir /data/k6-lab --port 8080
 #
-# На хосте должны быть JDK 17+ и Go 1.22+ (ставятся один раз). Права: sudo для службы (если не root).
+# На хосте должны быть JDK 17+ и Go 1.22+ (ставятся один раз). Права sudo НЕ нужны при установке в ~/k6-lab или свой каталог.
 # Настройки (config/) и данные (data/) сохраняются; прежняя версия остаётся в <каталог>.prev; при неудачном старте - откат.
 set -euo pipefail
 cd "$(dirname "$0")"
 
-DIR="/opt/k6-lab"; SERVICE="k6-lab"; PORT="8080"; PULL=1; BUILD=1
+DIR=""; SERVICE="k6-lab"; PORT="8080"; PULL=1; BUILD=1
 while [ $# -gt 0 ]; do
   case "$1" in
     --dir) DIR="$2"; shift 2 ;;
@@ -48,5 +48,5 @@ fi
 
 ARCHIVE="portable/k6-lab-linux-$ARCH.tar.gz"
 [ -f "$ARCHIVE" ] || { echo "✖ нет $ARCHIVE (запустите без --no-build)"; exit 1; }
-echo "== Замена установленной версии ($DIR)"
+echo "== Замена установленной версии (${DIR:-автовыбор каталога})"
 ARCHIVE="$PWD/$ARCHIVE" DIR="$DIR" SERVICE="$SERVICE" PORT="$PORT" bash scripts/remote-update.sh

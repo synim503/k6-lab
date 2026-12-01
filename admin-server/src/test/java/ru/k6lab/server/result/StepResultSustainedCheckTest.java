@@ -164,4 +164,23 @@ class StepResultSustainedCheckTest {
         org.mockito.Mockito.verify(prom, org.mockito.Mockito.never())
                 .query(org.mockito.ArgumentMatchers.any(), org.mockito.ArgumentMatchers.anyString(), org.mockito.ArgumentMatchers.any());
     }
+
+    @Test
+    void observationOnlyRuleReportsPeakWithoutViolation() {
+        var obsRule = new StepAnalysis.CustomCheck("CPU obs", "cpu_usage", "LTE", 80.0, "%", false, false);
+        assertThat(obsRule.observationOnly()).isTrue();
+        assertThat(obsRule.roleTitle("SLA ступени")).isEqualTo("Только наблюдение");
+
+        var sr = series("storage-05",
+                0, 72.0,
+                15, 84.0,
+                30, 91.5,
+                45, 88.0,
+                60, 85.0);
+
+        StepResultService.RangeEval ev = StepResultService.evaluateSeriesSustained(List.of(sr), obsRule, 3, 15);
+        assertThat(ev.violated()).isFalse();
+        assertThat(ev.value()).isEqualTo(91.5);
+        assertThat(ev.worstSeries()).isEqualTo("storage-05");
+    }
 }

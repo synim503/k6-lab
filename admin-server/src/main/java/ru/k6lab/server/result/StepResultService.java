@@ -635,6 +635,24 @@ public class StepResultService {
                                              int consecutive,
                                              int stepSec) {
         boolean upperBound = "LTE".equals(rule.normalizedCmp()) || "LT".equals(rule.normalizedCmp());
+        if (rule.observationOnly()) {
+            Double obsWorstVal = null;
+            String obsWorstLabel = "";
+            for (PrometheusClient.Series sr : seriesList) {
+                String label = formatSampleLabels(sr.labels());
+                for (PrometheusClient.Point pt : sr.points()) {
+                    double val = pt.value();
+                    if (!Double.isFinite(val)) {
+                        continue;
+                    }
+                    if (obsWorstVal == null || (upperBound ? val > obsWorstVal : val < obsWorstVal)) {
+                        obsWorstVal = val;
+                        obsWorstLabel = label;
+                    }
+                }
+            }
+            return new RangeEval(obsWorstVal, obsWorstLabel, false);
+        }
         int reqConsecutive = Math.max(1, consecutive);
         double minSustainedSec = (reqConsecutive - 1) * (double) CHECK_INTERVAL_SEC;
         double maxGapSec = Math.max(30.0, 2.5 * Math.max(1, stepSec));
@@ -773,7 +791,8 @@ public class StepResultService {
                 String errDesc = queryError != null ? "ошибка PromQL" : "";
                 out.add(new StepAnalysis.CustomCheckResult(effectiveRule, null, errDesc, true, true));
             } else {
-                out.add(new StepAnalysis.CustomCheckResult(effectiveRule, worstVal, worstLabel, effectiveRule.passes(worstVal), false));
+                boolean ok = effectiveRule.observationOnly() || effectiveRule.passes(worstVal);
+                out.add(new StepAnalysis.CustomCheckResult(effectiveRule, worstVal, worstLabel, ok, false));
             }
         }
         return out;
@@ -845,7 +864,7 @@ public class StepResultService {
                         }
                     }
                     if (resultVal != null) {
-                        resultOk = effectiveRule.passes(resultVal);
+                        resultOk = effectiveRule.observationOnly() || effectiveRule.passes(resultVal);
                     }
                 }
             } catch (IOException | RuntimeException e) {

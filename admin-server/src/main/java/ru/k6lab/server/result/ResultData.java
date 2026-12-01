@@ -113,7 +113,9 @@ public record ResultData(List<StepRow> steps, boolean prometheusOk, String error
             for (CustomMetricRow cm : list) {
                 String u = cm.unit() == null || cm.unit().isBlank() ? "" : " " + cm.unit();
                 String val = cm.value() == null ? "нет данных" : String.format(java.util.Locale.ROOT, "%.1f%s", cm.value(), u);
-                parts.add(cm.name() + ": " + val + " (" + cm.thresholdText() + ")");
+                parts.add(cm.observationOnly()
+                        ? cm.name() + ": " + val
+                        : cm.name() + ": " + val + " (" + cm.thresholdText() + ")");
             }
             return String.join("; ", parts);
         }
@@ -125,7 +127,14 @@ public record ResultData(List<StepRow> steps, boolean prometheusOk, String error
                                   boolean stepSla, boolean autoStop, Double value, String worstSeries,
                                   boolean ok, boolean dataMissing) {
 
+        public boolean observationOnly() {
+            return !stepSla && !autoStop;
+        }
+
         public String thresholdText() {
+            if (observationOnly()) {
+                return "—";
+            }
             return new ru.k6lab.core.analysis.StepAnalysis.CustomCheck(name, promql, cmp, threshold, unit, stepSla, autoStop)
                     .formatThreshold();
         }

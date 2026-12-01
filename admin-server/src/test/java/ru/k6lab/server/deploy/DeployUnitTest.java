@@ -64,7 +64,12 @@ class DeployUnitTest {
         assertThat(unit).contains("ExecStart=/opt/k6-agent/k6-agent --agent.home=/opt/k6-agent").doesNotContain("java").doesNotContain("jre");
         assertThat(Units.userUnit("/home/u/k6-agent", true)).contains("ExecStart=/home/u/k6-agent/k6-agent").doesNotContain("java");
         String ctl = Units.ctlScript(true);
-        assertThat(ctl).contains("\"$DIR/k6-agent\" --agent.home=\"$DIR\"").doesNotContain("java").doesNotContain("@@CMD@@");
-        assertThat(Units.ctlScript(false)).contains("jre/bin/java").doesNotContain("@@CMD@@");
+        assertThat(ctl).contains("\"$DIR/k6-agent\" --agent.home=\"$DIR\"")
+                .contains("daemon-loop")
+                .contains("start_daemon")
+                .doesNotContain("java")
+                .doesNotContain("@@CMD@@");
+        assertThat(Units.ctlScript(false)).contains("jre/bin/java").contains("daemon-loop").doesNotContain("@@CMD@@");
+        assertThat(Generator.Supervisor.valueOf("DAEMON")).isEqualTo(Generator.Supervisor.DAEMON);
     }
 }

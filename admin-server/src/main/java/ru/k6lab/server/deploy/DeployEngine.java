@@ -287,7 +287,10 @@ public class DeployEngine {
                         + "@reboot + watchdog раз в минуту). Это менее надёжно, чем systemd. Чтобы включить systemd --user, "
                         + "выполните на хосте от root: loginctl enable-linger <пользователь>");
             } else {
-                rep.error("Нет ни systemd --user с linger, ни cron - агенту нечем обеспечить автозапуск");
+                rep.supervisor = Generator.Supervisor.DAEMON;
+                rep.warn("На хосте недоступны systemd --user (linger) и crontab: агент будет запущен под встроенным "
+                        + "самовосстанавливающимся супервизором (agent-ctl.sh daemon, без sudo). После перезагрузки ОС "
+                        + "нажмите «Перезапустить» в карточке генератора.");
             }
         }
 
@@ -654,12 +657,24 @@ public class DeployEngine {
             }
             case CRON -> {
                 r.ssh.uploadText(Units.ctlScript(r.nativeAgent), stage + "/agent-ctl.sh");
-                r.exec("install -m 755 " + q(stage + "/agent-ctl.sh") + " " + q(d + "/bin/agent-ctl.sh"), SHORT);
-                r.exec(q(d + "/bin/agent-ctl.sh") + " restart", MEDIUM);
                 String ctl = d + "/bin/agent-ctl.sh";
-                r.exec("( crontab -l 2>/dev/null | grep -v " + q(Units.CRON_MARK) + "; "
+                r.exec("install -m 755 " + q(stage + "/agent-ctl.sh") + " " + q(ctl), SHORT);
+                ExecResult cr = r.tryExec("( crontab -l 2>/dev/null | grep -v " + q(Units.CRON_MARK) + "; "
                         + "printf '%s\\n' " + q("@reboot " + ctl + " start # " + Units.CRON_MARK) + " "
                         + q("* * * * * " + ctl + " ensure # " + Units.CRON_MARK) + " ) | crontab -", SHORT);
+                if (cr.ok()) {
+                    r.exec(q(ctl) + " restart", MEDIUM);
+                } else {
+                    r.log.line("⚠ Доступ к crontab ограничен политикой хоста (cron.deny/cron.allow) — запускаем встроенный фоновый супервизор");
+                    r.exec(q(ctl) + " stop || true; " + q(ctl) + " daemon", MEDIUM);
+                }
+                r.exec("sleep 2; " + q(ctl) + " status", SHORT);
+            }
+            case DAEMON -> {
+                r.ssh.uploadText(Units.ctlScript(r.nativeAgent), stage + "/agent-ctl.sh");
+                String ctl = d + "/bin/agent-ctl.sh";
+                r.exec("install -m 755 " + q(stage + "/agent-ctl.sh") + " " + q(ctl), SHORT);
+                r.exec(q(ctl) + " stop || true; " + q(ctl) + " daemon", MEDIUM);
                 r.exec("sleep 2; " + q(ctl) + " status", SHORT);
             }
         }
@@ -670,7 +685,7 @@ public class DeployEngine {
         switch (t.supervisor()) {
             case SYSTEMD -> r.trySudo("systemctl stop k6-agent", MEDIUM);
             case SYSTEMD_USER -> r.tryExec("export XDG_RUNTIME_DIR=/run/user/$(id -u); systemctl --user stop k6-agent", MEDIUM);
-            case CRON -> r.tryExec(q(d + "/bin/agent-ctl.sh") + " stop", MEDIUM);
+            case CRON, DAEMON -> r.tryExec(q(d + "/bin/agent-ctl.sh") + " stop", MEDIUM);
         }
     }
 
@@ -680,6 +695,7 @@ public class DeployEngine {
             case SYSTEMD -> r.priv("systemctl start k6-agent", MEDIUM);
             case SYSTEMD_USER -> r.exec("export XDG_RUNTIME_DIR=/run/user/$(id -u); systemctl --user start k6-agent", MEDIUM);
             case CRON -> r.exec(q(d + "/bin/agent-ctl.sh") + " start", MEDIUM);
+            case DAEMON -> r.exec(q(d + "/bin/agent-ctl.sh") + " daemon", MEDIUM);
         }
     }
 
@@ -727,7 +743,7 @@ public class DeployEngine {
             case SYSTEMD_USER -> r.tryExec("export XDG_RUNTIME_DIR=/run/user/$(id -u); systemctl --user disable --now k6-agent; "
                     + "rm -f \"$HOME/.config/systemd/user/k6-agent.service\"; systemctl --user daemon-reload; "
                     + "systemctl --user reset-failed k6-agent", MEDIUM);
-            case CRON -> {
+            case CRON, DAEMON -> {
                 r.tryExec(q(d + "/bin/agent-ctl.sh") + " stop", MEDIUM);
                 r.tryExec("crontab -l 2>/dev/null | grep -v " + q(Units.CRON_MARK) + " | crontab -", SHORT);
             }
@@ -882,6 +898,7 @@ public class DeployEngine {
                     case SYSTEMD -> r.priv("systemctl restart k6-agent", MEDIUM);
                     case SYSTEMD_USER -> r.exec("export XDG_RUNTIME_DIR=/run/user/$(id -u); systemctl --user restart k6-agent", MEDIUM);
                     case CRON -> r.exec(q(d + "/bin/agent-ctl.sh") + " restart", MEDIUM);
+                    case DAEMON -> r.exec(q(d + "/bin/agent-ctl.sh") + " stop || true; " + q(d + "/bin/agent-ctl.sh") + " daemon", MEDIUM);
                 }
             });
             run.stage("Ожидание переподключения агента", () -> awaitRegistration(r, target, since));

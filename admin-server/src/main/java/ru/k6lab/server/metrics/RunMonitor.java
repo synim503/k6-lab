@@ -273,7 +273,7 @@ public class RunMonitor {
             co.put("autoStop", cr.check().autoStop());
             putD(co, "value", cr.value());
             co.put("worstSeries", cr.worstSeries() == null ? "" : cr.worstSeries());
-            boolean violation = !warm && !cr.ok() && cr.value() != null;
+            boolean violation = !warm && !cr.check().observationOnly() && !cr.ok() && cr.value() != null;
             co.put("violation", violation);
             co.put("reason", violation ? cr.check().formatViolation(cr.value(), cr.worstSeries()) : "");
         }

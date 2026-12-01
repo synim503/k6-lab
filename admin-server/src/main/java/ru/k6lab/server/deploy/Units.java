@@ -72,14 +72,16 @@ final class Units {
                 """.formatted(serverUrl, token, agentId, dir, dir);
     }
 
-    /** Супервизор для пользовательского режима без systemd --user (cron). */
+    /** Супервизор для пользовательского режима без systemd --user (cron или автономный daemon-loop). */
     static String ctlScript(boolean nativeAgent) {
         String marker = nativeAgent ? "k6-agent" : "agent.jar";
         return """
                 #!/bin/sh
-                # Управление агентом k6-lab без systemd. Вызывается из cron: @reboot -> start, раз в минуту -> ensure.
+                # Управление агентом k6-lab без root/systemd (cron или встроенный самовосстанавливающийся daemon-loop).
                 DIR="$(cd "$(dirname "$0")/.." && pwd)"
                 PIDFILE="$DIR/data/agent.pid"
+                SUP_PIDFILE="$DIR/data/supervisor.pid"
+                STOPFILE="$DIR/data/stopped"
                 LOCKFILE="$DIR/data/agent.lock"
                 mkdir -p "$DIR/data" "$DIR/logs"
                 is_running() {
@@ -91,14 +93,62 @@ final class Units {
                   fi
                   return 0
                 }
+                is_sup_running() {
+                  [ -f "$SUP_PIDFILE" ] || return 1
+                  spid="$(cat "$SUP_PIDFILE" 2>/dev/null)"
+                  [ -n "$spid" ] && kill -0 "$spid" 2>/dev/null || return 1
+                  if [ -r "/proc/$spid/cmdline" ]; then
+                    tr '\\0' ' ' < "/proc/$spid/cmdline" | grep -Fq "daemon-loop" || return 1
+                  fi
+                  return 0
+                }
                 start() {
+                  rm -f "$STOPFILE"
                   is_running && return 0
                   cd "$DIR" || exit 1
-                  nohup @@CMD@@ \
-                    </dev/null >>"$DIR/logs/agent-stderr.log" 2>&1 &
+                  nohup @@CMD@@ </dev/null >>"$DIR/logs/agent-stderr.log" 2>&1 &
                   echo $! > "$PIDFILE"
                 }
+                ensure() {
+                  [ -f "$STOPFILE" ] && return 0
+                  start
+                }
+                daemon_loop() {
+                  echo $$ > "$SUP_PIDFILE"
+                  trap 'rm -f "$SUP_PIDFILE"; exit 0' INT TERM EXIT
+                  while [ ! -f "$STOPFILE" ]; do
+                    if ! is_running; then
+                      cd "$DIR" || exit 1
+                      @@CMD@@ </dev/null >>"$DIR/logs/agent-stderr.log" 2>&1 &
+                      child=$!
+                      echo "$child" > "$PIDFILE"
+                      wait "$child" 2>/dev/null || true
+                    else
+                      sleep 3
+                      continue
+                    fi
+                    [ -f "$STOPFILE" ] && break
+                    sleep 3
+                  done
+                }
+                start_daemon() {
+                  rm -f "$STOPFILE"
+                  if ! is_sup_running; then
+                    if command -v setsid >/dev/null 2>&1; then
+                      nohup setsid "$DIR/bin/agent-ctl.sh" daemon-loop >/dev/null 2>&1 </dev/null &
+                    else
+                      nohup "$DIR/bin/agent-ctl.sh" daemon-loop >/dev/null 2>&1 </dev/null &
+                    fi
+                  fi
+                  i=0
+                  while ! is_running && [ $i -lt 6 ]; do sleep 1; i=$((i+1)); done
+                }
                 stop() {
+                  : > "$STOPFILE"
+                  if is_sup_running; then
+                    spid="$(cat "$SUP_PIDFILE" 2>/dev/null)"
+                    [ -n "$spid" ] && kill "$spid" 2>/dev/null
+                  fi
                   if is_running; then
                     pid="$(cat "$PIDFILE")"
                     kill "$pid" 2>/dev/null
@@ -106,15 +156,21 @@ final class Units {
                     while is_running && [ $i -lt 20 ]; do sleep 1; i=$((i+1)); done
                     is_running && kill -9 "$pid" 2>/dev/null
                   fi
-                  rm -f "$PIDFILE"
+                  rm -f "$PIDFILE" "$SUP_PIDFILE"
                 }
+                if [ "$1" = "daemon-loop" ]; then
+                  daemon_loop
+                  exit 0
+                fi
                 run_cmd() {
                   case "$1" in
-                    start|ensure) start ;;
+                    start) start ;;
+                    ensure) ensure ;;
+                    daemon) start_daemon ;;
                     stop) stop ;;
                     restart) stop; start ;;
                     status) is_running && echo running || { echo stopped; exit 3; } ;;
-                    *) echo "usage: $0 {start|stop|restart|ensure|status}"; exit 2 ;;
+                    *) echo "usage: $0 {start|stop|restart|ensure|daemon|status}"; exit 2 ;;
                   esac
                 }
                 if command -v flock >/dev/null 2>&1 && [ "$1" != "status" ]; then

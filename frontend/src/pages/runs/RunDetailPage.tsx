@@ -1627,6 +1627,7 @@ export function RunDetailPage() {
                   </thead>
                   <tbody className="divide-y divide-slate-100">
                     {currentCustomChecks.map((c: any, idx: number) => {
+                      const isObs = !c.stepSla && !c.autoStop;
                       const valTxt =
                         c.value == null || !Number.isFinite(c.value)
                           ? 'нет данных'
@@ -1636,21 +1637,25 @@ export function RunDetailPage() {
                           ? 'SLA + Автостоп'
                           : c.stepSla
                             ? 'SLA ступени'
-                            : 'Автостоп';
+                            : c.autoStop
+                              ? 'Автостоп'
+                              : 'Только наблюдение';
                       return (
-                        <tr key={idx} className={c.violation ? 'bg-rose-50/70' : ''}>
+                        <tr key={idx} className={!isObs && c.violation ? 'bg-rose-50/70 dark:bg-rose-950/30' : ''}>
                           <td className="px-3.5 py-2 font-semibold text-slate-900">{c.name}</td>
                           <td className="px-3 py-2 font-mono">{valTxt}</td>
                           <td className="px-3 py-2 font-mono">
-                            {c.thresholdText || `${c.cmp} ${c.threshold}${c.unit ? ` ${c.unit}` : ''}`}
+                            {isObs ? '—' : c.thresholdText || `${c.cmp} ${c.threshold}${c.unit ? ` ${c.unit}` : ''}`}
                           </td>
                           <td className="px-3 py-2 text-slate-500">{c.worstSeries || '—'}</td>
                           <td className="px-3 py-2">{role}</td>
                           <td className="px-3.5 py-2">
-                            {c.violation ? (
-                              <Badge variant="danger">{c.reason || 'нарушение'}</Badge>
-                            ) : c.value == null ? (
+                            {c.value == null ? (
                               <Badge variant="default">нет данных</Badge>
+                            ) : isObs ? (
+                              <Badge variant="neutral">наблюдение</Badge>
+                            ) : c.violation ? (
+                              <Badge variant="danger">{c.reason || 'нарушение'}</Badge>
                             ) : (
                               <Badge variant="success">в норме</Badge>
                             )}
@@ -2464,29 +2469,53 @@ export function RunDetailPage() {
                                                     <th className="px-3 py-2 text-right font-medium">Факт (худшее)</th>
                                                     <th className="px-3 py-2 text-right font-medium">Порог SLA</th>
                                                     <th className="px-3 py-2 text-left font-medium">Серия / хост</th>
+                                                    <th className="px-3 py-2 text-left font-medium">Контроль</th>
                                                     <th className="px-3.5 py-2 text-left font-medium">Статус</th>
                                                   </tr>
                                                 </thead>
                                                 <tbody className="divide-y divide-slate-100">
-                                                  {s.customChecks.map((cm: any, idx: number) => (
-                                                    <tr key={idx} className={cm.ok ? '' : 'bg-rose-50/60'}>
-                                                      <td className="px-3.5 py-2 font-medium text-slate-900">{cm.name}</td>
-                                                      <td className="px-3 py-2 text-right font-mono">
-                                                        {cm.value == null
-                                                          ? 'нет данных'
-                                                          : `${fmtNum(cm.value, 1)}${cm.unit ? ` ${cm.unit}` : ''}`}
-                                                      </td>
-                                                      <td className="px-3 py-2 text-right font-mono">
-                                                        {cm.thresholdText || `${cm.cmp || ''} ${cm.threshold ?? ''}`}
-                                                      </td>
-                                                      <td className="px-3 py-2 text-slate-600">{cm.worstSeries || '—'}</td>
-                                                      <td className="px-3.5 py-2">
-                                                        <Badge variant={cm.dataMissing ? 'warning' : cm.ok ? 'success' : 'danger'}>
-                                                          {cm.dataMissing ? 'нет данных' : cm.ok ? 'в норме' : 'нарушение'}
-                                                        </Badge>
-                                                      </td>
-                                                    </tr>
-                                                  ))}
+                                                  {s.customChecks.map((cm: any, idx: number) => {
+                                                    const isObs = !cm.stepSla && !cm.autoStop;
+                                                    const role =
+                                                      cm.stepSla && cm.autoStop
+                                                        ? 'SLA + Автостоп'
+                                                        : cm.stepSla
+                                                          ? 'SLA ступени'
+                                                          : cm.autoStop
+                                                            ? 'Автостоп'
+                                                            : 'Только наблюдение';
+                                                    return (
+                                                      <tr
+                                                        key={idx}
+                                                        className={!isObs && !cm.ok ? 'bg-rose-50/60 dark:bg-rose-950/30' : ''}
+                                                      >
+                                                        <td className="px-3.5 py-2 font-medium text-slate-900">{cm.name}</td>
+                                                        <td className="px-3 py-2 text-right font-mono">
+                                                          {cm.value == null
+                                                            ? 'нет данных'
+                                                            : `${fmtNum(cm.value, 1)}${cm.unit ? ` ${cm.unit}` : ''}`}
+                                                        </td>
+                                                        <td className="px-3 py-2 text-right font-mono">
+                                                          {isObs
+                                                            ? '—'
+                                                            : cm.thresholdText || `${cm.cmp || ''} ${cm.threshold ?? ''}`}
+                                                        </td>
+                                                        <td className="px-3 py-2 text-slate-600">{cm.worstSeries || '—'}</td>
+                                                        <td className="px-3 py-2 text-slate-600">{role}</td>
+                                                        <td className="px-3.5 py-2">
+                                                          {cm.dataMissing ? (
+                                                            <Badge variant="warning">нет данных</Badge>
+                                                          ) : isObs ? (
+                                                            <Badge variant="neutral">наблюдение</Badge>
+                                                          ) : (
+                                                            <Badge variant={cm.ok ? 'success' : 'danger'}>
+                                                              {cm.ok ? 'в норме' : 'нарушение'}
+                                                            </Badge>
+                                                          )}
+                                                        </td>
+                                                      </tr>
+                                                    );
+                                                  })}
                                                 </tbody>
                                               </table>
                                             </div>
@@ -2993,14 +3022,18 @@ export function RunDetailPage() {
                         <td className="px-3 py-2">
                           <code className="text-slate-600">{cc.promql}</code>
                         </td>
-                        <td className="px-3 py-2 font-mono">{cc.thresholdText}</td>
+                        <td className="px-3 py-2 font-mono">
+                          {!cc.stepSla && !cc.autoStop ? '—' : cc.thresholdText}
+                        </td>
                         <td className="px-3.5 py-2">
                           <Badge variant="default">
                             {cc.stepSla && cc.autoStop
                               ? 'SLA + Автостоп'
                               : cc.stepSla
                                 ? 'SLA отчёта'
-                                : 'Автостоп'}
+                                : cc.autoStop
+                                  ? 'Автостоп'
+                                  : 'Только наблюдение'}
                           </Badge>
                         </td>
                       </tr>

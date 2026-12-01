@@ -226,8 +226,9 @@ public class ReportService {
                     d.h2("Кастомные метрики Prometheus (SLA серверов и Автостоп)");
                     List<List<String>> ccCfg = new java.util.ArrayList<>();
                     for (var cc : customChecksConfig) {
-                        String role = (cc.stepSla() ? "SLA отчёта" : "") + (cc.stepSla() && cc.autoStop() ? " + " : "") + (cc.autoStop() ? "Автостоп" : "");
-                        ccCfg.add(List.of(cc.name(), cc.promql(), cc.formatThreshold(), role.isEmpty() ? "—" : role));
+                        String role = cc.roleTitle("SLA отчёта");
+                        String thr = cc.observationOnly() ? "—" : cc.formatThreshold();
+                        ccCfg.add(List.of(cc.name(), cc.promql(), thr, role));
                     }
                     d.table(List.of("Кастомная метрика Prometheus", "PromQL-запрос", "Порог SLA", "Контроль"), ccCfg, null);
                 }
@@ -290,15 +291,19 @@ public class ReportService {
                         List<List<String>> customRows = new java.util.ArrayList<>();
                         java.util.Set<Integer> badCustom = new java.util.HashSet<>();
                         for (ResultData.CustomMetricRow cm : s.customChecks()) {
-                            if (!cm.ok()) {
+                            if (!cm.observationOnly() && !cm.ok()) {
                                 badCustom.add(customRows.size());
                             }
                             String u = cm.unit() == null || cm.unit().isBlank() ? "" : " " + cm.unit();
                             String fact = cm.value() == null ? "нет данных"
                                     : f.n(cm.value(), 1) + u + (cm.worstSeries() == null || cm.worstSeries().isBlank() ? "" : " (" + cm.worstSeries() + ")");
-                            String role = (cm.stepSla() ? "SLA ступени" : "") + (cm.stepSla() && cm.autoStop() ? " + " : "") + (cm.autoStop() ? "Автостоп" : "");
-                            customRows.add(List.of(cm.name(), fact, cm.thresholdText(), role.isEmpty() ? "—" : role,
-                                    cm.dataMissing() ? "нет данных" : (cm.ok() ? "в норме" : "нарушение")));
+                            String role = cm.observationOnly()
+                                    ? "Только наблюдение"
+                                    : (cm.stepSla() ? "SLA ступени" : "") + (cm.stepSla() && cm.autoStop() ? " + " : "") + (cm.autoStop() ? "Автостоп" : "");
+                            String statusTxt = cm.dataMissing()
+                                    ? "нет данных"
+                                    : (cm.observationOnly() ? "наблюдение" : (cm.ok() ? "в норме" : "нарушение"));
+                            customRows.add(List.of(cm.name(), fact, cm.thresholdText(), role, statusTxt));
                         }
                         d.table(List.of("Кастомная метрика Prometheus", "Факт (худшее за ступень)", "Порог", "Контроль", "Статус"), customRows, badCustom);
                     }

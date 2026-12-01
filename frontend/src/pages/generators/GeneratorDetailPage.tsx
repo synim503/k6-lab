@@ -204,13 +204,16 @@ export function GeneratorDetailPage() {
   const st = genStatusMeta(g.status, g.maintenance, g.busy);
 
   const handleHardRedeploy = async () => {
+    const isUserMode = g.installMode === 'USER';
     const ok = await confirm({
       title: 'Полная переустановка генератора',
-      message: `Агент и k6 на сервере «${g.name}» (${g.host}) будут полностью удалены и установлены заново.`,
+      message: isUserMode
+        ? `Агент и k6 на сервере «${g.name}» (${g.host}) будут полностью удалены и установлены заново в пользовательском режиме (без sudo).`
+        : `Агент и k6 на сервере «${g.name}» (${g.host}) будут полностью удалены и установлены заново.`,
       confirmText: 'Переустановить',
       variant: 'warning',
     });
-    if (ok) redeployMut.mutate(false);
+    if (ok) redeployMut.mutate(isUserMode);
   };
 
   const handleUninstall = async () => {

@@ -2,18 +2,18 @@
 # Обновление админки на вашем хосте ОДНОЙ командой, без интернета на хосте: собирает архив (если нужно), копирует его по SSH и
 # заменяет установленную версию. Настройки и данные сохраняются, при неудачном старте - автоматический откат.
 #
-#   ./deploy.sh user@host                       # сборка + обновление (каталог /opt/k6-lab, служба k6-lab)
+#   ./deploy.sh user@host                       # сборка + установка/обновление (от root: /opt/k6-lab; без sudo: ~/k6-lab)
 #   ./deploy.sh user@host --no-build            # взять уже собранный portable/k6-lab-linux-amd64.tar.gz
-#   ./deploy.sh user@host --dir /srv/k6-lab     # другой каталог установки
+#   ./deploy.sh user@host --dir /data/k6-lab    # произвольный каталог установки (sudo не требуется при правах записи)
 #   ./deploy.sh user@host --arch arm64          # хост на ARM64
 #   ./deploy.sh user@host --port 8080 --ssh-port 22 --service k6-lab
 #
 # Нужно на вашей машине: ssh и scp (на Windows - OpenSSH из Windows или Git for Windows).
-# На хосте админка уже должна быть установлена (первый раз: распаковать архив, ./start.sh, sudo ./install-service.sh).
+# Поддерживается как первичная установка с нуля (в т.ч. без sudo), так и обновление с сохранением config/ и data/.
 set -euo pipefail
 cd "$(dirname "$0")/.."
 
-TARGET=""; DIR="/opt/k6-lab"; ARCH="amd64"; PORT="8080"; SSH_PORT="22"; SERVICE="k6-lab"; BUILD=1
+TARGET=""; DIR=""; ARCH="amd64"; PORT="8080"; SSH_PORT="22"; SERVICE="k6-lab"; BUILD=1
 while [ $# -gt 0 ]; do
   case "$1" in
     --dir) DIR="$2"; shift 2 ;;
@@ -50,6 +50,6 @@ shq() {
   printf "'%s'" "$(printf '%s' "$1" | sed "s/'/'\\\\''/g")"
 }
 
-echo "== Обновление на хосте (может запросить пароль sudo)"
+echo "== Установка / обновление на хосте"
 REMOTE_CMD="ARCHIVE=$(shq "$REMOTE_ARCHIVE") DIR=$(shq "$DIR") SERVICE=$(shq "$SERVICE") PORT=$(shq "$PORT") bash $(shq "$REMOTE_SCRIPT"); rc=\$?; rm -f $(shq "$REMOTE_SCRIPT") $(shq "$REMOTE_ARCHIVE"); exit \$rc"
 ssh -t "${SSH_OPTS[@]}" "$TARGET" "$REMOTE_CMD"

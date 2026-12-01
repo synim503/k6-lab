@@ -75,7 +75,7 @@ public class InfraApiController {
 
     public record QuickAddPayload(String name, String host, Integer port, String username, String authType,
                                   String password, String privateKey, String passphrase,
-                                  String sudoPassword, String serverUrl, Boolean tuneOs) {
+                                  String sudoPassword, String mode, String dir, String serverUrl, Boolean tuneOs) {
     }
 
     public record AdvancedAddPayload(String name, String host, Integer sshPort, Long credentialId,
@@ -170,9 +170,13 @@ public class InfraApiController {
         ));
         try {
             String gName = req.name() != null && !req.name().isBlank() ? req.name().trim() : host;
+            Generator.InstallMode mode = "USER".equalsIgnoreCase(req.mode())
+                    ? Generator.InstallMode.USER
+                    : Generator.InstallMode.SYSTEM;
+            String dir = req.dir() != null && !req.dir().isBlank() ? req.dir().trim() : null;
             Deployment d = deploy.startInstall(new DeployService.InstallRequest(
-                    gName, host, port, cred.getId(), Generator.InstallMode.SYSTEM, null,
-                    req.serverUrl(), Boolean.TRUE.equals(req.tuneOs()), 1, null, null
+                    gName, host, port, cred.getId(), mode, dir,
+                    req.serverUrl(), Boolean.TRUE.equals(req.tuneOs()) && mode == Generator.InstallMode.SYSTEM, 1, null, null
             ));
             return Map.of("ok", true, "deploymentId", d.getId(), "generatorId", d.getGeneratorId() != null ? d.getGeneratorId() : 0L);
         } catch (RuntimeException e) {

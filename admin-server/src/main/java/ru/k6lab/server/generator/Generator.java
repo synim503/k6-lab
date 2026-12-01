@@ -37,7 +37,7 @@ public class Generator extends Auditable {
     public enum InstallMode { SYSTEM, USER }
 
     /** Чем поддерживается жизнь агента на хосте. */
-    public enum Supervisor { SYSTEMD, SYSTEMD_USER, CRON }
+    public enum Supervisor { SYSTEMD, SYSTEMD_USER, CRON, DAEMON }
 
     @Id
     @GeneratedValue(strategy = GenerationType.IDENTITY)

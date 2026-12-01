@@ -109,11 +109,12 @@
     <tbody><tr th:each="cc : ${customChecksConfig}">
         <td th:text="${cc.name}"></td>
         <td><code th:text="${cc.promql}"></code></td>
-        <td class="num" th:text="${cc.formatThreshold()}"></td>
+        <td class="num" th:text="${cc.observationOnly()} ? '—' : ${cc.formatThreshold()}"></td>
         <td class="num">
             <span th:if="${cc.stepSla and cc.autoStop}">SLA + Автостоп</span>
             <span th:if="${cc.stepSla and !cc.autoStop}">SLA отчёта</span>
             <span th:if="${!cc.stepSla and cc.autoStop}">Автостоп</span>
+            <span th:if="${!cc.stepSla and !cc.autoStop}">Только наблюдение</span>
         </td>
     </tr></tbody>
 </table>

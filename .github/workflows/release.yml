@@ -52,8 +52,14 @@ jobs:
         with:
           generate_release_notes: true
           body: |
-            **Linux** — `k6-lab-linux-amd64.tar.gz` / `k6-lab-linux-arm64.tar.gz`: JRE 17 внутри, Java ставить не нужно.
-            `tar -xzf k6-lab-linux-amd64.tar.gz && cd k6-lab && ./start.sh`, затем в браузере мастер настройки PostgreSQL.
+            **Linux (штатная установка с `sudo` или полностью БЕЗ `sudo`)** — `k6-lab-linux-amd64.tar.gz` / `k6-lab-linux-arm64.tar.gz` (JRE 17 внутри, Java ставить не нужно):
+            ```bash
+            tar -xzf k6-lab-linux-amd64.tar.gz && cd k6-lab
+            ./install.sh                # без sudo -> установит в ~/k6-lab и настроит автозапуск; от root -> в /opt/k6-lab
+            # или в произвольный доступный каталог без root:
+            ./install.sh --dir /data/k6-lab --setup-host 0.0.0.0
+            ```
+            Управление сервисом: `~/k6-lab/ctl.sh status | restart | stop | logs`. Разовый запуск в терминале: `./start.sh`.
 
             **По частям ≤ 20 МБ (`k6-lab-linux-amd64.tar.gz.part01`…`partNN`):**
             ```bash

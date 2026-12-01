@@ -91,7 +91,7 @@
             </tr>
             </thead>
             <tbody>
-            <tr th:each="cm : ${s.customChecks()}" th:classappend="${cm.ok} ? '' : 'row-bad'">
+            <tr th:each="cm : ${s.customChecks()}" th:classappend="${(cm.stepSla or cm.autoStop) and !cm.ok} ? 'row-bad' : ''">
                 <td th:text="${cm.name}"></td>
                 <td class="num" th:text="${cm.value == null} ? 'нет данных' : (${fmt.n(cm.value, 1)} + (${cm.unit != null and !cm.unit.isBlank()} ? ' ' + ${cm.unit} : ''))"></td>
                 <td class="num" th:text="${cm.thresholdText()}"></td>
@@ -100,10 +100,14 @@
                     <span th:if="${cm.stepSla and cm.autoStop}">SLA + Автостоп</span>
                     <span th:if="${cm.stepSla and !cm.autoStop}">SLA ступени</span>
                     <span th:if="${!cm.stepSla and cm.autoStop}">Автостоп</span>
+                    <span th:if="${!cm.stepSla and !cm.autoStop}">Только наблюдение</span>
                 </td>
                 <td class="num">
-                    <span class="pill" th:classappend="${cm.dataMissing} ? 'warn' : (${cm.ok} ? 'ok' : 'bad')"
-                          th:text="${cm.dataMissing} ? 'нет данных' : (${cm.ok} ? 'в норме' : 'нарушение')"></span>
+                    <span class="pill" th:if="${cm.dataMissing}" th:classappend="'warn'">нет данных</span>
+                    <span class="pill" th:if="${!cm.dataMissing and !cm.stepSla and !cm.autoStop}">наблюдение</span>
+                    <span class="pill" th:if="${!cm.dataMissing and (cm.stepSla or cm.autoStop)}"
+                          th:classappend="${cm.ok} ? 'ok' : 'bad'"
+                          th:text="${cm.ok} ? 'в норме' : 'нарушение'"></span>
                 </td>
             </tr>
             </tbody>

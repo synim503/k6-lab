@@ -308,7 +308,7 @@ public class RunApiController {
             Map<String, Object> cm = new LinkedHashMap<>();
             cm.put("name", cc.name());
             cm.put("promql", cc.promql());
-            cm.put("thresholdText", cc.formatThreshold());
+            cm.put("thresholdText", cc.observationOnly() ? "—" : cc.formatThreshold());
             cm.put("stepSla", cc.stepSla());
             cm.put("autoStop", cc.autoStop());
             return cm;

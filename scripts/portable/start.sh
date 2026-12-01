@@ -1,6 +1,16 @@
 #!/bin/sh
-# k6-lab: запуск портативной версии (Linux/macOS). Нужна Java 17+ (каталог jre/ рядом имеет приоритет).
-cd "$(dirname "$0")"
+# k6-lab: запуск портативной версии в текущем терминале (или как ExecStart для systemd).
+# Для фоновой штатной установки с автозапуском (в том числе без sudo) используйте ./install.sh или ./ctl.sh start.
+set -eu
+DIR="$(cd "$(dirname "$0")" && pwd)"
+cd "$DIR"
+if [ -f "$DIR/config/env.conf" ]; then
+  set -a
+  # shellcheck disable=SC1091
+  . "$DIR/config/env.conf"
+  set +a
+fi
 JAVA=java
-[ -x jre/bin/java ] && JAVA=jre/bin/java
-exec "$JAVA" -Xmx1g -jar k6-lab-admin.jar
+[ -x "$DIR/jre/bin/java" ] && JAVA="$DIR/jre/bin/java"
+# shellcheck disable=SC2086
+exec "$JAVA" ${JAVA_OPTS:--Xmx1g} -jar "$DIR/k6-lab-admin.jar"

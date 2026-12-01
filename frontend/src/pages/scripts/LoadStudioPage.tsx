@@ -2920,8 +2920,8 @@ export function LoadStudioPage() {
                       </div>
 
                       {neitherActive && (
-                        <div className="text-[11px] text-amber-700 bg-amber-50 border border-amber-200 rounded-lg px-2.5 py-1">
-                          Правило отключено: включите «SLA ступени» и/или «Автостоп», чтобы оно проверялось при запуске.
+                        <div className="text-[11px] text-slate-600 dark:text-slate-300 bg-slate-100/80 dark:bg-[#1b2438] border border-slate-200 dark:border-[#31405e] rounded-lg px-2.5 py-1">
+                          Режим «Только наблюдение»: метрика не влияет на SLA ступени и автостоп, фактическое значение выводится справочно в прогоне и отчёте.
                         </div>
                       )}
 

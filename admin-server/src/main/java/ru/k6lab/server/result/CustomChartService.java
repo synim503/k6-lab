@@ -222,7 +222,7 @@ public class CustomChartService {
                     series.put(key, mapped);
                 }
                 if (!series.isEmpty()) {
-                    String chartTitle = renderedTitle + " (SLA " + cc.formatThreshold() + ")";
+                    String chartTitle = cc.observationOnly() ? renderedTitle : renderedTitle + " (SLA " + cc.formatThreshold() + ")";
                     ChartRenderer.Img img = ChartRenderer.custom(chartTitle, cc.unit() == null ? "" : cc.unit(), series, warmupMarkerMin);
                     if (img != null) {
                         out.add(img);

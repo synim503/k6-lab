@@ -111,6 +111,9 @@ export function GeneratorsListPage() {
   const [qHost, setQHost] = useState('');
   const [qPort, setQPort] = useState('22');
   const [qUser, setQUser] = useState('root');
+  const [qMode, setQMode] = useState<'SYSTEM' | 'USER'>('SYSTEM');
+  const [qModeTouched, setQModeTouched] = useState(false);
+  const [qDir, setQDir] = useState('');
   const [qAuthType, setQAuthType] = useState<'PASSWORD' | 'KEY'>('PASSWORD');
   const [qPassword, setQPassword] = useState('');
   const [qKey, setQKey] = useState('');
@@ -187,9 +190,11 @@ export function GeneratorsListPage() {
           password: qAuthType === 'PASSWORD' ? qPassword : '',
           privateKey: qAuthType === 'KEY' ? qKey : '',
           passphrase: qPassphrase || undefined,
-          sudoPassword: qSudo || undefined,
+          sudoPassword: qMode === 'SYSTEM' ? qSudo || undefined : undefined,
+          mode: qMode,
+          dir: qMode === 'USER' && qDir.trim() ? qDir.trim() : undefined,
           serverUrl: qServerUrl.trim() || undefined,
-          tuneOs: qTuneOs,
+          tuneOs: qMode === 'SYSTEM' && qTuneOs,
         },
       }),
     onSuccess: (res) => {
@@ -702,10 +707,33 @@ export function GeneratorsListPage() {
                 </div>
                 <div>
                   <label className="block text-xs font-medium text-slate-700 mb-1">Пользователь SSH *</label>
-                  <Input value={qUser} onChange={(e) => setQUser(e.target.value)} placeholder="root / ubuntu" />
+                  <Input
+                    value={qUser}
+                    onChange={(e) => {
+                      const val = e.target.value;
+                      setQUser(val);
+                      if (!qModeTouched && !qSudo) {
+                        setQMode(val.trim() && val.trim() !== 'root' ? 'USER' : 'SYSTEM');
+                      }
+                    }}
+                    placeholder="root / ubuntu"
+                  />
                 </div>
               </div>
               <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
+                <div>
+                  <label className="block text-xs font-medium text-slate-700 mb-1">Режим установки на хосте</label>
+                  <Select
+                    value={qMode}
+                    onChange={(e) => {
+                      setQModeTouched(true);
+                      setQMode(e.target.value as 'SYSTEM' | 'USER');
+                    }}
+                  >
+                    <option value="SYSTEM">Системный (/opt/k6-agent, root или sudo)</option>
+                    <option value="USER">Без sudo (пользовательский, в ~/k6-agent)</option>
+                  </Select>
+                </div>
                 <div>
                   <label className="block text-xs font-medium text-slate-700 mb-1">Способ входа</label>
                   <Select value={qAuthType} onChange={(e) => setQAuthType(e.target.value as 'PASSWORD' | 'KEY')}>
@@ -713,11 +741,26 @@ export function GeneratorsListPage() {
                     <option value="KEY">Приватный SSH-ключ</option>
                   </Select>
                 </div>
+              </div>
+              {qMode === 'SYSTEM' ? (
                 <div>
-                  <label className="block text-xs font-medium text-slate-700 mb-1">Пароль sudo (если не root)</label>
+                  <label className="block text-xs font-medium text-slate-700 mb-1">Пароль sudo (если не root и нет NOPASSWD)</label>
                   <Input type="password" value={qSudo} onChange={(e) => setQSudo(e.target.value)} placeholder="Необязательно" />
                 </div>
-              </div>
+              ) : (
+                <div>
+                  <label className="block text-xs font-medium text-slate-700 mb-1">Каталог установки (необязательно)</label>
+                  <Input
+                    value={qDir}
+                    onChange={(e) => setQDir(e.target.value)}
+                    placeholder="~/k6-agent (или например /data/k6-agent)"
+                    className="font-mono text-xs"
+                  />
+                  <p className="text-[11px] text-emerald-700 mt-1">
+                    Права root / sudo не нужны: агент и k6 устанавливаются от имени SSH-пользователя с автозапуском.
+                  </p>
+                </div>
+              )}
               {qAuthType === 'PASSWORD' ? (
                 <div>
                   <label className="block text-xs font-medium text-slate-700 mb-1">Пароль SSH</label>
@@ -739,7 +782,9 @@ export function GeneratorsListPage() {
                 <label className="block text-xs font-medium text-slate-700 mb-1">WebSocket URL админки для агента</label>
                 <Input value={qServerUrl} onChange={(e) => setQServerUrl(e.target.value)} className="font-mono text-xs" />
               </div>
-              <Switch checked={qTuneOs} onChange={setQTuneOs} label="Применить базовый сетевой тюнинг Linux (ulimit / sysctl)" />
+              {qMode === 'SYSTEM' && (
+                <Switch checked={qTuneOs} onChange={setQTuneOs} label="Применить базовый сетевой тюнинг Linux (ulimit / sysctl)" />
+              )}
             </div>
           )}
 
@@ -835,7 +880,12 @@ export function GeneratorsListPage() {
               <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
                 <div>
                   <label className="block text-xs font-medium text-slate-700 mb-1">Каталог установки (опц.)</label>
-                  <Input value={aDir} onChange={(e) => setADir(e.target.value)} placeholder="/opt/k6-agent" className="font-mono text-xs" />
+                  <Input
+                    value={aDir}
+                    onChange={(e) => setADir(e.target.value)}
+                    placeholder={aMode === 'USER' ? '~/k6-agent' : '/opt/k6-agent'}
+                    className="font-mono text-xs"
+                  />
                 </div>
                 <div>
                   <label className="block text-xs font-medium text-slate-700 mb-1">Макс. параллельных запусков</label>

@@ -54,6 +54,24 @@ public final class StepAnalysis {
     public record CustomCheck(String name, String promql, String cmp, double threshold, String unit,
                               boolean stepSla, boolean autoStop) {
 
+        /** Правило без контроля SLA и автостопа: опрашивается справочно в режиме «Только наблюдение». */
+        public boolean observationOnly() {
+            return !stepSla && !autoStop;
+        }
+
+        public String roleTitle(String slaLabel) {
+            if (stepSla && autoStop) {
+                return "SLA + Автостоп";
+            }
+            if (stepSla) {
+                return slaLabel;
+            }
+            if (autoStop) {
+                return "Автостоп";
+            }
+            return "Только наблюдение";
+        }
+
         /** Нормализованный оператор сравнения: LTE (<=), LT (<), GTE (>=), GT (>). По умолчанию LTE. */
         public String normalizedCmp() {
             if (cmp == null || cmp.isBlank()) {

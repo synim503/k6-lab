@@ -265,7 +265,8 @@ for arch in "${ARCHES[@]}"; do
   fi
 done
 
-cp scripts/portable/upgrade.sh scripts/portable/upgrade.bat \
+cp scripts/portable/install.sh scripts/portable/ctl.sh \
+   scripts/portable/upgrade.sh scripts/portable/upgrade.bat \
    scripts/portable/start.sh scripts/portable/start.bat \
    scripts/portable/install-service.sh scripts/portable/uninstall-service.sh \
    scripts/portable/install-service.bat scripts/portable/uninstall-service.bat \
