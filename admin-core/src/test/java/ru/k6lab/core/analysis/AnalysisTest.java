@@ -51,6 +51,10 @@ class AnalysisTest {
         assertThat(analyze(1, m(100, 94.9, 100, 0, 0)).reasons()).anyMatch(r -> r.contains("интенсивность"));
         assertThat(analyze(1, m(100, 100, 100, 0, 1)).reasons()).anyMatch(r -> r.contains("dropped"));
         assertThat(analyze(1, m(100, 100, 100, 0, 1)).status()).isEqualTo(Status.FAILED);
+        // На длительных soak-тестах допустим процентный порог maxDroppedPct (например, 0.5%)
+        var soakCriteria = new SuccessCriteria(95.0, 0.0, 85.0, 0.5);
+        assertThat(StepAnalysis.analyze(1, true, false, List.of(m(100, 100, 100, 0, 5)), SLA, soakCriteria).status())
+                .isEqualTo(Status.SUCCESS);
     }
 
     @Test

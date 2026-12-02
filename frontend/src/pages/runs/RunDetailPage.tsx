@@ -19,6 +19,7 @@ import {
   AlertTriangle,
   ArrowDown,
   ArrowLeft,
+  ArrowLeftRight,
   BarChart3,
   Calendar,
   Camera,
@@ -29,6 +30,7 @@ import {
   ChevronsDown,
   ChevronsUp,
   Clipboard,
+  ClipboardCheck,
   ClipboardList,
   Cpu,
   Download,
@@ -37,6 +39,7 @@ import {
   Eye,
   EyeOff,
   FileCode,
+  FileDown,
   FileText,
   Gauge,
   LayoutList,
@@ -52,6 +55,7 @@ import {
   SlidersHorizontal,
   Sparkles,
   Square,
+  Star,
   Terminal,
   TrendingUp,
   WrapText,
@@ -60,7 +64,9 @@ import {
 import { apiFetch } from '@/lib/api';
 import { Badge, Button, Card, CardBody, CardHeader, Input, Modal, Select, Spinner, Textarea } from '@/components/ui/primitives';
 import { useConfirm } from '@/components/ui/ConfirmContext';
+import { useAuth } from '@/context/AuthContext';
 import { useTheme } from '@/context/ThemeContext';
+import { useUnsavedChangesGuard } from '@/hooks/useUnsavedChangesGuard';
 import {
   buildUnifiedLineOptions,
   type CategoryStepSpan,
@@ -129,17 +135,42 @@ function genRunStatusLabel(st?: string) {
 
 function stepStatusMeta(st?: string) {
   switch (st) {
+    case 'SUCCESS':
     case 'PASSED':
-      return { label: 'выдержана', cls: 'bg-emerald-50 text-emerald-700 ring-emerald-200' };
+      return {
+        label: 'выдержана',
+        variant: 'success' as const,
+        cls: 'bg-emerald-50 text-emerald-700 ring-emerald-200 dark:bg-emerald-500/20 dark:text-emerald-300 dark:ring-emerald-400/45',
+      };
     case 'FAILED':
-      return { label: 'не выдержана', cls: 'bg-rose-50 text-rose-700 ring-rose-200' };
+      return {
+        label: 'не выдержана',
+        variant: 'danger' as const,
+        cls: 'bg-rose-50 text-rose-700 ring-rose-200 dark:bg-rose-500/20 dark:text-rose-200 dark:ring-rose-400/45',
+      };
     case 'UNRELIABLE':
-      return { label: 'недостоверно', cls: 'bg-amber-50 text-amber-800 ring-amber-200' };
+      return {
+        label: 'недостоверно',
+        variant: 'warning' as const,
+        cls: 'bg-amber-50 text-amber-800 ring-amber-200 dark:bg-amber-500/20 dark:text-amber-200 dark:ring-amber-400/45',
+      };
     case 'NOT_RUN':
-      return { label: 'не проводилась', cls: 'bg-slate-100 text-slate-600 ring-slate-200' };
+      return {
+        label: 'не проводилась',
+        variant: 'default' as const,
+        cls: 'bg-slate-100 text-slate-600 ring-slate-200 dark:bg-[#242f47] dark:text-slate-300 dark:ring-[#3b4a6b]',
+      };
     default:
-      return { label: st || '—', cls: 'bg-slate-100 text-slate-700 ring-slate-200' };
+      return {
+        label: st || '—',
+        variant: 'default' as const,
+        cls: 'bg-slate-100 text-slate-700 ring-slate-200 dark:bg-[#242f47] dark:text-slate-200 dark:ring-[#3b4a6b]',
+      };
   }
+}
+
+function logLineSignature(l: any): string {
+  return `${l?.id ?? ''}|${l?.ts ?? l?.timestamp ?? ''}|${l?.generatorId ?? ''}|${l?.level ?? ''}|${l?.line ?? ''}`;
 }
 
 interface GrafanaChartSeries {
@@ -305,6 +336,7 @@ function parseTabHash(hash: string): RunTab {
 
 export function RunDetailPage() {
   const { id } = useParams<{ id: string }>();
+  const { canEdit } = useAuth();
   const location = useLocation();
   const navigate = useNavigate();
   const confirm = useConfirm();
@@ -359,8 +391,26 @@ export function RunDetailPage() {
   const [logSearch, setLogSearch] = useState('');
   const [logPaused, setLogPaused] = useState(false);
   const [logWrap, setLogWrap] = useState(true);
-  const [clearedBeforeIdx, setClearedBeforeIdx] = useState(0);
+  const [clearedAtKey, setClearedAtKey] = useState<{ key: string; occ: number } | null>(null);
   const logBoxRef = useRef<HTMLPreElement>(null);
+
+  // Live VU control & Markdown export state
+  const [vuInput, setVuInput] = useState<number>(10);
+  const vuHydratedRunRef = useRef<string | null>(null);
+  const [copyingMd, setCopyingMd] = useState(false);
+  const metricsAccRef = useRef<{ runId: string; lastTs: number; points: any[] }>({
+    runId: '',
+    lastTs: 0,
+    points: [],
+  });
+
+  useEffect(() => {
+    setClearedAtKey(null);
+  }, [id, logGenFilter]);
+
+  useEffect(() => {
+    metricsAccRef.current = { runId: id || '', lastTs: 0, points: [] };
+  }, [id]);
 
   useEffect(() => {
     setTab(parseTabHash(location.hash));
@@ -388,6 +438,7 @@ export function RunDetailPage() {
       const st = q.state.data?.run?.status;
       return st && ['QUEUED', 'PREPARING', 'RUNNING', 'STOPPING'].includes(st) ? 3000 : false;
     },
+    refetchIntervalInBackground: false,
   });
 
   const buildResultsApiUrl = (refresh = false) => {
@@ -519,21 +570,45 @@ export function RunDetailPage() {
   );
 
   const isReportDirty = Boolean(savedReportSnap && currentReportSnap !== savedReportSnap);
+  useUnsavedChangesGuard(isReportDirty);
 
-  // История и живые точки метрик Prometheus
+  // Инкрементальная история и живые точки метрик Prometheus (/api/v1/runs/${id}/metrics/history?afterTs=...)
   const { data: metricsPoints = [] } = useQuery<any[]>({
     queryKey: ['run-metrics-history', id],
     queryFn: async () => {
-      const res = await fetch(`/runs/${id}/metrics/history`, { credentials: 'same-origin' });
-      if (!res.ok) return [];
-      const arr = await res.json();
-      return (arr || []).map((item: any) => (typeof item === 'string' ? JSON.parse(item) : item));
+      if (!id) return [];
+      if (metricsAccRef.current.runId !== id) {
+        metricsAccRef.current = { runId: id, lastTs: 0, points: [] };
+      }
+      const afterTs = metricsAccRef.current.lastTs;
+      const url = `/api/v1/runs/${id}/metrics/history${afterTs > 0 ? `?afterTs=${afterTs}` : ''}`;
+      const raw = await apiFetch<any[]>(url);
+      const arr = (Array.isArray(raw) ? raw : []).map((item: any) =>
+        typeof item === 'string' ? JSON.parse(item) : item
+      );
+      if (arr.length > 0) {
+        let maxTs = metricsAccRef.current.lastTs;
+        const nextPoints = [...metricsAccRef.current.points];
+        for (const item of arr) {
+          if (!item) continue;
+          const ptTs = Number(item.ts) || 0;
+          if (ptTs > maxTs) {
+            nextPoints.push(item);
+            maxTs = ptTs;
+          } else if (maxTs === 0) {
+            nextPoints.push(item);
+          }
+        }
+        metricsAccRef.current = { runId: id, lastTs: maxTs, points: nextPoints };
+      }
+      return [...metricsAccRef.current.points];
     },
-    enabled: !!id && (tab === 'metrics' || tab === 'system'),
+    enabled: !!id && (tab === 'metrics' || tab === 'system' || !!detail?.run?.live),
     refetchInterval: detail?.run?.live ? 5000 : false,
+    refetchIntervalInBackground: false,
   });
 
-  // Логи запуска (подгружаем также фоново при живом тесте для бейджа ошибок)
+  // Логи запуска: быстрый поллинг (3с) только на вкладке «Логи», фоновый лёгкий опрос (15с) для бейджа ошибок
   const { data: logsData } = useQuery({
     queryKey: ['run-logs', id, logGenFilter],
     queryFn: () =>
@@ -541,7 +616,14 @@ export function RunDetailPage() {
         `/api/v1/runs/${id}/logs?limit=800${logGenFilter ? `&generatorId=${encodeURIComponent(logGenFilter)}` : ''}`
       ),
     enabled: !!id,
-    refetchInterval: detail?.run?.live && !logPaused ? 3000 : false,
+    refetchInterval: detail?.run?.live
+      ? tab === 'logs'
+        ? logPaused
+          ? false
+          : 3000
+        : 15000
+      : false,
+    refetchIntervalInBackground: false,
   });
 
   useEffect(() => {
@@ -578,6 +660,53 @@ export function RunDetailPage() {
     },
     onError: (err: any) => toast.error(err.message),
   });
+
+  const baselineMut = useMutation({
+    mutationFn: (nextBaseline: boolean) =>
+      apiFetch<{ ok: boolean; baseline: boolean }>(`/api/v1/runs/${id}/baseline`, {
+        method: 'POST',
+        body: { baseline: nextBaseline },
+      }),
+    onSuccess: (res) => {
+      toast.success(res.baseline ? 'Запуск закреплён как эталон (Baseline)' : 'Метка эталона снята');
+      qc.invalidateQueries({ queryKey: ['run', id] });
+      qc.invalidateQueries({ queryKey: ['runs'] });
+      qc.invalidateQueries({ queryKey: ['script'] });
+      qc.invalidateQueries({ queryKey: ['script-trends'] });
+    },
+    onError: (err: any) => toast.error(err.message),
+  });
+
+  const controlMut = useMutation({
+    mutationFn: (payload: { action: 'pause' | 'resume' | 'scale'; vus?: number }) =>
+      apiFetch(`/api/v1/runs/${id}/control`, {
+        method: 'POST',
+        body: payload,
+      }),
+    onSuccess: (_res, vars) => {
+      if (vars.action === 'pause') toast.info('Нагрузка поставлена на паузу');
+      else if (vars.action === 'resume') toast.success('Генерация нагрузки возобновлена');
+      else if (vars.action === 'scale') toast.success(`Установлено целевое число VU: ${vars.vus}`);
+      qc.invalidateQueries({ queryKey: ['run', id] });
+    },
+    onError: (err: any) => toast.error(err.message),
+  });
+
+  const isExternallyControlled = useMemo(() => {
+    if (!detail) return false;
+    if (detail.run?.isExternallyControlled) return true;
+    const candidates = [detail.run?.snapshot, detail.snapshot, detail.k6Config];
+    for (const c of candidates) {
+      if (!c) continue;
+      try {
+        const serialized = typeof c === 'string' ? c : JSON.stringify(c);
+        if (serialized.includes('externally-controlled')) return true;
+      } catch {
+        // ignore
+      }
+    }
+    return false;
+  }, [detail]);
 
   const saveConclusionMut = useMutation({
     mutationFn: (silent?: boolean) =>
@@ -669,6 +798,34 @@ export function RunDetailPage() {
       a.href = url;
       a.click();
     }
+  };
+
+  const handleCopyMarkdownReport = async () => {
+    if (!id) return;
+    if (isReportDirty && resData?.terminal && canEdit) {
+      try {
+        await saveConclusionMut.mutateAsync(true);
+      } catch {
+        return;
+      }
+    }
+    setCopyingMd(true);
+    try {
+      const md = await apiFetch<string>(`/api/v1/runs/${id}/report.md?inline=true`, {
+        headers: { Accept: 'text/markdown, text/plain, */*' },
+      });
+      await navigator.clipboard.writeText(typeof md === 'string' ? md : JSON.stringify(md));
+      toast.success('Markdown-отчёт скопирован для Jira / Confluence');
+    } catch (err: any) {
+      toast.error(err?.message || 'Не удалось скопировать Markdown-отчёт');
+    } finally {
+      setCopyingMd(false);
+    }
+  };
+
+  const handleDownloadMarkdownReport = async () => {
+    if (!id) return;
+    await handleExportAction(`/api/v1/runs/${id}/report.md`, 'download');
   };
 
   const handleGenerateDraft = async () => {
@@ -968,7 +1125,40 @@ export function RunDetailPage() {
     };
   }, [metricsPoints, detail?.steps]);
 
-  const allLogLines: any[] = (logsData?.lines || []).slice(clearedBeforeIdx);
+  useEffect(() => {
+    if (!id || !detail?.run?.live || !isExternallyControlled) return;
+    if (vuHydratedRunRef.current === id) return;
+    const fromMetric = parsedMetrics.lastPoint?.vus;
+    const fromGen = detail.generators?.[0]?.vus;
+    if (fromMetric != null && Number.isFinite(Number(fromMetric))) {
+      setVuInput(Math.max(0, Math.round(Number(fromMetric))));
+      vuHydratedRunRef.current = id;
+    } else if (fromGen != null && Number.isFinite(Number(fromGen))) {
+      setVuInput(Math.max(0, Math.round(Number(fromGen))));
+      vuHydratedRunRef.current = id;
+    }
+  }, [id, detail?.run?.live, detail?.generators, isExternallyControlled, parsedMetrics.lastPoint?.vus]);
+
+  const rawLogLines: any[] = logsData?.lines || [];
+  const allLogLines = useMemo<any[]>(() => {
+    if (!clearedAtKey) return rawLogLines;
+    let seen = 0;
+    let lastMatchingIdx = -1;
+    for (let i = 0; i < rawLogLines.length; i++) {
+      if (logLineSignature(rawLogLines[i]) === clearedAtKey.key) {
+        seen++;
+        lastMatchingIdx = i;
+        if (seen === clearedAtKey.occ) {
+          return rawLogLines.slice(i + 1);
+        }
+      }
+    }
+    if (lastMatchingIdx >= 0) {
+      return rawLogLines.slice(lastMatchingIdx + 1);
+    }
+    // Если строка-маркер уже вытеснилась из хвоста на 800 строк — значит все 800 строк пришли после очистки
+    return rawLogLines;
+  }, [rawLogLines, clearedAtKey]);
   const logCounts = useMemo(() => {
     const c = { all: allLogLines.length, ERROR: 0, WARN: 0, INFO: 0, DEBUG: 0 };
     for (const l of allLogLines) {
@@ -1103,24 +1293,58 @@ export function RunDetailPage() {
         <span className="text-slate-700 font-medium">Запуск #{run.id}</span>
       </nav>
 
-      {/* Заголовок и кнопки очереди / возврата к скрипту */}
+      {/* Заголовок, эталон, быстрое сравнение и кнопки очереди / возврата к скрипту */}
       <div className="flex flex-wrap items-center justify-between gap-3">
-        <div className="flex items-center gap-2.5">
+        <div className="flex flex-wrap items-center gap-2.5">
           <span className="inline-flex h-9 w-9 items-center justify-center rounded-xl bg-indigo-50 text-indigo-600 ring-1 ring-inset ring-indigo-100">
             <Activity className="h-4.5 w-4.5" />
           </span>
-          <h1 className="text-xl font-bold text-slate-900">Запуск #{run.id}</h1>
+          <h1 className="text-xl font-bold text-slate-900 dark:text-slate-100">Запуск #{run.id}</h1>
+          {run.baseline && (
+            <span className="inline-flex items-center gap-1 rounded-md bg-amber-100 dark:bg-amber-500/25 px-2.5 py-0.5 text-xs font-semibold text-amber-900 dark:text-amber-200 ring-1 ring-inset ring-amber-300 dark:ring-amber-400/50">
+              ★ Эталон
+            </span>
+          )}
         </div>
 
-        {run.scriptId != null && (
-          <div className="flex flex-wrap items-center gap-2">
+        <div className="flex flex-wrap items-center gap-2">
+          {run.baselineRunId != null && Number(run.baselineRunId) !== Number(run.id) && (
+            <Button
+              variant="outline"
+              size="sm"
+              onClick={() => navigate(`/runs/compare?ids=${run.baselineRunId},${run.id}`)}
+              className="border-amber-300 text-amber-900 hover:bg-amber-50 dark:border-amber-500/45 dark:text-amber-200 dark:hover:bg-amber-500/15"
+            >
+              <ArrowLeftRight className="h-3.5 w-3.5 text-amber-600 dark:text-amber-400" />
+              Сравнить с эталоном (#{run.baselineRunId})
+            </Button>
+          )}
+
+          {isTerminal && canEdit && (
+            <Button
+              variant={run.baseline ? 'warning' : 'outline'}
+              size="sm"
+              loading={baselineMut.isPending}
+              onClick={() => baselineMut.mutate(!run.baseline)}
+              title={
+                run.baseline
+                  ? 'Снять отметку эталонного прогона'
+                  : 'Закрепить этот прогон как эталон (Baseline) для сравнения'
+              }
+            >
+              <Star className={`h-3.5 w-3.5 ${run.baseline ? 'fill-current' : 'text-amber-500'}`} />
+              {run.baseline ? 'Эталон закреплён' : 'Эталон'}
+            </Button>
+          )}
+
+          {canEdit && run.scriptId != null && (
             <div ref={requeueRef} className="relative inline-flex">
               <button
                 type="button"
                 disabled={requeueMut.isPending}
                 onClick={() => requeueMut.mutate('back')}
                 title="Повторно добавить этот прогон в конец очереди расписания"
-                className="inline-flex items-center gap-1.5 h-8 px-3 rounded-l-lg border border-indigo-300 bg-white text-indigo-700 hover:bg-indigo-50 text-xs font-medium cursor-pointer disabled:opacity-50"
+                className="inline-flex items-center gap-1.5 h-8 px-3 rounded-l-lg border border-indigo-300 bg-white dark:bg-[#1e273b] text-indigo-700 dark:text-indigo-200 hover:bg-indigo-50 text-xs font-medium cursor-pointer disabled:opacity-50"
               >
                 <RotateCw className="h-3.5 w-3.5" />
                 Снова в очередь
@@ -1130,19 +1354,19 @@ export function RunDetailPage() {
                 disabled={requeueMut.isPending}
                 onClick={() => setRequeueMenuOpen((v) => !v)}
                 aria-label="Позиция в очереди"
-                className="inline-flex items-center justify-center h-8 px-2 rounded-r-lg border border-l-0 border-indigo-300 bg-white text-indigo-700 hover:bg-indigo-50 text-xs cursor-pointer disabled:opacity-50"
+                className="inline-flex items-center justify-center h-8 px-2 rounded-r-lg border border-l-0 border-indigo-300 bg-white dark:bg-[#1e273b] text-indigo-700 dark:text-indigo-200 hover:bg-indigo-50 text-xs cursor-pointer disabled:opacity-50"
               >
                 <ChevronDown className="h-3.5 w-3.5" />
               </button>
               {requeueMenuOpen && (
-                <div className="absolute right-0 top-full mt-1 z-30 w-64 rounded-lg border border-slate-200 bg-white py-1 shadow-lg">
+                <div className="absolute right-0 top-full mt-1 z-30 w-64 rounded-lg border border-slate-200 dark:border-[#32405f] bg-white dark:bg-[#161d2c] py-1 shadow-lg">
                   <button
                     type="button"
                     onClick={() => {
                       setRequeueMenuOpen(false);
                       requeueMut.mutate('front');
                     }}
-                    className="w-full flex items-center gap-2 px-3 py-1.5 text-xs text-slate-700 hover:bg-slate-50 cursor-pointer"
+                    className="w-full flex items-center gap-2 px-3 py-1.5 text-xs text-slate-700 dark:text-slate-200 hover:bg-slate-50 dark:hover:bg-slate-800 cursor-pointer"
                   >
                     <ChevronsUp className="h-3.5 w-3.5 text-indigo-600" />
                     В начало очереди (после текущего)
@@ -1153,7 +1377,7 @@ export function RunDetailPage() {
                       setRequeueMenuOpen(false);
                       requeueMut.mutate('back');
                     }}
-                    className="w-full flex items-center gap-2 px-3 py-1.5 text-xs text-slate-700 hover:bg-slate-50 cursor-pointer"
+                    className="w-full flex items-center gap-2 px-3 py-1.5 text-xs text-slate-700 dark:text-slate-200 hover:bg-slate-50 dark:hover:bg-slate-800 cursor-pointer"
                   >
                     <ChevronsDown className="h-3.5 w-3.5 text-indigo-600" />
                     В конец очереди
@@ -1161,15 +1385,17 @@ export function RunDetailPage() {
                 </div>
               )}
             </div>
+          )}
 
+          {run.scriptId != null && (
             <Link to={`/scripts/${run.scriptId}`}>
               <Button variant="outline" size="sm">
                 <ArrowLeft className="h-3.5 w-3.5" />
                 К скрипту
               </Button>
             </Link>
-          </div>
-        )}
+          )}
+        </div>
       </div>
 
       {/* Строка метаданных запуска */}
@@ -1251,14 +1477,22 @@ export function RunDetailPage() {
             </div>
           )}
 
-          {run.canStop && (
+          {canEdit && run.canStop && (
             <div className="ml-auto flex flex-wrap items-center gap-2">
               <Button
                 variant="warning"
                 size="sm"
                 disabled={run.status === 'STOPPING'}
                 loading={stopMut.isPending}
-                onClick={() => stopMut.mutate()}
+                onClick={async () => {
+                  const ok = await confirm({
+                    title: 'Остановить выполняющийся запуск?',
+                    message: `Отправить команду мягкой остановки прогона #${run.id}? Текущие итерации k6 завершатся штатно.`,
+                    confirmText: 'Остановить',
+                    variant: 'warning',
+                  });
+                  if (ok) stopMut.mutate();
+                }}
                 title="Мягкая остановка: текущие итерации дорабатывают"
               >
                 <Square className="h-3.5 w-3.5 fill-current" />
@@ -1286,6 +1520,101 @@ export function RunDetailPage() {
             </div>
           )}
         </div>
+
+        {/* Интерактивная панель управления VU в реальном времени для externally-controlled */}
+        {run.live && isExternallyControlled && canEdit && (
+          <Card className="p-3.5 border-indigo-300 dark:border-indigo-500/45 bg-indigo-50/55 dark:bg-indigo-950/25">
+            <div className="flex flex-wrap items-center justify-between gap-3">
+              <div className="flex flex-wrap items-center gap-2.5">
+                <span className="inline-flex items-center gap-1.5 text-xs font-bold text-indigo-950 dark:text-indigo-100">
+                  <Gauge className="h-4 w-4 text-indigo-600 dark:text-indigo-400" />
+                  Управление нагрузкой (VU)
+                </span>
+                <Badge variant="info">externally-controlled</Badge>
+                {(lastM?.vus != null || generators[0]?.vus != null) && (
+                  <span className="text-xs font-mono text-slate-700 dark:text-slate-300">
+                    сейчас: <b>{lastM?.vus ?? generators[0]?.vus ?? 0}</b>
+                    {(lastM?.vusMax ?? generators[0]?.vusMax) != null
+                      ? ` / макс. ${lastM?.vusMax ?? generators[0]?.vusMax} VU`
+                      : ' VU'}
+                  </span>
+                )}
+              </div>
+
+              <div className="flex flex-wrap items-center gap-2">
+                <Button
+                  variant="outline"
+                  size="xs"
+                  loading={controlMut.isPending}
+                  onClick={() => controlMut.mutate({ action: 'pause' })}
+                >
+                  <Pause className="h-3.5 w-3.5 text-amber-600" />
+                  Пауза
+                </Button>
+                <Button
+                  variant="outline"
+                  size="xs"
+                  loading={controlMut.isPending}
+                  onClick={() => controlMut.mutate({ action: 'resume' })}
+                >
+                  <Play className="h-3.5 w-3.5 text-emerald-600 fill-emerald-600" />
+                  Продолжить
+                </Button>
+
+                <div className="h-4 w-px bg-indigo-200 dark:bg-indigo-500/30 mx-0.5 hidden sm:block" />
+
+                <div className="inline-flex items-center gap-1">
+                  {([-50, -10, 10, 50] as const).map((delta) => {
+                    const maxCap = lastM?.vusMax ?? generators[0]?.vusMax;
+                    return (
+                      <button
+                        key={delta}
+                        type="button"
+                        disabled={controlMut.isPending}
+                        onClick={() => {
+                          setVuInput((prev) => {
+                            const next = Math.max(0, (Number(prev) || 0) + delta);
+                            return maxCap != null && maxCap > 0 ? Math.min(Number(maxCap), next) : next;
+                          });
+                        }}
+                        className="rounded-md border border-indigo-200 dark:border-indigo-500/40 bg-white dark:bg-[#192236] px-2 py-1 text-xs font-mono font-semibold text-indigo-800 dark:text-indigo-200 hover:bg-indigo-100 dark:hover:bg-indigo-500/25 cursor-pointer disabled:opacity-50"
+                      >
+                        {delta > 0 ? `+${delta}` : delta}
+                      </button>
+                    );
+                  })}
+                </div>
+
+                <div className="flex items-center gap-1.5">
+                  <Input
+                    type="number"
+                    min={0}
+                    max={lastM?.vusMax ?? generators[0]?.vusMax ?? undefined}
+                    value={vuInput}
+                    onChange={(e) => setVuInput(Math.max(0, Math.round(Number(e.target.value) || 0)))}
+                    onKeyDown={(e) => {
+                      if (e.key === 'Enter') {
+                        e.preventDefault();
+                        controlMut.mutate({ action: 'scale', vus: Math.max(0, Math.round(Number(vuInput) || 0)) });
+                      }
+                    }}
+                    className="h-8 w-24 font-mono text-xs bg-white dark:bg-[#0f1523]"
+                  />
+                  <Button
+                    variant="primary"
+                    size="xs"
+                    loading={controlMut.isPending}
+                    onClick={() =>
+                      controlMut.mutate({ action: 'scale', vus: Math.max(0, Math.round(Number(vuInput) || 0)) })
+                    }
+                  >
+                    Применить VU
+                  </Button>
+                </div>
+              </div>
+            </div>
+          </Card>
+        )}
 
         {(run.status === 'RUNNING' || run.status === 'STOPPING' || run.status === 'FINISHED') && (
           <div className="h-2 rounded-full bg-slate-200 overflow-hidden">
@@ -1918,23 +2247,23 @@ export function RunDetailPage() {
                             Предпросмотр
                           </Button>
 
-                          <div className="inline-flex rounded-lg border border-slate-300 bg-white overflow-hidden text-xs">
+                          <div className="inline-flex rounded-lg border border-slate-300 dark:border-[#344262] bg-white dark:bg-[#192132] overflow-hidden text-xs">
                             <button
                               type="button"
                               onClick={() => handleExportAction(buildReportHref(`/runs/${run.id}/report.pdf`), 'download')}
-                              className="inline-flex items-center gap-1 px-2.5 py-1.5 font-medium text-slate-700 hover:bg-slate-100 border-r border-slate-200 cursor-pointer"
+                              className="inline-flex items-center gap-1 px-2.5 py-1.5 font-medium text-slate-700 dark:text-slate-200 hover:bg-slate-100 dark:hover:bg-slate-800 border-r border-slate-200 dark:border-[#2c3955] cursor-pointer"
                               title="Скачать PDF-отчёт (A4 альбомный)"
                             >
-                              <FileText className="h-3.5 w-3.5 text-indigo-600" />
+                              <FileText className="h-3.5 w-3.5 text-indigo-600 dark:text-indigo-400" />
                               PDF
                             </button>
                             <button
                               type="button"
                               onClick={() => handleExportAction(buildReportHref(`/runs/${run.id}/report.docx`), 'download')}
-                              className="inline-flex items-center gap-1 px-2.5 py-1.5 font-medium text-slate-700 hover:bg-slate-100 border-r border-slate-200 cursor-pointer"
+                              className="inline-flex items-center gap-1 px-2.5 py-1.5 font-medium text-slate-700 dark:text-slate-200 hover:bg-slate-100 dark:hover:bg-slate-800 border-r border-slate-200 dark:border-[#2c3955] cursor-pointer"
                               title="Скачать редактируемый документ Word (.docx)"
                             >
-                              <Download className="h-3.5 w-3.5 text-indigo-600" />
+                              <Download className="h-3.5 w-3.5 text-indigo-600 dark:text-indigo-400" />
                               Word
                             </button>
                             <button
@@ -1942,21 +2271,42 @@ export function RunDetailPage() {
                               onClick={() =>
                                 handleExportAction(buildReportHref(`/runs/${run.id}/report.html`, 'download=true'), 'download')
                               }
-                              className="inline-flex items-center gap-1 px-2.5 py-1.5 font-medium text-slate-700 hover:bg-slate-100 cursor-pointer"
+                              className="inline-flex items-center gap-1 px-2.5 py-1.5 font-medium text-slate-700 dark:text-slate-200 hover:bg-slate-100 dark:hover:bg-slate-800 border-r border-slate-200 dark:border-[#2c3955] cursor-pointer"
                               title="Скачать автономный HTML-файл"
                             >
-                              <FileCode className="h-3.5 w-3.5 text-indigo-600" />
+                              <FileCode className="h-3.5 w-3.5 text-indigo-600 dark:text-indigo-400" />
                               HTML
+                            </button>
+                            <button
+                              type="button"
+                              onClick={() => void handleDownloadMarkdownReport()}
+                              className="inline-flex items-center gap-1 px-2.5 py-1.5 font-medium text-slate-700 dark:text-slate-200 hover:bg-slate-100 dark:hover:bg-slate-800 border-r border-slate-200 dark:border-[#2c3955] cursor-pointer"
+                              title="Скачать отчёт в формате Markdown (.md)"
+                            >
+                              <FileDown className="h-3.5 w-3.5 text-indigo-600 dark:text-indigo-400" />
+                              Markdown (.md)
+                            </button>
+                            <button
+                              type="button"
+                              disabled={copyingMd}
+                              onClick={() => void handleCopyMarkdownReport()}
+                              className="inline-flex items-center gap-1 px-2.5 py-1.5 font-medium text-slate-700 dark:text-slate-200 hover:bg-slate-100 dark:hover:bg-slate-800 cursor-pointer disabled:opacity-50"
+                              title="Скопировать готовый Markdown-отчёт в буфер обмена для вставки в Jira, Confluence или PR"
+                            >
+                              <ClipboardCheck className="h-3.5 w-3.5 text-emerald-600 dark:text-emerald-400" />
+                              Копировать Markdown для Jira/Confluence
                             </button>
                           </div>
 
-                          <Button variant="outline" size="sm" onClick={() => setReportSettingsOpen(true)}>
-                            <SlidersHorizontal className="h-3.5 w-3.5" />
-                            Настройки
-                            {isCustomReportSetup && (
-                              <span className="h-2 w-2 rounded-full bg-indigo-500" title="Заданы пользовательские настройки отчёта" />
-                            )}
-                          </Button>
+                          {canEdit && (
+                            <Button variant="outline" size="sm" onClick={() => setReportSettingsOpen(true)}>
+                              <SlidersHorizontal className="h-3.5 w-3.5" />
+                              Настройки
+                              {isCustomReportSetup && (
+                                <span className="h-2 w-2 rounded-full bg-indigo-500" title="Заданы пользовательские настройки отчёта" />
+                              )}
+                            </Button>
+                          )}
 
                           <Button
                             variant="outline"
@@ -2096,25 +2446,27 @@ export function RunDetailPage() {
                                     <Badge variant="warning">● не сохранено</Badge>
                                   )}
                                 </div>
-                                <div className="flex flex-wrap items-center gap-1.5">
-                                  <Button
-                                    variant="outline"
-                                    size="xs"
-                                    onClick={handleGenerateDraft}
-                                    title="Автоматически собрать структурированный вывод по ступеням, SLA и генераторам"
-                                  >
-                                    <Sparkles className="h-3.5 w-3.5 text-indigo-600" />
-                                    Автовывод
-                                  </Button>
-                                  <Button
-                                    variant={editingConclusion ? 'secondary' : 'outline'}
-                                    size="xs"
-                                    onClick={() => setEditingConclusion((v) => !v)}
-                                  >
-                                    <Pencil className="h-3.5 w-3.5" />
-                                    {editingConclusion ? 'Свернуть редактор' : 'Редактировать'}
-                                  </Button>
-                                </div>
+                                {canEdit && (
+                                  <div className="flex flex-wrap items-center gap-1.5">
+                                    <Button
+                                      variant="outline"
+                                      size="xs"
+                                      onClick={handleGenerateDraft}
+                                      title="Автоматически собрать структурированный вывод по ступеням, SLA и генераторам"
+                                    >
+                                      <Sparkles className="h-3.5 w-3.5 text-indigo-600" />
+                                      Автовывод
+                                    </Button>
+                                    <Button
+                                      variant={editingConclusion ? 'secondary' : 'outline'}
+                                      size="xs"
+                                      onClick={() => setEditingConclusion((v) => !v)}
+                                    >
+                                      <Pencil className="h-3.5 w-3.5" />
+                                      {editingConclusion ? 'Свернуть редактор' : 'Редактировать'}
+                                    </Button>
+                                  </div>
+                                )}
                               </CardHeader>
 
                               <CardBody className="space-y-3">
@@ -2883,8 +3235,20 @@ export function RunDetailPage() {
               <Button
                 variant="outline"
                 size="xs"
-                onClick={() => setClearedBeforeIdx((logsData?.lines || []).length)}
-                title="Очистить буфер на экране (файл на сервере не меняется)"
+                onClick={() => {
+                  const list = logsData?.lines || [];
+                  if (list.length === 0) {
+                    setClearedAtKey(null);
+                    return;
+                  }
+                  const lastSig = logLineSignature(list[list.length - 1]);
+                  let occ = 0;
+                  for (const item of list) {
+                    if (logLineSignature(item) === lastSig) occ++;
+                  }
+                  setClearedAtKey({ key: lastSig, occ });
+                }}
+                title="Очистить буфер на экране (новые строки продолжат поступать)"
               >
                 <Eraser className="h-3.5 w-3.5" />
               </Button>
@@ -3320,6 +3684,23 @@ export function RunDetailPage() {
               >
                 <FileText className="h-3.5 w-3.5" />
                 PDF
+              </Button>
+              <Button
+                variant="outline"
+                size="xs"
+                onClick={() => void handleDownloadMarkdownReport()}
+              >
+                <FileDown className="h-3.5 w-3.5" />
+                Markdown (.md)
+              </Button>
+              <Button
+                variant="outline"
+                size="xs"
+                loading={copyingMd}
+                onClick={() => void handleCopyMarkdownReport()}
+              >
+                <ClipboardCheck className="h-3.5 w-3.5 text-emerald-600" />
+                Копировать Markdown
               </Button>
               <Button
                 variant="primary"

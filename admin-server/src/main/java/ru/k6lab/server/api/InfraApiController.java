@@ -117,9 +117,14 @@ public class InfraApiController {
         )).toList());
         out.put("agents", distributions.findByKindOrderByCreatedAtDesc(DistributionArtifact.Kind.AGENT).stream()
                 .map(AdminApiController::toDistDto).toList());
-        out.put("k6s", distributions.findByKindOrderByCreatedAtDesc(DistributionArtifact.Kind.K6).stream()
-                .map(AdminApiController::toDistDto).toList());
+        out.put("k6s", k6Distributions());
         return out;
+    }
+
+    private List<Map<String, Object>> k6Distributions() {
+        List<DistributionArtifact> all = new ArrayList<>(distributions.findByKindOrderByCreatedAtDesc(DistributionArtifact.Kind.K6));
+        all.addAll(distributions.findByKindOrderByCreatedAtDesc(DistributionArtifact.Kind.XK6));
+        return all.stream().map(AdminApiController::toDistDto).toList();
     }
 
     @GetMapping("/generators/{id}")
@@ -142,8 +147,7 @@ public class InfraApiController {
                 .toList());
         out.put("agents", distributions.findByKindOrderByCreatedAtDesc(DistributionArtifact.Kind.AGENT).stream()
                 .map(AdminApiController::toDistDto).toList());
-        out.put("k6s", distributions.findByKindOrderByCreatedAtDesc(DistributionArtifact.Kind.K6).stream()
-                .map(AdminApiController::toDistDto).toList());
+        out.put("k6s", k6Distributions());
         return out;
     }
 

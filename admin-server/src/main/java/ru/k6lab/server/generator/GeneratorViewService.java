@@ -33,16 +33,17 @@ public class GeneratorViewService {
 
     @Transactional(readOnly = true)
     public List<GeneratorView> all() {
-        return generators.findAllByOrderByNameAsc().stream().map(this::view).toList();
+        List<DistributionArtifact> defaults = distributions.listDefaults();
+        return generators.findAllByOrderByNameAsc().stream().map(g -> view(g, defaults)).toList();
     }
 
     @Transactional(readOnly = true)
     public GeneratorView one(Long id) {
         Generator g = generators.findById(id).orElseThrow(() -> new IllegalArgumentException("Генератор не найден"));
-        return view(g);
+        return view(g, distributions.listDefaults());
     }
 
-    private GeneratorView view(Generator g) {
+    private GeneratorView view(Generator g, List<DistributionArtifact> defaults) {
         String label;
         String badge;
         if (g.isMaintenance()) {
@@ -69,11 +70,11 @@ public class GeneratorViewService {
         boolean clockBad = off != null && Math.abs(off) > 500;
         boolean clockWarn = off != null && Math.abs(off) > 250 && !clockBad;
 
-        Arch arch = g.getArch() == null ? null : Arch.valueOf(g.getArch());
+        Arch arch = parseArch(g.getArch());
         Optional<DistributionArtifact> defAgent = arch != null
-                ? distributions.defaultFor(Kind.AGENT, arch).or(() -> distributions.defaultFor(Kind.AGENT, Arch.ANY))
-                : distributions.defaultFor(Kind.AGENT, Arch.ANY);
-        Optional<DistributionArtifact> defK6 = arch == null ? Optional.empty() : distributions.defaultFor(Kind.K6, arch);
+                ? findDefault(defaults, Kind.AGENT, arch).or(() -> findDefault(defaults, Kind.AGENT, Arch.ANY))
+                : findDefault(defaults, Kind.AGENT, Arch.ANY);
+        Optional<DistributionArtifact> defK6 = arch == null ? Optional.empty() : findDefault(defaults, Kind.K6, arch);
         boolean agentDrift = defAgent.isPresent() && g.getAgentVersion() != null
                 && !norm(defAgent.get().getVersion()).equals(norm(g.getAgentVersion()));
         boolean k6Drift = defK6.isPresent() && g.getK6Version() != null
@@ -84,6 +85,26 @@ public class GeneratorViewService {
                 hb == null ? null : hb.diskFreeBytes() / (1024 * 1024 * 1024), hb == null ? null : hb.openSockets(),
                 hot, off, clockWarn, clockBad, agentDrift, k6Drift, defAgent.map(DistributionArtifact::getVersion).orElse(null),
                 defK6.map(DistributionArtifact::getVersion).orElse(null));
+    }
+
+    private static Optional<DistributionArtifact> findDefault(List<DistributionArtifact> defaults, Kind kind, Arch arch) {
+        for (DistributionArtifact a : defaults) {
+            if (a.getKind() == kind && a.getArch() == arch && a.isDefault()) {
+                return Optional.of(a);
+            }
+        }
+        return Optional.empty();
+    }
+
+    private static Arch parseArch(String raw) {
+        if (raw == null || raw.isBlank()) {
+            return null;
+        }
+        try {
+            return Arch.valueOf(raw.trim());
+        } catch (IllegalArgumentException e) {
+            return null;
+        }
     }
 
     private static String norm(String v) {

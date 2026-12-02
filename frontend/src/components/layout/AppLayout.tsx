@@ -1,8 +1,11 @@
 import React, { useEffect, useRef, useState } from 'react';
 import { Link, NavLink, Outlet, useLocation, useNavigate } from 'react-router-dom';
+import { toast } from 'sonner';
 import { useAuth } from '@/context/AuthContext';
 import { useTheme } from '@/context/ThemeContext';
 import { RouteErrorBoundary } from '@/components/ui/RouteErrorBoundary';
+import { Button, Input, Modal } from '@/components/ui/primitives';
+import { apiFetch } from '@/lib/api';
 import { cn } from '@/lib/utils';
 import {
   Activity,
@@ -14,6 +17,7 @@ import {
   GitBranch,
   Home,
   KeyRound,
+  Lock,
   LogOut,
   Menu,
   Monitor,
@@ -37,6 +41,7 @@ interface NavEntry {
   label: string;
   icon: React.ReactNode;
   adminOnly?: boolean;
+  editOnly?: boolean;
   group?: string;
 }
 
@@ -47,7 +52,7 @@ const PRIMARY_NAV: NavEntry[] = [
   { to: '/schedule', label: 'Расписание', icon: <CalendarClock className="h-4 w-4" /> },
   { to: '/generators', label: 'Генераторы', icon: <Server className="h-4 w-4" /> },
   { to: '/deployments', label: 'Операции', icon: <Wrench className="h-4 w-4" /> },
-  { to: '/sandbox', label: 'Отладка', icon: <Bug className="h-4 w-4" />, adminOnly: true },
+  { to: '/sandbox', label: 'Отладка', icon: <Bug className="h-4 w-4" />, editOnly: true },
 ];
 
 const MORE_NAV: NavEntry[] = [
@@ -62,7 +67,7 @@ const MORE_NAV: NavEntry[] = [
 ];
 
 export function AppLayout() {
-  const { username, isAdmin, buildLabel, logout } = useAuth();
+  const { username, role, isAdmin, isViewer, canEdit, buildLabel, logout } = useAuth();
   const { mode: themeMode, setMode: setThemeMode } = useTheme();
   const navigate = useNavigate();
   const location = useLocation();
@@ -70,10 +75,21 @@ export function AppLayout() {
   const [mobileOpen, setMobileOpen] = useState(false);
   const [cmdkOpen, setCmdkOpen] = useState(false);
   const [cmdkQuery, setCmdkQuery] = useState('');
+  const [pwdOpen, setPwdOpen] = useState(false);
+  const [currentPassword, setCurrentPassword] = useState('');
+  const [newPassword, setNewPassword] = useState('');
+  const [confirmPassword, setConfirmPassword] = useState('');
+  const [changingPwd, setChangingPwd] = useState(false);
   const moreRef = useRef<HTMLDivElement>(null);
 
-  const visiblePrimary = PRIMARY_NAV.filter((n) => !n.adminOnly || isAdmin);
-  const visibleMore = MORE_NAV.filter((n) => !n.adminOnly || isAdmin);
+  const isNavAllowed = (n: NavEntry) => {
+    if (n.adminOnly && !isAdmin) return false;
+    if (n.editOnly && !canEdit) return false;
+    return true;
+  };
+
+  const visiblePrimary = PRIMARY_NAV.filter(isNavAllowed);
+  const visibleMore = MORE_NAV.filter(isNavAllowed);
   const allEntries = [...visiblePrimary, ...visibleMore];
 
   useEffect(() => {
@@ -100,6 +116,45 @@ export function AppLayout() {
   }, []);
 
   const filteredCmd = allEntries.filter((e) => e.label.toLowerCase().includes(cmdkQuery.trim().toLowerCase()));
+
+  const openPasswordModal = () => {
+    setCurrentPassword('');
+    setNewPassword('');
+    setConfirmPassword('');
+    setPwdOpen(true);
+  };
+
+  const handlePasswordSubmit = async (e: React.FormEvent) => {
+    e.preventDefault();
+    if (!currentPassword) {
+      toast.error('Введите текущий пароль');
+      return;
+    }
+    if (newPassword.length < 4) {
+      toast.error('Новый пароль должен содержать минимум 4 символа');
+      return;
+    }
+    if (newPassword !== confirmPassword) {
+      toast.error('Новый пароль и подтверждение не совпадают');
+      return;
+    }
+    setChangingPwd(true);
+    try {
+      await apiFetch('/api/v1/auth/password', {
+        method: 'POST',
+        body: { currentPassword, newPassword },
+      });
+      toast.success('Пароль успешно изменён');
+      setPwdOpen(false);
+      setCurrentPassword('');
+      setNewPassword('');
+      setConfirmPassword('');
+    } catch (err: any) {
+      toast.error(err?.message || 'Не удалось сменить пароль');
+    } finally {
+      setChangingPwd(false);
+    }
+  };
 
   return (
     <div className="min-h-screen flex flex-col bg-slate-100/70 dark:bg-[#080b11] text-slate-900 dark:text-slate-100 transition-colors">
@@ -133,55 +188,57 @@ export function AppLayout() {
                 </NavLink>
               ))}
 
-              <div className="relative" ref={moreRef}>
-                <button
-                  type="button"
-                  onClick={() => setMoreOpen((v) => !v)}
-                  className={cn(
-                    'flex items-center gap-1 rounded-lg px-2.5 py-1.5 text-sm font-medium transition-colors cursor-pointer',
-                    moreOpen
-                      ? 'bg-indigo-600/25 text-white ring-1 ring-inset ring-indigo-400/45'
-                      : 'text-slate-300 hover:bg-slate-800/80 dark:hover:bg-[#1d263b] hover:text-white'
-                  )}
-                >
-                  <Activity className="h-4 w-4" />
-                  <span>Ещё</span>
-                  <ChevronDown className="h-3.5 w-3.5 opacity-70" />
-                </button>
-                {moreOpen && (
-                  <div className="absolute left-0 mt-1.5 w-56 rounded-xl border border-slate-200 dark:border-[#32405f] bg-white dark:bg-[#161d2c] py-1.5 text-slate-800 dark:text-slate-100 shadow-2xl z-50">
-                    {['Интеграции', 'Инфраструктура', 'Система'].map((grp) => {
-                      const items = visibleMore.filter((i) => i.group === grp);
-                      if (items.length === 0) return null;
-                      return (
-                        <div key={grp} className="py-1">
-                          <div className="px-3 py-1 text-[11px] font-semibold uppercase tracking-wider text-slate-400 dark:text-slate-500">
-                            {grp}
+              {visibleMore.length > 0 && (
+                <div className="relative" ref={moreRef}>
+                  <button
+                    type="button"
+                    onClick={() => setMoreOpen((v) => !v)}
+                    className={cn(
+                      'flex items-center gap-1 rounded-lg px-2.5 py-1.5 text-sm font-medium transition-colors cursor-pointer',
+                      moreOpen
+                        ? 'bg-indigo-600/25 text-white ring-1 ring-inset ring-indigo-400/45'
+                        : 'text-slate-300 hover:bg-slate-800/80 dark:hover:bg-[#1d263b] hover:text-white'
+                    )}
+                  >
+                    <Activity className="h-4 w-4" />
+                    <span>Ещё</span>
+                    <ChevronDown className="h-3.5 w-3.5 opacity-70" />
+                  </button>
+                  {moreOpen && (
+                    <div className="absolute left-0 mt-1.5 w-56 rounded-xl border border-slate-200 dark:border-[#32405f] bg-white dark:bg-[#161d2c] py-1.5 text-slate-800 dark:text-slate-100 shadow-2xl z-50">
+                      {['Интеграции', 'Инфраструктура', 'Система'].map((grp) => {
+                        const items = visibleMore.filter((i) => i.group === grp);
+                        if (items.length === 0) return null;
+                        return (
+                          <div key={grp} className="py-1">
+                            <div className="px-3 py-1 text-[11px] font-semibold uppercase tracking-wider text-slate-400 dark:text-slate-500">
+                              {grp}
+                            </div>
+                            {items.map((it) => (
+                              <NavLink
+                                key={it.to}
+                                to={it.to}
+                                onClick={() => setMoreOpen(false)}
+                                className={({ isActive }) =>
+                                  cn(
+                                    'flex items-center gap-2.5 px-3 py-1.5 text-sm transition-colors',
+                                    isActive
+                                      ? 'bg-indigo-50 text-indigo-700 dark:bg-indigo-500/20 dark:text-indigo-300 font-medium'
+                                      : 'text-slate-700 hover:bg-slate-50 dark:text-slate-200 dark:hover:bg-slate-800'
+                                  )
+                                }
+                              >
+                                <span className="text-slate-400">{it.icon}</span>
+                                <span>{it.label}</span>
+                              </NavLink>
+                            ))}
                           </div>
-                          {items.map((it) => (
-                            <NavLink
-                              key={it.to}
-                              to={it.to}
-                              onClick={() => setMoreOpen(false)}
-                              className={({ isActive }) =>
-                                cn(
-                                  'flex items-center gap-2.5 px-3 py-1.5 text-sm transition-colors',
-                                  isActive
-                                    ? 'bg-indigo-50 text-indigo-700 dark:bg-indigo-500/20 dark:text-indigo-300 font-medium'
-                                    : 'text-slate-700 hover:bg-slate-50 dark:text-slate-200 dark:hover:bg-slate-800'
-                                )
-                              }
-                            >
-                              <span className="text-slate-400">{it.icon}</span>
-                              <span>{it.label}</span>
-                            </NavLink>
-                          ))}
-                        </div>
-                      );
-                    })}
-                  </div>
-                )}
-              </div>
+                        );
+                      })}
+                    </div>
+                  )}
+                </div>
+              )}
             </nav>
           </div>
 
@@ -232,12 +289,31 @@ export function AppLayout() {
 
             <div className="hidden sm:flex items-center gap-2 rounded-full bg-slate-800 px-2.5 py-1 text-xs text-slate-200">
               <span className="font-medium">{username}</span>
-              {isAdmin && (
-                <span className="rounded bg-indigo-500/20 px-1.5 py-0.5 text-[10px] font-semibold text-indigo-300">
-                  ADMIN
+              {role && (
+                <span
+                  className={cn(
+                    'rounded px-1.5 py-0.5 text-[10px] font-semibold',
+                    isAdmin
+                      ? 'bg-indigo-500/20 text-indigo-300'
+                      : isViewer
+                        ? 'bg-amber-500/20 text-amber-300'
+                        : 'bg-emerald-500/20 text-emerald-300'
+                  )}
+                >
+                  {role}
                 </span>
               )}
             </div>
+
+            <button
+              type="button"
+              onClick={openPasswordModal}
+              className="flex items-center gap-1.5 rounded-lg border border-slate-700 px-2.5 py-1.5 text-xs font-medium text-slate-200 hover:bg-slate-800 hover:text-white cursor-pointer"
+              title="Сменить пароль"
+            >
+              <Lock className="h-3.5 w-3.5" />
+              <span className="hidden xl:inline">Сменить пароль</span>
+            </button>
 
             <button
               type="button"
@@ -289,9 +365,82 @@ export function AppLayout() {
         </RouteErrorBoundary>
       </main>
 
-      <footer className="border-t border-slate-200/80 dark:border-slate-800/80 py-3 text-center text-xs text-slate-400 dark:text-slate-500">
-        k6-lab{buildLabel ? ` · версия ${buildLabel}` : ''}
+      <footer className="border-t border-slate-200/80 dark:border-slate-800/80 py-3 px-4 text-center text-xs text-slate-400 dark:text-slate-500 flex flex-wrap items-center justify-center gap-3">
+        <span>k6-lab{buildLabel ? ` · версия ${buildLabel}` : ''}</span>
+        <span>·</span>
+        <button
+          type="button"
+          onClick={openPasswordModal}
+          className="text-slate-500 hover:text-indigo-600 dark:hover:text-indigo-400 underline-offset-2 hover:underline cursor-pointer"
+        >
+          Сменить пароль
+        </button>
       </footer>
+
+      <Modal
+        open={pwdOpen}
+        onClose={() => setPwdOpen(false)}
+        title="Сменить пароль"
+        maxWidth="max-w-md"
+        footer={
+          <>
+            <Button variant="outline" size="sm" onClick={() => setPwdOpen(false)} disabled={changingPwd}>
+              Отмена
+            </Button>
+            <Button
+              size="sm"
+              loading={changingPwd}
+              disabled={!currentPassword || newPassword.length < 4 || newPassword !== confirmPassword}
+              onClick={handlePasswordSubmit}
+            >
+              Сохранить пароль
+            </Button>
+          </>
+        }
+      >
+        <form onSubmit={handlePasswordSubmit} className="space-y-3">
+          <div>
+            <label className="block text-xs font-medium text-slate-700 dark:text-slate-300 mb-1">
+              Текущий пароль *
+            </label>
+            <Input
+              type="password"
+              autoFocus
+              required
+              value={currentPassword}
+              onChange={(e) => setCurrentPassword(e.target.value)}
+            />
+          </div>
+          <div>
+            <label className="block text-xs font-medium text-slate-700 dark:text-slate-300 mb-1">
+              Новый пароль *
+            </label>
+            <Input
+              type="password"
+              required
+              minLength={4}
+              value={newPassword}
+              onChange={(e) => setNewPassword(e.target.value)}
+              placeholder="Минимум 4 символа"
+            />
+          </div>
+          <div>
+            <label className="block text-xs font-medium text-slate-700 dark:text-slate-300 mb-1">
+              Повторите новый пароль *
+            </label>
+            <Input
+              type="password"
+              required
+              minLength={4}
+              value={confirmPassword}
+              onChange={(e) => setConfirmPassword(e.target.value)}
+            />
+            {confirmPassword && newPassword !== confirmPassword && (
+              <p className="text-[11px] text-rose-600 mt-1">Пароли не совпадают</p>
+            )}
+          </div>
+        </form>
+      </Modal>
 
       {cmdkOpen && (
         <div

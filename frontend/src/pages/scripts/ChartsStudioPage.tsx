@@ -17,6 +17,7 @@ import {
 } from '@/components/ui/primitives';
 import { useConfirm } from '@/components/ui/ConfirmContext';
 import { useAuth } from '@/context/AuthContext';
+import { confirmDiscardIfDirty, useUnsavedChangesGuard } from '@/hooks/useUnsavedChangesGuard';
 import { PromqlEditor } from '@/components/ui/PromqlEditor';
 import { ScriptHead } from './ScriptHead';
 import {
@@ -95,7 +96,7 @@ interface QueryDiag {
 export function ChartsStudioPage() {
   const { id } = useParams<{ id: string }>();
   const confirm = useConfirm();
-  const { isAdmin } = useAuth();
+  const { canEdit, isAdmin } = useAuth();
   const qc = useQueryClient();
 
   const [templates, setTemplates] = useState<any[]>([]);
@@ -198,6 +199,7 @@ export function ChartsStudioPage() {
   );
 
   const isDirty = baselineJson !== '' && currentSnapshot !== baselineJson;
+  useUnsavedChangesGuard(isDirty);
 
   const buildChartVarsMap = useCallback((rows: { name: string; value: string }[]) => {
     const out: Record<string, string> = {};
@@ -520,56 +522,71 @@ export function ChartsStudioPage() {
       {/* Верхняя панель студии */}
       <Card className="p-3 flex flex-wrap items-center justify-between gap-2">
         <div className="flex flex-wrap items-center gap-2">
-          <Button size="sm" onClick={() => loadIntoEditor(null, false)}>
-            <Plus className="h-4 w-4" />
-            Новый график
-          </Button>
+          {canEdit && (
+            <Button
+              size="sm"
+              onClick={async () => {
+                const ok = await confirmDiscardIfDirty(isDirty, confirm);
+                if (!ok) return;
+                loadIntoEditor(null, false);
+              }}
+            >
+              <Plus className="h-4 w-4" />
+              Новый график
+            </Button>
+          )}
 
-          <Button
-            variant="outline"
-            size="sm"
-            onClick={() => {
-              const edits: Record<number, string> = {};
-              variables.forEach((v) => {
-                edits[v.id] = v.value;
-              });
-              setVarEdits(edits);
-              setVarsOpen(true);
-            }}
-          >
-            <Variable className="h-3.5 w-3.5 text-indigo-600" />
-            Переменные ($var: {variables.length})
-            {allMissingScriptVars.length > 0 && (
-              <Badge variant="warning">! {allMissingScriptVars.length}</Badge>
-            )}
-          </Button>
+          {canEdit && (
+            <Button
+              variant="outline"
+              size="sm"
+              onClick={() => {
+                const edits: Record<number, string> = {};
+                variables.forEach((v) => {
+                  edits[v.id] = v.value;
+                });
+                setVarEdits(edits);
+                setVarsOpen(true);
+              }}
+            >
+              <Variable className="h-3.5 w-3.5 text-indigo-600" />
+              Переменные ($var: {variables.length})
+              {allMissingScriptVars.length > 0 && (
+                <Badge variant="warning">! {allMissingScriptVars.length}</Badge>
+              )}
+            </Button>
+          )}
 
-          <Button
-            variant="outline"
-            size="sm"
-            onClick={async () => {
-              try {
-                const res = await apiFetch(`/api/v1/scripts/${id}/charts/other-scripts`);
-                const list = res.scripts || [];
-                setOtherScripts(list);
-                if (list[0]) {
-                  setSrcScriptId(String(list[0].id));
-                  setCopySelectedTids(new Set((list[0].templates || []).map((t: any) => t.id)));
+          {canEdit && (
+            <Button
+              variant="outline"
+              size="sm"
+              onClick={async () => {
+                try {
+                  const res = await apiFetch(`/api/v1/scripts/${id}/charts/other-scripts`);
+                  const list = res.scripts || [];
+                  setOtherScripts(list);
+                  if (list[0]) {
+                    setSrcScriptId(String(list[0].id));
+                    setCopySelectedTids(new Set((list[0].templates || []).map((t: any) => t.id)));
+                  }
+                  setCopyOpen(true);
+                } catch (err: any) {
+                  toast.error(err.message);
                 }
-                setCopyOpen(true);
-              } catch (err: any) {
-                toast.error(err.message);
-              }
-            }}
-          >
-            <Copy className="h-3.5 w-3.5" />
-            Из другого скрипта
-          </Button>
+              }}
+            >
+              <Copy className="h-3.5 w-3.5" />
+              Из другого скрипта
+            </Button>
+          )}
 
-          <Button variant="outline" size="sm" onClick={() => setGrafanaOpen(true)}>
-            <Upload className="h-3.5 w-3.5" />
-            Импорт Grafana JSON
-          </Button>
+          {canEdit && (
+            <Button variant="outline" size="sm" onClick={() => setGrafanaOpen(true)}>
+              <Upload className="h-3.5 w-3.5" />
+              Импорт Grafana JSON
+            </Button>
+          )}
 
           {templates.length > 0 && (
             <Button
@@ -659,7 +676,7 @@ export function ChartsStudioPage() {
               {chartStyle.theme === 'LIGHT' ? 'Светлая' : 'Тёмная'} · {chartStyle.width}×{chartStyle.height}
             </button>
           )}
-          {templates.length > 0 && (
+          {canEdit && templates.length > 0 && (
             <Button
               variant="ghost"
               size="xs"
@@ -840,7 +857,13 @@ export function ChartsStudioPage() {
                     setDragSrcId(null);
                     reorderTemplates(ids);
                   }}
-                  onClick={() => loadIntoEditor(t, autoPreview)}
+                  onClick={async () => {
+                    if (!isSelected) {
+                      const ok = await confirmDiscardIfDirty(isDirty, confirm);
+                      if (!ok) return;
+                    }
+                    loadIntoEditor(t, autoPreview);
+                  }}
                   className={`group px-3 py-2.5 cursor-pointer text-xs transition-colors ${
                     isSelected
                       ? 'bg-indigo-50/90 border-l-4 border-l-indigo-600'
@@ -962,7 +985,7 @@ export function ChartsStudioPage() {
                 </Button>
               )}
 
-              {selectedId && (
+              {canEdit && selectedId && (
                 <>
                   <Button
                     variant="outline"
@@ -1331,10 +1354,12 @@ export function ChartsStudioPage() {
                   />
                 </div>
 
-                <Button type="submit" size="sm" loading={saving} title="Ctrl+S">
-                  <Save className="h-3.5 w-3.5" />
-                  {selectedId ? 'Сохранить изменения' : 'Создать график'}
-                </Button>
+                {canEdit && (
+                  <Button type="submit" size="sm" loading={saving} title="Ctrl+S">
+                    <Save className="h-3.5 w-3.5" />
+                    {selectedId ? 'Сохранить изменения' : 'Создать график'}
+                  </Button>
+                )}
               </div>
             </form>
 

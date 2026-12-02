@@ -3,6 +3,8 @@ import { Link, useNavigate, useSearchParams } from 'react-router-dom';
 import { useQuery, useQueryClient } from '@tanstack/react-query';
 import { apiFetch } from '@/lib/api';
 import { Badge, Button, Card, Input, Modal, Select, Spinner, Textarea } from '@/components/ui/primitives';
+import { useConfirm } from '@/components/ui/ConfirmContext';
+import { confirmDiscardIfDirty, useUnsavedChangesGuard } from '@/hooks/useUnsavedChangesGuard';
 import { MonacoEditor } from '@/components/ui/MonacoEditor';
 import {
   AlertTriangle,
@@ -57,6 +59,7 @@ function clampInt(raw: string, min: number, max: number, fallback: number): numb
 export function SandboxPage() {
   const [searchParams] = useSearchParams();
   const navigate = useNavigate();
+  const confirm = useConfirm();
   const qc = useQueryClient();
 
   const preselectId = searchParams.get('script') || '';
@@ -68,6 +71,8 @@ export function SandboxPage() {
   const [currentPath, setCurrentPath] = useState('main.js');
   const [entry, setEntry] = useState('main.js');
   const [dirty, setDirty] = useState(false);
+
+  useUnsavedChangesGuard(dirty);
 
   // Параметры прогона (строки для полей ввода, чтобы не мешать набору цифр)
   const [fns, setFns] = useState<string[]>([]);
@@ -499,10 +504,13 @@ export function SandboxPage() {
           )}
           <Select
             value={selectedScriptId}
-            onChange={(e) => {
+            onChange={async (e) => {
               const v = e.target.value;
+              if (v === selectedScriptId) return;
+              const ok = await confirmDiscardIfDirty(dirty, confirm);
+              if (!ok) return;
               setSelectedScriptId(v);
-              loadScriptById(v);
+              void loadScriptById(v);
             }}
             className="w-64 h-8 text-xs"
           >

@@ -80,15 +80,15 @@ public class RunReservation {
             rg.setSegmentStart(plan.start(i).toString());
             rg.setSegmentEnd(plan.end(i).toString());
             rg.setStatus(RunGenerator.Status.RESERVED);
-            java.util.Set<Integer> usedPorts = new java.util.HashSet<>(runGenerators.activePortsByGeneratorId(
-                    g.getId(), List.of(RunGenerator.Status.EXITED, RunGenerator.Status.FAILED, RunGenerator.Status.LOST)));
+            rg.setSlotReleased(false);
+            java.util.Set<Integer> usedPorts = new java.util.HashSet<>(runGenerators.activePortsByGeneratorId(g.getId()));
             int apiPort = BASE_API_PORT;
             while (usedPorts.contains(apiPort)) {
                 apiPort++;
             }
             rg.setK6ApiPort(apiPort);
-            g.setActiveRuns(g.getActiveRuns() + 1);
-            out.add(runGenerators.save(rg));
+            generators.incrementActiveRuns(g.getId());
+            out.add(runGenerators.saveAndFlush(rg));
             Map<String, Object> gi = new LinkedHashMap<>();
             gi.put("id", g.getId());
             gi.put("name", g.getName());
@@ -123,12 +123,34 @@ public class RunReservation {
         return missing;
     }
 
-    /** Освобождает генераторы run (active_runs - 1) атомарным UPDATE в стабильном порядке id. Вызывается ровно один раз при завершении. */
+    /** Идемпотентно освобождает слоты всех генераторов run (по флагу slot_released = false -> true). */
+    @Transactional
+    public void releaseRun(Long runId) {
+        if (runId == null) {
+            return;
+        }
+        List<RunGenerator> rgs = new ArrayList<>(runGenerators.findByRunIdOrderBySeqIndexAsc(runId));
+        rgs.sort(java.util.Comparator.comparing(rg -> rg.getGeneratorId() == null ? Long.MAX_VALUE : rg.getGeneratorId()));
+        for (RunGenerator rg : rgs) {
+            if (!rg.isSlotReleased() && runGenerators.markSlotReleased(rg.getId()) > 0 && rg.getGeneratorId() != null) {
+                generators.decrementActiveRuns(rg.getGeneratorId());
+            }
+        }
+    }
+
+    /** Освобождает генераторы run (active_runs - 1) атомарным UPDATE в стабильном порядке id. */
     @Transactional
     public void release(List<Long> generatorIds) {
         if (generatorIds == null || generatorIds.isEmpty()) {
             return;
         }
         generatorIds.stream().filter(java.util.Objects::nonNull).sorted().forEach(generators::decrementActiveRuns);
+    }
+
+    /** На старте сервера закрывает осиротевшие слоты завершённых запусков и выравнивает generator.active_runs по run_generator. */
+    @Transactional
+    public int reconcileActiveSlots() {
+        runGenerators.releaseOrphanedSlots();
+        return generators.reconcileActiveRuns();
     }
 }

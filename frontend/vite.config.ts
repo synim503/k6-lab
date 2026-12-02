@@ -17,10 +17,14 @@ export default defineConfig({
     sourcemap: false,
     rollupOptions: {
       output: {
-        manualChunks: {
-          vendor: ['react', 'react-dom', 'react-router-dom', '@tanstack/react-query'],
-          charts: ['chart.js', 'react-chartjs-2'],
-          icons: ['lucide-react'],
+        manualChunks(id) {
+          if (id.includes('node_modules')) {
+            if (id.includes('chart.js') || id.includes('react-chartjs-2')) return 'charts';
+            if (id.includes('lucide-react')) return 'icons';
+            if (id.includes('@tanstack/react-query') || id.includes('sonner')) return 'query-ui';
+            if (id.includes('react-router') || id.includes('react-dom') || id.includes('/react/')) return 'vendor';
+          }
+          return undefined;
         },
       },
     },
@@ -35,6 +39,7 @@ export default defineConfig({
       '/vendor': 'http://localhost:8080',
       '/runs': 'http://localhost:8080',
       '/scripts': 'http://localhost:8080',
+      '/schedule': 'http://localhost:8080',
       '/settings': 'http://localhost:8080',
     },
   },

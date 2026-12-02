@@ -99,7 +99,7 @@ public final class LoadCriteria {
             return d;
         }
         return new StepAnalysis.SuccessCriteria(num(m, "minRatePct", d.minRatePct()), num(m, "maxDropped", d.maxDropped()),
-                num(m, "maxCpuPct", d.maxCpuPct()));
+                num(m, "maxCpuPct", d.maxCpuPct()), num(m, "maxDroppedPct", d.maxDroppedPct()));
     }
 
     public static Map<String, Object> successToMap(StepAnalysis.SuccessCriteria c) {
@@ -107,6 +107,7 @@ public final class LoadCriteria {
         m.put("minRatePct", c.minRatePct());
         m.put("maxDropped", c.maxDropped());
         m.put("maxCpuPct", c.maxCpuPct());
+        m.put("maxDroppedPct", c.maxDroppedPct());
         return m;
     }
 

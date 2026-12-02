@@ -40,9 +40,15 @@ public class AgentSession {
     }
 
     public void send(Message message) {
+        if (message instanceof Messages.Ping p && p.pingId() != null) {
+            recordPingSent(p.pingId());
+        }
         try {
             ws.sendMessage(new TextMessage(ProtocolCodec.encode(message)));
         } catch (IOException | RuntimeException e) {
+            if (message instanceof Messages.Ping p && p.pingId() != null) {
+                pendingPings.remove(p.pingId());
+            }
             throw new IllegalStateException("Не удалось отправить сообщение агенту " + generatorName + ": " + e, e);
         }
     }
@@ -55,20 +61,56 @@ public class AgentSession {
         }
     }
 
-    /** Замер смещения часов: смещение (агент минус сервер, мс), круговая задержка и время замера. */
-    private record OffsetSample(long offsetMs, long rttMs, long atMs) {
+    /** Максимальный возраст замера часов: старше 90 с вытесняются, чтобы древний min(rtt) не маскировал дрейф часов. */
+    public static final long MAX_SAMPLE_AGE_MS = 90_000L;
+    private static final long MAX_SAMPLE_AGE_NANOS = java.util.concurrent.TimeUnit.MILLISECONDS.toNanos(MAX_SAMPLE_AGE_MS);
+    private static final int MAX_PENDING_PINGS = 64;
+
+    /** Замер смещения часов: смещение (агент минус сервер, мс), монотонная круговая задержка и монотонный момент замера. */
+    private record OffsetSample(long offsetMs, long rttMs, long atNano) {
     }
 
     private final Deque<OffsetSample> samples = new java.util.ArrayDeque<>();
-    private volatile long lastPingAtMs;
+    private final java.util.Map<String, Long> pendingPings = java.util.Collections.synchronizedMap(
+            new java.util.LinkedHashMap<>(16, 0.75f, false) {
+                @Override
+                protected boolean removeEldestEntry(java.util.Map.Entry<String, Long> eldest) {
+                    return size() > MAX_PENDING_PINGS;
+                }
+            });
+    private volatile Long lastPingAtNano;
+
+    public void recordPingSent(String pingId) {
+        if (pingId != null) {
+            pendingPings.put(pingId, System.nanoTime());
+        }
+    }
+
+    /** Возвращает монотонный System.nanoTime() отправки PING (и удаляет запись), либо null если pingId неизвестен. */
+    public Long consumePingNano(String pingId) {
+        return pingId == null ? null : pendingPings.remove(pingId);
+    }
+
+    private void evictStaleSamplesLocked(long nowNano) {
+        while (!samples.isEmpty()) {
+            OffsetSample first = samples.peekFirst();
+            if (nowNano - first.atNano() > MAX_SAMPLE_AGE_NANOS) {
+                samples.pollFirst();
+            } else {
+                break;
+            }
+        }
+    }
 
     /**
-     * Добавляет замер смещения часов и возвращает оценку: по замеру с наименьшей круговой задержкой из последних 8
+     * Добавляет замер смещения часов и возвращает оценку: по замеру с наименьшей круговой задержкой из последних 8 за последние 90 с
      * (как в NTP: чем короче путь, тем меньше ошибка из-за несимметричной задержки). Одиночный медленный ответ не искажает оценку.
      */
     public long addOffsetSample(long offsetMs, long rttMs) {
         synchronized (samples) {
-            samples.addLast(new OffsetSample(offsetMs, Math.max(0, rttMs), System.currentTimeMillis()));
+            long nowNano = System.nanoTime();
+            evictStaleSamplesLocked(nowNano);
+            samples.addLast(new OffsetSample(offsetMs, Math.max(0, rttMs), nowNano));
             while (samples.size() > 8) {
                 samples.pollFirst();
             }
@@ -82,19 +124,22 @@ public class AgentSession {
         return addOffsetSample(offsetMs, 0);
     }
 
-    /** Текущая оценка смещения часов агента (агент минус сервер, мс) либо null, если замеров ещё нет. */
+    /** Текущая оценка смещения часов агента (агент минус сервер, мс) либо null, если свежих замеров нет. */
     public Long clockOffsetMs() {
         synchronized (samples) {
+            evictStaleSamplesLocked(System.nanoTime());
             return samples.stream().min(java.util.Comparator.comparingLong(OffsetSample::rttMs).thenComparing(
-                    java.util.Comparator.comparingLong(OffsetSample::atMs).reversed())).map(OffsetSample::offsetMs).orElse(null);
+                    java.util.Comparator.comparingLong(OffsetSample::atNano).reversed())).map(OffsetSample::offsetMs).orElse(null);
         }
     }
 
-    /** Сколько мс назад был последний замер; Long.MAX_VALUE, если замеров нет. */
+    /** Сколько мс назад был последний замер (по монотонным часам); Long.MAX_VALUE, если свежих замеров нет. */
     public long lastSampleAgeMs() {
         synchronized (samples) {
+            long nowNano = System.nanoTime();
+            evictStaleSamplesLocked(nowNano);
             OffsetSample last = samples.peekLast();
-            return last == null ? Long.MAX_VALUE : System.currentTimeMillis() - last.atMs();
+            return last == null ? Long.MAX_VALUE : Math.max(0L, java.util.concurrent.TimeUnit.NANOSECONDS.toMillis(nowNano - last.atNano()));
         }
     }
 
@@ -105,12 +150,14 @@ public class AgentSession {
         }
     }
 
-    public long lastPingAtMs() {
-        return lastPingAtMs;
+    /** Сколько мс прошло с последнего отправленного PING по монотонным часам (Long.MAX_VALUE, если ещё не отправлялся). */
+    public long millisSinceLastPing() {
+        Long last = lastPingAtNano;
+        return last == null ? Long.MAX_VALUE : Math.max(0L, java.util.concurrent.TimeUnit.NANOSECONDS.toMillis(System.nanoTime() - last));
     }
 
     public void markPing() {
-        lastPingAtMs = System.currentTimeMillis();
+        lastPingAtNano = System.nanoTime();
     }
 
     public long generatorId() {

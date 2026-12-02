@@ -71,7 +71,7 @@ public class AgentMessageService {
         }
         session.heartbeat(hb);
         // часы замеряются не только при подключении: хост мог выровнять или сдвинуть их позже, а устаревший замер блокировал старт
-        if (System.currentTimeMillis() - session.lastPingAtMs() > CLOCK_PING_PERIOD_MS) {
+        if (session.millisSinceLastPing() > CLOCK_PING_PERIOD_MS) {
             session.markPing();
             try {
                 session.send(new Messages.Ping("clk-" + System.nanoTime(), System.currentTimeMillis()));
@@ -85,9 +85,18 @@ public class AgentMessageService {
 
     private void onPong(AgentSession session, Messages.Pong pong) {
         long t4 = System.currentTimeMillis();
+        long nowNano = System.nanoTime();
+        Long sentNano = session.consumePingNano(pong.pingId());
+        long agentHoldMs = Math.max(0L, pong.t3() - pong.t2());
+        long rtt;
+        if (sentNano != null) {
+            long elapsedMs = Math.max(0L, java.util.concurrent.TimeUnit.NANOSECONDS.toMillis(Math.max(0L, nowNano - sentNano)));
+            rtt = Math.max(1L, Math.max(0L, elapsedMs - agentHoldMs));
+        } else {
+            rtt = Math.max(1L, Math.max(0L, (t4 - pong.t1()) - agentHoldMs));
+        }
         // NTP-формула: offset = ((t2 - t1) + (t3 - t4)) / 2 - смещение часов агента относительно сервера
         long offset = ((pong.t2() - pong.t1()) + (pong.t3() - t4)) / 2;
-        long rtt = (t4 - pong.t1()) - (pong.t3() - pong.t2());
         long best = session.addOffsetSample(offset, rtt);
         state.saveClockOffset(session.generatorId(), best);
     }

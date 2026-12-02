@@ -313,6 +313,11 @@ export function StageConstructor({
           <span className="text-[11px] text-slate-500">
             Итого: <b className="text-slate-700">{fmtDurationSec(totalSec)}</b>
           </span>
+          {isRate && (
+            <span className="text-[11px] font-medium text-indigo-600 dark:text-indigo-400">
+              · {unit} всего на кластер
+            </span>
+          )}
         </div>
 
         <div className="flex flex-wrap items-center gap-1.5">
@@ -367,7 +372,9 @@ export function StageConstructor({
 
           <div className="grid grid-cols-2 sm:grid-cols-3 lg:grid-cols-6 gap-2 items-end">
             <div>
-              <label className="block text-[11px] text-slate-600 mb-0.5">1-я ступень ({unit})</label>
+              <label className="block text-[11px] text-slate-600 mb-0.5">
+                1-я ступень ({unit}{isRate ? ', всего на кластер' : ''})
+              </label>
               <FormulaInput value={ladStart} onChange={setLadStart} min={0.01} className="w-full" />
             </div>
             <div>
@@ -529,7 +536,9 @@ export function StageConstructor({
                   </span>
 
                   <div className="flex items-center gap-1">
-                    <span className="text-[11px] text-slate-500">Уровень</span>
+                    <span className="text-[11px] text-slate-500" title={isRate ? 'Целевая интенсивность суммарно по всем генераторам кластера' : undefined}>
+                      {isRate ? 'Уровень (всего на кластер)' : 'Уровень'}
+                    </span>
                     <FormulaInput
                       value={st.target}
                       onChange={(v) => {

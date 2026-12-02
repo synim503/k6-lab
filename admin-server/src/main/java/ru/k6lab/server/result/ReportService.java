@@ -217,11 +217,11 @@ public class ReportService {
                 List<List<String>> ops = new java.util.ArrayList<>();
                 for (var o : snap.operations()) {
                     if (o.enabled()) {
-                        ops.add(List.of(o.name(), String.format(Locale.ROOT, "%.3f", o.ratePerSec()),
+                        ops.add(List.of(o.name(), f.opTargetLabel(o, run.getK6Config()),
                                 "p" + o.slaPercentile() + " ≤ " + Math.round(o.slaThresholdMs()) + " мс", String.format(Locale.ROOT, "%.2f", o.maxErrorPct()) + " %"));
                     }
                 }
-                d.table(List.of("Операция", "Интенсивность, оп/с", "SLA", "Допустимые ошибки"), ops, null);
+                d.table(List.of("Операция", "Целевая нагрузка", "SLA", "Допустимые ошибки"), ops, null);
                 if (!customChecksConfig.isEmpty()) {
                     d.h2("Кастомные метрики Prometheus (SLA серверов и Автостоп)");
                     List<List<String>> ccCfg = new java.util.ArrayList<>();
@@ -422,5 +422,240 @@ public class ReportService {
 
     private static InputStream font(String name) {
         return ReportService.class.getResourceAsStream("/fonts/" + name);
+    }
+
+    public String renderMarkdown(long runId) {
+        return renderMarkdown(runId, null);
+    }
+
+    /**
+     * Формирует текстовый отчёт в формате GitHub / Confluence / Jira Markdown:
+     * сводная таблица параметров, вердикт и подтверждённый максимум, SLA операций, матрица ступеней,
+     * кастомные проверки серверов и заключение инженера НТ.
+     */
+    public String renderMarkdown(long runId, ReportConfig explicitCfg) {
+        Run run = runService.get(runId);
+        RunSnapshot snap = runService.snapshot(run);
+        ResultData data = results.getOrCompute(runId);
+        ReportConfig cfg = explicitCfg != null ? explicitCfg : ReportConfig.fromRun(run);
+        var customChecksConfig = results.getEffectiveCustomChecks(run, snap);
+        ReportFormat f = new ReportFormat();
+        StringBuilder md = new StringBuilder(4096);
+
+        String reportTitle = (explicitCfg != null && explicitCfg.customTitle() != null && !explicitCfg.customTitle().isBlank())
+                ? explicitCfg.customTitle().strip()
+                : title(run);
+        md.append("# Отчёт о нагрузочном тесте: ").append(reportTitle).append("\n\n");
+
+        Object profileObj = run.getRequest() == null ? null : run.getRequest().get("loadProfileName");
+        String profileLabel = profileObj == null || profileObj.toString().isBlank() ? "Базовая нагрузка" : profileObj.toString().strip();
+        String durationLabel = "—";
+        if (run.getStartedAt() != null && run.getFinishedAt() != null && !run.getFinishedAt().isBefore(run.getStartedAt())) {
+            long sec = java.time.Duration.between(run.getStartedAt(), run.getFinishedAt()).getSeconds();
+            durationLabel = sec >= 60 ? (sec / 60) + " мин " + (sec % 60) + " с" : sec + " с";
+        }
+        String gensLabel = snap.generators() == null || snap.generators().isEmpty()
+                ? "—"
+                : String.join(", ", snap.generators().stream().map(g -> g.name() + " (вес " + g.weight() + ")").toList());
+
+        md.append("| Параметр | Значение |\n");
+        md.append("| --- | --- |\n");
+        md.append("| Прогон | `#").append(run.getId()).append("`")
+                .append(run.isBaseline() ? " **[Эталон / Baseline]**" : "").append(" |\n");
+        md.append("| Статус | **").append(mdCell(f.runStatus(run.getStatus().name()))).append("** |\n");
+        if (snap.script() != null) {
+            String ver = snap.script().name() + " v" + snap.script().versionNumber()
+                    + (snap.script().commit() != null && snap.script().commit().length() >= 8
+                    ? " (`" + snap.script().commit().substring(0, 8) + "`)" : "");
+            md.append("| Скрипт | ").append(mdCell(ver)).append(" |\n");
+        }
+        md.append("| Профиль нагрузки | ").append(mdCell(profileLabel)).append(" |\n");
+        md.append("| Начало | ").append(mdCell(f.dt(run.getStartedAt()))).append(" |\n");
+        md.append("| Окончание | ").append(mdCell(f.dt(run.getFinishedAt()))).append(" |\n");
+        md.append("| Длительность | ").append(mdCell(durationLabel)).append(" |\n");
+        md.append("| Генераторы | ").append(mdCell(gensLabel)).append(" |\n");
+        md.append("| Отчёт сформирован | ").append(mdCell(f.dt(Instant.now()))).append(" |\n\n");
+
+        if (cfg.show("summary")) {
+            md.append("## Итог и заключение\n\n");
+            ResultData.MaxSummary max = data.maxCapacity();
+            if (max != null) {
+                md.append("> **").append(max.headline()).append("**\n");
+                if (!max.detail().isBlank()) {
+                    md.append("> ").append(max.detail()).append("\n");
+                }
+                md.append("\n");
+            } else if (data.steps() != null && !data.steps().isEmpty()) {
+                ResultData.StepRow s0 = data.steps().get(0);
+                md.append("> **Статус теста:** ").append(f.status(s0.status()))
+                        .append(" · средняя интенсивность: ").append(f.n(s0.totalActualRate(), 2)).append(" оп/с")
+                        .append(" (план ").append(f.n(s0.totalTargetRate(), 2)).append(" оп/с)\n\n");
+            }
+            if (run.getConclusion() != null && !run.getConclusion().isBlank()) {
+                md.append("**Вывод инженера НТ:** ").append(run.getConclusion().strip()).append("\n\n");
+            }
+            if (run.getConclusionComment() != null && !run.getConclusionComment().isBlank()) {
+                md.append(run.getConclusionComment().strip()).append("\n\n");
+            }
+            if (run.getStopReason() != null && !run.getStopReason().isBlank()) {
+                md.append("- **Причина остановки:** ").append(run.getStopReason()).append("\n");
+            }
+            if (run.isDegraded()) {
+                md.append("- **Внимание:** во время теста терялась связь с генераторами; затронутые ступени помечены как недостоверные.\n");
+            }
+            if (!data.prometheusOk() && data.error() != null) {
+                md.append("- **Ошибка метрик:** ").append(data.error()).append("\n");
+            }
+            if (run.getError() != null && !run.getError().isBlank()) {
+                md.append("- **Ошибка прогона:** ").append(run.getError()).append("\n");
+            }
+            md.append("\n");
+        }
+
+        if (cfg.show("config") && snap.operations() != null) {
+            md.append("## Операции и конфигурация SLA\n\n");
+            md.append("| Операция | Функция | Целевая нагрузка | SLA | Допустимые ошибки |\n");
+            md.append("| --- | --- | ---: | --- | ---: |\n");
+            for (var o : snap.operations()) {
+                if (o.enabled()) {
+                    md.append("| ").append(mdCell(o.name()))
+                            .append(" | `").append(mdCell(o.execFn())).append("`")
+                            .append(" | ").append(mdCell(f.opTargetLabel(o, run.getK6Config())))
+                            .append(" | p").append(o.slaPercentile()).append(" <= ").append(Math.round(o.slaThresholdMs())).append(" мс")
+                            .append(" | ").append(String.format(Locale.ROOT, "%.2f%%", o.maxErrorPct()))
+                            .append(" |\n");
+                }
+            }
+            md.append("\n");
+
+            if (!customChecksConfig.isEmpty()) {
+                md.append("### Кастомные метрики Prometheus (SLA серверов и Автостоп)\n\n");
+                md.append("| Метрика | PromQL | Порог | Контроль |\n");
+                md.append("| --- | --- | ---: | --- |\n");
+                for (var cc : customChecksConfig) {
+                    String role = cc.roleTitle("SLA отчёта");
+                    String thr = cc.observationOnly() ? "—" : cc.formatThreshold();
+                    md.append("| ").append(mdCell(cc.name()))
+                            .append(" | `").append(mdCell(cc.promql())).append("`")
+                            .append(" | ").append(mdCell(thr))
+                            .append(" | ").append(mdCell(role))
+                            .append(" |\n");
+                }
+                md.append("\n");
+            }
+        }
+
+        if (cfg.show("env")) {
+            var envRows = ReportFormat.envRows(snap.env(), run.getK6Config());
+            if (!envRows.isEmpty()) {
+                md.append("### Переменные запуска\n\n");
+                md.append("| Где задана | Переменная | Значение |\n");
+                md.append("| --- | --- | --- |\n");
+                for (var e : envRows) {
+                    md.append("| ").append(mdCell(e.scope()))
+                            .append(" | `").append(mdCell(e.name())).append("`")
+                            .append(" | ").append(mdCell(e.value()))
+                            .append(" |\n");
+                }
+                md.append("\n");
+            }
+        }
+
+        if (cfg.show("steps") && data.steps() != null && !data.steps().isEmpty()) {
+            md.append("## Результаты по ступеням\n\n");
+            md.append("| Ступень | Уровень | Окно | План, оп/с | Факт, оп/с | Худший SLA | Ошибки макс. | Статус |\n");
+            md.append("| --- | ---: | --- | ---: | ---: | --- | ---: | --- |\n");
+            for (ResultData.StepRow s : data.steps()) {
+                md.append("| Ступень ").append(s.stepNo())
+                        .append(" | ").append(f.n(s.levelPct(), 1)).append("%")
+                        .append(" | ").append("NOT_RUN".equals(s.status()) ? "—" : f.time(s.windowStart()) + "–" + f.time(s.windowEnd()))
+                        .append(" | ").append(f.n(s.totalTargetRate(), 2))
+                        .append(" | ").append(f.n(s.totalActualRate(), 2))
+                        .append(" | ").append(mdCell(s.worstSlaText()))
+                        .append(" | ").append(f.n(s.maxErrorPct(), 2)).append("%")
+                        .append(" | ").append("SUCCESS".equals(s.status()) ? "OK" : "**" + mdCell(f.status(s.status())) + "**")
+                        .append(" |\n");
+            }
+            md.append("\n");
+
+            for (ResultData.StepRow s : data.steps()) {
+                md.append("### Ступень ").append(s.stepNo()).append(" — ")
+                        .append(f.n(s.levelPct(), 1)).append("%: ").append(f.status(s.status())).append("\n\n");
+                if (s.reasons() != null && !s.reasons().isEmpty()) {
+                    for (String r : s.reasons()) {
+                        md.append("- ").append(r).append("\n");
+                    }
+                    md.append("\n");
+                }
+                if (s.ops() != null && !s.ops().isEmpty()) {
+                    md.append("| Операция | План, оп/с | Факт, оп/с | p50, мс | p90, мс | p95, мс | p99, мс | SLA | Ошибки, % | Dropped | Статус |\n");
+                    md.append("| --- | ---: | ---: | ---: | ---: | ---: | ---: | --- | ---: | ---: | --- |\n");
+                    for (ResultData.OpRow o : s.ops()) {
+                        md.append("| ").append(mdCell(o.operation()))
+                                .append(" | ").append(f.n(o.targetRate(), 2))
+                                .append(" | ").append(f.n(o.actualRate(), 2))
+                                .append(" | ").append(f.n(o.p50(), 0))
+                                .append(" | ").append(f.n(o.p90(), 0))
+                                .append(" | ").append(f.n(o.p95(), 0))
+                                .append(" | ").append(f.n(o.p99(), 0))
+                                .append(" | p").append(o.slaPercentile()).append(" <= ").append(Math.round(o.slaMs()))
+                                .append(" | ").append(f.n(o.errorPct(), 2)).append(" / ").append(String.format(Locale.ROOT, "%.2f", o.maxErrorPct()))
+                                .append(" | ").append(f.n(o.dropped(), 0))
+                                .append(" | ").append(o.ok() ? "OK" : "**Нарушение**")
+                                .append(" |\n");
+                    }
+                    md.append("\n");
+                }
+                if (s.customChecks() != null && !s.customChecks().isEmpty()) {
+                    md.append("| Кастомная метрика | Факт (худшее за ступень) | Порог | Контроль | Статус |\n");
+                    md.append("| --- | ---: | ---: | --- | --- |\n");
+                    for (ResultData.CustomMetricRow cm : s.customChecks()) {
+                        String u = cm.unit() == null || cm.unit().isBlank() ? "" : " " + cm.unit();
+                        String fact = cm.value() == null ? "нет данных"
+                                : f.n(cm.value(), 1) + u + (cm.worstSeries() == null || cm.worstSeries().isBlank() ? "" : " (" + cm.worstSeries() + ")");
+                        String role = cm.observationOnly()
+                                ? "Только наблюдение"
+                                : (cm.stepSla() ? "SLA ступени" : "") + (cm.stepSla() && cm.autoStop() ? " + " : "") + (cm.autoStop() ? "Автостоп" : "");
+                        String statusTxt = cm.dataMissing()
+                                ? (cm.stepSla() ? "**нет данных (SLA)**" : "нет данных")
+                                : (cm.observationOnly() ? "наблюдение" : (cm.ok() ? "OK" : "**нарушение**"));
+                        md.append("| ").append(mdCell(cm.name()))
+                                .append(" | ").append(mdCell(fact))
+                                .append(" | ").append(mdCell(cm.thresholdText()))
+                                .append(" | ").append(mdCell(role))
+                                .append(" | ").append(statusTxt)
+                                .append(" |\n");
+                    }
+                    md.append("\n");
+                }
+            }
+        }
+
+        if (cfg.show("generators") && data.generators() != null && !data.generators().isEmpty()) {
+            md.append("## Генераторы (справочно)\n\n");
+            md.append("| Генератор | Статус | Код выхода k6 | CPU макс., % | Итераций | Dropped | HTTP-запросов | Доля ошибок HTTP |\n");
+            md.append("| --- | --- | ---: | ---: | ---: | ---: | ---: | ---: |\n");
+            for (var g : data.generators()) {
+                md.append("| ").append(mdCell(g.generator()))
+                        .append(" | ").append(mdCell(g.status()))
+                        .append(" | ").append(g.exitCode() != null ? g.exitCode() : "—")
+                        .append(" | ").append(f.n(g.cpuMax(), 0))
+                        .append(" | ").append(f.n(g.iterations(), 0))
+                        .append(" | ").append(f.n(g.dropped(), 0))
+                        .append(" | ").append(f.n(g.httpReqs(), 0))
+                        .append(" | ").append(f.n(g.httpFailedRate(), 4))
+                        .append(" |\n");
+            }
+            md.append("\n");
+        }
+
+        return md.toString();
+    }
+
+    private static String mdCell(String s) {
+        if (s == null || s.isEmpty()) {
+            return "—";
+        }
+        return s.replace("\r", "").replace("\n", " ").replace("|", "\\|").trim();
     }
 }

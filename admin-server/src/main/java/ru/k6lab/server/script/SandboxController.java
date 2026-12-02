@@ -23,7 +23,7 @@ import java.util.Map;
 /** Режим отладки: собрать скрипт из файлов в браузере, выполнить на сервере, посмотреть лог и сохранить. */
 @Controller
 @RequestMapping("/scripts/sandbox")
-@PreAuthorize("hasRole('ADMIN')")
+@PreAuthorize("hasAnyRole('ADMIN', 'USER')")
 public class SandboxController {
 
     private final SandboxService sandbox;

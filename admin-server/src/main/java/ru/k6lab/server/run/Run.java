@@ -63,6 +63,10 @@ public class Run extends Auditable {
     @Column(name = "thresholds_failed", nullable = false)
     private boolean thresholdsFailed;
 
+    /** Эталонный (baseline) прогон для сравнения результатов скрипта/профиля. */
+    @Column(nullable = false)
+    private boolean baseline;
+
     @Enumerated(EnumType.STRING)
     @Column(name = "failure_policy", nullable = false)
     private FailurePolicy failurePolicy = FailurePolicy.CONTINUE;

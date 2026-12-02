@@ -27,9 +27,9 @@ import { cn, fmtClockTime, fmtDurationSec, fmtShortDate, naturalCompare, sortPro
 export interface BatchCatalogProfile {
   id: number;
   name: string;
-  folder?: string;
-  durationSec?: number;
-  generatorCount?: number;
+  folder?: string | null;
+  durationSec?: number | null;
+  generatorCount?: number | null;
   valid?: boolean;
   opsCount?: number;
 }
@@ -37,9 +37,9 @@ export interface BatchCatalogProfile {
 export interface BatchCatalogScript {
   id: number;
   name: string;
-  generatorCount?: number;
+  generatorCount?: number | null;
   baseOk?: boolean;
-  baseDurationSec?: number;
+  baseDurationSec?: number | null;
   profiles?: BatchCatalogProfile[];
 }
 

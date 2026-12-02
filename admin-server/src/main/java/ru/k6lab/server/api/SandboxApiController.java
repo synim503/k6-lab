@@ -15,7 +15,7 @@ import java.util.Map;
 /** Инициализация отладчика скриптов для React SPA (сами run/log/stop/save обслуживаются JSON-методами /scripts/sandbox/*). */
 @RestController
 @RequestMapping("/api/v1/sandbox")
-@PreAuthorize("hasRole('ADMIN')")
+@PreAuthorize("hasAnyRole('ADMIN', 'USER')")
 public class SandboxApiController {
 
     private final ScriptService scripts;

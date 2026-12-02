@@ -87,7 +87,7 @@ public class AdminApiController {
         this.orchestrator = orchestrator;
     }
 
-    public record SecretPayload(String name, String description, String value) {
+    public record SecretPayload(Long id, String name, String description, String value) {
     }
 
     public record SshCredPayload(Long id, String name, String username, String authType,
@@ -129,12 +129,14 @@ public class AdminApiController {
     }
 
     @PostMapping("/secrets")
+    @PreAuthorize("hasRole('ADMIN')")
     public Map<String, Object> saveSecret(@RequestBody SecretPayload req) {
-        Secret s = secrets.save(req.name(), req.description(), req.value());
+        Secret s = secrets.save(req.id(), req.name(), req.description(), req.value());
         return Map.of("ok", true, "secret", toSecretDto(s));
     }
 
     @PostMapping("/secrets/{id}/delete")
+    @PreAuthorize("hasRole('ADMIN')")
     public Map<String, Object> deleteSecret(@PathVariable Long id) {
         secrets.delete(id);
         return Map.of("ok", true);
@@ -403,6 +405,25 @@ public class AdminApiController {
         }
         var res = diagnostics.runSync(gid);
         return Map.of("ok", res.ok(), "result", res);
+    }
+
+    @GetMapping("/settings/report-charts")
+    public Map<String, Object> getChartStyle() {
+        ChartStyle cs = chartStyle.get();
+        Map<String, Object> csMap = new LinkedHashMap<>();
+        csMap.put("theme", cs.theme().name());
+        csMap.put("width", cs.width());
+        csMap.put("height", cs.height());
+        csMap.put("legend", cs.legend().name());
+        csMap.put("stats", cs.stats());
+        csMap.put("maxLegend", cs.maxLegend());
+        csMap.put("autoWidth", cs.autoWidth());
+        csMap.put("sortBy", cs.sortBy().name());
+        csMap.put("sortDir", cs.sortDir().name());
+        csMap.put("absoluteTime", chartStyle.absoluteTime());
+        csMap.put("skipWarmup", chartStyle.skipWarmup());
+        csMap.put("chartStyle", new LinkedHashMap<>(csMap));
+        return csMap;
     }
 
     @PostMapping("/settings/report-charts")

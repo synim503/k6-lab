@@ -32,6 +32,7 @@ type NativeHistogram struct {
 	PosSpans      []BucketSpan
 	PosCounts     []float64 // абсолютные значения корзин (дельты уже развёрнуты)
 	Ts            int64
+	Raw           []byte // исходное protobuf-тело гистограммы для прозрачной пересылки в NATIVE-режиме
 }
 
 type TimeSeries struct {
@@ -166,6 +167,7 @@ func parseTimeSeries(b []byte) (TimeSeries, error) {
 			if err != nil {
 				return ts, err
 			}
+			h.Raw = append([]byte(nil), body...)
 			ts.Histograms = append(ts.Histograms, h)
 		}
 	}
@@ -401,6 +403,52 @@ func (w *pbWriter) bytes(field uint64, p []byte) {
 }
 func (w *pbWriter) str(field uint64, s string) { w.bytes(field, []byte(s)) }
 
+func encodeHistogram(h NativeHistogram) []byte {
+	var hw pbWriter
+	if h.Count == math.Trunc(h.Count) && h.Count >= 0 {
+		hw.key(1, 0)
+		hw.varint(uint64(h.Count))
+	} else {
+		hw.key(2, 1)
+		hw.b = binary.LittleEndian.AppendUint64(hw.b, math.Float64bits(h.Count))
+	}
+	hw.key(3, 1)
+	hw.b = binary.LittleEndian.AppendUint64(hw.b, math.Float64bits(h.Sum))
+	hw.key(4, 0)
+	hw.varint(uint64((int64(h.Schema) << 1) ^ (int64(h.Schema) >> 63)))
+	if h.ZeroThreshold != 0 {
+		hw.key(5, 1)
+		hw.b = binary.LittleEndian.AppendUint64(hw.b, math.Float64bits(h.ZeroThreshold))
+	}
+	if h.ZeroCount != 0 {
+		if h.ZeroCount == math.Trunc(h.ZeroCount) && h.ZeroCount >= 0 {
+			hw.key(6, 0)
+			hw.varint(uint64(h.ZeroCount))
+		} else {
+			hw.key(7, 1)
+			hw.b = binary.LittleEndian.AppendUint64(hw.b, math.Float64bits(h.ZeroCount))
+		}
+	}
+	for _, sp := range h.PosSpans {
+		var sw pbWriter
+		sw.key(1, 0)
+		sw.varint(uint64((int64(sp.Offset) << 1) ^ (int64(sp.Offset) >> 63)))
+		sw.key(2, 0)
+		sw.varint(uint64(sp.Length))
+		hw.bytes(11, sw.b)
+	}
+	if len(h.PosCounts) > 0 {
+		var cw pbWriter
+		for _, c := range h.PosCounts {
+			cw.b = binary.LittleEndian.AppendUint64(cw.b, math.Float64bits(c))
+		}
+		hw.bytes(13, cw.b)
+	}
+	hw.key(15, 0)
+	hw.varint(uint64(h.Ts))
+	return hw.b
+}
+
 func encodeWriteRequest(series []TimeSeries) []byte {
 	var out pbWriter
 	for _, ts := range series {
@@ -420,6 +468,13 @@ func encodeWriteRequest(series []TimeSeries) []byte {
 			sw.key(2, 0)
 			sw.varint(uint64(s.Ts))
 			t.bytes(2, sw.b)
+		}
+		for _, h := range ts.Histograms {
+			if len(h.Raw) > 0 {
+				t.bytes(4, h.Raw)
+			} else {
+				t.bytes(4, encodeHistogram(h))
+			}
 		}
 		out.bytes(1, t.b)
 	}

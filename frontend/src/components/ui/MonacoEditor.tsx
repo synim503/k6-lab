@@ -1,5 +1,6 @@
 import React, { useEffect, useRef, useState } from 'react';
 import { Loader2 } from 'lucide-react';
+import { useTheme } from '@/context/ThemeContext';
 
 declare global {
   interface Window {
@@ -93,8 +94,14 @@ function loadMonacoOffline(): Promise<any> {
       if (window.require) initRequire();
       else reject(new Error('Monaco loader unavailable'));
     };
-    script.onerror = () => reject(new Error('Failed to load Monaco from local webjars'));
+    script.onerror = () => {
+      script.remove();
+      reject(new Error('Failed to load Monaco from local webjars'));
+    };
     document.head.appendChild(script);
+  }).catch((err) => {
+    window._k6MonacoPromise = undefined;
+    throw err;
   });
   return window._k6MonacoPromise;
 }
@@ -118,18 +125,24 @@ export function MonacoEditor({
   onSaveShortcut,
   onRunShortcut,
 }: MonacoEditorProps) {
+  const { resolvedTheme } = useTheme();
+  const isDark = resolvedTheme === 'dark';
+  const monacoTheme = isDark ? 'vs-dark' : 'vs';
+
   const containerRef = useRef<HTMLDivElement | null>(null);
   const editorRef = useRef<any>(null);
   const suppressRef = useRef(false);
   const onChangeRef = useRef(onChange);
   const onSaveRef = useRef(onSaveShortcut);
   const onRunRef = useRef(onRunShortcut);
+  const themeRef = useRef(monacoTheme);
   const [fallback, setFallback] = useState(false);
   const [ready, setReady] = useState(false);
 
   onChangeRef.current = onChange;
   onSaveRef.current = onSaveShortcut;
   onRunRef.current = onRunShortcut;
+  themeRef.current = monacoTheme;
 
   useEffect(() => {
     let cancelled = false;
@@ -142,7 +155,7 @@ export function MonacoEditor({
           readOnly,
           automaticLayout: true,
           minimap: { enabled: false },
-          theme: 'vs-dark',
+          theme: themeRef.current,
           tabSize: 2,
           fontSize: 13,
           scrollBeyondLastLine: false,
@@ -174,6 +187,12 @@ export function MonacoEditor({
       }
     };
   }, []);
+
+  useEffect(() => {
+    if (window.monaco?.editor) {
+      window.monaco.editor.setTheme(monacoTheme);
+    }
+  }, [monacoTheme]);
 
   useEffect(() => {
     const ed = editorRef.current;
@@ -211,15 +230,28 @@ export function MonacoEditor({
         readOnly={readOnly}
         onChange={(e) => onChange?.(e.target.value)}
         style={{ height }}
-        className="w-full rounded-xl border border-slate-700 bg-[#1e1e1e] p-3 font-mono text-xs text-slate-100 focus:outline-none"
+        className={`w-full rounded-xl border p-3 font-mono text-xs focus:outline-none ${
+          isDark
+            ? 'border-slate-700 bg-[#1e1e1e] text-slate-100'
+            : 'border-slate-300 bg-white text-slate-900'
+        }`}
       />
     );
   }
 
   return (
-    <div style={{ height }} className="relative w-full overflow-hidden rounded-xl border border-slate-300 bg-[#1e1e1e]">
+    <div
+      style={{ height }}
+      className={`relative w-full overflow-hidden rounded-xl border ${
+        isDark ? 'border-slate-700 bg-[#1e1e1e]' : 'border-slate-300 bg-white'
+      }`}
+    >
       {!ready && (
-        <div className="absolute inset-0 z-10 flex items-center justify-center gap-2 text-xs text-slate-300 bg-[#1e1e1e]">
+        <div
+          className={`absolute inset-0 z-10 flex items-center justify-center gap-2 text-xs ${
+            isDark ? 'text-slate-300 bg-[#1e1e1e]' : 'text-slate-600 bg-white'
+          }`}
+        >
           <Loader2 className="h-4 w-4 animate-spin" />
           Загрузка редактора…
         </div>

@@ -20,11 +20,14 @@ public class DistributionService {
     private final DistributionRepository repo;
     private final StorageService storage;
     private final AuditService audit;
+    private final org.springframework.transaction.support.TransactionTemplate tx;
 
-    public DistributionService(DistributionRepository repo, StorageService storage, AuditService audit) {
+    public DistributionService(DistributionRepository repo, StorageService storage, AuditService audit,
+                               org.springframework.transaction.PlatformTransactionManager txm) {
         this.repo = repo;
         this.storage = storage;
         this.audit = audit;
+        this.tx = new org.springframework.transaction.support.TransactionTemplate(txm);
     }
 
     @Transactional(readOnly = true)
@@ -32,13 +35,18 @@ public class DistributionService {
         return repo.findAllByOrderByKindAscCreatedAtDesc();
     }
 
-    @Transactional
+    @Transactional(readOnly = true)
+    public List<DistributionArtifact> listDefaults() {
+        return repo.findByIsDefaultTrue();
+    }
+
     public DistributionArtifact upload(Kind kind, String label, String version, Arch arch, String filename,
                                        InputStream content, boolean makeDefault) throws IOException {
         String normLabel = label == null ? "" : label.trim();
         if (version == null || version.isBlank()) {
             throw new IllegalArgumentException("Укажите версию");
         }
+        String trimmedVersion = version.trim();
         if (kind == Kind.XK6 && normLabel.isEmpty()) {
             throw new IllegalArgumentException("Для xk6-сборки укажите метку");
         }
@@ -57,31 +65,43 @@ public class DistributionService {
             throw new IllegalArgumentException("Нужен сам исполняемый файл k6, а не архив: распакуйте " + filename
                     + " и загрузите бинарь (на генераторе он кладётся как есть)");
         }
-        if (repo.findFirstByKindAndVersionAndArchAndLabel(kind, version.trim(), arch, normLabel).isPresent()) {
-            throw new IllegalArgumentException("Такая версия уже загружена");
-        }
+        String uploadedBy = SecurityContextHolder.getContext().getAuthentication() == null ? null
+                : SecurityContextHolder.getContext().getAuthentication().getName();
+        // Записываем файл на диск ДО открытия транзакции БД, чтобы многомегабайтная загрузка не удерживала соединение пула HikariCP
         StorageService.StoredFile stored = storage.store("artifacts", filename, content);
-        DistributionArtifact a = new DistributionArtifact();
-        a.setKind(kind);
-        a.setLabel(normLabel);
-        a.setVersion(version.trim());
-        a.setArch(arch);
-        a.setFilename(filename);
-        a.setStorageKey(stored.key());
-        a.setSha256(stored.sha256());
-        a.setSizeBytes(stored.size());
-        a.setUploadedBy(SecurityContextHolder.getContext().getAuthentication() == null ? null
-                : SecurityContextHolder.getContext().getAuthentication().getName());
-        // первый артефакт этого вида/архитектуры автоматически становится версией по умолчанию
-        boolean first = kind == Kind.XK6 ? false : repo.findByKindOrderByCreatedAtDesc(kind).stream()
-                .noneMatch(x -> x.getArch() == arch);
-        DistributionArtifact saved = repo.save(a);
-        if ((makeDefault || first) && kind != Kind.XK6) {
-            markDefault(saved);
+        try {
+            return tx.execute(st -> {
+                if (repo.findFirstByKindAndVersionAndArchAndLabel(kind, trimmedVersion, arch, normLabel).isPresent()) {
+                    throw new IllegalArgumentException("Такая версия уже загружена");
+                }
+                DistributionArtifact a = new DistributionArtifact();
+                a.setKind(kind);
+                a.setLabel(normLabel);
+                a.setVersion(trimmedVersion);
+                a.setArch(arch);
+                a.setFilename(filename);
+                a.setStorageKey(stored.key());
+                a.setSha256(stored.sha256());
+                a.setSizeBytes(stored.size());
+                a.setUploadedBy(uploadedBy);
+                // первый артефакт этого вида/архитектуры автоматически становится версией по умолчанию
+                boolean first = kind == Kind.XK6 ? false : repo.findByKindOrderByCreatedAtDesc(kind).stream()
+                        .noneMatch(x -> x.getArch() == arch);
+                DistributionArtifact saved = repo.save(a);
+                if ((makeDefault || first) && kind != Kind.XK6) {
+                    markDefault(saved);
+                }
+                audit.record("distribution.upload", "distribution", saved.getId(),
+                        Map.of("kind", kind, "version", saved.getVersion(), "arch", arch, "sha256", saved.getSha256()));
+                return saved;
+            });
+        } catch (RuntimeException e) {
+            try {
+                storage.delete(stored.key());
+            } catch (IOException ignored) {
+            }
+            throw e;
         }
-        audit.record("distribution.upload", "distribution", saved.getId(),
-                Map.of("kind", kind, "version", saved.getVersion(), "arch", arch, "sha256", saved.getSha256()));
-        return saved;
     }
 
     /**

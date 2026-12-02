@@ -26,10 +26,12 @@ public class SecretController {
     }
 
     @PostMapping
-    public String save(@RequestParam String name, @RequestParam(defaultValue = "") String description,
+    @org.springframework.security.access.prepost.PreAuthorize("hasRole('ADMIN')")
+    public String save(@RequestParam(required = false) Long id, @RequestParam String name,
+                       @RequestParam(defaultValue = "") String description,
                        @RequestParam(defaultValue = "") String value, RedirectAttributes ra) {
         try {
-            service.save(name, description, value);
+            service.save(id, name, description, value);
             ra.addFlashAttribute("info", "Секрет сохранён. Ссылка в env: ${secret:" + name.trim() + "}");
         } catch (IllegalArgumentException e) {
             ra.addFlashAttribute("error", e.getMessage());
@@ -38,6 +40,7 @@ public class SecretController {
     }
 
     @PostMapping("/{id}/delete")
+    @org.springframework.security.access.prepost.PreAuthorize("hasRole('ADMIN')")
     public String delete(@PathVariable Long id) {
         service.delete(id);
         return "redirect:/secrets";

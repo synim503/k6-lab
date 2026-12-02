@@ -1,11 +1,22 @@
-import React, { createContext, useCallback, useContext, useEffect, useState } from 'react';
+import React, { createContext, useCallback, useContext, useEffect, useMemo, useState } from 'react';
+import { useQueryClient } from '@tanstack/react-query';
 import { apiFetch, setCsrf } from '@/lib/api';
+import type { UserRole } from '@/types/domain';
+
+export interface AuthUser {
+  username: string;
+  role: UserRole;
+}
 
 export interface AuthState {
   loading: boolean;
   authenticated: boolean;
   username: string | null;
+  role: UserRole | null;
+  user: AuthUser | null;
   isAdmin: boolean;
+  isViewer: boolean;
+  canEdit: boolean;
   roles: string[];
   buildLabel: string | null;
 }
@@ -18,64 +29,132 @@ interface AuthContextValue extends AuthState {
 
 const AuthContext = createContext<AuthContextValue | null>(null);
 
+function resolveUserRole(data: any): UserRole | null {
+  if (!data?.authenticated) return null;
+  const directRole = String(data.role || data.user?.role || '').toUpperCase();
+  if (directRole === 'ADMIN' || directRole === 'USER' || directRole === 'VIEWER') {
+    return directRole;
+  }
+  const roles: string[] = Array.isArray(data.roles) ? data.roles.map((r: any) => String(r).toUpperCase()) : [];
+  if (data.isAdmin || roles.includes('ROLE_ADMIN') || roles.includes('ADMIN')) return 'ADMIN';
+  if (roles.includes('ROLE_VIEWER') || roles.includes('VIEWER')) return 'VIEWER';
+  if (roles.includes('ROLE_USER') || roles.includes('USER')) return 'USER';
+  return 'USER';
+}
+
 export function AuthProvider({ children }: { children: React.ReactNode }) {
-  const [state, setState] = useState<AuthState>({
+  const queryClient = useQueryClient();
+
+  const [state, setState] = useState<Omit<AuthState, 'user' | 'isViewer' | 'canEdit'>>({
     loading: true,
     authenticated: false,
     username: null,
+    role: null,
     isAdmin: false,
     roles: [],
     buildLabel: null,
   });
 
-  const applyMe = (data: any) => {
+  const applyMe = useCallback((data: any) => {
     setCsrf(data.csrfToken, data.csrfHeader);
+    const authenticated = !!data.authenticated;
+    const username = authenticated ? data.username || null : null;
+    const role = resolveUserRole(data);
     setState({
       loading: false,
-      authenticated: !!data.authenticated,
-      username: data.username || null,
-      isAdmin: !!data.isAdmin,
+      authenticated,
+      username,
+      role,
+      isAdmin: role === 'ADMIN',
       roles: data.roles || [],
       buildLabel: data.buildLabel || null,
     });
-  };
+  }, []);
 
   const refreshAuth = useCallback(async () => {
     try {
       const data = await apiFetch('/api/v1/auth/me', { skipAuthRedirect: true });
       applyMe(data);
     } catch {
-      setState((prev) => ({ ...prev, loading: false, authenticated: false, username: null }));
+      setState((prev) => ({
+        ...prev,
+        loading: false,
+        authenticated: false,
+        username: null,
+        role: null,
+        isAdmin: false,
+      }));
     }
-  }, []);
+  }, [applyMe]);
 
   useEffect(() => {
     refreshAuth();
     const onUnauth = () => {
-      setState((prev) => ({ ...prev, authenticated: false, username: null }));
+      queryClient.clear();
+      setState((prev) => ({
+        ...prev,
+        authenticated: false,
+        username: null,
+        role: null,
+        isAdmin: false,
+      }));
     };
     window.addEventListener('k6:unauthorized', onUnauth);
     return () => window.removeEventListener('k6:unauthorized', onUnauth);
-  }, [refreshAuth]);
+  }, [refreshAuth, queryClient]);
 
-  const login = useCallback(async (username: string, password: string) => {
-    const data = await apiFetch('/api/v1/auth/login', {
-      method: 'POST',
-      body: { username, password },
-      skipAuthRedirect: true,
-    });
-    applyMe(data);
-  }, []);
+  const login = useCallback(
+    async (username: string, password: string) => {
+      queryClient.clear();
+      const data = await apiFetch('/api/v1/auth/login', {
+        method: 'POST',
+        body: { username, password },
+        skipAuthRedirect: true,
+      });
+      applyMe(data);
+    },
+    [applyMe, queryClient]
+  );
 
   const logout = useCallback(async () => {
-    const data = await apiFetch('/api/v1/auth/logout', {
-      method: 'POST',
-      skipAuthRedirect: true,
-    });
-    applyMe(data);
-  }, []);
+    try {
+      const data = await apiFetch('/api/v1/auth/logout', {
+        method: 'POST',
+        skipAuthRedirect: true,
+      });
+      queryClient.clear();
+      applyMe(data);
+    } catch {
+      queryClient.clear();
+      setState((prev) => ({
+        ...prev,
+        authenticated: false,
+        username: null,
+        role: null,
+        isAdmin: false,
+      }));
+    }
+  }, [applyMe, queryClient]);
 
-  return <AuthContext.Provider value={{ ...state, refreshAuth, login, logout }}>{children}</AuthContext.Provider>;
+  const value = useMemo<AuthContextValue>(() => {
+    const isViewer = state.role === 'VIEWER';
+    const canEdit = state.role === 'ADMIN' || state.role === 'USER';
+    const user: AuthUser | null =
+      state.authenticated && state.username && state.role
+        ? { username: state.username, role: state.role }
+        : null;
+    return {
+      ...state,
+      user,
+      isViewer,
+      canEdit,
+      refreshAuth,
+      login,
+      logout,
+    };
+  }, [state, refreshAuth, login, logout]);
+
+  return <AuthContext.Provider value={value}>{children}</AuthContext.Provider>;
 }
 
 export function useAuth() {

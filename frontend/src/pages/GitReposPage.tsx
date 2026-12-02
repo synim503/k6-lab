@@ -15,8 +15,10 @@ import {
   Switch,
 } from '@/components/ui/primitives';
 import { useConfirm } from '@/components/ui/ConfirmContext';
+import { HostKeyConfirmModal } from '@/components/shared/HostKeyConfirmModal';
 import { useAuth } from '@/context/AuthContext';
 import { fmtShortDate } from '@/lib/utils';
+import type { HostKeyPromptState } from '@/types/domain';
 import {
   ArchiveRestore,
   CheckCircle2,
@@ -27,20 +29,18 @@ import {
   Plus,
   RefreshCw,
   Save,
-  ShieldAlert,
   Trash2,
 } from 'lucide-react';
 import { toast } from 'sonner';
 
 export function GitReposPage() {
-  const { isAdmin } = useAuth();
+  const { isAdmin, canEdit } = useAuth();
   const confirm = useConfirm();
   const qc = useQueryClient();
 
   const [editModal, setEditModal] = useState<any | null>(null);
   const [refsModal, setRefsModal] = useState<{ repo: any; refs: any[] } | null>(null);
-  const [hostKeyPrompt, setHostKeyPrompt] = useState<any | null>(null);
-  const [confirmingKey, setConfirmingKey] = useState(false);
+  const [hostKeyPrompt, setHostKeyPrompt] = useState<HostKeyPromptState | null>(null);
   const [refreshingId, setRefreshingId] = useState<number | null>(null);
 
   // Git Backup config state
@@ -302,30 +302,32 @@ export function GitReposPage() {
             {bkCfg.lastStatus === 'ERROR' && <Badge variant="danger">ошибка синхронизации</Badge>}
             {bkCfg.autoSync && <Badge variant="purple">автобэкап включён</Badge>}
           </div>
-          <div className="flex flex-wrap items-center gap-2">
-            <Button
-              variant="outline"
-              size="sm"
-              disabled={!bkRepoId}
-              loading={inspectingRemote}
-              onClick={handleOpenRestore}
-              title="Просмотреть скрипты в ветке Git и восстановить выбранные в k6-lab"
-            >
-              <ArchiveRestore className="h-3.5 w-3.5" />
-              Восстановить из Git…
-            </Button>
-            <Button
-              variant="primary"
-              size="sm"
-              disabled={!bkRepoId}
-              loading={pushingAll}
-              onClick={handlePushAllBackup}
-              title="Выгрузить все скрипты, профили нагрузки и графики отчёта коммитом в выбранную ветку"
-            >
-              <CloudUpload className="h-3.5 w-3.5" />
-              Синхронизировать все скрипты ({bkData?.localScriptCount ?? 0})
-            </Button>
-          </div>
+          {canEdit && (
+            <div className="flex flex-wrap items-center gap-2">
+              <Button
+                variant="outline"
+                size="sm"
+                disabled={!bkRepoId}
+                loading={inspectingRemote}
+                onClick={handleOpenRestore}
+                title="Просмотреть скрипты в ветке Git и восстановить выбранные в k6-lab"
+              >
+                <ArchiveRestore className="h-3.5 w-3.5" />
+                Восстановить из Git…
+              </Button>
+              <Button
+                variant="primary"
+                size="sm"
+                disabled={!bkRepoId}
+                loading={pushingAll}
+                onClick={handlePushAllBackup}
+                title="Выгрузить все скрипты, профили нагрузки и графики отчёта коммитом в выбранную ветку"
+              >
+                <CloudUpload className="h-3.5 w-3.5" />
+                Синхронизировать все скрипты ({bkData?.localScriptCount ?? 0})
+              </Button>
+            </div>
+          )}
         </CardHeader>
         <CardBody className="space-y-3.5">
           <p className="text-xs text-slate-600">
@@ -757,83 +759,19 @@ export function GitReposPage() {
         </div>
       </Modal>
 
-      <Modal
-        open={!!hostKeyPrompt}
+      <HostKeyConfirmModal
+        prompt={hostKeyPrompt}
         onClose={() => setHostKeyPrompt(null)}
-        title={
-          <span className="flex items-center gap-2">
-            <ShieldAlert className="h-4 w-4 text-amber-500" />
-            {hostKeyPrompt?.mismatch ? 'Ключ SSH-хоста изменился' : 'Подтвердите SSH-ключ хоста'}
-          </span>
-        }
-        footer={
-          <>
-            <Button variant="outline" size="sm" onClick={() => setHostKeyPrompt(null)}>
-              Отмена
-            </Button>
-            {isAdmin && (
-              <Button
-                size="sm"
-                variant={hostKeyPrompt?.mismatch ? 'danger' : 'primary'}
-                loading={confirmingKey}
-                onClick={async () => {
-                  setConfirmingKey(true);
-                  try {
-                    const res = await apiFetch('/api/v1/git-repos/confirm-host-key', {
-                      method: 'POST',
-                      body: { ...hostKeyPrompt, replace: !!hostKeyPrompt.mismatch },
-                    });
-                    setHostKeyPrompt(null);
-                    qc.invalidateQueries({ queryKey: ['git-repos'] });
-                    if (res.refreshError) {
-                      toast.warning(`Ключ подтверждён, но не удалось загрузить ветки: ${res.refreshError}`);
-                    } else {
-                      toast.success(`Ключ хоста подтверждён (веток и тегов: ${res.refs?.length || 0})`);
-                    }
-                  } catch (err: any) {
-                    if (err?.data?.hostKeyRequired) {
-                      setHostKeyPrompt(err.data);
-                    } else {
-                      toast.error(err.message);
-                    }
-                  } finally {
-                    setConfirmingKey(false);
-                  }
-                }}
-              >
-                {hostKeyPrompt?.mismatch ? 'Заменить ключ и подключить' : 'Подтвердить и подключить'}
-              </Button>
-            )}
-          </>
-        }
-      >
-        {hostKeyPrompt && (
-          <div className="text-xs space-y-2.5 text-slate-700">
-            <p className="text-slate-600">
-              {hostKeyPrompt.mismatch
-                ? 'Сервер предъявил новый SSH-ключ, отличный от ранее сохранённого в known_hosts.'
-                : 'Первое подключение к Git-серверу по SSH. Проверьте отпечаток ключа и добавьте хост в доверенные:'}
-            </p>
-            <div>
-              Хост: <code className="font-semibold text-slate-900">{hostKeyPrompt.host}:{hostKeyPrompt.port}</code>{' '}
-              {hostKeyPrompt.keyType && `(${hostKeyPrompt.keyType})`}
-            </div>
-            {hostKeyPrompt.mismatch && hostKeyPrompt.expectedFingerprint && (
-              <div className="rounded-lg border border-amber-200 bg-amber-50 p-2 text-amber-900">
-                Прежний SHA-256: <code className="break-all">{hostKeyPrompt.expectedFingerprint}</code>
-              </div>
-            )}
-            <div>
-              SHA-256: <code className="break-all bg-slate-100 px-1.5 py-0.5 rounded font-semibold">{hostKeyPrompt.fingerprint}</code>
-            </div>
-            {!isAdmin && (
-              <div className="rounded-lg border border-amber-200 bg-amber-50 p-2 text-amber-900">
-                Подтвердить SSH-ключ хоста может только администратор.
-              </div>
-            )}
-          </div>
-        )}
-      </Modal>
+        onUpdatePrompt={setHostKeyPrompt}
+        onConfirmed={(res) => {
+          qc.invalidateQueries({ queryKey: ['git-repos'] });
+          if (res.refreshError) {
+            toast.warning(`Ключ подтверждён, но не удалось загрузить ветки: ${res.refreshError}`);
+          } else {
+            toast.success(`Ключ хоста подтверждён (веток и тегов: ${res.refs?.length || 0})`);
+          }
+        }}
+      />
     </div>
   );
 }

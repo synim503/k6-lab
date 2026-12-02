@@ -24,7 +24,7 @@ import {
 import { toast } from 'sonner';
 
 export function ScriptsListPage() {
-  const { isAdmin } = useAuth();
+  const { canEdit } = useAuth();
   const navigate = useNavigate();
   const confirm = useConfirm();
   const qc = useQueryClient();
@@ -88,47 +88,51 @@ export function ScriptsListPage() {
           <p className="text-xs text-slate-500">Управление сценариями k6, версиями, профилями нагрузки и графиками</p>
         </div>
         <div className="flex flex-wrap items-center gap-2">
-          <Button
-            variant="outline"
-            size="sm"
-            loading={pushBackupMut.isPending}
-            onClick={() => {
-              if (!bkData?.config?.repoId) {
-                navigate('/git-repos#backup');
-                toast.info('Выберите Git-репозиторий для бэкапа скриптов');
-                return;
+          {canEdit && (
+            <Button
+              variant="outline"
+              size="sm"
+              loading={pushBackupMut.isPending}
+              onClick={() => {
+                if (!bkData?.config?.repoId) {
+                  navigate('/git-repos#backup');
+                  toast.info('Выберите Git-репозиторий для бэкапа скриптов');
+                  return;
+                }
+                pushBackupMut.mutate();
+              }}
+              title={
+                bkData?.config?.repoId
+                  ? `Синхронизировать все скрипты в Git (ветка ${bkData.config.branch || 'main'})`
+                  : 'Настроить хранилище бэкапа скриптов в Git'
               }
-              pushBackupMut.mutate();
-            }}
-            title={
-              bkData?.config?.repoId
-                ? `Синхронизировать все скрипты в Git (ветка ${bkData.config.branch || 'main'})`
-                : 'Настроить хранилище бэкапа скриптов в Git'
-            }
-          >
-            <CloudUpload className="h-3.5 w-3.5 text-indigo-600" />
-            {bkData?.config?.repoId ? 'Бэкап в Git' : 'Настроить Git-бэкап'}
-          </Button>
+            >
+              <CloudUpload className="h-3.5 w-3.5 text-indigo-600" />
+              {bkData?.config?.repoId ? 'Бэкап в Git' : 'Настроить Git-бэкап'}
+            </Button>
+          )}
           <a href="/scripts/admin-helper" download="admin.js">
             <Button variant="outline" size="sm" title="Скачать вспомогательный модуль __admin/admin.js">
               <Download className="h-3.5 w-3.5" />
               admin.js
             </Button>
           </a>
-          {isAdmin && (
-            <Link to="/sandbox">
-              <Button variant="outline" size="sm">
-                <Bug className="h-3.5 w-3.5" />
-                Отладчик
-              </Button>
-            </Link>
+          {canEdit && (
+            <>
+              <Link to="/sandbox">
+                <Button variant="outline" size="sm">
+                  <Bug className="h-3.5 w-3.5" />
+                  Отладчик
+                </Button>
+              </Link>
+              <Link to="/scripts/new">
+                <Button size="sm">
+                  <Plus className="h-4 w-4" />
+                  Добавить скрипт
+                </Button>
+              </Link>
+            </>
           )}
-          <Link to="/scripts/new">
-            <Button size="sm">
-              <Plus className="h-4 w-4" />
-              Добавить скрипт
-            </Button>
-          </Link>
         </div>
       </div>
 
@@ -156,12 +160,14 @@ export function ScriptsListPage() {
             title="Скриптов пока нет"
             description="Загрузите .js / .zip файл со скриптом k6 или импортируйте его из Git-репозитория"
             action={
-              <Link to="/scripts/new">
-                <Button size="sm">
-                  <Plus className="h-4 w-4" />
-                  Добавить первый скрипт
-                </Button>
-              </Link>
+              canEdit ? (
+                <Link to="/scripts/new">
+                  <Button size="sm">
+                    <Plus className="h-4 w-4" />
+                    Добавить первый скрипт
+                  </Button>
+                </Link>
+              ) : undefined
             }
           />
         ) : filtered.length === 0 ? (
@@ -251,21 +257,23 @@ export function ScriptsListPage() {
                             <Link to={`/runs/${activeRun.id}`} className="text-xs font-semibold text-emerald-700 hover:underline">
                               #{activeRun.id} идёт
                             </Link>
-                            <Button
-                              variant="danger"
-                              size="xs"
-                              onClick={async () => {
-                                const ok = await confirm({
-                                  title: 'Остановить выполняющийся скрипт?',
-                                  message: `Остановить активный запуск #${activeRun.id} скрипта «${s.name}»?`,
-                                  confirmText: 'Остановить',
-                                  variant: 'warning',
-                                });
-                                if (ok) stopMutation.mutate(activeRun.id);
-                              }}
-                            >
-                              <Square className="h-3 w-3 fill-current" />
-                            </Button>
+                            {canEdit && (
+                              <Button
+                                variant="danger"
+                                size="xs"
+                                onClick={async () => {
+                                  const ok = await confirm({
+                                    title: 'Остановить выполняющийся скрипт?',
+                                    message: `Остановить активный запуск #${activeRun.id} скрипта «${s.name}»?`,
+                                    confirmText: 'Остановить',
+                                    variant: 'warning',
+                                  });
+                                  if (ok) stopMutation.mutate(activeRun.id);
+                                }}
+                              >
+                                <Square className="h-3 w-3 fill-current" />
+                              </Button>
+                            )}
                           </div>
                         ) : lastRun ? (
                           <Link to={`/runs/${lastRun.id}`} className="inline-flex items-center gap-1.5 text-xs hover:underline">
@@ -291,12 +299,14 @@ export function ScriptsListPage() {
                               <BarChart3 className="h-3.5 w-3.5" />
                             </Button>
                           </Link>
-                          <Link to={`/scripts/${s.id}/run`}>
-                            <Button variant="success" size="xs">
-                              <Play className="h-3.5 w-3.5 fill-current" />
-                              Запуск
-                            </Button>
-                          </Link>
+                          {canEdit && (
+                            <Link to={`/scripts/${s.id}/run`}>
+                              <Button variant="success" size="xs">
+                                <Play className="h-3.5 w-3.5 fill-current" />
+                                Запуск
+                              </Button>
+                            </Link>
+                          )}
                         </div>
                       </td>
                     </tr>

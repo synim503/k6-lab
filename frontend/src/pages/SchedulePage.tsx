@@ -22,6 +22,7 @@ import { ScheduleTimeline } from '@/components/schedule/ScheduleTimeline';
 import { useConfirm } from '@/components/ui/ConfirmContext';
 import { useAuth } from '@/context/AuthContext';
 import { fmtDateTime, fmtShortDate, groupProfilesByFolder } from '@/lib/utils';
+import type { ScriptScheduleDto, ScriptScheduleProfileDto } from '@/types/domain';
 import {
   AlertTriangle,
   ArrowDown,
@@ -74,7 +75,7 @@ function fmtTimeOnly(val?: string | number | null): string {
 }
 
 export function SchedulePage() {
-  const { isAdmin } = useAuth();
+  const { isAdmin, canEdit } = useAuth();
   const confirm = useConfirm();
   const navigate = useNavigate();
   const qc = useQueryClient();
@@ -142,7 +143,7 @@ export function SchedulePage() {
   const items: any[] = data?.items || [];
   const activeRuns: any[] = data?.activeRuns || [];
   const guards: any[] = data?.guards || [];
-  const scripts: any[] = data?.scripts || [];
+  const scripts: ScriptScheduleDto[] = data?.scripts || [];
   const sshCredentials: any[] = data?.sshCredentials || [];
   const generators: any[] = data?.generators || [];
 
@@ -279,7 +280,7 @@ export function SchedulePage() {
     const isHighlighted = highlightId === it.id;
     const isFirstPending = qPos === 1;
     const isLastPending = qPos === pendingSorted.length;
-    const canDrag = it.pending && !search.trim();
+    const canDrag = canEdit && it.pending && !search.trim();
 
     const intensityEntries = Object.entries(it.intensity || {}).filter(
       ([, v]) => Number(v) !== 100 && Number.isFinite(Number(v))
@@ -492,7 +493,9 @@ export function SchedulePage() {
 
         {/* 6. Компактная группа управления очередью и действиями */}
         <td className="px-4 py-3 text-right whitespace-nowrap align-top">
-          {it.pending ? (
+          {!canEdit ? (
+            <span className="text-xs text-slate-400">—</span>
+          ) : it.pending ? (
             <div className="inline-flex items-center gap-1.5">
               <Button
                 variant="outline"
@@ -613,53 +616,56 @@ export function SchedulePage() {
           </p>
         </div>
 
-        <div className="flex flex-wrap items-center gap-2">
-          <Button
-            size="sm"
-            disabled={scripts.length === 0}
-            onClick={() => {
-              setBatchDefaultScriptId(null);
-              setBatchOpen(true);
-            }}
-          >
-            <Layers className="h-4 w-4" />
-            Пакет профилей
-          </Button>
-          <Button
-            variant="outline"
-            size="sm"
-            disabled={scripts.length === 0}
-            onClick={() => {
-              const first = scripts[0];
-              if (first) {
-                setQmScriptId(String(first.id));
-                setQmCount(first.generatorCount || 1);
-              }
-              setQuickOpen(true);
-            }}
-          >
-            <Plus className="h-4 w-4" />
-            Один тест
-          </Button>
-          <Button variant="outline" size="sm" onClick={() => setImpOpen(true)}>
-            <Upload className="h-3.5 w-3.5" />
-            Импорт списка тестов
-          </Button>
-          <Button variant="outline" size="sm" onClick={() => setImpProfOpen(true)}>
-            <Layers className="h-3.5 w-3.5" />
-            Импорт профилей нагрузки
-          </Button>
-          {!paused && (
+        {canEdit && (
+          <div className="flex flex-wrap items-center gap-2">
             <Button
-              variant="warning"
               size="sm"
-              onClick={() => actionMut.mutate({ url: '/api/v1/schedule/pause' })}
+              disabled={scripts.length === 0}
+              onClick={() => {
+                setBatchDefaultScriptId(null);
+                setBatchOpen(true);
+              }}
             >
-              <Pause className="h-3.5 w-3.5" />
-              Поставить на паузу
+              <Layers className="h-4 w-4" />
+              Пакет профилей
             </Button>
-          )}
-        </div>
+            <Button
+              variant="outline"
+              size="sm"
+              disabled={scripts.length === 0}
+              onClick={() => {
+                const first = scripts[0];
+                if (first) {
+                  setQmScriptId(String(first.id));
+                  setQmProfileId('');
+                  setQmCount(first.generatorCount || 1);
+                }
+                setQuickOpen(true);
+              }}
+            >
+              <Plus className="h-4 w-4" />
+              Один тест
+            </Button>
+            <Button variant="outline" size="sm" onClick={() => setImpOpen(true)}>
+              <Upload className="h-3.5 w-3.5" />
+              Импорт списка тестов
+            </Button>
+            <Button variant="outline" size="sm" onClick={() => setImpProfOpen(true)}>
+              <Layers className="h-3.5 w-3.5" />
+              Импорт профилей нагрузки
+            </Button>
+            {!paused && (
+              <Button
+                variant="warning"
+                size="sm"
+                onClick={() => actionMut.mutate({ url: '/api/v1/schedule/pause' })}
+              >
+                <Pause className="h-3.5 w-3.5" />
+                Поставить на паузу
+              </Button>
+            )}
+          </div>
+        )}
       </div>
 
       {/* Баннер паузы */}
@@ -687,14 +693,16 @@ export function SchedulePage() {
             </div>
             {pauseReason && <div className="text-xs font-semibold text-rose-700">Причина: {pauseReason}</div>}
           </div>
-          <Button
-            variant="success"
-            size="sm"
-            onClick={() => actionMut.mutate({ url: '/api/v1/schedule/resume' })}
-          >
-            <Play className="h-3.5 w-3.5 fill-current" />
-            Снять с паузы
-          </Button>
+          {canEdit && (
+            <Button
+              variant="success"
+              size="sm"
+              onClick={() => actionMut.mutate({ url: '/api/v1/schedule/resume' })}
+            >
+              <Play className="h-3.5 w-3.5 fill-current" />
+              Снять с паузы
+            </Button>
+          )}
         </div>
       )}
 
@@ -812,27 +820,30 @@ export function SchedulePage() {
             title="Запланированных запусков пока нет"
             description="Назначьте запуск любого скрипта с нужным профилем или загрузите пакетный список из JSON."
             action={
-              <div className="flex flex-wrap justify-center gap-2">
-                <Button
-                  size="sm"
-                  disabled={scripts.length === 0}
-                  onClick={() => {
-                    const first = scripts[0];
-                    if (first) {
-                      setQmScriptId(String(first.id));
-                      setQmCount(first.generatorCount || 1);
-                    }
-                    setQuickOpen(true);
-                  }}
-                >
-                  <Plus className="h-4 w-4" />
-                  Запланировать тест
-                </Button>
-                <Button variant="outline" size="sm" onClick={() => setImpOpen(true)}>
-                  <Upload className="h-3.5 w-3.5" />
-                  Импорт списка тестов
-                </Button>
-              </div>
+              canEdit ? (
+                <div className="flex flex-wrap justify-center gap-2">
+                  <Button
+                    size="sm"
+                    disabled={scripts.length === 0}
+                    onClick={() => {
+                      const first = scripts[0];
+                      if (first) {
+                        setQmScriptId(String(first.id));
+                        setQmProfileId('');
+                        setQmCount(first.generatorCount || 1);
+                      }
+                      setQuickOpen(true);
+                    }}
+                  >
+                    <Plus className="h-4 w-4" />
+                    Запланировать тест
+                  </Button>
+                  <Button variant="outline" size="sm" onClick={() => setImpOpen(true)}>
+                    <Upload className="h-3.5 w-3.5" />
+                    Импорт списка тестов
+                  </Button>
+                </div>
+              ) : undefined
             }
           />
         </Card>
@@ -871,7 +882,7 @@ export function SchedulePage() {
                   className="pl-8 h-8 text-xs bg-white"
                 />
               </div>
-              {historyCount > 0 && (
+              {canEdit && historyCount > 0 && (
                 <Button
                   variant="outline"
                   size="xs"
@@ -887,7 +898,7 @@ export function SchedulePage() {
                   Очистить историю ({historyCount})
                 </Button>
               )}
-              {pendingSorted.length > 0 && (
+              {canEdit && pendingSorted.length > 0 && (
                 <Button
                   variant="outline"
                   size="xs"
@@ -908,7 +919,7 @@ export function SchedulePage() {
           </CardHeader>
 
           {/* Панель массовых операций */}
-          {selectedIds.size > 0 && (
+          {canEdit && selectedIds.size > 0 && (
             <div className="flex flex-wrap items-center justify-between gap-2 bg-indigo-50/80 border-b border-indigo-200/70 px-4 py-2 text-xs">
               <span className="font-semibold text-indigo-950">
                 Выбрано записей: {selectedIds.size}
@@ -1203,24 +1214,44 @@ export function SchedulePage() {
               ))}
             </Select>
           </div>
-          {selectedScriptObj?.profiles?.length > 0 && (
+          {(selectedScriptObj?.profiles?.length ?? 0) > 0 && (
             <div>
               <label className="block font-medium text-slate-700 mb-1">Профиль нагрузки</label>
-              <Select value={qmProfileId} onChange={(e) => setQmProfileId(e.target.value)}>
+              <Select
+                value={qmProfileId}
+                onChange={(e) => {
+                  const nextPid = e.target.value;
+                  setQmProfileId(nextPid);
+                  if (nextPid) {
+                    const prof = (selectedScriptObj?.profiles || []).find(
+                      (p: ScriptScheduleProfileDto) => String(p.id) === nextPid
+                    );
+                    if (prof?.generatorCount && prof.generatorCount > 0) {
+                      setQmCount(prof.generatorCount);
+                    } else if (selectedScriptObj?.generatorCount) {
+                      setQmCount(selectedScriptObj.generatorCount);
+                    }
+                  } else if (selectedScriptObj?.generatorCount) {
+                    setQmCount(selectedScriptObj.generatorCount);
+                  }
+                }}
+              >
                 <option value="">Нагрузка скрипта (как сохранена)</option>
-                {groupProfilesByFolder<any>(selectedScriptObj.profiles).map((grp) =>
+                {groupProfilesByFolder<ScriptScheduleProfileDto>(selectedScriptObj?.profiles || []).map((grp) =>
                   grp.folder ? (
                     <optgroup key={grp.folder} label={`📁 ${grp.folder}`}>
-                      {grp.items.map((p: any) => (
+                      {grp.items.map((p) => (
                         <option key={p.id} value={p.id}>
                           {p.name}
+                          {p.generatorCount && p.generatorCount > 1 ? ` (${p.generatorCount} ген.)` : ''}
                         </option>
                       ))}
                     </optgroup>
                   ) : (
-                    grp.items.map((p: any) => (
+                    grp.items.map((p) => (
                       <option key={p.id} value={p.id}>
                         {p.name}
+                        {p.generatorCount && p.generatorCount > 1 ? ` (${p.generatorCount} ген.)` : ''}
                       </option>
                     ))
                   )

@@ -27,7 +27,8 @@ public final class TuningAnalyzer {
     /** Параметры sysctl, которые админка читает и (по кнопке) меняет. */
     public static final List<String> KEYS = List.of(
             "net.core.somaxconn", "net.core.netdev_max_backlog", "net.core.netdev_budget", "net.ipv4.tcp_max_syn_backlog",
-            "net.ipv4.ip_local_port_range", "net.ipv4.tcp_tw_reuse", "net.ipv4.tcp_fin_timeout", "net.core.rmem_max", "net.core.wmem_max",
+            "net.ipv4.ip_local_port_range", "net.ipv4.ip_local_reserved_ports",
+            "net.ipv4.tcp_tw_reuse", "net.ipv4.tcp_fin_timeout", "net.core.rmem_max", "net.core.wmem_max",
             "net.ipv4.tcp_rmem", "net.ipv4.tcp_wmem", "net.netfilter.nf_conntrack_max", "fs.file-max", "fs.nr_open", "vm.swappiness");
 
     /** Настройки не из sysctl (запись в /sys): прозрачные большие страницы и режим частоты процессора. */
@@ -42,19 +43,97 @@ public final class TuningAnalyzer {
         return all;
     }
 
-    private static final java.util.regex.Pattern NUMBERS = java.util.regex.Pattern.compile("^[0-9]+( [0-9]+){0,2}$");
+    private static final java.util.regex.Pattern RESERVED_PORTS =
+            java.util.regex.Pattern.compile("^[0-9]+(-[0-9]+)?(,[0-9]+(-[0-9]+)?)*$");
 
-    /** Допустимо ли значение параметра: для sysctl - числа, для sys.* - значение из фиксированного набора. */
+    /** Допустимо ли значение параметра: для sysctl - числа в разумных границах ядра Linux, для sys.* - значение из фиксированного набора. */
     public static boolean valid(String key, String value) {
         if (key == null || value == null) {
             return false;
         }
         String v = value.strip().replaceAll("\\s+", " ");
+        if (v.isEmpty()) {
+            return false;
+        }
         return switch (key) {
             case THP -> List.of("always", "madvise", "never").contains(v);
             case GOVERNOR -> List.of("performance", "powersave", "schedutil", "ondemand", "conservative").contains(v);
-            default -> KEYS.contains(key) && NUMBERS.matcher(v).matches();
+            case "net.ipv4.ip_local_port_range" -> validPortRange(v);
+            case "net.ipv4.ip_local_reserved_ports" -> validReservedPorts(v);
+            case "net.ipv4.tcp_rmem", "net.ipv4.tcp_wmem" -> validTriple(v, 1024L, 1_073_741_824L);
+            case "fs.file-max", "fs.nr_open" -> validSingle(v, 65_536L, 100_000_000L);
+            case "net.core.somaxconn", "net.core.netdev_max_backlog", "net.ipv4.tcp_max_syn_backlog" -> validSingle(v, 128L, 16_777_216L);
+            case "net.core.netdev_budget" -> validSingle(v, 64L, 1_000_000L);
+            case "net.ipv4.tcp_tw_reuse" -> validSingle(v, 0L, 2L);
+            case "net.ipv4.tcp_fin_timeout" -> validSingle(v, 5L, 300L);
+            case "net.core.rmem_max", "net.core.wmem_max" -> validSingle(v, 65_536L, 1_073_741_824L);
+            case "net.netfilter.nf_conntrack_max" -> validSingle(v, 4_096L, 67_108_864L);
+            case "vm.swappiness" -> validSingle(v, 0L, 200L);
+            default -> false;
         };
+    }
+
+    private static boolean validSingle(String v, long min, long max) {
+        if (!v.chars().allMatch(Character::isDigit)) {
+            return false;
+        }
+        try {
+            long n = Long.parseLong(v);
+            return n >= min && n <= max;
+        } catch (NumberFormatException e) {
+            return false;
+        }
+    }
+
+    private static boolean validPortRange(String v) {
+        String[] parts = v.split(" ");
+        if (parts.length != 2) {
+            return false;
+        }
+        try {
+            long lo = Long.parseLong(parts[0]);
+            long hi = Long.parseLong(parts[1]);
+            return lo >= 1024 && hi <= 65535 && lo < hi && (hi - lo) >= 1000;
+        } catch (NumberFormatException e) {
+            return false;
+        }
+    }
+
+    private static boolean validReservedPorts(String v) {
+        if (!RESERVED_PORTS.matcher(v).matches()) {
+            return false;
+        }
+        for (String item : v.split(",")) {
+            int dash = item.indexOf('-');
+            try {
+                if (dash < 0) {
+                    int p = Integer.parseInt(item);
+                    if (p < 1 || p > 65535) return false;
+                } else {
+                    int a = Integer.parseInt(item.substring(0, dash));
+                    int b = Integer.parseInt(item.substring(dash + 1));
+                    if (a < 1 || b > 65535 || a > b) return false;
+                }
+            } catch (NumberFormatException e) {
+                return false;
+            }
+        }
+        return true;
+    }
+
+    private static boolean validTriple(String v, long minFirst, long maxLast) {
+        String[] parts = v.split(" ");
+        if (parts.length != 3) {
+            return false;
+        }
+        try {
+            long a = Long.parseLong(parts[0]);
+            long b = Long.parseLong(parts[1]);
+            long c = Long.parseLong(parts[2]);
+            return a >= minFirst && a <= b && b <= c && c <= maxLast;
+        } catch (NumberFormatException e) {
+            return false;
+        }
     }
 
     /** Короткое объяснение параметра для редактора профилей оптимизации. */
@@ -65,6 +144,7 @@ public final class TuningAnalyzer {
             case "net.core.netdev_budget" -> "Сколько пакетов ядро обрабатывает за один цикл";
             case "net.ipv4.tcp_max_syn_backlog" -> "Очередь полуоткрытых соединений";
             case "net.ipv4.ip_local_port_range" -> "Диапазон локальных портов для исходящих соединений";
+            case "net.ipv4.ip_local_reserved_ports" -> "Зарезервированные порты (защита REST API k6 6565–6800 от эфемерных сокетов)";
             case "net.ipv4.tcp_tw_reuse" -> "Повторное использование TIME_WAIT (1 - включено)";
             case "net.ipv4.tcp_fin_timeout" -> "Сколько секунд порт занят после закрытия";
             case "net.core.rmem_max", "net.core.wmem_max" -> "Максимальный размер сетевого буфера, байт";
@@ -239,13 +319,27 @@ public final class TuningAnalyzer {
         long used = (m.tcpInUse == null ? 0 : m.tcpInUse) + (m.tcpTimeWait == null ? 0 : m.tcpTimeWait);
         double share = used * 100.0 / size;
         boolean narrow = range != null && size < 40000;
+        boolean widenRange = false;
         if (share >= 50) {
             out.add(new Finding(Severity.CRIT, "ports", "Заканчиваются локальные порты (занято " + used + " из " + size + ")",
                     "Новые соединения не получат порт: появятся ошибки подключения. Расширьте диапазон портов, включите повторное использование TIME_WAIT.",
                     "net.ipv4.ip_local_port_range", range, "1024 65535"));
+            widenRange = true;
         } else if (narrow) {
             out.add(new Finding(Severity.WARN, "ports", "Узкий диапазон локальных портов (" + size + ")",
                     "Один хост может открыть к одному адресу не больше соединений, чем портов в диапазоне.", "net.ipv4.ip_local_port_range", range, "1024 65535"));
+            widenRange = true;
+        }
+        if (widenRange) {
+            String curReserved = m.sysctl.get("net.ipv4.ip_local_reserved_ports");
+            if (!reservedCovers(curReserved, 6565, 6800)) {
+                String recReserved = (curReserved == null || curReserved.isBlank() || !validReservedPorts(curReserved.strip()))
+                        ? "6565-6800"
+                        : curReserved.strip() + ",6565-6800";
+                out.add(new Finding(Severity.INFO, "ports", "Резервирование портов REST API k6 (6565–6800)",
+                        "При расширении ip_local_port_range от 1024 резервирует порты 6565–6800, чтобы исходящие соединения не заняли порт управления k6.",
+                        "net.ipv4.ip_local_reserved_ports", curReserved, recReserved));
+            }
         }
         String reuse = m.sysctl.get("net.ipv4.tcp_tw_reuse");
         if ((share >= 30 || (m.tcpTimeWait != null && m.tcpTimeWait >= 5000)) && reuse != null && !reuse.equals("1")) {
@@ -336,6 +430,26 @@ public final class TuningAnalyzer {
             return new Finding(sev, area, title, detail, null, null, null);
         }
         return new Finding(sev, area, title, detail, key, current, String.valueOf(recommended));
+    }
+
+    private static boolean reservedCovers(String raw, int reqLo, int reqHi) {
+        if (raw == null || raw.isBlank()) {
+            return false;
+        }
+        for (String item : raw.strip().split(",")) {
+            String s = item.strip();
+            if (s.isEmpty()) continue;
+            int dash = s.indexOf('-');
+            try {
+                int a = dash < 0 ? Integer.parseInt(s) : Integer.parseInt(s.substring(0, dash));
+                int b = dash < 0 ? a : Integer.parseInt(s.substring(dash + 1));
+                if (a <= reqLo && b >= reqHi) {
+                    return true;
+                }
+            } catch (NumberFormatException ignored) {
+            }
+        }
+        return false;
     }
 
     private static long parseLong(String s) {

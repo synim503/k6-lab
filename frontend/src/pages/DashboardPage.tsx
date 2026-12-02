@@ -139,7 +139,7 @@ function RequeueSplitButton({
 }
 
 export function DashboardPage() {
-  const { isAdmin } = useAuth();
+  const { isAdmin, canEdit } = useAuth();
   const navigate = useNavigate();
   const qc = useQueryClient();
   const [attnOpen, setAttnOpen] = useState(false);
@@ -181,18 +181,22 @@ export function DashboardPage() {
           <h1 className="text-xl font-bold text-slate-900">Главная</h1>
         </div>
         <div className="flex flex-wrap items-center gap-2">
-          <Link to="/scripts">
-            <Button variant="primary" size="md">
-              <Play className="h-4 w-4 fill-current" />
-              Запустить скрипт
-            </Button>
-          </Link>
-          <Link to="/scripts/new">
-            <Button variant="outline" size="md" className="border-indigo-300 text-indigo-700 hover:bg-indigo-50">
-              <Plus className="h-4 w-4" />
-              Добавить скрипт
-            </Button>
-          </Link>
+          {canEdit && (
+            <>
+              <Link to="/scripts">
+                <Button variant="primary" size="md">
+                  <Play className="h-4 w-4 fill-current" />
+                  Запустить скрипт
+                </Button>
+              </Link>
+              <Link to="/scripts/new">
+                <Button variant="outline" size="md" className="border-indigo-300 text-indigo-700 hover:bg-indigo-50">
+                  <Plus className="h-4 w-4" />
+                  Добавить скрипт
+                </Button>
+              </Link>
+            </>
+          )}
           {isAdmin && (
             <Link to="/generators?add=1">
               <Button variant="outline" size="md">
@@ -357,14 +361,16 @@ export function DashboardPage() {
               <Card className="py-10 px-4 text-center">
                 <MoonStar className="h-7 w-7 text-slate-300 mx-auto mb-2" />
                 <div className="text-sm text-slate-500">Сейчас ничего не запущено</div>
-                <div className="mt-3">
-                  <Link to="/scripts">
-                    <Button size="sm">
-                      <Play className="h-3.5 w-3.5 fill-current" />
-                      Запустить скрипт
-                    </Button>
-                  </Link>
-                </div>
+                {canEdit && (
+                  <div className="mt-3">
+                    <Link to="/scripts">
+                      <Button size="sm">
+                        <Play className="h-3.5 w-3.5 fill-current" />
+                        Запустить скрипт
+                      </Button>
+                    </Link>
+                  </div>
+                )}
               </Card>
             ) : (
               <>
@@ -521,7 +527,7 @@ export function DashboardPage() {
                               {fmtRunDur(r.startedAt, r.finishedAt)}
                             </td>
                             <td className="px-3.5 py-2.5 text-right whitespace-nowrap">
-                              {r.scriptId != null && (
+                              {canEdit && r.scriptId != null && (
                                 <RequeueSplitButton
                                   runId={r.id}
                                   pending={requeueMut.isPending}
@@ -661,15 +667,17 @@ export function DashboardPage() {
                   <div className="text-xs text-slate-500">установка агентов</div>
                 </Card>
               </Link>
+              {canEdit && (
+                <Link to="/sandbox" className="group block">
+                  <Card className="p-3.5 h-full transition-all group-hover:border-indigo-300 group-hover:shadow-sm">
+                    <Bug className="h-5 w-5 text-indigo-600" />
+                    <div className="font-semibold text-sm text-slate-900 mt-1.5">Отладка</div>
+                    <div className="text-xs text-slate-500">запуск скрипта с логом</div>
+                  </Card>
+                </Link>
+              )}
               {isAdmin && (
                 <>
-                  <Link to="/sandbox" className="group block">
-                    <Card className="p-3.5 h-full transition-all group-hover:border-indigo-300 group-hover:shadow-sm">
-                      <Bug className="h-5 w-5 text-indigo-600" />
-                      <div className="font-semibold text-sm text-slate-900 mt-1.5">Отладка</div>
-                      <div className="text-xs text-slate-500">запуск скрипта с логом</div>
-                    </Card>
-                  </Link>
                   <Link to="/settings" className="group block">
                     <Card className="p-3.5 h-full transition-all group-hover:border-indigo-300 group-hover:shadow-sm">
                       <Settings className="h-5 w-5 text-indigo-600" />

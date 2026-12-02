@@ -176,4 +176,92 @@ public class ReportFormat {
         }
         return out;
     }
+
+    /**
+     * Человекочитаемое описание целевой нагрузки операции для отчётов (HTML / DOCX / Markdown):
+     * показывает RPS для constant-arrival-rate, пиковый/диапазонный RPS для ramping-arrival-rate
+     * и число VU для *-vus / externally-controlled вместо «0.000».
+     */
+    public String opTargetLabel(ru.k6lab.server.run.RunSnapshot.OpInfo op, com.fasterxml.jackson.databind.JsonNode k6Config) {
+        if (op == null) {
+            return "—";
+        }
+        if (k6Config != null && k6Config.path("scenarios").has(op.name())) {
+            com.fasterxml.jackson.databind.JsonNode sc = k6Config.path("scenarios").path(op.name());
+            String ex = sc.path("executor").asText("");
+            double unit = Math.max(1e-9, ru.k6lab.core.k6config.ConfigDuration.seconds(sc.path("timeUnit"), 1));
+            switch (ex) {
+                case "constant-arrival-rate" -> {
+                    double rate = sc.path("rate").asDouble(0) / unit;
+                    if (rate > 0) {
+                        return fmtRate(rate) + " оп/с";
+                    }
+                }
+                case "ramping-arrival-rate" -> {
+                    double peak = sc.path("startRate").asDouble(0) / unit;
+                    double minPos = peak > 0 ? peak : Double.POSITIVE_INFINITY;
+                    com.fasterxml.jackson.databind.JsonNode stages = sc.path("stages");
+                    if (stages.isArray()) {
+                        double prev = sc.path("startRate").asDouble(0);
+                        for (com.fasterxml.jackson.databind.JsonNode st : stages) {
+                            double t = st.path("target").asDouble(0);
+                            double dur = ru.k6lab.core.k6config.ConfigDuration.seconds(st.path("duration"), 0);
+                            double r = t / unit;
+                            if (r > 0) {
+                                peak = Math.max(peak, r);
+                                if (dur >= 10 && Math.abs(t - prev) < 1e-9) {
+                                    minPos = Math.min(minPos, r);
+                                }
+                            }
+                            prev = t;
+                        }
+                    }
+                    if (peak > 0) {
+                        if (Double.isFinite(minPos) && minPos > 0 && peak > minPos + 1e-6) {
+                            return fmtRate(minPos) + "–" + fmtRate(peak) + " оп/с (пик " + fmtRate(peak) + ")";
+                        }
+                        return "до " + fmtRate(peak) + " оп/с";
+                    }
+                }
+                case "constant-vus", "per-vu-iterations", "shared-iterations" -> {
+                    long vus = sc.path("vus").asLong(0);
+                    if (vus > 0) {
+                        return vus + " VU";
+                    }
+                }
+                case "ramping-vus" -> {
+                    long peakVus = sc.path("startVUs").asLong(0);
+                    com.fasterxml.jackson.databind.JsonNode stages = sc.path("stages");
+                    if (stages.isArray()) {
+                        for (com.fasterxml.jackson.databind.JsonNode st : stages) {
+                            peakVus = Math.max(peakVus, st.path("target").asLong(0));
+                        }
+                    }
+                    if (peakVus > 0) {
+                        return "до " + peakVus + " VU";
+                    }
+                }
+                case "externally-controlled" -> {
+                    long maxVus = sc.path("maxVUs").asLong(sc.path("vus").asLong(0));
+                    return maxVus > 0 ? "внешнее упр. (до " + maxVus + " VU)" : "внешнее управление";
+                }
+                default -> {
+                }
+            }
+        }
+        if (op.ratePerSec() > 0) {
+            return fmtRate(op.ratePerSec()) + " оп/с";
+        }
+        return "по сценарию k6";
+    }
+
+    private static String fmtRate(double v) {
+        if (Math.abs(v - Math.rint(v)) < 1e-6) {
+            return String.format(Locale.ROOT, "%.0f", v);
+        }
+        if (v >= 10) {
+            return String.format(Locale.ROOT, "%.1f", v);
+        }
+        return String.format(Locale.ROOT, "%.2f", v);
+    }
 }

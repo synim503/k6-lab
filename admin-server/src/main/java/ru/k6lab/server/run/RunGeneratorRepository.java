@@ -20,8 +20,26 @@ public interface RunGeneratorRepository extends JpaRepository<RunGenerator, Long
 
     Optional<RunGenerator> findByRunIdAndArtifactTokenHash(Long runId, String hash);
 
-    @Query("select rg.k6ApiPort from RunGenerator rg where rg.generatorId = :genId and rg.status not in :done")
+    @Query("select rg.k6ApiPort from RunGenerator rg where rg.generatorId = :genId and rg.slotReleased = false and rg.k6ApiPort is not null")
+    List<Integer> activePortsByGeneratorId(@Param("genId") Long genId);
+
+    @Query("select rg.k6ApiPort from RunGenerator rg where rg.generatorId = :genId and rg.slotReleased = false and rg.status not in :done and rg.k6ApiPort is not null")
     List<Integer> activePortsByGeneratorId(@Param("genId") Long genId, @Param("done") Collection<RunGenerator.Status> done);
+
+    @Modifying
+    @Query("update RunGenerator rg set rg.slotReleased = true where rg.id = :id and rg.slotReleased = false")
+    int markSlotReleased(@Param("id") Long id);
+
+    @Modifying
+    @Query(value = "update run_generator rg set slot_released = true "
+            + "where rg.slot_released = false and (rg.status in ('EXITED', 'FAILED', 'LOST') "
+            + "or exists (select 1 from run r where r.id = rg.run_id and r.status in ('QUEUED', 'FINISHED', 'FAILED', 'ABORTED')))",
+            nativeQuery = true)
+    int releaseOrphanedSlots();
+
+    @Modifying
+    @Query("update RunGenerator rg set rg.artifactConsumedAt = :now where rg.id = :id")
+    int touchArtifactConsumed(@Param("id") Long id, @Param("now") Instant now);
 
     @Modifying
     @Query("update RunGenerator rg set rg.artifactConsumedAt = :now where rg.id = :id and rg.artifactConsumedAt is null")

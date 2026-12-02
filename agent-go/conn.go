@@ -15,6 +15,11 @@ import (
 
 var version = "go-dev" // задаётся при сборке: -ldflags "-X main.version=..."
 
+type queuedCmd struct {
+	typ  string
+	data []byte
+}
+
 // Conn - WebSocket-соединение с сервером. Инициирует агент; при обрыве переподключается с exponential backoff.
 // Работа k6 от состояния связи не зависит.
 type Conn struct {
@@ -24,12 +29,23 @@ type Conn struct {
 	metrics *SystemMetrics
 	backoff *Backoff
 
-	mu     sync.Mutex // защищает ws, запись и порядок seq при Emit/Replay
+	emitMu sync.Mutex // сериализует Emit и HELLO/replay для строгого порядка seq без удержания wsMu на дисковом I/O
+	wsMu   sync.Mutex // узкая блокировка сокета ws (HEARTBEAT/PONG/CMD_ACK не ждут диска журнала)
 	ws     *websocket.Conn
+
 	recMu  sync.Mutex // защищает дедупликацию cmdId
 	recent []string
 	recSet map[string]bool
-	cmdMu  sync.Mutex // гарантирует строгий порядок исполнения команд (PREPARE -> CANCEL_PREPARE, START -> STOP)
+
+	cmdMu      sync.Mutex // гарантирует строгий порядок исполнения команд
+	cmdQMu     sync.Mutex
+	cmdQueue   []queuedCmd
+	cmdClosed  bool
+	cmdWake    chan struct{}
+	cmdStop    chan struct{}
+	cmdDone    chan struct{}
+	workerOnce sync.Once
+	closeOnce  sync.Once
 
 	k6mu      sync.Mutex
 	k6ver     *string
@@ -37,26 +53,109 @@ type Conn struct {
 }
 
 func NewConn(cfg *Config, j *Journal, runs *RunManager, metrics *SystemMetrics) *Conn {
-	return &Conn{cfg: cfg, journal: j, runs: runs, metrics: metrics, backoff: NewBackoff(cfg.ReconnectMin, cfg.ReconnectMax),
-		recSet: map[string]bool{}}
+	if runs != nil && j != nil {
+		runs.SetJournal(j)
+	}
+	return &Conn{
+		cfg:     cfg,
+		journal: j,
+		runs:    runs,
+		metrics: metrics,
+		backoff: NewBackoff(cfg.ReconnectMin, cfg.ReconnectMax),
+		recSet:  map[string]bool{},
+		cmdWake: make(chan struct{}, 1),
+		cmdStop: make(chan struct{}),
+		cmdDone: make(chan struct{}),
+	}
+}
+
+func (c *Conn) startCommandWorker() {
+	go func() {
+		defer close(c.cmdDone)
+		for {
+			c.cmdQMu.Lock()
+			if len(c.cmdQueue) > 0 {
+				item := c.cmdQueue[0]
+				c.cmdQueue[0] = queuedCmd{}
+				c.cmdQueue = c.cmdQueue[1:]
+				if len(c.cmdQueue) == 0 {
+					c.cmdQueue = nil
+				}
+				c.cmdQMu.Unlock()
+				c.handleCommand(item.typ, item.data)
+				continue
+			}
+			closed := c.cmdClosed
+			c.cmdQMu.Unlock()
+			if closed {
+				return
+			}
+			select {
+			case <-c.cmdWake:
+			case <-c.cmdStop:
+			}
+		}
+	}()
+}
+
+func (c *Conn) enqueueCommand(typ string, data []byte) {
+	c.workerOnce.Do(c.startCommandWorker)
+	cp := append([]byte(nil), data...)
+	c.cmdQMu.Lock()
+	if c.cmdClosed {
+		c.cmdQMu.Unlock()
+		return
+	}
+	c.cmdQueue = append(c.cmdQueue, queuedCmd{typ: typ, data: cp})
+	c.cmdQMu.Unlock()
+	select {
+	case c.cmdWake <- struct{}{}:
+	default:
+	}
+}
+
+// Close останавливает фоновый обработчик команд и дожидается завершения текущих команд.
+func (c *Conn) Close() {
+	c.closeOnce.Do(func() {
+		c.cmdQMu.Lock()
+		c.cmdClosed = true
+		c.cmdQMu.Unlock()
+		c.workerOnce.Do(func() {
+			close(c.cmdDone)
+		})
+		close(c.cmdStop)
+		<-c.cmdDone
+	})
 }
 
 // Emit атомарно записывает событие в журнал (назначая следующий seq) и, если соединение готово после HELLO/replay,
-// немедленно отправляет его в том же порядке seq.
+// немедленно отправляет его в том же порядке seq. Дисковый I/O журнала выполняется вне wsMu.
 func (c *Conn) Emit(factory func(seq int64) any) {
-	c.mu.Lock()
-	defer c.mu.Unlock()
+	c.emitMu.Lock()
+	defer c.emitMu.Unlock()
 	raw := c.journal.Append(factory)
-	if raw == nil || c.ws == nil {
+	if raw == nil {
 		return
 	}
-	c.writeLocked(c.ws, raw)
+	c.wsMu.Lock()
+	defer c.wsMu.Unlock()
+	if c.ws == nil {
+		return
+	}
+	_ = c.writeLocked(c.ws, raw)
 }
 
 // Publish - событие уже записано в журнал, здесь только отправка при наличии связи.
 func (c *Conn) Publish(raw []byte) {
 	if raw != nil {
 		c.send(raw)
+	}
+}
+
+// SendTransient отправляет непоследовательное сообщение (HEARTBEAT, PONG, CMD_ACK), не блокируясь на дисковом I/O журнала.
+func (c *Conn) SendTransient(v any) {
+	if b, err := json.Marshal(v); err == nil {
+		c.send(b)
 	}
 }
 
@@ -74,8 +173,8 @@ func (c *Conn) writeLocked(ws *websocket.Conn, raw []byte) error {
 }
 
 func (c *Conn) send(raw []byte) {
-	c.mu.Lock()
-	defer c.mu.Unlock()
+	c.wsMu.Lock()
+	defer c.wsMu.Unlock()
 	if c.ws == nil {
 		return
 	}
@@ -83,18 +182,18 @@ func (c *Conn) send(raw []byte) {
 }
 
 func (c *Conn) sendJSON(v any) {
-	if b, err := json.Marshal(v); err == nil {
-		c.send(b)
-	}
+	c.SendTransient(v)
 }
 
 // Run крутит цикл подключения до отмены контекста.
 func (c *Conn) Run(ctx context.Context) {
+	defer c.Close()
 	if strings.TrimSpace(c.cfg.ServerURL) == "" {
 		logf("agent.server-url не задан - агент не может подключиться")
 		<-ctx.Done()
 		return
 	}
+	c.workerOnce.Do(c.startCommandWorker)
 	logf("Агент %s стартовал, сервер %s", c.cfg.AgentID, c.cfg.ServerURL)
 	for ctx.Err() == nil {
 		c.session(ctx)
@@ -129,11 +228,11 @@ func (c *Conn) session(ctx context.Context) {
 	c.backoff.Reset()
 	logf("Соединение с сервером установлено")
 	defer func() {
-		c.mu.Lock()
+		c.wsMu.Lock()
 		if c.ws == ws {
 			c.ws = nil
 		}
-		c.mu.Unlock()
+		c.wsMu.Unlock()
 		_ = ws.Close()
 	}()
 
@@ -147,7 +246,7 @@ func (c *Conn) session(ctx context.Context) {
 	})
 
 	// Отправляем HELLO и все неподтверждённые события ДО публикации c.ws и запуска heartbeat,
-	// удерживая c.mu: параллельный Emit не вклинится между HELLO и replay и не нарушит порядок seq.
+	// удерживая c.emitMu: параллельный Emit не вклинится между HELLO и replay и не нарушит порядок seq.
 	if err := c.sendHelloAndReplayLocked(ws); err != nil {
 		logf("Ошибка отправки HELLO/replay: %v", err)
 		return
@@ -161,7 +260,7 @@ func (c *Conn) session(ctx context.Context) {
 		for {
 			select {
 			case <-t.C:
-				c.sendJSON(c.metrics.Snapshot(c.k6Version(), version, c.runs.ActiveRunIDs()))
+				c.SendTransient(c.metrics.Snapshot(c.k6Version(), version, c.runs.ActiveRunIDs()))
 			case <-stop:
 				return
 			case <-ctx.Done():
@@ -190,19 +289,32 @@ func (c *Conn) session(ctx context.Context) {
 }
 
 func (c *Conn) sendHelloAndReplayLocked(ws *websocket.Conn) error {
-	// k6Version() может запускать подпроцесс — вызываем ДО блокировки c.mu, а seq/runs снимаем строго под c.mu
+	// k6Version() может запускать подпроцесс — вызываем ДО блокировки emitMu, а seq/runs снимаем строго под emitMu
 	k6Ver := c.k6Version()
-	c.mu.Lock()
-	defer c.mu.Unlock()
-	helloBytes, err := json.Marshal(Hello{Type: "HELLO", ProtocolVersion: protocolVersion, AgentVersion: version, K6Version: k6Ver,
-		AgentTime: time.Now().UnixMilli(), LastAckedSeq: c.journal.AckedSeq(), LastSeq: c.journal.LastSeq(), Runs: c.runs.AgentRuns()})
+	c.emitMu.Lock()
+	defer c.emitMu.Unlock()
+	ackedSeq := c.journal.AckedSeq()
+	lastSeq := c.journal.LastSeq()
+	unacked := c.journal.Unacked()
+	helloBytes, err := json.Marshal(Hello{
+		Type:            "HELLO",
+		ProtocolVersion: protocolVersion,
+		AgentVersion:    version,
+		K6Version:       k6Ver,
+		AgentTime:       time.Now().UnixMilli(),
+		LastAckedSeq:    ackedSeq,
+		LastSeq:         lastSeq,
+		Runs:            c.runs.AgentRuns(),
+	})
 	if err != nil {
 		return err
 	}
+	c.wsMu.Lock()
+	defer c.wsMu.Unlock()
 	if err := c.writeLocked(ws, helloBytes); err != nil {
 		return err
 	}
-	for _, e := range c.journal.Unacked() {
+	for _, e := range unacked {
 		if err := c.writeLocked(ws, e); err != nil {
 			return err
 		}
@@ -219,7 +331,7 @@ func (c *Conn) onMessage(data []byte, receivedAt int64) bool {
 		return false
 	}
 	switch typ {
-	case "REGISTERED":
+	case "REGISTERED", "SERVER_TOKEN":
 		var r Registered
 		_ = json.Unmarshal(data, &r)
 		if err := c.cfg.SavePermanent(r.PermanentToken); err != nil {
@@ -228,12 +340,12 @@ func (c *Conn) onMessage(data []byte, receivedAt int64) bool {
 		}
 		logf("Агент зарегистрирован на сервере, переподключаемся с постоянным токеном")
 		// Переподключение доказывает серверу, что постоянный токен сохранён и работает; только после этого сервер гасит одноразовый.
-		c.mu.Lock()
+		c.wsMu.Lock()
 		if c.ws != nil {
 			_ = c.ws.WriteControl(websocket.CloseMessage, websocket.FormatCloseMessage(websocket.CloseNormalClosure, "re-authenticate"),
 				time.Now().Add(2*time.Second))
 		}
-		c.mu.Unlock()
+		c.wsMu.Unlock()
 		return true
 	case "ACK":
 		var a Ack
@@ -242,11 +354,11 @@ func (c *Conn) onMessage(data []byte, receivedAt int64) bool {
 	case "PING":
 		var p Ping
 		_ = json.Unmarshal(data, &p)
-		c.sendJSON(Pong{Type: "PONG", PingID: p.PingID, T1: p.T1, T2: receivedAt, T3: time.Now().UnixMilli()})
-	case "PREPARE", "START", "STOP", "ABORT", "PAUSE", "RESUME", "SCALE_VUS", "CANCEL_PREPARE":
-		// Выполняем команды строго последовательно в порядке поступления (в отдельном потоке с общим cmdMu,
-		// чтобы тяжёлые операции не блокировали чтение PING/ACK, но PREPARE/CANCEL_PREPARE и START/STOP не обгоняли друг друга)
-		c.handleCommand(typ, data)
+		c.SendTransient(Pong{Type: "PONG", PingID: p.PingID, T1: p.T1, T2: receivedAt, T3: time.Now().UnixMilli()})
+	case "PREPARE", "CANCEL_PREPARE", "START", "STOP", "ABORT", "PAUSE", "RESUME", "SCALE_VUS", "STOP_ALL", "CLEANUP", "CONTROL":
+		// Отправляем в упорядоченную очередь одного воркера: readLoop никогда не блокируется на тяжёлых командах
+		// (PING/PONG и ACK обрабатываются мгновенно), а PREPARE->CANCEL_PREPARE и START->STOP не обгоняют друг друга.
+		c.enqueueCommand(typ, data)
 	default:
 		debugf("Игнорируем сообщение %s", typ)
 	}
@@ -263,29 +375,31 @@ func (c *Conn) handleCommand(typ string, data []byte) {
 		logf("Некорректный JSON команды %s: %v", typ, err)
 		return
 	}
-	if strings.TrimSpace(base.CmdID) != "" {
+	cmdID := strings.TrimSpace(base.CmdID)
+	if cmdID != "" {
 		c.recMu.Lock()
-		if c.recSet[base.CmdID] {
+		if c.recSet[cmdID] {
 			c.recMu.Unlock()
-			c.sendJSON(ackOK(base.CmdID)) // повторная доставка уже успешно выполненной команды
+			c.SendTransient(ackOK(cmdID)) // повторная доставка уже успешно выполненной команды
 			return
 		}
 		c.recMu.Unlock()
 	}
 	ack := c.runs.HandleCommand(typ, data)
-	if ack.Ok && strings.TrimSpace(base.CmdID) != "" {
+	if ack.Ok && cmdID != "" {
 		c.recMu.Lock()
-		if !c.recSet[base.CmdID] {
-			c.recSet[base.CmdID] = true
-			c.recent = append(c.recent, base.CmdID)
+		if !c.recSet[cmdID] {
+			c.recSet[cmdID] = true
+			c.recent = append(c.recent, cmdID)
 			for len(c.recent) > 1000 {
 				delete(c.recSet, c.recent[0])
+				c.recent[0] = ""
 				c.recent = c.recent[1:]
 			}
 		}
 		c.recMu.Unlock()
 	}
-	c.sendJSON(ack)
+	c.SendTransient(ack)
 }
 
 var k6VersionRe = regexp.MustCompile(`k6(?:\.exe)?\s+v?(\S+)`)

@@ -1,15 +1,20 @@
-import React, { useCallback, useEffect, useRef, useState } from 'react';
+import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { useNavigate, useParams, useSearchParams } from 'react-router-dom';
-import { useQuery, useQueryClient } from '@tanstack/react-query';
+import { keepPreviousData, useQuery, useQueryClient } from '@tanstack/react-query';
 import { apiFetch, getCsrf } from '@/lib/api';
 import { Badge, Button, Spinner } from '@/components/ui/primitives';
 import { MonacoEditor } from '@/components/ui/MonacoEditor';
+import { useUnsavedChangesGuard } from '@/hooks/useUnsavedChangesGuard';
 import { ScriptHead } from './ScriptHead';
 import { AlertTriangle, ArrowLeft, Check, Loader2 } from 'lucide-react';
 import { toast } from 'sonner';
 
+const EDITABLE_DATA_EXT = /\.(csv|json|txt|tsv|xml|ya?ml)$/i;
+
 function langForPath(p: string) {
   if (/\.json$/i.test(p)) return 'json';
+  if (/\.xml$/i.test(p)) return 'xml';
+  if (/\.ya?ml$/i.test(p)) return 'yaml';
   if (/\.(js|mjs|cjs|ts)$/i.test(p)) return 'javascript';
   return 'plaintext';
 }
@@ -28,11 +33,17 @@ export function ScriptEditorPage() {
   const { data: verData, isLoading: verLoading } = useQuery({
     queryKey: ['script-version', id, vid],
     queryFn: () => apiFetch(`/api/v1/scripts/${id}/versions/${vid}`),
+    placeholderData: keepPreviousData,
   });
 
-  const scriptFiles: any[] =
-    verData?.version?.files?.filter((f: any) => f.kind === 'SCRIPT') || [];
-  const activeFile = searchParams.get('file') || verData?.version?.entrypoint || scriptFiles[0]?.path || '';
+  const editableFiles = useMemo<any[]>(() => {
+    const raw = verData?.version?.files || [];
+    return raw.filter(
+      (f: any) => f.kind === 'SCRIPT' || (f.kind === 'DATA' && EDITABLE_DATA_EXT.test(String(f.path || '')))
+    );
+  }, [verData?.version?.files]);
+
+  const activeFile = searchParams.get('file') || verData?.version?.entrypoint || editableFiles[0]?.path || '';
 
   const [code, setCode] = useState('');
   const [fileLoading, setFileLoading] = useState(true);
@@ -42,11 +53,15 @@ export function ScriptEditorPage() {
   const [warnMsg, setWarnMsg] = useState<string | null>(null);
   const [errMsg, setErrMsg] = useState<string | null>(null);
 
+  const isDirty = status === 'pending' || status === 'saving';
+  useUnsavedChangesGuard(isDirty);
+
   const savedTextRef = useRef('');
   const latestTextRef = useRef('');
   const activeFileRef = useRef(activeFile);
   const savingRef = useRef(false);
   const queuedRef = useRef(false);
+  const unmountedRef = useRef(false);
   const timerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
 
   activeFileRef.current = activeFile;
@@ -73,8 +88,10 @@ export function ScriptEditorPage() {
 
     savingRef.current = true;
     queuedRef.current = false;
-    setStatus('saving');
-    setErrMsg(null);
+    if (!unmountedRef.current) {
+      setStatus('saving');
+      setErrMsg(null);
+    }
 
     const inPlace = sessionVidRef.current !== null && curVidRef.current === sessionVidRef.current;
     try {
@@ -86,46 +103,55 @@ export function ScriptEditorPage() {
       if (nextVid !== curVidRef.current) {
         sessionVidRef.current = nextVid;
         curVidRef.current = nextVid;
-        setCurVid(nextVid);
-        if (res.versionNumber != null) setVerNumber(res.versionNumber);
-        window.history.replaceState(
-          null,
-          '',
-          `/app/scripts/${id}/versions/${nextVid}/edit${path ? `?file=${encodeURIComponent(path)}` : ''}`
-        );
+        if (!unmountedRef.current) {
+          setCurVid(nextVid);
+          if (res.versionNumber != null) setVerNumber(res.versionNumber);
+          navigate(
+            `/scripts/${id}/versions/${nextVid}/edit${path ? `?file=${encodeURIComponent(path)}` : ''}`,
+            { replace: true }
+          );
+        }
       } else if (sessionVidRef.current === null) {
         sessionVidRef.current = nextVid;
       }
 
-      if (res.valid === false && res.invalidReason) {
-        setWarnMsg(res.invalidReason);
-      } else {
-        setWarnMsg(null);
+      if (!unmountedRef.current) {
+        if (res.valid === false && res.invalidReason) {
+          setWarnMsg(res.invalidReason);
+        } else {
+          setWarnMsg(null);
+        }
       }
 
       if (activeFileRef.current === path) {
         savedTextRef.current = text;
       }
-      if (latestTextRef.current === savedTextRef.current) {
+      if (!unmountedRef.current && latestTextRef.current === savedTextRef.current) {
         setSavedTime(
           new Date().toLocaleTimeString('ru-RU', { hour: '2-digit', minute: '2-digit', second: '2-digit' })
         );
         setStatus('saved');
       }
       qc.invalidateQueries({ queryKey: ['script', id] });
+      qc.invalidateQueries({ queryKey: ['script-load', id] });
     } catch (err: any) {
-      setStatus('error');
-      setErrMsg(err?.message || 'Ошибка автосохранения');
+      if (!unmountedRef.current) {
+        setStatus('error');
+        setErrMsg(err?.message || 'Ошибка автосохранения');
+      }
     } finally {
       savingRef.current = false;
-      if (queuedRef.current || latestTextRef.current !== savedTextRef.current) {
+      if (!unmountedRef.current && (queuedRef.current || latestTextRef.current !== savedTextRef.current)) {
         queuedRef.current = false;
         timerRef.current = setTimeout(() => {
-          flushSave();
+          void flushSave();
         }, 300);
       }
     }
-  }, [id, qc]);
+  }, [id, navigate, qc]);
+
+  const flushSaveRef = useRef(flushSave);
+  flushSaveRef.current = flushSave;
 
   // Загрузка содержимого выбранного файла
   useEffect(() => {
@@ -152,8 +178,9 @@ export function ScriptEditorPage() {
     };
   }, [id, activeFile]);
 
-  // Keepalive flush при закрытии/скрытии вкладки
+  // Keepalive flush при закрытии вкладки И мгновенный flush при уходе на другую вкладку SPA (<ScriptHead>)
   useEffect(() => {
+    unmountedRef.current = false;
     const sendKeepalive = () => {
       const path = activeFileRef.current;
       const text = latestTextRef.current;
@@ -179,9 +206,16 @@ export function ScriptEditorPage() {
     document.addEventListener('visibilitychange', onVis);
     window.addEventListener('pagehide', sendKeepalive);
     return () => {
+      unmountedRef.current = true;
       document.removeEventListener('visibilitychange', onVis);
       window.removeEventListener('pagehide', sendKeepalive);
-      if (timerRef.current) clearTimeout(timerRef.current);
+      if (timerRef.current) {
+        clearTimeout(timerRef.current);
+        timerRef.current = null;
+      }
+      if (latestTextRef.current !== savedTextRef.current) {
+        void flushSaveRef.current();
+      }
     };
   }, [id]);
 
@@ -195,14 +229,14 @@ export function ScriptEditorPage() {
     }
     if (!savingRef.current) setStatus('pending');
     timerRef.current = setTimeout(() => {
-      flushSave();
+      void flushSave();
     }, 700);
   };
 
   const handleSwitchFile = async (nextPath: string) => {
     if (nextPath === activeFile) return;
     await flushSave();
-    setSearchParams({ file: nextPath });
+    setSearchParams({ file: nextPath }, { replace: true });
   };
 
   const handleBackToVersion = async () => {
@@ -210,7 +244,10 @@ export function ScriptEditorPage() {
     navigate(`/scripts/${id}/versions/${curVidRef.current}`);
   };
 
-  if (verLoading || !verData) return <Spinner label="Загрузка редактора…" />;
+  if (verLoading && !verData) return <Spinner label="Загрузка редактора…" />;
+  if (!verData) return <Spinner label="Загрузка редактора…" />;
+
+  const hasDataFiles = editableFiles.some((f) => f.kind === 'DATA');
 
   return (
     <div className="space-y-3">
@@ -218,8 +255,8 @@ export function ScriptEditorPage() {
 
       <div className="flex flex-wrap items-center justify-between gap-3">
         <div className="flex items-center gap-2.5 flex-wrap">
-          <h2 className="text-base font-bold text-slate-900">
-            Редактор: <code className="text-indigo-600">{activeFile}</code>
+          <h2 className="text-base font-bold text-slate-900 dark:text-slate-100">
+            Редактор: <code className="text-indigo-600 dark:text-indigo-400">{activeFile}</code>
           </h2>
           <span className="text-xs text-slate-400">версия {verNumber ?? verData.version.number}</span>
 
@@ -250,23 +287,37 @@ export function ScriptEditorPage() {
         </Button>
       </div>
 
-      {scriptFiles.length > 1 && (
+      {(editableFiles.length > 1 || hasDataFiles) && (
         <div className="flex items-center gap-1.5 flex-wrap text-xs">
           <span className="text-slate-400 mr-1">Файлы:</span>
-          {scriptFiles.map((f) => (
-            <button
-              key={f.path}
-              type="button"
-              onClick={() => handleSwitchFile(f.path)}
-              className={`rounded-lg px-2.5 py-1 font-mono transition-colors cursor-pointer ${
-                f.path === activeFile
-                  ? 'bg-indigo-600 text-white font-semibold'
-                  : 'bg-white border border-slate-200 text-slate-700 hover:bg-slate-100'
-              }`}
-            >
-              {f.path}
-            </button>
-          ))}
+          {editableFiles.map((f) => {
+            const isSelected = f.path === activeFile;
+            return (
+              <button
+                key={f.path}
+                type="button"
+                onClick={() => handleSwitchFile(f.path)}
+                className={`inline-flex items-center gap-1.5 rounded-lg px-2.5 py-1 font-mono transition-colors cursor-pointer ${
+                  isSelected
+                    ? 'bg-indigo-600 text-white font-semibold'
+                    : 'bg-white dark:bg-[#192132] border border-slate-200 dark:border-[#2c3955] text-slate-700 dark:text-slate-200 hover:bg-slate-100 dark:hover:bg-slate-800'
+                }`}
+              >
+                <span>{f.path}</span>
+                {f.kind === 'DATA' && (
+                  <span
+                    className={`rounded px-1 py-0 font-sans text-[10px] font-semibold ${
+                      isSelected
+                        ? 'bg-white/20 text-white'
+                        : 'bg-slate-100 dark:bg-slate-800 text-slate-600 dark:text-slate-300'
+                    }`}
+                  >
+                    DATA
+                  </span>
+                )}
+              </button>
+            );
+          })}
         </div>
       )}
 
@@ -285,12 +336,12 @@ export function ScriptEditorPage() {
           onChange={handleCodeChange}
           language={langForPath(activeFile)}
           height="68vh"
-          onSaveShortcut={() => flushSave()}
+          onSaveShortcut={() => void flushSave()}
         />
       )}
 
       <div className="text-xs text-slate-400">
-        Все правки сохраняются автоматически без кнопки «Сохранить». Сценарии, пороги и теги из <code>options</code> вырезаются при сохранении — нагрузка задаётся в разделе «Нагрузка и профили».
+        Все правки сохраняются автоматически без кнопки «Сохранить» (в том числе при переключении вкладок). Сценарии, пороги и теги из <code>options</code> вырезаются при сохранении — нагрузка задаётся в разделе «Нагрузка и профили».
       </div>
     </div>
   );

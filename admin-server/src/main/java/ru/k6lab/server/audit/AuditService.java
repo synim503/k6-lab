@@ -26,7 +26,7 @@ public class AuditService {
         this.repo = repo;
     }
 
-    @Transactional(propagation = Propagation.REQUIRES_NEW)
+    @Transactional(propagation = Propagation.REQUIRED)
     public void record(String action, String entityType, Object entityId, Map<String, Object> details) {
         try {
             AuditLog a = new AuditLog();

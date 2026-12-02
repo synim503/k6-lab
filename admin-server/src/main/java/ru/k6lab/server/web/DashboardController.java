@@ -41,7 +41,7 @@ public class DashboardController {
 
     @GetMapping("/")
     public String dashboard(Model model, jakarta.servlet.http.HttpServletRequest req) {
-        if ("document".equalsIgnoreCase(req.getHeader("Sec-Fetch-Dest")) && req.getParameter("classic") == null) {
+        if (req.getParameter("classic") == null) {
             return "redirect:/app/";
         }
         List<GeneratorView> all = views.all();
@@ -120,10 +120,8 @@ public class DashboardController {
 
     @GetMapping("/login")
     public String login(jakarta.servlet.http.HttpServletRequest req) {
-        if ("document".equalsIgnoreCase(req.getHeader("Sec-Fetch-Dest"))
-                && req.getParameter("classic") == null
-                && req.getParameter("error") == null) {
-            return "redirect:/app/";
+        if (req.getParameter("classic") == null) {
+            return "redirect:/app/login";
         }
         return "login";
     }

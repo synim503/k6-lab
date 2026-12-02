@@ -192,6 +192,7 @@ public class DashboardApiController {
         m.put("scriptName", r.getScriptName());
         m.put("scriptVersionId", r.getScriptVersionId());
         m.put("status", r.getStatus().name());
+        m.put("baseline", r.isBaseline());
         m.put("degraded", r.isDegraded());
         m.put("thresholdsFailed", r.isThresholdsFailed());
         m.put("conclusion", r.getConclusion());

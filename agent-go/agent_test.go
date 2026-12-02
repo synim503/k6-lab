@@ -20,7 +20,9 @@ func TestJournalSurvivesRestartAndAcks(t *testing.T) {
 		t.Fatalf("seq=%d unacked=%d", j.LastSeq(), len(j.Unacked()))
 	}
 	j.Ack(2)
+	_ = j.Close()
 	j2, _ := NewJournal(dir, 1<<20) // рестарт агента
+	defer j2.Close()
 	if j2.LastSeq() != 3 || j2.AckedSeq() != 2 {
 		t.Fatalf("после рестарта seq=%d acked=%d", j2.LastSeq(), j2.AckedSeq())
 	}
@@ -40,6 +42,7 @@ func TestJournalSurvivesRestartAndAcks(t *testing.T) {
 
 func TestJournalEvictsLogsBeforeOtherEvents(t *testing.T) {
 	j, _ := NewJournal(t.TempDir(), 600)
+	defer j.Close()
 	j.Append(func(seq int64) any { return Exit{Type: "EXIT", Seq: seq, RunID: "r", Code: 0} })
 	for i := 0; i < 10; i++ {
 		j.Append(func(seq int64) any {

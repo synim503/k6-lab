@@ -10,6 +10,8 @@ public interface DistributionRepository extends JpaRepository<DistributionArtifa
 
     List<DistributionArtifact> findAllByOrderByKindAscCreatedAtDesc();
 
+    List<DistributionArtifact> findByIsDefaultTrue();
+
     List<DistributionArtifact> findByKindOrderByCreatedAtDesc(DistributionArtifact.Kind kind);
 
     @Query("select a from DistributionArtifact a where a.kind = :kind and a.isDefault = true "

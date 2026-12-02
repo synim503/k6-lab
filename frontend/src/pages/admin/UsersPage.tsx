@@ -6,6 +6,7 @@ import { apiFetch } from '@/lib/api';
 import { fmtDateTime } from '@/lib/utils';
 import { useAuth } from '@/context/AuthContext';
 import { useConfirm } from '@/components/ui/ConfirmContext';
+import type { UserRole } from '@/types/domain';
 import {
   Badge,
   Button,
@@ -21,7 +22,7 @@ import {
 interface UserDto {
   id: number;
   username: string;
-  role: 'ADMIN' | 'USER';
+  role: UserRole;
   enabled: boolean;
   createdAt?: string | null;
 }
@@ -34,7 +35,7 @@ export function UsersPage() {
   const [createOpen, setCreateOpen] = useState(false);
   const [newUsername, setNewUsername] = useState('');
   const [newPassword, setNewPassword] = useState('');
-  const [newRole, setNewRole] = useState<'ADMIN' | 'USER'>('USER');
+  const [newRole, setNewRole] = useState<UserRole>('USER');
 
   const [pwdUser, setPwdUser] = useState<UserDto | null>(null);
   const [nextPassword, setNextPassword] = useState('');
@@ -61,7 +62,7 @@ export function UsersPage() {
   });
 
   const updateMut = useMutation({
-    mutationFn: ({ id, role, enabled }: { id: number; role: 'ADMIN' | 'USER'; enabled: boolean }) =>
+    mutationFn: ({ id, role, enabled }: { id: number; role: UserRole; enabled: boolean }) =>
       apiFetch(`/api/v1/users/${id}`, {
         method: 'POST',
         body: { role, enabled },
@@ -104,9 +105,9 @@ export function UsersPage() {
     <div className="space-y-5">
       <div className="flex flex-wrap items-center justify-between gap-3">
         <div>
-          <h1 className="text-xl font-bold text-slate-900">Пользователи и роли</h1>
-          <p className="text-xs text-slate-500 mt-0.5">
-            Управление учётными записями инженеров (`USER`) и администраторов (`ADMIN`)
+          <h1 className="text-xl font-bold text-slate-900 dark:text-slate-100">Пользователи и роли</h1>
+          <p className="text-xs text-slate-500 dark:text-slate-400 mt-0.5">
+            Управление учётными записями наблюдателей (`VIEWER`), инженеров НТ (`USER`) и администраторов (`ADMIN`)
           </p>
         </div>
         <Button size="sm" onClick={() => setCreateOpen(true)}>
@@ -121,7 +122,7 @@ export function UsersPage() {
         ) : (
           <div className="overflow-x-auto">
             <table className="w-full text-sm">
-              <thead className="bg-slate-50 border-b border-slate-200 text-xs text-slate-500">
+              <thead className="bg-slate-50 dark:bg-[#192132] border-b border-slate-200 dark:border-[#2c3955] text-xs text-slate-500">
                 <tr>
                   <th className="px-4 py-2.5 text-left font-medium">Логин</th>
                   <th className="px-3 py-2.5 text-left font-medium">Роль</th>
@@ -130,30 +131,35 @@ export function UsersPage() {
                   <th className="px-4 py-2.5 text-right font-medium">Действия</th>
                 </tr>
               </thead>
-              <tbody className="divide-y divide-slate-100">
+              <tbody className="divide-y divide-slate-100 dark:divide-slate-800/70">
                 {items.map((u) => {
                   const isSelf = u.username === currentUser;
                   return (
-                    <tr key={u.id} className="hover:bg-slate-50/70">
-                      <td className="px-4 py-3 font-semibold text-slate-900">
+                    <tr key={u.id} className="hover:bg-slate-50/70 dark:hover:bg-slate-800/40">
+                      <td className="px-4 py-3 font-semibold text-slate-900 dark:text-slate-100">
                         {u.username}{' '}
-                        {isSelf && <Badge variant="info" className="ml-1">Вы</Badge>}
+                        {isSelf && (
+                          <Badge variant="info" className="ml-1">
+                            Вы
+                          </Badge>
+                        )}
                       </td>
-                      <td className="px-3 py-3 w-40">
+                      <td className="px-3 py-3 w-52">
                         <Select
                           value={u.role}
                           disabled={isSelf || updateMut.isPending}
                           onChange={(e) =>
                             updateMut.mutate({
                               id: u.id,
-                              role: e.target.value as 'ADMIN' | 'USER',
+                              role: e.target.value as UserRole,
                               enabled: u.enabled,
                             })
                           }
                           className="h-8 text-xs"
                         >
-                          <option value="ADMIN">ADMIN</option>
-                          <option value="USER">USER</option>
+                          <option value="ADMIN">ADMIN (Администратор)</option>
+                          <option value="USER">USER (Инженер НТ)</option>
+                          <option value="VIEWER">VIEWER (Наблюдатель)</option>
                         </Select>
                       </td>
                       <td className="px-3 py-3">
@@ -225,18 +231,25 @@ export function UsersPage() {
       >
         <div className="space-y-3">
           <div>
-            <label className="block text-xs font-medium text-slate-700 mb-1">Логин *</label>
+            <label className="block text-xs font-medium text-slate-700 dark:text-slate-300 mb-1">Логин *</label>
             <Input value={newUsername} onChange={(e) => setNewUsername(e.target.value)} placeholder="engineer1" />
           </div>
           <div>
-            <label className="block text-xs font-medium text-slate-700 mb-1">Пароль *</label>
+            <label className="block text-xs font-medium text-slate-700 dark:text-slate-300 mb-1">Пароль *</label>
             <Input type="password" value={newPassword} onChange={(e) => setNewPassword(e.target.value)} />
           </div>
           <div>
-            <label className="block text-xs font-medium text-slate-700 mb-1">Роль</label>
-            <Select value={newRole} onChange={(e) => setNewRole(e.target.value as 'ADMIN' | 'USER')}>
-              <option value="USER">USER (скрипты, тесты, расписание, отчёты)</option>
-              <option value="ADMIN">ADMIN (полный доступ к инфраструктуре и настройкам)</option>
+            <label className="block text-xs font-medium text-slate-700 dark:text-slate-300 mb-1">Роль</label>
+            <Select value={newRole} onChange={(e) => setNewRole(e.target.value as UserRole)}>
+              <option value="USER">
+                USER — Инженер НТ — скрипты, профили, песочница, запуски, расписание
+              </option>
+              <option value="VIEWER">
+                VIEWER — Наблюдатель — только просмотр запусков, графиков и отчётов
+              </option>
+              <option value="ADMIN">
+                ADMIN — Администратор — полный доступ к инфраструктуре и настройкам
+              </option>
             </Select>
           </div>
         </div>
@@ -264,7 +277,7 @@ export function UsersPage() {
         }
       >
         <div>
-          <label className="block text-xs font-medium text-slate-700 mb-1">Новый пароль *</label>
+          <label className="block text-xs font-medium text-slate-700 dark:text-slate-300 mb-1">Новый пароль *</label>
           <Input
             type="password"
             value={nextPassword}

@@ -2,14 +2,16 @@ import React, { useState } from 'react';
 import { Link, useNavigate } from 'react-router-dom';
 import { useQuery, useQueryClient } from '@tanstack/react-query';
 import { apiFetch, apiUpload } from '@/lib/api';
-import { Button, Card, CardBody, CardHeader, Input, Modal, Select, Textarea } from '@/components/ui/primitives';
+import { Button, Card, CardBody, CardHeader, Input, Select, Textarea } from '@/components/ui/primitives';
+import { HostKeyConfirmModal } from '@/components/shared/HostKeyConfirmModal';
 import { useAuth } from '@/context/AuthContext';
 import { fmtBytes } from '@/lib/utils';
-import { ArrowLeft, Bug, FileUp, GitBranch, RefreshCw, ShieldAlert, Upload } from 'lucide-react';
+import type { HostKeyPromptState } from '@/types/domain';
+import { ArrowLeft, Bug, FileUp, GitBranch, RefreshCw, Upload } from 'lucide-react';
 import { toast } from 'sonner';
 
 export function ScriptNewPage() {
-  const { isAdmin } = useAuth();
+  const { canEdit } = useAuth();
   const navigate = useNavigate();
   const qc = useQueryClient();
   const [mode, setMode] = useState<'upload' | 'git'>('upload');
@@ -29,8 +31,7 @@ export function ScriptNewPage() {
   const [gitEntrypoint, setGitEntrypoint] = useState('main.js');
   const [refs, setRefs] = useState<any[]>([]);
   const [loadingRefs, setLoadingRefs] = useState(false);
-  const [hostKeyPrompt, setHostKeyPrompt] = useState<any | null>(null);
-  const [confirmingKey, setConfirmingKey] = useState(false);
+  const [hostKeyPrompt, setHostKeyPrompt] = useState<HostKeyPromptState | null>(null);
 
   const { data: reposData } = useQuery({
     queryKey: ['git-repos'],
@@ -140,7 +141,7 @@ export function ScriptNewPage() {
       </div>
 
       {/* Быстрый переход в песочницу для написания с нуля */}
-      {isAdmin && (
+      {canEdit && (
         <Card className="p-3.5 bg-indigo-50/50 border-indigo-200/80 flex flex-wrap items-center justify-between gap-3">
           <div className="flex items-center gap-2.5 text-xs text-slate-700">
             <Bug className="h-4 w-4 text-indigo-600 shrink-0" />
@@ -363,75 +364,19 @@ export function ScriptNewPage() {
         </Card>
       )}
 
-      <Modal
-        open={!!hostKeyPrompt}
+      <HostKeyConfirmModal
+        prompt={hostKeyPrompt}
         onClose={() => setHostKeyPrompt(null)}
-        title={
-          <span className="flex items-center gap-2">
-            <ShieldAlert className="h-4 w-4 text-amber-500" />
-            {hostKeyPrompt?.mismatch ? 'Ключ SSH-хоста изменился' : 'Подтвердите SSH-ключ Git-сервера'}
-          </span>
-        }
-        footer={
-          <>
-            <Button variant="outline" size="sm" onClick={() => setHostKeyPrompt(null)}>
-              Отмена
-            </Button>
-            {isAdmin && (
-              <Button
-                size="sm"
-                variant={hostKeyPrompt?.mismatch ? 'danger' : 'primary'}
-                loading={confirmingKey}
-                onClick={async () => {
-                  setConfirmingKey(true);
-                  try {
-                    const res = await apiFetch('/api/v1/git-repos/confirm-host-key', {
-                      method: 'POST',
-                      body: { ...hostKeyPrompt, replace: !!hostKeyPrompt.mismatch },
-                    });
-                    if (res.refs) setRefs(res.refs);
-                    setHostKeyPrompt(null);
-                    if (res.refreshError) {
-                      toast.warning(`Ключ подтверждён, но не удалось загрузить ветки: ${res.refreshError}`);
-                    } else {
-                      toast.success('Ключ хоста подтверждён — можно нажимать «Импортировать»');
-                    }
-                  } catch (err: any) {
-                    if (err?.data?.hostKeyRequired) setHostKeyPrompt(err.data);
-                    else toast.error(err.message);
-                  } finally {
-                    setConfirmingKey(false);
-                  }
-                }}
-              >
-                {hostKeyPrompt?.mismatch ? 'Заменить ключ и доверять' : 'Доверять ключу'}
-              </Button>
-            )}
-          </>
-        }
-      >
-        {hostKeyPrompt && (
-          <div className="space-y-2 text-xs text-slate-700">
-            <div>
-              Хост: <code className="font-semibold">{hostKeyPrompt.host}:{hostKeyPrompt.port}</code>{' '}
-              {hostKeyPrompt.keyType && `(${hostKeyPrompt.keyType})`}
-            </div>
-            {hostKeyPrompt.mismatch && hostKeyPrompt.expectedFingerprint && (
-              <div className="rounded-lg border border-amber-200 bg-amber-50 p-2 text-amber-900">
-                Прежний SHA-256: <code className="break-all">{hostKeyPrompt.expectedFingerprint}</code>
-              </div>
-            )}
-            <div>
-              Отпечаток SHA-256: <code className="break-all bg-slate-100 px-1.5 py-0.5 rounded">{hostKeyPrompt.fingerprint}</code>
-            </div>
-            {!isAdmin && (
-              <div className="rounded-lg border border-amber-200 bg-amber-50 p-2 text-amber-900">
-                Подтвердить SSH-ключ нового Git-хоста может администратор в разделе «Git-репозитории».
-              </div>
-            )}
-          </div>
-        )}
-      </Modal>
+        onUpdatePrompt={setHostKeyPrompt}
+        onConfirmed={(res) => {
+          if (res.refs) setRefs(res.refs);
+          if (res.refreshError) {
+            toast.warning(`Ключ подтверждён, но не удалось загрузить ветки: ${res.refreshError}`);
+          } else {
+            toast.success('Ключ хоста подтверждён — можно нажимать «Импортировать»');
+          }
+        }}
+      />
     </div>
   );
 }

@@ -51,6 +51,7 @@ public class K6Tool {
     private volatile String cachedVersion;
     private volatile Path cachedVersionPath;
     private static final int MAX_OUTPUT_BYTES = 4 * 1024 * 1024;
+    private static final java.util.concurrent.Semaphore INSPECT_SEMAPHORE = new java.util.concurrent.Semaphore(4);
     private static final java.util.concurrent.ExecutorService STREAM_READER = java.util.concurrent.Executors.newCachedThreadPool(r -> {
         Thread t = new Thread(r, "k6tool-io");
         t.setDaemon(true);
@@ -190,7 +191,12 @@ public class K6Tool {
             return new Inspect(ScriptVersion.InspectStatus.UNAVAILABLE, null,
                     "k6 не найден на сервере админки: загрузите k6 для архитектуры сервера в «Дистрибутивы» или задайте K6LAB_K6_PATH");
         }
+        boolean acquired = false;
         try {
+            acquired = INSPECT_SEMAPHORE.tryAcquire(60, TimeUnit.SECONDS);
+            if (!acquired) {
+                return new Inspect(ScriptVersion.InspectStatus.FAILED, null, "Очередь k6 inspect перегружена (таймаут ожидания слота 60 с)");
+            }
             Result r = exec(List.of(k6.get().toString(), "inspect", entrypoint), dir, Duration.ofSeconds(60));
             if (!r.ok()) {
                 String err = r.timedOut() ? "k6 inspect не завершился за 60 с" : tail(r.stderr().isBlank() ? r.stdout() : r.stderr());
@@ -204,8 +210,15 @@ public class K6Tool {
             Map<String, Object> options = MAPPER.readValue(r.stdout(), new TypeReference<>() {
             });
             return new Inspect(ScriptVersion.InspectStatus.OK, options, null);
+        } catch (InterruptedException e) {
+            Thread.currentThread().interrupt();
+            return new Inspect(ScriptVersion.InspectStatus.FAILED, null, "Проверка k6 inspect прервана");
         } catch (IOException e) {
             return new Inspect(ScriptVersion.InspectStatus.FAILED, null, "Не удалось выполнить k6 inspect: " + e.getMessage());
+        } finally {
+            if (acquired) {
+                INSPECT_SEMAPHORE.release();
+            }
         }
     }
 
@@ -215,12 +228,23 @@ public class K6Tool {
         if (k6.isEmpty()) {
             throw new IOException("k6 не найден на сервере админки");
         }
+        boolean acquired = false;
         Path cfg = Files.createTempFile(dir, "k6cfg", ".json");
         try {
+            acquired = INSPECT_SEMAPHORE.tryAcquire(60, TimeUnit.SECONDS);
+            if (!acquired) {
+                throw new IOException("Очередь k6 inspect перегружена (таймаут ожидания слота 60 с)");
+            }
             Files.writeString(cfg, configJson, StandardCharsets.UTF_8);
             return exec(List.of(k6.get().toString(), "inspect", "--execution-requirements", "--config",
                     cfg.toAbsolutePath().toString(), entrypoint), dir, Duration.ofSeconds(60));
+        } catch (InterruptedException e) {
+            Thread.currentThread().interrupt();
+            throw new IOException("Прервано ожидание слота k6 inspect", e);
         } finally {
+            if (acquired) {
+                INSPECT_SEMAPHORE.release();
+            }
             Files.deleteIfExists(cfg);
         }
     }

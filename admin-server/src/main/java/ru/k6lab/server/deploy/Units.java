@@ -197,6 +197,7 @@ final class Units {
         return """
                 # k6-lab: тюнинг для нагрузочного генератора
                 net.ipv4.ip_local_port_range = 1024 65535
+                net.ipv4.ip_local_reserved_ports = 6565-6800
                 net.ipv4.tcp_tw_reuse = 1
                 net.core.somaxconn = 65535
                 fs.file-max = 2097152

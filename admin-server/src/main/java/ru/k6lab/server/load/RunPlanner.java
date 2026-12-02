@@ -115,8 +115,9 @@ public class RunPlanner {
         if (errors.isEmpty()) {
             try {
                 List<OperationSpec> specs = ops.stream().map(LoadOperation::toSpec).toList();
+                boolean usesHelper = version != null && version.isUsesHelper();
                 gen = K6ConfigGenerator.generate(new ConfigInput(specs, steps, GRACEFUL_STOP_SEC, GRACEFUL_RAMP_DOWN_SEC,
-                        generatorCount, 1.5, 3, false)); // время SLA - по http_req_duration, admin.js в расчётах не участвует
+                        generatorCount, 1.5, 3, usesHelper));
                 json = K6ConfigGenerator.toJson(gen);
                 // ручные правки конфига k6 (maxVUs и т.п.) применяются только к базовой нагрузке, не протекая в независимые профили
                 java.util.Map<String, Object> effectiveOverrides = built == null ? script.getK6Overrides() : java.util.Map.of();
@@ -126,16 +127,23 @@ public class RunPlanner {
                     json = K6ConfigGenerator.toJson(gen);
                 }
                 // ступени запуска: если в стадиях сценария ≥2 полок (поиск максимума), каждая полка становится ступенью отчёта;
-                // иначе единственная ступень — весь тест (после прогрева)
+                // если 1 полка с разгоном (подтверждение/стабильность) — разгон отделяется от удержания; иначе единственная ступень — весь тест
                 long spanSec = ru.k6lab.core.k6config.ConfigDuration.of(finalConfig).totalSec();
                 if (spanSec > 0) {
                     int warmEnd = specs.stream().mapToInt(K6ConfigGenerator::warmupEndSec).max().orElse(0);
-                    List<StepPlan> extracted = ru.k6lab.core.k6config.StageStepExtractor.extract(finalConfig, warmEnd);
+                    java.util.Map<String, Double> nominalRates = resolveNominalRates(scriptId, ops);
+                    List<StepPlan> extracted = ru.k6lab.core.k6config.StageStepExtractor.extract(finalConfig, warmEnd, nominalRates);
                     if (extracted.size() >= 2) {
                         steps = extracted;
                     } else {
-                        int ramp = (int) Math.min(warmEnd, Math.max(0, spanSec - 1));
-                        steps = List.of(new StepPlan(1, 100, ramp, (int) Math.max(1, Math.min(Integer.MAX_VALUE, spanSec - ramp)), "100%"));
+                        List<StepPlan> singleWithRamp = ru.k6lab.core.k6config.StageStepExtractor.extractSingleStepWithRamp(
+                                finalConfig, warmEnd, nominalRates);
+                        if (!singleWithRamp.isEmpty()) {
+                            steps = singleWithRamp;
+                        } else {
+                            int ramp = (int) Math.min(warmEnd, Math.max(0, spanSec - 1));
+                            steps = List.of(new StepPlan(1, 100, ramp, (int) Math.max(1, Math.min(Integer.MAX_VALUE, spanSec - ramp)), "100%"));
+                        }
                     }
                 }
                 overridePaths = K6ConfigOverrides.paths(effectiveOverrides);
@@ -167,6 +175,80 @@ public class RunPlanner {
         }
         return new RunPlan(script, version, ops, steps, GRACEFUL_STOP_SEC, GRACEFUL_RAMP_DOWN_SEC, gen, finalConfig,
                 json, errors, warnings, generatorCount, gen == null ? null : gen.config(), overridePaths);
+    }
+
+    /**
+     * Номинальная интенсивность 100% из базовой модели нагрузки скрипта (load_operation):
+     * учитываются операции с постоянным или однополочным целевым уровнем, чтобы многоступенчатый профиль
+     * масштабировал проценты ступеней относительно 100% номинала, а не первой ступени.
+     */
+    private java.util.Map<String, Double> resolveNominalRates(Long scriptId, List<LoadOperation> currentOps) {
+        List<LoadOperation> baseOps = load.operations(scriptId);
+        if (baseOps == null || baseOps.isEmpty()) {
+            return java.util.Map.of();
+        }
+        java.util.Map<String, Double> out = new java.util.LinkedHashMap<>();
+        java.util.Map<String, Double> byExecFn = new java.util.LinkedHashMap<>();
+        java.util.Set<String> ambiguousExecFns = new java.util.HashSet<>();
+        for (LoadOperation bo : baseOps) {
+            if (!bo.isEnabled() || bo.getRatePerSec() <= 0 || !isSingleLevelBaseOp(bo)) {
+                continue;
+            }
+            out.put(bo.getName(), bo.getRatePerSec());
+            if (bo.getExecFn() != null) {
+                if (byExecFn.containsKey(bo.getExecFn())) {
+                    ambiguousExecFns.add(bo.getExecFn());
+                } else {
+                    byExecFn.put(bo.getExecFn(), bo.getRatePerSec());
+                }
+            }
+        }
+        for (LoadOperation op : currentOps) {
+            if (!out.containsKey(op.getName()) && op.getExecFn() != null && !ambiguousExecFns.contains(op.getExecFn())) {
+                Double rate = byExecFn.get(op.getExecFn());
+                if (rate != null && rate > 0) {
+                    out.put(op.getName(), rate);
+                }
+            }
+        }
+        return out;
+    }
+
+    private static boolean isSingleLevelBaseOp(LoadOperation bo) {
+        String ex = bo.getExecutor();
+        if ("constant-arrival-rate".equals(ex) || OperationSpec.isProfile(ex, bo.getScenario())) {
+            return true;
+        }
+        if ("ramping-arrival-rate".equals(ex) && bo.getScenario() != null && bo.getScenario().get("stages") instanceof Iterable<?> stages) {
+            double prev = bo.getScenario().get("startRate") instanceof Number sr ? sr.doubleValue() : 0.0;
+            Double singlePlateau = null;
+            for (Object item : stages) {
+                if (!(item instanceof java.util.Map<?, ?> st)) {
+                    continue;
+                }
+                Object rawDur = st.get("duration");
+                double dur = ru.k6lab.core.k6config.ConfigDuration.parse(rawDur == null ? "0s" : String.valueOf(rawDur), 0);
+                double target = 0;
+                if (st.get("target") instanceof Number tn) {
+                    target = tn.doubleValue();
+                } else if (st.get("target") != null) {
+                    try {
+                        target = Double.parseDouble(String.valueOf(st.get("target")).trim());
+                    } catch (NumberFormatException ignored) {
+                    }
+                }
+                if (dur >= 10 && target > 0 && Math.abs(target - prev) < 1e-9) {
+                    if (singlePlateau == null) {
+                        singlePlateau = target;
+                    } else if (Math.abs(singlePlateau - target) > 1e-9) {
+                        return false; // многоступенчатый профиль в самой базовой модели — не является одиночным 100% номиналом
+                    }
+                }
+                prev = target;
+            }
+            return singlePlateau != null;
+        }
+        return false;
     }
 
     /** Предупреждение: после нарезки на генератор приходится меньше строк, чем ожидаемых итераций. */

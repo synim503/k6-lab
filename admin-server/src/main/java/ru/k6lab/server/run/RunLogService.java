@@ -37,7 +37,10 @@ public class RunLogService {
     /** Верхняя граница буфера логов в памяти для защиты от OOM при сбое БД. */
     private static final int MAX_QUEUED = 100_000;
 
-    public record Row(long runId, Long generatorId, Instant ts, String level, String line) {
+    public record Row(long id, long runId, Long generatorId, Instant ts, String level, String line) {
+        public Row(long runId, Long generatorId, Instant ts, String level, String line) {
+            this(0L, runId, generatorId, ts, level, line);
+        }
     }
 
     private final JdbcTemplate jdbc;
@@ -150,11 +153,45 @@ public class RunLogService {
         }
     }
 
+    private static final org.springframework.jdbc.core.RowMapper<Row> ROW_MAPPER = (rs, i) -> new Row(
+            rs.getLong(1), rs.getLong(2), (Long) rs.getObject(3), rs.getTimestamp(4).toInstant(), rs.getString(5), rs.getString(6));
+
     /** Последние N строк (для страницы, если run уже не в памяти). */
     public List<Row> tail(long runId, int limit) {
+        return tail(runId, limit, null, null);
+    }
+
+    /**
+     * Чтение логов запуска с фильтрацией по {@code generatorId} и курсором {@code afterId} прямо в SQL
+     * (без усечения после LIMIT в Java).
+     */
+    public List<Row> tail(long runId, int limit, Long generatorId, Long afterId) {
         flush();
-        List<Row> rows = jdbc.query("select run_id, generator_id, ts, level, line from run_log where run_id = ? order by ts desc, id desc limit ?",
-                (rs, i) -> new Row(rs.getLong(1), (Long) rs.getObject(2), rs.getTimestamp(3).toInstant(), rs.getString(4), rs.getString(5)), runId, limit);
+        int safeLimit = Math.max(1, Math.min(5000, limit));
+        if (afterId != null && afterId > 0) {
+            if (generatorId != null) {
+                return jdbc.query(
+                        "select id, run_id, generator_id, ts, level, line from run_log "
+                                + "where run_id = ? and generator_id = ? and id > ? order by id asc limit ?",
+                        ROW_MAPPER, runId, generatorId, afterId, safeLimit);
+            }
+            return jdbc.query(
+                    "select id, run_id, generator_id, ts, level, line from run_log "
+                            + "where run_id = ? and id > ? order by id asc limit ?",
+                    ROW_MAPPER, runId, afterId, safeLimit);
+        }
+        List<Row> rows;
+        if (generatorId != null) {
+            rows = jdbc.query(
+                    "select id, run_id, generator_id, ts, level, line from run_log "
+                            + "where run_id = ? and generator_id = ? order by ts desc, id desc limit ?",
+                    ROW_MAPPER, runId, generatorId, safeLimit);
+        } else {
+            rows = jdbc.query(
+                    "select id, run_id, generator_id, ts, level, line from run_log "
+                            + "where run_id = ? order by ts desc, id desc limit ?",
+                    ROW_MAPPER, runId, safeLimit);
+        }
         java.util.Collections.reverse(rows);
         return rows;
     }

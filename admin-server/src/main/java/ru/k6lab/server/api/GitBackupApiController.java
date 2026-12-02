@@ -70,6 +70,7 @@ public class GitBackupApiController {
     }
 
     @PostMapping("/push-all")
+    @PreAuthorize("hasRole('ADMIN')")
     public ResponseEntity<Map<String, Object>> pushAll(@RequestBody(required = false) SyncPayload p,
                                                        Authentication auth) throws IOException {
         Long effRepoId = p != null && p.repoId() != null ? p.repoId() : backup.getConfig().repoId();

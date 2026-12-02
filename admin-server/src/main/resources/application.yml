@@ -5,6 +5,8 @@ spring:
     url: ${K6LAB_DB_URL:jdbc:postgresql://localhost:5432/k6lab}
     username: ${K6LAB_DB_USER:k6lab}
     password: ${K6LAB_DB_PASSWORD:k6lab}
+    hikari:
+      maximum-pool-size: 20
   jpa:
     open-in-view: false
     hibernate:

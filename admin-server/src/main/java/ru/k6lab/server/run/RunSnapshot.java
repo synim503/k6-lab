@@ -36,6 +36,9 @@ public record RunSnapshot(ScriptInfo script, Map<String, String> env, List<OpInf
     /** Прогрев в начале запуска: длительность (pct - только у старых запусков, где прогрев был долей нагрузки); null - без прогрева. */
     @JsonIgnoreProperties(ignoreUnknown = true)
     public record Warmup(int sec, int pct) {
+        public int durationSec() {
+            return sec;
+        }
     }
 
     @JsonIgnoreProperties(ignoreUnknown = true)

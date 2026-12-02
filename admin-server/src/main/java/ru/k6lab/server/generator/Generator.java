@@ -17,6 +17,7 @@ import java.time.Instant;
 @Getter
 @Setter
 @Entity
+@org.hibernate.annotations.DynamicUpdate
 @Table(name = "generator")
 public class Generator extends Auditable {
 

@@ -51,18 +51,7 @@ function phase() {
     return warmEndMs > 0 && exec.instance.currentTestRunDuration < warmEndMs ? 'warmup' : 'main';
 }
 
-export function op(fn) {
-    const pacing = pacingMs();
-    const checksBefore = failedChecks;
-    const started = Date.now();
-    let failed = false;
-    let error;
-    try {
-        fn();
-    } catch (e) {
-        failed = true;
-        error = e;
-    }
+function recordOpOutcome(started, checksBefore, failed, error, pacing) {
     const elapsed = Date.now() - started;
     if (failedChecks > checksBefore) {
         failed = true;
@@ -83,7 +72,35 @@ export function op(fn) {
     }
 
     if (error !== undefined) {
-        // исключение не глотаем: k6 учтёт его в iteration-ошибках и покажет в логе
         throw error;
     }
+}
+
+export function op(fn) {
+    const pacing = pacingMs();
+    const checksBefore = failedChecks;
+    const started = Date.now();
+    let result;
+    try {
+        result = fn();
+    } catch (e) {
+        recordOpOutcome(started, checksBefore, true, e, pacing);
+        return undefined;
+    }
+
+    // Поддержка async-функций k6 (asyncRequest, gRPC, browser): если fn() вернула Promise, замеряем реальное завершение
+    if (result && typeof result.then === 'function') {
+        return result.then(
+            function (val) {
+                recordOpOutcome(started, checksBefore, false, undefined, pacing);
+                return val;
+            },
+            function (err) {
+                recordOpOutcome(started, checksBefore, true, err !== undefined ? err : new Error('async op rejected'), pacing);
+            }
+        );
+    }
+
+    recordOpOutcome(started, checksBefore, false, undefined, pacing);
+    return result;
 }

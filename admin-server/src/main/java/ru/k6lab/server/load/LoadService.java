@@ -745,6 +745,9 @@ public class LoadService {
         }
         Map<String, String> env = LoadForm.parseKv(f.getEnvText());
         secrets.requireExist(SecretService.referencedNames(env));
+        int effGeneratorCount = f.getGeneratorCount() != null && f.getGeneratorCount() >= 1
+                ? f.getGeneratorCount()
+                : Math.max(1, scripts.get(scriptId).getGeneratorCount());
 
         Set<String> names = new HashSet<>();
         List<LoadOperation> built = new ArrayList<>();
@@ -762,7 +765,7 @@ public class LoadService {
                     continue;
                 }
                 var converted = ru.k6lab.core.k6config.ProfileConverter.toConstantArrivalRate(rate, f.getLevelPct(), holdSec,
-                        o.getExpectedDurationSec() == null ? 0.3 : o.getExpectedDurationSec(), scenario);
+                        o.getExpectedDurationSec() == null ? 0.3 : o.getExpectedDurationSec(), effGeneratorCount, scenario);
                 executor = "constant-arrival-rate";
                 scenario = converted.scenario();
                 rate = converted.ratePerSec();
@@ -871,13 +874,35 @@ public class LoadService {
         }).orElse(null);
     }
 
-    /** Интенсивность в оп/с для constant-arrival-rate (rate за timeUnit); для остальных исполнителей плана по оп/с нет. */
+    /** Интенсивность в оп/с для constant-arrival-rate и пиковая по стадиям для ramping-arrival-rate; для остальных исполнителей плана по оп/с нет. */
     static double effectiveRate(String executor, Map<String, Object> scenario) {
-        if (!"constant-arrival-rate".equals(executor) || !(scenario.get("rate") instanceof Number n)) {
+        if (scenario == null) {
             return 0;
         }
         double unit = ru.k6lab.core.k6config.ConfigDuration.parse(String.valueOf(scenario.getOrDefault("timeUnit", "1s")), 1);
-        return unit > 0 ? n.doubleValue() / unit : 0;
+        if (unit <= 0) {
+            return 0;
+        }
+        if ("constant-arrival-rate".equals(executor) && scenario.get("rate") instanceof Number n) {
+            return Math.max(0, n.doubleValue() / unit);
+        }
+        if ("ramping-arrival-rate".equals(executor)) {
+            double peak = scenario.get("startRate") instanceof Number sr ? sr.doubleValue() : 0.0;
+            if (scenario.get("stages") instanceof Iterable<?> stages) {
+                for (Object item : stages) {
+                    if (item instanceof Map<?, ?> st && st.get("target") instanceof Number tn) {
+                        peak = Math.max(peak, tn.doubleValue());
+                    } else if (item instanceof Map<?, ?> st && st.get("target") != null) {
+                        try {
+                            peak = Math.max(peak, Double.parseDouble(String.valueOf(st.get("target")).trim()));
+                        } catch (NumberFormatException ignored) {
+                        }
+                    }
+                }
+            }
+            return Math.max(0, peak / unit);
+        }
+        return 0;
     }
 
     private static void validateSlaOnly(LoadForm.OpForm o) {

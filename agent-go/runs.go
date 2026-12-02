@@ -22,18 +22,24 @@ import (
 	"sync"
 	"syscall"
 	"time"
+	"unicode/utf8"
 )
 
 // RunManager - жизненный цикл run на агенте: PREPARE (скачать и проверить архив, нарезать данные, собрать окружение),
 // START в заданное время, логи, статус k6, STOP (SIGINT), ABORT (SIGKILL), PAUSE/RESUME/SCALE_VUS через REST API k6.
 // Потеря связи с сервером тест не прерывает: события копятся в дисковом журнале.
 type RunManager struct {
-	cfg       *Config
-	emit      func(factory func(seq int64) any)
-	mu        sync.Mutex
-	runs      map[string]*Run
-	usedPorts map[int]bool
-	httpc     *http.Client
+	cfg               *Config
+	journal           *Journal
+	emit              func(factory func(seq int64) any)
+	mu                sync.Mutex
+	runs              map[string]*Run
+	usedPorts         map[int]bool
+	cleanupTimers     map[*Run]*time.Timer
+	cleanupDelay      time.Duration
+	cleanupRetryDelay time.Duration
+	shuttingDown      bool
+	httpc             *http.Client
 }
 
 type Run struct {
@@ -70,7 +76,22 @@ func NewRunManager(cfg *Config, emit func(factory func(seq int64) any)) *RunMana
 			_ = os.RemoveAll(filepath.Join(runsRoot, e.Name()))
 		}
 	}
-	return &RunManager{cfg: cfg, emit: emit, runs: map[string]*Run{}, usedPorts: map[int]bool{}, httpc: &http.Client{Timeout: 10 * time.Minute}}
+	return &RunManager{
+		cfg:               cfg,
+		emit:              emit,
+		runs:              map[string]*Run{},
+		usedPorts:         map[int]bool{},
+		cleanupTimers:     map[*Run]*time.Timer{},
+		cleanupDelay:      10 * time.Minute,
+		cleanupRetryDelay: 30 * time.Second,
+		httpc:             &http.Client{Timeout: 10 * time.Minute},
+	}
+}
+
+func (m *RunManager) SetJournal(j *Journal) {
+	m.mu.Lock()
+	m.journal = j
+	m.mu.Unlock()
 }
 
 func (m *RunManager) get(id string) *Run {
@@ -79,17 +100,27 @@ func (m *RunManager) get(id string) *Run {
 	return m.runs[id]
 }
 
-func (m *RunManager) remove(r *Run) {
+func (m *RunManager) releasePort(r *Run) {
 	r.mu.Lock()
 	port := r.apiPort
 	r.apiPort = 0
 	r.mu.Unlock()
+	if port > 0 {
+		m.mu.Lock()
+		delete(m.usedPorts, port)
+		m.mu.Unlock()
+	}
+}
+
+func (m *RunManager) remove(r *Run) {
+	m.releasePort(r)
 	m.mu.Lock()
+	if t, ok := m.cleanupTimers[r]; ok {
+		t.Stop()
+		delete(m.cleanupTimers, r)
+	}
 	if m.runs[r.id] == r {
 		delete(m.runs, r.id)
-	}
-	if port > 0 {
-		delete(m.usedPorts, port)
 	}
 	m.mu.Unlock()
 }
@@ -123,7 +154,11 @@ func (m *RunManager) AgentRuns() []AgentRun {
 	out := []AgentRun{}
 	for _, r := range m.runs {
 		r.mu.Lock()
-		ar := AgentRun{RunID: r.id, State: r.state, ExitCode: r.exitCode}
+		state := r.state
+		if state == stStarting {
+			state = stPrepared // в Java-протоколе AgentRunState нет промежуточного STARTING
+		}
+		ar := AgentRun{RunID: r.id, State: state, ExitCode: r.exitCode}
 		if r.cmd != nil && r.cmd.Process != nil {
 			p := int64(r.cmd.Process.Pid)
 			ar.Pid = &p
@@ -135,10 +170,15 @@ func (m *RunManager) AgentRuns() []AgentRun {
 }
 
 func (m *RunManager) ActiveRunIDs() []string {
+	m.mu.Lock()
+	defer m.mu.Unlock()
 	out := []string{}
-	for _, r := range m.AgentRuns() {
-		if r.State == stStarting || r.State == stRunning || r.State == stStopping {
-			out = append(out, r.RunID)
+	for _, r := range m.runs {
+		r.mu.Lock()
+		st := r.state
+		r.mu.Unlock()
+		if st == stStarting || st == stRunning || st == stStopping {
+			out = append(out, r.id)
 		}
 	}
 	return out
@@ -146,6 +186,11 @@ func (m *RunManager) ActiveRunIDs() []string {
 
 func (m *RunManager) Shutdown() {
 	m.mu.Lock()
+	m.shuttingDown = true
+	for r, t := range m.cleanupTimers {
+		t.Stop()
+		delete(m.cleanupTimers, r)
+	}
 	list := make([]*Run, 0, len(m.runs))
 	for _, r := range m.runs {
 		list = append(list, r)
@@ -200,6 +245,36 @@ func (m *RunManager) HandleCommand(typ string, raw []byte) CmdAck {
 		var c RunCmd
 		_ = json.Unmarshal(raw, &c)
 		return m.cancelPrepare(c)
+	case "STOP_ALL":
+		m.mu.Lock()
+		list := make([]*Run, 0, len(m.runs))
+		for _, r := range m.runs {
+			list = append(list, r)
+		}
+		m.mu.Unlock()
+		for _, r := range list {
+			if r.getState() != stExited {
+				_ = m.stop(r)
+			}
+		}
+		return ackOK(base.CmdID)
+	case "CLEANUP":
+		var c RunCmd
+		if err := json.Unmarshal(raw, &c); err != nil {
+			return ackErr(base.CmdID, err.Error())
+		}
+		if r := m.get(c.RunID); r != nil && r.getState() == stExited {
+			if r.dir != "" {
+				_ = os.RemoveAll(r.dir)
+			}
+			m.mu.Lock()
+			j := m.journal
+			m.mu.Unlock()
+			if j == nil || !j.HasUnackedForRun(r.id) {
+				m.remove(r)
+			}
+		}
+		return ackOK(c.CmdID)
 	case "STOP", "ABORT", "PAUSE", "RESUME", "SCALE_VUS":
 		var c RunCmd
 		if err := json.Unmarshal(raw, &c); err != nil {
@@ -351,10 +426,13 @@ func (m *RunManager) doPrepare(r *Run) {
 	if err == nil {
 		r.mu.Lock()
 		if r.cancelled {
+			alreadyExited := r.stopRequested || r.aborted
 			r.state = stExited
 			r.mu.Unlock()
-			m.remove(r)
 			_ = os.RemoveAll(r.dir)
+			if !alreadyExited {
+				m.remove(r)
+			}
 			return
 		}
 		r.state = stPrepared
@@ -366,15 +444,18 @@ func (m *RunManager) doPrepare(r *Run) {
 	logf("PREPARE run %s не удался: %v", p.RunID, err)
 	r.mu.Lock()
 	cancelled := r.cancelled
+	alreadyExited := r.stopRequested || r.aborted
 	r.state = stExited
 	r.mu.Unlock()
-	m.remove(r)
 	_ = os.RemoveAll(r.dir)
 	if !cancelled {
 		reason := err.Error()
 		m.emit(func(seq int64) any {
 			return PrepareFailed{Type: "PREPARE_FAILED", Seq: seq, Ts: nowMs(), RunID: p.RunID, Reason: reason}
 		})
+		m.scheduleCleanup(r)
+	} else if !alreadyExited {
+		m.remove(r)
 	}
 }
 
@@ -509,7 +590,7 @@ func (m *RunManager) launch(r *Run) {
 	r.mu.Unlock()
 	p := r.prep
 	summary := filepath.Join(r.dir, "summary.json")
-	var stdout, stderr io.ReadCloser
+	var outR, outW, errR, errW *os.File
 	port, err := m.reservePort(p.K6ApiPort)
 	if err == nil {
 		r.mu.Lock()
@@ -521,21 +602,25 @@ func (m *RunManager) launch(r *Run) {
 			m.finishCancelledBeforeStart(r)
 			return
 		}
-		if pr := p.Prometheus; pr != nil && pr.ClassicHistograms && strings.TrimSpace(pr.URL) != "" {
-			// k6 шлёт метрики локальному приёмнику, тот переводит native histograms в классические и пересылает в Prometheus
+		if pr := p.Prometheus; pr != nil && strings.TrimSpace(pr.URL) != "" &&
+			(pr.ClassicHistograms || len(pr.AllowMetrics) > 0 || len(pr.KeepHistograms) > 0) {
+			// k6 шлёт метрики локальному приёмнику: фильтрация allowMetrics/keepHistograms и (при classicHistograms) перевод в классические корзины
 			proxy, perr := StartRWProxy(pr.URL, pr.Headers, pr.KeepHistograms...)
-			if perr == nil {
-				proxy.SetAllow(pr.AllowMetrics)
-			}
 			if perr != nil {
 				err = fmt.Errorf("не удалось запустить приёмник метрик: %w", perr)
 				goto failed
 			}
+			proxy.SetClassic(pr.ClassicHistograms)
+			proxy.SetAllow(pr.AllowMetrics)
 			r.mu.Lock()
 			r.proxy = proxy
 			r.mu.Unlock()
-			env = withProxyEnv(env, proxy.URL)
-			notes = append(notes, "Метрики k6 идут через локальный приёмник агента: native histograms -> классические (_bucket{le}) для Prometheus")
+			env = withProxyEnv(env, proxy.URL, pr.ClassicHistograms)
+			if pr.ClassicHistograms {
+				notes = append(notes, "Метрики k6 идут через локальный приёмник агента: native histograms -> классические (_bucket{le}) для Prometheus")
+			} else {
+				notes = append(notes, "Метрики k6 идут через локальный приёмник агента: фильтрация метрик в NATIVE-режиме для Prometheus")
+			}
 			if len(pr.AllowMetrics) > 0 {
 				notes = append(notes, "В Prometheus отправляются только метрики: "+strings.Join(pr.AllowMetrics, ", "))
 			}
@@ -566,10 +651,19 @@ func (m *RunManager) launch(r *Run) {
 			m.finishCancelledBeforeStart(r)
 			return
 		}
-		if stdout, err = cmd.StdoutPipe(); err == nil {
-			if stderr, err = cmd.StderrPipe(); err == nil {
-				err = cmd.Start()
-			}
+		outR, outW, err = os.Pipe()
+		if err == nil {
+			errR, errW, err = os.Pipe()
+		}
+		if err == nil {
+			configureCmd(cmd)
+			cmd.Stdout = outW
+			cmd.Stderr = errW
+			err = cmd.Start()
+			_ = outW.Close()
+			outW = nil
+			_ = errW.Close()
+			errW = nil
 		}
 		if err == nil {
 			pid := int64(cmd.Process.Pid)
@@ -580,7 +674,7 @@ func (m *RunManager) launch(r *Run) {
 			cancelledMeanwhile := r.cancelled
 			r.mu.Unlock()
 			if cancelledMeanwhile {
-				_ = cmd.Process.Kill() // отмена успела прийти, пока k6 запускался
+				_ = killProcessGroup(cmd) // отмена успела прийти, пока k6 запускался
 			}
 			m.emit(func(seq int64) any {
 				return Status{Type: "STATUS", Seq: seq, Ts: nowMs(), RunID: p.RunID, State: stRunning, Pid: &pid}
@@ -588,19 +682,18 @@ func (m *RunManager) launch(r *Run) {
 			logf("run %s: k6 запущен, pid %d", p.RunID, pid)
 			var wg sync.WaitGroup
 			wg.Add(2)
-			go pump(&wg, logs, stdout, "stdout")
-			go pump(&wg, logs, stderr, "stderr")
+			go pump(&wg, logs, outR, "stdout")
+			go pump(&wg, logs, errR, "stderr")
 			go m.poll(r)
-			go m.awaitExit(r, cmd, &wg, summary)
+			go m.awaitExit(r, cmd, &wg, outR, errR, summary)
 			return
 		}
 	}
 failed:
-	if stdout != nil {
-		_ = stdout.Close()
-	}
-	if stderr != nil {
-		_ = stderr.Close()
+	for _, f := range []*os.File{outR, outW, errR, errW} {
+		if f != nil {
+			_ = f.Close()
+		}
 	}
 	logf("Не удалось запустить k6 для run %s: %v", p.RunID, err)
 	code := 127
@@ -629,6 +722,13 @@ func (m *RunManager) finishCancelledBeforeStart(r *Run) {
 	r.proxy = nil
 	aborted := r.aborted
 	stopReq := r.stopRequested
+	if aborted {
+		code := 137
+		r.exitCode = &code
+	} else if stopReq {
+		code := 0
+		r.exitCode = &code
+	}
 	r.mu.Unlock()
 	if proxy != nil {
 		proxy.Close()
@@ -636,26 +736,30 @@ func (m *RunManager) finishCancelledBeforeStart(r *Run) {
 	if logs != nil {
 		logs.Close()
 	}
-	m.remove(r)
 	_ = os.RemoveAll(r.dir)
 	if aborted {
 		m.emit(func(seq int64) any {
 			return Exit{Type: "EXIT", Seq: seq, Ts: nowMs(), RunID: r.id, Code: 137, Signal: strp("SIGKILL")}
 		})
+		m.scheduleCleanup(r)
 	} else if stopReq {
 		m.emit(func(seq int64) any {
 			return Exit{Type: "EXIT", Seq: seq, Ts: nowMs(), RunID: r.id, Code: 0, Signal: strp("CANCELLED")}
 		})
+		m.scheduleCleanup(r)
+	} else {
+		m.remove(r)
 	}
 }
 
+const maxLogLineBytes = 64 * 1024
+
 func pump(wg *sync.WaitGroup, logs *LogBatcher, in io.Reader, stream string) {
 	defer wg.Done()
-	rd := bufio.NewReaderSize(in, 64*1024)
+	rd := bufio.NewReaderSize(in, maxLogLineBytes)
 	for {
-		line, err := rd.ReadString('\n')
-		line = strings.TrimRight(line, "\r\n")
-		if line != "" || err == nil {
+		line, ok, err := readBoundedLine(rd, maxLogLineBytes)
+		if ok {
 			logs.Add(stream, line)
 		}
 		if err != nil {
@@ -664,12 +768,81 @@ func pump(wg *sync.WaitGroup, logs *LogBatcher, in io.Reader, stream string) {
 	}
 }
 
+// readBoundedLine читает строку с ограничением памяти до maxBytes байт на строку, дренируя остаток сверх лимита до '\n' без аллокаций.
+func readBoundedLine(rd *bufio.Reader, maxBytes int) (line string, hasLine bool, err error) {
+	if maxBytes < 1 {
+		maxBytes = 1
+	}
+	frag, err := rd.ReadSlice('\n')
+	if err != bufio.ErrBufferFull {
+		if err != nil && len(frag) == 0 {
+			return "", false, err
+		}
+		trimmed := trimCRLF(frag)
+		if len(trimmed) <= maxBytes {
+			return string(trimmed), true, err
+		}
+		return truncateUTF8(trimmed[:maxBytes]) + "…", true, err
+	}
+
+	capHint := len(frag)
+	if capHint > maxBytes {
+		capHint = maxBytes
+	}
+	buf := make([]byte, 0, capHint)
+	truncated := false
+	if len(frag) <= maxBytes {
+		buf = append(buf, frag...)
+	} else {
+		buf = append(buf, frag[:maxBytes]...)
+		truncated = true
+	}
+
+	for err == bufio.ErrBufferFull {
+		frag, err = rd.ReadSlice('\n')
+		if len(buf) < maxBytes {
+			rem := maxBytes - len(buf)
+			if len(frag) <= rem {
+				buf = append(buf, frag...)
+			} else if err != bufio.ErrBufferFull && len(trimCRLF(frag)) <= rem {
+				buf = append(buf, trimCRLF(frag)...)
+			} else {
+				buf = append(buf, frag[:rem]...)
+				truncated = true
+			}
+		} else if err == bufio.ErrBufferFull || len(trimCRLF(frag)) > 0 {
+			truncated = true
+		}
+	}
+
+	buf = trimCRLF(buf)
+	if truncated {
+		return truncateUTF8(buf) + "…", true, err
+	}
+	return string(buf), true, err
+}
+
+func trimCRLF(b []byte) []byte {
+	for len(b) > 0 && (b[len(b)-1] == '\n' || b[len(b)-1] == '\r') {
+		b = b[:len(b)-1]
+	}
+	return b
+}
+
+func truncateUTF8(b []byte) string {
+	for len(b) > 0 && !utf8.Valid(b) {
+		b = b[:len(b)-1]
+	}
+	return string(b)
+}
+
 func (m *RunManager) poll(r *Run) {
 	t := time.NewTicker(2 * time.Second)
 	defer t.Stop()
 	r.mu.Lock()
 	stop := r.pollStop
 	r.mu.Unlock()
+	var lastIt, lastDr int64
 	for {
 		select {
 		case <-t.C:
@@ -685,7 +858,13 @@ func (m *RunManager) poll(r *Run) {
 			if err != nil {
 				continue // API ещё не поднялось или k6 завершается - пропускаем такт
 			}
-			it, dr := api.Counter("iterations"), api.Counter("dropped_iterations")
+			if v, cerr := api.Counter("iterations"); cerr == nil && v >= lastIt {
+				lastIt = v
+			}
+			if v, cerr := api.Counter("dropped_iterations"); cerr == nil && v >= lastDr {
+				lastDr = v
+			}
+			it, dr := lastIt, lastDr
 			text := "running"
 			if !s.Running {
 				text = "stopped"
@@ -702,9 +881,12 @@ func (m *RunManager) poll(r *Run) {
 	}
 }
 
-func (m *RunManager) awaitExit(r *Run, cmd *exec.Cmd, wg *sync.WaitGroup, summaryFile string) {
-	// Сначала ждём завершения процесса k6, затем даём до 5 с на дочитывание stdout/stderr (защита от дедлока на унаследованных FD)
+func (m *RunManager) awaitExit(r *Run, cmd *exec.Cmd, wg *sync.WaitGroup, outR, errR *os.File, summaryFile string) {
+	// Сначала ждём завершения процесса k6 (cmd.Stdout/Stderr переданы как *os.File, поэтому Wait не дедлочится на унаследованных пайпах)
 	_ = cmd.Wait()
+	code, sig := exitInfo(cmd)
+	// Зачищаем оставшиеся дочерние процессы в группе (-pgid), порождённые расширениями k6
+	_ = killProcessGroup(cmd)
 	donePipe := make(chan struct{})
 	go func() {
 		wg.Wait()
@@ -714,8 +896,12 @@ func (m *RunManager) awaitExit(r *Run, cmd *exec.Cmd, wg *sync.WaitGroup, summar
 	case <-donePipe:
 	case <-time.After(5 * time.Second):
 		logf("run %s: таймаут закрытия stdout/stderr после завершения k6", r.id)
+		_ = outR.Close()
+		_ = errR.Close()
+		<-donePipe
 	}
-	code, sig := exitInfo(cmd)
+	_ = outR.Close()
+	_ = errR.Close()
 	r.mu.Lock()
 	if r.pollStop != nil {
 		close(r.pollStop)
@@ -771,14 +957,48 @@ func exitInfo(cmd *exec.Cmd) (code int, sig int) {
 }
 
 func (m *RunManager) scheduleCleanup(r *Run) {
-	// каталог run чистим через 10 минут, затем забываем run
-	time.AfterFunc(10*time.Minute, func() {
-		m.remove(r)
-		_ = os.RemoveAll(r.dir)
-	})
+	m.releasePort(r)
+	m.scheduleCleanupAfter(r, m.cleanupDelay, true)
 }
 
-// stop - graceful: SIGINT (k6 корректно завершает итерации и пушит метрики).
+func (m *RunManager) scheduleCleanupAfter(r *Run, delay time.Duration, removeDir bool) {
+	m.mu.Lock()
+	if m.shuttingDown {
+		m.mu.Unlock()
+		return
+	}
+	if prev, ok := m.cleanupTimers[r]; ok {
+		prev.Stop()
+	}
+	var t *time.Timer
+	t = time.AfterFunc(delay, func() {
+		if removeDir && r.dir != "" {
+			_ = os.RemoveAll(r.dir)
+		}
+		m.mu.Lock()
+		j := m.journal
+		shuttingDown := m.shuttingDown
+		stillTracked := m.runs[r.id] == r
+		retryDelay := m.cleanupRetryDelay
+		if m.cleanupTimers[r] == t {
+			delete(m.cleanupTimers, r)
+		}
+		m.mu.Unlock()
+		if shuttingDown || !stillTracked {
+			return
+		}
+		if j != nil && j.HasUnackedForRun(r.id) {
+			// Пока события этого run (включая EXIT) не подтверждены ACK, сохраняем его в m.runs для HELLO при реконнекте
+			m.scheduleCleanupAfter(r, retryDelay, false)
+			return
+		}
+		m.remove(r)
+	})
+	m.cleanupTimers[r] = t
+	m.mu.Unlock()
+}
+
+// stop - graceful: SIGINT группе процессов (k6 корректно завершает итерации и пушит метрики).
 func (m *RunManager) stop(r *Run) error {
 	r.mu.Lock()
 	cmd := r.cmd
@@ -796,13 +1016,17 @@ func (m *RunManager) stop(r *Run) error {
 			if r.cancel != nil {
 				r.cancel()
 			}
+			code := 0
 			r.state = stExited
+			r.exitCode = &code
 			r.mu.Unlock()
-			m.remove(r)
-			_ = os.RemoveAll(r.dir)
+			if state == stPrepared {
+				_ = os.RemoveAll(r.dir)
+			}
 			m.emit(func(seq int64) any {
 				return Exit{Type: "EXIT", Seq: seq, Ts: nowMs(), RunID: r.id, Code: 0, Signal: strp("CANCELLED")}
 			})
+			m.scheduleCleanup(r)
 			return nil
 		}
 		if state == stStarting {
@@ -819,16 +1043,13 @@ func (m *RunManager) stop(r *Run) error {
 	m.emit(func(seq int64) any {
 		return Status{Type: "STATUS", Seq: seq, Ts: nowMs(), RunID: r.id, State: stStopping, Pid: &pid}
 	})
-	if isWindows() {
-		return cmd.Process.Kill() // dev на Windows: сигналов нет
-	}
-	if err := cmd.Process.Signal(os.Interrupt); err != nil {
-		return cmd.Process.Kill()
+	if err := interruptProcessGroup(cmd); err != nil {
+		return killProcessGroup(cmd)
 	}
 	return nil
 }
 
-// abort - принудительная остановка (SIGKILL) в любом состоянии, включая PREPARING/PREPARED/STARTING.
+// abort - принудительная остановка (SIGKILL всей группе процессов) в любом состоянии, включая PREPARING/PREPARED/STARTING.
 func (m *RunManager) abort(r *Run) {
 	r.mu.Lock()
 	cmd := r.cmd
@@ -845,13 +1066,17 @@ func (m *RunManager) abort(r *Run) {
 			if r.cancel != nil {
 				r.cancel()
 			}
+			code := 137
 			r.state = stExited
+			r.exitCode = &code
 			r.mu.Unlock()
-			m.remove(r)
-			_ = os.RemoveAll(r.dir)
+			if state == stPrepared {
+				_ = os.RemoveAll(r.dir)
+			}
 			m.emit(func(seq int64) any {
 				return Exit{Type: "EXIT", Seq: seq, Ts: nowMs(), RunID: r.id, Code: 137, Signal: strp("SIGKILL")}
 			})
+			m.scheduleCleanup(r)
 			return
 		}
 		if state == stStarting {
@@ -870,9 +1095,7 @@ func (r *Run) killQuietly() {
 	r.mu.Lock()
 	cmd := r.cmd
 	r.mu.Unlock()
-	if cmd != nil && cmd.Process != nil {
-		_ = cmd.Process.Kill()
-	}
+	_ = killProcessGroup(cmd)
 }
 
 // ------------------------------------------------------------------ командная строка и окружение k6
@@ -1086,7 +1309,7 @@ func extractZip(archive, dest string) error {
 func nowMs() int64 { return time.Now().UnixMilli() }
 
 // withProxyEnv направляет remote write k6 в локальный приёмник агента; заголовки аутентификации добавляет приёмник.
-func withProxyEnv(env map[string]string, url string) map[string]string {
+func withProxyEnv(env map[string]string, url string, classicHistograms bool) map[string]string {
 	out := map[string]string{}
 	for k, v := range env {
 		if strings.HasPrefix(k, "K6_PROMETHEUS_RW_HEADERS_") {
@@ -1095,6 +1318,8 @@ func withProxyEnv(env map[string]string, url string) map[string]string {
 		out[k] = v
 	}
 	out["K6_PROMETHEUS_RW_SERVER_URL"] = url
-	out["K6_PROMETHEUS_RW_TREND_AS_NATIVE_HISTOGRAM"] = "true"
+	if classicHistograms {
+		out["K6_PROMETHEUS_RW_TREND_AS_NATIVE_HISTOGRAM"] = "true"
+	}
 	return out
 }

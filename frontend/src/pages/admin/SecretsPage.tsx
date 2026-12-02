@@ -4,6 +4,7 @@ import { toast } from 'sonner';
 import { Edit2, KeyRound, Plus, Trash2 } from 'lucide-react';
 import { apiFetch } from '@/lib/api';
 import { fmtDateTime } from '@/lib/utils';
+import { useAuth } from '@/context/AuthContext';
 import { useConfirm } from '@/components/ui/ConfirmContext';
 import { Button, Card, EmptyState, Input, Modal, Spinner, Textarea } from '@/components/ui/primitives';
 
@@ -17,6 +18,7 @@ interface SecretItem {
 export function SecretsPage() {
   const qc = useQueryClient();
   const confirm = useConfirm();
+  const { isAdmin } = useAuth();
 
   const [modalOpen, setModalOpen] = useState(false);
   const [editing, setEditing] = useState<SecretItem | null>(null);
@@ -33,7 +35,12 @@ export function SecretsPage() {
     mutationFn: () =>
       apiFetch('/api/v1/secrets', {
         method: 'POST',
-        body: { name: name.trim(), description: description.trim(), value },
+        body: {
+          id: editing ? editing.id : null,
+          name: name.trim(),
+          description: description.trim(),
+          value,
+        },
       }),
     onSuccess: () => {
       toast.success('Секрет сохранён');
@@ -76,15 +83,17 @@ export function SecretsPage() {
     <div className="space-y-5">
       <div className="flex flex-wrap items-center justify-between gap-3">
         <div>
-          <h1 className="text-xl font-bold text-slate-900">Хранилище секретов</h1>
-          <p className="text-xs text-slate-500 mt-0.5">
+          <h1 className="text-xl font-bold text-slate-900 dark:text-slate-100">Хранилище секретов</h1>
+          <p className="text-xs text-slate-500 dark:text-slate-400 mt-0.5">
             Зашифрованные токены, пароли БД и API-ключи для подстановки в переменные окружения k6
           </p>
         </div>
-        <Button size="sm" onClick={openCreate}>
-          <Plus className="h-4 w-4" />
-          Добавить секрет
-        </Button>
+        {isAdmin && (
+          <Button size="sm" onClick={openCreate}>
+            <Plus className="h-4 w-4" />
+            Добавить секрет
+          </Button>
+        )}
       </div>
 
       <Card className="overflow-hidden">
@@ -94,49 +103,53 @@ export function SecretsPage() {
             title="Секретов пока нет"
             description="Добавьте токены и пароли, чтобы безопасно привязывать их к переменным окружения в профилях нагрузки."
             action={
-              <Button size="sm" onClick={openCreate}>
-                <Plus className="h-4 w-4" />
-                Создать секрет
-              </Button>
+              isAdmin ? (
+                <Button size="sm" onClick={openCreate}>
+                  <Plus className="h-4 w-4" />
+                  Создать секрет
+                </Button>
+              ) : undefined
             }
           />
         ) : (
           <div className="overflow-x-auto">
             <table className="w-full text-sm">
-              <thead className="bg-slate-50 border-b border-slate-200 text-xs text-slate-500">
+              <thead className="bg-slate-50 dark:bg-[#192132] border-b border-slate-200 dark:border-[#2c3955] text-xs text-slate-500">
                 <tr>
                   <th className="px-4 py-2.5 text-left font-medium">Имя</th>
                   <th className="px-3 py-2.5 text-left font-medium">Описание</th>
                   <th className="px-3 py-2.5 text-left font-medium">Обновлён</th>
-                  <th className="px-4 py-2.5 text-right font-medium">Действия</th>
+                  {isAdmin && <th className="px-4 py-2.5 text-right font-medium">Действия</th>}
                 </tr>
               </thead>
-              <tbody className="divide-y divide-slate-100">
+              <tbody className="divide-y divide-slate-100 dark:divide-slate-800/70">
                 {items.map((s) => (
-                  <tr key={s.id} className="hover:bg-slate-50/70">
-                    <td className="px-4 py-3 font-mono font-semibold text-slate-900">{s.name}</td>
-                    <td className="px-3 py-3 text-xs text-slate-600">{s.description || '—'}</td>
+                  <tr key={s.id} className="hover:bg-slate-50/70 dark:hover:bg-slate-800/40">
+                    <td className="px-4 py-3 font-mono font-semibold text-slate-900 dark:text-slate-100">{s.name}</td>
+                    <td className="px-3 py-3 text-xs text-slate-600 dark:text-slate-300">{s.description || '—'}</td>
                     <td className="px-3 py-3 text-xs text-slate-500">{fmtDateTime(s.updatedAt)}</td>
-                    <td className="px-4 py-3 text-right space-x-1">
-                      <Button variant="ghost" size="xs" onClick={() => openEdit(s)}>
-                        <Edit2 className="h-3.5 w-3.5" />
-                        Обновить
-                      </Button>
-                      <Button
-                        variant="ghost"
-                        size="xs"
-                        onClick={async () => {
-                          const ok = await confirm({
-                            title: 'Удалить секрет',
-                            message: `Удалить секрет «${s.name}»? Значение восстановить нельзя.`,
-                            confirmText: 'Удалить',
-                          });
-                          if (ok) deleteMut.mutate(s.id);
-                        }}
-                      >
-                        <Trash2 className="h-3.5 w-3.5 text-rose-500" />
-                      </Button>
-                    </td>
+                    {isAdmin && (
+                      <td className="px-4 py-3 text-right space-x-1">
+                        <Button variant="ghost" size="xs" onClick={() => openEdit(s)}>
+                          <Edit2 className="h-3.5 w-3.5" />
+                          Изменить
+                        </Button>
+                        <Button
+                          variant="ghost"
+                          size="xs"
+                          onClick={async () => {
+                            const ok = await confirm({
+                              title: 'Удалить секрет',
+                              message: `Удалить секрет «${s.name}»? Значение восстановить нельзя.`,
+                              confirmText: 'Удалить',
+                            });
+                            if (ok) deleteMut.mutate(s.id);
+                          }}
+                        >
+                          <Trash2 className="h-3.5 w-3.5 text-rose-500" />
+                        </Button>
+                      </td>
+                    )}
                   </tr>
                 ))}
               </tbody>
@@ -148,7 +161,7 @@ export function SecretsPage() {
       <Modal
         open={modalOpen}
         onClose={() => setModalOpen(false)}
-        title={editing ? `Обновить секрет «${editing.name}»` : 'Новый секрет'}
+        title={editing ? `Редактировать секрет «${editing.name}»` : 'Новый секрет'}
         footer={
           <>
             <Button variant="outline" size="sm" onClick={() => setModalOpen(false)}>
@@ -167,17 +180,16 @@ export function SecretsPage() {
       >
         <div className="space-y-3">
           <div>
-            <label className="block text-xs font-medium text-slate-700 mb-1">Имя секрета *</label>
+            <label className="block text-xs font-medium text-slate-700 dark:text-slate-300 mb-1">Имя секрета *</label>
             <Input
               value={name}
-              disabled={!!editing}
               onChange={(e) => setName(e.target.value)}
               placeholder="API_BEARER_TOKEN"
               className="font-mono"
             />
           </div>
           <div>
-            <label className="block text-xs font-medium text-slate-700 mb-1">Описание</label>
+            <label className="block text-xs font-medium text-slate-700 dark:text-slate-300 mb-1">Описание</label>
             <Input
               value={description}
               onChange={(e) => setDescription(e.target.value)}
@@ -185,15 +197,19 @@ export function SecretsPage() {
             />
           </div>
           <div>
-            <label className="block text-xs font-medium text-slate-700 mb-1">
-              {editing ? 'Новое значение секрета *' : 'Значение секрета *'}
+            <label className="block text-xs font-medium text-slate-700 dark:text-slate-300 mb-1">
+              {editing ? 'Новое значение секрета (оставьте пустым, чтобы сохранить текущее)' : 'Значение секрета *'}
             </label>
             <Textarea
               rows={3}
               className="font-mono text-xs"
               value={value}
               onChange={(e) => setValue(e.target.value)}
-              placeholder="Секретное значение (хранится в AES-GCM)"
+              placeholder={
+                editing
+                  ? 'Оставьте пустым, чтобы не перезаписывать зашифрованное значение'
+                  : 'Секретное значение (хранится в AES-GCM)'
+              }
             />
           </div>
         </div>

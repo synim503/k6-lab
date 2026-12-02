@@ -91,7 +91,7 @@ public final class SetupWizard {
                                 : "<p>Приложение запускается, страница обновится сама. Логин администратора: <b>admin</b>, пароль: <b>"
                                 + esc(saved.adminPassword()) + "</b> (запишите его).</p>";
                         send(ex, 200, page("Готово", "<div class='ok'>Настройки сохранены в <code>" + esc(configFile.toString()) + "</code>.</div>"
-                                + pwdNote + "<script>setTimeout(function(){location.href='/login'},12000)</script>"));
+                                + pwdNote + "<script>setTimeout(function(){location.href='/app/login'},12000)</script>"));
                         done.countDown();
                     }
                 }

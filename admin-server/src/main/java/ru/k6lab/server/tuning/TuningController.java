@@ -102,7 +102,7 @@ public class TuningController {
             if (!problems.isEmpty()) {
                 ra.addFlashAttribute("error", String.join("; ", problems));
             }
-        } catch (IllegalArgumentException e) {
+        } catch (IllegalArgumentException | IllegalStateException e) {
             ra.addFlashAttribute("error", e.getMessage());
         }
         return "redirect:/tuning";
@@ -234,7 +234,7 @@ public class TuningController {
         try {
             List<String> results = action.apply(ids);
             ra.addFlashAttribute("info", title + ": " + String.join("; ", results));
-        } catch (IllegalArgumentException e) {
+        } catch (IllegalArgumentException | IllegalStateException e) {
             ra.addFlashAttribute("error", e.getMessage());
         }
         return "redirect:/tuning";

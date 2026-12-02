@@ -1,6 +1,10 @@
 package ru.k6lab.server.api;
 
 import org.springframework.data.domain.Page;
+import org.springframework.http.ContentDisposition;
+import org.springframework.http.HttpHeaders;
+import org.springframework.http.MediaType;
+import org.springframework.http.ResponseEntity;
 import org.springframework.web.bind.annotation.GetMapping;
 import org.springframework.web.bind.annotation.PathVariable;
 import org.springframework.web.bind.annotation.PostMapping;
@@ -19,12 +23,15 @@ import ru.k6lab.server.load.LoadProfileStore;
 import ru.k6lab.server.load.LoadService;
 import ru.k6lab.server.load.RunPlan;
 import ru.k6lab.server.load.RunPlanner;
+import ru.k6lab.server.metrics.RunHistoryService;
 import ru.k6lab.server.result.ChartRenderer;
 import ru.k6lab.server.result.CustomChartService;
 import ru.k6lab.server.result.ResultData;
+import ru.k6lab.server.result.RunComparisonService;
 import ru.k6lab.server.result.StepResultService;
 import ru.k6lab.server.run.K6Flag;
 import ru.k6lab.server.run.Run;
+import ru.k6lab.server.run.RunEventBroadcaster;
 import ru.k6lab.server.run.RunLogService;
 import ru.k6lab.server.run.RunOrchestrator;
 import ru.k6lab.server.run.RunService;
@@ -35,6 +42,7 @@ import ru.k6lab.server.script.Script;
 import ru.k6lab.server.script.ScriptService;
 
 import java.io.IOException;
+import java.nio.charset.StandardCharsets;
 import java.security.Principal;
 import java.time.Instant;
 import java.util.ArrayList;
@@ -59,6 +67,8 @@ public class RunApiController {
     private final RunService runs;
     private final RunViewService runViews;
     private final RunOrchestrator orchestrator;
+    private final RunEventBroadcaster broadcaster;
+    private final RunHistoryService history;
     private final RunLogService runLogs;
     private final RunPlanner planner;
     private final ScriptService scripts;
@@ -68,21 +78,26 @@ public class RunApiController {
     private final LoadService load;
     private final LoadProfileStore profileStore;
     private final StepResultService results;
+    private final RunComparisonService comparison;
     private final CustomChartService customCharts;
     private final ru.k6lab.server.result.ReportService reports;
     private final ru.k6lab.server.settings.SettingsService settings;
 
     public RunApiController(RunService runs, RunViewService runViews, RunOrchestrator orchestrator,
+                            RunEventBroadcaster broadcaster, RunHistoryService history,
                             RunLogService runLogs, RunPlanner planner, ScriptService scripts,
                             GitRepoService gitRepos, GeneratorRepository generators,
                             ScheduledRunService schedule, LoadService load,
                             LoadProfileStore profileStore, StepResultService results,
+                            RunComparisonService comparison,
                             CustomChartService customCharts,
                             ru.k6lab.server.result.ReportService reports,
                             ru.k6lab.server.settings.SettingsService settings) {
         this.runs = runs;
         this.runViews = runViews;
         this.orchestrator = orchestrator;
+        this.broadcaster = broadcaster;
+        this.history = history;
         this.runLogs = runLogs;
         this.planner = planner;
         this.scripts = scripts;
@@ -92,6 +107,7 @@ public class RunApiController {
         this.load = load;
         this.profileStore = profileStore;
         this.results = results;
+        this.comparison = comparison;
         this.customCharts = customCharts;
         this.reports = reports;
         this.settings = settings;
@@ -123,11 +139,17 @@ public class RunApiController {
         detailsByProfile.put("", summaryOf("Базовая нагрузка скрипта", basePlan, s.getEnv(), load.profileOperationNames(id).getOrDefault(0L, basePlan.operations().stream().map(o -> o.getName()).toList())));
 
         Long firstValidProfileId = null;
+        Map<Long, Integer> genCountByProfile = new LinkedHashMap<>();
         for (var p : profList) {
+            Integer pgc = load.profileGeneratorCount(id, p.id());
+            int effGens = pgc != null && pgc >= 1 ? pgc : Math.max(1, s.getGeneratorCount());
+            genCountByProfile.put(p.id(), effGens);
             try {
                 var built = load.fromProfile(id, p.id());
-                RunPlan pp = planner.plan(id, s.getGeneratorCount(), built);
-                detailsByProfile.put(String.valueOf(p.id()), summaryOf(p.name(), pp, built.env(), pp.operations().stream().map(o -> o.getName()).toList()));
+                RunPlan pp = planner.plan(id, effGens, built);
+                Map<String, Object> sum = summaryOf(p.name(), pp, built.env(), pp.operations().stream().map(o -> o.getName()).toList());
+                sum.put("generatorCount", effGens);
+                detailsByProfile.put(String.valueOf(p.id()), sum);
                 if (firstValidProfileId == null && pp.ok()) {
                     firstValidProfileId = p.id();
                 }
@@ -135,6 +157,7 @@ public class RunApiController {
                 Map<String, Object> bad = new LinkedHashMap<>();
                 bad.put("title", p.name());
                 bad.put("durationSec", 0);
+                bad.put("generatorCount", effGens);
                 bad.put("env", Map.of());
                 bad.put("errors", List.of(e.getMessage() != null ? e.getMessage() : "Профиль повреждён"));
                 bad.put("ops", List.of());
@@ -157,11 +180,14 @@ public class RunApiController {
         out.put("selectedProfileId", selected);
         out.put("autoSelectedProfile", autoSelected);
         out.put("blockReason", runs.blockReason().orElse(null));
-        out.put("profiles", profList.stream().map(p -> Map.of(
-                "id", p.id(),
-                "name", p.name(),
-                "folder", p.folder() != null ? p.folder() : ""
-        )).toList());
+        out.put("profiles", profList.stream().map(p -> {
+            Map<String, Object> pm = new LinkedHashMap<>();
+            pm.put("id", p.id());
+            pm.put("name", p.name());
+            pm.put("folder", p.folder() != null ? p.folder() : "");
+            pm.put("generatorCount", genCountByProfile.getOrDefault(p.id(), Math.max(1, s.getGeneratorCount())));
+            return pm;
+        }).toList());
         out.put("profileDetails", detailsByProfile);
         out.put("pendingScheduleCount", schedule.pendingOf(id).size());
         out.put("generators", allGens.stream().map(g -> {
@@ -279,13 +305,33 @@ public class RunApiController {
         return out;
     }
 
-    @GetMapping("/runs/{id}")
+    @GetMapping("/runs/compare")
+    public Map<String, Object> compareRuns(@RequestParam(defaultValue = "") String ids) {
+        List<Long> parsedIds = Arrays.stream(ids.split(","))
+                .map(String::trim)
+                .filter(s -> !s.isEmpty())
+                .map(s -> {
+                    try {
+                        return Long.parseLong(s);
+                    } catch (NumberFormatException e) {
+                        return null;
+                    }
+                })
+                .filter(v -> v != null && v > 0)
+                .distinct()
+                .toList();
+        return Map.of("runs", comparison.compare(parsedIds));
+    }
+
+    @GetMapping("/runs/{id:\\d+}")
     public Map<String, Object> runDetail(@PathVariable Long id) {
         RunViewService.RunView rv = runViews.view(id);
         Run r = rv.run();
         Map<String, Object> runDto = DashboardApiController.toRunViewDto(rv);
         runDto.put("initSec", r.getInitSec());
         runDto.put("k6Flags", r.getRequest() != null ? r.getRequest().get("k6Flags") : null);
+        runDto.put("baselineRunId", runs.findBaselineRunId(r));
+        runDto.put("isExternallyControlled", rv.canControl());
 
         String grafanaUrl = null;
         String tpl = settings.get(ru.k6lab.server.settings.SettingsService.GRAFANA_URL_TPL, "");
@@ -365,18 +411,61 @@ public class RunApiController {
     @GetMapping("/runs/{id}/logs")
     public Map<String, Object> runLogs(@PathVariable Long id,
                                        @RequestParam(defaultValue = "400") int limit,
-                                       @RequestParam(required = false) Long generatorId) {
-        List<RunLogService.Row> rows = runLogs.tail(id, Math.min(2000, Math.max(50, limit)));
-        var filtered = rows.stream()
-                .filter(r -> generatorId == null || generatorId.equals(r.generatorId()))
-                .map(r -> Map.of(
-                        "ts", r.ts(),
-                        "generatorId", r.generatorId() != null ? r.generatorId() : 0L,
-                        "level", r.level() != null ? r.level() : "INFO",
-                        "line", r.line() != null ? r.line() : ""
-                ))
+                                       @RequestParam(required = false) Long generatorId,
+                                       @RequestParam(required = false) Long afterId) {
+        List<RunLogService.Row> rows = runLogs.tail(id, Math.min(2000, Math.max(50, limit)), generatorId, afterId);
+        var mapped = rows.stream()
+                .map(r -> {
+                    Map<String, Object> lm = new LinkedHashMap<>();
+                    lm.put("id", r.id());
+                    lm.put("ts", r.ts());
+                    lm.put("generatorId", r.generatorId() != null ? r.generatorId() : 0L);
+                    lm.put("level", r.level() != null ? r.level() : "INFO");
+                    lm.put("line", r.line() != null ? r.line() : "");
+                    return lm;
+                })
                 .toList();
-        return Map.of("lines", filtered);
+        return Map.of("lines", mapped);
+    }
+
+    @GetMapping(value = "/runs/{id}/metrics/history", produces = MediaType.APPLICATION_JSON_VALUE)
+    public String runMetricsHistory(@PathVariable Long id,
+                                    @RequestParam(required = false) Long afterTs) {
+        List<String> live = broadcaster.metricsHistory(id);
+        try {
+            live = history.completeAfter(runs.get(id), live, afterTs);
+        } catch (IllegalArgumentException e) {
+            if (afterTs != null && afterTs > 0) {
+                live = List.of();
+            }
+        }
+        List<String> clean = live.stream().filter(s -> s != null && !s.isBlank()).toList();
+        return "[" + String.join(",", clean) + "]";
+    }
+
+    @PostMapping("/runs/{id}/baseline")
+    public Map<String, Object> setBaseline(@PathVariable Long id,
+                                           @RequestBody(required = false) Map<String, Object> body) {
+        boolean next = body == null || !body.containsKey("baseline") || Boolean.TRUE.equals(body.get("baseline"));
+        Run updated = runs.setBaseline(id, next);
+        Map<String, Object> res = new LinkedHashMap<>();
+        res.put("ok", true);
+        res.put("baseline", updated.isBaseline());
+        res.put("baselineRunId", runs.findBaselineRunId(updated));
+        return res;
+    }
+
+    @GetMapping(value = "/runs/{id}/report.md", produces = "text/markdown;charset=UTF-8")
+    public ResponseEntity<byte[]> reportMarkdown(@PathVariable Long id,
+                                                 @RequestParam(defaultValue = "false") boolean inline) {
+        byte[] body = reports.renderMarkdown(id).getBytes(StandardCharsets.UTF_8);
+        ResponseEntity.BodyBuilder b = ResponseEntity.ok()
+                .contentType(new MediaType("text", "markdown", StandardCharsets.UTF_8));
+        if (!inline) {
+            b.header(HttpHeaders.CONTENT_DISPOSITION,
+                    ContentDisposition.attachment().filename("run-" + id + "-report.md").build().toString());
+        }
+        return b.body(body);
     }
 
     @PostMapping("/runs/{id}/stop")

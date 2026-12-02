@@ -42,6 +42,7 @@ func main() {
 		logf("Не удалось открыть журнал событий: %v", err)
 		os.Exit(1)
 	}
+	defer journal.Close()
 	var conn *Conn
 	runs := NewRunManager(cfg, func(factory func(seq int64) any) {
 		if conn != nil {
@@ -50,6 +51,7 @@ func main() {
 			journal.Append(factory)
 		}
 	})
+	runs.SetJournal(journal)
 	conn = NewConn(cfg, journal, runs, NewSystemMetrics(cfg.Home))
 
 	ctx, cancel := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)

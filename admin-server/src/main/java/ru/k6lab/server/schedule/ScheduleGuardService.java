@@ -3,12 +3,17 @@ package ru.k6lab.server.schedule;
 import jakarta.annotation.PreDestroy;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
+import org.springframework.beans.factory.annotation.Autowired;
 import org.springframework.context.event.EventListener;
 import org.springframework.stereotype.Service;
 import ru.k6lab.server.audit.AuditService;
 import ru.k6lab.server.common.SecretMasker;
 import ru.k6lab.server.metrics.PrometheusClient;
+import ru.k6lab.server.result.ChartVariableStore;
+import ru.k6lab.server.result.CustomChartService;
+import ru.k6lab.server.run.Run;
 import ru.k6lab.server.run.RunOrchestrator;
+import ru.k6lab.server.run.RunRepository;
 import ru.k6lab.server.settings.SettingsService;
 import ru.k6lab.server.ssh.ResolvedCredential;
 import ru.k6lab.server.ssh.SshConnection;
@@ -83,6 +88,9 @@ public class ScheduleGuardService {
     private final SshConnector ssh;
     private final SshCredentialService credentials;
     private final AuditService audit;
+    private final ChartVariableStore chartVariables;
+    private final ScheduledRunStore scheduledRuns;
+    private final RunRepository runs;
     private final ExecutorService afterRunExecutor = Executors.newSingleThreadExecutor(r -> {
         Thread t = new Thread(r, "schedule-guard-worker");
         t.setDaemon(true);
@@ -91,12 +99,22 @@ public class ScheduleGuardService {
 
     public ScheduleGuardService(ScheduleGuardStore store, PrometheusClient prom, SettingsService settings,
                                 SshConnector ssh, SshCredentialService credentials, AuditService audit) {
+        this(store, prom, settings, ssh, credentials, audit, null, null, null);
+    }
+
+    @Autowired
+    public ScheduleGuardService(ScheduleGuardStore store, PrometheusClient prom, SettingsService settings,
+                                SshConnector ssh, SshCredentialService credentials, AuditService audit,
+                                ChartVariableStore chartVariables, ScheduledRunStore scheduledRuns, RunRepository runs) {
         this.store = store;
         this.prom = prom;
         this.settings = settings;
         this.ssh = ssh;
         this.credentials = credentials;
         this.audit = audit;
+        this.chartVariables = chartVariables;
+        this.scheduledRuns = scheduledRuns;
+        this.runs = runs;
     }
 
     @PreDestroy
@@ -270,9 +288,10 @@ public class ScheduleGuardService {
             return;
         }
         afterRunExecutor.submit(() -> {
+            Long scriptId = runs != null ? runs.findById(ev.runId()).map(Run::getScriptId).orElse(null) : null;
             for (ScheduleGuardStore.Guard g : list) {
                 try {
-                    checkAndRun(g.id(), true, false, false, "after_run#" + ev.runId());
+                    checkAndRun(g.id(), true, false, false, "after_run#" + ev.runId(), scriptId, ev.runId());
                 } catch (RuntimeException e) {
                     log.warn("Автопроверка #{} («{}») после run #{} завершилась ошибкой: {}", g.id(), g.name(), ev.runId(), e.toString());
                 }
@@ -292,9 +311,10 @@ public class ScheduleGuardService {
         if (list.isEmpty()) {
             return new BeforeStartResult(false, null, 0);
         }
+        Long scriptId = scheduledRuns != null ? scheduledRuns.find(scheduleId).map(ScheduledRunStore.Item::scriptId).orElse(null) : null;
         int executed = 0;
         for (ScheduleGuardStore.Guard g : list) {
-            Outcome out = checkAndRun(g.id(), true, false, false, "before_schedule#" + scheduleId);
+            Outcome out = checkAndRun(g.id(), true, false, false, "before_schedule#" + scheduleId, scriptId, null);
             if (out.sshExecuted()) {
                 executed++;
             }
@@ -317,6 +337,11 @@ public class ScheduleGuardService {
     /** Проверка метрики (и опциональный запуск SSH) для одного правила (блокировка по конкретному правилу, а не глобально). */
     public Outcome checkAndRun(long guardId, boolean executeSshIfTriggered, boolean forceSsh,
                                boolean ignoreCooldown, String reason) {
+        return checkAndRun(guardId, executeSshIfTriggered, forceSsh, ignoreCooldown, reason, null, null);
+    }
+
+    public Outcome checkAndRun(long guardId, boolean executeSshIfTriggered, boolean forceSsh,
+                               boolean ignoreCooldown, String reason, Long scriptId, Long runId) {
         Object lock = guardLocks.computeIfAbsent(guardId, k -> new Object());
         synchronized (lock) {
             ScheduleGuardStore.Guard g = get(guardId);
@@ -326,7 +351,7 @@ public class ScheduleGuardService {
             String series = null;
             boolean triggered = false;
             if (!forceSsh) {
-                MetricEval eval = evaluateMetric(g, now);
+                MetricEval eval = evaluateMetric(g, now, scriptId, runId);
                 if (eval.error() != null) {
                     store.recordCheck(g.id(), now, null, null, null, ScheduleGuardStore.LastStatus.PROM_ERROR, eval.error());
                     log.warn("Автопроверка #{} («{}», {}): {}", g.id(), g.name(), reason, eval.error());
@@ -367,7 +392,7 @@ public class ScheduleGuardService {
                 }
             } else {
                 // Принудительный запуск SSH из UI: пробуем получить текущую метрику справочно, но не блокируемся, если Prometheus недоступен
-                MetricEval eval = evaluateMetric(g, now);
+                MetricEval eval = evaluateMetric(g, now, scriptId, runId);
                 if (eval.error() == null) {
                     metricVal = eval.value();
                     series = eval.series();
@@ -379,16 +404,38 @@ public class ScheduleGuardService {
         }
     }
 
+    public String expandPromql(String promql, Long scriptId, Long runId) {
+        if (promql == null || promql.isBlank()) {
+            return "";
+        }
+        Map<String, String> vars = chartVariables != null ? chartVariables.mapAll(scriptId) : Map.of();
+        long rangeSec = Math.max(15L, 3L * settings.pushIntervalSec());
+        return CustomChartService.expandQuery(promql, runId != null ? runId : 0L, rangeSec, vars)
+                .replace("{{range}}", rangeSec + "s");
+    }
+
+    private static boolean emptyVectorMeansZeroHealthy(ScheduleGuardStore.Cmp cmp, double threshold) {
+        return (cmp == ScheduleGuardStore.Cmp.LTE || cmp == ScheduleGuardStore.Cmp.LT) && threshold >= 0.0;
+    }
+
     /** Оценивает PromQL-запрос и выбирает наихудшую серию для направления сравнения (> max, < min). */
     public MetricEval evaluateMetric(ScheduleGuardStore.Guard g, Instant at) {
+        return evaluateMetric(g, at, null, null);
+    }
+
+    public MetricEval evaluateMetric(ScheduleGuardStore.Guard g, Instant at, Long scriptId, Long runId) {
         SettingsService.Prometheus p = settings.prometheus();
         if (p == null || !p.configured()) {
             return new MetricEval(null, null, false, "Prometheus не настроен (укажите URL в разделе «Настройки»)");
         }
+        String expanded = expandPromql(g.promql(), scriptId, runId);
         try {
-            List<PrometheusClient.Sample> samples = prom.query(p, g.promql(), at);
+            List<PrometheusClient.Sample> samples = prom.query(p, expanded, at);
             if (samples.isEmpty()) {
-                return new MetricEval(null, null, false, "Prometheus не вернул данных по запросу: " + g.promql());
+                if (emptyVectorMeansZeroHealthy(g.cmp(), g.threshold())) {
+                    return new MetricEval(0.0, "", false, null);
+                }
+                return new MetricEval(null, null, false, "Prometheus не вернул данных по запросу: " + expanded);
             }
             PrometheusClient.Sample worst = samples.get(0);
             boolean high = g.cmp().triggersHigh();
@@ -423,9 +470,16 @@ public class ScheduleGuardService {
             return new PromqlTestResult(false, null, null, null, false, thrText, List.of(), null,
                     "Prometheus не настроен (укажите URL в разделе «Настройки»)");
         }
+        String expanded = expandPromql(q, null, null);
         try {
-            List<PrometheusClient.Sample> raw = prom.query(p, q, Instant.now());
+            List<PrometheusClient.Sample> raw = prom.query(p, expanded, Instant.now());
             if (raw.isEmpty()) {
+                if (emptyVectorMeansZeroHealthy(c, threshold)) {
+                    String zeroFmt = formatVal(0.0, u);
+                    return new PromqlTestResult(true, 0.0, zeroFmt, "", false, thrText, List.of(),
+                            "В норме: пустой вектор Prometheus интерпретирован как " + zeroFmt
+                                    + " (порог " + thrText + ") — SSH-скрипт не нужен.", null);
+                }
                 return new PromqlTestResult(false, null, null, null, false, thrText, List.of(), null,
                         "Prometheus не вернул данных по запросу (пустой результат)");
             }

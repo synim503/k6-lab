@@ -263,15 +263,21 @@ public class RunService {
         } else if (script.getStopCriteria() != null) {
             rawStop.putAll(script.getStopCriteria());
         }
+        var stopCfg = LoadCriteria.stop(rawStop);
+        var baseSuccess = LoadCriteria.success(script.getSuccessCriteria());
+        var effectiveSuccess = (baseSuccess.maxDroppedPct() <= 0 && stopCfg.droppedEnabled() && stopCfg.maxDroppedPct() > 0)
+                ? new ru.k6lab.core.analysis.StepAnalysis.SuccessCriteria(
+                        baseSuccess.minRatePct(), baseSuccess.maxDropped(), baseSuccess.maxCpuPct(), stopCfg.maxDroppedPct())
+                : baseSuccess;
+        int actualWarmupSec = plan.warmupSec();
         return new RunSnapshot(
                 new RunSnapshot.ScriptInfo(script.getId(), script.getName(), v.getId(), v.getNumber(), v.getSha256(), v.getEntrypoint(),
                         v.getSource().name(), v.getCommitHash(), v.getGitBranch()),
                 ov != null && ov.env() != null ? new java.util.LinkedHashMap<>(ov.env()) : built != null ? new java.util.LinkedHashMap<>(built.env()) : script.getEnv(), ops, steps, plan.gracefulStopSec(), plan.gracefulRampDownSec(), data,
-                LoadCriteria.stopToMap(LoadCriteria.stop(rawStop), LoadCriteria.customChecks(rawStop)),
-                LoadCriteria.successToMap(LoadCriteria.success(script.getSuccessCriteria())), false,
+                LoadCriteria.stopToMap(stopCfg, LoadCriteria.customChecks(rawStop)),
+                LoadCriteria.successToMap(effectiveSuccess), v != null && v.isUsesHelper(),
                 List.of(), null, withScheduleNote(plan.warnings(), ov),
-                plan.steps().isEmpty() || plan.steps().get(0).rampSec() <= 0 ? null
-                        : new RunSnapshot.Warmup(plan.steps().get(0).rampSec(), 0));
+                actualWarmupSec <= 0 ? null : new RunSnapshot.Warmup(actualWarmupSec, 0));
     }
 
     /** Предупреждения плана плюс пометка, что запуск шёл по расписанию с изменённой нагрузкой или переменными. */
@@ -385,51 +391,35 @@ public class RunService {
         return res;
     }
 
-    /** Быстрая агрегация счётчиков статусов без чтения тяжёлых JSON-колонок. */
+    /** Быстрая агрегация счётчиков статусов одним SQL-запросом без чтения тяжёлых JSON-колонок. */
     public Map<String, Long> groupCounts(Long scriptId) {
-        long all = scriptId == null
-                ? runs.count()
-                : runs.count((root, cq, cb) -> cb.equal(root.get("scriptId"), scriptId));
-        long active = runs.count((root, cq, cb) -> {
-            var p = root.get("status").in(RunStatus.QUEUED, RunStatus.PREPARING, RunStatus.RUNNING, RunStatus.STOPPING);
-            return scriptId == null ? p : cb.and(cb.equal(root.get("scriptId"), scriptId), p);
-        });
-        long ok = runs.count((root, cq, cb) -> {
-            var p = cb.and(
-                    cb.equal(root.get("status"), RunStatus.FINISHED),
-                    cb.isFalse(root.get("thresholdsFailed")),
-                    cb.isFalse(root.get("degraded")),
-                    cb.isNull(root.get("stopReason"))
-            );
-            return scriptId == null ? p : cb.and(cb.equal(root.get("scriptId"), scriptId), p);
-        });
-        long issues = runs.count((root, cq, cb) -> {
-            var p = cb.or(
-                    cb.equal(root.get("status"), RunStatus.FAILED),
-                    cb.isTrue(root.get("thresholdsFailed")),
-                    cb.isTrue(root.get("degraded"))
-            );
-            return scriptId == null ? p : cb.and(cb.equal(root.get("scriptId"), scriptId), p);
-        });
-        long stopped = runs.count((root, cq, cb) -> {
-            var p = cb.or(
-                    cb.equal(root.get("status"), RunStatus.ABORTED),
-                    cb.isNotNull(root.get("stopReason"))
-            );
-            return scriptId == null ? p : cb.and(cb.equal(root.get("scriptId"), scriptId), p);
-        });
+        RunRepository.GroupCountsProjection p = runs.aggregateGroupCounts(scriptId);
         Map<String, Long> m = new LinkedHashMap<>();
-        m.put("all", all);
-        m.put("active", active);
-        m.put("ok", ok);
-        m.put("issues", issues);
-        m.put("stopped", stopped);
+        m.put("all", p == null ? 0L : p.getAllCount());
+        m.put("active", p == null ? 0L : p.getActiveCount());
+        m.put("ok", p == null ? 0L : p.getOkCount());
+        m.put("issues", p == null ? 0L : p.getIssuesCount());
+        m.put("stopped", p == null ? 0L : p.getStoppedCount());
         return m;
     }
 
     /** Run, занимающие генераторы (для восстановления после рестарта сервера). */
     public List<Run> activeRuns() {
         return runs.findByStatusIn(List.of(RunStatus.PREPARING, RunStatus.RUNNING, RunStatus.STOPPING));
+    }
+
+    /** Последний запуск для каждого скрипта из переданного списка одним SQL-запросом (без N+1). */
+    public Map<Long, Run> latestByScriptIds(java.util.Collection<Long> scriptIds) {
+        if (scriptIds == null || scriptIds.isEmpty()) {
+            return Map.of();
+        }
+        Map<Long, Run> out = new java.util.HashMap<>();
+        for (Run r : runs.findLatestByScriptIds(scriptIds)) {
+            if (r.getScriptId() != null) {
+                out.put(r.getScriptId(), r);
+            }
+        }
+        return out;
     }
 
     /** Run, уже занимающие или ожидающие выдачи генераторов (включая QUEUED, чтобы планировщик не бронировал те же хосты поверх них). */
@@ -502,6 +492,10 @@ public class RunService {
         return Boolean.TRUE.equals(tx.execute(st -> runGenerators.consumeArtifactIfUnused(runGeneratorId, now) > 0));
     }
 
+    public void touchArtifactConsumed(Long runGeneratorId, Instant now) {
+        tx.executeWithoutResult(st -> runGenerators.touchArtifactConsumed(runGeneratorId, now));
+    }
+
     public void saveSteps(Long runId, List<RunStep> steps) {
         tx.executeWithoutResult(st -> {
             runSteps.deleteByRunId(runId);
@@ -562,6 +556,42 @@ public class RunService {
             r.setRequest(reqCopy);
         });
         audit.record("run.report_config", "run", runId, null);
+    }
+
+    /**
+     * Закрепляет/снимает эталонный (baseline) флаг на прогоне. При установке {@code baseline = true}
+     * снимает прежний эталон того же {@code (scriptId, loadProfileId)}, чтобы у пары скрипт/профиль был один эталон.
+     */
+    public Run setBaseline(Long runId, boolean baseline) {
+        Run updated = tx.execute(st -> {
+            Run r = runs.findById(runId).orElseThrow(() -> new IllegalArgumentException("Запуск не найден"));
+            if (baseline && r.getScriptId() != null) {
+                Object lp = r.getRequest() != null ? r.getRequest().get("loadProfileId") : null;
+                String profileStr = lp == null ? "" : String.valueOf(lp).trim();
+                if (!profileStr.isEmpty()) {
+                    runs.clearBaselineForProfile(r.getScriptId(), profileStr, r.getId());
+                } else {
+                    runs.clearBaselineForBaseLoad(r.getScriptId(), r.getId());
+                }
+            }
+            r.setBaseline(baseline);
+            return runs.saveAndFlush(r);
+        });
+        audit.record("run.baseline", "run", runId, Map.of("baseline", updated.isBaseline()));
+        return updated;
+    }
+
+    /** Возвращает ID текущего эталонного прогона для той же пары {@code (scriptId, loadProfileId)}, если он назначен. */
+    public Long findBaselineRunId(Run run) {
+        if (run == null || run.getScriptId() == null) {
+            return null;
+        }
+        Object lp = run.getRequest() != null ? run.getRequest().get("loadProfileId") : null;
+        String profileStr = lp == null ? "" : String.valueOf(lp).trim();
+        if (!profileStr.isEmpty()) {
+            return runs.findBaselineRunIdForProfile(run.getScriptId(), profileStr).orElse(null);
+        }
+        return runs.findBaselineRunIdForBaseLoad(run.getScriptId()).orElse(null);
     }
 
     public JsonNode config(Run run) {

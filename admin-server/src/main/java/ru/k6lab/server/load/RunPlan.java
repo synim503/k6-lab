@@ -27,4 +27,17 @@ public record RunPlan(Script script, ScriptVersion version, List<LoadOperation> 
                 : (int) Math.min(Integer.MAX_VALUE, ru.k6lab.core.k6config.ConfigDuration.of(config).totalSec());
         return Math.max(bySteps, byConfig);
     }
+
+    /** Фактически настроенная длительность прогрева в секундах (0, если прогрев не задан). */
+    public int warmupSec() {
+        if (operations == null || operations.isEmpty()) {
+            return 0;
+        }
+        return operations.stream()
+                .filter(LoadOperation::isEnabled)
+                .map(LoadOperation::toSpec)
+                .mapToInt(ru.k6lab.core.k6config.K6ConfigGenerator::warmupEndSec)
+                .max()
+                .orElse(0);
+    }
 }

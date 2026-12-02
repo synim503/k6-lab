@@ -167,7 +167,19 @@ export function TuningPage() {
   const { data, isLoading } = useQuery<TuningIndexResponse>({
     queryKey: ['tuning'],
     queryFn: () => apiFetch('/api/v1/tuning'),
-    refetchInterval: 5000,
+    refetchInterval: (q) => {
+      const list = q.state.data?.rows || [];
+      const hasActive = list.some((r) => {
+        const pSt = String(r.profile?.status || '').toUpperCase();
+        const tSt = String(r.tuning?.status || '').toUpperCase();
+        return (
+          ['RUNNING', 'PENDING', 'WAITING_HOST_KEY'].includes(pSt) ||
+          ['RUNNING', 'PENDING', 'WAITING_HOST_KEY'].includes(tSt)
+        );
+      });
+      return hasActive ? 5000 : false;
+    },
+    refetchIntervalInBackground: false,
   });
 
   const rows = data?.rows || [];
@@ -418,12 +430,24 @@ export function TuningPage() {
                 size="xs"
                 disabled={!refHostId}
                 loading={rolloutMut.isPending}
-                onClick={() =>
-                  rolloutMut.mutate({
-                    sourceId: Number(refHostId),
-                    ids: selectedIds.length > 0 ? selectedIds : null,
-                  })
-                }
+                onClick={async () => {
+                  const targetLabel =
+                    selectedIds.length > 0
+                      ? `выбранных хостах (${selectedIds.length})`
+                      : `всех хостах кластера (${rows.length})`;
+                  const ok = await confirm({
+                    title: 'Раскатать эталонные настройки sysctl?',
+                    message: `Параметры ядра Linux с хоста «${refRow?.name || refHostId}» будут применены на ${targetLabel}.`,
+                    confirmText: 'Раскатать настройки',
+                    variant: 'warning',
+                  });
+                  if (ok) {
+                    rolloutMut.mutate({
+                      sourceId: Number(refHostId),
+                      ids: selectedIds.length > 0 ? selectedIds : null,
+                    });
+                  }
+                }}
               >
                 <Share2 className="h-3.5 w-3.5" />
                 {selectedIds.length > 0
@@ -495,7 +519,15 @@ export function TuningPage() {
               size="sm"
               disabled={selectedIds.length === 0}
               loading={applyMut.isPending}
-              onClick={() => applyMut.mutate()}
+              onClick={async () => {
+                const ok = await confirm({
+                  title: 'Применить рекомендации sysctl?',
+                  message: `Рекомендованные параметры ядра Linux будут применены на выбранных генераторах (${selectedIds.length}).`,
+                  confirmText: 'Применить',
+                  variant: 'warning',
+                });
+                if (ok) applyMut.mutate();
+              }}
             >
               <CheckCircle2 className="h-3.5 w-3.5" />
               Применить рекомендации
@@ -505,7 +537,15 @@ export function TuningPage() {
               size="sm"
               disabled={selectedIds.length === 0}
               loading={rollbackMut.isPending}
-              onClick={() => rollbackMut.mutate()}
+              onClick={async () => {
+                const ok = await confirm({
+                  title: 'Откатить тюнинг на выбранных хостах?',
+                  message: `Исходные параметры sysctl будут восстановлены на выбранных генераторах (${selectedIds.length}).`,
+                  confirmText: 'Откатить',
+                  variant: 'warning',
+                });
+                if (ok) rollbackMut.mutate();
+              }}
             >
               <RotateCcw className="h-3.5 w-3.5" />
               Откатить выбранные
@@ -695,12 +735,24 @@ export function TuningPage() {
                           variant="secondary"
                           size="xs"
                           loading={applyOptMut.isPending}
-                          onClick={() =>
-                            applyOptMut.mutate({
-                              id: op.id,
-                              ids: selectedIds.length > 0 ? selectedIds : null,
-                            })
-                          }
+                          onClick={async () => {
+                            const targetLabel =
+                              selectedIds.length > 0
+                                ? `выбранные хосты (${selectedIds.length})`
+                                : `все хосты кластера (${rows.length})`;
+                            const ok = await confirm({
+                              title: 'Раскатать профиль оптимизации?',
+                              message: `Профиль «${op.name}» (${keys.length} парам. sysctl) будет применён на ${targetLabel}.`,
+                              confirmText: 'Раскатать профиль',
+                              variant: 'warning',
+                            });
+                            if (ok) {
+                              applyOptMut.mutate({
+                                id: op.id,
+                                ids: selectedIds.length > 0 ? selectedIds : null,
+                              });
+                            }
+                          }}
                         >
                           <Play className="h-3 w-3" />
                           {selectedIds.length > 0

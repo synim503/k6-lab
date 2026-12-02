@@ -134,16 +134,19 @@ public class RunController {
         return broadcaster.subscribeMetrics(id);
     }
 
-    /** Все точки метрик с начала теста (массив JSON): график на странице строится целиком, затем дополняется live-потоком. */
+    /** Все точки метрик с начала теста (или после {@code afterTs} мс): график на странице строится целиком, затем дополняется дельтой. */
     @GetMapping(value = "/{id}/metrics/history", produces = MediaType.APPLICATION_JSON_VALUE)
     @org.springframework.web.bind.annotation.ResponseBody
-    public String metricsHistory(@PathVariable Long id) {
+    public String metricsHistory(@PathVariable Long id,
+                                 @RequestParam(required = false) Long afterTs) {
         List<String> live = broadcaster.metricsHistory(id);
         // в памяти истории нет или она неполная (запуск завершён давно, сервер перезапускали посреди теста) - недостающее берётся из Prometheus
         try {
-            live = history.complete(runService.get(id), live);
+            live = history.completeAfter(runService.get(id), live, afterTs);
         } catch (IllegalArgumentException e) {
-            // запуска в БД нет: отдаётся то, что есть в памяти (возможно, ничего)
+            if (afterTs != null && afterTs > 0) {
+                live = List.of();
+            }
         }
         List<String> clean = live.stream().filter(s -> s != null && !s.isBlank()).toList();
         return "[" + String.join(",", clean) + "]";

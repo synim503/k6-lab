@@ -100,6 +100,9 @@ public class RunGenerator {
     @Column(name = "artifact_consumed_at")
     private Instant artifactConsumedAt;
 
+    @Column(name = "slot_released", nullable = false)
+    private boolean slotReleased;
+
     public String segment() {
         return segmentStart + ":" + segmentEnd;
     }

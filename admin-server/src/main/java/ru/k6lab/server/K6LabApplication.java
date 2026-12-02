@@ -20,7 +20,8 @@ public class K6LabApplication {
         // сначала запускается мастер настройки. Серверная установка (K6LAB_DB_URL в окружении) мастер пропускает.
         Path config = Path.of(SetupWizard.CONFIG_FILE).toAbsolutePath();
         if (SetupWizard.needed(config, System.getenv())) {
-            int port = Integer.parseInt(System.getenv().getOrDefault("K6LAB_HTTP_PORT", "8080"));
+            String rawPort = System.getenv("K6LAB_HTTP_PORT");
+            int port = (rawPort == null || rawPort.isBlank()) ? 8080 : Integer.parseInt(rawPort.trim());
             SetupWizard.run(config, port);
         }
         if (java.nio.file.Files.isRegularFile(config)) {

@@ -76,7 +76,23 @@ public class UserService implements UserDetailsService {
         AppUser u = users.findById(id).orElseThrow();
         u.setPasswordHash(encoder.encode(rawPassword));
         audit.record("user.password", "user", id, null);
-        expireUserSessions(u.getUsername());
+        expireUserSessions(u.getUsername(), null);
+    }
+
+    @Transactional
+    public void changeOwnPassword(String username, String currentPassword, String newPassword, String keepSessionId) {
+        if (username == null || username.isBlank()) {
+            throw new IllegalArgumentException("Требуется вход в систему");
+        }
+        AppUser u = users.findByUsername(username.trim())
+                .orElseThrow(() -> new java.util.NoSuchElementException("Пользователь не найден"));
+        if (currentPassword == null || currentPassword.isEmpty() || !encoder.matches(currentPassword, u.getPasswordHash())) {
+            throw new IllegalArgumentException("Неверный текущий пароль");
+        }
+        validatePassword(newPassword);
+        u.setPasswordHash(encoder.encode(newPassword));
+        audit.record("user.password.self", "user", u.getId(), null);
+        expireUserSessions(u.getUsername(), keepSessionId);
     }
 
     @Transactional
@@ -92,7 +108,7 @@ public class UserService implements UserDetailsService {
         u.setEnabled(enabled);
         audit.record("user.update", "user", id, java.util.Map.of("role", role, "enabled", enabled));
         if (mustExpire) {
-            expireUserSessions(u.getUsername());
+            expireUserSessions(u.getUsername(), null);
         }
     }
 
@@ -107,16 +123,19 @@ public class UserService implements UserDetailsService {
         }
         users.delete(u);
         audit.record("user.delete", "user", id, java.util.Map.of("username", u.getUsername()));
-        expireUserSessions(u.getUsername());
+        expireUserSessions(u.getUsername(), null);
     }
 
-    private void expireUserSessions(String username) {
+    private void expireUserSessions(String username, String keepSessionId) {
         if (sessions == null || username == null) {
             return;
         }
         for (Object principal : sessions.getAllPrincipals()) {
             if (principal instanceof UserDetails ud && username.equals(ud.getUsername())) {
                 for (SessionInformation info : sessions.getAllSessions(principal, false)) {
+                    if (keepSessionId != null && keepSessionId.equals(info.getSessionId())) {
+                        continue;
+                    }
                     info.expireNow();
                 }
             }
@@ -133,7 +152,9 @@ public class UserService implements UserDetailsService {
     @EventListener(ApplicationReadyEvent.class)
     @Transactional
     public void bootstrapAdmin() {
+        java.nio.file.Path configFile = java.nio.file.Path.of(ru.k6lab.server.bootstrap.SetupWizard.CONFIG_FILE).toAbsolutePath();
         if (users.count() > 0) {
+            scrubAdminPasswordAfterCommit(configFile);
             return;
         }
         String password = props.getAdminPassword();
@@ -147,6 +168,62 @@ public class UserService implements UserDetailsService {
                     password);
         } else {
             log.info("Создан администратор admin (пароль из K6LAB_ADMIN_PASSWORD)");
+        }
+        scrubAdminPasswordAfterCommit(configFile);
+    }
+
+    private void scrubAdminPasswordAfterCommit(java.nio.file.Path configFile) {
+        if (org.springframework.transaction.support.TransactionSynchronizationManager.isSynchronizationActive()) {
+            org.springframework.transaction.support.TransactionSynchronizationManager.registerSynchronization(
+                    new org.springframework.transaction.support.TransactionSynchronization() {
+                        @Override
+                        public void afterCommit() {
+                            scrubAdminPasswordFromConfig(configFile);
+                        }
+                    });
+        } else {
+            scrubAdminPasswordFromConfig(configFile);
+        }
+    }
+
+    public void scrubAdminPasswordFromConfig(java.nio.file.Path configFile) {
+        props.setAdminPassword("");
+        if (configFile == null || !java.nio.file.Files.isRegularFile(configFile)) {
+            return;
+        }
+        try {
+            java.util.Properties p = new java.util.Properties();
+            try (var in = java.nio.file.Files.newBufferedReader(configFile, java.nio.charset.StandardCharsets.UTF_8)) {
+                p.load(in);
+            }
+            if (p.remove("k6lab.admin-password") == null) {
+                return;
+            }
+            java.nio.file.Path tmp = configFile.resolveSibling(configFile.getFileName() + ".tmp");
+            java.nio.file.Files.deleteIfExists(tmp);
+            try {
+                var perms = java.nio.file.attribute.PosixFilePermissions.fromString("rw-------");
+                java.nio.file.Files.createFile(tmp, java.nio.file.attribute.PosixFilePermissions.asFileAttribute(perms));
+            } catch (UnsupportedOperationException e) {
+                java.nio.file.Files.createFile(tmp);
+                tmp.toFile().setReadable(false, false);
+                tmp.toFile().setWritable(false, false);
+                tmp.toFile().setReadable(true, true);
+                tmp.toFile().setWritable(true, true);
+            }
+            try (var out = java.nio.file.Files.newBufferedWriter(tmp, java.nio.charset.StandardCharsets.UTF_8)) {
+                p.store(out, "k6-lab. Файл содержит секреты (ключ шифрования!): храните его и не публикуйте.");
+            }
+            try {
+                java.nio.file.Files.move(tmp, configFile,
+                        java.nio.file.StandardCopyOption.REPLACE_EXISTING,
+                        java.nio.file.StandardCopyOption.ATOMIC_MOVE);
+            } catch (java.nio.file.AtomicMoveNotSupportedException e) {
+                java.nio.file.Files.move(tmp, configFile, java.nio.file.StandardCopyOption.REPLACE_EXISTING);
+            }
+            log.info("Открытый k6lab.admin-password удалён из {}", configFile);
+        } catch (java.io.IOException e) {
+            log.warn("Не удалось очистить k6lab.admin-password из {}: {}", configFile, e.getMessage());
         }
     }
 }

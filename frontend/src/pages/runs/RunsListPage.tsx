@@ -1,8 +1,10 @@
-import React, { useEffect, useMemo, useState } from 'react';
-import { Link } from 'react-router-dom';
+import React, { useCallback, useEffect, useMemo, useState } from 'react';
+import { Link, useNavigate } from 'react-router-dom';
 import { useMutation, useQuery, useQueryClient } from '@tanstack/react-query';
 import { apiFetch } from '@/lib/api';
 import { Badge, Button, Card, EmptyState, Input, Select, Spinner } from '@/components/ui/primitives';
+import { useConfirm } from '@/components/ui/ConfirmContext';
+import { useAuth } from '@/context/AuthContext';
 import {
   cn,
   conclusionVariant,
@@ -18,6 +20,7 @@ import {
   ChevronLeft,
   ChevronRight,
   Clock,
+  GitCompare,
   ListPlus,
   PlayCircle,
   RotateCcw,
@@ -32,11 +35,15 @@ type RunGroupKey = '' | 'ACTIVE' | 'OK' | 'ISSUES' | 'STOPPED';
 
 export function RunsListPage() {
   const qc = useQueryClient();
+  const navigate = useNavigate();
+  const confirm = useConfirm();
+  const { canEdit } = useAuth();
   const [scriptId, setScriptId] = useState('');
   const [group, setGroup] = useState<RunGroupKey>('');
   const [searchInput, setSearchInput] = useState('');
   const [debouncedQuery, setDebouncedQuery] = useState('');
   const [page, setPage] = useState(0);
+  const [selectedIds, setSelectedIds] = useState<number[]>([]);
 
   useEffect(() => {
     const t = setTimeout(() => {
@@ -56,6 +63,7 @@ export function RunsListPage() {
       return apiFetch(`/api/v1/runs?${sp.toString()}`);
     },
     refetchInterval: 5000,
+    refetchIntervalInBackground: false,
   });
 
   const requeueMut = useMutation({
@@ -76,6 +84,30 @@ export function RunsListPage() {
     },
     onError: (err: any) => toast.error(err.message),
   });
+
+  const toggleSelectRun = useCallback((runId: number) => {
+    setSelectedIds((prev) => {
+      if (prev.includes(runId)) return prev.filter((x) => x !== runId);
+      if (prev.length >= 6) {
+        toast.warning('Для сравнения можно выбрать не более 6 прогонов');
+        return prev;
+      }
+      return [...prev, runId];
+    });
+  }, []);
+
+  const handleStopRun = useCallback(
+    async (ar: any) => {
+      const ok = await confirm({
+        title: `Остановить прогон #${ar.id}?`,
+        message: `Тест «${ar.scriptName || `#${ar.id}`}» будет принудительно завершён на всех генераторах.`,
+        confirmText: 'Остановить прогон',
+        variant: 'danger',
+      });
+      if (ok) stopMut.mutate(ar.id);
+    },
+    [confirm, stopMut]
+  );
 
   const items: any[] = data?.items || [];
   const activeRuns: any[] = data?.activeRuns || [];
@@ -194,12 +226,12 @@ export function RunsListPage() {
                     </div>
 
                     <div className="flex items-center gap-1.5 shrink-0">
-                      {ar.canStop && (
+                      {canEdit && ar.canStop && (
                         <Button
                           variant="danger"
                           size="xs"
                           loading={stopMut.isPending}
-                          onClick={() => stopMut.mutate(ar.id)}
+                          onClick={() => handleStopRun(ar)}
                         >
                           <Square className="h-3 w-3 fill-current" />
                           Стоп
@@ -326,6 +358,54 @@ export function RunsListPage() {
         </div>
       </Card>
 
+      {/* Панель сравнения выбранных прогонов */}
+      {selectedIds.length > 0 && (
+        <div className="sticky top-2 z-20 rounded-xl border border-indigo-300 dark:border-indigo-500/40 bg-indigo-50/95 dark:bg-slate-900/95 backdrop-blur px-4 py-2.5 shadow-sm flex flex-wrap items-center justify-between gap-3">
+          <div className="flex flex-wrap items-center gap-2 text-xs">
+            <GitCompare className="h-4 w-4 text-indigo-600 dark:text-indigo-400 shrink-0" />
+            <span className="font-semibold text-slate-900 dark:text-slate-100">
+              Выбрано прогонов: {selectedIds.length}
+            </span>
+            <div className="flex flex-wrap items-center gap-1">
+              {selectedIds.map((sid) => (
+                <span
+                  key={sid}
+                  className="inline-flex items-center gap-1 rounded-md border border-indigo-200 dark:border-indigo-500/30 bg-white dark:bg-slate-800 px-2 py-0.5 font-mono text-[11px] font-semibold text-indigo-700 dark:text-indigo-300"
+                >
+                  #{sid}
+                  <button
+                    type="button"
+                    onClick={() => toggleSelectRun(sid)}
+                    className="text-slate-400 hover:text-rose-600 cursor-pointer"
+                    aria-label={`Убрать #${sid}`}
+                  >
+                    <X className="h-3 w-3" />
+                  </button>
+                </span>
+              ))}
+            </div>
+            {selectedIds.length < 2 && (
+              <span className="text-slate-500 dark:text-slate-400">
+                (выберите ещё минимум 1 прогон для сравнения, до 6)
+              </span>
+            )}
+          </div>
+          <div className="flex items-center gap-2">
+            <Button variant="ghost" size="xs" onClick={() => setSelectedIds([])}>
+              Сбросить
+            </Button>
+            <Button
+              size="xs"
+              disabled={selectedIds.length < 2}
+              onClick={() => navigate(`/runs/compare?ids=${selectedIds.join(',')}`)}
+            >
+              <GitCompare className="h-3.5 w-3.5" />
+              Сравнить прогоны
+            </Button>
+          </div>
+        </div>
+      )}
+
       {/* Сгруппированный по датам список запусков */}
       {items.length === 0 ? (
         <Card>
@@ -351,6 +431,7 @@ export function RunsListPage() {
               <Card className="overflow-hidden divide-y divide-slate-100">
                 {dg.runs.map((r) => {
                   const st = runStatusMeta(r.status, r.thresholdsFailed);
+                  const isSelected = selectedIds.includes(r.id);
                   const durSec =
                     r.startedAt && r.finishedAt
                       ? Math.max(
@@ -367,11 +448,24 @@ export function RunsListPage() {
                       key={r.id}
                       className={cn(
                         'flex flex-col lg:flex-row lg:items-center justify-between gap-2.5 px-4 py-3 border-l-4 transition-colors hover:bg-slate-50/70',
-                        rowAccentClass(r)
+                        rowAccentClass(r),
+                        isSelected && 'bg-indigo-50/50 dark:bg-indigo-950/20'
                       )}
                     >
-                      {/* Левая часть: ID + Время + Скрипт + Причина */}
+                      {/* Левая часть: Чекбокс + ID + Время + Скрипт + Причина */}
                       <div className="flex flex-wrap sm:flex-nowrap items-start sm:items-center gap-3 min-w-0 flex-1">
+                        <label
+                          className="flex items-center pt-0.5 sm:pt-0 cursor-pointer shrink-0"
+                          title="Выбрать прогон для сравнения (от 2 до 6)"
+                        >
+                          <input
+                            type="checkbox"
+                            checked={isSelected}
+                            onChange={() => toggleSelectRun(r.id)}
+                            className="h-4 w-4 rounded border-slate-300 text-indigo-600 focus:ring-indigo-500 cursor-pointer"
+                          />
+                        </label>
+
                         <div className="w-24 shrink-0">
                           <Link
                             to={`/runs/${r.id}`}
@@ -393,6 +487,11 @@ export function RunsListPage() {
                             >
                               {r.scriptName}
                             </Link>
+                            {r.baseline && (
+                              <span className="inline-flex items-center gap-1 rounded-md border border-amber-300 dark:border-amber-500/40 bg-amber-50 dark:bg-amber-950/40 px-1.5 py-0.5 text-[11px] font-semibold text-amber-800 dark:text-amber-200">
+                                ★ Эталон
+                              </span>
+                            )}
                             {r.loadProfileName && <Badge variant="info">{r.loadProfileName}</Badge>}
                           </div>
 
@@ -427,23 +526,27 @@ export function RunsListPage() {
                         </div>
 
                         <div className="inline-flex items-center gap-1">
-                          <Button
-                            variant="ghost"
-                            size="xs"
-                            title="Повторить в конец очереди"
-                            onClick={() => requeueMut.mutate({ id: r.id, position: 'back' })}
-                          >
-                            <RotateCcw className="h-3.5 w-3.5 text-slate-500" />
-                            <span className="hidden sm:inline">Повторить</span>
-                          </Button>
-                          <Button
-                            variant="ghost"
-                            size="icon"
-                            title="Поставить первым в очередь (сразу после текущего)"
-                            onClick={() => requeueMut.mutate({ id: r.id, position: 'front' })}
-                          >
-                            <ListPlus className="h-3.5 w-3.5 text-indigo-600" />
-                          </Button>
+                          {canEdit && (
+                            <>
+                              <Button
+                                variant="ghost"
+                                size="xs"
+                                title="Повторить в конец очереди"
+                                onClick={() => requeueMut.mutate({ id: r.id, position: 'back' })}
+                              >
+                                <RotateCcw className="h-3.5 w-3.5 text-slate-500" />
+                                <span className="hidden sm:inline">Повторить</span>
+                              </Button>
+                              <Button
+                                variant="ghost"
+                                size="icon"
+                                title="Поставить первым в очередь (сразу после текущего)"
+                                onClick={() => requeueMut.mutate({ id: r.id, position: 'front' })}
+                              >
+                                <ListPlus className="h-3.5 w-3.5 text-indigo-600" />
+                              </Button>
+                            </>
+                          )}
                           <Link to={`/runs/${r.id}`}>
                             <Button variant="outline" size="xs">
                               Открыть

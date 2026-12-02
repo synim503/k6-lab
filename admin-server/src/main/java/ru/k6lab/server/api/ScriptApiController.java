@@ -49,11 +49,13 @@ public class ScriptApiController {
     private final LoadProfileStore profiles;
     private final RunService runs;
     private final ru.k6lab.server.run.RunOrchestrator orchestrator;
+    private final ru.k6lab.server.result.RunComparisonService comparison;
 
     public ScriptApiController(ScriptService scripts, GitRepoService gitRepos,
                                ru.k6lab.server.git.GitBackupService gitBackup,
                                LoadService load, LoadProfileStore profiles, RunService runs,
-                               ru.k6lab.server.run.RunOrchestrator orchestrator) {
+                               ru.k6lab.server.run.RunOrchestrator orchestrator,
+                               ru.k6lab.server.result.RunComparisonService comparison) {
         this.scripts = scripts;
         this.gitRepos = gitRepos;
         this.gitBackup = gitBackup;
@@ -61,6 +63,7 @@ public class ScriptApiController {
         this.profiles = profiles;
         this.runs = runs;
         this.orchestrator = orchestrator;
+        this.comparison = comparison;
     }
 
     public record GitCreateRequest(String name, Long repoId, String ref, String entrypoint, String comment) {
@@ -92,6 +95,7 @@ public class ScriptApiController {
         for (GitRepo r : gitRepos.list()) {
             repoMap.put(r.getId(), r);
         }
+        Map<Long, Run> lastRunByScript = runs.latestByScriptIds(all.stream().map(Script::getId).toList());
 
         List<Map<String, Object>> items = new ArrayList<>(all.size());
         for (Script s : all) {
@@ -102,8 +106,8 @@ public class ScriptApiController {
             dto.put("profilesCount", profCounts.getOrDefault(s.getId(), 0));
             Run active = activeByScript.get(s.getId());
             dto.put("activeRun", active != null ? DashboardApiController.toRunSummaryDto(active) : null);
-            List<Run> recent = runs.search(s.getId(), null, 1);
-            dto.put("lastRun", recent.isEmpty() ? null : DashboardApiController.toRunSummaryDto(recent.get(0)));
+            Run recent = lastRunByScript.get(s.getId());
+            dto.put("lastRun", recent != null ? DashboardApiController.toRunSummaryDto(recent) : null);
             items.add(dto);
         }
         return Map.of("items", items, "gitRepos", gitRepos.list().stream().map(GitRepoApiController::toRepoDto).toList());
@@ -217,6 +221,14 @@ public class ScriptApiController {
         ));
         out.put("gitRepos", gitRepos.list().stream().map(GitRepoApiController::toRepoDto).toList());
         return out;
+    }
+
+    @GetMapping("/{id}/trends")
+    public Map<String, Object> trends(@PathVariable Long id,
+                                      @RequestParam(required = false) String profileName,
+                                      @RequestParam(defaultValue = "30") int limit) {
+        scripts.get(id);
+        return comparison.trends(id, profileName, limit);
     }
 
     @PostMapping("/{id}/delete")

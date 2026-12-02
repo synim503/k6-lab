@@ -1,4 +1,4 @@
-import React from 'react';
+import React, { Suspense, lazy } from 'react';
 import { BrowserRouter, Navigate, Route, Routes } from 'react-router-dom';
 import { QueryClient, QueryClientProvider } from '@tanstack/react-query';
 import { Toaster } from 'sonner';
@@ -8,32 +8,59 @@ import { ConfirmProvider } from '@/components/ui/ConfirmContext';
 import { AppLayout } from '@/components/layout/AppLayout';
 import { Spinner } from '@/components/ui/primitives';
 
-import { LoginPage } from '@/pages/LoginPage';
-import { DashboardPage } from '@/pages/DashboardPage';
-import { ScriptsListPage } from '@/pages/scripts/ScriptsListPage';
-import { ScriptNewPage } from '@/pages/scripts/ScriptNewPage';
-import { ScriptDetailPage } from '@/pages/scripts/ScriptDetailPage';
-import { ScriptVersionPage } from '@/pages/scripts/ScriptVersionPage';
-import { ScriptEditorPage } from '@/pages/scripts/ScriptEditorPage';
-import { LoadStudioPage } from '@/pages/scripts/LoadStudioPage';
-import { ChartsStudioPage } from '@/pages/scripts/ChartsStudioPage';
-import { ScriptRunPage } from '@/pages/runs/ScriptRunPage';
-import { RunsListPage } from '@/pages/runs/RunsListPage';
-import { RunDetailPage } from '@/pages/runs/RunDetailPage';
-import { SchedulePage } from '@/pages/SchedulePage';
-import { SandboxPage } from '@/pages/SandboxPage';
-import { GitReposPage } from '@/pages/GitReposPage';
-import { GeneratorsListPage } from '@/pages/generators/GeneratorsListPage';
-import { GeneratorDetailPage } from '@/pages/generators/GeneratorDetailPage';
-import { DeploymentsPage } from '@/pages/deployments/DeploymentsPage';
-import { DeploymentDetailPage } from '@/pages/deployments/DeploymentDetailPage';
-import { TuningPage } from '@/pages/TuningPage';
-import { SecretsPage } from '@/pages/admin/SecretsPage';
-import { DistributionsPage } from '@/pages/admin/DistributionsPage';
-import { SshCredentialsPage } from '@/pages/admin/SshCredentialsPage';
-import { UsersPage } from '@/pages/admin/UsersPage';
-import { SettingsPage } from '@/pages/admin/SettingsPage';
-import { AuditPage } from '@/pages/admin/AuditPage';
+const LoginPage = lazy(() => import('@/pages/LoginPage').then((m) => ({ default: m.LoginPage })));
+const DashboardPage = lazy(() => import('@/pages/DashboardPage').then((m) => ({ default: m.DashboardPage })));
+const ScriptsListPage = lazy(() =>
+  import('@/pages/scripts/ScriptsListPage').then((m) => ({ default: m.ScriptsListPage }))
+);
+const ScriptNewPage = lazy(() => import('@/pages/scripts/ScriptNewPage').then((m) => ({ default: m.ScriptNewPage })));
+const ScriptDetailPage = lazy(() =>
+  import('@/pages/scripts/ScriptDetailPage').then((m) => ({ default: m.ScriptDetailPage }))
+);
+const ScriptVersionPage = lazy(() =>
+  import('@/pages/scripts/ScriptVersionPage').then((m) => ({ default: m.ScriptVersionPage }))
+);
+const ScriptEditorPage = lazy(() =>
+  import('@/pages/scripts/ScriptEditorPage').then((m) => ({ default: m.ScriptEditorPage }))
+);
+const LoadStudioPage = lazy(() =>
+  import('@/pages/scripts/LoadStudioPage').then((m) => ({ default: m.LoadStudioPage }))
+);
+const ChartsStudioPage = lazy(() =>
+  import('@/pages/scripts/ChartsStudioPage').then((m) => ({ default: m.ChartsStudioPage }))
+);
+const ScriptRunPage = lazy(() => import('@/pages/runs/ScriptRunPage').then((m) => ({ default: m.ScriptRunPage })));
+const RunsListPage = lazy(() => import('@/pages/runs/RunsListPage').then((m) => ({ default: m.RunsListPage })));
+const RunsComparePage = lazy(() =>
+  import('@/pages/runs/RunsComparePage').then((m) => ({ default: m.RunsComparePage }))
+);
+const RunDetailPage = lazy(() => import('@/pages/runs/RunDetailPage').then((m) => ({ default: m.RunDetailPage })));
+const SchedulePage = lazy(() => import('@/pages/SchedulePage').then((m) => ({ default: m.SchedulePage })));
+const SandboxPage = lazy(() => import('@/pages/SandboxPage').then((m) => ({ default: m.SandboxPage })));
+const GitReposPage = lazy(() => import('@/pages/GitReposPage').then((m) => ({ default: m.GitReposPage })));
+const GeneratorsListPage = lazy(() =>
+  import('@/pages/generators/GeneratorsListPage').then((m) => ({ default: m.GeneratorsListPage }))
+);
+const GeneratorDetailPage = lazy(() =>
+  import('@/pages/generators/GeneratorDetailPage').then((m) => ({ default: m.GeneratorDetailPage }))
+);
+const DeploymentsPage = lazy(() =>
+  import('@/pages/deployments/DeploymentsPage').then((m) => ({ default: m.DeploymentsPage }))
+);
+const DeploymentDetailPage = lazy(() =>
+  import('@/pages/deployments/DeploymentDetailPage').then((m) => ({ default: m.DeploymentDetailPage }))
+);
+const TuningPage = lazy(() => import('@/pages/TuningPage').then((m) => ({ default: m.TuningPage })));
+const SecretsPage = lazy(() => import('@/pages/admin/SecretsPage').then((m) => ({ default: m.SecretsPage })));
+const DistributionsPage = lazy(() =>
+  import('@/pages/admin/DistributionsPage').then((m) => ({ default: m.DistributionsPage }))
+);
+const SshCredentialsPage = lazy(() =>
+  import('@/pages/admin/SshCredentialsPage').then((m) => ({ default: m.SshCredentialsPage }))
+);
+const UsersPage = lazy(() => import('@/pages/admin/UsersPage').then((m) => ({ default: m.UsersPage })));
+const SettingsPage = lazy(() => import('@/pages/admin/SettingsPage').then((m) => ({ default: m.SettingsPage })));
+const AuditPage = lazy(() => import('@/pages/admin/AuditPage').then((m) => ({ default: m.AuditPage })));
 
 const queryClient = new QueryClient({
   defaultOptions: {
@@ -50,6 +77,12 @@ function AdminRoute({ children }: { children: React.ReactElement }) {
   return children;
 }
 
+function CanEditRoute({ children }: { children: React.ReactElement }) {
+  const { canEdit } = useAuth();
+  if (!canEdit) return <Navigate to="/" replace />;
+  return children;
+}
+
 function AuthenticatedRoutes() {
   const { loading, authenticated } = useAuth();
 
@@ -62,100 +95,136 @@ function AuthenticatedRoutes() {
   }
 
   if (!authenticated) {
-    return <LoginPage />;
+    return (
+      <Suspense
+        fallback={
+          <div className="min-h-screen flex items-center justify-center bg-slate-50 dark:bg-[#0b1120]">
+            <Spinner label="Загрузка…" />
+          </div>
+        }
+      >
+        <LoginPage />
+      </Suspense>
+    );
   }
 
   return (
-    <Routes>
-      <Route element={<AppLayout />}>
-        <Route index element={<DashboardPage />} />
+    <Suspense fallback={<Spinner label="Загрузка страницы…" />}>
+      <Routes>
+        <Route element={<AppLayout />}>
+          <Route index element={<DashboardPage />} />
 
-        {/* Скрипты, редактор, нагрузка и графики */}
-        <Route path="scripts" element={<ScriptsListPage />} />
-        <Route path="scripts/new" element={<ScriptNewPage />} />
-        <Route path="scripts/:id" element={<ScriptDetailPage />} />
-        <Route path="scripts/:id/versions/:vid" element={<ScriptVersionPage />} />
-        <Route path="scripts/:id/versions/:vid/edit" element={<ScriptEditorPage />} />
-        <Route path="scripts/:id/load" element={<LoadStudioPage />} />
-        <Route path="scripts/:id/charts" element={<ChartsStudioPage />} />
-        <Route path="scripts/:id/run" element={<ScriptRunPage />} />
+          {/* Скрипты, редактор, нагрузка и графики */}
+          <Route path="scripts" element={<ScriptsListPage />} />
+          <Route
+            path="scripts/new"
+            element={
+              <CanEditRoute>
+                <ScriptNewPage />
+              </CanEditRoute>
+            }
+          />
+          <Route path="scripts/:id" element={<ScriptDetailPage />} />
+          <Route path="scripts/:id/versions/:vid" element={<ScriptVersionPage />} />
+          <Route
+            path="scripts/:id/versions/:vid/edit"
+            element={
+              <CanEditRoute>
+                <ScriptEditorPage />
+              </CanEditRoute>
+            }
+          />
+          <Route path="scripts/:id/load" element={<LoadStudioPage />} />
+          <Route path="scripts/:id/charts" element={<ChartsStudioPage />} />
+          <Route
+            path="scripts/:id/run"
+            element={
+              <CanEditRoute>
+                <ScriptRunPage />
+              </CanEditRoute>
+            }
+          />
 
-        {/* Запуски, результаты и расписание */}
-        <Route path="runs" element={<RunsListPage />} />
-        <Route path="runs/:id" element={<RunDetailPage />} />
-        <Route path="schedule" element={<SchedulePage />} />
+          {/* Запуски, сравнение, результаты и расписание */}
+          <Route path="runs" element={<RunsListPage />} />
+          <Route path="runs/compare" element={<RunsComparePage />} />
+          <Route path="runs/:id" element={<RunDetailPage />} />
+          <Route path="schedule" element={<SchedulePage />} />
 
-        {/* Интеграции */}
-        <Route path="git-repos" element={<GitReposPage />} />
-        <Route path="secrets" element={<SecretsPage />} />
+          {/* Интеграции */}
+          <Route path="git-repos" element={<GitReposPage />} />
+          <Route path="secrets" element={<SecretsPage />} />
 
-        {/* Генераторы и операции */}
-        <Route path="generators" element={<GeneratorsListPage />} />
-        <Route path="generators/:id" element={<GeneratorDetailPage />} />
-        <Route path="deployments" element={<DeploymentsPage />} />
-        <Route path="deployments/:id" element={<DeploymentDetailPage />} />
+          {/* Генераторы и операции */}
+          <Route path="generators" element={<GeneratorsListPage />} />
+          <Route path="generators/:id" element={<GeneratorDetailPage />} />
+          <Route path="deployments" element={<DeploymentsPage />} />
+          <Route path="deployments/:id" element={<DeploymentDetailPage />} />
 
-        {/* Разделы администратора */}
-        <Route
-          path="sandbox"
-          element={
-            <AdminRoute>
-              <SandboxPage />
-            </AdminRoute>
-          }
-        />
-        <Route
-          path="tuning"
-          element={
-            <AdminRoute>
-              <TuningPage />
-            </AdminRoute>
-          }
-        />
-        <Route
-          path="distributions"
-          element={
-            <AdminRoute>
-              <DistributionsPage />
-            </AdminRoute>
-          }
-        />
-        <Route
-          path="ssh-credentials"
-          element={
-            <AdminRoute>
-              <SshCredentialsPage />
-            </AdminRoute>
-          }
-        />
-        <Route
-          path="users"
-          element={
-            <AdminRoute>
-              <UsersPage />
-            </AdminRoute>
-          }
-        />
-        <Route
-          path="settings"
-          element={
-            <AdminRoute>
-              <SettingsPage />
-            </AdminRoute>
-          }
-        />
-        <Route
-          path="audit"
-          element={
-            <AdminRoute>
-              <AuditPage />
-            </AdminRoute>
-          }
-        />
+          {/* Отладчик (доступен инженерам НТ USER и администраторам ADMIN) */}
+          <Route
+            path="sandbox"
+            element={
+              <CanEditRoute>
+                <SandboxPage />
+              </CanEditRoute>
+            }
+          />
 
-        <Route path="*" element={<Navigate to="/" replace />} />
-      </Route>
-    </Routes>
+          {/* Разделы администратора */}
+          <Route
+            path="tuning"
+            element={
+              <AdminRoute>
+                <TuningPage />
+              </AdminRoute>
+            }
+          />
+          <Route
+            path="distributions"
+            element={
+              <AdminRoute>
+                <DistributionsPage />
+              </AdminRoute>
+            }
+          />
+          <Route
+            path="ssh-credentials"
+            element={
+              <AdminRoute>
+                <SshCredentialsPage />
+              </AdminRoute>
+            }
+          />
+          <Route
+            path="users"
+            element={
+              <AdminRoute>
+                <UsersPage />
+              </AdminRoute>
+            }
+          />
+          <Route
+            path="settings"
+            element={
+              <AdminRoute>
+                <SettingsPage />
+              </AdminRoute>
+            }
+          />
+          <Route
+            path="audit"
+            element={
+              <AdminRoute>
+                <AuditPage />
+              </AdminRoute>
+            }
+          />
+
+          <Route path="*" element={<Navigate to="/" replace />} />
+        </Route>
+      </Routes>
+    </Suspense>
   );
 }
 

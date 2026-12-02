@@ -535,7 +535,7 @@ public class LoadApiController {
             }
             return null;
         } catch (IOException e) {
-            return null;
+            return "Не удалось проверить конфиг через k6: " + (e.getMessage() == null ? e.toString() : e.getMessage());
         } finally {
             if (dir != null) {
                 try (var walk = Files.walk(dir)) {

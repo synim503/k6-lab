@@ -3,6 +3,7 @@ import { Link, useLocation, useNavigate, useParams, useSearchParams } from 'reac
 import { useQuery, useQueryClient } from '@tanstack/react-query';
 import { toast } from 'sonner';
 import {
+  AlertTriangle,
   Braces,
   Bug,
   Calendar,
@@ -20,7 +21,7 @@ import { apiFetch } from '@/lib/api';
 import { Badge, Button, Card, CardBody, CardHeader, Input, Select, Spinner, Switch, Textarea } from '@/components/ui/primitives';
 import { BatchScheduleModal } from '@/components/schedule/BatchScheduleModal';
 import { ScheduleTimeline, toLocalDatetimeValue } from '@/components/schedule/ScheduleTimeline';
-import { groupProfilesByFolder } from '@/lib/utils';
+import { fmtDurationSec, groupProfilesByFolder } from '@/lib/utils';
 import { ScriptHead } from '../scripts/ScriptHead';
 
 type TimePreset = 'front' | 'back' | 'auto' | '+15m' | '+1h' | '22:00' | 'custom';
@@ -36,6 +37,7 @@ export function ScriptRunPage() {
   const [mode, setMode] = useState<'now' | 'schedule'>(location.hash === '#schedule' ? 'schedule' : 'now');
   const [profileId, setProfileId] = useState<string>(initialProf);
   const [count, setCount] = useState<number>(1);
+  const [countOverridden, setCountOverridden] = useState<boolean>(false);
   const [nowHosts, setNowHosts] = useState<number[]>([]);
   const [schHosts, setSchHosts] = useState<number[]>([]);
   const [httpDebug, setHttpDebug] = useState('');
@@ -63,7 +65,10 @@ export function ScriptRunPage() {
     if (!data) return;
     const pid = data.selectedProfileId != null ? String(data.selectedProfileId) : '';
     setProfileId(pid);
-    setCount(data.defaultCount || 1);
+    const selProf = (data.profiles || []).find((p: any) => String(p.id) === pid);
+    const profGenCount = selProf?.generatorCount != null ? Number(selProf.generatorCount) : null;
+    setCount(Math.max(1, profGenCount || data.defaultCount || 1));
+    setCountOverridden(false);
     const det = data.profileDetails?.[pid] || data.profileDetails?.[''] || {};
     setEnvText(det.envText || '');
     const nextPct: Record<string, number> = {};
@@ -82,6 +87,11 @@ export function ScriptRunPage() {
 
   const handleProfileChange = (nextPid: string) => {
     setProfileId(nextPid);
+    if (!countOverridden) {
+      const selProf = (data?.profiles || []).find((p: any) => String(p.id) === String(nextPid));
+      const nextGenCount = selProf?.generatorCount ?? data?.script?.generatorCount ?? data?.defaultCount ?? 1;
+      setCount(Math.max(1, Number(nextGenCount) || 1));
+    }
     const det = data?.profileDetails?.[nextPid] || data?.profileDetails?.[''] || {};
     if (envMode === 'script') {
       setEnvText(det.envText || '');
@@ -226,6 +236,13 @@ export function ScriptRunPage() {
   };
 
   const blocked = generators.length === 0 || (activeDetail.errors?.length || 0) > 0;
+  const insufficientFreeNow = mode === 'now' && nowHosts.length === 0 && freeCount < count;
+  const selectedProfile = profiles.find((p: any) => String(p.id) === String(profileId));
+  const expectedProfileGens =
+    selectedProfile?.generatorCount != null && Number(selectedProfile.generatorCount) > 0
+      ? Number(selectedProfile.generatorCount)
+      : null;
+  const hasGenCountMismatch = expectedProfileGens !== null && effectiveGenCount !== expectedProfileGens;
 
   return (
     <div className="space-y-3.5">
@@ -356,17 +373,39 @@ export function ScriptRunPage() {
                             <Input
                               type="number"
                               min={1}
-                              max={Math.max(1, freeCount)}
                               value={nowHosts.length > 0 ? nowHosts.length : count}
                               readOnly={nowHosts.length > 0}
-                              onChange={(e) => setCount(Math.max(1, Number(e.target.value) || 1))}
+                              onChange={(e) => {
+                                setCount(Math.max(1, Number(e.target.value) || 1));
+                                setCountOverridden(true);
+                              }}
                               className="w-28"
                             />
-                            <Badge variant={freeCount > 0 ? 'success' : 'danger'}>
+                            <Badge variant={freeCount >= count ? 'success' : freeCount > 0 ? 'warning' : 'danger'}>
                               свободно {freeCount} из {generators.length}
                             </Badge>
                           </div>
-                          <div className="text-xs text-slate-500 mt-1">Нагрузка делится поровну.</div>
+                          {hasGenCountMismatch ? (
+                            <div className="mt-1.5 flex flex-wrap items-center gap-1.5">
+                              <Badge variant="warning">
+                                <AlertTriangle className="h-3 w-3" />
+                                Профиль рассчитан на {expectedProfileGens} генераторов, выбрано {effectiveGenCount}
+                              </Badge>
+                              <button
+                                type="button"
+                                onClick={() => {
+                                  setNowHosts([]);
+                                  setCount(expectedProfileGens!);
+                                  setCountOverridden(false);
+                                }}
+                                className="text-[11px] font-medium text-indigo-600 hover:underline cursor-pointer"
+                              >
+                                Выставить {expectedProfileGens}
+                              </button>
+                            </div>
+                          ) : (
+                            <div className="text-xs text-slate-500 mt-1">Нагрузка делится поровну.</div>
+                          )}
                         </div>
                       </div>
 
@@ -475,14 +514,25 @@ export function ScriptRunPage() {
                     </>
                   )}
 
-                  <div className="pt-3 border-t border-slate-100 flex items-center gap-2">
-                    <Button type="submit" variant="success" loading={submitting} disabled={blocked}>
+                  <div className="pt-3 border-t border-slate-100 flex flex-wrap items-center gap-2.5">
+                    <Button
+                      type="submit"
+                      variant="success"
+                      loading={submitting}
+                      disabled={blocked || insufficientFreeNow}
+                    >
                       <Play className="h-4 w-4 fill-current" />
                       Запустить сейчас
                     </Button>
                     <Link to={`/scripts/${script.id}`}>
                       <Button variant="outline">Отмена</Button>
                     </Link>
+                    {insufficientFreeNow && (
+                      <span className="text-xs font-medium text-amber-700 dark:text-amber-300 flex items-center gap-1.5">
+                        <AlertTriangle className="h-3.5 w-3.5 shrink-0" />
+                        Недостаточно свободных генераторов: требуется {count}, свободно {freeCount}. Дождитесь освобождения или добавьте тест в расписание.
+                      </span>
+                    )}
                   </div>
                 </form>
               </CardBody>
@@ -591,9 +641,31 @@ export function ScriptRunPage() {
                         min={1}
                         value={schHosts.length > 0 ? schHosts.length : count}
                         readOnly={schHosts.length > 0}
-                        onChange={(e) => setCount(Math.max(1, Number(e.target.value) || 1))}
+                        onChange={(e) => {
+                          setCount(Math.max(1, Number(e.target.value) || 1));
+                          setCountOverridden(true);
+                        }}
                         className="h-8 text-xs"
                       />
+                      {hasGenCountMismatch && (
+                        <div className="mt-1.5 flex flex-wrap items-center gap-1.5">
+                          <Badge variant="warning">
+                            <AlertTriangle className="h-3 w-3" />
+                            Профиль рассчитан на {expectedProfileGens} генераторов, выбрано {effectiveGenCount}
+                          </Badge>
+                          <button
+                            type="button"
+                            onClick={() => {
+                              setSchHosts([]);
+                              setCount(expectedProfileGens!);
+                              setCountOverridden(false);
+                            }}
+                            className="text-[11px] font-medium text-indigo-600 hover:underline cursor-pointer"
+                          >
+                            Выставить {expectedProfileGens}
+                          </button>
+                        </div>
+                      )}
                       <div className="mt-2.5">
                         <Switch
                           checked={shift}
@@ -837,9 +909,7 @@ export function ScriptRunPage() {
                 <div>
                   <div className="text-slate-500">Длительность</div>
                   <strong className="text-sm text-slate-900">
-                    {activeDetail.durationSec > 0
-                      ? `${Math.round(activeDetail.durationSec / 6.0) / 10} мин`
-                      : '—'}
+                    {activeDetail.durationSec > 0 ? fmtDurationSec(activeDetail.durationSec) : '—'}
                   </strong>
                 </div>
                 <div>
@@ -851,30 +921,52 @@ export function ScriptRunPage() {
                   <strong className="text-sm text-slate-900">{envCount}</strong>
                 </div>
               </div>
+              {hasGenCountMismatch && (
+                <div className="mt-2.5">
+                  <Badge variant="warning">
+                    <AlertTriangle className="h-3 w-3" />
+                    Профиль рассчитан на {expectedProfileGens} генераторов, выбрано {effectiveGenCount}
+                  </Badge>
+                </div>
+              )}
             </CardBody>
 
             <ul className="divide-y divide-slate-100 border-y border-slate-100 max-h-[46vh] overflow-y-auto text-xs">
               {!activeDetail.ops || activeDetail.ops.length === 0 ? (
                 <li className="px-4 py-3 text-slate-400">Нагрузка не описана</li>
               ) : (
-                activeDetail.ops.map((o: any) => (
-                  <li key={o.name} className="px-4 py-2.5 flex items-center justify-between gap-2">
-                    <div className="min-w-0">
-                      <div className="font-semibold text-slate-900 truncate">{o.name}</div>
-                      <code className="text-[11px] text-slate-500">{o.execFn}</code>
-                    </div>
-                    <div className="text-right shrink-0">
-                      <div className="text-slate-800">
-                        {o.ratePerSec > 0
-                          ? `${Math.round(o.ratePerSec * 100) / 100} оп/с`
-                          : o.executor || '—'}
+                activeDetail.ops.map((o: any) => {
+                  const opScalePct =
+                    mode === 'schedule' && pctByOp[o.name] != null && Number.isFinite(Number(pctByOp[o.name]))
+                      ? Number(pctByOp[o.name])
+                      : 100;
+                  const baseRate = Number(o.ratePerSec) || 0;
+                  const effectiveRate =
+                    baseRate > 0 ? Math.round(baseRate * (opScalePct / 100) * 100) / 100 : 0;
+                  return (
+                    <li key={o.name} className="px-4 py-2.5 flex items-center justify-between gap-2">
+                      <div className="min-w-0">
+                        <div className="font-semibold text-slate-900 truncate">{o.name}</div>
+                        <code className="text-[11px] text-slate-500">{o.execFn}</code>
                       </div>
-                      <div className="text-slate-500">
-                        p{o.slaPercentile} ≤ {Math.round(o.slaThresholdMs)} мс
+                      <div className="text-right shrink-0">
+                        <div className="text-slate-800 flex items-center justify-end gap-1">
+                          <span>
+                            {baseRate > 0 ? `${effectiveRate} оп/с` : o.executor || '—'}
+                          </span>
+                          {baseRate > 0 && opScalePct !== 100 && (
+                            <Badge variant="warning" className="px-1.5 py-0 text-[10px]">
+                              {opScalePct}%
+                            </Badge>
+                          )}
+                        </div>
+                        <div className="text-slate-500">
+                          p{o.slaPercentile} ≤ {Math.round(o.slaThresholdMs)} мс
+                        </div>
                       </div>
-                    </div>
-                  </li>
-                ))
+                    </li>
+                  );
+                })
               )}
             </ul>
 

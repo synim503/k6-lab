@@ -216,9 +216,8 @@ public class RunMonitor {
         json.put("dataTs", now.toEpochMilli());
         json.put("lagSec", lag);
         json.put("step", stepNo);
-        // полоса «Прогрев» на графиках - ровно до конца прогрева по плану. Нарушения не отмечаются ещё одно окно расчёта после него
-        // (inWarmup): в скользящее окно пока попадают данные прогрева, но на выделение это не влияет
-        json.put("phase", current == null ? "" : hold ? "hold" : (snap.warmup() != null && current.getStepNo() == 1) ? "warmup" : "ramp");
+        boolean warm = inWarmup(snap, run.getPlannedStartAt(), current, now);
+        json.put("phase", current == null ? "" : warm ? "warmup" : hold ? "hold" : "ramp");
         // системные метрики: VU задействованные и максимум по всем генераторам (вкладка «Системные метрики»)
         PromQueries.Names n0 = names.names();
         putD(json, "vus", scalar(prom.query(p, PromQueries.totalVus(n0, run.getId()), now)));
@@ -230,7 +229,6 @@ public class RunMonitor {
             json.put("wholeSec", st.wholeSec);
             putRows(json.putArray("rowsAll"), st.wholeRows);
         }
-        boolean warm = inWarmup(snap, current, now);
         long stopWindow = Math.max(15L, st.evaluator.config().windowSec());
         long customWindow = Math.max(15L, Math.min(stopWindow, hold ? Math.max(15L, intoHold) : Math.max(15L, elapsed)));
         List<ru.k6lab.core.analysis.StepAnalysis.CustomCheckResult> customEval =
@@ -309,6 +307,13 @@ public class RunMonitor {
                       long minWindow, long window, List<LiveRow> rows,
                       List<ru.k6lab.core.analysis.StepAnalysis.CustomCheckResult> customEval,
                       Instant now, Instant wall, SettingsService.Prometheus p, int stepNo) throws IOException {
+        if (stepNo != st.lastStep) {
+            boolean resetNeeded = st.lastStep <= 0 || stepNo <= 0;
+            st.lastStep = stepNo;
+            if (resetNeeded) {
+                st.evaluator.reset();
+            }
+        }
         if (st.pendingStopAt != null) {
             if (!st.stopDispatched && run.getStatus() == RunStatus.RUNNING && !wall.isBefore(st.pendingStopAt)) {
                 String tail = st.pendingStopAfterStep > st.pendingStopTriggerStep
@@ -329,7 +334,7 @@ public class RunMonitor {
         }
         StopCriteriaEvaluator.Config cfg = st.evaluator.config();
         boolean hasCustomAutoStop = customEval != null && customEval.stream().anyMatch(cr -> cr.check().autoStop());
-        boolean warm = snap != null && inWarmup(snap, current, now);
+        boolean warm = snap != null && inWarmup(snap, run != null ? run.getPlannedStartAt() : null, current, now);
         boolean k6Ready = cfg.anyEnabled() && hold && intoHold - SETTLE_SEC >= minWindow;
         boolean customReady = hasCustomAutoStop && hold && !warm && intoHold >= SETTLE_SEC;
         if ((k6Ready || customReady)
@@ -435,13 +440,19 @@ public class RunMonitor {
 
     /** Значения по операциям за окно, заканчивающееся at. Перцентили - histogram_quantile по native histograms. */
     /**
-     * Прогрев для графиков и оценки нарушений: сам прогрев плюс окно расчёта после него. Значения считаются rate/quantile
-     * по скользящему окну (до минуты), поэтому ещё столько же после конца прогрева на графике видны его данные; без этого
-     * полоса «Прогрев» заканчивалась раньше, чем менялась линия.
+     * Прогрев активен исключительно в течение явно настроенной длительности прогрева (snap.warmup().durationSec() > 0).
+     * Первые секунды полки Ступени 1 без прогрева никогда не подавляются.
      */
     boolean inWarmup(RunSnapshot snap, RunStep step, Instant at) {
-        return snap.warmup() != null && step != null && step.getStepNo() == 1
-                && at.isBefore(step.getHoldStartAt().plusSeconds(Math.max(60, minWindowSec())));
+        return inWarmup(snap, step != null && step.getStepNo() == 1 ? step.getRampStartAt() : null, step, at);
+    }
+
+    boolean inWarmup(RunSnapshot snap, Instant started, RunStep step, Instant at) {
+        if (snap == null || snap.warmup() == null || snap.warmup().durationSec() <= 0 || at == null) {
+            return false;
+        }
+        Instant base = started != null ? started : (step != null && step.getStepNo() == 1 ? step.getRampStartAt() : null);
+        return base != null && at.isBefore(base.plusSeconds(snap.warmup().durationSec()));
     }
 
     /** План интенсивности операции по конфигу k6 (стадии сценария) на момент at; null - плана по оп/с у этого исполнителя нет. */
@@ -488,10 +499,9 @@ public class RunMonitor {
             errChecks = byScenario(prom.query(p, PromQueries.errorPct(n, PromQueries.FailureSource.CHECKS, runId, windowSec), at));
         }
 
-        // прогрев: пока он идёт (только ступень 1), цель - заданная интенсивность прогрева (оп/с), нарушения не отмечаем
-        boolean warm = !average && inWarmup(snap, step, at)
-                || average && snap.warmup() != null && step != null && step.getStepNo() == 1 && at.isBefore(step.getHoldStartAt());
-        boolean warmNow = warm && at.isBefore(step.getHoldStartAt());
+        // прогрев: пока он идёт (только явно настроенный warmup), цель - заданная интенсивность прогрева (оп/с), нарушения не отмечаем
+        boolean warm = inWarmup(snap, start, step, at);
+        boolean warmNow = warm;
         var criteria = LoadCriteria.success(snap.successCriteria());
         List<LiveRow> rows = new ArrayList<>();
         for (RunSnapshot.OpInfo o : snap.operations()) {

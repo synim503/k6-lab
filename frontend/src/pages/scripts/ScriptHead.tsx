@@ -3,8 +3,10 @@ import { Link, NavLink } from 'react-router-dom';
 import { useQuery, useQueryClient } from '@tanstack/react-query';
 import { apiFetch } from '@/lib/api';
 import { Badge, Button, Input, Modal, Select, Switch } from '@/components/ui/primitives';
+import { HostKeyConfirmModal } from '@/components/shared/HostKeyConfirmModal';
 import { cn } from '@/lib/utils';
 import { useAuth } from '@/context/AuthContext';
+import type { HostKeyPromptState } from '@/types/domain';
 import {
   BarChart3,
   Bug,
@@ -13,7 +15,6 @@ import {
   GitBranch,
   Play,
   RefreshCw,
-  ShieldAlert,
   Sliders,
 } from 'lucide-react';
 import { toast } from 'sonner';
@@ -33,7 +34,7 @@ export function ScriptHead({
   };
   rightActions?: React.ReactNode;
 }) {
-  const { isAdmin } = useAuth();
+  const { canEdit } = useAuth();
   const qc = useQueryClient();
 
   const [pushOpen, setPushOpen] = useState(false);
@@ -46,8 +47,7 @@ export function ScriptHead({
   const [pushing, setPushing] = useState(false);
   const [refreshingRefs, setRefreshingRefs] = useState(false);
   const [extraRefs, setExtraRefs] = useState<any[] | null>(null);
-  const [hostKeyPrompt, setHostKeyPrompt] = useState<any | null>(null);
-  const [confirmingKey, setConfirmingKey] = useState(false);
+  const [hostKeyPrompt, setHostKeyPrompt] = useState<HostKeyPromptState | null>(null);
 
   const { data: gitMeta, isLoading: loadingMeta } = useQuery({
     queryKey: ['git-backup'],
@@ -139,7 +139,9 @@ export function ScriptHead({
     { to: `/scripts/${script.id}`, label: 'Обзор и версии', icon: <FileCode2 className="h-4 w-4" />, end: true },
     { to: `/scripts/${script.id}/load`, label: 'Нагрузка и профили', icon: <Sliders className="h-4 w-4" /> },
     { to: `/scripts/${script.id}/charts`, label: 'Графики отчёта', icon: <BarChart3 className="h-4 w-4" /> },
-    { to: `/scripts/${script.id}/run`, label: 'Запуск и расписание', icon: <Play className="h-4 w-4" /> },
+    ...(canEdit
+      ? [{ to: `/scripts/${script.id}/run`, label: 'Запуск и расписание', icon: <Play className="h-4 w-4" /> }]
+      : []),
   ];
 
   return (
@@ -166,28 +168,28 @@ export function ScriptHead({
           {script.description && <p className="text-xs text-slate-500 mt-0.5">{script.description}</p>}
         </div>
 
-        <div className="flex flex-wrap items-center gap-2">
-          <Button variant="outline" size="sm" onClick={() => setPushOpen(true)}>
-            <CloudUpload className="h-3.5 w-3.5 text-indigo-600" />
-            Отправить в Git
-          </Button>
-          {isAdmin && (
+        {canEdit && (
+          <div className="flex flex-wrap items-center gap-2">
+            <Button variant="outline" size="sm" onClick={() => setPushOpen(true)}>
+              <CloudUpload className="h-3.5 w-3.5 text-indigo-600" />
+              Отправить в Git
+            </Button>
             <Link to={`/sandbox?script=${script.id}`}>
               <Button variant="outline" size="sm">
                 <Bug className="h-3.5 w-3.5" />
                 В отладчик
               </Button>
             </Link>
-          )}
-          {rightActions || (
-            <Link to={`/scripts/${script.id}/run`}>
-              <Button variant="success" size="sm">
-                <Play className="h-3.5 w-3.5 fill-current" />
-                Запустить
-              </Button>
-            </Link>
-          )}
-        </div>
+            {rightActions || (
+              <Link to={`/scripts/${script.id}/run`}>
+                <Button variant="success" size="sm">
+                  <Play className="h-3.5 w-3.5 fill-current" />
+                  Запустить
+                </Button>
+              </Link>
+            )}
+          </div>
+        )}
       </div>
 
       <div className="flex items-center gap-1 border-b border-slate-200 overflow-x-auto">
@@ -370,60 +372,15 @@ export function ScriptHead({
       </Modal>
 
       {/* Подтверждение SSH-ключа хоста при отправке в Git */}
-      <Modal
-        open={!!hostKeyPrompt}
+      <HostKeyConfirmModal
+        prompt={hostKeyPrompt}
         onClose={() => setHostKeyPrompt(null)}
-        title={
-          <span className="flex items-center gap-2">
-            <ShieldAlert className="h-4 w-4 text-amber-500" />
-            {hostKeyPrompt?.mismatch ? 'Ключ SSH-хоста изменился' : 'Подтвердите SSH-ключ Git-сервера'}
-          </span>
-        }
-        footer={
-          <>
-            <Button variant="outline" size="sm" onClick={() => setHostKeyPrompt(null)}>
-              Отмена
-            </Button>
-            {isAdmin && (
-              <Button
-                size="sm"
-                variant={hostKeyPrompt?.mismatch ? 'danger' : 'primary'}
-                loading={confirmingKey}
-                onClick={async () => {
-                  setConfirmingKey(true);
-                  try {
-                    const res = await apiFetch('/api/v1/git-repos/confirm-host-key', {
-                      method: 'POST',
-                      body: { ...hostKeyPrompt, replace: !!hostKeyPrompt.mismatch },
-                    });
-                    if (res.refs) setExtraRefs(res.refs);
-                    setHostKeyPrompt(null);
-                    toast.success('Ключ SSH-хоста подтверждён — повторите отправку');
-                  } catch (err: any) {
-                    toast.error(err.message);
-                  } finally {
-                    setConfirmingKey(false);
-                  }
-                }}
-              >
-                {hostKeyPrompt?.mismatch ? 'Заменить ключ и доверять' : 'Доверять ключу'}
-              </Button>
-            )}
-          </>
-        }
-      >
-        {hostKeyPrompt && (
-          <div className="space-y-2 text-xs text-slate-700">
-            <div>
-              Хост: <code className="font-semibold">{hostKeyPrompt.host}:{hostKeyPrompt.port}</code>{' '}
-              {hostKeyPrompt.keyType && `(${hostKeyPrompt.keyType})`}
-            </div>
-            <div>
-              SHA-256: <code className="break-all bg-slate-100 px-1.5 py-0.5 rounded">{hostKeyPrompt.fingerprint}</code>
-            </div>
-          </div>
-        )}
-      </Modal>
+        onUpdatePrompt={setHostKeyPrompt}
+        onConfirmed={(res) => {
+          if (res.refs) setExtraRefs(res.refs);
+          toast.success('Ключ SSH-хоста подтверждён — повторите отправку');
+        }}
+      />
     </div>
   );
 }

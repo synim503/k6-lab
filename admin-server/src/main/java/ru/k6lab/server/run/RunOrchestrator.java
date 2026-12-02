@@ -176,6 +176,7 @@ public class RunOrchestrator implements AgentEventListener {
             try {
                 if (ctx.finalized || runService.get(runId).getStatus().isTerminal()) {
                     contexts.remove(runId, ctx);
+                    reservation.releaseRun(runId);
                     return;
                 }
                 logs.addSystem(runId, "INFO", "Run " + runId + ": подготовка на " + ctx.gens.size() + " генераторах");
@@ -403,7 +404,13 @@ public class RunOrchestrator implements AgentEventListener {
 
     private void onPrepared(Ctx ctx, GenCtx g) {
         g.status = RunGenerator.Status.PREPARED;
-        runService.updateGenerator(g.rgId, x -> x.setStatus(RunGenerator.Status.PREPARED));
+        runService.updateGenerator(g.rgId, x -> {
+            x.setStatus(RunGenerator.Status.PREPARED);
+            x.setArtifactTokenHash(null);
+            if (x.getArtifactConsumedAt() == null) {
+                x.setArtifactConsumedAt(Instant.now());
+            }
+        });
         logs.addSystem(ctx.runId, "INFO", "Генератор " + g.name + " подготовлен");
         broadcaster.publishStatus(ctx.runId, RunStatus.PREPARING.name());
         if (!ctx.startSent && !ctx.starting && !ctx.stopRequested
@@ -583,7 +590,7 @@ public class RunOrchestrator implements AgentEventListener {
 
     private void onAgentStatus(Ctx ctx, GenCtx g, Messages.Status s) {
         RunGenerator.Status st = switch (s.state()) {
-            case RUNNING -> RunGenerator.Status.RUNNING;
+            case STARTING, RUNNING -> RunGenerator.Status.RUNNING;
             case STOPPING -> RunGenerator.Status.STOPPING;
             case EXITED -> RunGenerator.Status.EXITED;
             case PREPARED -> RunGenerator.Status.PREPARED;
@@ -706,7 +713,7 @@ public class RunOrchestrator implements AgentEventListener {
                 r.setStopReason(ctx.stopReason);
             }
         });
-        reservation.release(ctx.gens.values().stream().map(g -> g.genId).toList());
+        reservation.releaseRun(ctx.runId);
         logs.addSystem(ctx.runId, target == RunStatus.FAILED ? "ERROR" : "INFO", "Run завершён: " + target
                 + (ctx.stopReason != null ? " (" + ctx.stopReason + ")" : "") + (thresholds ? ", thresholds k6 не выполнены" : ""));
         contexts.remove(ctx.runId);
@@ -748,7 +755,7 @@ public class RunOrchestrator implements AgentEventListener {
         cancel(ctx.prepareTimeout);
         cancel(ctx.startTimer);
         cancel(ctx.escalation);
-        reservation.release(ctx.gens.values().stream().map(g -> g.genId).toList());
+        reservation.releaseRun(ctx.runId);
         contexts.remove(ctx.runId);
         pendingCmds.values().removeIf(c -> c.runId() == ctx.runId);
         broadcaster.publishStatus(ctx.runId, RunStatus.FAILED.name());
@@ -767,14 +774,11 @@ public class RunOrchestrator implements AgentEventListener {
         }
         Run run = runService.get(runId);
         if (!run.getStatus().isTerminal()) {
-            List<Long> genIds = runService.generatorsOf(runId).stream().map(RunGenerator::getGeneratorId).toList();
             runService.update(runId, r -> {
                 r.setError(reason);
                 r.transitionTo(RunStatus.FAILED);
             });
-            if (run.getStatus() == RunStatus.PREPARING) {
-                reservation.release(genIds);
-            }
+            reservation.releaseRun(runId);
             publisher.publishEvent(new RunFinished(runId, RunStatus.FAILED));
         }
     }
@@ -785,21 +789,50 @@ public class RunOrchestrator implements AgentEventListener {
     public void stop(Long runId, String reason) {
         Ctx ctx = contexts.get(runId);
         if (ctx == null) {
-            // run в очереди: отменяем только если внутри транзакции он по-прежнему QUEUED (иначе он успел занять генераторы)
+            // run в очереди или только что зарезервирован до публикации контекста (INITIALIZING / PREPARING до begin)
             var cancelledQueued = new java.util.concurrent.atomic.AtomicBoolean();
+            var cancelledEarlyPreparing = new java.util.concurrent.atomic.AtomicBoolean();
             Run after = runService.update(runId, r -> {
                 if (r.getStatus() == RunStatus.QUEUED) {
                     r.setStopReason(reason);
                     r.transitionTo(RunStatus.ABORTED);
                     cancelledQueued.set(true);
+                } else if (r.getStatus() == RunStatus.PREPARING && r.getPlannedStartAt() == null && !contexts.containsKey(runId)) {
+                    r.setStopReason(reason);
+                    r.transitionTo(RunStatus.ABORTED);
+                    cancelledEarlyPreparing.set(true);
                 }
             });
             if (cancelledQueued.get()) {
                 publisher.publishEvent(new RunFinished(runId, RunStatus.ABORTED));
                 return;
             }
-            // run успел перейти в PREPARING за время проверки — перепроверяем contexts
+            if (cancelledEarlyPreparing.get()) {
+                for (RunGenerator rg : runService.generatorsOf(runId)) {
+                    if (rg.getGeneratorId() != null) {
+                        sendQuietly(rg.getGeneratorId(), runId, "CANCEL_PREPARE");
+                    }
+                    if (!rg.getStatus().isDone()) {
+                        runService.updateGenerator(rg.getId(), x -> {
+                            x.setStatus(RunGenerator.Status.EXITED);
+                            x.setArtifactTokenHash(null);
+                        });
+                    }
+                }
+                reservation.releaseRun(runId);
+                broadcaster.publishStatus(runId, RunStatus.ABORTED.name());
+                scheduler.schedule(() -> broadcaster.close(runId), 30, TimeUnit.SECONDS);
+                publisher.publishEvent(new RunFinished(runId, RunStatus.ABORTED));
+                return;
+            }
+            if (after.getStatus().isTerminal()) {
+                return;
+            }
+            // run успел перейти в PREPARING/RUNNING за время проверки — перепроверяем contexts (или восстанавливаем из БД)
             ctx = contexts.get(runId);
+            if (ctx == null) {
+                ctx = recoverContext(runId);
+            }
             if (ctx == null) {
                 throw new IllegalStateException("Run " + runId + " не выполняется (статус " + after.getStatus() + ")");
             }
@@ -818,7 +851,10 @@ public class RunOrchestrator implements AgentEventListener {
                 for (GenCtx g : ctx.gens.values()) {
                     sendQuietly(g.genId, runId, "CANCEL_PREPARE");
                     g.status = RunGenerator.Status.EXITED;
-                    runService.updateGenerator(g.rgId, x -> x.setStatus(RunGenerator.Status.EXITED));
+                    runService.updateGenerator(g.rgId, x -> {
+                        x.setStatus(RunGenerator.Status.EXITED);
+                        x.setArtifactTokenHash(null);
+                    });
                 }
                 runService.update(runId, r -> {
                     r.setStopReason(reason);
@@ -827,7 +863,7 @@ public class RunOrchestrator implements AgentEventListener {
                 ctx.status = RunStatus.ABORTED;
                 ctx.finalized = true;
                 cancel(ctx.prepareTimeout);
-                reservation.release(ctx.gens.values().stream().map(g -> g.genId).toList());
+                reservation.releaseRun(runId);
                 contexts.remove(runId);
                 pendingCmds.values().removeIf(c -> c.runId() == runId);
                 broadcaster.publishStatus(runId, RunStatus.ABORTED.name());
@@ -921,9 +957,10 @@ public class RunOrchestrator implements AgentEventListener {
             });
             for (GenCtx g : ctx.gens.values()) {
                 if (!g.status.isDone()) {
-                    sendQuietly(g.genId, runId, g.status == RunGenerator.Status.PREPARED || g.status == RunGenerator.Status.PREPARING
-                            ? "CANCEL_PREPARE" : "ABORT");
-                    if (g.status == RunGenerator.Status.PREPARED || g.status == RunGenerator.Status.PREPARING) {
+                    boolean preStart = (g.status == RunGenerator.Status.PREPARED || g.status == RunGenerator.Status.PREPARING)
+                            && !ctx.startSent && !g.startSent;
+                    sendQuietly(g.genId, runId, preStart ? "CANCEL_PREPARE" : "ABORT");
+                    if (preStart) {
                         g.status = RunGenerator.Status.EXITED;
                         runService.updateGenerator(g.rgId, x -> x.setStatus(RunGenerator.Status.EXITED));
                     }
@@ -1061,8 +1098,22 @@ public class RunOrchestrator implements AgentEventListener {
                     }
                 }
                 // сверка: агент должен знать этот run, иначе k6 погиб вместе с ним (рестарт агента)
-                boolean known = ev.hello().runs() != null && ev.hello().runs().stream()
-                        .anyMatch(r -> r.runId().equals(String.valueOf(ctx.runId)));
+                Messages.AgentRun agentRun = ev.hello().runs() == null ? null : ev.hello().runs().stream()
+                        .filter(r -> r.runId().equals(String.valueOf(ctx.runId)))
+                        .findFirst().orElse(null);
+                boolean known = agentRun != null;
+                if (known && !g.status.isDone()) {
+                    if (agentRun.state() == Messages.AgentRunState.STARTING || agentRun.state() == Messages.AgentRunState.RUNNING) {
+                        g.status = RunGenerator.Status.RUNNING;
+                        runService.updateGenerator(g.rgId, x -> x.setStatus(RunGenerator.Status.RUNNING));
+                    } else if (agentRun.state() == Messages.AgentRunState.STOPPING) {
+                        g.status = RunGenerator.Status.STOPPING;
+                        runService.updateGenerator(g.rgId, x -> x.setStatus(RunGenerator.Status.STOPPING));
+                    } else if (agentRun.state() == Messages.AgentRunState.PREPARED && !ctx.startSent) {
+                        g.status = RunGenerator.Status.PREPARED;
+                        runService.updateGenerator(g.rgId, x -> x.setStatus(RunGenerator.Status.PREPARED));
+                    }
+                }
                 if (!known && (g.status == RunGenerator.Status.RUNNING || g.status == RunGenerator.Status.STOPPING
                         || g.status == RunGenerator.Status.PREPARED || g.status == RunGenerator.Status.PREPARING)) {
                     g.status = RunGenerator.Status.LOST;
@@ -1180,6 +1231,10 @@ public class RunOrchestrator implements AgentEventListener {
     /** После рестарта сервера восстанавливаем контексты активных run: агенты переподключатся и досылают события. */
     @EventListener(ApplicationReadyEvent.class)
     public void recoverAll() {
+        int reconciled = reservation.reconcileActiveSlots();
+        if (reconciled > 0) {
+            log.info("При старте скорректирован active_runs у {} генераторов по фактическим слотам run_generator", reconciled);
+        }
         List<Run> active = runService.activeRuns();
         for (Run r : active) {
             if (r.getStatus() == RunStatus.QUEUED) {
@@ -1257,9 +1312,14 @@ public class RunOrchestrator implements AgentEventListener {
                         var sOpt = registry.get(g.genId);
                         if (sOpt.isPresent() && sOpt.get().lastHello() != null) {
                             Messages.Hello hello = sOpt.get().lastHello();
-                            boolean known = hello.runs() != null && hello.runs().stream()
-                                    .anyMatch(r -> r.runId().equals(String.valueOf(runId)));
-                            if (!known) {
+                            Messages.AgentRun agentRun = hello.runs() == null ? null : hello.runs().stream()
+                                    .filter(r -> r.runId().equals(String.valueOf(runId)))
+                                    .findFirst().orElse(null);
+                            boolean known = agentRun != null;
+                            if (known && (agentRun.state() == Messages.AgentRunState.STARTING || agentRun.state() == Messages.AgentRunState.RUNNING)) {
+                                g.status = RunGenerator.Status.RUNNING;
+                                runService.updateGenerator(g.rgId, x -> x.setStatus(RunGenerator.Status.RUNNING));
+                            } else if (!known) {
                                 g.status = RunGenerator.Status.LOST;
                                 runService.updateGenerator(g.rgId, x -> x.setStatus(RunGenerator.Status.LOST));
                                 logs.addSystem(runId, "ERROR", "Агент " + g.name + " после рестарта не знает этот run: генератор потерян");

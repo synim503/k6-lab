@@ -38,20 +38,42 @@ public class SecretService {
     /** Создаёт или заменяет значение. Пустое значение при редактировании существующего - «не менять». */
     @Transactional
     public Secret save(String name, String description, String value) {
+        return save(null, name, description, value);
+    }
+
+    /** Создаёт или обновляет секрет (по id при редактировании или по имени). Пустое значение при редактировании - «не менять». */
+    @Transactional
+    public Secret save(Long id, String name, String description, String value) {
         if (name == null || !NAME.matcher(name.trim()).matches()) {
             throw new IllegalArgumentException("Имя секрета: латиница, цифры, _ . - (до 100 символов)");
         }
-        Secret s = repo.findByNameIn(List.of(name.trim())).stream().findFirst().orElse(null);
-        boolean created = s == null;
-        if (created) {
-            if (value == null || value.isEmpty()) {
-                throw new IllegalArgumentException("Введите значение секрета");
+        String trimmedName = name.trim();
+        Secret s;
+        boolean created;
+        if (id != null) {
+            s = repo.findById(id).orElseThrow(() -> new java.util.NoSuchElementException("Секрет не найден"));
+            created = false;
+            Long currentId = s.getId();
+            Secret collision = repo.findByNameIn(List.of(trimmedName)).stream()
+                    .filter(other -> !other.getId().equals(currentId))
+                    .findFirst().orElse(null);
+            if (collision != null) {
+                throw new IllegalArgumentException("Секрет «" + trimmedName + "» уже существует");
             }
-            s = new Secret();
-            s.setName(name.trim());
+            s.setName(trimmedName);
+        } else {
+            s = repo.findByNameIn(List.of(trimmedName)).stream().findFirst().orElse(null);
+            created = s == null;
+            if (created) {
+                if (value == null || value.isBlank()) {
+                    throw new IllegalArgumentException("Введите значение секрета");
+                }
+                s = new Secret();
+                s.setName(trimmedName);
+            }
         }
         s.setDescription(description == null || description.isBlank() ? null : description.trim());
-        if (value != null && !value.isEmpty()) {
+        if (value != null && !value.isBlank()) {
             s.setValueEnc(cipher.encrypt(value));
         }
         Secret saved = repo.save(s);

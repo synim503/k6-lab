@@ -199,8 +199,9 @@ export const ScheduleTimeline = React.memo(function ScheduleTimeline({
   const { data: fetchedData, isError } = useQuery<TimelineData>({
     queryKey: ['schedule-timeline', endpointUrl],
     queryFn: () => apiFetch(endpointUrl!),
-    enabled: !!endpointUrl,
+    enabled: !!endpointUrl && !initialData,
     refetchInterval: 20_000,
+    refetchIntervalInBackground: false,
     placeholderData: keepPreviousData,
   });
 

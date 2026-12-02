@@ -2,6 +2,7 @@ package main
 
 import (
 	"bufio"
+	"errors"
 	"fmt"
 	"os"
 	"path/filepath"
@@ -161,30 +162,43 @@ func (c *Config) SavePermanent(token string) error {
 	if strings.TrimSpace(token) == "" {
 		return fmt.Errorf("получен пустой постоянный токен")
 	}
+	if strings.ContainsAny(token, "\r\n") {
+		return fmt.Errorf("некорректный постоянный токен")
+	}
 	c.mu.Lock()
 	defer c.mu.Unlock()
+	if err := os.MkdirAll(c.Home, 0o755); err != nil {
+		return fmt.Errorf("mkdir %s: %w", c.Home, err)
+	}
 	path := filepath.Join(c.Home, "agent.properties")
 	var out []string
 	replaced := false
 	fRead, err := os.Open(path)
-	if err == nil {
+	if err != nil {
+		if !errors.Is(err, os.ErrNotExist) {
+			return fmt.Errorf("open %s: %w", path, err)
+		}
+	} else {
 		sc := bufio.NewScanner(fRead)
 		for sc.Scan() {
 			l := sc.Text()
-			if strings.HasPrefix(l, "agent.token=") {
-				out = append(out, "agent.token="+token)
-				replaced = true
+			if isAgentTokenLine(l) {
+				if !replaced {
+					out = append(out, "agent.token="+token)
+					replaced = true
+				}
 			} else {
 				out = append(out, l)
 			}
 		}
 		scanErr := sc.Err()
-		_ = fRead.Close()
+		closeErr := fRead.Close()
 		if scanErr != nil {
 			return fmt.Errorf("read %s: %w", path, scanErr)
 		}
-	} else if !os.IsNotExist(err) {
-		return fmt.Errorf("open %s: %w", path, err)
+		if closeErr != nil {
+			return fmt.Errorf("close %s: %w", path, closeErr)
+		}
 	}
 	if !replaced {
 		out = append(out, "agent.token="+token)
@@ -195,12 +209,12 @@ func (c *Config) SavePermanent(token string) error {
 		return fmt.Errorf("create tmp: %w", err)
 	}
 	if _, err := f.WriteString(strings.Join(out, "\n") + "\n"); err != nil {
-		f.Close()
+		_ = f.Close()
 		_ = os.Remove(tmp)
 		return fmt.Errorf("write tmp: %w", err)
 	}
 	if err := f.Sync(); err != nil {
-		f.Close()
+		_ = f.Close()
 		_ = os.Remove(tmp)
 		return fmt.Errorf("sync tmp: %w", err)
 	}
@@ -216,4 +230,13 @@ func (c *Config) SavePermanent(token string) error {
 	c.Token = token
 	logf("Постоянный токен сохранён в %s", path)
 	return nil
+}
+
+func isAgentTokenLine(line string) bool {
+	trimmed := strings.TrimSpace(line)
+	if trimmed == "" || strings.HasPrefix(trimmed, "#") || strings.HasPrefix(trimmed, "!") {
+		return false
+	}
+	i := strings.IndexAny(trimmed, "=:")
+	return i > 0 && strings.TrimSpace(trimmed[:i]) == "agent.token"
 }

@@ -41,17 +41,65 @@ public class AgentArtifactController {
     public ResponseEntity<InputStreamResource> download(@PathVariable Long runId, @PathVariable String token) throws IOException {
         RunGenerator rg = runGenerators.findByRunIdAndArtifactTokenHash(runId, Hashes.sha256Hex(token)).orElse(null);
         Run run = rg == null ? null : runs.findById(runId).orElse(null);
-        if (rg == null || run == null || run.getStatus() != RunStatus.PREPARING || rg.getArtifactConsumedAt() != null) {
+        if (rg == null || run == null
+                || run.getStatus() != RunStatus.PREPARING
+                || run.getPlannedStartAt() != null
+                || (rg.getStatus() != RunGenerator.Status.PREPARING && rg.getStatus() != RunGenerator.Status.RESERVED)) {
             return ResponseEntity.status(HttpStatus.FORBIDDEN).build();
         }
         RunArtifactService.Artifact a = artifacts.forVersion(runService.versionOf(run));
-        if (!runService.consumeArtifact(rg.getId(), Instant.now())) {
-            return ResponseEntity.status(HttpStatus.FORBIDDEN).build();
-        }
+        final Long rgId = rg.getId();
+        final long expectedBytes = a.size();
+        java.io.InputStream raw = storage.open(a.storageKey());
+        java.io.InputStream tracked = new java.io.FilterInputStream(raw) {
+            private long sent = 0;
+            private boolean marked = false;
+
+            @Override
+            public int read() throws IOException {
+                int b = super.read();
+                if (b >= 0) {
+                    sent++;
+                } else {
+                    markIfComplete();
+                }
+                return b;
+            }
+
+            @Override
+            public int read(byte[] b, int off, int len) throws IOException {
+                int n = super.read(b, off, len);
+                if (n > 0) {
+                    sent += n;
+                } else if (n < 0) {
+                    markIfComplete();
+                }
+                return n;
+            }
+
+            @Override
+            public void close() throws IOException {
+                try {
+                    markIfComplete();
+                } finally {
+                    super.close();
+                }
+            }
+
+            private void markIfComplete() {
+                if (!marked && sent >= expectedBytes) {
+                    marked = true;
+                    try {
+                        runService.touchArtifactConsumed(rgId, Instant.now());
+                    } catch (RuntimeException ignored) {
+                    }
+                }
+            }
+        };
         return ResponseEntity.ok()
                 .contentType(MediaType.APPLICATION_OCTET_STREAM)
                 .contentLength(a.size())
                 .header(HttpHeaders.CACHE_CONTROL, "no-store")
-                .body(new InputStreamResource(storage.open(a.storageKey())));
+                .body(new InputStreamResource(tracked));
     }
 }

@@ -111,6 +111,23 @@ public class RunHistoryService {
         return withLatestCustomChecks(run, out);
     }
 
+    /**
+     * Инкрементальная выдача точек метрик после {@code afterTs} (мс эпохи) для живого опроса без O(N^2) сериализации.
+     * Если {@code afterTs == null || afterTs <= 0}, возвращает полную историю {@link #complete(Run, List)}.
+     */
+    public List<String> completeAfter(Run run, List<String> memory, Long afterTs) {
+        if (afterTs == null || afterTs <= 0) {
+            return complete(run, memory);
+        }
+        if (memory != null && !memory.isEmpty() && tsOf(memory.get(0)) > 0 && tsOf(memory.get(0)) <= afterTs) {
+            List<String> delta = memory.stream().filter(s -> tsOf(s) > afterTs).toList();
+            return delta.isEmpty() ? List.of() : withLatestCustomChecks(run, delta);
+        }
+        return complete(run, memory == null ? List.of() : memory).stream()
+                .filter(s -> tsOf(s) > afterTs)
+                .toList();
+    }
+
     /** Дополняет последнюю точку истории актуальными кастомными метриками Prometheus (в том числе добавленными в скрипт после завершения прогона). */
     private List<String> withLatestCustomChecks(Run run, List<String> points) {
         if (points == null || points.isEmpty()) {

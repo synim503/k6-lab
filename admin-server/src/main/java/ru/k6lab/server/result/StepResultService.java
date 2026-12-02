@@ -173,6 +173,31 @@ public class StepResultService {
         }
     }
 
+    /** Пакетная загрузка сохранённых итогов run_result одним SQL-запросом (для сравнения прогонов и графиков трендов). */
+    public Map<Long, ResultData> loadMany(java.util.Collection<Long> runIds) {
+        if (runIds == null || runIds.isEmpty()) {
+            return Map.of();
+        }
+        List<Long> ids = runIds.stream().filter(java.util.Objects::nonNull).distinct().toList();
+        if (ids.isEmpty()) {
+            return Map.of();
+        }
+        String placeholders = ids.stream().map(x -> "?").collect(java.util.stream.Collectors.joining(","));
+        Map<Long, ResultData> out = new java.util.LinkedHashMap<>();
+        jdbc.query("select run_id, data::text from run_result where run_id in (" + placeholders + ")", rs -> {
+            long rid = rs.getLong(1);
+            String json = rs.getString(2);
+            if (json != null && !json.isBlank()) {
+                try {
+                    out.put(rid, mapper.readValue(json, ResultData.class));
+                } catch (JsonProcessingException e) {
+                    log.warn("Run {}: итоги не читаются: {}", rid, e.getMessage());
+                }
+            }
+        }, ids.toArray());
+        return out;
+    }
+
     /**
      * Возвращает сохранённые итоги либо пересчитывает их.
      * Если в скрипте/снимке добавлены или изменены кастомные метрики Prometheus, автоматически пересчитывает итоги.
@@ -189,10 +214,11 @@ public class StepResultService {
                 return d;
             }
             ResultData rebuilt = build(run, snap);
-            if (!rebuilt.prometheusOk() && d.prometheusOk()) {
-                // Если Prometheus временно недоступен, не затираем ранее сохранённые метрики ступеней k6:
-                // при удалении всех кастомных правил очищаем их локально в сохранённом результате.
-                if (expected.isEmpty()) {
+            boolean expiredRetention = run.getStatus().isTerminal() && !hasAnyActualRate(rebuilt) && hasAnyActualRate(d);
+            if ((!rebuilt.prometheusOk() && d.prometheusOk()) || expiredRetention) {
+                // Если Prometheus временно недоступен или данные прогона уже вышли из retention Prometheus,
+                // НИКОГДА не затираем ранее сохранённые метрики ступеней k6 в run_result.
+                if (expected.isEmpty() && d.steps() != null && d.steps().stream().anyMatch(s -> s.customChecks() != null && !s.customChecks().isEmpty())) {
                     ResultData stripped = stripCustomChecksFromResult(d);
                     saveResultData(runId, stripped);
                     return stripped;
@@ -203,6 +229,23 @@ public class StepResultService {
             return rebuilt;
         }
         return compute(runId);
+    }
+
+    static boolean hasAnyActualRate(ResultData data) {
+        if (data == null || data.steps() == null) {
+            return false;
+        }
+        for (ResultData.StepRow step : data.steps()) {
+            if (step.ops() == null) {
+                continue;
+            }
+            for (ResultData.OpRow op : step.ops()) {
+                if (op.actualRate() != null && Double.isFinite(op.actualRate())) {
+                    return true;
+                }
+            }
+        }
+        return false;
     }
 
     private static ResultData stripCustomChecksFromResult(ResultData d) {
@@ -380,6 +423,13 @@ public class StepResultService {
         Run run = runService.get(runId);
         RunSnapshot snap = runService.snapshot(run);
         ResultData data = build(run, snap);
+        if (run.getStatus().isTerminal() && !hasAnyActualRate(data)) {
+            Optional<ResultData> existing = load(runId);
+            if (existing.isPresent() && hasAnyActualRate(existing.get())) {
+                log.info("Run {}: пропуск перезаписи run_result — метрики k6 уже отсутствуют в Prometheus (retention), сохранены прежние итоги", runId);
+                return existing.get();
+            }
+        }
         saveResultData(runId, data);
         return data;
     }
@@ -495,8 +545,20 @@ public class StepResultService {
         Instant base = run.getPlannedStartAt() != null ? run.getPlannedStartAt() : run.getStartedAt();
         if (saved.size() == 1 && run.getK6Config() != null && base != null) {
             int warmEnd = snap.warmup() != null ? snap.warmup().sec() : 0;
-            var plans = ru.k6lab.core.k6config.StageStepExtractor.extract(run.getK6Config(), warmEnd);
-            if (plans.size() >= 2) {
+            Map<String, Double> nominalRates = new HashMap<>();
+            if (snap.operations() != null) {
+                for (RunSnapshot.OpInfo op : snap.operations()) {
+                    if (op.enabled() && op.ratePerSec() > 0) {
+                        nominalRates.put(op.name(), op.ratePerSec());
+                    }
+                }
+            }
+            var plans = ru.k6lab.core.k6config.StageStepExtractor.extract(run.getK6Config(), warmEnd, nominalRates);
+            if (plans.size() < 2) {
+                plans = ru.k6lab.core.k6config.StageStepExtractor.extractSingleStepWithRamp(run.getK6Config(), warmEnd, nominalRates);
+            }
+            if (!plans.isEmpty() && (plans.size() >= 2 || (plans.get(0).rampSec() > 0
+                    && saved.get(0).getHoldStartAt() != null && !saved.get(0).getHoldStartAt().isAfter(saved.get(0).getRampStartAt())))) {
                 List<RunStep> out = new ArrayList<>(plans.size());
                 for (var w : ru.k6lab.core.profile.StepWindow.of(plans)) {
                     RunStep rs = new RunStep();
@@ -732,7 +794,7 @@ public class StepResultService {
                     }
                 }
             }
-            if (seriesWorstSustained == null && totalFinite > 0 && totalViolating == totalFinite) {
+            if (seriesWorstSustained == null && (reqConsecutive <= 1 ? totalFinite > 0 : totalFinite >= 2) && totalViolating == totalFinite) {
                 seriesWorstSustained = seriesWorstAll;
             }
             if (seriesWorstSustained != null) {
@@ -789,7 +851,7 @@ public class StepResultService {
             }
             if (worstVal == null) {
                 String errDesc = queryError != null ? "ошибка PromQL" : "";
-                out.add(new StepAnalysis.CustomCheckResult(effectiveRule, null, errDesc, true, true));
+                out.add(new StepAnalysis.CustomCheckResult(effectiveRule, null, errDesc, !effectiveRule.stepSla(), true));
             } else {
                 boolean ok = effectiveRule.observationOnly() || effectiveRule.passes(worstVal);
                 out.add(new StepAnalysis.CustomCheckResult(effectiveRule, worstVal, worstLabel, ok, false));
@@ -873,7 +935,7 @@ public class StepResultService {
             }
             if (resultVal == null) {
                 String errDesc = queryError != null ? "ошибка PromQL" : "";
-                out.add(new StepAnalysis.CustomCheckResult(effectiveRule, null, errDesc, true, true));
+                out.add(new StepAnalysis.CustomCheckResult(effectiveRule, null, errDesc, !effectiveRule.stepSla(), true));
             } else {
                 out.add(new StepAnalysis.CustomCheckResult(effectiveRule, resultVal, resultLabel, resultOk, false));
             }

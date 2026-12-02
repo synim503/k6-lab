@@ -206,28 +206,28 @@ public class HostTuningService {
 
     /** Применяет рекомендации последнего профиля каждого хоста к нему самому. */
     public List<String> apply(List<Long> generatorIds, String user) {
-        return runAll(load(generatorIds), g -> applyOne(g, user, null, null));
+        List<Generator> targets = loadNotBusy(generatorIds);
+        return runAll(targets, g -> applyOne(g, user, null, null));
     }
 
     /**
      * Раскатывает одинаковый набор настроек: берутся рекомендации профиля генератора {@code sourceId} (обычно с наибольшим числом
-     * изменений) и применяются на всех выбранных хостах; пустой список - на всех, где задана SSH-учётка.
+     * изменений) и применяются на явно выбранных хостах.
      */
     public List<String> rollout(long sourceId, List<Long> targetIds, String user) {
+        List<Generator> targets = loadNotBusy(targetIds);
         HostTuningStore.Profile src = store.latestDone(sourceId).orElseThrow(
                 () -> new IllegalArgumentException("У эталонного хоста нет готового профиля"));
         Map<String, String> wanted = recommended(src);
         if (wanted.isEmpty()) {
             throw new IllegalArgumentException("В профиле эталонного хоста нет настроек для применения");
         }
-        List<Generator> targets = targetIds == null || targetIds.isEmpty()
-                ? generators.findAll().stream().filter(g -> g.getSshCredentialId() != null).toList()
-                : load(targetIds);
         return runAll(targets, g -> applyOne(g, user, wanted, src.generatorName()));
     }
 
-    /** Раскатывает сохранённый профиль оптимизации на выбранные хосты (пустой список - на все, где задана SSH-учётка). */
+    /** Раскатывает сохранённый профиль оптимизации на явно выбранные хосты. */
     public List<String> applyProfile(long profileId, List<Long> targetIds, String user) {
+        List<Generator> targets = loadNotBusy(targetIds);
         TuningProfileStore.OptProfile p = profiles.find(profileId).orElseThrow(() -> new IllegalArgumentException("Профиль оптимизации не найден"));
         Map<String, String> wanted = new LinkedHashMap<>();
         p.settings().forEach((k, v) -> {
@@ -238,14 +238,12 @@ public class HostTuningService {
         if (wanted.isEmpty()) {
             throw new IllegalArgumentException("В профиле «" + p.name() + "» нет настроек для применения");
         }
-        List<Generator> targets = targetIds == null || targetIds.isEmpty()
-                ? generators.findAll().stream().filter(g -> g.getSshCredentialId() != null).toList()
-                : load(targetIds);
         return runAll(targets, g -> applyOne(g, user, wanted, "профиль «" + p.name() + "»"));
     }
 
     public List<String> rollback(List<Long> generatorIds, String user) {
-        return runAll(load(generatorIds), g -> rollbackOne(g, user));
+        List<Generator> targets = loadNotBusy(generatorIds);
+        return runAll(targets, g -> rollbackOne(g, user));
     }
 
     /** Возвращает в исходное состояние все хосты, на которых действует применённый тюнинг. */
@@ -262,6 +260,10 @@ public class HostTuningService {
         ReentrantLock lock = hostLocks.computeIfAbsent(g.getId(), k -> new ReentrantLock());
         lock.lock();
         try {
+            Generator fresh = generators.findById(g.getId()).orElse(g);
+            if (fresh.isBusy()) {
+                return "генератор занят выполнением теста — дождитесь завершения запуска";
+            }
             Map<String, String> wanted = forced;
             if (wanted == null) {
                 HostTuningStore.Profile p = store.latestDone(g.getId()).orElse(null);
@@ -285,6 +287,9 @@ public class HostTuningService {
                 Map<String, String> desired = new LinkedHashMap<>();    // что должно стоять (ранее применённое + новое)
                 for (HostTuningStore.Tuning t : active) {
                     for (JsonNode c : t.changes()) {
+                        if (!c.path("ok").asBoolean(false)) {
+                            continue;
+                        }
                         original.putIfAbsent(c.path("key").asText(), c.path("previous").asText());
                         desired.put(c.path("key").asText(), c.path("requested").asText());
                     }
@@ -408,6 +413,10 @@ public class HostTuningService {
         ReentrantLock lock = hostLocks.computeIfAbsent(g.getId(), k -> new ReentrantLock());
         lock.lock();
         try {
+            Generator fresh = generators.findById(g.getId()).orElse(g);
+            if (fresh.isBusy()) {
+                return "генератор занят выполнением теста — дождитесь завершения запуска";
+            }
             List<HostTuningStore.Tuning> active = store.activeTunings(g.getId());
             if (active.isEmpty()) {
                 return "нечего откатывать";
@@ -415,6 +424,9 @@ public class HostTuningService {
             Map<String, String> original = new LinkedHashMap<>();
             for (HostTuningStore.Tuning t : active) {
                 for (JsonNode c : t.changes()) {
+                    if (!c.path("ok").asBoolean(false)) {
+                        continue;
+                    }
                     original.putIfAbsent(c.path("key").asText(), c.path("previous").asText());
                 }
             }
@@ -424,7 +436,8 @@ public class HostTuningService {
                 StringBuilder cmd = new StringBuilder(PATH_FIX).append("rc=0; rm -f ").append(CONF).append(' ').append(TMPFILES).append(" || rc=1; ");
                 for (Map.Entry<String, String> e : original.entrySet()) {
                     String v = norm(e.getValue());
-                    if (!TuningAnalyzer.valid(e.getKey(), v)) {
+                    boolean clearReservedPorts = "net.ipv4.ip_local_reserved_ports".equals(e.getKey()) && v.isEmpty();
+                    if (!clearReservedPorts && !TuningAnalyzer.valid(e.getKey(), v)) {
                         continue; // исходное значение не прочитано: параметр не трогаем
                     }
                     cmd.append(writeCmd(e.getKey(), v));
@@ -537,6 +550,16 @@ public class HostTuningService {
             throw new IllegalArgumentException("Выберите хотя бы один генератор");
         }
         return generators.findAllById(ids);
+    }
+
+    private List<Generator> loadNotBusy(List<Long> ids) {
+        List<Generator> gens = load(ids);
+        List<String> busy = gens.stream().filter(Generator::isBusy).map(Generator::getName).toList();
+        if (!busy.isEmpty()) {
+            throw new IllegalStateException("Нельзя менять настройки ОС во время выполнения теста (заняты: "
+                    + String.join(", ", busy) + ")");
+        }
+        return gens;
     }
 
     private List<String> runAll(List<Generator> gens, Function<Generator, String> task) {

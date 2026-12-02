@@ -3,6 +3,7 @@ import { Link, useNavigate, useParams } from 'react-router-dom';
 import { useMutation, useQuery, useQueryClient } from '@tanstack/react-query';
 import { apiFetch } from '@/lib/api';
 import { Badge, Button, Card, CardBody, CardHeader, Input, Spinner } from '@/components/ui/primitives';
+import { useAuth } from '@/context/AuthContext';
 import { ScriptHead } from './ScriptHead';
 import { fmtBytes, fmtDateTime } from '@/lib/utils';
 import {
@@ -19,8 +20,11 @@ import {
 } from 'lucide-react';
 import { toast } from 'sonner';
 
+const EDITABLE_DATA_EXT = /\.(csv|json|txt|tsv|xml|ya?ml)$/i;
+
 export function ScriptVersionPage() {
   const { id, vid } = useParams<{ id: string; vid: string }>();
+  const { canEdit } = useAuth();
   const navigate = useNavigate();
   const qc = useQueryClient();
   const [newOp, setNewOp] = useState('');
@@ -98,12 +102,14 @@ export function ScriptVersionPage() {
         </div>
 
         <div className="flex flex-wrap items-center gap-2">
-          <Link to={`/scripts/${script.id}/versions/${v.id}/edit`}>
-            <Button variant="primary" size="sm">
-              <Code2 className="h-4 w-4" />
-              Открыть в редакторе
-            </Button>
-          </Link>
+          {canEdit && (
+            <Link to={`/scripts/${script.id}/versions/${v.id}/edit`}>
+              <Button variant="primary" size="sm">
+                <Code2 className="h-4 w-4" />
+                Открыть в редакторе
+              </Button>
+            </Link>
+          )}
           {v.hasFiles !== false && (
             <a href={`/scripts/${script.id}/versions/${v.id}/download`}>
               <Button variant="outline" size="sm">
@@ -112,10 +118,12 @@ export function ScriptVersionPage() {
               </Button>
             </a>
           )}
-          <Button variant="outline" size="sm" loading={rollbackMut.isPending} onClick={() => rollbackMut.mutate()}>
-            <RotateCcw className="h-4 w-4" />
-            Откатить к этой
-          </Button>
+          {canEdit && (
+            <Button variant="outline" size="sm" loading={rollbackMut.isPending} onClick={() => rollbackMut.mutate()}>
+              <RotateCcw className="h-4 w-4" />
+              Откатить к этой
+            </Button>
+          )}
         </div>
       </div>
 
@@ -164,29 +172,35 @@ export function ScriptVersionPage() {
                   </tr>
                 </thead>
                 <tbody className="divide-y divide-slate-100">
-                  {(v.files || []).map((f: any) => (
-                    <tr key={f.path} className="hover:bg-slate-50">
-                      <td className="px-4 py-2.5 font-mono text-xs">
-                        {f.kind === 'SCRIPT' ? (
-                          <Link
-                            to={`/scripts/${script.id}/versions/${v.id}/edit?file=${encodeURIComponent(f.path)}`}
-                            className="text-indigo-600 hover:underline font-medium"
-                          >
-                            {f.path}
-                          </Link>
-                        ) : (
-                          <span>{f.path}</span>
-                        )}
-                        {f.path === v.entrypoint && (
-                          <Badge variant="info" className="ml-2">
-                            entrypoint
-                          </Badge>
-                        )}
-                      </td>
-                      <td className="px-3 py-2.5 text-xs text-slate-500">{f.kind}</td>
-                      <td className="px-4 py-2.5 text-right text-xs font-mono text-slate-600">{fmtBytes(f.size)}</td>
-                    </tr>
-                  ))}
+                  {(v.files || []).map((f: any) => {
+                    const isEditable =
+                      canEdit && (f.kind === 'SCRIPT' || (f.kind === 'DATA' && EDITABLE_DATA_EXT.test(f.path)));
+                    return (
+                      <tr key={f.path} className="hover:bg-slate-50">
+                        <td className="px-4 py-2.5 font-mono text-xs">
+                          {isEditable ? (
+                            <Link
+                              to={`/scripts/${script.id}/versions/${v.id}/edit?file=${encodeURIComponent(f.path)}`}
+                              className="text-indigo-600 hover:underline font-medium"
+                            >
+                              {f.path}
+                            </Link>
+                          ) : (
+                            <span>{f.path}</span>
+                          )}
+                          {f.path === v.entrypoint && (
+                            <Badge variant="info" className="ml-2">
+                              entrypoint
+                            </Badge>
+                          )}
+                        </td>
+                        <td className="px-3 py-2.5 text-xs text-slate-500">
+                          {f.kind === 'DATA' ? <Badge variant="neutral">DATA</Badge> : f.kind}
+                        </td>
+                        <td className="px-4 py-2.5 text-right text-xs font-mono text-slate-600">{fmtBytes(f.size)}</td>
+                      </tr>
+                    );
+                  })}
                 </tbody>
               </table>
             </CardBody>
@@ -274,7 +288,7 @@ export function ScriptVersionPage() {
                       >
                         {isManual ? 'вручную' : 'авто'}
                       </span>
-                      {isManual && (
+                      {isManual && canEdit && (
                         <button
                           type="button"
                           onClick={() => delOpMut.mutate(op.name)}
@@ -292,24 +306,26 @@ export function ScriptVersionPage() {
                 )}
               </div>
 
-              <form
-                className="flex gap-2 pt-2 border-t border-slate-100"
-                onSubmit={(e) => {
-                  e.preventDefault();
-                  if (newOp.trim()) addOpMut.mutate(newOp.trim());
-                }}
-              >
-                <Input
-                  value={newOp}
-                  onChange={(e) => setNewOp(e.target.value)}
-                  placeholder="Имя JS-функции (например login)"
-                  className="h-8 text-xs font-mono"
-                />
-                <Button type="submit" variant="outline" size="sm" loading={addOpMut.isPending}>
-                  <Plus className="h-3.5 w-3.5" />
-                  Добавить
-                </Button>
-              </form>
+              {canEdit && (
+                <form
+                  className="flex gap-2 pt-2 border-t border-slate-100"
+                  onSubmit={(e) => {
+                    e.preventDefault();
+                    if (newOp.trim()) addOpMut.mutate(newOp.trim());
+                  }}
+                >
+                  <Input
+                    value={newOp}
+                    onChange={(e) => setNewOp(e.target.value)}
+                    placeholder="Имя JS-функции (например login)"
+                    className="h-8 text-xs font-mono"
+                  />
+                  <Button type="submit" variant="outline" size="sm" loading={addOpMut.isPending}>
+                    <Plus className="h-3.5 w-3.5" />
+                    Добавить
+                  </Button>
+                </form>
+              )}
             </CardBody>
           </Card>
 

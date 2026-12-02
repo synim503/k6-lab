@@ -37,6 +37,8 @@ import {
   Textarea,
 } from '@/components/ui/primitives';
 import { useConfirm } from '@/components/ui/ConfirmContext';
+import { useAuth } from '@/context/AuthContext';
+import { confirmDiscardIfDirty, useUnsavedChangesGuard } from '@/hooks/useUnsavedChangesGuard';
 import { MonacoEditor } from '@/components/ui/MonacoEditor';
 import { PromqlEditor } from '@/components/ui/PromqlEditor';
 import { BatchScheduleModal, type BatchInitialSelection } from '@/components/schedule/BatchScheduleModal';
@@ -534,6 +536,7 @@ function buildOpSummary(op: any, globalWarmDur: string) {
 
 function summarizeProfileData(data: any) {
   const ops = (data?.operations || data?.ops || []).filter((o: any) => o.enabled !== false);
+  const gens = Math.max(1, Number(data?.generatorCount) || 1);
   let peakRate = 0;
   let peakVu = 0;
   let maxDurSec = 0;
@@ -550,7 +553,8 @@ function summarizeProfileData(data: any) {
     if (ex === 'constant-arrival-rate') {
       const tu = Math.max(1, parseDurationToSec(sc.timeUnit || '1s'));
       peakRate += (Number(sc.rate) || 0) / tu;
-      peakVu += Number(sc.maxVUs || sc.preAllocatedVUs || 0);
+      const pre = (Number(sc.preAllocatedVUs) || 0) * gens;
+      peakVu += Math.max(pre, (Number(sc.maxVUs || sc.preAllocatedVUs) || 0) * gens);
       maxDurSec = Math.max(maxDurSec, startSec + parseDurationToSec(sc.duration) + parseDurationToSec(sc.warmup?.duration));
     } else if (ex === 'ramping-arrival-rate') {
       const tu = Math.max(1, parseDurationToSec(sc.timeUnit || '1s'));
@@ -562,7 +566,8 @@ function summarizeProfileData(data: any) {
         if (r > opPeak) opPeak = r;
       });
       peakRate += opPeak;
-      peakVu += Number(sc.maxVUs || sc.preAllocatedVUs || 0);
+      const pre = (Number(sc.preAllocatedVUs) || 0) * gens;
+      peakVu += Math.max(pre, (Number(sc.maxVUs || sc.preAllocatedVUs) || 0) * gens);
       maxDurSec = Math.max(maxDurSec, dur);
     } else if (ex === 'ramping-vus') {
       let opPeak = Number(sc.startVUs) || 0;
@@ -573,8 +578,16 @@ function summarizeProfileData(data: any) {
       });
       peakVu += opPeak;
       maxDurSec = Math.max(maxDurSec, dur);
+    } else if (ex === 'externally-controlled') {
+      const rawV = Number(sc.vus) || 0;
+      const v = gens > 1 && rawV > 0 ? Math.max(gens, rawV) : rawV;
+      const mx = sc.maxVUs != null ? (Number(sc.maxVUs) || 0) * gens : v;
+      peakVu += Math.max(v, mx);
+      maxDurSec = Math.max(maxDurSec, startSec + parseDurationToSec(sc.duration || sc.maxDuration) + parseDurationToSec(sc.warmup?.duration));
     } else {
-      peakVu += Number(sc.maxVUs || sc.vus || 0);
+      const rawV = Number(sc.vus) || 0;
+      const v = gens > 1 && rawV > 0 ? Math.max(gens, rawV) : rawV;
+      peakVu += v;
       maxDurSec = Math.max(maxDurSec, startSec + parseDurationToSec(sc.duration || sc.maxDuration) + parseDurationToSec(sc.warmup?.duration));
     }
   });
@@ -587,7 +600,7 @@ function summarizeProfileData(data: any) {
     maxDurSec,
     warmup,
     envCnt,
-    gens: data?.generatorCount || 1,
+    gens,
   };
 }
 
@@ -614,6 +627,7 @@ function formatEnvRows(rows: { k: string; v: string }[]): string {
 
 export function LoadStudioPage() {
   const { id } = useParams<{ id: string }>();
+  const { canEdit } = useAuth();
   const { resolvedTheme } = useTheme();
   const isDark = resolvedTheme === 'dark';
   const [searchParams, setSearchParams] = useSearchParams();
@@ -644,6 +658,8 @@ export function LoadStudioPage() {
   const [warmupDur, setWarmupDur] = useState('2m');
   const [saving, setSaving] = useState(false);
   const [dirty, setDirty] = useState(false);
+
+  useUnsavedChangesGuard(dirty);
 
   // Scenario clipboard (sessionStorage)
   const [copiedScenario, setCopiedScenario] = useState<{ executor: string; scenario: any } | null>(() => {
@@ -844,8 +860,8 @@ export function LoadStudioPage() {
     };
   };
 
-  const handleSaveBase = async () => {
-    if (!validateWarmupDuration()) return;
+  const handleSaveBase = async (): Promise<boolean> => {
+    if (!validateWarmupDuration()) return false;
     setSaving(true);
     try {
       const res = await apiFetch(`/api/v1/scripts/${id}/load`, {
@@ -862,19 +878,21 @@ export function LoadStudioPage() {
       qc.invalidateQueries({ queryKey: ['run'] });
       qc.invalidateQueries({ queryKey: ['run-results'] });
       qc.invalidateQueries({ queryKey: ['run-metrics-history'] });
+      return true;
     } catch (err: any) {
       toast.error(err.message);
+      return false;
     } finally {
       setSaving(false);
     }
   };
 
-  const handleSaveProfile = async () => {
-    if (!validateWarmupDuration()) return;
+  const handleSaveProfile = async (): Promise<string | null> => {
+    if (!validateWarmupDuration()) return null;
     const name = profileName.trim();
     if (!name) {
       toast.error('Введите название профиля');
-      return;
+      return null;
     }
     setSaving(true);
     try {
@@ -896,8 +914,10 @@ export function LoadStudioPage() {
       qc.invalidateQueries({ queryKey: ['run'] });
       qc.invalidateQueries({ queryKey: ['run-results'] });
       qc.invalidateQueries({ queryKey: ['run-metrics-history'] });
+      return pidStr;
     } catch (err: any) {
       toast.error(err.message);
+      return null;
     } finally {
       setSaving(false);
     }
@@ -906,9 +926,9 @@ export function LoadStudioPage() {
   // Ctrl+S / Cmd+S shortcut
   const saveActionRef = useRef<() => void>(() => {});
   saveActionRef.current = () => {
-    if (saving) return;
-    if (loadState?.loadedProfileId) handleSaveProfile();
-    else handleSaveBase();
+    if (saving || !canEdit) return;
+    if (loadState?.loadedProfileId) void handleSaveProfile();
+    else void handleSaveBase();
   };
 
   useEffect(() => {
@@ -1046,8 +1066,11 @@ export function LoadStudioPage() {
         if (wSec > 0) maxWarmupSec = Math.max(maxWarmupSec, startSec + wSec);
         peakRate += r;
         maxDurSec = Math.max(maxDurSec, startSec + mainDur);
-        totalPreVus += Number(sc.preAllocatedVUs || 0) * Math.max(1, generatorCount);
-        totalMaxVus += Number(sc.maxVUs || sc.preAllocatedVUs || 0) * Math.max(1, generatorCount);
+        const gens = Math.max(1, generatorCount);
+        const pre = (Number(sc.preAllocatedVUs) || 0) * gens;
+        const mx = Math.max(pre, (Number(sc.maxVUs || sc.preAllocatedVUs) || 0) * gens);
+        totalPreVus += pre;
+        totalMaxVus += mx;
         pts.push({ t: startSec, v: r }, { t: startSec + mainDur, v: r });
         addBreakpoint(startSec + mainDur, true);
         rateSeries.push({ name: label, color, kind: 'rate', pts });
@@ -1076,8 +1099,11 @@ export function LoadStudioPage() {
         addBreakpoint(curT, true);
         peakRate += opPeak;
         maxDurSec = Math.max(maxDurSec, curT);
-        totalPreVus += Number(sc.preAllocatedVUs || 0) * Math.max(1, generatorCount);
-        totalMaxVus += Number(sc.maxVUs || sc.preAllocatedVUs || 0) * Math.max(1, generatorCount);
+        const gens = Math.max(1, generatorCount);
+        const pre = (Number(sc.preAllocatedVUs) || 0) * gens;
+        const mx = Math.max(pre, (Number(sc.maxVUs || sc.preAllocatedVUs) || 0) * gens);
+        totalPreVus += pre;
+        totalMaxVus += mx;
         rateSeries.push({ name: label, color, kind: 'rate', pts });
       } else if (ex === 'ramping-vus') {
         let curT = startSec;
@@ -1105,11 +1131,18 @@ export function LoadStudioPage() {
         maxDurSec = Math.max(maxDurSec, curT);
         vuSeries.push({ name: label, color, kind: 'vu', pts });
       } else {
-        const v = Number(sc.vus) || 0;
+        const gens = Math.max(1, generatorCount);
+        const rawV = Number(sc.vus) || 0;
+        const v = gens > 1 && rawV > 0 ? Math.max(gens, rawV) : rawV;
         const d = parseDurationToSec(sc.duration || sc.maxDuration || '5m');
         const wSec = sc.warmup?.duration ? Math.min(d, parseDurationToSec(sc.warmup.duration)) : 0;
         if (wSec > 0) maxWarmupSec = Math.max(maxWarmupSec, startSec + wSec);
-        totalMaxVus += Number(sc.maxVUs || v);
+        if (ex === 'externally-controlled') {
+          const mx = sc.maxVUs != null ? (Number(sc.maxVUs) || 0) * gens : v;
+          totalMaxVus += Math.max(v, mx);
+        } else {
+          totalMaxVus += v;
+        }
         maxDurSec = Math.max(maxDurSec, startSec + d);
         pts.push({ t: startSec, v }, { t: startSec + d, v });
         addBreakpoint(startSec + d, true);
@@ -1381,23 +1414,44 @@ export function LoadStudioPage() {
 
   const stopEtaSec = Math.max(1, Number(stop.consecutive) || 4) * 15;
 
+  const handleLaunchClick = async () => {
+    const targetUrl = loadedProfileId
+      ? `/scripts/${script.id}/run?profile=${loadedProfileId}`
+      : `/scripts/${script.id}/run`;
+    if (!dirty) {
+      navigate(targetUrl);
+      return;
+    }
+    const saveFirst = await confirm({
+      title: 'Сохранить изменения перед запуском?',
+      message:
+        'В конструкторе нагрузки есть несохранённые правки. Сохранить их сейчас, чтобы запуск прошёл с актуальными параметрами?',
+      confirmText: 'Сохранить и перейти к запуску',
+      variant: 'primary',
+    });
+    if (!saveFirst) return;
+    if (loadedProfileId || profileName.trim()) {
+      const savedPid = await handleSaveProfile();
+      if (savedPid) {
+        navigate(`/scripts/${script.id}/run?profile=${savedPid}`);
+      }
+    } else {
+      const ok = await handleSaveBase();
+      if (ok) {
+        navigate(`/scripts/${script.id}/run`);
+      }
+    }
+  };
+
   return (
     <div className="space-y-4 pb-20">
       <ScriptHead
         script={script}
         rightActions={
-          <Link
-            to={
-              loadedProfileId
-                ? `/scripts/${script.id}/run?profile=${loadedProfileId}`
-                : `/scripts/${script.id}/run`
-            }
-          >
-            <Button variant="success" size="sm">
-              <Play className="h-3.5 w-3.5 fill-current" />
-              {loadedProfileName ? 'Запустить профиль' : 'Запустить'}
-            </Button>
-          </Link>
+          <Button variant="success" size="sm" loading={saving} onClick={handleLaunchClick}>
+            <Play className="h-3.5 w-3.5 fill-current" />
+            {loadedProfileName ? 'Запустить профиль' : 'Запустить'}
+          </Button>
         }
       />
 
@@ -1641,7 +1695,7 @@ export function LoadStudioPage() {
             </Card>
             <Card className="p-3">
               <div className="text-[11px] text-slate-500">
-                {kpiAndChart.peakRate > 0 ? 'Пик интенсивности' : 'Пик нагрузки (VU)'}
+                {kpiAndChart.peakRate > 0 ? 'Пик интенсивности (всего на кластер)' : 'Пик нагрузки (VU)'}
               </div>
               <div className="text-lg font-bold text-slate-900 mt-0.5">
                 {kpiAndChart.peakRate > 0
@@ -1946,7 +2000,7 @@ export function LoadStudioPage() {
                       {ex === 'constant-arrival-rate' && (
                         <>
                           <div>
-                            <label className="block text-slate-500 mb-1">Интенсивность (rate)</label>
+                            <label className="block text-slate-500 mb-1">Интенсивность (rate, всего на кластер)</label>
                             <FormulaInput
                               value={sc.rate ?? 50}
                               onChange={(v) => updateScenario(idx, { rate: v })}
@@ -1975,7 +2029,7 @@ export function LoadStudioPage() {
                       {ex === 'ramping-arrival-rate' && (
                         <>
                           <div>
-                            <label className="block text-slate-500 mb-1">Старт (startRate)</label>
+                            <label className="block text-slate-500 mb-1">Старт (startRate, всего на кластер)</label>
                             <FormulaInput
                               value={sc.startRate ?? 0}
                               onChange={(v) => updateScenario(idx, { startRate: v })}
@@ -2036,7 +2090,7 @@ export function LoadStudioPage() {
 
                       {ex === 'externally-controlled' && (
                         <div>
-                          <label className="block text-slate-500 mb-1">Максимум VU (maxVUs)</label>
+                          <label className="block text-slate-500 mb-1">Максимум VU (maxVUs / ген.)</label>
                           <FormulaInput
                             value={sc.maxVUs ?? 50}
                             integer
@@ -3040,12 +3094,27 @@ export function LoadStudioPage() {
         </div>
         {advOpen && (
           <CardBody className="border-t border-slate-100 space-y-3">
+            {loadedProfileId != null && (
+              <div className="rounded-lg border border-amber-200 bg-amber-50 dark:border-amber-500/40 dark:bg-amber-950/30 px-3 py-2 text-xs text-amber-900 dark:text-amber-200 flex items-center gap-2">
+                <AlertTriangle className="h-3.5 w-3.5 text-amber-600 shrink-0" />
+                <span>
+                  Ручные переопределения сырого JSON k6 действуют только для <b>базовой нагрузки скрипта</b> и отключены при открытом профиле «{loadedProfileName}».
+                </span>
+              </div>
+            )}
             <div className="flex flex-wrap items-center justify-between gap-2">
               <div className="flex flex-wrap items-center gap-2">
-                {!loadedProfileId && plan?.configJson && (
+                {canEdit && plan?.configJson && (
                   <Button
                     size="xs"
+                    disabled={loadedProfileId != null}
+                    title={
+                      loadedProfileId != null
+                        ? 'Переключитесь на базовый профиль, чтобы редактировать сырой JSON k6'
+                        : undefined
+                    }
                     onClick={async () => {
+                      if (loadedProfileId != null) return;
                       try {
                         const res = await apiFetch(`/api/v1/scripts/${id}/load/k6-config`, {
                           method: 'POST',
@@ -3061,7 +3130,7 @@ export function LoadStudioPage() {
                     Сохранить правки JSON
                   </Button>
                 )}
-                {!loadedProfileId && plan?.overridePaths?.length > 0 && (
+                {canEdit && !loadedProfileId && plan?.overridePaths?.length > 0 && (
                   <Button
                     variant="outline"
                     size="xs"
@@ -3139,7 +3208,7 @@ export function LoadStudioPage() {
               value={editedConfig || '// Сохраните нагрузку, чтобы увидеть расчётный JSON конфиг k6'}
               onChange={setEditedConfig}
               language="json"
-              readOnly={!!loadedProfileId}
+              readOnly={!!loadedProfileId || !canEdit}
               height="340px"
             />
           </CardBody>
@@ -3147,36 +3216,38 @@ export function LoadStudioPage() {
       </Card>
 
       {/* Липкая нижняя панель сохранения */}
-      <div className="fixed bottom-0 left-0 right-0 z-30 border-t border-slate-200 bg-white/95 backdrop-blur-xs px-4 py-2.5 shadow-lg">
-        <div className="mx-auto max-w-[1600px] flex flex-wrap items-center justify-between gap-2">
-          <div className="flex flex-wrap items-center gap-2">
-            {loadedProfileId ? (
-              <>
-                <Button variant="primary" size="sm" loading={saving} onClick={handleSaveProfile}>
+      {canEdit && (
+        <div className="fixed bottom-0 left-0 right-0 z-30 border-t border-slate-200 dark:border-[#2c3955] bg-white/95 dark:bg-[#141a27]/95 backdrop-blur-xs px-4 py-2.5 shadow-lg">
+          <div className="mx-auto max-w-[1600px] flex flex-wrap items-center justify-between gap-2">
+            <div className="flex flex-wrap items-center gap-2">
+              {loadedProfileId ? (
+                <>
+                  <Button variant="primary" size="sm" loading={saving} onClick={() => void handleSaveProfile()}>
+                    <Save className="h-4 w-4" />
+                    Сохранить профиль «{profileName || loadedProfileName}»
+                  </Button>
+                  <Button variant="outline" size="sm" loading={saving} onClick={() => void handleSaveBase()}>
+                    Записать в базовую нагрузку
+                  </Button>
+                </>
+              ) : (
+                <Button variant="primary" size="sm" loading={saving} onClick={() => void handleSaveBase()}>
                   <Save className="h-4 w-4" />
-                  Сохранить профиль «{profileName || loadedProfileName}»
+                  {profiles.length > 0 ? 'Сохранить базовую нагрузку' : 'Сохранить нагрузку'}
                 </Button>
-                <Button variant="outline" size="sm" loading={saving} onClick={handleSaveBase}>
-                  Записать в базовую нагрузку
-                </Button>
-              </>
-            ) : (
-              <Button variant="primary" size="sm" loading={saving} onClick={handleSaveBase}>
-                <Save className="h-4 w-4" />
-                {profiles.length > 0 ? 'Сохранить базовую нагрузку' : 'Сохранить нагрузку'}
+              )}
+              <span className="text-xs text-slate-400 hidden sm:inline">
+                {dirty ? 'Есть несохранённые изменения · Ctrl+S' : 'Все изменения сохранены'}
+              </span>
+            </div>
+            <Link to={`/scripts/${script.id}`}>
+              <Button variant="ghost" size="sm">
+                К скрипту
               </Button>
-            )}
-            <span className="text-xs text-slate-400 hidden sm:inline">
-              {dirty ? 'Есть несохранённые изменения · Ctrl+S' : 'Все изменения сохранены'}
-            </span>
+            </Link>
           </div>
-          <Link to={`/scripts/${script.id}`}>
-            <Button variant="ghost" size="sm">
-              К скрипту
-            </Button>
-          </Link>
         </div>
-      </div>
+      )}
 
       {/* Модальное окно выбора и массового управления профилями и папками */}
       <Modal
@@ -3466,7 +3537,11 @@ export function LoadStudioPage() {
             {/* Базовый профиль */}
             {activeFolderFilter === '__all__' && !profSearch.trim() && (
               <div
-                onClick={() => {
+                onClick={async () => {
+                  if (loadedProfileId != null) {
+                    const ok = await confirmDiscardIfDirty(dirty, confirm);
+                    if (!ok) return;
+                  }
                   setSearchParams({});
                   setProfilesModalOpen(false);
                 }}
@@ -3543,7 +3618,11 @@ export function LoadStudioPage() {
                             )}
                             <button
                               type="button"
-                              onClick={() => {
+                              onClick={async () => {
+                                if (!isCur) {
+                                  const ok = await confirmDiscardIfDirty(dirty, confirm);
+                                  if (!ok) return;
+                                }
                                 setSearchParams({ profile: String(p.id) });
                                 setProfilesModalOpen(false);
                               }}
@@ -3581,7 +3660,11 @@ export function LoadStudioPage() {
                         <Button
                           variant="outline"
                           size="xs"
-                          onClick={() => {
+                          onClick={async () => {
+                            if (!isCur) {
+                              const ok = await confirmDiscardIfDirty(dirty, confirm);
+                              if (!ok) return;
+                            }
                             setSearchParams({ profile: String(p.id) });
                             setProfilesModalOpen(false);
                           }}

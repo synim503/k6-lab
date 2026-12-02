@@ -112,9 +112,11 @@ public final class PromQueries {
             }
             case HTTP -> {
                 // по счётчикам запросов за окно: http_req_failed в Prometheus - доля с начала теста отдельно по каждому набору меток
-                // (status, name, генератор), её среднее не взвешено числом запросов и не относится к окну
+                // (status, name, генератор), её среднее не взвешено числом запросов и не относится к окну.
+                // Для не-HTTP протоколов (gRPC, Kafka, SQL, WS), где http_req_duration отсутствует, но есть итерации — fallback на 0%.
                 String all = httpCount(n, runId, r, false);
-                yield "100 * (" + httpCount(n, runId, r, true) + " / (" + all + " > 0) or " + all + " * 0)";
+                String iterZero = "(sum by (scenario) (increase(" + selector(n.iterations(), runId, null) + "[" + r + "])) > 0) * 0";
+                yield "(100 * (" + httpCount(n, runId, r, true) + " / (" + all + " > 0) or " + all + " * 0)) or (" + iterZero + ")";
             }
             case CHECKS -> "100 * (1 - avg by (scenario) (avg_over_time(" + selector(n.checks(), runId, null) + "[" + r + "])))";
         };

@@ -161,4 +161,17 @@ public class RunResultController {
                 .header(HttpHeaders.CONTENT_DISPOSITION, ContentDisposition.attachment().filename("run-" + id + "-report.pdf").build().toString())
                 .body(reports.renderPdf(id, absTime(time), parseSortBy(sort), parseSortDir(dir), parseSkipWarmup(warmup)));
     }
+
+    @GetMapping(value = "/report.md", produces = "text/markdown;charset=UTF-8")
+    public ResponseEntity<byte[]> markdown(@PathVariable Long id,
+                                           @RequestParam(defaultValue = "false") boolean inline) {
+        byte[] body = reports.renderMarkdown(id).getBytes(StandardCharsets.UTF_8);
+        ResponseEntity.BodyBuilder b = ResponseEntity.ok()
+                .contentType(new MediaType("text", "markdown", StandardCharsets.UTF_8));
+        if (!inline) {
+            b.header(HttpHeaders.CONTENT_DISPOSITION,
+                    ContentDisposition.attachment().filename("run-" + id + "-report.md").build().toString());
+        }
+        return b.body(body);
+    }
 }

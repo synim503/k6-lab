@@ -154,9 +154,42 @@ func convertSeriesAllow(in []TimeSeries, keep map[string]bool, allow []string) (
 	return out, converted
 }
 
+// filterSeriesNative фильтрует метрики и native histograms по keep и allow, сохраняя native histograms без конвертации в классические корзины.
+func filterSeriesNative(in []TimeSeries, keep map[string]bool, allow []string) []TimeSeries {
+	var out []TimeSeries
+	for _, ts := range in {
+		name := ""
+		for _, l := range ts.Labels {
+			if l.Name == "__name__" {
+				name = l.Value
+				break
+			}
+		}
+		if len(ts.Histograms) == 0 {
+			if len(ts.Samples) == 0 {
+				continue
+			}
+			if len(allow) > 0 && !allowed(name, allow) {
+				continue
+			}
+			out = append(out, TimeSeries{Labels: ts.Labels, Samples: ts.Samples})
+			continue
+		}
+		if keep != nil && !keep[name] {
+			continue
+		}
+		if len(allow) > 0 && !allowed(name, allow) {
+			continue
+		}
+		out = append(out, TimeSeries{Labels: ts.Labels, Samples: ts.Samples, Histograms: ts.Histograms})
+	}
+	return out
+}
+
 // RWProxy - локальный приёмник remote write на время одного run.
 type RWProxy struct {
 	URL       string // куда k6 должен отправлять метрики
+	classic   bool
 	keep      map[string]bool
 	allow     []string
 	upstream  string
@@ -178,7 +211,7 @@ func StartRWProxy(upstream string, headers map[string]string, keepHistograms ...
 	if err != nil {
 		return nil, err
 	}
-	p := &RWProxy{upstream: upstream, headers: headers, client: &http.Client{Timeout: 20 * time.Second}}
+	p := &RWProxy{upstream: upstream, classic: true, headers: headers, client: &http.Client{Timeout: 20 * time.Second}}
 	if len(keepHistograms) > 0 {
 		p.keep = make(map[string]bool, len(keepHistograms))
 		for _, n := range keepHistograms {
@@ -191,6 +224,11 @@ func StartRWProxy(upstream string, headers map[string]string, keepHistograms ...
 	p.srv = &http.Server{Handler: mux, ReadHeaderTimeout: 10 * time.Second}
 	go func() { _ = p.srv.Serve(ln) }()
 	return p, nil
+}
+
+// SetClassic включает или выключает преобразование native histograms в классические серии _bucket{le} (по умолчанию true); вызывать до начала работы k6.
+func (p *RWProxy) SetClassic(classic bool) {
+	p.classic = classic
 }
 
 // SetAllow задаёт белый список масок метрик, которые пересылаются в Prometheus (пусто - все); вызывать до начала работы k6.
@@ -224,8 +262,14 @@ func (p *RWProxy) handle(w http.ResponseWriter, r *http.Request) {
 		http.Error(w, err.Error(), http.StatusBadRequest)
 		return
 	}
-	out, conv := convertSeriesAllow(series, p.keep, p.allow)
-	p.Converted.Add(int64(conv))
+	var out []TimeSeries
+	if p.classic {
+		var conv int
+		out, conv = convertSeriesAllow(series, p.keep, p.allow)
+		p.Converted.Add(int64(conv))
+	} else {
+		out = filterSeriesNative(series, p.keep, p.allow)
+	}
 	if len(out) == 0 {
 		w.WriteHeader(http.StatusNoContent)
 		return

@@ -37,9 +37,13 @@ public final class StepAnalysis {
     }
 
     /** Пороги успешности ступени (по умолчанию - из ТЗ; настраиваются в сценарии). */
-    public record SuccessCriteria(double minRatePct, double maxDropped, double maxCpuPct) {
+    public record SuccessCriteria(double minRatePct, double maxDropped, double maxCpuPct, double maxDroppedPct) {
+        public SuccessCriteria(double minRatePct, double maxDropped, double maxCpuPct) {
+            this(minRatePct, maxDropped, maxCpuPct, 0.0);
+        }
+
         public static SuccessCriteria defaults() {
-            return new SuccessCriteria(95.0, 0.0, 80.0);
+            return new SuccessCriteria(95.0, 0.0, 80.0, 0.0);
         }
     }
 
@@ -172,7 +176,18 @@ public final class StepAnalysis {
             Double dev = m.deviationPct();
             boolean rateOk = m.targetRatePerSec() <= 0 || (rate != null
                     && rate >= m.targetRatePerSec() * c.minRatePct() / 100.0);
-            boolean droppedOk = dropped == null || dropped <= c.maxDropped();
+            boolean droppedOk;
+            if (dropped == null) {
+                droppedOk = true;
+            } else if (c.maxDroppedPct() > 0 && rate != null && (rate + dropped) > 0) {
+                // Допустимая доля дропов (например, <= 0.1% на многочасовых soak-тестах) либо абсолютный лимит maxDropped
+                double approxPct = m.targetRatePerSec() > 0
+                        ? (dropped / Math.max(1.0, m.targetRatePerSec() * 60.0)) * 100.0
+                        : 0.0;
+                droppedOk = dropped <= c.maxDropped() || approxPct <= c.maxDroppedPct();
+            } else {
+                droppedOk = dropped <= c.maxDropped();
+            }
             OpVerdict v = new OpVerdict(m.operation(), slaOk, errorsOk, rateOk, droppedOk, missing, dev);
             ops.add(v);
             if (missing) {

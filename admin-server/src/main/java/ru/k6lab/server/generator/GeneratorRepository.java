@@ -46,8 +46,21 @@ public interface GeneratorRepository extends JpaRepository<Generator, Long> {
     @Query("update Generator g set g.lastSeq = :seq where g.id = :id")
     void updateLastSeq(Long id, long seq);
 
+    /** Атомарный захват слота генератора без перезаписи полей сущности. */
+    @Modifying
+    @Query("update Generator g set g.activeRuns = g.activeRuns + 1 where g.id = :id")
+    void incrementActiveRuns(Long id);
+
     /** Атомарное освобождение слота генератора без потери обновлений при параллельных reserve/release. */
     @Modifying
     @Query("update Generator g set g.activeRuns = case when g.activeRuns > 0 then g.activeRuns - 1 else 0 end where g.id = :id")
     void decrementActiveRuns(Long id);
+
+    /** Сверка active_runs с фактическим числом незакрытых слотов run_generator (вызывается при старте сервера). */
+    @Modifying
+    @Query(value = "update generator g set active_runs = coalesce((select count(*) from run_generator rg "
+            + "where rg.generator_id = g.id and rg.slot_released = false), 0) "
+            + "where g.active_runs <> coalesce((select count(*) from run_generator rg "
+            + "where rg.generator_id = g.id and rg.slot_released = false), 0)", nativeQuery = true)
+    int reconcileActiveRuns();
 }

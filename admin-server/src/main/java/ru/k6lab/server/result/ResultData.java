@@ -202,7 +202,7 @@ public record ResultData(List<StepRow> steps, boolean prometheusOk, String error
         StepRow firstBad = null;
         for (StepRow s : executed) {
             if ("SUCCESS".equals(s.status())) {
-                if (firstBad == null) {
+                if (firstBad == null && isHigherConfirmedStep(s, confirmed)) {
                     confirmed = s;
                 }
             } else {
@@ -215,6 +215,30 @@ public record ResultData(List<StepRow> steps, boolean prometheusOk, String error
         double target = confirmed == null ? 0 : confirmed.totalTargetRate();
         Double actual = confirmed == null ? null : confirmed.totalActualRate();
         return new MaxSummary(steps.size(), executed.size(), confirmed, firstBad, allOk, target, actual);
+    }
+
+    private static boolean isHigherConfirmedStep(StepRow candidate, StepRow currentBest) {
+        if (currentBest == null) {
+            return true;
+        }
+        Double candActual = candidate.totalActualRate();
+        Double bestActual = currentBest.totalActualRate();
+        if (candActual != null && bestActual != null && Math.abs(candActual - bestActual) > 1e-6) {
+            return candActual > bestActual;
+        }
+        if (candActual != null && bestActual == null) {
+            return true;
+        }
+        if (candActual == null && bestActual != null) {
+            return false;
+        }
+        if (Math.abs(candidate.levelPct() - currentBest.levelPct()) > 1e-6) {
+            return candidate.levelPct() > currentBest.levelPct();
+        }
+        if (Math.abs(candidate.totalTargetRate() - currentBest.totalTargetRate()) > 1e-6) {
+            return candidate.totalTargetRate() > currentBest.totalTargetRate();
+        }
+        return candidate.stepNo() >= currentBest.stepNo();
     }
 
     /** Справочная сводка k6 по генератору: накопленные перцентили за весь тест, НЕ для принятия решений. */

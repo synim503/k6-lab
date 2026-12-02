@@ -9,6 +9,15 @@ import (
 	"time"
 )
 
+var k6HTTPClient = &http.Client{
+	Timeout: 2 * time.Second,
+	Transport: &http.Transport{
+		MaxIdleConns:        32,
+		MaxIdleConnsPerHost: 8,
+		IdleConnTimeout:     30 * time.Second,
+	},
+}
+
 // REST API k6 (--address 127.0.0.1:port): статус, счётчики и управление (pause/resume/scale).
 type K6Api struct {
 	base string
@@ -23,7 +32,7 @@ type K6State struct {
 }
 
 func NewK6Api(port int) *K6Api {
-	return &K6Api{base: fmt.Sprintf("http://127.0.0.1:%d", port), http: &http.Client{Timeout: 3 * time.Second}}
+	return &K6Api{base: fmt.Sprintf("http://127.0.0.1:%d", port), http: k6HTTPClient}
 }
 
 func (a *K6Api) get(path string, out any) error {
@@ -33,9 +42,12 @@ func (a *K6Api) get(path string, out any) error {
 	}
 	defer r.Body.Close()
 	if r.StatusCode != 200 {
+		_, _ = io.Copy(io.Discard, io.LimitReader(r.Body, 4096))
 		return fmt.Errorf("k6 API %s: HTTP %d", path, r.StatusCode)
 	}
-	return json.NewDecoder(r.Body).Decode(out)
+	err = json.NewDecoder(r.Body).Decode(out)
+	_, _ = io.Copy(io.Discard, io.LimitReader(r.Body, 4096))
+	return err
 }
 
 func (a *K6Api) Status() (K6State, error) {
@@ -56,8 +68,8 @@ func (a *K6Api) Status() (K6State, error) {
 	return K6State{Running: t.Running, Paused: t.Paused, Vus: t.Vus, VusMax: t.VusMax}, nil
 }
 
-// Counter - накопительное значение счётчика (count) либо 0, если метрики ещё нет.
-func (a *K6Api) Counter(metric string) int64 {
+// Counter - накопительное значение счётчика (count); возвращает ошибку при недоступности метрики/API.
+func (a *K6Api) Counter(metric string) (int64, error) {
 	var v struct {
 		Data struct {
 			Attributes struct {
@@ -68,9 +80,9 @@ func (a *K6Api) Counter(metric string) int64 {
 		} `json:"data"`
 	}
 	if err := a.get("/v1/metrics/"+metric, &v); err != nil {
-		return 0
+		return 0, err
 	}
-	return int64(v.Data.Attributes.Sample.Count)
+	return int64(v.Data.Attributes.Sample.Count), nil
 }
 
 func (a *K6Api) patch(body string) error {
@@ -85,9 +97,10 @@ func (a *K6Api) patch(body string) error {
 	}
 	defer r.Body.Close()
 	if r.StatusCode >= 300 {
-		b, _ := io.ReadAll(r.Body)
+		b, _ := io.ReadAll(io.LimitReader(r.Body, 4096))
 		return fmt.Errorf("k6 API PATCH: HTTP %d %s", r.StatusCode, string(b))
 	}
+	_, _ = io.Copy(io.Discard, io.LimitReader(r.Body, 4096))
 	return nil
 }
 

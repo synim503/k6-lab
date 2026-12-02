@@ -34,6 +34,25 @@ public class ChartVariableStore {
         return out;
     }
 
+    /** Все переменные графиков по всем скриптам с приоритетом указанного {@code priorityScriptId} (для глобальных автопроверок планировщика). */
+    public Map<String, String> mapAll(Long priorityScriptId) {
+        List<Variable> all = jdbc.query("select * from chart_variable order by script_id asc, lower(name)", ROWS);
+        Map<String, String> out = new LinkedHashMap<>();
+        for (Variable v : all) {
+            if (priorityScriptId == null || v.scriptId() != priorityScriptId) {
+                out.putIfAbsent(v.name(), v.value());
+            }
+        }
+        if (priorityScriptId != null) {
+            for (Variable v : all) {
+                if (v.scriptId() == priorityScriptId) {
+                    out.put(v.name(), v.value());
+                }
+            }
+        }
+        return out;
+    }
+
     /** Задаёт значение (атомарный upsert без гонки DuplicateKeyException). */
     public void save(long scriptId, String name, String value) {
         jdbc.update("insert into chart_variable (script_id, name, value) values (?, ?, ?) "

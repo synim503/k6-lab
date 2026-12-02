@@ -16,7 +16,7 @@ public final class Messages {
     // ---------------------------------------------------------------- общие типы
 
     /** Состояние run на стороне агента. */
-    public enum AgentRunState { PREPARING, PREPARED, RUNNING, STOPPING, EXITED }
+    public enum AgentRunState { PREPARING, PREPARED, STARTING, RUNNING, STOPPING, EXITED }
 
     public record AgentRun(String runId, AgentRunState state, Long pid, Integer exitCode) {
     }

@@ -24,7 +24,14 @@ export function DeploymentsPage() {
   const { data, isLoading } = useQuery<{ items: DeploymentItem[] }>({
     queryKey: ['deployments'],
     queryFn: () => apiFetch('/api/v1/deployments'),
-    refetchInterval: 4000,
+    refetchInterval: (q) => {
+      const list = q.state.data?.items || [];
+      const hasActive = list.some((d) =>
+        ['RUNNING', 'PENDING', 'WAITING_HOST_KEY'].includes(String(d.status || '').toUpperCase())
+      );
+      return hasActive ? 4000 : false;
+    },
+    refetchIntervalInBackground: false,
   });
 
   if (isLoading && !data) return <Spinner label="Загрузка операций…" />;

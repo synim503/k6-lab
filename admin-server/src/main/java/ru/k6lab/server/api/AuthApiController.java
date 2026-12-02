@@ -28,12 +28,17 @@ import java.util.Map;
 public class AuthApiController {
 
     private final GlobalModel globalModel;
+    private final ru.k6lab.server.user.UserService userService;
 
-    public AuthApiController(GlobalModel globalModel) {
+    public AuthApiController(GlobalModel globalModel, ru.k6lab.server.user.UserService userService) {
         this.globalModel = globalModel;
+        this.userService = userService;
     }
 
     public record LoginRequest(String username, String password) {
+    }
+
+    public record ChangePasswordRequest(String currentPassword, String newPassword) {
     }
 
     @GetMapping("/me")
@@ -93,5 +98,25 @@ public class AuthApiController {
         Map<String, Object> out = me(request, csrfToken);
         out.put("ok", true);
         return out;
+    }
+
+    @PostMapping("/password")
+    public ResponseEntity<Map<String, Object>> changePassword(@RequestBody(required = false) ChangePasswordRequest body,
+                                                              HttpServletRequest request,
+                                                              Authentication auth) {
+        if (auth == null || !auth.isAuthenticated() || auth instanceof AnonymousAuthenticationToken) {
+            return ResponseEntity.status(HttpStatus.UNAUTHORIZED)
+                    .body(Map.of("ok", false, "error", "Требуется вход в систему"));
+        }
+        if (body == null) {
+            return ResponseEntity.badRequest().body(Map.of("ok", false, "error", "Передайте текущий и новый пароль"));
+        }
+        var session = request.getSession(false);
+        String curSessionId = session != null ? session.getId() : null;
+        userService.changeOwnPassword(auth.getName(), body.currentPassword(), body.newPassword(), curSessionId);
+        if (session != null) {
+            request.changeSessionId();
+        }
+        return ResponseEntity.ok(Map.of("ok", true));
     }
 }
