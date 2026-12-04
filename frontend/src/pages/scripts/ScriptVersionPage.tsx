@@ -20,7 +20,7 @@ import {
 } from 'lucide-react';
 import { toast } from 'sonner';
 
-const EDITABLE_DATA_EXT = /\.(csv|json|txt|tsv|xml|ya?ml)$/i;
+const EDITABLE_DATA_EXT = /\.(csv|json|txt|tsv|xml|ya?ml|proto|pem|crt|cer|key|avsc|sql|graphql|gql|md|env|properties)$/i;
 
 export function ScriptVersionPage() {
   const { id, vid } = useParams<{ id: string; vid: string }>();

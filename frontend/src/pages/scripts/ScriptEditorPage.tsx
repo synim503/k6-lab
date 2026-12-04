@@ -9,12 +9,14 @@ import { ScriptHead } from './ScriptHead';
 import { AlertTriangle, ArrowLeft, Check, Loader2 } from 'lucide-react';
 import { toast } from 'sonner';
 
-const EDITABLE_DATA_EXT = /\.(csv|json|txt|tsv|xml|ya?ml)$/i;
+const EDITABLE_DATA_EXT = /\.(csv|json|txt|tsv|xml|ya?ml|proto|pem|crt|cer|key|avsc|sql|graphql|gql|md|env|properties)$/i;
 
 function langForPath(p: string) {
-  if (/\.json$/i.test(p)) return 'json';
+  if (/\.json|\.avsc$/i.test(p)) return 'json';
   if (/\.xml$/i.test(p)) return 'xml';
   if (/\.ya?ml$/i.test(p)) return 'yaml';
+  if (/\.sql$/i.test(p)) return 'sql';
+  if (/\.md$/i.test(p)) return 'markdown';
   if (/\.(js|mjs|cjs|ts)$/i.test(p)) return 'javascript';
   return 'plaintext';
 }

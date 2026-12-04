@@ -105,7 +105,7 @@ public class K6Tool {
         if (a == null) {
             return Optional.empty();
         }
-        Optional<DistributionArtifact> art = distributions.defaultFor(DistributionArtifact.Kind.K6, a);
+        Optional<DistributionArtifact> art = distributions.defaultK6For(a);
         if (art.isEmpty()) {
             return Optional.empty();
         }
@@ -141,8 +141,8 @@ public class K6Tool {
             return Optional.empty();
         }
         Path dist = props.getDistDir().toAbsolutePath();
-        for (Path candidate : List.of(dist.resolve("k6").resolve(dirArch).resolve("k6"),
-                dist.resolve("xk6").resolve("full").resolve(dirArch).resolve("k6"))) {
+        for (Path candidate : List.of(dist.resolve("xk6").resolve("full").resolve(dirArch).resolve("k6"),
+                dist.resolve("k6").resolve(dirArch).resolve("k6"))) {
             if (Files.isRegularFile(candidate)) {
                 if (!Files.isExecutable(candidate)) {
                     candidate.toFile().setExecutable(true, false);

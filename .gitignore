@@ -1,5 +1,7 @@
 target/
-data/
+/data/
+!examples/**/data/
+!examples/**/data/**
 *.iml
 .idea/
 .vscode/

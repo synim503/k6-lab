@@ -641,4 +641,10 @@ func TestParseK6VersionOutput(t *testing.T) {
 	if ext == nil || *ext != "1.7.1-ext" {
 		t.Fatalf("ожидалась версия 1.7.1-ext для xk6, получено %v", ext)
 	}
+
+	xk6BinOut := "xk6-linux-amd64 v1.7.1 (go1.26.2, linux/amd64)\nExtensions:\n  github.com/mostafa/xk6-kafka v1.3.0, k6/x/kafka [js]\n"
+	ext2 := parseK6VersionOutput(xk6BinOut)
+	if ext2 == nil || *ext2 != "1.7.1-ext" {
+		t.Fatalf("ожидалась версия 1.7.1-ext для xk6-linux-amd64, получено %v", ext2)
+	}
 }

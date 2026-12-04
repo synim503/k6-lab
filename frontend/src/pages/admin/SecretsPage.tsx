@@ -1,7 +1,7 @@
 import React, { useState } from 'react';
 import { useMutation, useQuery, useQueryClient } from '@tanstack/react-query';
 import { toast } from 'sonner';
-import { Edit2, KeyRound, Plus, Trash2 } from 'lucide-react';
+import { Edit2, KeyRound, Plus, Trash2, Upload } from 'lucide-react';
 import { apiFetch } from '@/lib/api';
 import { fmtDateTime } from '@/lib/utils';
 import { useAuth } from '@/context/AuthContext';
@@ -85,7 +85,7 @@ export function SecretsPage() {
         <div>
           <h1 className="text-xl font-bold text-slate-900 dark:text-slate-100">Хранилище секретов</h1>
           <p className="text-xs text-slate-500 dark:text-slate-400 mt-0.5">
-            Зашифрованные токены, пароли БД и API-ключи для подстановки в переменные окружения k6
+            Зашифрованные токены, пароли БД и PEM-сертификаты/ключи (например, mTLS для Kafka) для подстановки в переменные окружения k6
           </p>
         </div>
         {isAdmin && (
@@ -197,18 +197,40 @@ export function SecretsPage() {
             />
           </div>
           <div>
-            <label className="block text-xs font-medium text-slate-700 dark:text-slate-300 mb-1">
-              {editing ? 'Новое значение секрета (оставьте пустым, чтобы сохранить текущее)' : 'Значение секрета *'}
-            </label>
+            <div className="flex items-center justify-between gap-2 mb-1">
+              <label className="block text-xs font-medium text-slate-700 dark:text-slate-300">
+                {editing ? 'Новое значение секрета (оставьте пустым, чтобы сохранить текущее)' : 'Значение секрета *'}
+              </label>
+              <label className="inline-flex items-center gap-1 text-[11px] font-medium text-indigo-600 dark:text-indigo-400 hover:underline cursor-pointer">
+                <Upload className="h-3 w-3" />
+                Загрузить из файла (.pem / .crt / .key)
+                <input
+                  type="file"
+                  accept=".pem,.crt,.cer,.key,.txt"
+                  className="hidden"
+                  onChange={(e) => {
+                    const f = e.target.files?.[0];
+                    if (!f) return;
+                    const reader = new FileReader();
+                    reader.onload = () => {
+                      setValue(String(reader.result ?? ''));
+                      toast.success(`Содержимое «${f.name}» загружено`);
+                    };
+                    reader.readAsText(f);
+                    e.target.value = '';
+                  }}
+                />
+              </label>
+            </div>
             <Textarea
-              rows={3}
+              rows={5}
               className="font-mono text-xs"
               value={value}
               onChange={(e) => setValue(e.target.value)}
               placeholder={
                 editing
                   ? 'Оставьте пустым, чтобы не перезаписывать зашифрованное значение'
-                  : 'Секретное значение (хранится в AES-GCM)'
+                  : 'Токен, пароль или многострочный PEM-сертификат / приватный ключ (хранится в AES-GCM)'
               }
             />
           </div>

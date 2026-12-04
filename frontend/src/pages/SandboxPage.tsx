@@ -43,7 +43,7 @@ export default function () {
 }
 `;
 
-const TEXT_EXT = /\.(js|mjs|cjs|ts|json|csv|tsv|txt|md|yaml|yml|xml|html|env|properties|sql)$/i;
+const TEXT_EXT = /\.(js|mjs|cjs|ts|json|csv|tsv|txt|md|yaml|yml|xml|html|env|properties|sql|proto|pem|crt|cer|key|avsc|graphql|gql)$/i;
 const JS_EXT = /\.(js|mjs|cjs|ts)$/i;
 
 interface SbFile {

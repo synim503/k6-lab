@@ -402,7 +402,7 @@ func (c *Conn) handleCommand(typ string, data []byte) {
 	c.SendTransient(ack)
 }
 
-var k6VersionRe = regexp.MustCompile(`k6(?:\.exe)?\s+v?(\S+)`)
+var k6VersionRe = regexp.MustCompile(`(?:^|\S*[/\\])(?:x?k6\S*)\s+v?(\S+)`)
 
 // k6Version - версия установленного k6 (кеш на 60 секунд); nil, если k6 не установлен.
 // Если установлен бинарь с расширениями xk6 (вывод содержит "Extensions:"), добавляет суффикс "-ext".
