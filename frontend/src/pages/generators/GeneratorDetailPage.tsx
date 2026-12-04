@@ -84,6 +84,8 @@ interface DeploymentItem {
 
 interface DistOption {
   id: number;
+  kind?: string;
+  label?: string;
   version: string;
   arch: string;
   isDefault: boolean;
@@ -498,10 +500,12 @@ export function GeneratorDetailPage() {
                   onChange={(e) => setK6ArtifactId(e.target.value)}
                   disabled={!isAdmin}
                 >
-                  <option value="">По умолчанию ({g.defaultK6 || 'актуальная'})</option>
+                  <option value="">По умолчанию ({g.defaultK6 || 'полная xk6'})</option>
                   {data.k6s.map((k) => (
                     <option key={k.id} value={k.id}>
-                      {k.version} ({k.arch}) {k.isDefault ? '★' : ''}
+                      {k.version}
+                      {k.label ? ` · ${k.label}` : k.kind === 'K6' ? ' · базовый' : ''} ({k.arch}){' '}
+                      {k.isDefault ? '★ по умолч.' : ''}
                     </option>
                   ))}
                 </Select>

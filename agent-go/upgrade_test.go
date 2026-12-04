@@ -629,3 +629,16 @@ func TestScheduleCleanupWaitsForAckAndMonotonicCountersAndNativeProxy(t *testing
 		_ = killProcessGroup(cmd)
 	})
 }
+
+func TestParseK6VersionOutput(t *testing.T) {
+	plain := parseK6VersionOutput("k6 v1.7.1 (commit/abc1234, go1.25.0, linux/amd64)\n")
+	if plain == nil || *plain != "1.7.1" {
+		t.Fatalf("ожидалась версия 1.7.1, получено %v", plain)
+	}
+
+	xk6Out := "k6 v1.7.1 (commit/abc1234, go1.25.0, linux/amd64)\nExtensions:\n  github.com/mostafa/xk6-kafka v1.3.0, k6/x/kafka [js]\n"
+	ext := parseK6VersionOutput(xk6Out)
+	if ext == nil || *ext != "1.7.1-ext" {
+		t.Fatalf("ожидалась версия 1.7.1-ext для xk6, получено %v", ext)
+	}
+}

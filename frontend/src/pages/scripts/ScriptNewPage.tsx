@@ -2,19 +2,22 @@ import React, { useState } from 'react';
 import { Link, useNavigate } from 'react-router-dom';
 import { useQuery, useQueryClient } from '@tanstack/react-query';
 import { apiFetch, apiUpload } from '@/lib/api';
-import { Button, Card, CardBody, CardHeader, Input, Select, Textarea } from '@/components/ui/primitives';
+import { Badge, Button, Card, CardBody, CardHeader, Input, Select, Textarea } from '@/components/ui/primitives';
 import { HostKeyConfirmModal } from '@/components/shared/HostKeyConfirmModal';
+import { SCRIPT_EXAMPLES } from '@/data/scriptExamples';
 import { useAuth } from '@/context/AuthContext';
 import { fmtBytes } from '@/lib/utils';
 import type { HostKeyPromptState } from '@/types/domain';
-import { ArrowLeft, Bug, FileUp, GitBranch, RefreshCw, Upload } from 'lucide-react';
+import { ArrowLeft, BookOpen, Bug, FileUp, GitBranch, RefreshCw, Upload } from 'lucide-react';
 import { toast } from 'sonner';
 
 export function ScriptNewPage() {
   const { canEdit } = useAuth();
   const navigate = useNavigate();
   const qc = useQueryClient();
-  const [mode, setMode] = useState<'upload' | 'git'>('upload');
+  const [mode, setMode] = useState<'upload' | 'git' | 'examples'>('upload');
+  const [selectedExampleId, setSelectedExampleId] = useState<string>(SCRIPT_EXAMPLES[0].id);
+  const [exampleScriptName, setExampleScriptName] = useState<string>(SCRIPT_EXAMPLES[0].suggestedName);
 
   // Upload state
   const [name, setName] = useState('');
@@ -124,9 +127,45 @@ export function ScriptNewPage() {
   };
 
   const isZipSelected = !!file?.name.toLowerCase().endsWith('.zip');
+  const selectedExample = SCRIPT_EXAMPLES.find((ex) => ex.id === selectedExampleId) || SCRIPT_EXAMPLES[0];
+
+  const onCreateFromExample = async (e: React.FormEvent) => {
+    e.preventDefault();
+    if (!exampleScriptName.trim()) {
+      toast.error('Укажите название скрипта');
+      return;
+    }
+    setSubmitting(true);
+    try {
+      const filesPayload = Object.entries(selectedExample.files).map(([path, text]) => ({
+        path,
+        text,
+        base64: null,
+      }));
+      const res = await apiFetch('/scripts/sandbox/save', {
+        method: 'POST',
+        body: {
+          scriptId: null,
+          name: exampleScriptName.trim(),
+          description: selectedExample.summary,
+          entrypoint: selectedExample.entrypoint,
+          files: filesPayload,
+          comment: `Создано из примера «${selectedExample.protocol}»`,
+          env: selectedExample.env,
+        },
+      });
+      qc.invalidateQueries({ queryKey: ['scripts'] });
+      toast.success('Скрипт создан из шаблона');
+      navigate(`/scripts/${res.scriptId}`);
+    } catch (err: any) {
+      toast.error(err.message);
+    } finally {
+      setSubmitting(false);
+    }
+  };
 
   return (
-    <div className="max-w-2xl mx-auto space-y-4">
+    <div className="max-w-3xl mx-auto space-y-4">
       <div className="flex items-center justify-between">
         <div>
           <h1 className="text-xl font-bold text-slate-900">Новый скрипт</h1>
@@ -157,7 +196,7 @@ export function ScriptNewPage() {
         </Card>
       )}
 
-      <div className="inline-flex rounded-xl bg-slate-200/70 p-1 gap-1">
+      <div className="inline-flex flex-wrap rounded-xl bg-slate-200/70 p-1 gap-1">
         <button
           type="button"
           onClick={() => setMode('upload')}
@@ -178,9 +217,95 @@ export function ScriptNewPage() {
           <GitBranch className="h-4 w-4" />
           Импорт из Git
         </button>
+        <button
+          type="button"
+          onClick={() => setMode('examples')}
+          className={`flex items-center gap-1.5 rounded-lg px-3.5 py-1.5 text-sm font-medium transition-colors cursor-pointer ${
+            mode === 'examples' ? 'bg-white text-slate-900 shadow-2xs' : 'text-slate-600 hover:text-slate-900'
+          }`}
+        >
+          <BookOpen className="h-4 w-4 text-indigo-600" />
+          Готовые примеры (HTTP / Kafka / SQL / gRPC)
+        </button>
       </div>
 
-      {mode === 'upload' ? (
+      {mode === 'examples' ? (
+        <Card>
+          <CardHeader>
+            <span className="font-semibold text-sm">Библиотека шаблонов с подробными комментариями</span>
+          </CardHeader>
+          <CardBody>
+            <form onSubmit={onCreateFromExample} className="space-y-4">
+              <div className="grid grid-cols-1 sm:grid-cols-2 gap-2.5">
+                {SCRIPT_EXAMPLES.map((ex) => {
+                  const active = ex.id === selectedExample.id;
+                  return (
+                    <button
+                      key={ex.id}
+                      type="button"
+                      onClick={() => {
+                        setSelectedExampleId(ex.id);
+                        setExampleScriptName(ex.suggestedName);
+                      }}
+                      className={`text-left rounded-xl border p-3 transition-colors cursor-pointer ${
+                        active
+                          ? 'border-indigo-500 bg-indigo-50/70 ring-1 ring-indigo-500'
+                          : 'border-slate-200 bg-white hover:border-indigo-300'
+                      }`}
+                    >
+                      <div className="flex items-center justify-between gap-2 mb-1">
+                        <Badge variant={ex.badgeVariant}>{ex.protocol}</Badge>
+                        <span className="text-[11px] font-mono text-slate-400">
+                          {Object.keys(ex.files).length > 1
+                            ? `${Object.keys(ex.files).length} файла`
+                            : ex.entrypoint}
+                        </span>
+                      </div>
+                      <div className="font-semibold text-xs text-slate-900 leading-snug">{ex.title}</div>
+                    </button>
+                  );
+                })}
+              </div>
+
+              <div className="rounded-xl border border-slate-200 bg-slate-50/80 p-3 space-y-2">
+                <p className="text-xs text-slate-700 leading-relaxed">{selectedExample.summary}</p>
+                <pre className="max-h-64 overflow-auto rounded-lg bg-slate-950 p-3 text-[11px] leading-relaxed font-mono text-slate-200 m-0">
+                  {selectedExample.files[selectedExample.entrypoint]}
+                </pre>
+              </div>
+
+              <div>
+                <label className="block text-xs font-medium text-slate-700 mb-1">Название нового скрипта *</label>
+                <Input
+                  required
+                  value={exampleScriptName}
+                  onChange={(e) => setExampleScriptName(e.target.value)}
+                  placeholder="kafka-events-load"
+                />
+              </div>
+
+              <div className="flex flex-wrap items-center justify-between gap-2 pt-1">
+                <Link to={`/sandbox?example=${encodeURIComponent(selectedExample.id)}`}>
+                  <Button type="button" variant="outline" size="sm">
+                    <Bug className="h-3.5 w-3.5 text-indigo-600" />
+                    Открыть и отладить в Песочнице
+                  </Button>
+                </Link>
+                <div className="flex items-center gap-2">
+                  <Link to="/scripts">
+                    <Button type="button" variant="outline">
+                      Отмена
+                    </Button>
+                  </Link>
+                  <Button type="submit" loading={submitting}>
+                    Создать скрипт из шаблона
+                  </Button>
+                </div>
+              </div>
+            </form>
+          </CardBody>
+        </Card>
+      ) : mode === 'upload' ? (
         <Card>
           <CardHeader>
             <span className="font-semibold text-sm">Загрузка скрипта или архива</span>

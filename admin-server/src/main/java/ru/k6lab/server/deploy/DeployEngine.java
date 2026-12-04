@@ -409,7 +409,7 @@ public class DeployEngine {
         DistributionArtifact agent = agentId != null ? distributions.find(agentId).orElseThrow()
                 : distributions.defaultFor(Kind.AGENT, arch).or(() -> distributions.defaultFor(Kind.AGENT, Arch.ANY)).orElse(null);
         DistributionArtifact k6 = k6Id != null ? distributions.find(k6Id).orElseThrow()
-                : distributions.defaultFor(Kind.K6, arch).orElse(null);
+                : distributions.defaultK6For(arch).orElse(null);
         boolean nativeAgent = agent != null && agent.isNativeAgent();
         needJre = needJre && !nativeAgent; // бинарю Go JRE не нужна
         DistributionArtifact jre = needJre ? distributions.defaultFor(Kind.JRE, arch).orElse(null) : null;

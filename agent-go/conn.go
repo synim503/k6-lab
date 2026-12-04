@@ -405,6 +405,7 @@ func (c *Conn) handleCommand(typ string, data []byte) {
 var k6VersionRe = regexp.MustCompile(`k6(?:\.exe)?\s+v?(\S+)`)
 
 // k6Version - версия установленного k6 (кеш на 60 секунд); nil, если k6 не установлен.
+// Если установлен бинарь с расширениями xk6 (вывод содержит "Extensions:"), добавляет суффикс "-ext".
 func (c *Conn) k6Version() *string {
 	c.k6mu.Lock()
 	defer c.k6mu.Unlock()
@@ -419,7 +420,12 @@ func (c *Conn) k6Version() *string {
 	if err != nil && len(out) == 0 {
 		return nil
 	}
-	line := strings.TrimSpace(strings.SplitN(string(out), "\n", 2)[0])
+	c.k6ver = parseK6VersionOutput(string(out))
+	return c.k6ver
+}
+
+func parseK6VersionOutput(raw string) *string {
+	line := strings.TrimSpace(strings.SplitN(raw, "\n", 2)[0])
 	if line == "" {
 		return nil
 	}
@@ -427,6 +433,8 @@ func (c *Conn) k6Version() *string {
 	if m := k6VersionRe.FindStringSubmatch(line); m != nil {
 		v = m[1]
 	}
-	c.k6ver = &v
-	return c.k6ver
+	if strings.Contains(raw, "Extensions:") && !strings.HasSuffix(v, "-ext") {
+		v += "-ext"
+	}
+	return &v
 }

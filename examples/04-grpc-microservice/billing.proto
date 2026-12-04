@@ -1,0 +1,18 @@
+syntax = "proto3";
+
+package billing.v1;
+
+service BillingService {
+  rpc CheckLimit (CheckLimitRequest) returns (CheckLimitResponse);
+}
+
+message CheckLimitRequest {
+  string customer_id = 1;
+  int64 amount_minor = 2;
+  string currency = 3;
+}
+
+message CheckLimitResponse {
+  bool approved = 1;
+  int64 remaining_minor = 2;
+}

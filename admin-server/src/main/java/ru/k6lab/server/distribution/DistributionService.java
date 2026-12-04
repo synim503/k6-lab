@@ -84,11 +84,14 @@ public class DistributionService {
                 a.setSha256(stored.sha256());
                 a.setSizeBytes(stored.size());
                 a.setUploadedBy(uploadedBy);
-                // первый артефакт этого вида/архитектуры автоматически становится версией по умолчанию
-                boolean first = kind == Kind.XK6 ? false : repo.findByKindOrderByCreatedAtDesc(kind).stream()
-                        .noneMatch(x -> x.getArch() == arch);
+                // первый артефакт этого семейства/архитектуры автоматически становится версией по умолчанию
+                boolean isK6Family = kind == Kind.K6 || kind == Kind.XK6;
+                boolean first = isK6Family
+                        ? (repo.findByKindOrderByCreatedAtDesc(Kind.K6).stream().noneMatch(x -> x.getArch() == arch)
+                                && repo.findByKindOrderByCreatedAtDesc(Kind.XK6).stream().noneMatch(x -> x.getArch() == arch))
+                        : repo.findByKindOrderByCreatedAtDesc(kind).stream().noneMatch(x -> x.getArch() == arch);
                 DistributionArtifact saved = repo.save(a);
-                if ((makeDefault || first) && kind != Kind.XK6) {
+                if (makeDefault || first) {
                     markDefault(saved);
                 }
                 audit.record("distribution.upload", "distribution", saved.getId(),
@@ -136,17 +139,19 @@ public class DistributionService {
     @Transactional
     public void setDefault(Long id) {
         DistributionArtifact a = repo.findById(id).orElseThrow();
-        if (a.getKind() == Kind.XK6) {
-            throw new IllegalArgumentException("xk6-сборки выбираются явно, версии по умолчанию у них нет");
-        }
         markDefault(a);
         audit.record("distribution.default", "distribution", id, null);
     }
 
     private void markDefault(DistributionArtifact a) {
-        for (DistributionArtifact other : repo.findByKindOrderByCreatedAtDesc(a.getKind())) {
-            if (other.getArch() == a.getArch() && other.isDefault() && !other.getId().equals(a.getId())) {
-                other.setDefault(false);
+        List<Kind> family = (a.getKind() == Kind.K6 || a.getKind() == Kind.XK6)
+                ? List.of(Kind.K6, Kind.XK6)
+                : List.of(a.getKind());
+        for (Kind k : family) {
+            for (DistributionArtifact other : repo.findByKindOrderByCreatedAtDesc(k)) {
+                if (other.getArch() == a.getArch() && other.isDefault() && !other.getId().equals(a.getId())) {
+                    other.setDefault(false);
+                }
             }
         }
         a.setDefault(true);
@@ -174,5 +179,19 @@ public class DistributionService {
             return Optional.of(exact.get(0));
         }
         return repo.findDefaults(kind, arch).stream().findFirst();
+    }
+
+    /**
+     * Исполняемый бинарь k6 по умолчанию для архитектуры: в приоритете полная сборка {@link Kind#XK6} с флагом default
+     * (включающая Kafka, SQL, MQTT, SSE, Faker), затем выбранный по умолчанию {@link Kind#K6}, затем любая доступная сборка под архитектуру.
+     */
+    @Transactional(readOnly = true)
+    public Optional<DistributionArtifact> defaultK6For(Arch arch) {
+        return defaultFor(Kind.XK6, arch)
+                .or(() -> defaultFor(Kind.K6, arch))
+                .or(() -> repo.findByKindOrderByCreatedAtDesc(Kind.XK6).stream()
+                        .filter(x -> x.getArch() == arch).findFirst())
+                .or(() -> repo.findByKindOrderByCreatedAtDesc(Kind.K6).stream()
+                        .filter(x -> x.getArch() == arch).findFirst());
     }
 }

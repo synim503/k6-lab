@@ -74,6 +74,7 @@ interface SshCredOption {
 
 interface DistOption {
   id: number;
+  kind?: string;
   version: string;
   arch: string;
   label?: string;
@@ -893,10 +894,12 @@ export function GeneratorsListPage() {
                 <div>
                   <label className="block text-xs font-medium text-slate-700 mb-1">Дистрибутив k6</label>
                   <Select value={aK6Id} onChange={(e) => setAK6Id(e.target.value)}>
-                    <option value="">По умолчанию для архитектуры</option>
+                    <option value="">По умолчанию (полная сборка xk6: Kafka, SQL, MQTT, SSE)</option>
                     {data?.k6s.map((d) => (
                       <option key={d.id} value={d.id}>
-                        {d.version} ({d.arch}) {d.isDefault ? '★' : ''}
+                        {d.version}
+                        {d.label ? ` · ${d.label}` : d.kind === 'K6' ? ' · базовый' : ''} ({d.arch}){' '}
+                        {d.isDefault ? '★ по умолч.' : ''}
                       </option>
                     ))}
                   </Select>

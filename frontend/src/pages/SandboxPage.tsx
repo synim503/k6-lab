@@ -6,9 +6,11 @@ import { Badge, Button, Card, Input, Modal, Select, Spinner, Textarea } from '@/
 import { useConfirm } from '@/components/ui/ConfirmContext';
 import { confirmDiscardIfDirty, useUnsavedChangesGuard } from '@/hooks/useUnsavedChangesGuard';
 import { MonacoEditor } from '@/components/ui/MonacoEditor';
+import { SCRIPT_EXAMPLES, type ScriptExampleTemplate } from '@/data/scriptExamples';
 import {
   AlertTriangle,
   ArrowLeft,
+  BookOpen,
   Bug,
   Clipboard,
   Eraser,
@@ -131,11 +133,43 @@ export function SandboxPage() {
   // Модальные окна
   const [newFileModal, setNewFileModal] = useState(false);
   const [newFileName, setNewFileName] = useState('');
+  const [examplesModal, setExamplesModal] = useState(false);
   const [saveModal, setSaveModal] = useState(false);
   const [saveName, setSaveName] = useState('');
   const [saveDesc, setSaveDesc] = useState('');
   const [saveComment, setSaveComment] = useState('');
   const [saving, setSaving] = useState(false);
+
+  const applyExampleTemplate = useCallback((tpl: ScriptExampleTemplate) => {
+    ++loadSeqRef.current;
+    const nextFiles: Record<string, SbFile> = {};
+    for (const [p, content] of Object.entries(tpl.files)) {
+      nextFiles[p] = { text: content, b64: null };
+    }
+    const envStr = Object.entries(tpl.env)
+      .map(([k, v]) => `${k}=${v}`)
+      .join('\n');
+
+    liveStateRef.current.files = nextFiles;
+    liveStateRef.current.entry = tpl.entrypoint;
+    liveStateRef.current.execFn = tpl.defaultExecFn || 'default';
+    liveStateRef.current.envText = envStr;
+
+    setExistingScript(null);
+    setSelectedScriptId('');
+    setFiles(nextFiles);
+    setEntry(tpl.entrypoint);
+    setCurrentPath(tpl.entrypoint);
+    setExecFn(tpl.defaultExecFn || 'default');
+    setEnvText(envStr);
+    setSaveName(tpl.suggestedName);
+    setSaveDesc(tpl.title);
+    setDirty(false);
+    setExamplesModal(false);
+    toast.success(`Загружен пример: «${tpl.title}»`);
+  }, []);
+
+  const preselectExample = searchParams.get('example') || '';
 
   const { data: initData, isLoading } = useQuery({
     queryKey: ['sandbox-init'],
@@ -199,8 +233,11 @@ export function SandboxPage() {
   useEffect(() => {
     if (preselectId) {
       loadScriptById(preselectId);
+    } else if (preselectExample) {
+      const found = SCRIPT_EXAMPLES.find((ex) => ex.id === preselectExample);
+      if (found) applyExampleTemplate(found);
     }
-  }, [preselectId, loadScriptById]);
+  }, [preselectId, preselectExample, loadScriptById, applyExampleTemplate]);
 
   // Анализ экспортируемых функций основного файла (entrypoint)
   const entrySource = files[entry]?.text ?? null;
@@ -526,6 +563,10 @@ export function SandboxPage() {
         </div>
 
         <div className="flex flex-wrap items-center gap-2">
+          <Button variant="outline" size="sm" onClick={() => setExamplesModal(true)}>
+            <BookOpen className="h-3.5 w-3.5 text-indigo-600" />
+            Примеры сценариев
+          </Button>
           {existingScript && (
             <Link to={`/scripts/${existingScript.id}`}>
               <Button variant="outline" size="sm">
@@ -1090,6 +1131,57 @@ export function SandboxPage() {
             </Button>
           </div>
         </form>
+      </Modal>
+
+      {/* Галерея готовых примеров с подробными комментариями */}
+      <Modal
+        open={examplesModal}
+        onClose={() => setExamplesModal(false)}
+        title="Готовые примеры сценариев с комментариями"
+        maxWidth="max-w-3xl"
+      >
+        <div className="space-y-3">
+          <p className="text-xs text-slate-600">
+            Все генераторы по умолчанию раскатываются с полной сборкой <code>xk6</code> (HTTP, gRPC, WebSocket, Apache Kafka, PostgreSQL, MySQL, MQTT, SSE). Выберите шаблон — его код, дополнительные файлы и переменные окружения сразу откроются в редакторе:
+          </p>
+          <div className="grid grid-cols-1 gap-2.5 max-h-[65vh] overflow-y-auto pr-1">
+            {SCRIPT_EXAMPLES.map((ex) => {
+              const fileNames = Object.keys(ex.files);
+              const envKeys = Object.keys(ex.env);
+              return (
+                <div
+                  key={ex.id}
+                  className="rounded-xl border border-slate-200 bg-slate-50/60 p-3.5 hover:border-indigo-300 hover:bg-indigo-50/30 transition-colors"
+                >
+                  <div className="flex flex-wrap items-start justify-between gap-2">
+                    <div className="space-y-1 flex-1 min-w-0">
+                      <div className="flex items-center gap-2 flex-wrap">
+                        <Badge variant={ex.badgeVariant}>{ex.protocol}</Badge>
+                        <span className="font-semibold text-sm text-slate-900">{ex.title}</span>
+                      </div>
+                      <p className="text-xs text-slate-600 leading-relaxed">{ex.summary}</p>
+                      <div className="flex flex-wrap items-center gap-2 pt-1 text-[11px] text-slate-500 font-mono">
+                        <span>Файлы: {fileNames.join(', ')}</span>
+                        {envKeys.length > 0 && <span>· ENV: {envKeys.join(', ')}</span>}
+                      </div>
+                    </div>
+                    <Button
+                      size="sm"
+                      variant="primary"
+                      onClick={async () => {
+                        const ok = await confirmDiscardIfDirty(dirty, confirm);
+                        if (!ok) return;
+                        applyExampleTemplate(ex);
+                      }}
+                    >
+                      Открыть пример
+                    </Button>
+                  </div>
+                </div>
+              );
+            })}
+          </div>
+        </div>
       </Modal>
     </div>
   );

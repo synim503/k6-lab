@@ -42,14 +42,15 @@ func main() {
 	var items []item
 	for _, a := range arch {
 		d, e := a[0], a[1]
+		hasXk6 := exists(filepath.Join(dist, "xk6", "full", d, "k6"))
 		if exists(filepath.Join(dist, "agent", d, "k6-agent")) {
 			items = append(items, item{"AGENT", "", agentV, e, "agent/" + d + "/k6-agent", true})
 		}
-		if exists(filepath.Join(dist, "k6", d, "k6")) {
-			items = append(items, item{"K6", "", k6v, e, "k6/" + d + "/k6", true})
+		if hasXk6 {
+			items = append(items, item{"XK6", "full", k6v + "-ext", e, "xk6/full/" + d + "/k6", true})
 		}
-		if exists(filepath.Join(dist, "xk6", "full", d, "k6")) {
-			items = append(items, item{"XK6", "full", k6v + "-ext", e, "xk6/full/" + d + "/k6", false})
+		if exists(filepath.Join(dist, "k6", d, "k6")) {
+			items = append(items, item{"K6", "", k6v, e, "k6/" + d + "/k6", !hasXk6})
 		}
 		if exists(filepath.Join(dist, "jre", d, "temurin-jre21.tar.gz")) {
 			items = append(items, item{"JRE", "", "21", e, "jre/" + d + "/temurin-jre21.tar.gz", true})

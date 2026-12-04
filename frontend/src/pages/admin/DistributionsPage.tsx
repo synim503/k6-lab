@@ -19,7 +19,7 @@ import {
 
 interface DistributionDto {
   id: number;
-  kind: 'AGENT' | 'K6';
+  kind: 'AGENT' | 'K6' | 'XK6' | 'JRE';
   kindTitle: string;
   label?: string | null;
   version: string;
@@ -39,7 +39,7 @@ export function DistributionsPage() {
 
   const [kindFilter, setKindFilter] = useState<'ALL' | 'AGENT' | 'K6'>('ALL');
   const [uploadOpen, setUploadOpen] = useState(false);
-  const [kind, setKind] = useState<'AGENT' | 'K6'>('K6');
+  const [kind, setKind] = useState<'AGENT' | 'K6' | 'XK6'>('XK6');
   const [arch, setArch] = useState<'LINUX_AMD64' | 'LINUX_ARM64'>('LINUX_AMD64');
   const [version, setVersion] = useState('');
   const [label, setLabel] = useState('');
@@ -94,7 +94,11 @@ export function DistributionsPage() {
 
   if (isLoading && !data) return <Spinner label="Загрузка дистрибутивов…" />;
 
-  const items = (data?.items || []).filter((d) => kindFilter === 'ALL' || d.kind === kindFilter);
+  const items = (data?.items || []).filter(
+    (d) =>
+      kindFilter === 'ALL' ||
+      (kindFilter === 'K6' ? d.kind === 'K6' || d.kind === 'XK6' : d.kind === kindFilter)
+  );
 
   return (
     <div className="space-y-5">
@@ -223,7 +227,7 @@ export function DistributionsPage() {
             </Button>
             <Button
               size="sm"
-              disabled={!version.trim() || !file}
+              disabled={!version.trim() || !file || (kind === 'XK6' && !label.trim())}
               loading={uploadMut.isPending}
               onClick={() => uploadMut.mutate()}
             >
@@ -236,8 +240,9 @@ export function DistributionsPage() {
           <div className="grid grid-cols-2 gap-3">
             <div>
               <label className="block text-xs font-medium text-slate-700 mb-1">Тип *</label>
-              <Select value={kind} onChange={(e) => setKind(e.target.value as 'AGENT' | 'K6')}>
-                <option value="K6">k6 / xk6</option>
+              <Select value={kind} onChange={(e) => setKind(e.target.value as 'AGENT' | 'K6' | 'XK6')}>
+                <option value="XK6">k6 с расширениями (xk6)</option>
+                <option value="K6">Базовый k6 (без расширений)</option>
                 <option value="AGENT">Агент k6-lab</option>
               </Select>
             </div>
@@ -252,11 +257,13 @@ export function DistributionsPage() {
           <div className="grid grid-cols-2 gap-3">
             <div>
               <label className="block text-xs font-medium text-slate-700 mb-1">Версия *</label>
-              <Input value={version} onChange={(e) => setVersion(e.target.value)} placeholder="v0.54.0-xk6-kafka" className="font-mono" />
+              <Input value={version} onChange={(e) => setVersion(e.target.value)} placeholder="1.7.1-ext" className="font-mono" />
             </div>
             <div>
-              <label className="block text-xs font-medium text-slate-700 mb-1">Метка (опц.)</label>
-              <Input value={label} onChange={(e) => setLabel(e.target.value)} placeholder="Сборка с Kafka + SQL" />
+              <label className="block text-xs font-medium text-slate-700 mb-1">
+                Метка {kind === 'XK6' ? '*' : '(опц.)'}
+              </label>
+              <Input value={label} onChange={(e) => setLabel(e.target.value)} placeholder="full (Kafka + SQL + MQTT)" />
             </div>
           </div>
           <div>

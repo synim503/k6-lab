@@ -183,6 +183,10 @@ cp scripts/portable/install.sh scripts/portable/ctl.sh \
    scripts/portable/upgrade.sh scripts/portable/upgrade.bat \
    scripts/portable/start.sh scripts/portable/start.bat scripts/portable/install-service.sh scripts/portable/uninstall-service.sh \
    scripts/portable/install-service.bat scripts/portable/uninstall-service.bat scripts/portable/README-PORTABLE.txt "$OUT/"
+if [ -d examples ]; then
+  rm -rf "$OUT/examples"
+  cp -r examples "$OUT/examples"
+fi
 chmod +x "$OUT/"*.sh
 echo "== manifest.json и архив"
 (cd agent-go && GOFLAGS=-mod=vendor go run ./tools/pack "../portable" "$K6_NUM" "$AGENT_VERSION" "../vendor/jre")

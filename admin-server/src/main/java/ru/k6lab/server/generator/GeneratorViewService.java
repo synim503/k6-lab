@@ -74,7 +74,8 @@ public class GeneratorViewService {
         Optional<DistributionArtifact> defAgent = arch != null
                 ? findDefault(defaults, Kind.AGENT, arch).or(() -> findDefault(defaults, Kind.AGENT, Arch.ANY))
                 : findDefault(defaults, Kind.AGENT, Arch.ANY);
-        Optional<DistributionArtifact> defK6 = arch == null ? Optional.empty() : findDefault(defaults, Kind.K6, arch);
+        Optional<DistributionArtifact> defK6 = arch == null ? Optional.empty()
+                : findDefault(defaults, Kind.XK6, arch).or(() -> findDefault(defaults, Kind.K6, arch));
         boolean agentDrift = defAgent.isPresent() && g.getAgentVersion() != null
                 && !norm(defAgent.get().getVersion()).equals(norm(g.getAgentVersion()));
         boolean k6Drift = defK6.isPresent() && g.getK6Version() != null
