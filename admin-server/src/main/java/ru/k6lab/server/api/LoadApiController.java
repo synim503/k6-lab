@@ -123,7 +123,7 @@ public class LoadApiController {
             var p = profiles.find(id, profile)
                     .orElseThrow(() -> new IllegalArgumentException("Профиль не найден"));
             f = LoadJson.fromJson(p.data());
-            load.completeWithScriptFunctions(id, f);
+            load.filterAndCompleteForActiveVersion(id, f);
             loadedProfileId = p.id();
             loadedProfileName = p.name();
         }
@@ -202,6 +202,7 @@ public class LoadApiController {
             throw new IllegalArgumentException("Название профиля: от 1 до 120 символов");
         }
         LoadForm f = prepareForm(req.form(), req.env(), req.baseWarmupDuration());
+        load.filterAndCompleteForActiveVersion(id, f);
         if (f.getOps() != null) {
             f.getOps().removeIf(LoadForm.OpForm::blank);
             f.getOps().forEach(LoadForm.OpForm::parseScenario);
@@ -211,7 +212,9 @@ public class LoadApiController {
         }
         load.build(id, f);
         String who = user != null ? user.getName() : "system";
-        var saved = profiles.save(id, name, req.folder(), LoadJson.toJson(f), who);
+        LoadForm toStore = load.withPreservedInactiveProfileOps(id, name, f);
+        var saved = profiles.save(id, name, req.folder(), LoadJson.toJson(toStore), who);
+        load.filterAndCompleteForActiveVersion(id, f);
         Script s = scripts.get(id);
         int gens = Math.max(1, f.getGeneratorCount() != null ? f.getGeneratorCount() : s.getGeneratorCount());
         Map<String, Object> state = buildLoadState(s, f, gens, saved.id(), name);
@@ -466,7 +469,7 @@ public class LoadApiController {
         out.put("secretNames", secrets.list().stream().map(Secret::getName).toList());
         out.put("scriptCharts", chartTemplates.list(id));
         out.put("chartVariables", chartVariables.list(id));
-        out.put("staleOps", load.staleOperations(id).stream().map(LoadOperation::getName).toList());
+        out.put("staleOps", List.of());
         out.put("operationNames", scripts.latest(id).map(v -> v.operationNames()).orElse(List.of()));
         out.put("plan", Map.of(
                 "ok", plan.ok(),

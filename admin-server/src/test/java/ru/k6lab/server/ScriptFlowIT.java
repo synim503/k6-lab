@@ -433,22 +433,31 @@ class ScriptFlowIT extends AbstractIT {
                 "import http from 'k6/http';\nexport function pay() { http.get('http://localhost/b'); }\nexport default function () {}\n", "убрали login");
         assertThat(v2.operationNames()).doesNotContain("login");
 
-        // страница нагрузки: login больше нет в списке, есть пояснение; страница скрипта и план - только pay
+        // страница нагрузки: login больше нет в списке и без лишних предупреждений; страница скрипта и план - только pay
         String page = mvc.perform(get("/scripts/" + id + "/load")).andExpect(status().isOk())
-                .andExpect(content().string(containsString("нет функций операций")))
                 .andReturn().getResponse().getContentAsString();
         assertThat(page).doesNotContain("name=\"ops[0].execFn\" value=\"login\"").doesNotContain("value=\"login\"");
+        assertThat(page).doesNotContain("нет функций операций");
         assertThat(load.activeOperations(id)).extracting(LoadOperation::getName).containsExactly("pay");
         assertThat(load.staleOperations(id)).extracting(LoadOperation::getName).containsExactly("login");
         var cfg = om.readTree(mvc.perform(get("/scripts/" + id + "/config.json")).andExpect(status().isOk())
                 .andReturn().getResponse().getContentAsString());
         assertThat(cfg.path("scenarios").has("login")).isFalse();
         assertThat(cfg.path("scenarios").has("pay")).isTrue();
-        mvc.perform(get("/scripts/" + id + "/run")).andExpect(content().string(containsString("Не участвуют в запуске")));
+        mvc.perform(get("/scripts/" + id + "/run")).andExpect(status().isOk())
+                .andExpect(content().string(org.hamcrest.Matchers.not(containsString("Не участвуют в запуске"))));
+
+        // даже после сохранения формы на v2 неактивная операция login сохраняется в фоне и возвращается при откате к v1
+        mvc.perform(post("/scripts/" + id + "/load").with(csrf())
+                        .param("ops[0].execFn", "pay").param("ops[0].name", "pay").param("ops[0].ratePerSec", "3")
+                        .param("ops[0].slaPercentile", "95").param("ops[0].slaThresholdMs", "800").param("ops[0].maxErrorPct", "1")
+                        .param("ops[0].expectedDurationSec", "0.3")
+                        .param("holdMinutes", "1").param("rampSec", "0").param("levelPct", "100"))
+                .andExpect(redirectedUrl("/scripts/" + id));
 
         // откат к первой версии возвращает функцию и её нагрузку
         scripts.rollback(id, v1.getId());
-        assertThat(load.activeOperations(id)).extracting(LoadOperation::getName).containsExactly("login", "pay");
+        assertThat(load.activeOperations(id)).extracting(LoadOperation::getName).containsExactlyInAnyOrder("login", "pay");
         assertThat(load.staleOperations(id)).isEmpty();
     }
 

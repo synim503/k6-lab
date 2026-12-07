@@ -181,7 +181,11 @@ public class LoadService {
     @Transactional(readOnly = true)
     public void completeWithScriptFunctions(Long scriptId, LoadForm f) {
         Set<String> have = new HashSet<>();
-        f.getOps().forEach(o -> have.add(o.getExecFn()));
+        f.getOps().forEach(o -> {
+            if (o != null && o.getExecFn() != null) {
+                have.add(o.getExecFn().trim());
+            }
+        });
         scripts.latest(scriptId).ifPresent(v -> v.operationNames().stream().filter(n -> !have.contains(n)).forEach(n -> {
             LoadForm.OpForm of = new LoadForm.OpForm();
             of.setName(n);
@@ -190,6 +194,73 @@ public class LoadService {
             of.setEnabled(false);
             f.getOps().add(of);
         }));
+    }
+
+    /**
+     * Оставляет в форме только операции, чьи функции присутствуют в активной (последней) версии скрипта,
+     * и дополняет форму новыми функциями этой версии.
+     */
+    @Transactional(readOnly = true)
+    public void filterAndCompleteForActiveVersion(Long scriptId, LoadForm f) {
+        if (f == null) {
+            return;
+        }
+        if (f.getOps() == null) {
+            f.setOps(new ArrayList<>());
+        }
+        scripts.latest(scriptId).ifPresent(v -> {
+            Set<String> available = new HashSet<>(v.operationNames());
+            f.getOps().removeIf(o -> o == null
+                    || (o.getExecFn() != null && !o.getExecFn().isBlank() && !available.contains(o.getExecFn().trim())));
+        });
+        completeWithScriptFunctions(scriptId, f);
+    }
+
+    /**
+     * При пересохранении существующего профиля сохраняет в JSON профиля операции от других версий скрипта
+     * (отсутствующие в активной версии), чтобы при откате версии скрипта их настройки автоматически вернулись.
+     */
+    @Transactional(readOnly = true)
+    public LoadForm withPreservedInactiveProfileOps(Long scriptId, String profileName, LoadForm activeForm) {
+        Optional<ScriptVersion> latest = scripts.latest(scriptId);
+        if (latest.isEmpty() || profileName == null || profileName.isBlank()) {
+            return activeForm;
+        }
+        var existingOpt = profiles.list(scriptId).stream()
+                .filter(p -> p.name().equalsIgnoreCase(profileName.strip()))
+                .findFirst();
+        if (existingOpt.isEmpty()) {
+            return activeForm;
+        }
+        Set<String> available = new HashSet<>(latest.get().operationNames());
+        LoadForm copy = LoadJson.fromJson(LoadJson.toJson(activeForm));
+        Set<String> usedNames = new HashSet<>();
+        if (copy.getOps() != null) {
+            copy.getOps().forEach(o -> {
+                if (o != null && o.getName() != null) {
+                    usedNames.add(o.getName().trim());
+                }
+            });
+        } else {
+            copy.setOps(new ArrayList<>());
+        }
+        try {
+            LoadForm prev = LoadJson.fromJson(existingOpt.get().data());
+            if (prev.getOps() != null) {
+                for (LoadForm.OpForm oldOp : prev.getOps()) {
+                    if (oldOp == null || oldOp.blank() || !oldOp.isEnabled()) {
+                        continue;
+                    }
+                    String fn = oldOp.getExecFn() == null ? "" : oldOp.getExecFn().trim();
+                    String nm = oldOp.getName() == null ? "" : oldOp.getName().trim();
+                    if (!fn.isEmpty() && !available.contains(fn) && !nm.isEmpty() && usedNames.add(nm)) {
+                        copy.getOps().add(oldOp);
+                    }
+                }
+            }
+        } catch (RuntimeException ignored) {
+        }
+        return copy;
     }
 
     /** Файлы данных последней версии скрипта с уже заданными режимами. */
@@ -243,10 +314,33 @@ public class LoadService {
     public void save(Long scriptId, LoadForm f) {
         Script script = scripts.get(scriptId);
         boolean allowEmptyOps = !profiles.list(scriptId).isEmpty();
+        List<LoadOperation> preservedFromOtherVersions = staleOperations(scriptId);
         BuiltLoad b = build(scriptId, f, allowEmptyOps);
+        List<LoadOperation> toPersist = new ArrayList<>(b.ops());
+        Set<String> usedNames = new HashSet<>();
+        toPersist.forEach(op -> usedNames.add(op.getName()));
+        for (LoadOperation old : preservedFromOtherVersions) {
+            if (old.getName() != null && usedNames.add(old.getName())) {
+                LoadOperation copy = new LoadOperation();
+                copy.setScriptId(scriptId);
+                copy.setPosition(toPersist.size());
+                copy.setName(old.getName());
+                copy.setExecFn(old.getExecFn());
+                copy.setRatePerSec(old.getRatePerSec());
+                copy.setExpectedDurationSec(old.getExpectedDurationSec());
+                copy.setSlaPercentile(old.getSlaPercentile());
+                copy.setSlaThresholdMs(old.getSlaThresholdMs());
+                copy.setMaxErrorPct(old.getMaxErrorPct());
+                copy.setFailureSource(old.getFailureSource());
+                copy.setEnabled(old.isEnabled());
+                copy.setExecutor(old.getExecutor());
+                copy.setScenario(old.getScenario() == null ? new java.util.LinkedHashMap<>() : new java.util.LinkedHashMap<>(old.getScenario()));
+                toPersist.add(copy);
+            }
+        }
         operations.deleteByScriptId(scriptId);
         operations.flush();
-        operations.saveAll(b.ops());
+        operations.saveAll(toPersist);
 
         if (f.getGeneratorCount() != null) {
             if (f.getGeneratorCount() < 1 || f.getGeneratorCount() > MAX_GENERATORS) {
@@ -827,14 +921,18 @@ public class LoadService {
         }
     }
 
-    /** Названия включённых операций каждого профиля скрипта (для формы планирования: интенсивность задаётся по операциям выбранного профиля). */
+    /** Названия включённых операций каждого профиля скрипта (только функции, присутствующие в активной версии скрипта). */
     @Transactional(readOnly = true)
     public Map<Long, List<String>> profileOperationNames(Long scriptId) {
+        Set<String> available = scripts.latest(scriptId).map(v -> (Set<String>) new HashSet<>(v.operationNames())).orElse(null);
         Map<Long, List<String>> out = new java.util.LinkedHashMap<>();
         for (var p : profiles.list(scriptId)) {
             try {
-                out.put(p.id(), LoadJson.fromJson(p.data()).getOps().stream().filter(LoadForm.OpForm::isEnabled)
-                        .filter(o -> !o.blank()).map(LoadForm.OpForm::getName).toList());
+                out.put(p.id(), LoadJson.fromJson(p.data()).getOps().stream()
+                        .filter(LoadForm.OpForm::isEnabled)
+                        .filter(o -> !o.blank())
+                        .filter(o -> available == null || (o.getExecFn() != null && available.contains(o.getExecFn().trim())))
+                        .map(LoadForm.OpForm::getName).toList());
             } catch (IllegalArgumentException e) {
                 out.put(p.id(), List.of());
             }

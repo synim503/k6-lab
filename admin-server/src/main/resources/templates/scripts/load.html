@@ -13,11 +13,6 @@
             <span><i class="bi bi-collection me-1"></i>Базовая нагрузка скрипта не задана, но у скрипта есть готовые профили (<b th:text="${profiles.size()}"></b>) — можно запускать тест прямо по любому профилю или выбрать профиль ниже, чтобы посмотреть его конфиг k6.</span>
             <a class="btn btn-sm btn-success" th:href="@{/scripts/{id}/run(id=${script.id})}"><i class="bi bi-play-fill me-1"></i>Запустить по профилю</a>
         </div>
-        <div class="alert alert-warning py-2 small" th:if="${!staleOps.isEmpty()}">
-            <i class="bi bi-info-circle me-1"></i>В последней версии скрипта нет функций операций:
-            <code th:each="n : ${staleOps}" th:text="${n}" class="me-2"></code>
-            Они убраны из списка и не участвуют в запуске. Если вернуть версию с этими функциями (откат), их нагрузка вернётся, пока вы не сохранили форму.
-        </div>
     </div>
 
     <form id="ld-main-form" th:action="@{/scripts/{id}/load(id=${script.id})}" th:object="${form}" method="post"

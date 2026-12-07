@@ -72,8 +72,6 @@ public class RunPlanner {
         List<String> warnings = new ArrayList<>();
         List<LoadOperation> ops = (built == null ? load.activeOperations(scriptId) : load.activeOf(scriptId, built.ops())).stream()
                 .filter(LoadOperation::isEnabled).toList();
-        // функции, которых нет в последней версии (скрипт обновили), в запуск не попадают
-        List<String> stale = (built == null ? load.staleOperations(scriptId) : load.staleOf(scriptId, built.ops())).stream().map(LoadOperation::getName).toList();
         ScriptVersion version = scripts.latest(scriptId).orElse(null);
         List<StepPlan> steps = null;
         GeneratedConfig gen = null;
@@ -102,9 +100,6 @@ public class RunPlanner {
             }
             // информационное «из options вырезано» остаётся на странице версии: при запуске оно только шумит
             version.getWarnings().stream().filter(w -> !w.startsWith("Из options")).forEach(w -> warnings.add("Скрипт: " + w));
-        }
-        if (version != null && !stale.isEmpty()) {
-            warnings.add("Не участвуют в запуске: в версии v" + version.getNumber() + " нет функций операций " + String.join(", ", stale));
         }
         try {
             steps = List.of(new StepPlan(1, script.getLevelPct(), 0, script.getHoldSec(),

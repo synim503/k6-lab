@@ -534,8 +534,12 @@ function buildOpSummary(op: any, globalWarmDur: string) {
   };
 }
 
-function summarizeProfileData(data: any) {
-  const ops = (data?.operations || data?.ops || []).filter((o: any) => o.enabled !== false);
+function summarizeProfileData(data: any, activeFnSet?: Set<string> | null) {
+  const ops = (data?.operations || data?.ops || []).filter(
+    (o: any) =>
+      o.enabled !== false &&
+      (!activeFnSet || activeFnSet.size === 0 || !o.execFn || activeFnSet.has(String(o.execFn).trim()))
+  );
   const gens = Math.max(1, Number(data?.generatorCount) || 1);
   let peakRate = 0;
   let peakVu = 0;
@@ -1272,9 +1276,15 @@ export function LoadStudioPage() {
     secretNames = [],
     scriptCharts = [],
     chartVariables = [],
-    staleOps = [],
+    operationNames = [],
     plan,
   } = loadState;
+
+  const activeFnSet = new Set<string>((operationNames || []).map((n: any) => String(n).trim()).filter(Boolean));
+  const hasLocalEnabledOp = ops.some((o: any) => o.enabled !== false);
+  const visiblePlanErrors: string[] = (plan?.errors || []).filter(
+    (e: string) => !(hasLocalEnabledOp && e.startsWith('Не описана нагрузка'))
+  );
 
   const chartVarsMap: Record<string, string> = {};
   (chartVariables || []).forEach((cv: any) => {
@@ -1455,9 +1465,9 @@ export function LoadStudioPage() {
         }
       />
 
-      {plan?.errors?.length > 0 && (
+      {visiblePlanErrors.length > 0 && (
         <div className="rounded-xl border border-rose-200 bg-rose-50 px-4 py-2.5 text-xs text-rose-800 space-y-1">
-          {plan.errors.map((e: string, i: number) => (
+          {visiblePlanErrors.map((e: string, i: number) => (
             <div key={i}>• {e}</div>
           ))}
         </div>
@@ -1471,12 +1481,6 @@ export function LoadStudioPage() {
               <span>{w}</span>
             </div>
           ))}
-        </div>
-      )}
-
-      {staleOps.length > 0 && (
-        <div className="rounded-xl border border-amber-200 bg-amber-50 px-4 py-2.5 text-xs text-amber-900">
-          В текущей версии скрипта отсутствуют функции: <code>{staleOps.join(', ')}</code> — они исключены из запуска.
         </div>
       )}
 
@@ -3574,7 +3578,7 @@ export function LoadStudioPage() {
                 {filteredProfiles.map((p: any) => {
                   const isCur = loadedProfileId === p.id;
                   const isChecked = selectedProfIds.has(p.id);
-                  const meta = summarizeProfileData(p.data);
+                  const meta = summarizeProfileData(p.data, activeFnSet);
                   return (
                     <div
                       key={p.id}
