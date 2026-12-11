@@ -12,6 +12,7 @@ import org.springframework.web.bind.annotation.RestController;
 import org.springframework.web.multipart.MultipartFile;
 import ru.k6lab.server.git.GitRepoService;
 import ru.k6lab.server.metrics.PrometheusClient;
+import ru.k6lab.server.metrics.PrometheusSources;
 import ru.k6lab.server.result.ChartStyle;
 import ru.k6lab.server.result.ChartStyleService;
 import ru.k6lab.server.result.ChartTemplateController;
@@ -57,12 +58,14 @@ public class ChartApiController {
     private final CustomChartService customCharts;
     private final PrometheusClient prom;
     private final ChartStyleService chartStyle;
+    private final PrometheusSources sources;
 
     public ChartApiController(ScriptService scripts, GitRepoService gitRepos, ChartTemplateStore store,
                               ChartVariableStore variables, GrafanaDashboardImport grafana,
                               RunRepository runs, SettingsService settings,
                               CustomChartService customCharts, PrometheusClient prom,
-                              ChartStyleService chartStyle) {
+                              ChartStyleService chartStyle, PrometheusSources sources) {
+        this.sources = sources;
         this.scripts = scripts;
         this.gitRepos = gitRepos;
         this.store = store;
@@ -97,6 +100,7 @@ public class ChartApiController {
         out.put("templates", store.list(id));
         out.put("variables", variables.list(id));
         out.put("prometheusConfigured", settings.prometheus().configured());
+        out.put("promSources", sources.options());
         out.put("chartStyle", csDto);
         out.put("runs", recentRuns(id));
         return out;
@@ -202,7 +206,7 @@ public class ChartApiController {
                 if (!q.isEmpty()) {
                     anyNonEmpty = true;
                 }
-                queries.add(new ChartTemplateStore.Query(q, l));
+                queries.add(new ChartTemplateStore.Query(q, l, d == null ? null : d.source()));
             }
         }
         if (!anyNonEmpty) {
@@ -220,10 +224,10 @@ public class ChartApiController {
     }
 
     @GetMapping("/metrics")
-    public Map<String, Object> metrics(@PathVariable Long id) {
+    public Map<String, Object> metrics(@PathVariable Long id, @RequestParam(required = false) Long sourceId) {
         scripts.get(id);
-        SettingsService.Prometheus p = settings.prometheus();
-        if (!p.configured()) {
+        SettingsService.Prometheus p = sources.resolve(sourceId);
+        if (!p.queryable()) {
             return Map.of("ok", false, "metrics", List.of(), "error", "Prometheus не настроен");
         }
         try {
@@ -423,7 +427,7 @@ public class ChartApiController {
                 String q = d.promql() == null ? "" : d.promql().strip();
                 if (!q.isEmpty()) {
                     String l = d.legend() == null ? "" : d.legend().strip();
-                    out.add(new ChartTemplateStore.Query(q, l));
+                    out.add(new ChartTemplateStore.Query(q, l, d.source()));
                 }
             }
         }

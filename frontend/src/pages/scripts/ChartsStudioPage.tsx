@@ -19,6 +19,7 @@ import { useConfirm } from '@/components/ui/ConfirmContext';
 import { useAuth } from '@/context/AuthContext';
 import { confirmDiscardIfDirty, useUnsavedChangesGuard } from '@/hooks/useUnsavedChangesGuard';
 import { PromqlEditor } from '@/components/ui/PromqlEditor';
+import { normalizeSourceId } from '@/components/ui/PromSourceSelect';
 import { ScriptHead } from './ScriptHead';
 import {
   AlertTriangle,
@@ -113,7 +114,7 @@ export function ChartsStudioPage() {
   const [name, setName] = useState('');
   const [unit, setUnit] = useState('');
   const [enabled, setEnabled] = useState(true);
-  const [queries, setQueries] = useState<{ promql: string; legend: string }[]>([{ promql: '', legend: '' }]);
+  const [queries, setQueries] = useState<{ promql: string; legend: string; sourceId?: number | null }[]>([{ promql: '', legend: '' }]);
   const [chartVarRows, setChartVarRows] = useState<{ name: string; value: string }[]>([]);
   const [baselineJson, setBaselineJson] = useState('');
   const [saving, setSaving] = useState(false);
@@ -182,14 +183,14 @@ export function ChartsStudioPage() {
     n: string,
     u: string,
     en: boolean,
-    qs: { promql: string; legend: string }[],
+    qs: { promql: string; legend: string; sourceId?: number | null }[],
     cvs: { name: string; value: string }[]
   ) =>
     JSON.stringify({
       n: n.trim(),
       u: u.trim(),
       en,
-      qs: qs.map((q) => ({ promql: q.promql.trim(), legend: q.legend.trim() })),
+      qs: qs.map((q) => ({ promql: q.promql.trim(), legend: q.legend.trim(), sourceId: q.sourceId ?? null })),
       cvs: cvs.filter((v) => v.name.trim()).map((v) => ({ name: v.name.trim(), value: v.value.trim() })),
     });
 
@@ -215,7 +216,7 @@ export function ChartsStudioPage() {
       override?: {
         name: string;
         unit: string;
-        queries: { promql: string; legend: string }[];
+        queries: { promql: string; legend: string; sourceId?: number | null }[];
         chartVars: { name: string; value: string }[];
       }
     ) => {
@@ -255,7 +256,7 @@ export function ChartsStudioPage() {
             name: targetName || 'Предпросмотр',
             unit: targetUnit,
             // Сохраняем 1:1 индексы для точной привязки QueryDiag!
-            queries: targetQueries.map((q) => ({ promql: q.promql, legend: q.legend })),
+            queries: targetQueries.map((q) => ({ promql: q.promql, legend: q.legend, sourceId: q.sourceId ?? null })),
             variables: buildChartVarsMap(targetVars),
             runId,
             minutes,
@@ -333,7 +334,7 @@ export function ChartsStudioPage() {
       const tEn = tpl.enabled !== false;
       const tQs =
         tpl.queries?.length > 0
-          ? tpl.queries.map((q: any) => ({ promql: q.promql || '', legend: q.legend || '' }))
+          ? tpl.queries.map((q: any) => ({ promql: q.promql || '', legend: q.legend || '', sourceId: normalizeSourceId(q.sourceId) }))
           : [{ promql: '', legend: '' }];
       const tVars = Object.entries(tpl.variables || {}).map(([k, v]) => ({
         name: k,
@@ -1155,7 +1156,9 @@ export function ChartsStudioPage() {
                     type="button"
                     variant="outline"
                     size="xs"
-                    onClick={() => setQueries((prev) => [...prev, { promql: '', legend: '' }])}
+                    onClick={() =>
+                      setQueries((prev) => [...prev, { promql: '', legend: '', sourceId: prev[prev.length - 1]?.sourceId ?? null }])
+                    }
                   >
                     <Plus className="h-3.5 w-3.5" />
                     Добавить запрос
@@ -1271,6 +1274,10 @@ export function ChartsStudioPage() {
                           )
                         }
                         scriptId={id}
+                        sourceId={qItem.sourceId ?? null}
+                        onSourceChange={(sid) =>
+                          setQueries((prev) => prev.map((it, i) => (i === qIdx ? { ...it, sourceId: sid } : it)))
+                        }
                         variables={Object.keys(effectiveVarsMap)}
                         varValues={effectiveVarsMap}
                         allowMacros={true}

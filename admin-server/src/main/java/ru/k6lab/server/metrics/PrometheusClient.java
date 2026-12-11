@@ -223,7 +223,7 @@ public class PrometheusClient {
 
     private JsonNode call(SettingsService.Prometheus p, String path, String query) throws IOException {
         if (p.queryUrl() == null || p.queryUrl().isBlank()) {
-            throw new IOException("URL запросов Prometheus не задан");
+            throw new IOException("URL запросов Prometheus не задан (или выбранный источник Prometheus удалён)");
         }
         String base = normalize(p.queryUrl());
         boolean usePost = query != null && !query.isEmpty() && (path.endsWith("/query") || path.endsWith("/query_range"));

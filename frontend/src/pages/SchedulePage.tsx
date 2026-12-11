@@ -17,6 +17,7 @@ import {
   Textarea,
 } from '@/components/ui/primitives';
 import { PromqlEditor } from '@/components/ui/PromqlEditor';
+import { promSourceName, usePromSources } from '@/components/ui/PromSourceSelect';
 import { BatchScheduleModal } from '@/components/schedule/BatchScheduleModal';
 import { ScheduleTimeline } from '@/components/schedule/ScheduleTimeline';
 import { useConfirm } from '@/components/ui/ConfirmContext';
@@ -109,6 +110,7 @@ export function SchedulePage() {
 
   // Guard modal
   const [guardModal, setGuardModal] = useState<any | null>(null);
+  const { sources: promSources } = usePromSources();
   const [promTestRes, setPromTestRes] = useState<any | null>(null);
   const [sshTestRes, setSshTestRes] = useState<any | null>(null);
   const [testingGuard, setTestingGuard] = useState(false);
@@ -1106,6 +1108,11 @@ export function SchedulePage() {
                       <span className="font-semibold text-sm text-slate-900">{g.name}</span>
                       <Badge variant="default">{g.runWhenTitle}</Badge>
                       <Badge variant="info">{g.thresholdText}</Badge>
+                      {g.promSourceId && (
+                        <Badge variant="default" title="Источник Prometheus">
+                          Prometheus: {promSourceName(promSources, g.promSourceId)}
+                        </Badge>
+                      )}
                       {g.lastStatusTitle && (
                         <Badge variant={g.lastStatus === 'OK' ? 'success' : 'warning'}>{g.lastStatusTitle}</Badge>
                       )}
@@ -1475,6 +1482,7 @@ export function SchedulePage() {
                         threshold: String(guardModal.threshold),
                         unit: guardModal.unit || '',
                       });
+                      if (guardModal.promSourceId) sp.set('sourceId', String(guardModal.promSourceId));
                       const r = await apiFetch(`/schedule/guards/test-promql?${sp.toString()}`, { method: 'POST' });
                       setPromTestRes(r);
                     } catch (err: any) {
@@ -1492,6 +1500,11 @@ export function SchedulePage() {
                 rows={2}
                 value={guardModal.promql || ''}
                 onChange={(val) => setGuardModal({ ...guardModal, promql: val })}
+                sourceId={guardModal.promSourceId ?? null}
+                onSourceChange={(sid) => {
+                  setPromTestRes(null);
+                  setGuardModal({ ...guardModal, promSourceId: sid });
+                }}
                 allowMacros={false}
                 showToolbar={true}
                 showTestButton={true}

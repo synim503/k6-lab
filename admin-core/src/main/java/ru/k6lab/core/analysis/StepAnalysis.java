@@ -56,7 +56,13 @@ public final class StepAnalysis {
 
     /** Кастомное правило проверки метрики из Prometheus наравне с SLA (например, CPU сервера <= 80%, RAM <= 85%, пул соединений БД <= 90). */
     public record CustomCheck(String name, String promql, String cmp, double threshold, String unit,
-                              boolean stepSla, boolean autoStop) {
+                              boolean stepSla, boolean autoStop, Long sourceId) {
+
+        /** Правило к основному Prometheus (sourceId = null). */
+        public CustomCheck(String name, String promql, String cmp, double threshold, String unit,
+                           boolean stepSla, boolean autoStop) {
+            this(name, promql, cmp, threshold, unit, stepSla, autoStop, null);
+        }
 
         /** Правило без контроля SLA и автостопа: опрашивается справочно в режиме «Только наблюдение». */
         public boolean observationOnly() {

@@ -16,8 +16,12 @@ import java.util.Map;
 @Repository
 public class ChartTemplateStore {
 
-    /** legend - подпись ряда в легенде (пусто - по меткам результата). */
-    public record Query(String promql, String legend) {
+    /** legend - подпись ряда в легенде (пусто - по меткам результата); sourceId - источник Prometheus (null - основной). */
+    public record Query(String promql, String legend, Long sourceId) {
+
+        public Query(String promql, String legend) {
+            this(promql, legend, null);
+        }
     }
 
     public record Template(long id, long scriptId, String name, List<Query> queries, String unit, int position, boolean enabled,
@@ -75,7 +79,8 @@ public class ChartTemplateStore {
         if (json != null && !json.isBlank()) {
             try {
                 for (JsonNode q : MAPPER.readTree(json)) {
-                    out.add(new Query(q.path("promql").asText(""), q.path("legend").asText("")));
+                    long src = q.path("sourceId").asLong(0);
+                    out.add(new Query(q.path("promql").asText(""), q.path("legend").asText(""), src > 0 ? src : null));
                 }
             } catch (JsonProcessingException e) {
                 // битый JSON - ниже останется запрос из promql
@@ -89,7 +94,12 @@ public class ChartTemplateStore {
 
     private static String toJson(List<Query> queries) {
         var arr = MAPPER.createArrayNode();
-        queries.forEach(q -> arr.addObject().put("promql", q.promql()).put("legend", q.legend() == null ? "" : q.legend()));
+        queries.forEach(q -> {
+            var o = arr.addObject().put("promql", q.promql()).put("legend", q.legend() == null ? "" : q.legend());
+            if (q.sourceId() != null && q.sourceId() > 0) {
+                o.put("sourceId", q.sourceId());
+            }
+        });
         return arr.toString();
     }
 

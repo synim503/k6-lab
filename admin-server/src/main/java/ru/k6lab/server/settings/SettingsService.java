@@ -39,6 +39,11 @@ public class SettingsService {
             return rwUrl != null && !rwUrl.isBlank() && queryUrl != null && !queryUrl.isBlank();
         }
 
+        /** Можно выполнять PromQL (для источников только на чтение remote write не нужен). */
+        public boolean queryable() {
+            return queryUrl != null && !queryUrl.isBlank();
+        }
+
         /** Заголовки аутентификации для запросов (и для remote write k6). */
         public Map<String, String> authHeaders() {
             Map<String, String> h = new LinkedHashMap<>();

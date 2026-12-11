@@ -43,7 +43,16 @@ public class ChartTemplateController {
     public record RunOption(long id, String label, String status) {
     }
 
-    public record QueryDto(String promql, String legend) {
+    public record QueryDto(String promql, String legend, Long sourceId) {
+
+        public QueryDto(String promql, String legend) {
+            this(promql, legend, null);
+        }
+
+        /** null/0 - основной Prometheus. */
+        public Long source() {
+            return sourceId != null && sourceId > 0 ? sourceId : null;
+        }
     }
 
     public record SaveChartReq(Long id, String name, String unit, Boolean enabled, List<QueryDto> queries,
@@ -365,7 +374,7 @@ public class ChartTemplateController {
                 if (!q.isEmpty()) {
                     anyNonEmpty = true;
                 }
-                queries.add(new ChartTemplateStore.Query(q, l));
+                queries.add(new ChartTemplateStore.Query(q, l, d == null ? null : d.source()));
             }
         }
         if (!anyNonEmpty) {
@@ -510,7 +519,7 @@ public class ChartTemplateController {
                 String q = d.promql() == null ? "" : d.promql().strip();
                 if (!q.isEmpty()) {
                     String l = d.legend() == null ? "" : d.legend().strip();
-                    out.add(new ChartTemplateStore.Query(q, l));
+                    out.add(new ChartTemplateStore.Query(q, l, d.source()));
                 }
             }
         }

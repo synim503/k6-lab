@@ -2993,6 +2993,13 @@ export function LoadStudioPage() {
                           setDirty(true);
                         }}
                         scriptId={id}
+                        sourceId={cc.sourceId ?? null}
+                        onSourceChange={(sid) => {
+                          const next = [...stop.customChecks];
+                          next[cIdx] = { ...next[cIdx], sourceId: sid };
+                          setStop({ ...stop, customChecks: next });
+                          setDirty(true);
+                        }}
                         variables={Object.keys(chartVarsMap)}
                         varValues={chartVarsMap}
                         allowMacros={true}

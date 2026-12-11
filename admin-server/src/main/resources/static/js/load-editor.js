@@ -1791,6 +1791,7 @@ window.k6InitLoadEditor = function () {
             var sh = row.querySelector('.ld-cc-sla-h'); if (sh) { sh.name = '_' + p + '.stepSla'; }
             var s = row.querySelector('.ld-cc-sla'); if (s) { s.name = p + '.stepSla'; }
             var a = row.querySelector('.ld-cc-stop'); if (a) { a.name = p + '.autoStop'; }
+            var src = row.querySelector('.ld-cc-src'); if (src) { src.name = p + '.sourceId'; }
         });
     }
 

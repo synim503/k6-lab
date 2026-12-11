@@ -566,6 +566,7 @@ public class ScheduleController {
                             @RequestParam(defaultValue = "120") int timeoutSec,
                             @RequestParam(defaultValue = "60") int cooldownSec,
                             @RequestParam(defaultValue = "false") boolean blockOnFail,
+                            @RequestParam(required = false) Long promSourceId,
                             Principal user, RedirectAttributes ra) {
         String by = user == null ? "system" : user.getName();
         try {
@@ -578,7 +579,9 @@ public class ScheduleController {
             var in = new ScheduleGuardStore.GuardInput(
                     name, enabled, promql, ScheduleGuardStore.Cmp.parse(cmp), thr,
                     unit == null ? "" : unit, ScheduleGuardStore.RunWhen.parse(runWhen),
-                    sshHost, sshPort, sshCredentialId, useSudo, script, timeoutSec, cooldownSec, blockOnFail);
+                    sshHost, sshPort, sshCredentialId, useSudo, script, timeoutSec, cooldownSec, blockOnFail,
+                    // старая форма не знает об источниках: при редактировании сохраняем выбранный ранее источник
+                    promSourceId != null ? promSourceId : id == null ? null : guardService.get(id).promSourceId());
             if (id == null) {
                 guardService.create(in, by);
                 ra.addFlashAttribute("info", "Автопроверка «" + name.strip() + "» добавлена");
@@ -677,7 +680,8 @@ public class ScheduleController {
     public Map<String, Object> testGuardPromql(@RequestParam String promql,
                                                @RequestParam(defaultValue = "GT") String cmp,
                                                @RequestParam(defaultValue = "0") String threshold,
-                                               @RequestParam(required = false) String unit) {
+                                               @RequestParam(required = false) String unit,
+                                               @RequestParam(required = false) Long sourceId) {
         Map<String, Object> out = new LinkedHashMap<>();
         double thr;
         try {
@@ -695,7 +699,7 @@ public class ScheduleController {
             out.put("error", e.getMessage());
             return out;
         }
-        var res = guardService.testPromql(promql, c, thr, unit);
+        var res = guardService.testPromql(promql, c, thr, unit, sourceId);
         out.put("ok", res.ok());
         out.put("triggered", res.triggered());
         out.put("worstValue", res.worstValue());

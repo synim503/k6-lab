@@ -55,6 +55,9 @@ public final class LoadCriteria {
                 cm.put("unit", cc.unit() == null ? "" : cc.unit());
                 cm.put("stepSla", cc.stepSla());
                 cm.put("autoStop", cc.autoStop());
+                if (cc.sourceId() != null) {
+                    cm.put("sourceId", cc.sourceId());
+                }
                 list.add(cm);
             }
             m.put("customChecks", list);
@@ -82,10 +85,27 @@ public final class LoadCriteria {
                 String unit = str(cm, "unit");
                 boolean stepSla = bool(cm, "stepSla", true);
                 boolean autoStop = bool(cm, "autoStop", false);
-                out.add(new StepAnalysis.CustomCheck(name, promql, cmp.isEmpty() ? "LTE" : cmp, threshold, unit, stepSla, autoStop));
+                out.add(new StepAnalysis.CustomCheck(name, promql, cmp.isEmpty() ? "LTE" : cmp, threshold, unit, stepSla, autoStop,
+                        sourceId(cm.get("sourceId"))));
             }
         }
         return out;
+    }
+
+    /** Идентификатор источника Prometheus: null/0/пусто - основной Prometheus. */
+    public static Long sourceId(Object o) {
+        if (o instanceof Number n) {
+            return n.longValue() > 0 ? n.longValue() : null;
+        }
+        if (o == null || String.valueOf(o).isBlank()) {
+            return null;
+        }
+        try {
+            long v = Long.parseLong(String.valueOf(o).strip());
+            return v > 0 ? v : null;
+        } catch (NumberFormatException e) {
+            return null;
+        }
     }
 
     private static String str(Map<String, Object> m, String k) {

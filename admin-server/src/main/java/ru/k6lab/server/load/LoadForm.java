@@ -154,6 +154,8 @@ public class LoadForm {
         private boolean stepSla = true;
         /** Останавливает тест при нарушении N проверок подряд. */
         private boolean autoStop = false;
+        /** Источник Prometheus для PromQL (null - основной). */
+        private Long sourceId;
 
         public boolean blank() {
             return (name == null || name.isBlank()) && (promql == null || promql.isBlank());
@@ -184,7 +186,8 @@ public class LoadForm {
                     threshold == null ? 0.0 : threshold,
                     unit == null ? "" : unit.strip(),
                     stepSla,
-                    autoStop
+                    autoStop,
+                    sourceId != null && sourceId > 0 ? sourceId : null
             );
         }
 
@@ -197,6 +200,7 @@ public class LoadForm {
             f.unit = cc.unit();
             f.stepSla = cc.stepSla();
             f.autoStop = cc.autoStop();
+            f.sourceId = cc.sourceId();
             return f;
         }
     }

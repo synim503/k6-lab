@@ -702,7 +702,7 @@ public class GitBackupService {
                             for (JsonNode qn : tn.path("queries")) {
                                 String pq = qn.path("promql").asText("").strip();
                                 if (!pq.isEmpty()) {
-                                    qs.add(new ChartTemplateStore.Query(pq, qn.path("legend").asText("")));
+                                    qs.add(new ChartTemplateStore.Query(pq, qn.path("legend").asText(""), qn.path("sourceId").asLong(0) > 0 ? qn.path("sourceId").asLong() : null));
                                 }
                             }
                             if (qs.isEmpty()) continue;

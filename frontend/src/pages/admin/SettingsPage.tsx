@@ -26,6 +26,7 @@ import {
   Switch,
   Textarea,
 } from '@/components/ui/primitives';
+import { PromSourcesCard } from '@/components/admin/PromSourcesCard';
 
 interface SettingsResponse {
   prometheus: {
@@ -522,6 +523,8 @@ export function SettingsPage() {
               )}
             </CardBody>
           </Card>
+
+          <PromSourcesCard className="lg:col-span-3" />
         </div>
       )}
 

@@ -114,7 +114,8 @@ public class ScheduleGuardStore {
                         RunWhen runWhen, String sshHost, int sshPort, long sshCredentialId, boolean useSudo,
                         String script, int timeoutSec, int cooldownSec, boolean blockOnFail,
                         Instant lastCheckedAt, Double lastValue, String lastSeries, Instant lastTriggeredAt,
-                        LastStatus lastStatus, String lastOutput, String createdBy, Instant createdAt, Instant updatedAt) {
+                        LastStatus lastStatus, String lastOutput, String createdBy, Instant createdAt, Instant updatedAt,
+                        Long promSourceId) {
 
         public String formatThreshold() {
             String num = formatNum(threshold);
@@ -161,7 +162,15 @@ public class ScheduleGuardStore {
 
     public record GuardInput(String name, boolean enabled, String promql, Cmp cmp, double threshold, String unit,
                              RunWhen runWhen, String sshHost, int sshPort, long sshCredentialId, boolean useSudo,
-                             String script, int timeoutSec, int cooldownSec, boolean blockOnFail) {
+                             String script, int timeoutSec, int cooldownSec, boolean blockOnFail, Long promSourceId) {
+
+        /** Правило к основному Prometheus. */
+        public GuardInput(String name, boolean enabled, String promql, Cmp cmp, double threshold, String unit,
+                          RunWhen runWhen, String sshHost, int sshPort, long sshCredentialId, boolean useSudo,
+                          String script, int timeoutSec, int cooldownSec, boolean blockOnFail) {
+            this(name, enabled, promql, cmp, threshold, unit, runWhen, sshHost, sshPort, sshCredentialId, useSudo, script, timeoutSec,
+                    cooldownSec, blockOnFail, null);
+        }
     }
 
     private final JdbcTemplate jdbc;
@@ -210,7 +219,8 @@ public class ScheduleGuardStore {
                     rs.getString("last_output"),
                     rs.getString("created_by"),
                     rs.getTimestamp("created_at").toInstant(),
-                    rs.getTimestamp("updated_at").toInstant()
+                    rs.getTimestamp("updated_at").toInstant(),
+                    rs.getObject("prom_source_id") instanceof Number src ? src.longValue() : null
             );
         }
     };
@@ -232,12 +242,12 @@ public class ScheduleGuardStore {
         return jdbc.queryForObject("""
                 insert into schedule_guard (name, enabled, promql, cmp, threshold, unit, run_when,
                     ssh_host, ssh_port, ssh_credential_id, use_sudo, script, timeout_sec, cooldown_sec,
-                    block_on_fail, created_by)
-                values (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?) returning id
+                    block_on_fail, created_by, prom_source_id)
+                values (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?) returning id
                 """, Long.class,
                 in.name(), in.enabled(), in.promql(), in.cmp().name(), in.threshold(), in.unit(), in.runWhen().name(),
                 in.sshHost(), in.sshPort(), in.sshCredentialId(), in.useSudo(), in.script(),
-                in.timeoutSec(), in.cooldownSec(), in.blockOnFail(), user);
+                in.timeoutSec(), in.cooldownSec(), in.blockOnFail(), user, in.promSourceId());
     }
 
     public boolean update(long id, GuardInput in) {
@@ -245,12 +255,12 @@ public class ScheduleGuardStore {
                 update schedule_guard
                 set name = ?, enabled = ?, promql = ?, cmp = ?, threshold = ?, unit = ?, run_when = ?,
                     ssh_host = ?, ssh_port = ?, ssh_credential_id = ?, use_sudo = ?, script = ?,
-                    timeout_sec = ?, cooldown_sec = ?, block_on_fail = ?, updated_at = now()
+                    timeout_sec = ?, cooldown_sec = ?, block_on_fail = ?, prom_source_id = ?, updated_at = now()
                 where id = ?
                 """,
                 in.name(), in.enabled(), in.promql(), in.cmp().name(), in.threshold(), in.unit(), in.runWhen().name(),
                 in.sshHost(), in.sshPort(), in.sshCredentialId(), in.useSudo(), in.script(),
-                in.timeoutSec(), in.cooldownSec(), in.blockOnFail(), id) == 1;
+                in.timeoutSec(), in.cooldownSec(), in.blockOnFail(), in.promSourceId(), id) == 1;
     }
 
     public boolean setEnabled(long id, boolean enabled) {

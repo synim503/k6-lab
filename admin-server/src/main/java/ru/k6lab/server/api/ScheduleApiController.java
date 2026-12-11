@@ -106,7 +106,8 @@ public class ScheduleApiController {
     public record GuardReq(Long id, String name, Boolean enabled, String promql, String cmp,
                            Double threshold, String unit, String runWhen, String sshHost,
                            Integer sshPort, Long sshCredentialId, Boolean useSudo,
-                           String script, Integer timeoutSec, Integer cooldownSec, Boolean blockOnFail) {
+                           String script, Integer timeoutSec, Integer cooldownSec, Boolean blockOnFail,
+                           Long promSourceId) {
     }
 
     @GetMapping
@@ -455,7 +456,8 @@ public class ScheduleApiController {
                 req.script(),
                 req.timeoutSec() != null ? req.timeoutSec() : 60,
                 req.cooldownSec() != null ? req.cooldownSec() : 60,
-                req.blockOnFail() == null || req.blockOnFail()
+                req.blockOnFail() == null || req.blockOnFail(),
+                req.promSourceId()
         );
         if (req.id() != null) {
             guards.update(req.id(), in, by);
@@ -499,6 +501,7 @@ public class ScheduleApiController {
         m.put("name", g.name());
         m.put("enabled", g.enabled());
         m.put("promql", g.promql());
+        m.put("promSourceId", g.promSourceId());
         m.put("cmp", g.cmp().name());
         m.put("threshold", g.threshold());
         m.put("thresholdText", g.formatThreshold());

@@ -3,6 +3,7 @@ import { useQuery } from '@tanstack/react-query';
 import { apiFetch } from '@/lib/api';
 import { cn } from '@/lib/utils';
 import { AlertCircle, Play, X } from 'lucide-react';
+import { PromSourceSelect, normalizeSourceId } from '@/components/ui/PromSourceSelect';
 
 interface SuggestionItem {
   value: string;
@@ -250,6 +251,10 @@ export interface PromqlEditorProps {
   disabled?: boolean;
   className?: string;
   textareaRef?: (el: HTMLTextAreaElement | null) => void;
+  /** Источник Prometheus (null - основной). Используется для автодополнения и проверки запроса. */
+  sourceId?: number | null;
+  /** Если задан - над полем показывается выбор источника Prometheus. */
+  onSourceChange?: (id: number | null) => void;
 }
 
 export function PromqlEditor({
@@ -267,7 +272,11 @@ export function PromqlEditor({
   disabled = false,
   className,
   textareaRef,
+  sourceId,
+  onSourceChange,
 }: PromqlEditorProps) {
+  const sid = normalizeSourceId(sourceId);
+  const sourceQs = sid != null ? `sourceId=${sid}` : '';
   const innerRef = useRef<HTMLTextAreaElement | null>(null);
   const [focused, setFocused] = useState(false);
   const [dismissed, setDismissed] = useState(false);
@@ -277,8 +286,8 @@ export function PromqlEditor({
   const [testResult, setTestResult] = useState<any | null>(null);
 
   const { data: promMetricsData } = useQuery({
-    queryKey: ['prometheus-global-metrics'],
-    queryFn: () => apiFetch('/api/v1/prometheus/metrics'),
+    queryKey: ['prometheus-global-metrics', sid],
+    queryFn: () => apiFetch(`/api/v1/prometheus/metrics${sourceQs ? `?${sourceQs}` : ''}`),
     enabled: focused,
     staleTime: 60_000,
     retry: false,
@@ -286,10 +295,10 @@ export function PromqlEditor({
 
   const activeMetricForLabels = ctx?.mode === 'label' ? ctx.metricForLabel || '' : '';
   const { data: promLabelsData } = useQuery({
-    queryKey: ['prometheus-labels', activeMetricForLabels],
+    queryKey: ['prometheus-labels', activeMetricForLabels, sid],
     queryFn: () =>
       apiFetch(
-        `/api/v1/prometheus/labels${activeMetricForLabels ? `?metric=${encodeURIComponent(activeMetricForLabels)}` : ''}`
+        `/api/v1/prometheus/labels?${[activeMetricForLabels ? `metric=${encodeURIComponent(activeMetricForLabels)}` : '', sourceQs].filter(Boolean).join('&')}`
       ),
     enabled: focused && ctx?.mode === 'label',
     staleTime: 60_000,
@@ -482,6 +491,7 @@ export function PromqlEditor({
           scriptId: scriptId ? Number(scriptId) : null,
           rangeSec: 60,
           vars: varValues || undefined,
+          sourceId: sid,
         },
       });
       setTestResult(res);
@@ -515,6 +525,16 @@ export function PromqlEditor({
 
   return (
     <div className={cn('space-y-1.5', className)}>
+      {onSourceChange && (
+        <PromSourceSelect
+          value={sid}
+          disabled={disabled}
+          onChange={(id) => {
+            setTestResult(null);
+            onSourceChange(id);
+          }}
+        />
+      )}
       <div className="relative">
         <textarea
           ref={(el) => {
@@ -623,7 +643,9 @@ export function PromqlEditor({
         >
           <div className="flex items-center justify-between gap-2">
             <span className="font-semibold">
-              {testResult.ok ? `Prometheus ответил: серий ${testResult.count ?? 0}` : `Ошибка PromQL: ${testResult.error}`}
+              {testResult.ok
+                ? `Prometheus${testResult.source && testResult.source !== 'Основной' ? ` «${testResult.source}»` : ''} ответил: серий ${testResult.count ?? 0}`
+                : `Ошибка PromQL: ${testResult.error}`}
             </span>
             <button
               type="button"

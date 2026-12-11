@@ -470,6 +470,7 @@
                     </div>
                     <div id="ld-cc-rows" class="d-flex flex-column gap-2">
                         <div class="ld-cc-row ld-cc-card" th:each="cc, st : *{stop.customChecks}">
+                            <input type="hidden" class="ld-cc-src" th:name="|stop.customChecks[${st.index}].sourceId|" th:value="${cc.sourceId}">
                             <div class="row g-2 align-items-center">
                                 <div class="col-md-5">
                                     <input class="form-control form-control-sm ld-cc-name" th:name="|stop.customChecks[${st.index}].name|"

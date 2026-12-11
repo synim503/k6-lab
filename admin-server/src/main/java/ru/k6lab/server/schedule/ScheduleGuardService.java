@@ -9,6 +9,7 @@ import org.springframework.stereotype.Service;
 import ru.k6lab.server.audit.AuditService;
 import ru.k6lab.server.common.SecretMasker;
 import ru.k6lab.server.metrics.PrometheusClient;
+import ru.k6lab.server.metrics.PrometheusSources;
 import ru.k6lab.server.result.ChartVariableStore;
 import ru.k6lab.server.result.CustomChartService;
 import ru.k6lab.server.run.Run;
@@ -203,7 +204,8 @@ public class ScheduleGuardService {
                 in.cmp() == null ? ScheduleGuardStore.Cmp.GT : in.cmp(),
                 in.threshold(), unit,
                 in.runWhen() == null ? ScheduleGuardStore.RunWhen.BOTH : in.runWhen(),
-                normalizedHosts, port, in.sshCredentialId(), in.useSudo(), script, timeout, cooldown, in.blockOnFail()
+                normalizedHosts, port, in.sshCredentialId(), in.useSudo(), script, timeout, cooldown, in.blockOnFail(),
+                in.promSourceId() != null && in.promSourceId() > 0 ? in.promSourceId() : null
         );
     }
 
@@ -424,9 +426,9 @@ public class ScheduleGuardService {
     }
 
     public MetricEval evaluateMetric(ScheduleGuardStore.Guard g, Instant at, Long scriptId, Long runId) {
-        SettingsService.Prometheus p = settings.prometheus();
-        if (p == null || !p.configured()) {
-            return new MetricEval(null, null, false, "Prometheus не настроен (укажите URL в разделе «Настройки»)");
+        SettingsService.Prometheus p = source(g.promSourceId());
+        if (p == null || !p.queryable()) {
+            return new MetricEval(null, null, false, notConfigured(g.promSourceId()));
         }
         String expanded = expandPromql(g.promql(), scriptId, runId);
         try {
@@ -455,6 +457,29 @@ public class ScheduleGuardService {
 
     /** Тестовая проверка PromQL-запроса прямо из модалки (до сохранения правила): возвращает все серии и вердикт по порогу. */
     public PromqlTestResult testPromql(String promql, ScheduleGuardStore.Cmp cmp, double threshold, String unit) {
+        return testPromql(promql, cmp, threshold, unit, null);
+    }
+
+    private PrometheusSources sources;
+
+    @Autowired(required = false)
+    void setPrometheusSources(PrometheusSources sources) {
+        this.sources = sources;
+    }
+
+    /** Источник правила: null - основной Prometheus из настроек. */
+    SettingsService.Prometheus source(Long sourceId) {
+        return sources != null ? sources.resolve(sourceId) : settings.prometheus();
+    }
+
+    private String notConfigured(Long sourceId) {
+        if (sourceId == null || sourceId <= 0 || sources == null) {
+            return "Prometheus не настроен (укажите URL в разделе «Настройки»)";
+        }
+        return "Источник Prometheus «" + sources.name(sourceId) + "» не найден или без URL — выберите другой в правиле";
+    }
+
+    public PromqlTestResult testPromql(String promql, ScheduleGuardStore.Cmp cmp, double threshold, String unit, Long sourceId) {
         String q = promql == null ? "" : promql.strip();
         if (q.isEmpty()) {
             return new PromqlTestResult(false, null, null, null, false, "", List.of(), null, "Введите PromQL-запрос");
@@ -465,10 +490,9 @@ public class ScheduleGuardService {
         ScheduleGuardStore.Cmp c = cmp == null ? ScheduleGuardStore.Cmp.GT : cmp;
         String u = unit == null ? "" : unit.strip();
         String thrText = c.symbol() + " " + ScheduleGuardStore.Guard.formatNum(threshold) + (u.isEmpty() ? "" : " " + u);
-        SettingsService.Prometheus p = settings.prometheus();
-        if (p == null || !p.configured()) {
-            return new PromqlTestResult(false, null, null, null, false, thrText, List.of(), null,
-                    "Prometheus не настроен (укажите URL в разделе «Настройки»)");
+        SettingsService.Prometheus p = source(sourceId);
+        if (p == null || !p.queryable()) {
+            return new PromqlTestResult(false, null, null, null, false, thrText, List.of(), null, notConfigured(sourceId));
         }
         String expanded = expandPromql(q, null, null);
         try {

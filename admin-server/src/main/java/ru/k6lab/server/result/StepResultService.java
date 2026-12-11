@@ -829,13 +829,13 @@ public class StepResultService {
             String q = CustomChartService.expand(rule.promql(), runId, Math.max(15, windowSec), vars);
             String renderedName = CustomChartService.title(rule.name(), vars);
             StepAnalysis.CustomCheck effectiveRule = new StepAnalysis.CustomCheck(
-                    renderedName, rule.promql(), rule.normalizedCmp(), rule.threshold(), rule.unit(), rule.stepSla(), rule.autoStop());
+                    renderedName, rule.promql(), rule.normalizedCmp(), rule.threshold(), rule.unit(), rule.stepSla(), rule.autoStop(), rule.sourceId());
             boolean upperBound = "LTE".equals(effectiveRule.normalizedCmp()) || "LT".equals(effectiveRule.normalizedCmp());
             Double worstVal = null;
             String worstLabel = "";
             String queryError = null;
             try {
-                List<PrometheusClient.Sample> samples = prom.query(p, q, at);
+                List<PrometheusClient.Sample> samples = prom.query(ruleSource(rule, p), q, at);
                 for (PrometheusClient.Sample s : samples) {
                     if (!Double.isFinite(s.value())) {
                         continue;
@@ -896,7 +896,7 @@ public class StepResultService {
             String q = CustomChartService.expand(rule.promql(), runId, evalWindow, vars);
             String renderedName = CustomChartService.title(rule.name(), vars);
             StepAnalysis.CustomCheck effectiveRule = new StepAnalysis.CustomCheck(
-                    renderedName, rule.promql(), rule.normalizedCmp(), rule.threshold(), rule.unit(), rule.stepSla(), rule.autoStop());
+                    renderedName, rule.promql(), rule.normalizedCmp(), rule.threshold(), rule.unit(), rule.stepSla(), rule.autoStop(), rule.sourceId());
             boolean upperBound = "LTE".equals(effectiveRule.normalizedCmp()) || "LT".equals(effectiveRule.normalizedCmp());
             Double resultVal = null;
             String resultLabel = "";
@@ -906,7 +906,7 @@ public class StepResultService {
                 if (canRange) {
                     // Единый алгоритм для всех кастомных метрик (с {range} и без): сканируем окно ступени по сетке 15 с
                     // с тем же окном {range} = evalWindow, что и live-автостоп, требуя устойчивого нарушения >= (consecutive-1)*15 с.
-                    RangeEval ev = evaluateSeriesSustained(prom.rangeSeries(p, q, winStart, winEnd, step), effectiveRule, consecutive, step);
+                    RangeEval ev = evaluateSeriesSustained(prom.rangeSeries(ruleSource(rule, p), q, winStart, winEnd, step), effectiveRule, consecutive, step);
                     if (ev.value() != null) {
                         resultVal = ev.value();
                         resultLabel = ev.worstSeries();
@@ -915,7 +915,7 @@ public class StepResultService {
                 }
                 if (resultVal == null) {
                     // Запасной instant-запрос на конец окна, если range-запрос не вернул конечных точек
-                    List<PrometheusClient.Sample> samples = prom.query(p, q, winEnd);
+                    List<PrometheusClient.Sample> samples = prom.query(ruleSource(rule, p), q, winEnd);
                     for (PrometheusClient.Sample s : samples) {
                         if (!Double.isFinite(s.value())) {
                             continue;
@@ -941,6 +941,21 @@ public class StepResultService {
             }
         }
         return out;
+    }
+
+    private ru.k6lab.server.metrics.PrometheusSources sources;
+
+    @Autowired(required = false)
+    void setPrometheusSources(ru.k6lab.server.metrics.PrometheusSources sources) {
+        this.sources = sources;
+    }
+
+    /** Источник Prometheus правила: без sourceId - тот же, что и для метрик k6 (основной). */
+    SettingsService.Prometheus ruleSource(StepAnalysis.CustomCheck rule, SettingsService.Prometheus main) {
+        if (rule.sourceId() == null || sources == null) {
+            return main;
+        }
+        return sources.resolve(rule.sourceId());
     }
 
     private static String formatSampleLabels(Map<String, String> labels) {

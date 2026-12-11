@@ -3,7 +3,9 @@ package ru.k6lab.server.result;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 import org.springframework.stereotype.Service;
+import org.springframework.beans.factory.annotation.Autowired;
 import ru.k6lab.server.metrics.PrometheusClient;
+import ru.k6lab.server.metrics.PrometheusSources;
 import ru.k6lab.server.run.Run;
 import ru.k6lab.server.run.RunRepository;
 import ru.k6lab.server.settings.SettingsService;
@@ -44,6 +46,18 @@ public class CustomChartService {
         this.settings = settings;
         this.runs = runs;
         this.chartStyle = chartStyle;
+    }
+
+    private PrometheusSources sources;
+
+    @Autowired(required = false)
+    void setPrometheusSources(PrometheusSources sources) {
+        this.sources = sources;
+    }
+
+    /** Источник запроса: null - основной Prometheus. */
+    SettingsService.Prometheus source(Long sourceId) {
+        return sources != null ? sources.resolve(sourceId) : settings.prometheus();
     }
 
     /** Подстановка в запрос: переменные скрипта ($имя, ${имя}), затем {run_id} (идентификатор запуска) и {range}/{range_s}/{range_ms}. */
@@ -110,8 +124,7 @@ public class CustomChartService {
     public List<ChartRenderer.Img> charts(Run run, long warmupSec, boolean skipWarmup) {
         List<ChartTemplateStore.Template> templates = store.enabled(run.getScriptId());
         Instant start = run.getPlannedStartAt() != null ? run.getPlannedStartAt() : run.getStartedAt();
-        SettingsService.Prometheus p = settings.prometheus();
-        if (templates.isEmpty() || start == null || !p.configured()) {
+        if (templates.isEmpty() || start == null) {
             return List.of();
         }
         Instant end = run.getFinishedAt() != null ? run.getFinishedAt() : Instant.now();
@@ -135,6 +148,10 @@ public class CustomChartService {
                     continue;
                 }
                 try {
+                    SettingsService.Prometheus p = source(q.sourceId());
+                    if (!p.queryable()) {
+                        continue;
+                    }
                     List<PrometheusClient.Series> raw = prom.rangeSeries(p, expand(q.promql(), run.getId(), window, vars), queryStart, end, step);
                     for (PrometheusClient.Series sr : raw) {
                         String label = seriesName(q.legend(), sr.labels(), sr.labelText(), raw.size());
@@ -171,8 +188,7 @@ public class CustomChartService {
             return List.of();
         }
         Instant start = run.getPlannedStartAt() != null ? run.getPlannedStartAt() : run.getStartedAt();
-        SettingsService.Prometheus p = settings.prometheus();
-        if (start == null || !p.configured()) {
+        if (start == null) {
             return List.of();
         }
         java.util.Set<String> existingNames = new java.util.HashSet<>();
@@ -204,6 +220,10 @@ public class CustomChartService {
             }
             Map<String, List<RunSeriesService.Pt>> series = new LinkedHashMap<>();
             try {
+                SettingsService.Prometheus p = source(cc.sourceId());
+                if (!p.queryable()) {
+                    continue;
+                }
                 List<PrometheusClient.Series> raw = prom.rangeSeries(p, expand(cc.promql(), run.getId(), window, effectiveVars), queryStart, end, step);
                 for (PrometheusClient.Series sr : raw) {
                     String label = seriesName("", sr.labels(), sr.labelText(), raw.size());
@@ -299,9 +319,8 @@ public class CustomChartService {
         long total = Math.max(1, end.getEpochSecond() - start.getEpochSecond());
         int step = (int) Math.max(push, (long) Math.ceil(total / (double) MAX_POINTS));
 
-        SettingsService.Prometheus p = settings.prometheus();
         List<QueryDiag> diags = new ArrayList<>();
-        if (!p.configured()) {
+        if (queries.stream().noneMatch(q -> source(q.sourceId()).queryable())) {
             for (int i = 0; i < queries.size(); i++) {
                 ChartTemplateStore.Query q = queries.get(i);
                 String raw = q.promql() == null ? "" : q.promql().strip();
@@ -309,7 +328,7 @@ public class CustomChartService {
                 diags.add(new QueryDiag(i, raw, exp, q.legend() == null ? "" : q.legend().strip(), 0, List.of(), null));
             }
             return new PreviewResult(false, renderedTitle, null, windowLabel, 0, elapsedMs(tStartNs),
-                    "Prometheus не настроен — укажите URL запросов в разделе «Настройки».", diags);
+                    "Prometheus не настроен — укажите URL запросов в разделе «Настройки» или выберите другой источник.", diags);
         }
 
         Map<String, List<RunSeriesService.Pt>> series = new LinkedHashMap<>();
@@ -324,7 +343,7 @@ public class CustomChartService {
             }
             String expanded = expand(raw, effectiveRunId, window, vars);
             try {
-                List<PrometheusClient.Series> rawSeries = prom.rangeSeries(p, expanded, start, end, step);
+                List<PrometheusClient.Series> rawSeries = prom.rangeSeries(source(q.sourceId()), expanded, start, end, step);
                 TreeSet<String> labelKeys = new TreeSet<>();
                 for (PrometheusClient.Series sr : rawSeries) {
                     labelKeys.addAll(sr.labels().keySet());
