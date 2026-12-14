@@ -397,11 +397,13 @@ public class AdminApiController {
         Long gid = gidRaw instanceof Number n ? n.longValue() : (gidRaw != null ? Long.parseLong(String.valueOf(gidRaw)) : null);
         if (gid == null) throw new IllegalArgumentException("Выберите генератор для диагностики");
         if (Boolean.TRUE.equals(body.get("async"))) {
-            boolean started = diagnostics.start(gid);
-            if (!started) {
-                throw new IllegalStateException("Диагностика уже выполняется");
+            boolean restart = Boolean.TRUE.equals(body.get("restart"));
+            boolean wasRunning = diagnostics.isRunning();
+            if (!diagnostics.start(gid, restart)) {
+                // повторное нажатие во время прогона - не ошибка: сообщаем, что проверка уже идёт
+                return Map.of("ok", true, "started", false, "running", true, "message", "Проверка уже выполняется");
             }
-            return Map.of("ok", true, "started", true, "running", true);
+            return Map.of("ok", true, "started", true, "running", true, "restarted", restart && wasRunning);
         }
         var res = diagnostics.runSync(gid);
         return Map.of("ok", res.ok(), "result", res);

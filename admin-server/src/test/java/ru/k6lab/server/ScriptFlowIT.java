@@ -733,6 +733,13 @@ class ScriptFlowIT extends AbstractIT {
         mvc.perform(get("/scripts/" + id + "/load")).andExpect(content().string(containsString("BASE_URL")));
         mvc.perform(get("/scripts/" + id + "/load.json")).andExpect(status().isOk())
                 .andExpect(content().string(containsString("\"ratePerSec\" : 7.0")));
+        // кнопка «Базовая нагрузка (.json)» студии нагрузки: файл отдаётся вложением и по пути /load/load.json
+        mvc.perform(get("/scripts/" + id + "/load/load.json")).andExpect(status().isOk())
+                .andExpect(org.springframework.test.web.servlet.result.MockMvcResultMatchers.header()
+                        .string("Content-Disposition", containsString("attachment")))
+                .andExpect(content().string(containsString("\"ratePerSec\" : 7.0")));
+        mvc.perform(get("/scripts/" + id + "/load/config.json"))
+                .andExpect(r -> assertThat(r.getResponse().getStatus()).isIn(200, 422));
         // ошибки - понятное сообщение, текст пользователя сохраняется
         mvc.perform(post("/scripts/" + id + "/load/json").with(csrf()).param("json", "{\"nope\":1}"))
                 .andExpect(status().isOk()).andExpect(content().string(containsString("Некорректный конфиг")));

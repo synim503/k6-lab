@@ -3169,7 +3169,8 @@ export function LoadStudioPage() {
                 )}
                 {plan?.configJson && (
                   <a
-                    href={`/scripts/${script.id}/load/config.json${
+                    download
+                    href={`/scripts/${script.id}/config.json${
                       loadedProfileId ? `?profile=${loadedProfileId}` : ''
                     }`}
                   >
@@ -3894,12 +3895,13 @@ export function LoadStudioPage() {
           <div className="flex flex-wrap items-center justify-between gap-2 rounded-lg bg-slate-50 border border-slate-200 p-2.5">
             <span>Скачать все сохранённые профили этого скрипта в JSON:</span>
             <div className="flex items-center gap-1.5">
-              <a href={`/scripts/${script.id}/load/load.json`}>
+              <a href={`/scripts/${script.id}/load.json`} download>
                 <Button type="button" variant="outline" size="xs">
+                  <Download className="h-3.5 w-3.5" />
                   Базовая нагрузка (.json)
                 </Button>
               </a>
-              <a href={`/scripts/${script.id}/load/profiles.json`}>
+              <a href={`/scripts/${script.id}/load/profiles.json`} download>
                 <Button type="button" variant="outline" size="xs">
                   <Download className="h-3.5 w-3.5" />
                   Все профили (.json)

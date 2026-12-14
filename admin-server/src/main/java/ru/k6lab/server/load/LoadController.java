@@ -412,7 +412,7 @@ public class LoadController {
         }
     }
 
-    @GetMapping(value = "/load.json", produces = MediaType.APPLICATION_JSON_VALUE)
+    @GetMapping(value = {"/load.json", "/load/load.json"}, produces = MediaType.APPLICATION_JSON_VALUE)
     public ResponseEntity<String> loadJson(@PathVariable Long id) {
         return ResponseEntity.ok()
                 .header(HttpHeaders.CONTENT_DISPOSITION, ContentDisposition.attachment().filename("load-" + id + ".json").build().toString())
@@ -482,7 +482,7 @@ public class LoadController {
         }
     }
 
-    @GetMapping(value = "/config.json", produces = MediaType.APPLICATION_JSON_VALUE)
+    @GetMapping(value = {"/config.json", "/load/config.json"}, produces = MediaType.APPLICATION_JSON_VALUE)
     public ResponseEntity<String> configJson(@PathVariable Long id, @RequestParam(required = false) Long profile) {
         RunPlan plan = planFor(id, scripts.get(id).getGeneratorCount(), profile);
         if (plan.configJson() == null) {

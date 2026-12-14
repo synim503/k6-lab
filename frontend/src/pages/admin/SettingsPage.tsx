@@ -28,6 +28,12 @@ import {
 } from '@/components/ui/primitives';
 import { PromSourcesCard } from '@/components/admin/PromSourcesCard';
 
+interface DiagStep {
+  name: string;
+  ok: boolean;
+  detail?: string;
+}
+
 interface SettingsResponse {
   prometheus: {
     rwUrl: string;
@@ -44,10 +50,13 @@ interface SettingsResponse {
     passed: boolean;
     last?: {
       ok: boolean;
+      at?: string;
+      generator?: string;
       summary?: string;
-      steps?: { name: string; ok: boolean; detail?: string }[];
+      steps?: DiagStep[];
     } | null;
-    progress?: string;
+    /** Шаги идущего прогона (сервер отдаёт массив шагов, а не строку). */
+    progress?: DiagStep[] | null;
   };
   connectedGenerators: { id: number; name: string }[];
   chartStyle: {
@@ -195,13 +204,30 @@ export function SettingsPage() {
   });
 
   const diagMut = useMutation({
-    mutationFn: () =>
-      apiFetch<{ ok: boolean; started?: boolean }>('/api/v1/settings/diagnostics', {
+    mutationFn: (restart: boolean) =>
+      apiFetch<{ ok: boolean; started?: boolean; restarted?: boolean; message?: string }>('/api/v1/settings/diagnostics', {
         method: 'POST',
-        body: { generatorId: Number(diagGenId), async: true },
+        body: { generatorId: Number(diagGenId), async: true, restart },
       }),
-    onSuccess: () => {
-      toast.info('Диагностика запущена — шаги обновляются в реальном времени');
+    // Сразу показываем, что проверка (пере)запущена: старый результат скрывается, появляется живой прогресс
+    onMutate: (restart: boolean) => {
+      qc.setQueryData<SettingsResponse>(['settings'], (old) =>
+        old
+          ? {
+              ...old,
+              diagnostics: {
+                ...old.diagnostics,
+                running: true,
+                progress: [{ name: 'Старт', ok: true, detail: restart ? 'Перезапуск проверки…' : 'Запуск проверки…' }],
+              },
+            }
+          : old
+      );
+    },
+    onSuccess: (r, restart) => {
+      if (r.started === false) toast.info(r.message || 'Проверка уже выполняется');
+      else if (r.restarted || restart) toast.info('Проверка перезапущена — предыдущая прервана');
+      else toast.info('Диагностика запущена — шаги обновляются в реальном времени');
       qc.invalidateQueries({ queryKey: ['settings'] });
     },
     onError: (e: Error) => {
@@ -485,27 +511,63 @@ export function SettingsPage() {
                   </option>
                 ))}
               </Select>
-              <Button
-                className="w-full"
-                size="sm"
-                variant="secondary"
-                disabled={!diagGenId || diagRunning}
-                loading={diagMut.isPending || diagRunning}
-                onClick={() => diagMut.mutate()}
-              >
-                <Activity className="h-3.5 w-3.5" />
-                {diagRunning ? 'Проверка выполняется…' : 'Запустить проверку'}
-              </Button>
+              <div className="flex gap-2">
+                <Button
+                  className="flex-1"
+                  size="sm"
+                  variant="secondary"
+                  disabled={!diagGenId || diagRunning || diagMut.isPending}
+                  loading={diagMut.isPending || diagRunning}
+                  onClick={() => diagMut.mutate(false)}
+                >
+                  <Activity className="h-3.5 w-3.5" />
+                  {diagRunning ? 'Проверка выполняется…' : data?.diagnostics.last ? 'Проверить ещё раз' : 'Запустить проверку'}
+                </Button>
+                {diagRunning && (
+                  <Button
+                    size="sm"
+                    variant="outline"
+                    disabled={!diagGenId || diagMut.isPending}
+                    title="Прервать текущую проверку и начать заново"
+                    onClick={() => diagMut.mutate(true)}
+                  >
+                    <RotateCcw className="h-3.5 w-3.5" />
+                    Перезапустить
+                  </Button>
+                )}
+              </div>
 
-              {diagRunning && data?.diagnostics?.progress && (
-                <div className="rounded-lg border border-indigo-200 bg-indigo-50 px-3 py-2 text-xs text-indigo-800 animate-pulse">
-                  {data.diagnostics.progress}
+              {diagRunning && (
+                <div className="rounded-lg border border-indigo-200 bg-indigo-50 p-3 space-y-1.5 text-xs text-indigo-900">
+                  <div className="flex items-center gap-2 font-medium">
+                    <span className="h-2 w-2 rounded-full bg-indigo-500 animate-pulse" />
+                    Идёт проверка (обычно 30–60 с)
+                  </div>
+                  {(Array.isArray(data?.diagnostics?.progress) ? data!.diagnostics.progress! : []).map((s, idx) => (
+                    <div key={idx} className="flex items-start gap-2">
+                      {s.ok ? (
+                        <CheckCircle2 className="h-3.5 w-3.5 text-emerald-600 shrink-0 mt-0.5" />
+                      ) : (
+                        <XCircle className="h-3.5 w-3.5 text-rose-600 shrink-0 mt-0.5" />
+                      )}
+                      <div>
+                        <div className="font-medium">{s.name}</div>
+                        {s.detail && <div className="text-indigo-700/80 break-words">{s.detail}</div>}
+                      </div>
+                    </div>
+                  ))}
                 </div>
               )}
 
-              {data?.diagnostics.last && (
+              {!diagRunning && data?.diagnostics.last && (
                 <div className="rounded-lg border border-slate-200 bg-slate-50 p-3 space-y-2 text-xs">
                   <div className="font-medium text-slate-800">{data.diagnostics.last.summary}</div>
+                  {data.diagnostics.last.at && (
+                    <div className="text-slate-500">
+                      Проверено {new Date(data.diagnostics.last.at).toLocaleString('ru-RU')}
+                      {data.diagnostics.last.generator ? `, генератор ${data.diagnostics.last.generator}` : ''}
+                    </div>
+                  )}
                   {data.diagnostics.last.steps?.map((s, idx) => (
                     <div key={idx} className="flex items-start gap-2">
                       {s.ok ? (

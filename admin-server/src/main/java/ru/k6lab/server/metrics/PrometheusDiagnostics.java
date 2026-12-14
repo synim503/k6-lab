@@ -75,13 +75,18 @@ public class PrometheusDiagnostics implements AgentEventListener {
     private int httpPort;
     private final Map<String, Pending> byRunId = new ConcurrentHashMap<>();
     private final Map<String, Pending> byToken = new ConcurrentHashMap<>();
-    private final ExecutorService worker = Executors.newSingleThreadExecutor(r -> {
+    // пул, а не один поток: при перезапуске прерванный прогон может ещё дорабатывать, новый не должен ждать его в очереди
+    private final ExecutorService worker = Executors.newCachedThreadPool(r -> {
         Thread t = new Thread(r, "prom-diagnostics");
         t.setDaemon(true);
         return t;
     });
     private final AtomicBoolean running = new AtomicBoolean();
     private volatile List<Step> progress = List.of();
+    /** Номер актуального прогона: результаты и шаги прерванных (перезапущенных) прогонов отбрасываются. */
+    private final java.util.concurrent.atomic.AtomicLong generation = new java.util.concurrent.atomic.AtomicLong();
+    private final ThreadLocal<Long> runGeneration = new ThreadLocal<>();
+    private volatile java.util.concurrent.Future<?> current;
 
     public PrometheusDiagnostics(SettingsService settings, PrometheusClient prom, MetricNamesService names,
                                  AgentSessionRegistry registry, AppProperties props, GeneratorRepository generators) {
@@ -135,23 +140,61 @@ public class PrometheusDiagnostics implements AgentEventListener {
 
     /** Запуск в фоне; один прогон одновременно. Возвращает false, если прогон уже идёт. */
     public boolean start(long generatorId) {
-        if (!running.compareAndSet(false, true)) {
+        return start(generatorId, false);
+    }
+
+    /**
+     * Запуск в фоне. restart = true прерывает идущий прогон (smoke-тест на генераторе отменяется) и сразу начинает новый;
+     * без restart при идущем прогоне возвращает false.
+     */
+    public synchronized boolean start(long generatorId, boolean restart) {
+        boolean wasRunning = running.get();
+        if (wasRunning && !restart) {
             return false;
         }
-        progress = List.of(new Step("Старт", true, "Диагностика запущена"));
-        worker.submit(() -> {
+        java.util.concurrent.Future<?> prev = current;
+        if (prev != null) {
+            prev.cancel(true);
+        }
+        long gen = generation.incrementAndGet();
+        running.set(true);
+        progress = List.of(new Step("Старт", true,
+                wasRunning ? "Диагностика перезапущена: предыдущая проверка прервана" : "Диагностика запущена"));
+        current = worker.submit(() -> {
+            runGeneration.set(gen);
             try {
+                if (wasRunning) {
+                    // даём генератору остановить k6 прерванного прогона (тот же порт диагностики)
+                    Thread.sleep(1500);
+                }
                 Result r = run(generatorId);
-                save(r);
+                if (generation.get() == gen) {
+                    save(r);
+                }
+            } catch (InterruptedException e) {
+                Thread.currentThread().interrupt();
             } catch (Throwable t) {
-                log.error("Диагностика Prometheus завершилась ошибкой", t);
-                save(new Result(false, Instant.now(), fingerprint(), "", List.of(new Step("Внутренняя ошибка", false, String.valueOf(t.getMessage()))),
-                        "Внутренняя ошибка диагностики: " + t.getMessage()));
+                if (generation.get() == gen) {
+                    log.error("Диагностика Prometheus завершилась ошибкой", t);
+                    save(new Result(false, Instant.now(), fingerprint(), "", List.of(new Step("Внутренняя ошибка", false, String.valueOf(t.getMessage()))),
+                            "Внутренняя ошибка диагностики: " + t.getMessage()));
+                }
             } finally {
-                running.set(false);
+                runGeneration.remove();
+                synchronized (PrometheusDiagnostics.this) {
+                    if (generation.get() == gen) {
+                        running.set(false);
+                    }
+                }
             }
         });
         return true;
+    }
+
+    /** Шаги и результат пишет только актуальный прогон (прерванный перезапуском молча завершается). */
+    private boolean isCurrentRun() {
+        Long g = runGeneration.get();
+        return g == null || g == generation.get();
     }
 
     /** Синхронный прогон (для тестов). */
@@ -263,6 +306,12 @@ public class PrometheusDiagnostics implements AgentEventListener {
                 promParams, 6665, ConfigInput.SYSTEM_TAGS, "script.js", 50));
         try {
             pend.prepared.get(45, TimeUnit.SECONDS);
+        } catch (InterruptedException e) {
+            try {
+                session.send(new Messages.CancelPrepare(UUID.randomUUID().toString(), runId));
+            } catch (RuntimeException ignored) {
+            }
+            throw e;
         } catch (java.util.concurrent.TimeoutException e) {
             try {
                 session.send(new Messages.CancelPrepare(UUID.randomUUID().toString(), runId));
@@ -284,6 +333,12 @@ public class PrometheusDiagnostics implements AgentEventListener {
                 return;
             }
             step(steps, "Smoke-тест k6", true, DURATION_SEC + " с, " + RATE + " запросов/с на " + target);
+        } catch (InterruptedException e) {
+            try {
+                session.send(new Messages.Abort(UUID.randomUUID().toString(), runId));
+            } catch (RuntimeException ignored) {
+            }
+            throw e;
         } catch (java.util.concurrent.TimeoutException e) {
             session.send(new Messages.Abort(UUID.randomUUID().toString(), runId));
             step(steps, "Smoke-тест k6", false, "k6 не завершился вовремя" + tail(pend));
@@ -396,7 +451,9 @@ public class PrometheusDiagnostics implements AgentEventListener {
 
     private void step(List<Step> steps, String name, boolean ok, String detail) {
         steps.add(new Step(name, ok, detail));
-        progress = List.copyOf(steps);
+        if (isCurrentRun()) {
+            progress = List.copyOf(steps);
+        }
     }
 
     private Result fail(List<Step> steps, String fp, String gen, String name, String detail) {
