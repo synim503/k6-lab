@@ -25,6 +25,12 @@ if [ -f "$DIR/config/env.conf" ]; then
 fi
 
 HTTP_PORT="${K6LAB_HTTP_PORT:-8080}"
+HTTPS_PORT="${K6LAB_HTTPS_PORT:-8443}"
+HTTPS_ENABLED="${K6LAB_HTTPS_ENABLED:-true}"
+PORT_SUMMARY="http $HTTP_PORT"
+if [ "$HTTPS_ENABLED" != "false" ] && [ "$HTTPS_ENABLED" != "0" ]; then
+  PORT_SUMMARY="http $HTTP_PORT, https $HTTPS_PORT"
+fi
 JAVA_OPTS_EFF="-Djava.awt.headless=true ${JAVA_OPTS:--Xmx1g}"
 FONT_PROP=""
 if [ -d "$DIR/fonts" ]; then
@@ -460,16 +466,16 @@ do_cmd() {
       ;;
     status)
       if has_system_unit && systemctl is-active --quiet "$SERVICE_NAME"; then
-        echo "running (systemd: $SERVICE_NAME, port $HTTP_PORT, dir $DIR)"
+        echo "running (systemd: $SERVICE_NAME, $PORT_SUMMARY, dir $DIR)"
         return 0
       fi
       if has_user_unit && user_systemctl is-active --quiet "$SERVICE_NAME"; then
-        echo "running (systemd --user: $SERVICE_NAME, port $HTTP_PORT, dir $DIR)"
+        echo "running (systemd --user: $SERVICE_NAME, $PORT_SUMMARY, dir $DIR)"
         return 0
       fi
       if is_app_running; then
         _p="$(cat "$PIDFILE" 2>/dev/null || true)"
-        echo "running (pid $_p, port $HTTP_PORT, dir $DIR)"
+        echo "running (pid $_p, $PORT_SUMMARY, dir $DIR)"
         return 0
       fi
       echo "stopped"

@@ -57,6 +57,12 @@ k6lab:
   storage-dir: ${K6LAB_STORAGE_DIR:./data/storage}
   # порт, на котором слушают агенты (отдельный коннектор Tomcat)
   agent-port: ${K6LAB_AGENT_PORT:47331}
+  # встроенный HTTPS-коннектор с автогенерацией локального Root CA и серверного SAN-сертификата на самом сервере
+  https:
+    enabled: ${K6LAB_HTTPS_ENABLED:true}
+    port: ${K6LAB_HTTPS_PORT:8443}
+    dir: ${K6LAB_TLS_DIR:./config/tls}
+    extra-sans: ${K6LAB_TLS_SANS:}
   admin-password: ${K6LAB_ADMIN_PASSWORD:}
   # путь к k6 на сервере админки для k6 inspect (иначе: дистрибутив по умолчанию для архитектуры сервера, затем PATH)
   k6-path: ${K6LAB_K6_PATH:}

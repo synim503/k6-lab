@@ -69,7 +69,12 @@ const MORE_NAV: NavEntry[] = [
 ];
 
 export function AppLayout() {
-  const { username, role, isAdmin, isViewer, canEdit, buildLabel, logout } = useAuth();
+  const { username, role, isAdmin, isViewer, canEdit, buildLabel, httpsActive, httpsPort, logout } = useAuth();
+  const isPlainHttp = typeof window !== 'undefined' && window.location.protocol === 'http:';
+  const httpsJumpUrl =
+    isPlainHttp && httpsActive && httpsPort && typeof window !== 'undefined'
+      ? `https://${window.location.hostname}${httpsPort === 443 ? '' : ':' + httpsPort}${window.location.pathname}${window.location.search}`
+      : null;
   const { mode: themeMode, setMode: setThemeMode } = useTheme();
   const navigate = useNavigate();
   const location = useLocation();
@@ -258,6 +263,17 @@ export function AppLayout() {
               <span className="hidden xl:inline">Перейти…</span>
               <kbd className="rounded bg-slate-700 px-1.5 py-0.5 text-[10px] font-mono text-slate-200">Ctrl+K</kbd>
             </button>
+
+            {httpsJumpUrl && (
+              <a
+                href={httpsJumpUrl}
+                className="hidden sm:inline-flex items-center gap-1.5 rounded-lg border border-emerald-500/40 bg-emerald-500/15 px-2.5 py-1 text-xs font-medium text-emerald-300 hover:bg-emerald-500/25 hover:text-emerald-200 transition-colors"
+                title="Переключиться на защищённый встроенный HTTPS-адрес сервера"
+              >
+                <Lock className="h-3 w-3" />
+                <span>HTTPS :{httpsPort}</span>
+              </a>
+            )}
 
             {/* Переключатель темы оформления (Светлая / Тёмная / Системная) */}
             <div

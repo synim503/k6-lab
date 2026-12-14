@@ -1,4 +1,5 @@
 import React, { useEffect, useMemo, useRef, useState } from 'react';
+import { useSearchParams } from 'react-router-dom';
 import { useMutation, useQuery, useQueryClient } from '@tanstack/react-query';
 import { toast } from 'sonner';
 import {
@@ -27,6 +28,7 @@ import {
   Textarea,
 } from '@/components/ui/primitives';
 import { PromSourcesCard } from '@/components/admin/PromSourcesCard';
+import { HttpsTlsCard } from '@/components/admin/HttpsTlsCard';
 
 interface DiagStep {
   name: string;
@@ -88,7 +90,11 @@ interface SettingsResponse {
 
 export function SettingsPage() {
   const qc = useQueryClient();
-  const [tab, setTab] = useState<'prom' | 'charts' | 'limits' | 'names'>('prom');
+  const [searchParams, setSearchParams] = useSearchParams();
+  const initialTab = (searchParams.get('tab') as 'prom' | 'https' | 'charts' | 'limits' | 'names') || 'prom';
+  const [tab, setTab] = useState<'prom' | 'https' | 'charts' | 'limits' | 'names'>(
+    ['prom', 'https', 'charts', 'limits', 'names'].includes(initialTab) ? initialTab : 'prom'
+  );
   const hydratedRef = useRef(false);
 
   // Prometheus state
@@ -372,6 +378,7 @@ export function SettingsPage() {
         {(
           [
             ['prom', 'Prometheus и диагностика'],
+            ['https', 'HTTPS и сертификаты'],
             ['charts', 'Графики отчёта'],
             ['limits', 'Метрики и хранение'],
             ['names', 'Словарь имён метрик'],
@@ -380,7 +387,10 @@ export function SettingsPage() {
           <button
             key={tabId}
             type="button"
-            onClick={() => setTab(tabId)}
+            onClick={() => {
+              setTab(tabId);
+              setSearchParams(tabId === 'prom' ? {} : { tab: tabId }, { replace: true });
+            }}
             className={`px-3.5 py-1.5 rounded-lg text-xs font-medium transition-colors cursor-pointer ${
               tab === tabId
                 ? 'bg-indigo-600 text-white'
@@ -391,6 +401,8 @@ export function SettingsPage() {
           </button>
         ))}
       </div>
+
+      {tab === 'https' && <HttpsTlsCard />}
 
       {tab === 'prom' && (
         <div className="grid grid-cols-1 lg:grid-cols-3 gap-5">

@@ -10,6 +10,9 @@ IN_PLACE=0
 NO_START=0
 NO_WAIT=0
 HTTP_PORT=""
+HTTPS_PORT=""
+HTTPS_ENABLED=""
+TLS_SANS=""
 AGENT_PORT=""
 SETUP_HOST=""
 STORAGE_DIR=""
@@ -26,6 +29,9 @@ usage() {
   --in-place           Установить прямо в текущем распакованном каталоге без копирования
   --user               Пользовательский режим без системного systemd
   --port ПОРТ          HTTP-порт веб-интерфейса (по умолчанию 8080)
+  --https-port ПОРТ    HTTPS-порт с автогенерацией сертификатов на сервере (по умолчанию 8443)
+  --no-https           Отключить встроенный HTTPS-коннектор
+  --tls-sans СПИСОК    Дополнительные DNS/IP в SAN сертификата через запятую
   --agent-port ПОРТ    Порт подключения генераторов (по умолчанию 47331)
   --setup-host ХОСТ    Хост мастера первичной настройки БД (например 0.0.0.0 для доступа по сети)
   --storage-dir ПУТЬ   Внешний каталог хранения скриптов и артефактов (K6LAB_STORAGE_DIR)
@@ -42,6 +48,9 @@ while [ $# -gt 0 ]; do
     --in-place) IN_PLACE=1; shift ;;
     --user) FORCE_USER=1; shift ;;
     --port) HTTP_PORT="$2"; shift 2 ;;
+    --https-port) HTTPS_PORT="$2"; HTTPS_ENABLED="true"; shift 2 ;;
+    --no-https) HTTPS_ENABLED="false"; shift ;;
+    --tls-sans) TLS_SANS="$2"; shift 2 ;;
     --agent-port) AGENT_PORT="$2"; shift 2 ;;
     --setup-host) SETUP_HOST="$2"; shift 2 ;;
     --storage-dir) STORAGE_DIR="$2"; shift 2 ;;
@@ -175,6 +184,9 @@ set_env_var() {
 }
 
 set_env_var "K6LAB_HTTP_PORT" "$HTTP_PORT"
+set_env_var "K6LAB_HTTPS_PORT" "$HTTPS_PORT"
+set_env_var "K6LAB_HTTPS_ENABLED" "$HTTPS_ENABLED"
+set_env_var "K6LAB_TLS_SANS" "$TLS_SANS"
 set_env_var "K6LAB_AGENT_PORT" "$AGENT_PORT"
 set_env_var "K6LAB_SETUP_HOST" "$SETUP_HOST"
 set_env_var "K6LAB_STORAGE_DIR" "$STORAGE_DIR"
@@ -188,6 +200,8 @@ if [ -f "$ENV_FILE" ]; then
 fi
 
 EFF_PORT="${K6LAB_HTTP_PORT:-8080}"
+EFF_HTTPS_PORT="${K6LAB_HTTPS_PORT:-8443}"
+EFF_HTTPS_ENABLED="${K6LAB_HTTPS_ENABLED:-true}"
 EFF_AGENT_PORT="${K6LAB_AGENT_PORT:-47331}"
 
 SVC_ARGS=""
@@ -240,7 +254,11 @@ echo
 echo "====================================================================="
 echo " k6-lab установлен: $TARGET_ABS"
 echo " Статус процесса:   $("$TARGET_ABS/ctl.sh" status || true)"
-echo " Веб-интерфейс:     http://127.0.0.1:$EFF_PORT  (порт агентов: $EFF_AGENT_PORT)"
+if [ "$EFF_HTTPS_ENABLED" != "false" ] && [ "$EFF_HTTPS_ENABLED" != "0" ]; then
+  echo " HTTPS интерфейс:   https://127.0.0.1:$EFF_HTTPS_PORT  (MCP: https://<хост>:$EFF_HTTPS_PORT/mcp)"
+  echo " Сертификат RootCA: $TARGET_ABS/config/tls/k6-lab-root-ca.crt"
+fi
+echo " HTTP интерфейс:    http://127.0.0.1:$EFF_PORT  (порт агентов: $EFF_AGENT_PORT)"
 if [ ! -f "$TARGET_ABS/config/k6lab.properties" ] && [ -z "${K6LAB_DB_URL:-}" ]; then
   echo " Первичная настройка PostgreSQL:"
   if [ "${K6LAB_SETUP_HOST:-127.0.0.1}" = "127.0.0.1" ]; then

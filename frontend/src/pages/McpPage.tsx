@@ -1,4 +1,5 @@
 import React, { useEffect, useMemo, useState } from 'react';
+import { Link } from 'react-router-dom';
 import { useMutation, useQuery, useQueryClient } from '@tanstack/react-query';
 import { toast } from 'sonner';
 import { apiFetch } from '@/lib/api';
@@ -9,13 +10,16 @@ import {
   Bot,
   Check,
   Copy,
+  Download,
   Eye,
   KeyRound,
   Lock,
   Play,
   Plus,
   Search,
+  Settings,
   ShieldAlert,
+  ShieldCheck,
   Sparkles,
   Terminal,
   Trash2,
@@ -60,6 +64,15 @@ interface McpInfoResponse {
   protocolVersion: string;
   streamableHttpUrl: string;
   sseUrl: string;
+  httpsEnabled?: boolean;
+  httpsActive?: boolean;
+  httpsPort?: number;
+  httpsStreamableUrl?: string;
+  httpsSseUrl?: string;
+  httpsAppUrl?: string;
+  rootCaDownloadUrl?: string;
+  tlsDnsSans?: string[];
+  tlsIpSans?: string[];
   username: string;
   userRole: 'VIEWER' | 'USER' | 'ADMIN';
   allowedTokenRoles: ('VIEWER' | 'USER' | 'ADMIN')[];
@@ -113,6 +126,7 @@ export function McpPage() {
   const [expiresDays, setExpiresDays] = useState<string>('90');
   const [freshRawToken, setFreshRawToken] = useState<string | null>(null);
   const [copiedKey, setCopiedKey] = useState<string | null>(null);
+  const [preferHttps, setPreferHttps] = useState<boolean>(true);
 
   const [clientTab, setClientTab] = useState<'antigravity' | 'cursor' | 'claude' | 'sse' | 'curl'>('antigravity');
   const [toolCategory, setToolCategory] = useState<string>('all');
@@ -152,12 +166,35 @@ export function McpPage() {
   }, [selectedTool?.name]);
 
   const copyText = async (key: string, text: string, msg = 'Скопировано в буфер обмена') => {
-    try {
-      await navigator.clipboard.writeText(text);
+    let copied = false;
+    if (navigator.clipboard && window.isSecureContext) {
+      try {
+        await navigator.clipboard.writeText(text);
+        copied = true;
+      } catch {
+        copied = false;
+      }
+    }
+    if (!copied) {
+      try {
+        const ta = document.createElement('textarea');
+        ta.value = text;
+        ta.style.position = 'fixed';
+        ta.style.left = '-9999px';
+        document.body.appendChild(ta);
+        ta.focus();
+        ta.select();
+        copied = document.execCommand('copy');
+        document.body.removeChild(ta);
+      } catch {
+        copied = false;
+      }
+    }
+    if (copied) {
       setCopiedKey(key);
       toast.success(msg);
       setTimeout(() => setCopiedKey((prev) => (prev === key ? null : prev)), 2000);
-    } catch {
+    } else {
       toast.error('Не удалось скопировать текст');
     }
   };
@@ -258,8 +295,15 @@ export function McpPage() {
     return <Spinner label="Загрузка параметров встроенного MCP-сервера…" />;
   }
 
-  const httpUrl = data.streamableHttpUrl || `${window.location.origin}/mcp`;
-  const sseUrl = data.sseUrl || `${window.location.origin}/mcp/sse`;
+  const hasHttpsEndpoint = !!data.httpsActive && !!data.httpsStreamableUrl;
+  const useHttps = hasHttpsEndpoint && preferHttps;
+  const httpUrl = useHttps
+    ? data.httpsStreamableUrl!
+    : data.streamableHttpUrl || `${window.location.origin}/mcp`;
+  const sseUrl = useHttps
+    ? data.httpsSseUrl || data.httpsStreamableUrl!.replace(/\/mcp$/, '/mcp/sse')
+    : data.sseUrl || `${window.location.origin}/mcp/sse`;
+  const curlTlsFlag = useHttps ? '--cacert k6-lab-root-ca.crt ' : '';
   const tokenPlaceholder = freshRawToken || 'k6lab_<ВАШ_API_ТОКЕН>';
   const availableCount = data.tools.filter((t) => t.available).length;
 
@@ -326,8 +370,10 @@ export function McpPage() {
     },
     curl: {
       title: 'Быстрая проверка из терминала (cURL)',
-      hint: 'Прямой JSON-RPC 2.0 запрос списка доступных инструментов или сводки стенда.',
-      code: `curl -sS -X POST "${httpUrl}" \\\n  -H "Authorization: Bearer ${tokenPlaceholder}" \\\n  -H "Content-Type: application/json" \\\n  -d '{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"k6lab_overview","arguments":{}}}'`,
+      hint: useHttps
+        ? 'Скачайте k6-lab-root-ca.crt (или используйте -k для пропуска проверки самоподписанного CA).'
+        : 'Прямой JSON-RPC 2.0 запрос списка доступных инструментов или сводки стенда.',
+      code: `curl -sS ${curlTlsFlag}-X POST "${httpUrl}" \\\n  -H "Authorization: Bearer ${tokenPlaceholder}" \\\n  -H "Content-Type: application/json" \\\n  -d '{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"k6lab_overview","arguments":{}}}'`,
     },
   };
 
@@ -346,6 +392,12 @@ export function McpPage() {
               <h1 className="text-xl font-bold text-slate-900 dark:text-slate-100">Встроенный MCP-сервер и API-токены</h1>
               <Badge variant="success">Встроен в k6-lab</Badge>
               <Badge variant="info">MCP {data.protocolVersion}</Badge>
+              {hasHttpsEndpoint && (
+                <Badge variant="success">
+                  <ShieldCheck className="h-3 w-3" />
+                  HTTPS :{data.httpsPort}
+                </Badge>
+              )}
             </div>
             <p className="text-xs text-slate-500 dark:text-slate-400 mt-0.5">
               Прямое подключение ИИ-агентов и IDE к скриптам, песочнице k6, запускам, SLA ступеней, PromQL-источникам и отчётам без внешних прокси.
@@ -354,6 +406,54 @@ export function McpPage() {
         </div>
 
         <div className="flex flex-wrap items-center gap-2 text-xs">
+          {hasHttpsEndpoint && (
+            <div className="inline-flex items-center rounded-lg border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-800 p-0.5">
+              <button
+                type="button"
+                onClick={() => setPreferHttps(true)}
+                className={`inline-flex items-center gap-1 rounded-md px-2.5 py-1 text-xs font-medium cursor-pointer transition-colors ${
+                  useHttps
+                    ? 'bg-emerald-600 text-white'
+                    : 'text-slate-600 dark:text-slate-300 hover:text-slate-900'
+                }`}
+              >
+                <Lock className="h-3 w-3" />
+                HTTPS (:{data.httpsPort})
+              </button>
+              <button
+                type="button"
+                onClick={() => setPreferHttps(false)}
+                className={`rounded-md px-2.5 py-1 text-xs font-medium cursor-pointer transition-colors ${
+                  !useHttps
+                    ? 'bg-indigo-600 text-white'
+                    : 'text-slate-600 dark:text-slate-300 hover:text-slate-900'
+                }`}
+              >
+                HTTP
+              </button>
+            </div>
+          )}
+          {data.rootCaDownloadUrl && (
+            <a
+              href={data.rootCaDownloadUrl}
+              download="k6-lab-root-ca.crt"
+              className="inline-flex items-center gap-1.5 rounded-lg border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-800 px-2.5 py-1.5 text-xs font-medium text-slate-700 dark:text-slate-200 hover:bg-slate-50 dark:hover:bg-slate-700"
+              title="Скачать автосгенерированный корневой сертификат CA сервера"
+            >
+              <Download className="h-3.5 w-3.5" />
+              Root CA (.crt)
+            </a>
+          )}
+          {isAdmin && (
+            <Link
+              to="/settings?tab=https"
+              className="inline-flex items-center gap-1.5 rounded-lg border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-800 px-2.5 py-1.5 text-xs font-medium text-slate-700 dark:text-slate-200 hover:bg-slate-50 dark:hover:bg-slate-700"
+              title="Управление SAN и перевыпуск сертификата сервера"
+            >
+              <Settings className="h-3.5 w-3.5" />
+              Сертификаты HTTPS
+            </Link>
+          )}
           <Badge variant={roleBadgeVariant(data.userRole)}>
             Ваша роль: {data.userRole} ({availableCount}/{data.tools.length} инстр.)
           </Badge>

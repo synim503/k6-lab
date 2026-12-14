@@ -23,7 +23,9 @@ public abstract class AbstractIT {
 
     protected static final String ADMIN_PASSWORD = "Admin#12345";
     protected static final int AGENT_PORT = freePort();
+    protected static final int HTTPS_PORT = freePort();
     private static final Path STORAGE = tempDir();
+    private static final Path TLS_DIR = tempDir();
 
     /** PostgreSQL 16: Testcontainers, а если Docker недоступен - встроенный (zonky), чтобы тесты шли и без Docker. */
     static final PostgreSQLContainer<?> POSTGRES;
@@ -65,6 +67,8 @@ public abstract class AbstractIT {
         r.add("k6lab.master-key", () -> Base64.getEncoder().encodeToString(new byte[]{
                 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20, 21, 22, 23, 24, 25, 26, 27, 28, 29, 30, 31, 32}));
         r.add("k6lab.agent-port", () -> AGENT_PORT);
+        r.add("k6lab.https.port", () -> HTTPS_PORT);
+        r.add("k6lab.https.dir", TLS_DIR::toString);
         r.add("k6lab.admin-password", () -> ADMIN_PASSWORD);
         r.add("k6lab.storage-dir", STORAGE::toString);
         r.add("k6lab.deploy.registration-timeout", () -> "90s");

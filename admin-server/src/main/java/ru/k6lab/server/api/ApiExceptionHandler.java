@@ -25,7 +25,7 @@ import java.util.NoSuchElementException;
 import java.util.stream.Collectors;
 
 /** Единый JSON-формат ошибок для REST API React SPA (/api/v1/**) и встроенного MCP-сервера (/mcp/**). */
-@RestControllerAdvice(basePackages = {"ru.k6lab.server.api", "ru.k6lab.server.mcp"})
+@RestControllerAdvice(basePackages = {"ru.k6lab.server.api", "ru.k6lab.server.mcp", "ru.k6lab.server.tls"})
 public class ApiExceptionHandler {
 
     private static final Logger log = LoggerFactory.getLogger(ApiExceptionHandler.class);

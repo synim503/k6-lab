@@ -2,10 +2,15 @@ import React, { useState } from 'react';
 import { useAuth } from '@/context/AuthContext';
 import { useTheme } from '@/context/ThemeContext';
 import { Button, Card, Input } from '@/components/ui/primitives';
-import { Monitor, Moon, Sun, Zap } from 'lucide-react';
+import { Download, Lock, Monitor, Moon, Sun, Zap } from 'lucide-react';
 
 export function LoginPage() {
-  const { login, buildLabel } = useAuth();
+  const { login, buildLabel, httpsActive, httpsPort } = useAuth();
+  const isHttp = typeof window !== 'undefined' && window.location.protocol === 'http:';
+  const httpsTargetUrl =
+    httpsActive && httpsPort && typeof window !== 'undefined'
+      ? `https://${window.location.hostname}${httpsPort === 443 ? '' : ':' + httpsPort}${window.location.pathname}${window.location.search}`
+      : null;
   const { mode: themeMode, setMode: setThemeMode } = useTheme();
   const [username, setUsername] = useState('');
   const [password, setPassword] = useState('');
@@ -96,6 +101,33 @@ export function LoginPage() {
             Войти
           </Button>
         </form>
+
+        {httpsActive && (
+          <div className="mt-4 pt-3 border-t border-slate-200 dark:border-slate-800 flex flex-wrap items-center justify-between gap-2 text-[11px] text-slate-500">
+            {isHttp && httpsTargetUrl ? (
+              <a
+                href={httpsTargetUrl}
+                className="inline-flex items-center gap-1 font-medium text-emerald-700 dark:text-emerald-400 hover:underline"
+              >
+                <Lock className="h-3 w-3" />
+                Открыть по HTTPS (:{httpsPort})
+              </a>
+            ) : (
+              <span className="inline-flex items-center gap-1 text-emerald-700 dark:text-emerald-400">
+                <Lock className="h-3 w-3" />
+                Защищённое соединение HTTPS
+              </span>
+            )}
+            <a
+              href="/api/v1/tls/root-ca.crt"
+              download="k6-lab-root-ca.crt"
+              className="inline-flex items-center gap-1 text-indigo-600 dark:text-indigo-400 hover:underline"
+            >
+              <Download className="h-3 w-3" />
+              Сертификат Root CA
+            </a>
+          </div>
+        )}
       </Card>
       {buildLabel && <div className="mt-4 text-xs text-slate-500">k6-lab · {buildLabel}</div>}
     </div>

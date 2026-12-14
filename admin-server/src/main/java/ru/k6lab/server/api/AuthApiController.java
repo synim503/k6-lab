@@ -29,10 +29,14 @@ public class AuthApiController {
 
     private final GlobalModel globalModel;
     private final ru.k6lab.server.user.UserService userService;
+    private final ru.k6lab.server.tls.TlsCertificateService tls;
 
-    public AuthApiController(GlobalModel globalModel, ru.k6lab.server.user.UserService userService) {
+    public AuthApiController(GlobalModel globalModel,
+                             ru.k6lab.server.user.UserService userService,
+                             ru.k6lab.server.tls.TlsCertificateService tls) {
         this.globalModel = globalModel;
         this.userService = userService;
+        this.tls = tls;
     }
 
     public record LoginRequest(String username, String password) {
@@ -63,6 +67,8 @@ public class AuthApiController {
         out.put("buildLabel", globalModel.buildLabel());
         out.put("csrfToken", tokenVal);
         out.put("csrfHeader", headerName);
+        out.put("httpsActive", tls.isHttpsActive());
+        out.put("httpsPort", tls.effectiveHttpsPort());
         return out;
     }
 

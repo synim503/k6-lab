@@ -31,11 +31,25 @@ public class AppProperties {
     /** Каталог с дистрибутивами портативной сборки (manifest.json + файлы); импортируются при старте. */
     private Path distDir = Path.of("dist");
     private Deploy deploy = new Deploy();
+    private Https https = new Https();
 
     @Getter
     @Setter
     public static class Deploy {
         private int maxParallel = 4;
         private Duration registrationTimeout = Duration.ofSeconds(60);
+    }
+
+    @Getter
+    @Setter
+    public static class Https {
+        /** Включить ли встроенный HTTPS-коннектор Tomcat с автогенерацией сертификатов на сервере. */
+        private boolean enabled = true;
+        /** HTTPS-порт веб-интерфейса, REST API и встроенного MCP-сервера (/mcp). */
+        private int port = 8443;
+        /** Каталог хранения автосгенерированного Root CA, серверного сертификата и PKCS#12 keystore. */
+        private Path dir = Path.of("config/tls");
+        /** Дополнительные DNS-имена и IP-адреса для Subject Alternative Name (через запятую). */
+        private String extraSans = "";
     }
 }

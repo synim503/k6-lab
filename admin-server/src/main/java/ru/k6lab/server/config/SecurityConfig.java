@@ -85,17 +85,19 @@ public class SecurityConfig {
                         .requestMatchers("/login", "/css/**", "/js/**", "/webjars/**", "/favicon.ico",
                                 "/app/**",
                                 "/api/v1/auth/me", "/api/v1/auth/login", "/api/v1/auth/logout",
+                                "/api/v1/tls/root-ca.crt",
                                 "/actuator/health", "/actuator/health/**").permitAll()
                         .requestMatchers(org.springframework.http.HttpMethod.POST, "/api/v1/auth/password", "/logout").authenticated()
                         .requestMatchers("/api/v1/mcp/**").authenticated()
                         .requestMatchers(org.springframework.http.HttpMethod.GET,
+                                "/api/v1/tls/status", "/api/v1/tls/server.crt",
                                 "/settings/report-charts/preview.png",
                                 "/api/v1/settings/report-charts").authenticated()
                         .requestMatchers("/distributions/**", "/ssh-credentials/**", "/users/**", "/settings/**",
                                 "/audit/**", "/schedule/guards/**",
                                 "/api/v1/distributions/**", "/api/v1/ssh-credentials/**", "/api/v1/users/**",
                                 "/api/v1/settings/**", "/api/v1/audit/**", "/api/v1/schedule/guards/**",
-                                "/api/v1/tuning/**").hasRole("ADMIN")
+                                "/api/v1/tuning/**", "/api/v1/tls/regenerate").hasRole("ADMIN")
                         .requestMatchers("/api/v1/sandbox/**", "/scripts/sandbox/**").hasAnyRole("ADMIN", "USER")
                         .requestMatchers(org.springframework.http.HttpMethod.POST,
                                 "/api/v1/**", "/scripts/**", "/runs/**", "/schedule/**", "/secrets/**").hasAnyRole("ADMIN", "USER")

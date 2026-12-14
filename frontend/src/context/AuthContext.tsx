@@ -19,6 +19,8 @@ export interface AuthState {
   canEdit: boolean;
   roles: string[];
   buildLabel: string | null;
+  httpsActive: boolean;
+  httpsPort: number | null;
 }
 
 interface AuthContextValue extends AuthState {
@@ -53,6 +55,8 @@ export function AuthProvider({ children }: { children: React.ReactNode }) {
     isAdmin: false,
     roles: [],
     buildLabel: null,
+    httpsActive: false,
+    httpsPort: null,
   });
 
   const applyMe = useCallback((data: any) => {
@@ -68,6 +72,8 @@ export function AuthProvider({ children }: { children: React.ReactNode }) {
       isAdmin: role === 'ADMIN',
       roles: data.roles || [],
       buildLabel: data.buildLabel || null,
+      httpsActive: !!data.httpsActive,
+      httpsPort: typeof data.httpsPort === 'number' && data.httpsPort > 0 ? data.httpsPort : null,
     });
   }, []);
 

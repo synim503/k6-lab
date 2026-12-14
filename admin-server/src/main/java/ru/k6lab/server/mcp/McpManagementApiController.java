@@ -12,6 +12,8 @@ import org.springframework.web.bind.annotation.RequestParam;
 import org.springframework.web.bind.annotation.RestController;
 import ru.k6lab.server.mcp.McpSchema.CallContext;
 import ru.k6lab.server.mcp.McpSchema.PromptSpec;
+import ru.k6lab.server.tls.TlsApiController;
+import ru.k6lab.server.tls.TlsCertificateService;
 import ru.k6lab.server.user.Role;
 
 import java.util.ArrayList;
@@ -30,13 +32,16 @@ public class McpManagementApiController {
     private final ApiTokenService tokens;
     private final McpToolService tools;
     private final McpProtocolService protocol;
+    private final TlsCertificateService tls;
 
     public McpManagementApiController(ApiTokenService tokens,
                                       McpToolService tools,
-                                      McpProtocolService protocol) {
+                                      McpProtocolService protocol,
+                                      TlsCertificateService tls) {
         this.tokens = tokens;
         this.tools = tools;
         this.protocol = protocol;
+        this.tls = tls;
     }
 
     public record CreateTokenPayload(String name, String maxRole, Integer expiresInDays) {
@@ -62,12 +67,22 @@ public class McpManagementApiController {
         }
 
         String origin = buildOrigin(req);
+        Map<String, Object> tlsInfo = tls.statusDto(TlsApiController.effectiveHostHeader(req));
         Map<String, Object> out = new LinkedHashMap<>();
         out.put("serverName", "k6-lab");
         out.put("version", protocol.serverVersion());
         out.put("protocolVersion", McpProtocolService.DEFAULT_PROTOCOL_VERSION);
         out.put("streamableHttpUrl", origin + "/mcp");
         out.put("sseUrl", origin + "/mcp/sse");
+        out.put("httpsEnabled", tlsInfo.get("enabled"));
+        out.put("httpsActive", tlsInfo.get("active"));
+        out.put("httpsPort", tlsInfo.get("httpsPort"));
+        out.put("httpsStreamableUrl", tlsInfo.get("httpsMcpUrl"));
+        out.put("httpsSseUrl", tlsInfo.get("httpsMcpSseUrl"));
+        out.put("httpsAppUrl", tlsInfo.get("httpsAppUrl"));
+        out.put("rootCaDownloadUrl", tlsInfo.get("rootCaDownloadUrl"));
+        out.put("tlsDnsSans", tlsInfo.get("dnsSans"));
+        out.put("tlsIpSans", tlsInfo.get("ipSans"));
         out.put("username", ctx.username());
         out.put("userRole", ctx.role().name());
         out.put("allowedTokenRoles", allowedRoles);

@@ -23,9 +23,13 @@ k6-lab, портативная версия
      (автоматически выбирает systemd --user, cron или встроенный самовосстанавливающийся фоновый супервизор).
    - Режим «Системный (/opt/k6-agent, systemd)» — при наличии root или sudo.
 
-4. ПОРТЫ И РАСШИРЕНИЯ:
-   Порты: 8080 (веб-интерфейс), 47331 (подключение агентов с генераторов). Меняются флагами ./install.sh --port / --agent-port
-   или в config/env.conf (K6LAB_HTTP_PORT, K6LAB_AGENT_PORT, JAVA_OPTS, K6LAB_STORAGE_DIR).
+4. ПОРТЫ, HTTPS И РАСШИРЕНИЯ:
+   Порты:
+   - 8443 (HTTPS веб-интерфейс и встроенный MCP-сервер /mcp: сервер сам генерирует локальный Root CA и SAN-сертификат в config/tls/)
+   - 8080 (HTTP веб-интерфейс и мастер первого запуска)
+   - 47331 (подключение агентов с генераторов)
+   Меняются флагами ./install.sh --https-port / --port / --agent-port / --tls-sans / --no-https
+   или в config/env.conf (K6LAB_HTTPS_PORT, K6LAB_HTTPS_ENABLED, K6LAB_TLS_SANS, K6LAB_HTTP_PORT, K6LAB_AGENT_PORT, JAVA_OPTS, K6LAB_STORAGE_DIR).
    Расширения xk6 в сборке "full": kafka, sql (postgres, mysql), faker, mqtt, sse (k6/x/kafka, k6/x/sql, k6/x/faker, k6/x/mqtt, k6/x/sse).
 
 5. ОБНОВЛЕНИЕ ВЕРСИИ:
