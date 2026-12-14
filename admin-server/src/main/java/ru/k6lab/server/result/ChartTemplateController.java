@@ -148,7 +148,8 @@ public class ChartTemplateController {
         return "redirect:/scripts/" + id + "/charts";
     }
 
-    private static final Pattern VAR_REF = Pattern.compile("\\$\\{([A-Za-z_][A-Za-z0-9_]*)(?::[^}]*)?}|\\$([A-Za-z_][A-Za-z0-9_]*)");
+    private static final Pattern VAR_REF = Pattern.compile(
+            "\\$\\{([A-Za-z_][A-Za-z0-9_]*)(?::[^}]*)?}|\\$([A-Za-z_][A-Za-z0-9_]*)|\\[\\[([A-Za-z_][A-Za-z0-9_]*)(?::[^\\]]*)?]]");
 
     /** Отбирает из переменных дашборда Grafana те, что реально используются в имени или PromQL конкретной панели. */
     private static Map<String, String> panelVariables(GrafanaDashboardImport.Panel pn, Map<String, String> dashVars) {
@@ -162,14 +163,17 @@ public class ChartTemplateController {
             }
             var m = VAR_REF.matcher(txt);
             while (m.find()) {
-                String k = m.group(1) != null ? m.group(1) : m.group(2);
+                String k = m.group(1) != null ? m.group(1) : (m.group(2) != null ? m.group(2) : m.group(3));
                 if (k != null && dashVars.containsKey(k)) {
                     out.putIfAbsent(k, dashVars.get(k));
                 }
             }
         };
         scan.accept(pn.name());
-        pn.queries().forEach(q -> scan.accept(q.promql()));
+        pn.queries().forEach(q -> {
+            scan.accept(q.promql());
+            scan.accept(q.legend());
+        });
         return out;
     }
 

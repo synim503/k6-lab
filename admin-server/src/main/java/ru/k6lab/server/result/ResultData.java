@@ -14,6 +14,11 @@ import java.util.List;
 public record ResultData(List<StepRow> steps, boolean prometheusOk, String error, Instant computedAt,
                          List<GenRow> generators) {
 
+    public ResultData {
+        steps = steps == null ? List.of() : steps;
+        generators = generators == null ? List.of() : generators;
+    }
+
     @JsonIgnoreProperties(ignoreUnknown = true)
     public record OpRow(String operation, int slaPercentile, double slaMs, double maxErrorPct, double targetRate, Double actualRate,
                         Double p50, Double p90, Double p95, Double p99, Double errorPct, Double dropped, Double deviationPct,
@@ -35,6 +40,12 @@ public record ResultData(List<StepRow> steps, boolean prometheusOk, String error
     public record StepRow(int stepNo, String label, double levelPct, String status, Instant holdStart, Instant holdEnd,
                           Instant windowStart, Instant windowEnd, boolean reliable, Double genCpuMax, boolean genOverloaded,
                           List<String> reasons, List<OpRow> ops, List<CustomMetricRow> customChecks) {
+
+        public StepRow {
+            reasons = reasons == null ? List.of() : reasons;
+            ops = ops == null ? List.of() : ops;
+            customChecks = customChecks == null ? List.of() : customChecks;
+        }
 
         public StepRow(int stepNo, String label, double levelPct, String status, Instant holdStart, Instant holdEnd,
                        Instant windowStart, Instant windowEnd, boolean reliable, Double genCpuMax, boolean genOverloaded,

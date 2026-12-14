@@ -79,6 +79,7 @@
             <div class="small text-muted mb-2">Перцентили — histogram_quantile по гистограммам, просуммированным по всем генераторам. Окно ступени — удержание без первых секунд выхода на режим.</div>
             <div th:replace="~{reports/_steps :: steps(${data}, ${fmt})}"></div>
 
+            <th:block th:if="${data.generators != null and !data.generators.empty}">
             <h5 class="mt-4">Генераторы (справочно)</h5>
             <div class="small text-muted mb-2">Накопленные за весь тест значения k6; для оценки SLA не используются.</div>
             <div class="card"><div class="table-responsive"><table class="table table-sm mb-0">
@@ -86,6 +87,7 @@
                 <tbody><tr th:each="g : ${data.generators}"><td class="fw-semibold" th:text="${g.generator}"></td><td th:text="${g.status}"></td><td th:text="${g.exitCode} ?: '—'"></td>
                     <td class="num" th:text="${fmt.n(g.cpuMax, 0)}"></td><td class="num" th:text="${fmt.n(g.iterations, 0)}"></td><td class="num" th:text="${fmt.n(g.dropped, 0)}"></td><td class="num" th:text="${fmt.n(g.httpReqs, 0)}"></td></tr></tbody>
             </table></div></div>
+            </th:block>
         </div>
     </div>
 </div>

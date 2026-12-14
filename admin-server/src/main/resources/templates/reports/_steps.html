@@ -58,8 +58,8 @@
             окно расчёта <span th:text="${fmt.time(s.windowStart)} + ' – ' + ${fmt.time(s.windowEnd)}"></span>
             <span th:if="${s.genCpuMax != null}" th:text="'· CPU генераторов макс. ' + ${fmt.n(s.genCpuMax, 0)} + '%'" th:classappend="${s.genOverloaded} ? 'bad-text'"></span>
         </div>
-        <ul class="reasons" th:if="${!s.reasons.isEmpty()}"><li th:each="r : ${s.reasons}" th:text="${r}"></li></ul>
-        <table class="tbl" th:if="${!s.ops.isEmpty()}">
+        <ul class="reasons" th:if="${s.reasons != null and !s.reasons.isEmpty()}"><li th:each="r : ${s.reasons}" th:text="${r}"></li></ul>
+        <table class="tbl" th:if="${s.ops != null and !s.ops.isEmpty()}">
             <thead><tr><th>Операция</th><th>План, оп/с</th><th>Факт, оп/с</th><th>Откл., %</th><th>p50, мс</th><th>p90, мс</th><th>p95, мс</th><th>p99, мс</th><th>SLA</th><th>Ошибки, %</th><th>Dropped</th></tr></thead>
             <tbody>
             <tr th:each="o : ${s.ops}" th:classappend="${o.ok} ? '' : 'row-bad'">

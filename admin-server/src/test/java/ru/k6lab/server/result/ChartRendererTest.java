@@ -176,4 +176,25 @@ class ChartRendererTest {
         var data = new ResultData(List.of(step), true, null, java.time.Instant.now(), List.of());
         assertThat(ChartRenderer.charts(data)).isEmpty();
     }
+
+    @Test
+    void handlesSinglePointAllZeroAndNaNPointsInRelativeAndAbsoluteTimeWithoutError() {
+        var ptsWithNan = List.of(
+                new RunSeriesService.Pt(1.0, Double.NaN),
+                new RunSeriesService.Pt(2.0, 0.0));
+        var singlePct = List.of(new RunSeriesService.Pt(1.5, 42.0));
+        var singleZeroErr = List.of(new RunSeriesService.Pt(1.5, 0.0));
+        var op = new RunSeriesService.OpSeries("onePointOp", 95, 300.0, 0.0,
+                ptsWithNan, List.of(new RunSeriesService.Pt(1.5, 0.0)), singlePct, singleZeroErr, 1.0);
+
+        assertThat(ChartRenderer.timeCharts(List.of(op), false)).hasSize(3);
+
+        long nowMs = System.currentTimeMillis();
+        var tbSame = new ChartRenderer.TimeBase(nowMs, nowMs);
+        var absImgs = ChartRenderer.withTime(tbSame, () -> ChartRenderer.timeCharts(List.of(op), false));
+        assertThat(absImgs).hasSize(3);
+
+        var onlyNan = java.util.Map.of("bad", List.of(new RunSeriesService.Pt(1.0, Double.NaN), new RunSeriesService.Pt(2.0, Double.POSITIVE_INFINITY)));
+        assertThat(ChartRenderer.custom("Only NaN", "Б/с", onlyNan)).isNull();
+    }
 }

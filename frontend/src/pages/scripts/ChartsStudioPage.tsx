@@ -1,7 +1,8 @@
 import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { Link, useParams } from 'react-router-dom';
 import { useQuery, useQueryClient } from '@tanstack/react-query';
-import { apiFetch, apiUpload } from '@/lib/api';
+import { apiFetch } from '@/lib/api';
+import { DashboardImportModal } from '@/components/charts/DashboardImportModal';
 import {
   Badge,
   Button,
@@ -145,10 +146,6 @@ export function ChartsStudioPage() {
   const [newVarVal, setNewVarVal] = useState('');
 
   const [grafanaOpen, setGrafanaOpen] = useState(false);
-  const [grafanaJson, setGrafanaJson] = useState('');
-  const [grafanaFile, setGrafanaFile] = useState<File | null>(null);
-  const [grafanaDragOver, setGrafanaDragOver] = useState(false);
-  const [importingGrafana, setImportingGrafana] = useState(false);
 
   const [copyOpen, setCopyOpen] = useState(false);
   const [otherScripts, setOtherScripts] = useState<any[]>([]);
@@ -585,7 +582,7 @@ export function ChartsStudioPage() {
           {canEdit && (
             <Button variant="outline" size="sm" onClick={() => setGrafanaOpen(true)}>
               <Upload className="h-3.5 w-3.5" />
-              Импорт Grafana JSON
+              Импорт дашборда
             </Button>
           )}
 
@@ -1573,97 +1570,21 @@ export function ChartsStudioPage() {
         </div>
       </Modal>
 
-      {/* Импорт дашборда Grafana JSON (файл + drag-and-drop + текст) */}
-      <Modal
-        open={grafanaOpen}
-        onClose={() => setGrafanaOpen(false)}
-        title="Импорт дашборда Grafana (JSON)"
-        maxWidth="max-w-2xl"
-      >
-        <form
-          className="space-y-3 text-xs"
-          onSubmit={async (e) => {
-            e.preventDefault();
-            if (!grafanaFile && !grafanaJson.trim()) {
-              toast.error('Выберите JSON-файл дашборда или вставьте JSON');
-              return;
-            }
-            setImportingGrafana(true);
-            try {
-              const fd = new FormData();
-              if (grafanaFile) fd.append('file', grafanaFile);
-              if (grafanaJson.trim()) fd.append('json', grafanaJson);
-              const res = await apiUpload(`/api/v1/scripts/${id}/charts/import-grafana`, fd);
-              setTemplates(res.templates || []);
-              setVariables(res.variables || []);
-              setGrafanaOpen(false);
-              setGrafanaJson('');
-              setGrafanaFile(null);
-              if (res.templates?.length > 0 && selectedId == null) {
-                loadIntoEditor(res.templates[0], false);
-              }
-              toast.success(res.message);
-            } catch (err: any) {
-              toast.error(err.message);
-            } finally {
-              setImportingGrafana(false);
+      {/* Универсальный импорт дашбордов разных версий (Grafana v1/v2, CRD, VictoriaMetrics, ConfigMap, Perses) */}
+      {id && (
+        <DashboardImportModal
+          open={grafanaOpen}
+          onClose={() => setGrafanaOpen(false)}
+          scriptId={id}
+          onImported={(res) => {
+            setTemplates(res.templates || []);
+            setVariables(res.variables || []);
+            if (res.templates?.length > 0 && selectedId == null) {
+              loadIntoEditor(res.templates[0], false);
             }
           }}
-        >
-          <div
-            onDragOver={(e) => {
-              e.preventDefault();
-              setGrafanaDragOver(true);
-            }}
-            onDragLeave={() => setGrafanaDragOver(false)}
-            onDrop={(e) => {
-              e.preventDefault();
-              setGrafanaDragOver(false);
-              const f = e.dataTransfer.files?.[0];
-              if (f) setGrafanaFile(f);
-            }}
-            className={`rounded-xl border-2 border-dashed p-3 text-center transition-colors ${
-              grafanaDragOver
-                ? 'border-indigo-500 bg-indigo-50/60'
-                : 'border-slate-300 bg-slate-50/40 hover:border-indigo-300'
-            }`}
-          >
-            <label className="cursor-pointer flex flex-col items-center gap-1">
-              <Upload className="h-5 w-5 text-indigo-600" />
-              <span className="font-medium text-slate-700">
-                {grafanaFile
-                  ? `Выбран файл: ${grafanaFile.name} (${Math.round(grafanaFile.size / 1024)} КБ)`
-                  : 'Перетащите экспортированный .json дашборда Grafana сюда или нажмите для выбора'}
-              </span>
-              <input
-                type="file"
-                accept=".json,application/json"
-                onChange={(e) => setGrafanaFile(e.target.files?.[0] || null)}
-                className="hidden"
-              />
-            </label>
-          </div>
-
-          <Textarea
-            rows={7}
-            value={grafanaJson}
-            onChange={(e) => setGrafanaJson(e.target.value)}
-            placeholder="Или вставьте JSON экспортированного дашборда Grafana…"
-            className="font-mono text-xs"
-          />
-          <p className="text-[11px] text-slate-500">
-            Автоматически переносятся панели с PromQL-запросами, единицы измерения, легенды и используемые переменные дашборда (<code>$__rate_interval</code> заменяется на <code>{'{range}'}</code>).
-          </p>
-          <div className="flex justify-end gap-2">
-            <Button variant="outline" size="sm" onClick={() => setGrafanaOpen(false)}>
-              Отмена
-            </Button>
-            <Button type="submit" size="sm" loading={importingGrafana}>
-              Импортировать
-            </Button>
-          </div>
-        </form>
-      </Modal>
+        />
+      )}
 
       {/* Полноценное выборочное копирование графиков из другого скрипта */}
       <Modal

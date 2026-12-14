@@ -454,7 +454,11 @@ public class RunService {
     }
 
     public RunSnapshot snapshot(Run run) {
-        return MAPPER.convertValue(run.getSnapshot(), RunSnapshot.class);
+        if (run == null || run.getSnapshot() == null || run.getSnapshot().isEmpty()) {
+            return RunSnapshot.EMPTY;
+        }
+        RunSnapshot snap = MAPPER.convertValue(run.getSnapshot(), RunSnapshot.class);
+        return snap != null ? snap : RunSnapshot.EMPTY;
     }
 
     public ScriptVersion versionOf(Run run) {

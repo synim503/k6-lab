@@ -156,4 +156,173 @@ class ReportRenderIT extends AbstractIT {
         assertThat(missing.getResponse().getStatus()).isEqualTo(404);
         assertThat(missing.getResponse().getContentAsString(StandardCharsets.UTF_8)).contains("Запуск не найден");
     }
+
+    @Test
+    void rendersReportsWithAnsiErrorsShortCommitLegacyResultJsonAndImportedV2Dashboard() throws Exception {
+        settings.savePrometheus(prom.rwUrl(), prom.baseUrl(), SettingsService.AuthType.NONE, null, null, "");
+        Instant t0 = Instant.now().minusSeconds(1800);
+        prom.respond((q, t) -> Map.of("work", 25.0, "vm-1", 44.0));
+
+        String n = UUID.randomUUID().toString().substring(0, 8);
+        ScriptVersion v = scripts.createFromUpload("rep-edge-" + n, "", "s.js", new ByteArrayInputStream("""
+                import http from 'k6/http';
+                export function work() { http.get('http://localhost/b'); }
+                export default function () {}
+                """.getBytes(StandardCharsets.UTF_8)), "", null);
+        LoadForm f = new LoadForm();
+        LoadForm.OpForm o = new LoadForm.OpForm();
+        o.setName("work");
+        o.setExecFn("work");
+        o.setRatePerSec(25.0);
+        o.setExpectedDurationSec(0.05);
+        f.getOps().add(o);
+        load.save(v.getScriptId(), f);
+        Script s = scripts.get(v.getScriptId());
+
+        // Импорт дашборда Grafana v2beta1 с плагином VictoriaMetrics через REST API конструктора отчёта
+        String v2Dashboard = """
+                {
+                  "apiVersion": "dashboard.grafana.app/v2beta1",
+                  "kind": "Dashboard",
+                  "spec": {
+                    "title": "VM Edge Dashboard",
+                    "variables": [
+                      {"kind": "QueryVariable", "spec": {"name": "instance", "current": {"value": "$__all"}}}
+                    ],
+                    "elements": {
+                      "vm-cpu": {
+                        "kind": "Panel",
+                        "spec": {
+                          "title": "VM CPU",
+                          "data": {
+                            "kind": "QueryGroup",
+                            "spec": {
+                              "queries": [
+                                {
+                                  "kind": "PanelQuery",
+                                  "spec": {
+                                    "refId": "A",
+                                    "query": {
+                                      "kind": "DataQuery",
+                                      "group": "victoriametrics-metrics-datasource",
+                                      "spec": {
+                                        "expr": "avg(cpu_usage{instance=\\"$instance\\"})",
+                                        "legendFormat": "{{instance}}"
+                                      }
+                                    }
+                                  }
+                                }
+                              ]
+                            }
+                          },
+                          "vizConfig": {
+                            "group": "timeseries",
+                            "spec": {"fieldConfig": {"defaults": {"unit": "percent"}}}
+                          }
+                        }
+                      }
+                    }
+                  }
+                }
+                """;
+        MvcResult impRes = mvc.perform(org.springframework.test.web.servlet.request.MockMvcRequestBuilders
+                        .multipart("/api/v1/scripts/" + s.getId() + "/charts/import-grafana")
+                        .param("json", v2Dashboard)
+                        .param("overwrite", "false")
+                        .with(org.springframework.security.test.web.servlet.request.SecurityMockMvcRequestPostProcessors.csrf()))
+                .andReturn();
+        assertThat(impRes.getResponse().getStatus()).isEqualTo(200);
+        assertThat(impRes.getResponse().getContentAsString(StandardCharsets.UTF_8)).contains("v2beta1");
+
+        Generator g = new Generator();
+        g.setName("rep-edge-gen-" + n);
+        g.setHost("127.0.0.1");
+        g.setInstallDir("/opt/k6-agent");
+        g.setServerUrl("ws://127.0.0.1:1/agent/ws");
+        g.setStatus(Generator.Status.INSTALLING);
+        g = generators.save(g);
+
+        Run run = runService.create(new RunService.CreateRequest(s.getId(), List.of(new RunService.GeneratorSel(g.getId(), 1)),
+                Run.FailurePolicy.CONTINUE, 60));
+
+        // Имитируем проблемные данные из прод-среды:
+        // 1) короткий/пустой commit ("") и null sha256 в snapshot.script
+        // 2) ANSI-коды и управляющие символы (\u001B, \u0007) из stderr k6 в error и stopReason
+        // 3) старый формат run_result с null списком generators/reasons/customChecks и нестандартным slaPercentile=98
+        runService.update(run.getId(), r -> {
+            r.setStatus(RunStatus.FAILED);
+            r.setStartedAt(t0);
+            r.setPlannedStartAt(t0);
+            r.setFinishedAt(t0.plusSeconds(STEP_SEC));
+            r.setError("\u001B[31mERRO[0002]\u001B[0m GoError: connection reset\u0007");
+            r.setStopReason("Автостоп:\u001B[33m превышен порог ошибок\u001B[0m\u0008");
+            @SuppressWarnings("unchecked")
+            Map<String, Object> snapCopy = new java.util.LinkedHashMap<>(r.getSnapshot());
+            @SuppressWarnings("unchecked")
+            Map<String, Object> scCopy = snapCopy.get("script") instanceof Map<?, ?> m
+                    ? new java.util.LinkedHashMap<>((Map<String, Object>) m)
+                    : new java.util.LinkedHashMap<>();
+            scCopy.put("commit", "");
+            scCopy.put("sha256", null);
+            snapCopy.put("script", scCopy);
+            r.setSnapshot(snapCopy);
+        });
+        String legacyResultJson = """
+                {
+                  "steps": [
+                    {
+                      "stepNo": 1,
+                      "label": "100%",
+                      "levelPct": 100.0,
+                      "status": "FAILED",
+                      "reliable": true,
+                      "genOverloaded": false,
+                      "reasons": null,
+                      "customChecks": null,
+                      "ops": [
+                        {
+                          "operation": "work",
+                          "slaPercentile": 98,
+                          "slaMs": 300.0,
+                          "maxErrorPct": 1.0,
+                          "targetRate": 25.0,
+                          "actualRate": 24.5,
+                          "p50": 40.0,
+                          "p90": 90.0,
+                          "p95": 120.0,
+                          "p99": 210.0,
+                          "errorPct": 2.5,
+                          "dropped": 0.0,
+                          "deviationPct": -2.0,
+                          "ok": false,
+                          "dataMissing": false
+                        }
+                      ]
+                    }
+                  ],
+                  "prometheusOk": true,
+                  "error": null,
+                  "generators": null
+                }
+                """;
+        jdbc.update("insert into run_result (run_id, data, computed_at) values (?, ?::jsonb, now()) "
+                + "on conflict (run_id) do update set data = excluded.data", run.getId(), legacyResultJson);
+
+        long id = run.getId();
+        for (String url : List.of(
+                "/api/v1/runs/" + id,
+                "/api/v1/runs/" + id + "/results",
+                "/api/v1/runs/" + id + "/report.md",
+                "/runs/" + id + "/report.html",
+                "/runs/" + id + "/report.pdf",
+                "/runs/" + id + "/report.docx",
+                "/runs/" + id + "/report.md")) {
+            MvcResult r = mvc.perform(get(url)).andReturn();
+            Exception ex = r.getResolvedException();
+            assertThat(r.getResponse().getStatus())
+                    .as("%s -> %s", url, ex == null ? "" : ex.toString())
+                    .isEqualTo(200);
+            assertThat(r.getResponse().getContentAsByteArray()).isNotEmpty();
+        }
+    }
 }

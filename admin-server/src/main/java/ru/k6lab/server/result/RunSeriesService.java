@@ -139,7 +139,7 @@ public class RunSeriesService {
             List<Pt> actual = new ArrayList<>();
             for (PrometheusClient.Point pt : withWarmup(rate, o.name())) {
                 double elapsed = pt.ts() - t0;
-                if (elapsed <= 0) {
+                if (elapsed <= 0 || !Double.isFinite(pt.value())) {
                     continue;
                 }
                 actual.add(new Pt(elapsed / 60.0, elapsed < window ? pt.value() * window / elapsed : pt.value()));
@@ -153,7 +153,7 @@ public class RunSeriesService {
 
     /** Минуты от начала теста, когда заканчивается прогрев; 0 - прогрева не было. */
     static double warmupMin(RunSnapshot snap) {
-        return snap.warmup() == null ? 0 : snap.warmup().sec() / 60.0;
+        return snap == null || snap.warmup() == null ? 0 : snap.warmup().sec() / 60.0;
     }
 
     private static List<PrometheusClient.Point> withWarmup(Map<String, List<PrometheusClient.Point>> byScenario, String op) {
@@ -165,7 +165,7 @@ public class RunSeriesService {
         List<Pt> out = new ArrayList<>();
         if (src != null) {
             for (PrometheusClient.Point pt : src) {
-                if (pt.ts() > t0) {
+                if (pt.ts() > t0 && Double.isFinite(pt.value())) {
                     out.add(new Pt((pt.ts() - t0) / 60.0, pt.value()));
                 }
             }
@@ -175,7 +175,7 @@ public class RunSeriesService {
 
     /** План интенсивности: линейный разгон с нуля до цели и удержание (по первой ступени snapshot). */
     static List<Pt> planOf(RunSnapshot snap, RunSnapshot.OpInfo o) {
-        if (snap.steps().isEmpty()) {
+        if (snap == null || snap.steps() == null || snap.steps().isEmpty()) {
             return List.of();
         }
         List<Pt> plan = new ArrayList<>();
@@ -224,23 +224,35 @@ public class RunSeriesService {
                 }
                 for (JsonNode r : m.path("rows")) {
                     String op = r.path("op").asText();
-                    if (r.has("actual")) {
-                        actual.computeIfAbsent(op, k -> new ArrayList<>()).add(new Pt(min, r.path("actual").asDouble()));
+                    if (r.hasNonNull("actual")) {
+                        double val = r.path("actual").asDouble(Double.NaN);
+                        if (Double.isFinite(val)) {
+                            actual.computeIfAbsent(op, k -> new ArrayList<>()).add(new Pt(min, val));
+                        }
                     }
-                    if (r.has("pct")) {
-                        pct.computeIfAbsent(op, k -> new ArrayList<>()).add(new Pt(min, r.path("pct").asDouble()));
+                    if (r.hasNonNull("pct")) {
+                        double val = r.path("pct").asDouble(Double.NaN);
+                        if (Double.isFinite(val)) {
+                            pct.computeIfAbsent(op, k -> new ArrayList<>()).add(new Pt(min, val));
+                        }
                     }
-                    if (r.has("err")) {
-                        err.computeIfAbsent(op, k -> new ArrayList<>()).add(new Pt(min, r.path("err").asDouble()));
+                    if (r.hasNonNull("err")) {
+                        double val = r.path("err").asDouble(Double.NaN);
+                        if (Double.isFinite(val)) {
+                            err.computeIfAbsent(op, k -> new ArrayList<>()).add(new Pt(min, val));
+                        }
                     }
                 }
             } catch (IOException e) {
                 // битая точка в истории - пропускаем
             }
         }
+        if (snap == null || snap.operations() == null) {
+            return List.of();
+        }
         List<OpSeries> out = new ArrayList<>();
         for (RunSnapshot.OpInfo o : snap.operations()) {
-            if (o.enabled()) {
+            if (o != null && o.enabled()) {
                 out.add(new OpSeries(o.name(), o.slaPercentile(), o.slaThresholdMs(), o.maxErrorPct(),
                         actual.getOrDefault(o.name(), List.of()), planOf(snap, o), pct.getOrDefault(o.name(), List.of()),
                         err.getOrDefault(o.name(), List.of()), warmupMin(snap)));

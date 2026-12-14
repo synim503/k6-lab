@@ -164,7 +164,13 @@ public class ReportFormat {
     public static java.util.List<EnvRow> envRows(java.util.Map<String, String> scriptEnv, com.fasterxml.jackson.databind.JsonNode k6Config) {
         java.util.List<EnvRow> out = new java.util.ArrayList<>();
         if (scriptEnv != null) {
-            new java.util.TreeMap<>(scriptEnv).forEach((k, v) -> out.add(new EnvRow("скрипт", k, envValue(k, v))));
+            java.util.Map<String, String> sorted = new java.util.TreeMap<>();
+            scriptEnv.forEach((k, v) -> {
+                if (k != null) {
+                    sorted.put(k, v);
+                }
+            });
+            sorted.forEach((k, v) -> out.add(new EnvRow("скрипт", k, envValue(k, v))));
         }
         if (k6Config != null) {
             k6Config.path("scenarios").fields().forEachRemaining(sc -> {

@@ -13,4 +13,4 @@ fi
 JAVA=java
 [ -x "$DIR/jre/bin/java" ] && JAVA="$DIR/jre/bin/java"
 # shellcheck disable=SC2086
-exec "$JAVA" ${JAVA_OPTS:--Xmx1g} -jar "$DIR/k6-lab-admin.jar"
+exec "$JAVA" -Djava.awt.headless=true ${JAVA_OPTS:--Xmx1g} -jar "$DIR/k6-lab-admin.jar"

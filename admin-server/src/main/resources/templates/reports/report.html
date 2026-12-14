@@ -74,30 +74,32 @@
 </div>
 
 <th:block th:if="${secSummary == null or secSummary}">
-<h2 th:if="${run.conclusion != null or run.conclusionComment != null or run.stopReason != null or run.degraded or !data.prometheusOk or run.error != null}">Итог</h2>
+<h2 th:if="${run.conclusion != null or run.conclusionComment != null or run.stopReason != null or run.degraded or (data != null and !data.prometheusOk) or run.error != null}">Итог</h2>
 <div class="box" th:if="${run.conclusion != null or run.conclusionComment != null}">
     <div th:if="${run.conclusion != null}"><b>Вывод инженера:</b> <span th:text="${run.conclusion}"></span></div>
     <div th:if="${run.conclusionComment != null}" style="white-space: pre-line; margin-top: 4px;" th:text="${run.conclusionComment}"></div>
 </div>
 <div class="box" th:if="${run.stopReason != null}">Тест остановлен: <span th:text="${run.stopReason}"></span></div>
 <div class="box" th:if="${run.degraded}">Во время теста терялись генераторы: ступени, на которые это повлияло, помечены как недостоверные.</div>
-<div class="box bad-text" th:if="${!data.prometheusOk}" th:text="${data.error}"></div>
+<div class="box bad-text" th:if="${data != null and !data.prometheusOk}" th:text="${data.error}"></div>
 <div class="box" th:if="${run.error != null}" th:text="'Ошибка: ' + ${run.error}"></div>
 </th:block>
 
-<th:block th:if="${secConfig == null or secConfig}">
+<th:block th:if="${(secConfig == null or secConfig) and snap != null}">
 <h2>Конфигурация</h2>
 <table class="tbl">
     <tbody>
-    <tr><th>Скрипт</th><td><span th:text="${snap.script.name} + ' v' + ${snap.script.versionNumber}"></span>
-        <span th:if="${snap.script.commit != null}" th:text="'(commit ' + ${#strings.substring(snap.script.commit, 0, 8)} + ')'"></span>
-        <span class="muted" th:text="'sha256 ' + ${#strings.substring(snap.script.sha256, 0, 12)}"></span></td></tr>
-    <tr><th>Генераторы</th><td><span th:each="g,st : ${snap.generators}" th:text="${g.name} + ' (вес ' + ${g.weight} + ')' + (${st.last} ? '' : ', ')"></span></td></tr>
+    <tr th:if="${snap.script != null}"><th>Скрипт</th><td><span th:text="(${snap.script.name} ?: '') + ' v' + ${snap.script.versionNumber}"></span>
+        <span th:if="${snap.script.commit != null and !snap.script.commit.isBlank()}"
+              th:text="'(commit ' + (${snap.script.commit.length() > 8} ? ${#strings.substring(snap.script.commit, 0, 8)} : ${snap.script.commit}) + ')'"></span>
+        <span class="muted" th:if="${snap.script.sha256 != null and !snap.script.sha256.isBlank()}"
+              th:text="'sha256 ' + (${snap.script.sha256.length() > 12} ? ${#strings.substring(snap.script.sha256, 0, 12)} : ${snap.script.sha256})"></span></td></tr>
+    <tr th:if="${snap.generators != null and !snap.generators.isEmpty()}"><th>Генераторы</th><td><span th:each="g,st : ${snap.generators}" th:text="(${g.name} ?: '') + ' (вес ' + ${g.weight} + ')' + (${st.last} ? '' : ', ')"></span></td></tr>
     </tbody>
 </table>
-<table class="tbl">
+<table class="tbl" th:if="${snap.operations != null and !snap.operations.isEmpty()}">
     <thead><tr><th>Операция</th><th>Функция</th><th>Целевая нагрузка</th><th>SLA</th><th>Допустимые ошибки</th></tr></thead>
-    <tbody><tr th:each="o : ${snap.operations}" th:if="${o.enabled}">
+    <tbody><tr th:each="o : ${snap.operations}" th:if="${o != null and o.enabled}">
         <td th:text="${o.name}"></td><td><code th:text="${o.execFn}"></code></td><td class="num" th:text="${fmt.opTargetLabel(o, run.k6Config)}"></td>
         <td th:text="'p' + ${o.slaPercentile} + ' ≤ ' + ${#numbers.formatDecimal(o.slaThresholdMs, 1, 0)} + ' мс'"></td>
         <td th:text="${#numbers.formatDecimal(o.maxErrorPct, 1, 2)} + '%'"></td></tr></tbody>
@@ -122,22 +124,22 @@
 
 <th:block th:if="${secEnv == null or secEnv}">
 <h4>Переменные запуска</h4>
-<div class="muted" th:if="${envRows.isEmpty()}">Переменные не заданы.</div>
-<table class="tbl" th:if="${!envRows.isEmpty()}">
+<div class="muted" th:if="${envRows == null or envRows.isEmpty()}">Переменные не заданы.</div>
+<table class="tbl" th:if="${envRows != null and !envRows.isEmpty()}">
     <thead><tr><th>Где задана</th><th>Переменная</th><th>Значение</th></tr></thead>
     <tbody><tr th:each="e : ${envRows}"><td th:text="${e.scope}"></td><td><code th:text="${e.name}"></code></td><td th:text="${e.value}"></td></tr></tbody>
 </table>
 </th:block>
 
-<th:block th:if="${secSteps == null or secSteps}">
+<th:block th:if="${(secSteps == null or secSteps) and data != null}">
 <h2>Результаты по ступеням</h2>
 <div class="muted">Перцентили рассчитаны в Prometheus через histogram_quantile по гистограммам, просуммированным по всем генераторам (не усреднением). Окно ступени — удержание без первых секунд выхода на режим.</div>
 <div th:replace="~{reports/_steps :: steps(${data}, ${fmt})}"></div>
 </th:block>
 
-<th:block th:if="${secCharts == null or secCharts}">
-<h2 th:if="${!charts.isEmpty()}">Графики</h2>
-<div class="noprint chart-toolbar" th:if="${!charts.isEmpty()}"
+<th:block th:if="${(secCharts == null or secCharts) and charts != null and !charts.isEmpty()}">
+<h2>Графики</h2>
+<div class="noprint chart-toolbar"
      th:with="tParam=${timeAbs ? 'abs' : 'rel'}, wParam=${skipWarmup ? 'skip' : 'include'}, qBase=${'?time=' + tParam + '&amp;warmup=' + wParam + '&amp;sort=' + sortBy + '&amp;dir=' + sortDir}">
     <span class="grp">
         <span class="lbl">Ось X:</span>
@@ -193,7 +195,7 @@
 </script>
 </th:block>
 
-<th:block th:if="${secGenerators == null or secGenerators}">
+<th:block th:if="${(secGenerators == null or secGenerators) and data != null and data.generators != null and !data.generators.isEmpty()}">
 <h2>Генераторы (справочно)</h2>
 <div class="muted">Сводка k6 по каждому генератору содержит накопленные за весь тест значения; для оценки SLA не используется.</div>
 <table class="tbl">

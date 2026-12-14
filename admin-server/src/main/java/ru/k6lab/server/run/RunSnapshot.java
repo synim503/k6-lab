@@ -15,6 +15,20 @@ public record RunSnapshot(ScriptInfo script, Map<String, String> env, List<OpInf
                           Map<String, Object> stopCriteria, Map<String, Object> successCriteria, boolean usesHelper,
                           List<GeneratorInfo> generators, String segmentSequence, List<String> warnings, Warmup warmup) {
 
+    public RunSnapshot {
+        env = env != null ? env : Map.of();
+        operations = operations != null ? operations : List.of();
+        steps = steps != null ? steps : List.of();
+        dataFiles = dataFiles != null ? dataFiles : List.of();
+        stopCriteria = stopCriteria != null ? stopCriteria : Map.of();
+        successCriteria = successCriteria != null ? successCriteria : Map.of();
+        generators = generators != null ? generators : List.of();
+        warnings = warnings != null ? warnings : List.of();
+    }
+
+    public static final RunSnapshot EMPTY = new RunSnapshot(
+            null, Map.of(), List.of(), List.of(), 0, 0, List.of(), Map.of(), Map.of(), false, List.of(), null, List.of(), null);
+
     @JsonIgnoreProperties(ignoreUnknown = true)
     public record ScriptInfo(Long id, String name, Long versionId, int versionNumber, String sha256, String entrypoint,
                              String source, String commit, String branch) {

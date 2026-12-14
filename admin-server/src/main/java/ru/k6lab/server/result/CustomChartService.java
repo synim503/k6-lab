@@ -66,6 +66,9 @@ public class CustomChartService {
     }
 
     static String expand(String promql, long runId, long rangeSec, Map<String, String> vars) {
+        if (promql == null || promql.isEmpty()) {
+            return "";
+        }
         String s = GrafanaDashboardImport.substitute(promql, vars == null ? Map.of() : vars);
         return s.replace("{run_id}", String.valueOf(runId))
                 .replace("{range_ms}", String.valueOf(rangeSec * 1000L))
@@ -96,12 +99,17 @@ public class CustomChartService {
 
     /** Заголовок графика: переменные ($job) заменяются значениями; «любое» (.*) - словом «все», служебные значения ({run_id}) не подставляются. */
     static String title(String name, Map<String, String> vars) {
+        if (name == null || name.isEmpty()) {
+            return "";
+        }
         Map<String, String> shown = new LinkedHashMap<>();
-        vars.forEach((k, v) -> {
-            if (v != null && !v.contains("{")) {
-                shown.put(k, ".*".equals(v) ? "все" : v);
-            }
-        });
+        if (vars != null) {
+            vars.forEach((k, v) -> {
+                if (k != null && v != null && !v.contains("{")) {
+                    shown.put(k, ".*".equals(v) ? "все" : v);
+                }
+            });
+        }
         return GrafanaDashboardImport.substitute(name, shown);
     }
 
@@ -122,6 +130,9 @@ public class CustomChartService {
     }
 
     public List<ChartRenderer.Img> charts(Run run, long warmupSec, boolean skipWarmup) {
+        if (run == null || run.getScriptId() == null) {
+            return List.of();
+        }
         List<ChartTemplateStore.Template> templates = store.enabled(run.getScriptId());
         Instant start = run.getPlannedStartAt() != null ? run.getPlannedStartAt() : run.getStartedAt();
         if (templates.isEmpty() || start == null) {

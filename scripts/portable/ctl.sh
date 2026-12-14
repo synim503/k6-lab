@@ -25,7 +25,7 @@ if [ -f "$DIR/config/env.conf" ]; then
 fi
 
 HTTP_PORT="${K6LAB_HTTP_PORT:-8080}"
-JAVA_OPTS_EFF="${JAVA_OPTS:--Xmx1g}"
+JAVA_OPTS_EFF="-Djava.awt.headless=true ${JAVA_OPTS:--Xmx1g}"
 
 resolve_java() {
   if [ -x "$DIR/jre/bin/java" ]; then

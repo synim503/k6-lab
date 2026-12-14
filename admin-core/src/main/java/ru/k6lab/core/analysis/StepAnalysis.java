@@ -23,7 +23,7 @@ public final class StepAnalysis {
                 case 90 -> p90;
                 case 95 -> p95;
                 case 99 -> p99;
-                default -> throw new IllegalArgumentException("Неподдерживаемый перцентиль " + p);
+                default -> p95 != null ? p95 : (p99 != null ? p99 : p90);
             };
         }
 
@@ -92,7 +92,7 @@ public final class StepAnalysis {
                 case "LT", "<" -> "LT";
                 case "GTE", ">=", "≥" -> "GTE";
                 case "GT", ">" -> "GT";
-                default -> throw new IllegalArgumentException("Неподдерживаемый оператор сравнения: " + cmp);
+                default -> "LTE";
             };
         }
 

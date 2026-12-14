@@ -146,7 +146,9 @@ public class RunResultController {
                                        @RequestParam(required = false) String sort,
                                        @RequestParam(required = false) String dir,
                                        @RequestParam(required = false) String warmup) {
-        String name = ReportService.title(runService.get(id)).replaceAll("[\\\\/:*?\"<>|\\r\\n]", "_");
+        String rawTitle = ReportService.title(runService.get(id));
+        String name = (rawTitle == null || rawTitle.isBlank() ? ("run-" + id) : rawTitle)
+                .replaceAll("[\\\\/:*?\"<>|\\r\\n]", "_");
         return ResponseEntity.ok().contentType(MediaType.parseMediaType(DOCX))
                 .header(HttpHeaders.CONTENT_DISPOSITION, ContentDisposition.attachment().filename(name + " (запуск " + id + ").docx", StandardCharsets.UTF_8).build().toString())
                 .body(reports.renderDocx(id, absTime(time), parseSortBy(sort), parseSortDir(dir), parseSkipWarmup(warmup)));

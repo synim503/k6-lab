@@ -50,8 +50,14 @@ public class ReportService {
 
     /** Базовое название отчёта: «сценарий - профиль» (без профиля - только сценарий). */
     public static String defaultTitle(Run run) {
+        if (run == null) {
+            return "Запуск";
+        }
+        String base = (run.getScriptName() == null || run.getScriptName().isBlank())
+                ? ("Запуск #" + run.getId())
+                : run.getScriptName();
         Object profile = run.getRequest() == null ? null : run.getRequest().get("loadProfileName");
-        return profile == null || profile.toString().isBlank() ? run.getScriptName() : run.getScriptName() + " - " + profile;
+        return profile == null || profile.toString().isBlank() ? base : base + " - " + profile.toString().strip();
     }
 
     /** Название отчёта с учётом пользовательского заголовка из reportConfig. */
@@ -174,16 +180,31 @@ public class ReportService {
         return renderDocx(runId, abs, sortBy, sortDir, null);
     }
 
+    private static List<String> cells(String... vals) {
+        List<String> row = new java.util.ArrayList<>(vals.length);
+        for (String v : vals) {
+            row.add(v != null ? v : "");
+        }
+        return row;
+    }
+
     public byte[] renderDocx(long runId, Boolean abs, ChartStyle.SortBy sortBy, ChartStyle.SortDir sortDir, Boolean skipWarmup) {
         Run run = runService.get(runId);
         RunSnapshot snap = runService.snapshot(run);
+        if (snap == null) {
+            snap = RunSnapshot.EMPTY;
+        }
         ResultData data = results.getOrCompute(runId);
+        if (data == null) {
+            data = new ResultData(List.of(), false, null, Instant.now(), List.of());
+        }
         ReportConfig cfg = ReportConfig.fromRun(run);
         var customChecksConfig = results.getEffectiveCustomChecks(run, snap);
         ReportFormat f = new ReportFormat();
         try {
             DocxBuilder d = new DocxBuilder().title("Отчёт о нагрузочном тесте: " + title(run));
-            d.muted("Запуск #" + run.getId() + " · статус: " + f.runStatus(run.getStatus().name()) + " · начало " + f.dt(run.getStartedAt())
+            String statusName = run.getStatus() != null ? run.getStatus().name() : "";
+            d.muted("Запуск #" + run.getId() + " · статус: " + f.runStatus(statusName) + " · начало " + f.dt(run.getStartedAt())
                     + " · окончание " + f.dt(run.getFinishedAt()) + " · отчёт сформирован " + f.dt(Instant.now()));
             if (cfg.show("summary")) {
                 d.h1("Итог");
@@ -212,12 +233,19 @@ public class ReportService {
             }
             if (cfg.show("config")) {
                 d.h1("Конфигурация");
-                d.text("Скрипт: " + snap.script().name() + " v" + snap.script().versionNumber());
-                d.text("Генераторы: " + String.join(", ", snap.generators().stream().map(g -> g.name() + " (вес " + g.weight() + ")").toList()));
+                if (snap.script() != null) {
+                    d.text("Скрипт: " + (snap.script().name() != null ? snap.script().name() : "—") + " v" + snap.script().versionNumber());
+                } else {
+                    d.text("Скрипт: " + (run.getScriptName() != null ? run.getScriptName() : "—"));
+                }
+                String gensLine = snap.generators().isEmpty()
+                        ? "—"
+                        : String.join(", ", snap.generators().stream().map(g -> (g.name() != null ? g.name() : "gen") + " (вес " + g.weight() + ")").toList());
+                d.text("Генераторы: " + gensLine);
                 List<List<String>> ops = new java.util.ArrayList<>();
                 for (var o : snap.operations()) {
-                    if (o.enabled()) {
-                        ops.add(List.of(o.name(), f.opTargetLabel(o, run.getK6Config()),
+                    if (o != null && o.enabled()) {
+                        ops.add(cells(o.name(), f.opTargetLabel(o, run.getK6Config()),
                                 "p" + o.slaPercentile() + " ≤ " + Math.round(o.slaThresholdMs()) + " мс", String.format(Locale.ROOT, "%.2f", o.maxErrorPct()) + " %"));
                     }
                 }
@@ -228,7 +256,7 @@ public class ReportService {
                     for (var cc : customChecksConfig) {
                         String role = cc.roleTitle("SLA отчёта");
                         String thr = cc.observationOnly() ? "—" : cc.formatThreshold();
-                        ccCfg.add(List.of(cc.name(), cc.promql(), thr, role));
+                        ccCfg.add(cells(cc.name(), cc.promql(), thr, role));
                     }
                     d.table(List.of("Кастомная метрика Prometheus", "PromQL-запрос", "Порог SLA", "Контроль"), ccCfg, null);
                 }
@@ -238,7 +266,7 @@ public class ReportService {
                 if (!envRows.isEmpty()) {
                     d.h2("Переменные запуска");
                     List<List<String>> envTable = envRows.stream()
-                            .map(e -> List.of(e.scope(), e.name(), e.value() != null ? e.value() : ""))
+                            .map(e -> cells(e.scope(), e.name(), e.value()))
                             .toList();
                     d.table(List.of("Где задана", "Переменная", "Значение"), envTable, null);
                 }
@@ -248,7 +276,7 @@ public class ReportService {
                 ResultData.MaxSummary max = data.maxCapacity();
                 if (max != null) {
                     d.bold("Поиск максимума: " + max.headline());
-                    if (!max.detail().isBlank()) {
+                    if (max.detail() != null && !max.detail().isBlank()) {
                         d.text(max.detail());
                     }
                     List<List<String>> summaryRows = new java.util.ArrayList<>();
@@ -257,7 +285,7 @@ public class ReportService {
                         if (!"SUCCESS".equals(s.status())) {
                             badSteps.add(summaryRows.size());
                         }
-                        summaryRows.add(List.of(
+                        summaryRows.add(cells(
                                 "Ступень " + s.stepNo(),
                                 f.n(s.levelPct(), 1) + " %",
                                 "NOT_RUN".equals(s.status()) ? "—" : f.time(s.windowStart()) + "–" + f.time(s.windowEnd()),
@@ -272,7 +300,7 @@ public class ReportService {
                 for (ResultData.StepRow s : data.steps()) {
                     d.h2("Ступень " + s.stepNo() + " — " + f.n(s.levelPct(), 1) + " % от модели: " + f.status(s.status()));
                     if (!s.reasons().isEmpty()) {
-                        d.text(String.join("; ", s.reasons()));
+                        d.text(String.join("; ", s.reasons().stream().filter(java.util.Objects::nonNull).toList()));
                     }
                     if (!s.ops().isEmpty()) {
                         List<List<String>> rows = new java.util.ArrayList<>();
@@ -281,7 +309,7 @@ public class ReportService {
                             if (!o.ok()) {
                                 bad.add(rows.size());
                             }
-                            rows.add(List.of(o.operation(), f.n(o.targetRate(), 2), f.n(o.actualRate(), 2), f.n(o.p50(), 0), f.n(o.p90(), 0),
+                            rows.add(cells(o.operation(), f.n(o.targetRate(), 2), f.n(o.actualRate(), 2), f.n(o.p50(), 0), f.n(o.p90(), 0),
                                     f.n(o.p95(), 0), f.n(o.p99(), 0), "p" + o.slaPercentile() + " ≤ " + Math.round(o.slaMs()),
                                     f.n(o.errorPct(), 2) + " / " + String.format(Locale.ROOT, "%.2f", o.maxErrorPct()), f.n(o.dropped(), 0)));
                         }
@@ -303,7 +331,7 @@ public class ReportService {
                             String statusTxt = cm.dataMissing()
                                     ? "нет данных"
                                     : (cm.observationOnly() ? "наблюдение" : (cm.ok() ? "в норме" : "нарушение"));
-                            customRows.add(List.of(cm.name(), fact, cm.thresholdText(), role, statusTxt));
+                            customRows.add(cells(cm.name(), fact, cm.thresholdText(), role, statusTxt));
                         }
                         d.table(List.of("Кастомная метрика Prometheus", "Факт (худшее за ступень)", "Порог", "Контроль", "Статус"), customRows, badCustom);
                     }
@@ -322,9 +350,9 @@ public class ReportService {
                 d.h1("Генераторы (справочно)");
                 d.muted("Сводка k6 по каждому генератору содержит накопленные за весь тест значения; для оценки SLA не используется.");
                 List<List<String>> genRows = data.generators().stream()
-                        .map(g -> List.of(
-                                g.generator() != null ? g.generator() : "",
-                                g.status() != null ? g.status() : "",
+                        .map(g -> cells(
+                                g.generator(),
+                                g.status(),
                                 g.exitCode() != null ? String.valueOf(g.exitCode()) : "—",
                                 f.n(g.cpuMax(), 0),
                                 f.n(g.iterations(), 0),
@@ -356,7 +384,13 @@ public class ReportService {
     public String renderHtml(long runId, Boolean abs, ChartStyle.SortBy sortBy, ChartStyle.SortDir sortDir, Boolean skipWarmup) {
         Run run = runService.get(runId);
         RunSnapshot snap = runService.snapshot(run);
+        if (snap == null) {
+            snap = RunSnapshot.EMPTY;
+        }
         ResultData data = results.getOrCompute(runId);
+        if (data == null) {
+            data = new ResultData(List.of(), false, null, Instant.now(), List.of());
+        }
         ReportConfig cfg = ReportConfig.fromRun(run);
         ChartStyle style = effectiveStyle(run, sortBy, sortDir);
         boolean skip = skipWarmup(run, skipWarmup);
@@ -369,7 +403,7 @@ public class ReportService {
         ctx.setVariable("warmupMinLabel", wSec > 0 ? String.format(Locale.ROOT, "%.1f мин", wSec / 60.0) : "");
         ctx.setVariable("sortBy", style.sortBy().name());
         ctx.setVariable("sortDir", style.sortDir().name());
-        ctx.setVariable("title", title(run));
+        ctx.setVariable("title", cleanXmlChars(title(run)));
         ctx.setVariable("run", run);
         ctx.setVariable("snap", snap);
         ctx.setVariable("data", data);
@@ -384,7 +418,34 @@ public class ReportService {
         ctx.setVariable("secGenerators", cfg.show("generators"));
         ctx.setVariable("fmt", new ReportFormat());
         ctx.setVariable("generatedAt", Instant.now());
-        return engine.process("reports/report", ctx);
+        return cleanXmlChars(engine.process("reports/report", ctx));
+    }
+
+    private static final java.util.regex.Pattern ANSI_CSI =
+            java.util.regex.Pattern.compile("\u001B\\[[0-9;?]*[ -/]*[@-~]");
+
+    /**
+     * Удаляет управляющие ANSI-последовательности (из stderr k6) и недопустимые в XML 1.0 кодовые точки,
+     * которые иначе вызывают INVALID_CHARACTER_ERR в W3CDom / PdfRendererBuilder при генерации PDF.
+     */
+    static String cleanXmlChars(String s) {
+        if (s == null || s.isEmpty()) {
+            return "";
+        }
+        String noAnsi = s.indexOf('\u001B') >= 0 ? ANSI_CSI.matcher(s).replaceAll("") : s;
+        StringBuilder sb = new StringBuilder(noAnsi.length());
+        for (int i = 0; i < noAnsi.length(); ) {
+            int cp = noAnsi.codePointAt(i);
+            i += Character.charCount(cp);
+            boolean validXml = cp == 0x9 || cp == 0xA || cp == 0xD
+                    || (cp >= 0x20 && cp <= 0xD7FF)
+                    || (cp >= 0xE000 && cp <= 0xFFFD)
+                    || (cp >= 0x10000 && cp <= 0x10FFFF);
+            if (validXml) {
+                sb.appendCodePoint(cp);
+            }
+        }
+        return sb.toString();
     }
 
     public byte[] renderPdf(long runId) {
@@ -436,7 +497,13 @@ public class ReportService {
     public String renderMarkdown(long runId, ReportConfig explicitCfg) {
         Run run = runService.get(runId);
         RunSnapshot snap = runService.snapshot(run);
+        if (snap == null) {
+            snap = RunSnapshot.EMPTY;
+        }
         ResultData data = results.getOrCompute(runId);
+        if (data == null) {
+            data = new ResultData(List.of(), false, null, Instant.now(), List.of());
+        }
         ReportConfig cfg = explicitCfg != null ? explicitCfg : ReportConfig.fromRun(run);
         var customChecksConfig = results.getEffectiveCustomChecks(run, snap);
         ReportFormat f = new ReportFormat();

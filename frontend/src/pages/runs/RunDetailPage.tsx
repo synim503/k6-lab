@@ -58,10 +58,12 @@ import {
   Star,
   Terminal,
   TrendingUp,
+  Upload,
   WrapText,
   X,
 } from 'lucide-react';
 import { apiFetch } from '@/lib/api';
+import { DashboardImportModal } from '@/components/charts/DashboardImportModal';
 import { Badge, Button, Card, CardBody, CardHeader, Input, Modal, Select, Spinner, Textarea } from '@/components/ui/primitives';
 import { useConfirm } from '@/components/ui/ConfirmContext';
 import { useAuth } from '@/context/AuthContext';
@@ -376,6 +378,7 @@ export function RunDetailPage() {
   const [savedReportSnap, setSavedReportSnap] = useState('');
   const [reportSettingsOpen, setReportSettingsOpen] = useState(false);
   const [reportPreviewOpen, setReportPreviewOpen] = useState(false);
+  const [dashboardImportOpen, setDashboardImportOpen] = useState(false);
   const [resultsSubTab, setResultsSubTab] = useState<'summary' | 'charts' | 'generators'>('summary');
   const [editingConclusion, setEditingConclusion] = useState(false);
   const [expandedStepNos, setExpandedStepNos] = useState<number[] | null>(null);
@@ -453,7 +456,12 @@ export function RunDetailPage() {
   };
 
   // Вкладка «Результаты и отчёт» загружается без таймера (перестроение только при смене фильтров графиков или по кнопке)
-  const { data: resData, isFetching: fetchingResults } = useQuery({
+  const {
+    data: resData,
+    error: resError,
+    refetch: refetchResults,
+    isFetching: fetchingResults,
+  } = useQuery({
     queryKey: ['run-results', id, repTimeAxis, repWarmup, repSortBy, repSortDir],
     queryFn: () => apiFetch(buildResultsApiUrl(false)),
     enabled: !!id,
@@ -793,10 +801,60 @@ export function RunDetailPage() {
     }
     if (mode === 'tab') {
       window.open(url, '_blank', 'noopener,noreferrer');
-    } else {
+      return;
+    }
+    try {
+      const res = await fetch(url, { credentials: 'same-origin' });
+      if (!res.ok) {
+        let errMsg = `Ошибка формирования отчёта (HTTP ${res.status})`;
+        const ct = res.headers.get('content-type') || '';
+        const text = await res.text();
+        if (ct.includes('application/json')) {
+          try {
+            const parsed = JSON.parse(text);
+            if (parsed?.error) {
+              errMsg = parsed.errorId ? `${parsed.error} (${parsed.errorId})` : parsed.error;
+            }
+          } catch {
+            // fallback below
+          }
+        } else if (text) {
+          const plain = text
+            .replace(/<style[\s\S]*?<\/style>/gi, ' ')
+            .replace(/<[^>]+>/g, ' ')
+            .replace(/\s+/g, ' ')
+            .trim();
+          if (plain) {
+            errMsg = plain.slice(0, 280);
+          }
+        }
+        toast.error(errMsg);
+        return;
+      }
+      const blob = await res.blob();
+      const cd = res.headers.get('content-disposition') || '';
+      let filename = url.split('?')[0].split('/').pop() || `run-${id}-report`;
+      const utf8Match = cd.match(/filename\*\s*=\s*UTF-8''([^;]+)/i);
+      const asciiMatch = cd.match(/filename\s*=\s*"?([^";]+)"?/i);
+      if (utf8Match?.[1]) {
+        try {
+          filename = decodeURIComponent(utf8Match[1].trim());
+        } catch {
+          filename = utf8Match[1].trim();
+        }
+      } else if (asciiMatch?.[1]) {
+        filename = asciiMatch[1].trim();
+      }
+      const blobUrl = URL.createObjectURL(blob);
       const a = document.createElement('a');
-      a.href = url;
+      a.href = blobUrl;
+      a.download = filename;
+      document.body.appendChild(a);
       a.click();
+      a.remove();
+      setTimeout(() => URL.revokeObjectURL(blobUrl), 5000);
+    } catch (err: any) {
+      toast.error(err?.message || 'Не удалось скачать отчёт');
     }
   };
 
@@ -2095,7 +2153,42 @@ export function RunDetailPage() {
       {/* ==================== Вкладка 3: Результаты и отчёт (разгруженный вид с подвкладками и аккордеонами) ==================== */}
       {tab === 'results' && (
         <div className="space-y-4">
-          {!resData ? (
+          {!resData && resError ? (
+            <Card className="p-5 border-rose-200 bg-rose-50/70 dark:border-rose-900/60 dark:bg-rose-950/20">
+              <div className="flex flex-wrap items-start justify-between gap-3">
+                <div className="space-y-1 text-xs">
+                  <div className="flex items-center gap-1.5 font-semibold text-rose-800 dark:text-rose-300">
+                    <AlertTriangle className="h-4 w-4 shrink-0" />
+                    <span>Не удалось загрузить результаты и отчёт</span>
+                  </div>
+                  <div className="text-rose-700 dark:text-rose-400 break-words">
+                    {(resError as Error)?.message || 'Внутренняя ошибка сервера при расчёте результатов'}
+                  </div>
+                </div>
+                <div className="flex items-center gap-2">
+                  <Button
+                    variant="outline"
+                    size="xs"
+                    loading={fetchingResults}
+                    onClick={() => void refetchResults()}
+                  >
+                    <RefreshCw className="h-3.5 w-3.5" />
+                    Повторить
+                  </Button>
+                  {run.terminal && (
+                    <Button
+                      variant="primary"
+                      size="xs"
+                      loading={refreshingResults}
+                      onClick={handleManualRefreshResults}
+                    >
+                      Пересчитать итоги
+                    </Button>
+                  )}
+                </div>
+              </div>
+            </Card>
+          ) : !resData ? (
             <Spinner label="Загрузка результатов…" />
           ) : (
             (() => {
@@ -2990,6 +3083,17 @@ export function RunDetailPage() {
                                   <option value="ASC">↑ возр.</option>
                                 </Select>
                               )}
+                              {run.scriptId != null && canEdit && (
+                                <Button
+                                  variant="outline"
+                                  size="xs"
+                                  onClick={() => setDashboardImportOpen(true)}
+                                  title="Импортировать графики из дашборда Grafana (v1/v2/CRD), VictoriaMetrics, ConfigMap или Perses"
+                                >
+                                  <Upload className="h-3.5 w-3.5" />
+                                  Импорт дашборда
+                                </Button>
+                              )}
                               {run.scriptId != null && (
                                 <Link to={`/scripts/${run.scriptId}/charts`}>
                                   <Button variant="outline" size="xs">
@@ -3001,8 +3105,16 @@ export function RunDetailPage() {
                           </Card>
 
                           {allReportCharts.length === 0 ? (
-                            <Card className="p-8 text-center text-xs text-slate-500">
-                              Графики отчёта для этого запуска не построены.
+                            <Card className="p-8 text-center text-xs text-slate-500 space-y-2.5">
+                              <div>Графики отчёта для этого запуска не построены.</div>
+                              {run.scriptId != null && canEdit && (
+                                <div>
+                                  <Button variant="outline" size="xs" onClick={() => setDashboardImportOpen(true)}>
+                                    <Upload className="h-3.5 w-3.5" />
+                                    Импортировать дашборд в графики отчёта
+                                  </Button>
+                                </div>
+                              )}
                             </Card>
                           ) : (
                             <div className="grid grid-cols-1 xl:grid-cols-2 gap-4">
@@ -3720,6 +3832,17 @@ export function RunDetailPage() {
           />
         </div>
       </Modal>
+
+      {run.scriptId != null && (
+        <DashboardImportModal
+          open={dashboardImportOpen}
+          onClose={() => setDashboardImportOpen(false)}
+          scriptId={run.scriptId}
+          onImported={() => {
+            void handleManualRefreshResults();
+          }}
+        />
+      )}
     </div>
   );
 }

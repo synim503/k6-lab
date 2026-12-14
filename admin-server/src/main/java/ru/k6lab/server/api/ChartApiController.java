@@ -45,7 +45,8 @@ import java.util.regex.Pattern;
 public class ChartApiController {
 
     private static final Pattern VAR_NAME = Pattern.compile("[A-Za-z_][A-Za-z0-9_]{0,63}");
-    private static final Pattern VAR_REF = Pattern.compile("\\$\\{([A-Za-z_][A-Za-z0-9_]*)(?::[^}]*)?}|\\$([A-Za-z_][A-Za-z0-9_]*)");
+    private static final Pattern VAR_REF = Pattern.compile(
+            "\\$\\{([A-Za-z_][A-Za-z0-9_]*)(?::[^}]*)?}|\\$([A-Za-z_][A-Za-z0-9_]*)|\\[\\[([A-Za-z_][A-Za-z0-9_]*)(?::[^\\]]*)?]]");
     private static final DateTimeFormatter RUN_DT = DateTimeFormatter.ofPattern("dd.MM HH:mm").withZone(ZoneId.systemDefault());
 
     private final ScriptService scripts;
@@ -319,24 +320,46 @@ public class ChartApiController {
     public Map<String, Object> importGrafana(@PathVariable Long id,
                                              @RequestParam(required = false) String json,
                                              @RequestParam(required = false) MultipartFile file,
+                                             @RequestParam(required = false) Long sourceId,
+                                             @RequestParam(required = false, defaultValue = "true") boolean overwrite,
                                              Principal user) throws IOException {
         scripts.get(id);
         String body = file != null && !file.isEmpty() ? new String(file.getBytes(), StandardCharsets.UTF_8) : json;
         var res = grafana.parse(body);
         if (res.panels().isEmpty()) {
-            throw new IllegalArgumentException("В дашборде нет панелей с запросами Prometheus"
+            throw new IllegalArgumentException("В дашборде нет панелей с запросами Prometheus/VictoriaMetrics"
                     + (res.skipped().isEmpty() ? "" : ". Пропущено: " + String.join("; ", res.skipped())));
+        }
+        Long effectiveSourceId = (sourceId != null && sourceId > 0) ? sourceId : null;
+        java.util.Set<String> occupiedNames = new java.util.HashSet<>();
+        if (!overwrite) {
+            store.list(id).forEach(t -> occupiedNames.add(t.name()));
         }
         String by = user != null ? user.getName() : "system";
         for (var pn : res.panels()) {
             Map<String, String> panelVars = panelVariables(pn, res.variables());
-            store.save(id, null, pn.name(), pn.queries(), pn.unit().isEmpty() ? null : pn.unit(), true, panelVars, by);
+            List<ChartTemplateStore.Query> queries = effectiveSourceId == null
+                    ? pn.queries()
+                    : pn.queries().stream()
+                    .map(q -> new ChartTemplateStore.Query(q.promql(), q.legend(), effectiveSourceId))
+                    .toList();
+            String targetName = pn.name();
+            if (!overwrite && occupiedNames.contains(targetName)) {
+                String base = targetName.length() > 110 ? targetName.substring(0, 110) : targetName;
+                for (int i = 2; occupiedNames.contains(targetName); i++) {
+                    targetName = base + " (" + i + ")";
+                }
+            }
+            occupiedNames.add(targetName);
+            store.save(id, null, targetName, queries, pn.unit().isEmpty() ? null : pn.unit(), true, panelVars, by);
         }
         long newVars = res.variables().entrySet().stream()
                 .filter(e -> variables.addIfAbsent(id, e.getKey(), e.getValue()))
                 .count();
+        String fmtBadge = res.format() == null || res.format().isBlank() ? "" : " [" + res.format() + "]";
         String msg = "Из дашборда" + (res.dashboardTitle().isBlank() ? "" : " «" + res.dashboardTitle() + "»")
-                + " создано графиков: " + res.panels().size()
+                + fmtBadge
+                + " импортировано графиков: " + res.panels().size()
                 + (res.variables().isEmpty() ? "" : ", переменных: " + res.variables().size()
                 + (newVars < res.variables().size() ? " (новых " + newVars + ", остальные уже были)" : ""))
                 + (res.skipped().isEmpty() ? "" : ". Пропущено панелей: " + res.skipped().size() + " (" + String.join("; ", res.skipped()) + ")");
@@ -347,6 +370,7 @@ public class ChartApiController {
         out.put("newVariablesCount", newVars);
         out.put("skipped", res.skipped());
         out.put("dashboardTitle", res.dashboardTitle());
+        out.put("format", res.format() == null ? "" : res.format());
         out.put("templates", store.list(id));
         out.put("variables", variables.list(id));
         out.put("message", msg);
@@ -388,14 +412,17 @@ public class ChartApiController {
             }
             var m = VAR_REF.matcher(txt);
             while (m.find()) {
-                String k = m.group(1) != null ? m.group(1) : m.group(2);
+                String k = m.group(1) != null ? m.group(1) : (m.group(2) != null ? m.group(2) : m.group(3));
                 if (k != null && dashVars.containsKey(k)) {
                     out.putIfAbsent(k, dashVars.get(k));
                 }
             }
         };
         scan.accept(pn.name());
-        pn.queries().forEach(q -> scan.accept(q.promql()));
+        pn.queries().forEach(q -> {
+            scan.accept(q.promql());
+            scan.accept(q.legend());
+        });
         return out;
     }
 

@@ -435,6 +435,9 @@ public class StepResultService {
     }
 
     ResultData build(Run run, RunSnapshot snap) {
+        if (snap == null) {
+            snap = RunSnapshot.EMPTY;
+        }
         Instant now = Instant.now();
         List<RunGenerator> gens = runService.generatorsOf(run.getId());
         List<ResultData.GenRow> genRows = genRows(run, gens);
@@ -455,7 +458,7 @@ public class StepResultService {
         Map<String, String> vars = varsForRun(run, snap);
         Map<String, StepAnalysis.OpSla> sla = new HashMap<>();
         for (RunSnapshot.OpInfo o : snap.operations()) {
-            if (o.enabled()) {
+            if (o != null && o.enabled() && o.name() != null) {
                 sla.put(o.name(), new StepAnalysis.OpSla(o.name(), o.slaPercentile(), o.slaThresholdMs(), o.maxErrorPct()));
             }
         }
@@ -463,14 +466,27 @@ public class StepResultService {
         List<ResultData.StepRow> rows = new ArrayList<>();
         List<StepAnalysis.StepVerdict> verdicts = new ArrayList<>();
         Map<Integer, Double> levels = new HashMap<>();
-        boolean terminal = run.getStatus().isTerminal();
+        boolean terminal = run.getStatus() != null && run.getStatus().isTerminal();
         long lagTrim = run.getInitSec() == null ? 0 : settings.pushIntervalSec();
         Instant finished = run.getFinishedAt() != null ? run.getFinishedAt() : now.minusSeconds(lagTrim);
         String error = null;
         List<RunStep> runSteps = effectiveSteps(run, snap);
         for (RunStep step : runSteps) {
             levels.put(step.getStepNo(), step.getLevelPct());
-            int holdSec = (int) Duration.between(step.getHoldStartAt(), step.getHoldEndAt()).getSeconds();
+            String label = step.getLabel();
+            if (step.getHoldStartAt() == null || step.getHoldEndAt() == null) {
+                List<ResultData.CustomMetricRow> notRunCustom = customRules.stream()
+                        .map(cr -> new ResultData.CustomMetricRow(
+                                CustomChartService.title(cr.name(), vars), cr.promql(), cr.normalizedCmp(),
+                                cr.threshold(), cr.unit(), cr.stepSla(), cr.autoStop(),
+                                null, "", true, true))
+                        .toList();
+                rows.add(new ResultData.StepRow(step.getStepNo(), label, step.getLevelPct(), "NOT_RUN", step.getHoldStartAt(),
+                        step.getHoldEndAt(), step.getHoldStartAt(), step.getHoldEndAt(), true, null, false,
+                        List.of("ступень не была выполнена"), List.of(), notRunCustom));
+                continue;
+            }
+            int holdSec = (int) Math.max(0L, Duration.between(step.getHoldStartAt(), step.getHoldEndAt()).getSeconds());
             Instant winStart = step.getHoldStartAt().plusSeconds(Math.min(SETTLE_SEC, holdSec / 4));
             boolean stepCompleted = !step.getHoldEndAt().isAfter(finished);
             Instant winEnd = stepCompleted ? step.getHoldEndAt() : finished;
@@ -481,7 +497,6 @@ public class StepResultService {
                 winEnd = winEnd.minusSeconds(trim);
             }
             long winSec = Duration.between(winStart, winEnd).getSeconds();
-            String label = step.getLabel();
             if (winSec < MIN_WINDOW_SEC) {
                 List<ResultData.CustomMetricRow> notRunCustom = customRules.stream()
                         .map(cr -> new ResultData.CustomMetricRow(
@@ -492,7 +507,7 @@ public class StepResultService {
                 String pendingReason;
                 if (terminal) {
                     pendingReason = "ступень не была выполнена (тест завершён раньше)";
-                } else if (!now.isBefore(step.getRampStartAt()) && now.isBefore(step.getHoldEndAt())) {
+                } else if (step.getRampStartAt() != null && !now.isBefore(step.getRampStartAt()) && now.isBefore(step.getHoldEndAt())) {
                     pendingReason = "ступень выполняется — идёт разгон / стабилизация (данные появятся через несколько секунд)";
                 } else {
                     pendingReason = "ожидает очереди (тест ещё выполняется)";
@@ -513,11 +528,14 @@ public class StepResultService {
                 verdicts.add(v);
                 List<ResultData.OpRow> ops = new ArrayList<>();
                 for (StepAnalysis.OpMetrics m : metrics) {
-                    StepAnalysis.OpSla s = sla.get(m.operation());
-                    StepAnalysis.OpVerdict ov = v.operations().stream().filter(x -> x.operation().equals(m.operation())).findFirst().orElseThrow();
+                    StepAnalysis.OpSla s = sla.getOrDefault(m.operation(), new StepAnalysis.OpSla(m.operation(), 95, 500, 1.0));
+                    StepAnalysis.OpVerdict ov = v.operations().stream()
+                            .filter(x -> java.util.Objects.equals(x.operation(), m.operation()))
+                            .findFirst()
+                            .orElse(null);
                     ops.add(new ResultData.OpRow(m.operation(), s.percentile(), s.thresholdMs(), s.maxErrorPct(), m.targetRatePerSec(),
                             m.actualRatePerSec(), m.p50(), m.p90(), m.p95(), m.p99(), m.errorPct(), m.dropped(), m.deviationPct(),
-                            ov.ok(), ov.dataMissing()));
+                            ov != null && ov.ok(), ov == null || ov.dataMissing()));
                 }
                 List<ResultData.CustomMetricRow> customRows = evaluatedCustom.stream()
                         .map(cr -> new ResultData.CustomMetricRow(
