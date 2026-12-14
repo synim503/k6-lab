@@ -2,7 +2,10 @@ package ru.k6lab.server.metrics;
 
 import com.fasterxml.jackson.databind.JsonNode;
 import com.fasterxml.jackson.databind.ObjectMapper;
+import org.slf4j.Logger;
+import org.slf4j.LoggerFactory;
 import org.springframework.stereotype.Component;
+import ru.k6lab.core.prom.PromQueries;
 import ru.k6lab.server.settings.SettingsService;
 
 import java.io.IOException;
@@ -15,10 +18,15 @@ import java.nio.charset.StandardCharsets;
 import java.time.Duration;
 import java.time.Instant;
 import java.util.ArrayList;
+import java.util.Collection;
+import java.util.Collections;
 import java.util.LinkedHashMap;
 import java.util.List;
+import java.util.Locale;
 import java.util.Map;
 import java.util.Optional;
+import java.util.Set;
+import java.util.concurrent.ConcurrentHashMap;
 
 /** Клиент HTTP API Prometheus (PromQL). Админка только читает; запись метрик делает k6 через remote write. */
 @Component
@@ -27,9 +35,14 @@ public class PrometheusClient {
     public record Sample(Map<String, String> labels, double value) {
     }
 
+    private static final Logger log = LoggerFactory.getLogger(PrometheusClient.class);
     private static final ObjectMapper MAPPER = new ObjectMapper();
 
     private final HttpClient http = HttpClient.newBuilder().connectTimeout(Duration.ofSeconds(5)).build();
+    private final Set<Long> highCardHttpHistRuns = Collections.newSetFromMap(new ConcurrentHashMap<>());
+    private final Set<String> highCardHttpHistScenarios = Collections.newSetFromMap(new ConcurrentHashMap<>());
+    private final Set<Long> highCardHttpCountRuns = Collections.newSetFromMap(new ConcurrentHashMap<>());
+    private final Set<String> highCardHttpCountScenarios = Collections.newSetFromMap(new ConcurrentHashMap<>());
 
     /** Instant query на момент at. NaN и пустые значения отбрасываются. */
     public List<Sample> query(SettingsService.Prometheus p, String promql, Instant at) throws IOException {
@@ -219,6 +232,241 @@ public class PrometheusClient {
     /** Доступность и права: тривиальный запрос. */
     public void ping(SettingsService.Prometheus p) throws IOException {
         call(p, "/api/v1/query", "query=1");
+    }
+
+    /** Instant query с разбивкой по метке scenario. */
+    public Map<String, Double> queryByScenario(SettingsService.Prometheus p, String promql, Instant at) throws IOException {
+        Map<String, Double> out = new LinkedHashMap<>();
+        for (Sample s : query(p, promql, at)) {
+            String sc = s.labels().get("scenario");
+            if (sc != null) {
+                out.put(sc, s.value());
+            }
+        }
+        return out;
+    }
+
+    /**
+     * Определяет ошибку превышения лимита числа временных рядов / сэмплов в VictoriaMetrics и Prometheus
+     * (например HTTP 422 «the number of matching timeseries exceeds 300000; ... -search.max* at vmselect»).
+     */
+    public static boolean isSeriesLimitError(Throwable e) {
+        Throwable cur = e;
+        int depth = 0;
+        while (cur != null && depth++ < 10) {
+            String m = cur.getMessage();
+            if (m != null && !m.isEmpty()) {
+                String low = m.toLowerCase(Locale.ROOT);
+                if (low.contains("exceeds")
+                        || low.contains("maxuniquetimeseries")
+                        || low.contains("maxtimeseries")
+                        || low.contains("search.max")
+                        || low.contains("series limit")
+                        || low.contains("samples limit")
+                        || low.contains("too many timeseries")
+                        || low.contains("too many series")
+                        || low.contains("load too many samples")
+                        || ((low.contains("422 ") || low.contains("http 422"))
+                        && (low.contains("search") || low.contains("timeseries") || low.contains("metricids")))) {
+                    return true;
+                }
+            }
+            cur = cur.getCause() == cur ? null : cur.getCause();
+        }
+        return false;
+    }
+
+    private static <T> void markBounded(Set<T> set, T key, int cap) {
+        if (set.size() >= cap) {
+            set.clear();
+        }
+        set.add(key);
+    }
+
+    private static List<String> cleanScenarios(Collection<String> scenarios) {
+        if (scenarios == null || scenarios.isEmpty()) {
+            return List.of();
+        }
+        return scenarios.stream().filter(s -> s != null && !s.isBlank()).distinct().toList();
+    }
+
+    /**
+     * Перцентили времени отклика по операциям (instant query) с автоматическим обходом лимита 300 000 серий VictoriaMetrics:
+     * при ошибке 422 на {@code http_req_duration_bucket} пробует пооперационные запросы {@code scenario="..."}, а для операций,
+     * которые сами по себе превышают лимит (например 600 тенантов × 7 генераторов × 170 корзин), переключается на
+     * низкокардинальную {@code iteration_duration_bucket} и кеширует флаг run, чтобы не повторять тяжёлые 422-запросы.
+     */
+    public Map<String, Double> queryPercentilesByScenario(SettingsService.Prometheus p, PromQueries.Names n, boolean helper,
+                                                          int percentile, long runId, long rangeSec,
+                                                          Collection<String> scenarios, Instant at) throws IOException {
+        if (helper) {
+            return queryByScenario(p, PromQueries.percentileMs(n, true, percentile, runId, rangeSec), at);
+        }
+        if (!highCardHttpHistRuns.contains(runId)) {
+            try {
+                return queryByScenario(p, PromQueries.percentileMs(n, false, percentile, runId, rangeSec), at);
+            } catch (IOException e) {
+                if (!isSeriesLimitError(e)) {
+                    throw e;
+                }
+                markBounded(highCardHttpHistRuns, runId, 512);
+                List<String> ops = cleanScenarios(scenarios);
+                if (ops.size() <= 1) {
+                    ops.forEach(sc -> markBounded(highCardHttpHistScenarios, runId + ":" + sc, 2048));
+                }
+                log.warn("Run {}: гистограмма {} превысила лимит числа серий Prometheus/VictoriaMetrics ({}) — переключение на пооперационный запрос / iteration_duration",
+                        runId, n.httpReqDuration(), e.getMessage());
+            }
+        }
+        Map<String, Double> out = new LinkedHashMap<>(
+                queryByScenario(p, PromQueries.iterationPercentileMs(n, percentile, runId, rangeSec), at));
+        List<String> ops = cleanScenarios(scenarios);
+        if (ops.size() > 1) {
+            for (String sc : ops) {
+                String scKey = runId + ":" + sc;
+                if (highCardHttpHistScenarios.contains(scKey)) {
+                    continue;
+                }
+                try {
+                    out.putAll(queryByScenario(p, PromQueries.httpPercentileMs(n, percentile, runId, sc, rangeSec), at));
+                } catch (IOException scEx) {
+                    if (!isSeriesLimitError(scEx)) {
+                        throw scEx;
+                    }
+                    markBounded(highCardHttpHistScenarios, scKey, 2048);
+                }
+            }
+        }
+        return out;
+    }
+
+    /** Перцентили времени отклика по операциям (range query) с тем же обходом лимита серий VictoriaMetrics. */
+    public Map<String, List<Point>> rangePercentilesByScenario(SettingsService.Prometheus p, PromQueries.Names n, boolean helper,
+                                                               int percentile, long runId, long windowSec,
+                                                               Collection<String> scenarios,
+                                                               Instant start, Instant end, int stepSec) throws IOException {
+        if (helper) {
+            return rangeByScenario(p, PromQueries.percentileMs(n, true, percentile, runId, windowSec), start, end, stepSec);
+        }
+        if (!highCardHttpHistRuns.contains(runId)) {
+            try {
+                return rangeByScenario(p, PromQueries.percentileMs(n, false, percentile, runId, windowSec), start, end, stepSec);
+            } catch (IOException e) {
+                if (!isSeriesLimitError(e)) {
+                    throw e;
+                }
+                markBounded(highCardHttpHistRuns, runId, 512);
+                List<String> ops = cleanScenarios(scenarios);
+                if (ops.size() <= 1) {
+                    ops.forEach(sc -> markBounded(highCardHttpHistScenarios, runId + ":" + sc, 2048));
+                }
+                log.warn("Run {}: range-запрос {} превысил лимит серий Prometheus/VictoriaMetrics ({}) — переключение на пооперационный запрос / iteration_duration",
+                        runId, n.httpReqDuration(), e.getMessage());
+            }
+        }
+        Map<String, List<Point>> out = new LinkedHashMap<>(
+                rangeByScenario(p, PromQueries.iterationPercentileMs(n, percentile, runId, windowSec), start, end, stepSec));
+        List<String> ops = cleanScenarios(scenarios);
+        if (ops.size() > 1) {
+            for (String sc : ops) {
+                String scKey = runId + ":" + sc;
+                if (highCardHttpHistScenarios.contains(scKey)) {
+                    continue;
+                }
+                try {
+                    out.putAll(rangeByScenario(p, PromQueries.httpPercentileMs(n, percentile, runId, sc, windowSec), start, end, stepSec));
+                } catch (IOException scEx) {
+                    if (!isSeriesLimitError(scEx)) {
+                        throw scEx;
+                    }
+                    markBounded(highCardHttpHistScenarios, scKey, 2048);
+                }
+            }
+        }
+        return out;
+    }
+
+    /** Процент ошибок HTTP по операциям (instant query) с защитой от лимита серий на http_req_duration_count. */
+    public Map<String, Double> queryHttpErrorPctByScenario(SettingsService.Prometheus p, PromQueries.Names n, long runId,
+                                                           long rangeSec, Collection<String> scenarios, Instant at) throws IOException {
+        if (!highCardHttpCountRuns.contains(runId)) {
+            try {
+                return queryByScenario(p, PromQueries.errorPct(n, PromQueries.FailureSource.HTTP, runId, rangeSec), at);
+            } catch (IOException e) {
+                if (!isSeriesLimitError(e)) {
+                    throw e;
+                }
+                markBounded(highCardHttpCountRuns, runId, 512);
+                List<String> ops = cleanScenarios(scenarios);
+                if (ops.size() <= 1) {
+                    ops.forEach(sc -> markBounded(highCardHttpCountScenarios, runId + ":" + sc, 2048));
+                }
+                log.warn("Run {}: счётчик ошибок {} превысил лимит серий Prometheus/VictoriaMetrics ({}) — резервный расчёт",
+                        runId, n.httpReqDuration(), e.getMessage());
+            }
+        }
+        Map<String, Double> out = new LinkedHashMap<>(
+                queryByScenario(p, PromQueries.httpFailedRateFallbackErrorPct(n, runId, rangeSec), at));
+        List<String> ops = cleanScenarios(scenarios);
+        if (ops.size() > 1) {
+            for (String sc : ops) {
+                String scKey = runId + ":" + sc;
+                if (highCardHttpCountScenarios.contains(scKey)) {
+                    continue;
+                }
+                try {
+                    out.putAll(queryByScenario(p, PromQueries.httpErrorPctForScenario(n, runId, sc, rangeSec), at));
+                } catch (IOException scEx) {
+                    if (!isSeriesLimitError(scEx)) {
+                        throw scEx;
+                    }
+                    markBounded(highCardHttpCountScenarios, scKey, 2048);
+                }
+            }
+        }
+        return out;
+    }
+
+    /** Процент ошибок HTTP по операциям (range query) с защитой от лимита серий на http_req_duration_count. */
+    public Map<String, List<Point>> rangeHttpErrorPctByScenario(SettingsService.Prometheus p, PromQueries.Names n, long runId,
+                                                                long windowSec, Collection<String> scenarios,
+                                                                Instant start, Instant end, int stepSec) throws IOException {
+        if (!highCardHttpCountRuns.contains(runId)) {
+            try {
+                return rangeByScenario(p, PromQueries.errorPct(n, PromQueries.FailureSource.HTTP, runId, windowSec), start, end, stepSec);
+            } catch (IOException e) {
+                if (!isSeriesLimitError(e)) {
+                    throw e;
+                }
+                markBounded(highCardHttpCountRuns, runId, 512);
+                List<String> ops = cleanScenarios(scenarios);
+                if (ops.size() <= 1) {
+                    ops.forEach(sc -> markBounded(highCardHttpCountScenarios, runId + ":" + sc, 2048));
+                }
+                log.warn("Run {}: range-счётчик ошибок {} превысил лимит серий Prometheus/VictoriaMetrics ({}) — резервный расчёт",
+                        runId, n.httpReqDuration(), e.getMessage());
+            }
+        }
+        Map<String, List<Point>> out = new LinkedHashMap<>(
+                rangeByScenario(p, PromQueries.httpFailedRateFallbackErrorPct(n, runId, windowSec), start, end, stepSec));
+        List<String> ops = cleanScenarios(scenarios);
+        if (ops.size() > 1) {
+            for (String sc : ops) {
+                String scKey = runId + ":" + sc;
+                if (highCardHttpCountScenarios.contains(scKey)) {
+                    continue;
+                }
+                try {
+                    out.putAll(rangeByScenario(p, PromQueries.httpErrorPctForScenario(n, runId, sc, windowSec), start, end, stepSec));
+                } catch (IOException scEx) {
+                    if (!isSeriesLimitError(scEx)) {
+                        throw scEx;
+                    }
+                    markBounded(highCardHttpCountScenarios, scKey, 2048);
+                }
+            }
+        }
+        return out;
     }
 
     private JsonNode call(SettingsService.Prometheus p, String path, String query) throws IOException {

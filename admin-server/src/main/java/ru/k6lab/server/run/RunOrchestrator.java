@@ -255,7 +255,7 @@ public class RunOrchestrator implements AgentEventListener {
         SettingsService.Prometheus prom = settings.prometheus();
         Messages.PrometheusParams promParams = prom.configured()
                 ? new Messages.PrometheusParams(prom.rwUrl(), prom.authHeaders(), settings.pushIntervalSec() + "s", true,
-                        settings.classicHistograms(), settings.onlyNeededHistograms() && settings.allowMetrics().isEmpty() ? keptHistograms() : List.of(),
+                        settings.classicHistograms(), settings.onlyNeededHistograms() ? keptHistogramsForPrepare() : List.of(),
                         allowedMetrics()) : null;
         String cmdId = UUID.randomUUID().toString();
         pendingCmds.put(cmdId, new CmdRef(run.getId(), rg.getGeneratorId(), "PREPARE"));
@@ -294,6 +294,16 @@ public class RunOrchestrator implements AgentEventListener {
     public List<String> keptHistograms() {
         ru.k6lab.core.prom.PromQueries.Names n = metricNames.names();
         return java.util.stream.Stream.of(n.opDuration(), n.iterationDuration(), n.httpReqDuration()).distinct().toList();
+    }
+
+    private List<String> keptHistogramsForPrepare() {
+        List<String> base = new ArrayList<>(keptHistograms());
+        for (String pat : settings.allowMetrics()) {
+            if (pat != null && !pat.isBlank() && !pat.contains("*") && !pat.contains("?")) {
+                base.add(pat.strip());
+            }
+        }
+        return base.stream().distinct().toList();
     }
 
     /** ws://host:port/agent/ws -> http://host:port/agent/artifact/{run}/{token}: агент качает архив с тем же сервером. */

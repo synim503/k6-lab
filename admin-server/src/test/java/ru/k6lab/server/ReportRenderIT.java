@@ -325,4 +325,89 @@ class ReportRenderIT extends AbstractIT {
             assertThat(r.getResponse().getContentAsByteArray()).isNotEmpty();
         }
     }
+
+    @Test
+    void rendersStepResultsAndChartsWhenVictoriaMetricsReturns422SeriesLimitOnHttpReqDuration() throws Exception {
+        settings.savePrometheus(prom.rwUrl(), prom.baseUrl(), SettingsService.AuthType.NONE, null, null, "");
+        Instant t0 = Instant.now().minusSeconds(1200);
+        java.util.concurrent.atomic.AtomicInteger vm422Count = new java.util.concurrent.atomic.AtomicInteger();
+        prom.respond((q, t) -> {
+            if (q.contains("k6_http_req_duration_seconds")) {
+                vm422Count.incrementAndGet();
+                throw new IllegalStateException("error occured during search: cannot fetch query results from vmstorage nodes: "
+                        + "error when searching for metricIDs in the current indexdb: the number of matching timeseries exceeds 300000; "
+                        + "either narrow down the search or increase -search.max* command-line flag values at vmselect");
+            }
+            if (q.contains("k6_iteration_duration_seconds")) {
+                return Map.of("tenantOp", 145.0);
+            }
+            if (q.contains("k6_iterations_total")) {
+                return Map.of("tenantOp", 20.0);
+            }
+            if (q.contains("k6_http_req_failed_rate")) {
+                return Map.of("tenantOp", 0.005);
+            }
+            return Map.of();
+        });
+
+        String n = UUID.randomUUID().toString().substring(0, 8);
+        ScriptVersion v = scripts.createFromUpload("rep-vm422-" + n, "", "s.js", new ByteArrayInputStream("""
+                import http from 'k6/http';
+                export function tenantOp() { http.get('http://localhost/t'); }
+                export default function () {}
+                """.getBytes(StandardCharsets.UTF_8)), "", null);
+        LoadForm f = new LoadForm();
+        LoadForm.OpForm o = new LoadForm.OpForm();
+        o.setName("tenantOp");
+        o.setExecFn("tenantOp");
+        o.setRatePerSec(20.0);
+        o.setExpectedDurationSec(0.1);
+        o.setSlaThresholdMs(500.0);
+        o.setSlaPercentile(95);
+        o.setMaxErrorPct(1.0);
+        f.getOps().add(o);
+        load.save(v.getScriptId(), f);
+        Script s = scripts.get(v.getScriptId());
+
+        Generator g = new Generator();
+        g.setName("rep-vm422-gen-" + n);
+        g.setHost("127.0.0.1");
+        g.setInstallDir("/opt/k6-agent");
+        g.setServerUrl("ws://127.0.0.1:1/agent/ws");
+        g.setStatus(Generator.Status.INSTALLING);
+        g = generators.save(g);
+
+        Run run = runService.create(new RunService.CreateRequest(s.getId(), List.of(new RunService.GeneratorSel(g.getId(), 1)),
+                Run.FailurePolicy.CONTINUE, 60));
+        runService.update(run.getId(), r -> {
+            r.setStatus(RunStatus.ABORTED);
+            r.setStopReason("прервано пользователем (Abort)");
+            r.setStartedAt(t0);
+            r.setPlannedStartAt(t0);
+            r.setFinishedAt(t0.plusSeconds(2L * STEP_SEC));
+        });
+        for (int i = 1; i <= 2; i++) {
+            Instant ramp = t0.plusSeconds((long) (i - 1) * STEP_SEC);
+            jdbc.update("insert into run_step (run_id, step_no, label, level_pct, ramp_start_at, hold_start_at, hold_end_at) values (?,?,?,?,?,?,?)",
+                    run.getId(), i, "ступень " + i, 100.0 * i, java.sql.Timestamp.from(ramp),
+                    java.sql.Timestamp.from(ramp.plusSeconds(20)), java.sql.Timestamp.from(ramp.plusSeconds(STEP_SEC)));
+        }
+
+        long id = run.getId();
+        var computed = results.compute(id);
+        assertThat(computed.prometheusOk()).as("error=%s", computed.error()).isTrue();
+        assertThat(computed.steps()).hasSize(2);
+        assertThat(computed.steps().get(0).ops()).hasSize(1);
+        assertThat(computed.steps().get(0).ops().get(0).p95()).isEqualTo(145.0);
+
+        MvcResult htmlRes = mvc.perform(get("/runs/" + id + "/report.html")).andReturn();
+        assertThat(htmlRes.getResponse().getStatus()).isEqualTo(200);
+        assertThat(htmlRes.getResponse().getContentAsString(StandardCharsets.UTF_8))
+                .contains("data:image/png;base64,")
+                .doesNotContain("exceeds 300000");
+
+        // Кеш high-cardinality run в PrometheusClient не должен спамить VictoriaMetrics десятками 422-запросов:
+        // максимум 1 сбой на гистограмме + 1 сбой на _count за весь расчёт 2 ступеней и графиков отчёта!
+        assertThat(vm422Count.get()).isLessThanOrEqualTo(2);
+    }
 }

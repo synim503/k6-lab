@@ -5,6 +5,7 @@ package main
 
 import (
 	"archive/zip"
+	"bytes"
 	"encoding/json"
 	"fmt"
 	"io"
@@ -59,6 +60,10 @@ func main() {
 	mf, _ := json.MarshalIndent(map[string]any{"items": items}, "", "  ")
 	if err := os.WriteFile(filepath.Join(dist, "manifest.json"), mf, 0o644); err != nil {
 		fmt.Fprintln(os.Stderr, err)
+		os.Exit(1)
+	}
+	if err := extractEmbeddedFonts(filepath.Join(root, "k6-lab")); err != nil {
+		fmt.Fprintln(os.Stderr, "fonts:", err)
 		os.Exit(1)
 	}
 	out := filepath.Join(root, "k6-lab-portable.zip")
@@ -150,4 +155,63 @@ func main() {
 			}
 		}
 	}
+}
+
+// extractEmbeddedFonts извлекает шрифты DejaVu (*.ttf) из BOOT-INF/lib/dejavu-fonts-*.jar внутри k6-lab-admin.jar
+// в каталог k6-lab/fonts/, чтобы start.sh / ctl.sh могли передать их fontconfig и sun.java2d.fontpath на headless Linux без шрифтов ОС.
+func extractEmbeddedFonts(appDir string) error {
+	jarPath := filepath.Join(appDir, "k6-lab-admin.jar")
+	if !exists(jarPath) {
+		return nil
+	}
+	zr, err := zip.OpenReader(jarPath)
+	if err != nil {
+		return err
+	}
+	defer zr.Close()
+	fontsDir := filepath.Join(appDir, "fonts")
+	if err := os.MkdirAll(fontsDir, 0o755); err != nil {
+		return err
+	}
+	extracted := 0
+	for _, f := range zr.File {
+		if !strings.HasPrefix(f.Name, "BOOT-INF/lib/dejavu-fonts-") || !strings.HasSuffix(f.Name, ".jar") {
+			continue
+		}
+		rc, err := f.Open()
+		if err != nil {
+			return err
+		}
+		innerBytes, err := io.ReadAll(rc)
+		_ = rc.Close()
+		if err != nil {
+			return err
+		}
+		innerZr, err := zip.NewReader(bytes.NewReader(innerBytes), int64(len(innerBytes)))
+		if err != nil {
+			return err
+		}
+		for _, zf := range innerZr.File {
+			if !strings.HasPrefix(zf.Name, "fonts/") || !strings.HasSuffix(strings.ToLower(zf.Name), ".ttf") {
+				continue
+			}
+			irc, err := zf.Open()
+			if err != nil {
+				return err
+			}
+			ttfBytes, err := io.ReadAll(irc)
+			_ = irc.Close()
+			if err != nil {
+				return err
+			}
+			if err := os.WriteFile(filepath.Join(fontsDir, filepath.Base(zf.Name)), ttfBytes, 0o644); err != nil {
+				return err
+			}
+			extracted++
+		}
+	}
+	if extracted == 0 {
+		return fmt.Errorf("не найдены шрифты DejaVu в %s", jarPath)
+	}
+	return nil
 }

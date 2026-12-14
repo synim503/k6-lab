@@ -137,10 +137,22 @@ public final class ChartRenderer {
 
     /** Метаданные строки табличной легенды: чистая подпись серии, колонки Last / Mean / Max и числовые значения для сортировки. */
     record LegendRow(XYSeries series, String label, String last, String mean, String max,
-                     double lastVal, double meanVal, double maxVal, boolean dashed) {
+                     double lastVal, double meanVal, double maxVal, boolean dashed, int rgb) {
+        LegendRow(XYSeries series, String label, String last, String mean, String max,
+                  double lastVal, double meanVal, double maxVal, boolean dashed) {
+            this(series, label, last, mean, max, lastVal, meanVal, maxVal, dashed, -1);
+        }
+
         LegendRow(XYSeries series, String label, String last, String mean, String max,
                   double lastVal, double meanVal, double maxVal) {
-            this(series, label, last, mean, max, lastVal, meanVal, maxVal, false);
+            this(series, label, last, mean, max, lastVal, meanVal, maxVal, false, -1);
+        }
+
+        int colorRgb(int fallback) {
+            if (series != null && series.getLineColor() != null) {
+                return series.getLineColor().getRGB() & 0xFFFFFF;
+            }
+            return rgb >= 0 ? (rgb & 0xFFFFFF) : fallback;
         }
 
         boolean hasStats() {
@@ -160,6 +172,49 @@ public final class ChartRenderer {
             };
         }
     }
+
+    /** Чистая модель серии (не зависит от XChart и java.awt.Font). */
+    record SeriesSpec(String label, double[] x, double[] y, int rgb, boolean dashed, boolean markers,
+                      double[] rawStats, boolean showStats) {
+        double maxY() {
+            double m = Double.NEGATIVE_INFINITY;
+            for (double v : y) {
+                if (Double.isFinite(v)) {
+                    m = Math.max(m, v);
+                }
+            }
+            return m;
+        }
+    }
+
+    /** Чистая спецификация карточки графика для XChart и автономного PureJavaChartRenderer. */
+    record PanelSpec(String title, String xTitle, String yTitle, List<SeriesSpec> series,
+                     TimeBase timeBase, ChartStyle style, boolean formatLargeY) {
+        List<LegendRow> legendRows() {
+            List<LegendRow> out = new ArrayList<>(series.size());
+            for (SeriesSpec s : series) {
+                String safe = s.label() == null ? "" : s.label();
+                double[] st = s.rawStats();
+                if (st == null) {
+                    double m = s.dashed() ? Double.NaN : s.maxY();
+                    out.add(new LegendRow(null, safe, null, null, null, Double.NaN, Double.NaN,
+                            Double.isFinite(m) ? m : Double.NaN, s.dashed(), s.rgb()));
+                } else if (s.showStats()) {
+                    out.add(new LegendRow(null, safe, num(st[0]), num(st[1]), num(st[2]),
+                            st[0], st[1], st[2], s.dashed(), s.rgb()));
+                } else {
+                    out.add(new LegendRow(null, safe, null, null, null,
+                            st[0], st[1], st[2], s.dashed(), s.rgb()));
+                }
+            }
+            return out;
+        }
+    }
+
+    /** Флаг автоматического переключения на PureJavaChartRenderer, если в ОС сломан/отсутствует AWT FontManager. */
+    private static volatile boolean awtFontsBroken;
+    /** Пакетный хук для тестов принудительного рендера через PureJavaChartRenderer. */
+    static volatile boolean forcePureJavaForTest;
 
     /** XYChart с изменяемым размером и метаданными для панели в стиле Grafana. */
     private static final class SizedChart extends XYChart {
@@ -210,7 +265,6 @@ public final class ChartRenderer {
         }
         Scaled sc = scaleUnits(unit, series);
         series = sc.series();
-        XYChart c = chart(title, sc.unit(), timeTitle());
         double top = 0;
         for (var pts : series.values()) {
             if (pts == null) {
@@ -222,23 +276,24 @@ public final class ChartRenderer {
                 }
             }
         }
-        if (top >= 1000) {
-            c.getStyler().setYAxisDecimalPattern("#,###"); // без «3E8» на оси
-        }
+        List<SeriesSpec> specs = new ArrayList<>();
+        Color[] palette = colors();
+        ChartStyle cs = style();
+        TimeBase tb = TIME.get();
         int i = 0;
         for (var e : series.entrySet()) {
             if (e.getValue() == null || e.getValue().isEmpty()) {
                 continue;
             }
-            timeLine(c, e.getKey(), e.getValue(), colors()[i++ % colors().length], false);
+            addTimeSpec(specs, e.getKey(), e.getValue(), palette[i++ % palette.length].getRGB() & 0xFFFFFF, false, tb, cs.stats());
         }
-        if (series.isEmpty() || c.getSeriesMap().isEmpty()) {
+        if (specs.isEmpty()) {
             return null;
         }
         if (warmupMin > 0) {
-            markWarmup(c, warmupMin);
+            addWarmupSpec(specs, warmupMin, tb);
         }
-        return img(title, c);
+        return renderSpec(new PanelSpec(title, timeTitle(), sc.unit(), specs, tb, cs, top >= 1000));
     }
 
     /** Единицы и значения после перевода: байты - в КБ/МБ/ГБ/ТБ. */
@@ -367,9 +422,10 @@ public final class ChartRenderer {
         if (steps.size() < 2) {
             return out;
         }
+        ChartStyle cs = style();
+        Color[] palette = colors();
         List<String> ops = steps.get(0).ops().stream().map(ResultData.OpRow::operation).toList();
         for (String op : ops) {
-            XYChart c = chart("Время ответа: " + op, "мс");
             List<Double> x = new ArrayList<>();
             List<Double> y = new ArrayList<>();
             double sla = 0;
@@ -389,12 +445,16 @@ public final class ChartRenderer {
             if (x.isEmpty()) {
                 continue;
             }
-            line(c, "p" + pn, x, y, colors()[0], true);
-            line(c, sla > 0 ? "SLA (" + num(sla) + " мс)" : "SLA", List.of(min(x), max(x)), List.of(sla, sla), red(), false);
-            out.add(img(c.getTitle(), c));
+            List<SeriesSpec> specs = new ArrayList<>();
+            addLineSpec(specs, "p" + pn, x, y, palette[0].getRGB() & 0xFFFFFF, true);
+            addLineSpec(specs, sla > 0 ? "SLA (" + num(sla) + " мс)" : "SLA",
+                    List.of(min(x), max(x)), List.of(sla, sla), red().getRGB() & 0xFFFFFF, false);
+            if (!specs.isEmpty()) {
+                out.add(renderSpec(new PanelSpec("Время ответа: " + op, "Уровень нагрузки, %", "мс", specs, null, cs, false)));
+            }
         }
-        XYChart rate = chart("Выполнение плана по интенсивности", "% от цели");
-        XYChart err = chart("Ошибки", "%");
+        List<SeriesSpec> rateSpecs = new ArrayList<>();
+        List<SeriesSpec> errSpecs = new ArrayList<>();
         int i = 0;
         for (String op : ops) {
             List<Double> x1 = new ArrayList<>();
@@ -415,19 +475,19 @@ public final class ChartRenderer {
                     y2.add(r.errorPct());
                 }
             }
-            Color col = colors()[i++ % colors().length];
+            int col = palette[i++ % palette.length].getRGB() & 0xFFFFFF;
             if (!x1.isEmpty()) {
-                line(rate, op, x1, y1, col, true);
+                addLineSpec(rateSpecs, op, x1, y1, col, true);
             }
             if (!x2.isEmpty()) {
-                line(err, op, x2, y2, col, true);
+                addLineSpec(errSpecs, op, x2, y2, col, true);
             }
         }
-        if (!rate.getSeriesMap().isEmpty()) {
-            out.add(img(rate.getTitle(), rate));
+        if (!rateSpecs.isEmpty()) {
+            out.add(renderSpec(new PanelSpec("Выполнение плана по интенсивности", "Уровень нагрузки, %", "% от цели", rateSpecs, null, cs, false)));
         }
-        if (!err.getSeriesMap().isEmpty()) {
-            out.add(img(err.getTitle(), err));
+        if (!errSpecs.isEmpty()) {
+            out.add(renderSpec(new PanelSpec("Ошибки", "Уровень нагрузки, %", "%", errSpecs, null, cs, false)));
         }
         return out;
     }
@@ -448,29 +508,34 @@ public final class ChartRenderer {
             return out;
         }
         List<RunSeriesService.OpSeries> ops = skipWarmup ? trimWarmup(rawOps) : rawOps;
-        XYChart rate = chart("Интенсивность: факт и план", "оп/с", timeTitle());
+        ChartStyle cs = style();
+        TimeBase tb = TIME.get();
+        String xTitle = timeTitle();
+        Color[] palette = colors();
+
+        List<SeriesSpec> rateSpecs = new ArrayList<>();
         int i = 0;
         for (RunSeriesService.OpSeries s : ops) {
-            Color col = colors()[i++ % colors().length];
+            int col = palette[i++ % palette.length].getRGB() & 0xFFFFFF;
             if (!s.actual().isEmpty()) {
-                timeLine(rate, s.op() + " факт", s.actual(), col, false);
+                addTimeSpec(rateSpecs, s.op() + " факт", s.actual(), col, false, tb, cs.stats());
             }
             if (!s.plan().isEmpty()) {
-                timeLine(rate, s.op() + " план", s.plan(), col, true);
+                addTimeSpec(rateSpecs, s.op() + " план", s.plan(), col, true, tb, cs.stats());
             }
         }
         double warm = ops.get(0).warmupMin();
-        if (!rate.getSeriesMap().isEmpty()) {
-            markWarmup(rate, warm);
-            out.add(img(rate.getTitle(), rate));
+        if (!rateSpecs.isEmpty()) {
+            addWarmupSpec(rateSpecs, warm, tb);
+            out.add(renderSpec(new PanelSpec("Интенсивность: факт и план", xTitle, "оп/с", rateSpecs, tb, cs, false)));
         }
         for (RunSeriesService.OpSeries s : ops) {
             if (s.pct().isEmpty()) {
                 continue;
             }
-            XYChart c = chart("Время ответа: " + s.op(), "мс", timeTitle());
-            timeLine(c, "p" + s.pctN(), s.pct(), colors()[0], false);
-            if (c.getSeriesMap().isEmpty()) {
+            List<SeriesSpec> pctSpecs = new ArrayList<>();
+            addTimeSpec(pctSpecs, "p" + s.pctN(), s.pct(), palette[0].getRGB() & 0xFFFFFF, false, tb, cs.stats());
+            if (pctSpecs.isEmpty()) {
                 continue;
             }
             double first = s.pct().get(0).min();
@@ -479,23 +544,23 @@ public final class ChartRenderer {
                 last = first + 1.0 / 60.0;
             }
             if (Double.isFinite(s.slaMs())) {
-                timeLine(c, s.slaMs() > 0 ? "SLA (" + num(s.slaMs()) + " мс)" : "SLA",
+                addTimeSpec(pctSpecs, s.slaMs() > 0 ? "SLA (" + num(s.slaMs()) + " мс)" : "SLA",
                         List.of(new RunSeriesService.Pt(first, s.slaMs()), new RunSeriesService.Pt(last, s.slaMs())),
-                        red(), true);
+                        red().getRGB() & 0xFFFFFF, true, tb, cs.stats());
             }
-            markWarmup(c, warm);
-            out.add(img(c.getTitle(), c));
+            addWarmupSpec(pctSpecs, warm, tb);
+            out.add(renderSpec(new PanelSpec("Время ответа: " + s.op(), xTitle, "мс", pctSpecs, tb, cs, false)));
         }
-        XYChart err = chart("Ошибки", "%", timeTitle());
+        List<SeriesSpec> errSpecs = new ArrayList<>();
         i = 0;
         for (RunSeriesService.OpSeries s : ops) {
-            Color col = colors()[i++ % colors().length];
+            int col = palette[i++ % palette.length].getRGB() & 0xFFFFFF;
             if (s.err().isEmpty()) {
                 continue;
             }
-            int before = err.getSeriesMap().size();
-            timeLine(err, s.op(), s.err(), col, false);
-            if (err.getSeriesMap().size() == before) {
+            int before = errSpecs.size();
+            addTimeSpec(errSpecs, s.op(), s.err(), col, false, tb, cs.stats());
+            if (errSpecs.size() == before) {
                 continue;
             }
             double first = s.err().get(0).min();
@@ -504,14 +569,14 @@ public final class ChartRenderer {
                 last = first + 1.0 / 60.0;
             }
             if (Double.isFinite(s.maxErrPct())) {
-                timeLine(err, s.op() + " порог (" + num(s.maxErrPct()) + "%)",
+                addTimeSpec(errSpecs, s.op() + " порог (" + num(s.maxErrPct()) + "%)",
                         List.of(new RunSeriesService.Pt(first, s.maxErrPct()), new RunSeriesService.Pt(last, s.maxErrPct())),
-                        col, true);
+                        col, true, tb, cs.stats());
             }
         }
-        if (!err.getSeriesMap().isEmpty()) {
-            markWarmup(err, warm);
-            out.add(img(err.getTitle(), err));
+        if (!errSpecs.isEmpty()) {
+            addWarmupSpec(errSpecs, warm, tb);
+            out.add(renderSpec(new PanelSpec("Ошибки", xTitle, "%", errSpecs, tb, cs, false)));
         }
         return out;
     }
@@ -576,22 +641,139 @@ public final class ChartRenderer {
         return out;
     }
 
+    private static void addTimeSpec(List<SeriesSpec> out, String name, List<RunSeriesService.Pt> pts,
+                                    int rgb, boolean dashed, TimeBase tb, boolean showStats) {
+        if (pts == null || pts.isEmpty()) {
+            return;
+        }
+        List<RunSeriesService.Pt> clean = pts.stream()
+                .filter(p -> p != null && Double.isFinite(p.min()) && Double.isFinite(p.v()))
+                .toList();
+        if (clean.isEmpty()) {
+            return;
+        }
+        double[] xs = new double[clean.size()];
+        double[] ys = new double[clean.size()];
+        for (int i = 0; i < clean.size(); i++) {
+            RunSeriesService.Pt p = clean.get(i);
+            xs[i] = tb != null ? (tb.originMs() + Math.round(p.min() * 60_000)) : p.min();
+            ys[i] = p.v();
+        }
+        String safeName = name == null || name.isBlank() ? "серия" : name;
+        double[] st = dashed ? null : rawStatsOf(clean);
+        out.add(new SeriesSpec(safeName, xs, ys, rgb, dashed, clean.size() == 1, st, showStats));
+    }
+
     /** Граница прогрева: вертикальная пунктирная линия на уровне максимума графика; всё левее - прогрев, он не оценивается. */
-    private static void markWarmup(XYChart c, double warmupMin) {
-        if (warmupMin <= 0 || c.getSeriesMap().isEmpty()) {
+    private static void addWarmupSpec(List<SeriesSpec> specs, double warmupMin, TimeBase tb) {
+        if (warmupMin <= 0 || specs.isEmpty()) {
             return;
         }
         double max = 0;
-        for (var s : c.getSeriesMap().values()) {
-            for (double v : s.getYData()) {
+        for (SeriesSpec s : specs) {
+            for (double v : s.y()) {
                 if (Double.isFinite(v)) {
                     max = Math.max(max, v);
                 }
             }
         }
-        timeLine(c, String.format(java.util.Locale.ROOT, "Прогрев до %.1f мин", warmupMin),
+        addTimeSpec(specs, String.format(java.util.Locale.ROOT, "Прогрев до %.1f мин", warmupMin),
                 List.of(new RunSeriesService.Pt(warmupMin, 0), new RunSeriesService.Pt(warmupMin, max <= 0 ? 1 : max * 1.05)),
-                warmupColor(), true);
+                warmupColor().getRGB() & 0xFFFFFF, true, tb, false);
+    }
+
+    private static void addLineSpec(List<SeriesSpec> out, String name, List<Double> x, List<Double> y, int rgb, boolean markers) {
+        if (x == null || y == null || x.isEmpty() || y.isEmpty()) {
+            return;
+        }
+        int len = Math.min(x.size(), y.size());
+        List<Double> cx = new ArrayList<>(len);
+        List<Double> cy = new ArrayList<>(len);
+        for (int i = 0; i < len; i++) {
+            Double xv = x.get(i);
+            Double yv = y.get(i);
+            if (xv != null && yv != null && Double.isFinite(xv) && Double.isFinite(yv)) {
+                cx.add(xv);
+                cy.add(yv);
+            }
+        }
+        if (cx.isEmpty()) {
+            return;
+        }
+        double[] xs = cx.stream().mapToDouble(Double::doubleValue).toArray();
+        double[] ys = cy.stream().mapToDouble(Double::doubleValue).toArray();
+        String safeName = name == null || name.isBlank() ? "серия" : name;
+        boolean dashed = !markers && safeName.startsWith("SLA");
+        out.add(new SeriesSpec(safeName, xs, ys, rgb, dashed, markers || xs.length == 1, null, false));
+    }
+
+    private static Img renderSpec(PanelSpec spec) {
+        String title = spec.title();
+        if (!awtFontsBroken && !forcePureJavaForTest) {
+            try {
+                byte[] png = renderSpecWithXChart(spec);
+                return new Img(title, "data:image/png;base64," + Base64.getEncoder().encodeToString(png));
+            } catch (Throwable t) {
+                if (!awtFontsBroken) {
+                    awtFontsBroken = true;
+                    log.warn("AWT/Fontconfig недоступен ({}), графики рисуются встроенным PureJavaChartRenderer",
+                            ru.k6lab.server.api.ErrorRef.rootCause(t));
+                }
+            }
+        }
+        try {
+            byte[] png = PureJavaChartRenderer.render(spec);
+            return new Img(title, "data:image/png;base64," + Base64.getEncoder().encodeToString(png));
+        } catch (IOException e) {
+            throw new IllegalStateException(e);
+        }
+    }
+
+    private static byte[] renderSpecWithXChart(PanelSpec spec) throws IOException {
+        XYChart c = chart(spec.title(), spec.yTitle(), spec.xTitle());
+        if (spec.formatLargeY()) {
+            c.getStyler().setYAxisDecimalPattern("#,###");
+        }
+        TimeBase tb = spec.timeBase();
+        if (tb != null) {
+            c.getStyler().setDatePattern(datePattern(tb));
+        }
+        for (SeriesSpec s : spec.series()) {
+            String key = uniqueSeriesKey(c, s.label());
+            List<Double> yList = new ArrayList<>(s.y().length);
+            for (double v : s.y()) {
+                yList.add(v);
+            }
+            XYSeries xs;
+            if (tb != null) {
+                List<java.util.Date> dList = new ArrayList<>(s.x().length);
+                for (double v : s.x()) {
+                    dList.add(new java.util.Date(Math.round(v)));
+                }
+                xs = c.addSeries(key, dList, yList);
+            } else {
+                List<Double> xList = new ArrayList<>(s.x().length);
+                for (double v : s.x()) {
+                    xList.add(v);
+                }
+                xs = c.addSeries(key, xList, yList);
+            }
+            Color col = new Color(s.rgb());
+            xs.setLineColor(col);
+            xs.setMarkerColor(col);
+            xs.setMarker(s.markers() || s.x().length == 1 ? SeriesMarkers.CIRCLE : SeriesMarkers.NONE);
+            xs.setLineStyle(s.dashed() ? DASH_STROKE : DATA_STROKE);
+            if (c instanceof SizedChart sc) {
+                sc.recordLegend(xs, s.label(), s.rawStats(), s.showStats(), s.dashed());
+            }
+        }
+        ChartStyle cs = spec.style();
+        c.getStyler().setLegendVisible(false);
+        applyPlotPolish(c);
+        List<LegendRow> allRows = collectLegendRows(c);
+        int totalSeries = allRows.size();
+        List<LegendRow> rows = cs.legend() == ChartStyle.Legend.NONE ? List.of() : sortAndCapLegendRows(allRows, cs);
+        return renderPanel(spec.title(), c, rows, totalSeries, cs);
     }
 
     private static String uniqueSeriesKey(XYChart c, String name) {
@@ -607,44 +789,6 @@ public final class ChartRenderer {
             2.2f, java.awt.BasicStroke.CAP_ROUND, java.awt.BasicStroke.JOIN_ROUND);
     private static final java.awt.BasicStroke DASH_STROKE = new java.awt.BasicStroke(
             1.5f, java.awt.BasicStroke.CAP_BUTT, java.awt.BasicStroke.JOIN_MITER, 10f, new float[]{5f, 4f}, 0f);
-
-    private static void timeLine(XYChart c, String name, List<RunSeriesService.Pt> pts, Color color, boolean dashed) {
-        if (pts == null || pts.isEmpty()) {
-            return;
-        }
-        List<RunSeriesService.Pt> clean = pts.stream()
-                .filter(p -> p != null && Double.isFinite(p.min()) && Double.isFinite(p.v()))
-                .toList();
-        if (clean.isEmpty()) {
-            return;
-        }
-        // у ряда с единственной точкой линии нет: рисуем маркер, остальные ряды - линией без маркеров
-        List<Double> y = clean.stream().map(RunSeriesService.Pt::v).toList();
-        String safeName = name == null || name.isBlank() ? "серия" : name;
-        String key = uniqueSeriesKey(c, safeName);
-        XYSeries s;
-        TimeBase tb = TIME.get();
-        if (tb != null) {
-            List<java.util.Date> x = clean.stream().map(p -> new java.util.Date(tb.originMs() + Math.round(p.min() * 60_000))).toList();
-            c.getStyler().setDatePattern(datePattern(tb));
-            s = c.addSeries(key, x, y);
-        } else {
-            List<Double> x = clean.stream().map(RunSeriesService.Pt::min).toList();
-            s = c.addSeries(key, x, y);
-        }
-        s.setLineColor(color);
-        s.setMarkerColor(color);
-        s.setMarker(clean.size() == 1 ? SeriesMarkers.CIRCLE : SeriesMarkers.NONE);
-        s.setLineStyle(dashed ? DASH_STROKE : DATA_STROKE);
-        if (c instanceof SizedChart sc) {
-            double[] st = dashed ? null : rawStatsOf(clean);
-            sc.recordLegend(s, safeName, st, style().stats(), dashed);
-        }
-    }
-
-    private static XYChart chart(String title, String yTitle) {
-        return chart(title, yTitle, "Уровень нагрузки, %");
-    }
 
     private static XYChart chart(String title, String yTitle, String xTitle) {
         ChartStyle cs = style();
@@ -682,36 +826,6 @@ public final class ChartRenderer {
         st.setChartPadding(10);
         st.setPlotContentSize(0.98);
         return c;
-    }
-
-    private static void line(XYChart c, String name, List<Double> x, List<Double> y, Color color, boolean markers) {
-        if (x == null || y == null || x.isEmpty() || y.isEmpty()) {
-            return;
-        }
-        int len = Math.min(x.size(), y.size());
-        List<Double> cx = new ArrayList<>(len);
-        List<Double> cy = new ArrayList<>(len);
-        for (int i = 0; i < len; i++) {
-            Double xv = x.get(i);
-            Double yv = y.get(i);
-            if (xv != null && yv != null && Double.isFinite(xv) && Double.isFinite(yv)) {
-                cx.add(xv);
-                cy.add(yv);
-            }
-        }
-        if (cx.isEmpty()) {
-            return;
-        }
-        String safeName = name == null || name.isBlank() ? "серия" : name;
-        XYSeries s = c.addSeries(uniqueSeriesKey(c, safeName), cx, cy);
-        s.setLineColor(color);
-        s.setMarkerColor(color);
-        s.setMarker(markers || cx.size() == 1 ? SeriesMarkers.CIRCLE : SeriesMarkers.NONE);
-        boolean dashed = !markers && safeName.startsWith("SLA");
-        s.setLineStyle(dashed ? DASH_STROKE : DATA_STROKE);
-        if (c instanceof SizedChart sc) {
-            sc.recordLegend(s, safeName, null, false, dashed);
-        }
     }
 
     /** Параметры панели в стиле Grafana и предел авто-ширины графика. */
@@ -766,21 +880,6 @@ public final class ChartRenderer {
                     }
                 }
             }
-        }
-    }
-
-    private static Img img(String title, XYChart c) {
-        ChartStyle cs = style();
-        c.getStyler().setLegendVisible(false);
-        applyPlotPolish(c);
-        try {
-            List<LegendRow> allRows = collectLegendRows(c);
-            int totalSeries = allRows.size();
-            List<LegendRow> rows = cs.legend() == ChartStyle.Legend.NONE ? List.of() : sortAndCapLegendRows(allRows, cs);
-            byte[] png = renderPanel(title, c, rows, totalSeries, cs);
-            return new Img(title, "data:image/png;base64," + Base64.getEncoder().encodeToString(png));
-        } catch (IOException e) {
-            throw new IllegalStateException(e);
         }
     }
 
@@ -848,14 +947,16 @@ public final class ChartRenderer {
     /** Вспомогательный метод для тестов: порядок имён серий в табличной легенде для заданного стиля. */
     static List<String> legendOrder(java.util.Map<String, List<RunSeriesService.Pt>> series, ChartStyle cs) {
         return with(cs, () -> {
-            XYChart c = chart("test", "", timeTitle());
+            List<SeriesSpec> specs = new ArrayList<>();
+            Color[] palette = colors();
             int i = 0;
             for (var e : series.entrySet()) {
-                if (!e.getValue().isEmpty()) {
-                    timeLine(c, e.getKey(), e.getValue(), colors()[i++ % colors().length], false);
+                if (e.getValue() != null && !e.getValue().isEmpty()) {
+                    addTimeSpec(specs, e.getKey(), e.getValue(), palette[i++ % palette.length].getRGB() & 0xFFFFFF, false, TIME.get(), cs.stats());
                 }
             }
-            return sortAndCapLegendRows(collectLegendRows(c), cs).stream().map(LegendRow::label).toList();
+            PanelSpec panel = new PanelSpec("test", timeTitle(), "", specs, TIME.get(), cs, false);
+            return sortAndCapLegendRows(panel.legendRows(), cs).stream().map(LegendRow::label).toList();
         });
     }
 
@@ -1224,6 +1325,9 @@ public final class ChartRenderer {
     }
 
     private static double maxOf(XYSeries s) {
+        if (s == null) {
+            return Double.NEGATIVE_INFINITY;
+        }
         double m = Double.NEGATIVE_INFINITY;
         for (double v : s.getYData()) {
             if (Double.isFinite(v)) {

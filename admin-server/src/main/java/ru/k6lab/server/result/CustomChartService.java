@@ -183,8 +183,8 @@ public class CustomChartService {
                 if (img != null) {
                     out.add(img);
                 }
-            } catch (RuntimeException | LinkageError | InternalError | java.awt.AWTError e) {
-                log.warn("Run {}: свой график «{}» не нарисован: {}", run.getId(), t.name(), e.toString());
+            } catch (Throwable e) {
+                log.warn("Run {}: свой график «{}» не нарисован: {}", run.getId(), t.name(), ru.k6lab.server.api.ErrorRef.rootCause(e));
             }
         }
         return out;
@@ -386,8 +386,8 @@ public class CustomChartService {
                 if (img != null) {
                     dataUri = img.dataUri();
                 }
-            } catch (RuntimeException | LinkageError | InternalError | java.awt.AWTError e) {
-                renderErr = "Не удалось нарисовать график: " + e.getMessage();
+            } catch (Throwable e) {
+                renderErr = "Не удалось нарисовать график: " + ru.k6lab.server.api.ErrorRef.rootCause(e);
             }
         }
         return new PreviewResult(dataUri != null, renderedTitle, dataUri, windowLabel, series.size(), elapsedMs(tStartNs), renderErr, diags);

@@ -72,25 +72,35 @@ public final class PromQueries {
      */
     public static String percentileMs(Names n, boolean helper, int percentile, long runId, long rangeSec) {
         if (helper) {
-            return quantile(n.opDuration(), n.classic(), percentile, runId, rangeSec);
+            return quantile(n.opDuration(), n.classic(), percentile, runId, null, rangeSec);
         }
         // у сценариев без HTTP-запросов (gRPC, брокеры, SQL) http_req_duration нет: для них берётся время итерации, иначе SLA было бы «нет данных»
-        return "(" + quantile(n.httpReqDuration(), n.classic(), percentile, runId, rangeSec) + ") or ("
-                + quantile(n.iterationDuration(), n.classic(), percentile, runId, rangeSec) + ")";
+        return "(" + quantile(n.httpReqDuration(), n.classic(), percentile, runId, null, rangeSec) + ") or ("
+                + quantile(n.iterationDuration(), n.classic(), percentile, runId, null, rangeSec) + ")";
+    }
+
+    /** Перцентиль времени HTTP-запросов (http_req_duration), мс, с опциональным фильтром по одной операции scenario (снижает кардинальность поиска в VictoriaMetrics). */
+    public static String httpPercentileMs(Names n, int percentile, long runId, String scenarioFilter, long rangeSec) {
+        return quantile(n.httpReqDuration(), n.classic(), percentile, runId, scenarioFilter, rangeSec);
     }
 
     /** Перцентиль времени метода целиком (итерации: все запросы, паузы и работа генератора), мс, по сценариям. Показатель здоровья генератора, не SLA. */
     public static String iterationPercentileMs(Names n, int percentile, long runId, long rangeSec) {
-        return quantile(n.iterationDuration(), n.classic(), percentile, runId, rangeSec);
+        return quantile(n.iterationDuration(), n.classic(), percentile, runId, null, rangeSec);
     }
 
-    private static String quantile(String metric, boolean classicHistogram, int percentile, long runId, long rangeSec) {
+    /** Перцентиль времени итерации с опциональным фильтром по конкретной операции scenario. */
+    public static String iterationPercentileMs(Names n, int percentile, long runId, String scenarioFilter, long rangeSec) {
+        return quantile(n.iterationDuration(), n.classic(), percentile, runId, scenarioFilter, rangeSec);
+    }
+
+    private static String quantile(String metric, boolean classicHistogram, int percentile, long runId, String scenarioFilter, long rangeSec) {
         if (classicHistogram) {
             // классические корзины: суммируем по всем генераторам с сохранением le, затем квантиль
-            return "histogram_quantile(" + (percentile / 100.0) + ", sum by (scenario, le) (increase(" + selector(metric + "_bucket", runId, null)
+            return "histogram_quantile(" + (percentile / 100.0) + ", sum by (scenario, le) (increase(" + selector(metric + "_bucket", runId, scenarioFilter)
                     + "[" + range(rangeSec) + "]))) * 1000";
         }
-        return "histogram_quantile(" + (percentile / 100.0) + ", sum by (scenario) (increase(" + selector(metric, runId, null)
+        return "histogram_quantile(" + (percentile / 100.0) + ", sum by (scenario) (increase(" + selector(metric, runId, scenarioFilter)
                 + "[" + range(rangeSec) + "]))) * 1000";
     }
 
@@ -114,17 +124,37 @@ public final class PromQueries {
                 // по счётчикам запросов за окно: http_req_failed в Prometheus - доля с начала теста отдельно по каждому набору меток
                 // (status, name, генератор), её среднее не взвешено числом запросов и не относится к окну.
                 // Для не-HTTP протоколов (gRPC, Kafka, SQL, WS), где http_req_duration отсутствует, но есть итерации — fallback на 0%.
-                String all = httpCount(n, runId, r, false);
-                String iterZero = "(sum by (scenario) (increase(" + selector(n.iterations(), runId, null) + "[" + r + "])) > 0) * 0";
-                yield "(100 * (" + httpCount(n, runId, r, true) + " / (" + all + " > 0) or " + all + " * 0)) or (" + iterZero + ")";
+                yield httpErrorPctForScenario(n, runId, null, rangeSec);
             }
             case CHECKS -> "100 * (1 - avg by (scenario) (avg_over_time(" + selector(n.checks(), runId, null) + "[" + r + "])))";
         };
     }
 
+    /** Процент HTTP-ошибок с опциональным фильтром по одной операции scenario. */
+    public static String httpErrorPctForScenario(Names n, long runId, String scenarioFilter, long rangeSec) {
+        String r = range(rangeSec);
+        String all = httpCount(n, runId, scenarioFilter, r, false);
+        String iterZero = "(sum by (scenario) (increase(" + selector(n.iterations(), runId, scenarioFilter) + "[" + r + "])) > 0) * 0";
+        return "(100 * (" + httpCount(n, runId, scenarioFilter, r, true) + " / (" + all + " > 0) or " + all + " * 0)) or (" + iterZero + ")";
+    }
+
+    /** Запасной расчёт процента ошибок HTTP при превышении лимита серий на http_req_duration_count (по http_req_failed_rate / iterations). */
+    public static String httpFailedRateFallbackErrorPct(Names n, long runId, long rangeSec) {
+        String r = range(rangeSec);
+        return "(100 * avg by (scenario) (avg_over_time(" + selector(n.httpReqFailed(), runId, null) + "[" + r
+                + "]))) or ((sum by (scenario) (increase(" + selector(n.iterations(), runId, null) + "[" + r + "])) > 0) * 0)";
+    }
+
     /** Число HTTP-запросов за окно по операциям (счётчик гистограммы http_req_duration); failedOnly - только неуспешные. */
-    private static String httpCount(Names n, long runId, String range, boolean failedOnly) {
-        String labels = "{test_run_id=\"" + runId + "\"" + (failedOnly ? ",expected_response=\"false\"" : "") + "}";
+    private static String httpCount(Names n, long runId, String scenarioFilter, String range, boolean failedOnly) {
+        StringBuilder labels = new StringBuilder("{test_run_id=\"").append(runId).append('"');
+        if (scenarioFilter != null) {
+            labels.append(",scenario=\"").append(escape(scenarioFilter)).append('"');
+        }
+        if (failedOnly) {
+            labels.append(",expected_response=\"false\"");
+        }
+        labels.append('}');
         return n.classic()
                 ? "sum by (scenario) (increase(" + n.httpReqDuration() + "_count" + labels + "[" + range + "]))"
                 : "sum by (scenario) (histogram_count(increase(" + n.httpReqDuration() + labels + "[" + range + "])))";

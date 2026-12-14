@@ -26,6 +26,22 @@ fi
 
 HTTP_PORT="${K6LAB_HTTP_PORT:-8080}"
 JAVA_OPTS_EFF="-Djava.awt.headless=true ${JAVA_OPTS:--Xmx1g}"
+FONT_PROP=""
+if [ -d "$DIR/fonts" ]; then
+  FONT_PROP="-Dsun.java2d.fontpath=$DIR/fonts"
+  if [ -z "${FONTCONFIG_FILE:-}" ] && { [ ! -f /etc/fonts/fonts.conf ] || ! command -v fc-list >/dev/null 2>&1 || [ -z "$(fc-list 2>/dev/null | head -n 1)" ]; }; then
+    mkdir -p "$RUN_DIR/fontconfig-cache" 2>/dev/null || true
+    cat > "$RUN_DIR/fonts.conf" <<EOF
+<?xml version="1.0"?>
+<!DOCTYPE fontconfig SYSTEM "fonts.dtd">
+<fontconfig>
+  <dir>$DIR/fonts</dir>
+  <cachedir>$RUN_DIR/fontconfig-cache</cachedir>
+</fontconfig>
+EOF
+    export FONTCONFIG_FILE="$RUN_DIR/fonts.conf"
+  fi
+fi
 
 resolve_java() {
   if [ -x "$DIR/jre/bin/java" ]; then
@@ -202,7 +218,7 @@ run_watchdog_loop() {
       fi
       cd "$DIR" || exit 1
       # shellcheck disable=SC2086
-      "$JAVA_BIN" $JAVA_OPTS_EFF -jar "$DIR/k6-lab-admin.jar" >> "$LOGFILE" 2>&1 < /dev/null &
+      "$JAVA_BIN" ${FONT_PROP:+"$FONT_PROP"} $JAVA_OPTS_EFF -jar "$DIR/k6-lab-admin.jar" >> "$LOGFILE" 2>&1 < /dev/null &
       _child=$!
       printf '%s\n' "$_child" > "$PIDFILE"
       wait "$_child" 2>/dev/null || true
@@ -370,10 +386,10 @@ start_direct() {
     # Чистый запуск одного процесса java (автоперезапуск обеспечивает crontab ensure раз в минуту)
     if command -v setsid >/dev/null 2>&1; then
       # shellcheck disable=SC2086
-      ( exec 9>&- 2>/dev/null || true; nohup setsid "$JAVA_BIN" $JAVA_OPTS_EFF -jar "$DIR/k6-lab-admin.jar" >> "$LOGFILE" 2>&1 < /dev/null & printf '%s\n' "$!" > "$PIDFILE" )
+      ( exec 9>&- 2>/dev/null || true; nohup setsid "$JAVA_BIN" ${FONT_PROP:+"$FONT_PROP"} $JAVA_OPTS_EFF -jar "$DIR/k6-lab-admin.jar" >> "$LOGFILE" 2>&1 < /dev/null & printf '%s\n' "$!" > "$PIDFILE" )
     else
       # shellcheck disable=SC2086
-      ( exec 9>&- 2>/dev/null || true; nohup "$JAVA_BIN" $JAVA_OPTS_EFF -jar "$DIR/k6-lab-admin.jar" >> "$LOGFILE" 2>&1 < /dev/null & printf '%s\n' "$!" > "$PIDFILE" )
+      ( exec 9>&- 2>/dev/null || true; nohup "$JAVA_BIN" ${FONT_PROP:+"$FONT_PROP"} $JAVA_OPTS_EFF -jar "$DIR/k6-lab-admin.jar" >> "$LOGFILE" 2>&1 < /dev/null & printf '%s\n' "$!" > "$PIDFILE" )
     fi
   fi
 

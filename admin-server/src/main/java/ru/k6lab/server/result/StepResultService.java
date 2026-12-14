@@ -599,16 +599,17 @@ public class StepResultService {
                                                    Instant at, SettingsService.Prometheus p) throws IOException {
         long runId = run.getId();
         boolean helper = snap.usesHelper();
+        List<String> opNames = snap.operations().stream().filter(RunSnapshot.OpInfo::enabled).map(RunSnapshot.OpInfo::name).toList();
         Map<Integer, Map<String, Double>> pct = new HashMap<>();
         for (int q : new int[]{50, 90, 95, 99}) {
-            pct.put(q, byScenario(prom.query(p, PromQueries.percentileMs(n, helper, q, runId, winSec), at)));
+            pct.put(q, prom.queryPercentilesByScenario(p, n, helper, q, runId, winSec, opNames, at));
         }
         Map<String, Double> rate = byScenario(prom.query(p, PromQueries.ratePerSec(n, runId, winSec), at));
         Map<String, Double> dropped = byScenario(prom.query(p, PromQueries.dropped(n, runId, winSec), at));
         Map<String, Double> errHelper = helper ? byScenario(prom.query(p, PromQueries.errorPct(n, PromQueries.FailureSource.HELPER, runId, winSec), at)) : Map.of();
         boolean anyHttp = !helper && snap.operations().stream().anyMatch(o -> o.enabled() && !"CHECKS".equals(o.failureSource()));
         boolean anyChecks = !helper && snap.operations().stream().anyMatch(o -> o.enabled() && "CHECKS".equals(o.failureSource()));
-        Map<String, Double> errHttp = anyHttp ? byScenario(prom.query(p, PromQueries.errorPct(n, PromQueries.FailureSource.HTTP, runId, winSec), at)) : Map.of();
+        Map<String, Double> errHttp = anyHttp ? prom.queryHttpErrorPctByScenario(p, n, runId, winSec, opNames, at) : Map.of();
         Map<String, Double> errChecks = anyChecks ? byScenario(prom.query(p, PromQueries.errorPct(n, PromQueries.FailureSource.CHECKS, runId, winSec), at)) : Map.of();
 
         List<StepAnalysis.OpMetrics> out = new ArrayList<>();

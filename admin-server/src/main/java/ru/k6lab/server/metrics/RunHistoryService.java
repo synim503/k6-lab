@@ -187,10 +187,11 @@ public class RunHistoryService {
         long runId = run.getId();
         boolean helper = snap.usesHelper();
         List<RunSnapshot.OpInfo> ops = snap.operations().stream().filter(RunSnapshot.OpInfo::enabled).toList();
+        List<String> opNames = ops.stream().map(RunSnapshot.OpInfo::name).toList();
 
         Map<Integer, Map<String, List<PrometheusClient.Point>>> pct = new HashMap<>();
         for (int q : ops.stream().map(RunSnapshot.OpInfo::slaPercentile).distinct().toList()) {
-            pct.put(q, prom.rangeByScenario(p, PromQueries.percentileMs(n, helper, q, runId, window), start, end, step));
+            pct.put(q, prom.rangePercentilesByScenario(p, n, helper, q, runId, window, opNames, start, end, step));
         }
         Map<Integer, Map<String, List<PrometheusClient.Point>>> iter = new HashMap<>();
         for (int q : ops.stream().map(RunSnapshot.OpInfo::slaPercentile).distinct().toList()) {
@@ -201,7 +202,7 @@ public class RunHistoryService {
         Map<String, List<PrometheusClient.Point>> errHelper = helper
                 ? prom.rangeByScenario(p, PromQueries.errorPct(n, PromQueries.FailureSource.HELPER, runId, window), start, end, step) : Map.of();
         Map<String, List<PrometheusClient.Point>> errHttp = ops.stream().anyMatch(o -> !helper && !"CHECKS".equals(o.failureSource()))
-                ? prom.rangeByScenario(p, PromQueries.errorPct(n, PromQueries.FailureSource.HTTP, runId, window), start, end, step) : Map.of();
+                ? prom.rangeHttpErrorPctByScenario(p, n, runId, window, opNames, start, end, step) : Map.of();
         Map<String, List<PrometheusClient.Point>> errChecks = ops.stream().anyMatch(o -> !helper && "CHECKS".equals(o.failureSource()))
                 ? prom.rangeByScenario(p, PromQueries.errorPct(n, PromQueries.FailureSource.CHECKS, runId, window), start, end, step) : Map.of();
         Map<Long, Double> vus = byTime(prom.rangePoints(p, PromQueries.totalVus(n, runId), start, end, step));

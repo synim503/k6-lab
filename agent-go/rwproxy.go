@@ -10,7 +10,10 @@ import (
 	"net/http"
 	"net/url"
 	"path"
+	"sort"
 	"strconv"
+	"strings"
+	"sync"
 	"sync/atomic"
 	"time"
 
@@ -46,8 +49,8 @@ var leLabels = func() []string {
 	return out
 }()
 
-// bucketsToClassic: накопительные счётчики для сетки le (без +Inf).
-func bucketsToClassic(h NativeHistogram) []float64 {
+// bucketsPerCell: ненакопительные счётчики попаданий по ячейкам сетки le (без +Inf).
+func bucketsPerCell(h NativeHistogram) []float64 {
 	per := make([]float64, len(leBounds))
 	per[0] += h.ZeroCount
 	idx := int64(0)
@@ -72,6 +75,12 @@ func bucketsToClassic(h NativeHistogram) []float64 {
 			idx++
 		}
 	}
+	return per
+}
+
+// bucketsToClassic: накопительные счётчики для сетки le (без +Inf).
+func bucketsToClassic(h NativeHistogram) []float64 {
+	per := bucketsPerCell(h)
 	cum := 0.0
 	for i := range per {
 		cum += per[i]
@@ -186,6 +195,47 @@ func filterSeriesNative(in []TimeSeries, keep map[string]bool, allow []string) [
 	return out
 }
 
+type rawHistState struct {
+	per   []float64
+	count float64
+	sum   float64
+}
+
+type aggHistState struct {
+	metric string
+	base   []Label
+	per    []float64
+	count  float64
+	sum    float64
+	lastTs int64
+}
+
+// keepK6ClassicHistLabel оставляет на классических корзинах _bucket/_count/_sum гистограмм k6 только метки,
+// нужные для расчёта перцентилей и ошибок по сценариям. Высококардинальные метки запросов (name, url, tenant, status и др.)
+// остаются на обычных счётчиках (k6_http_reqs_total), но не умножаются на 172 серии корзин le (иначе при 600 тенантах × 7 генераторах
+// число серий _bucket превышает лимит 300 000 в VictoriaMetrics).
+func keepK6ClassicHistLabel(k string) bool {
+	switch k {
+	case "test_run_id", "test_script", "generator", "scenario", "expected_response", "op":
+		return true
+	default:
+		return false
+	}
+}
+
+func sortedLabelsKey(metric string, sorted []Label) string {
+	var b strings.Builder
+	b.Grow(len(metric) + len(sorted)*24)
+	b.WriteString(metric)
+	for _, l := range sorted {
+		b.WriteByte(0)
+		b.WriteString(l.Name)
+		b.WriteByte('=')
+		b.WriteString(l.Value)
+	}
+	return b.String()
+}
+
 // RWProxy - локальный приёмник remote write на время одного run.
 type RWProxy struct {
 	URL       string // куда k6 должен отправлять метрики
@@ -196,6 +246,9 @@ type RWProxy struct {
 	headers   map[string]string
 	srv       *http.Server
 	client    *http.Client
+	mu        sync.Mutex
+	rawPrev   map[string]rawHistState
+	aggState  map[string]*aggHistState
 	Converted atomic.Int64
 	Forwarded atomic.Int64
 	Failed    atomic.Int64
@@ -211,7 +264,14 @@ func StartRWProxy(upstream string, headers map[string]string, keepHistograms ...
 	if err != nil {
 		return nil, err
 	}
-	p := &RWProxy{upstream: upstream, classic: true, headers: headers, client: &http.Client{Timeout: 20 * time.Second}}
+	p := &RWProxy{
+		upstream: upstream,
+		classic:  true,
+		headers:  headers,
+		client:   &http.Client{Timeout: 20 * time.Second},
+		rawPrev:  make(map[string]rawHistState),
+		aggState: make(map[string]*aggHistState),
+	}
 	if len(keepHistograms) > 0 {
 		p.keep = make(map[string]bool, len(keepHistograms))
 		for _, n := range keepHistograms {
@@ -265,7 +325,7 @@ func (p *RWProxy) handle(w http.ResponseWriter, r *http.Request) {
 	var out []TimeSeries
 	if p.classic {
 		var conv int
-		out, conv = convertSeriesAllow(series, p.keep, p.allow)
+		out, conv = p.convertClassicAggregated(series)
 		p.Converted.Add(int64(conv))
 	} else {
 		out = filterSeriesNative(series, p.keep, p.allow)
@@ -305,4 +365,146 @@ func (p *RWProxy) handle(w http.ResponseWriter, r *http.Request) {
 	}
 	p.Forwarded.Add(1)
 	w.WriteHeader(http.StatusNoContent)
+}
+
+// convertClassicAggregated преобразует native histograms в классические серии _bucket{le}/_count/_sum,
+// предварительно суммируя накопительные дельты гистограмм k6_* по сценариям (схлопывая высококардинальные метки
+// name/url/tenant/status, которые иначе умножаются на 172 серии корзин le). Обычные счётчики проходят со всеми метками.
+func (p *RWProxy) convertClassicAggregated(in []TimeSeries) (out []TimeSeries, converted int) {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+
+	var touchedKeys []string
+	touchedMaxTs := make(map[string]int64)
+
+	for _, ts := range in {
+		if len(ts.Histograms) == 0 {
+			if len(ts.Samples) > 0 {
+				if len(p.allow) > 0 {
+					ok := false
+					for _, l := range ts.Labels {
+						if l.Name == "__name__" && allowed(l.Value, p.allow) {
+							ok = true
+							break
+						}
+					}
+					if !ok {
+						continue
+					}
+				}
+				out = append(out, TimeSeries{Labels: ts.Labels, Samples: ts.Samples})
+			}
+			continue
+		}
+		name := ""
+		var rawBase []Label
+		for _, l := range ts.Labels {
+			if l.Name == "__name__" {
+				name = l.Value
+			} else {
+				rawBase = append(rawBase, l)
+			}
+		}
+		if p.keep != nil && !p.keep[name] {
+			continue
+		}
+		if len(p.allow) > 0 && !allowed(name, p.allow) {
+			continue
+		}
+		if !strings.HasPrefix(name, "k6_") {
+			for _, h := range ts.Histograms {
+				t := h.Ts
+				if t == 0 && len(ts.Samples) > 0 {
+					t = ts.Samples[0].Ts
+				}
+				cum := bucketsToClassic(h)
+				for i := range cum {
+					lbl := append(append([]Label(nil), rawBase...), Label{"__name__", name + "_bucket"}, Label{"le", leLabels[i]})
+					out = append(out, TimeSeries{Labels: lbl, Samples: []Sample{{cum[i], t}}})
+				}
+				inf := append(append([]Label(nil), rawBase...), Label{"__name__", name + "_bucket"}, Label{"le", "+Inf"})
+				out = append(out, TimeSeries{Labels: inf, Samples: []Sample{{h.Count, t}}})
+				out = append(out, TimeSeries{Labels: append(append([]Label(nil), rawBase...), Label{"__name__", name + "_count"}), Samples: []Sample{{h.Count, t}}})
+				out = append(out, TimeSeries{Labels: append(append([]Label(nil), rawBase...), Label{"__name__", name + "_sum"}), Samples: []Sample{{h.Sum, t}}})
+				converted++
+			}
+			continue
+		}
+
+		sort.Slice(rawBase, func(i, j int) bool { return rawBase[i].Name < rawBase[j].Name })
+		rawKey := sortedLabelsKey(name, rawBase)
+		var aggBase []Label
+		for _, l := range rawBase {
+			if keepK6ClassicHistLabel(l.Name) {
+				aggBase = append(aggBase, l)
+			}
+		}
+		aggKey := sortedLabelsKey(name, aggBase)
+		agg, ok := p.aggState[aggKey]
+		if !ok {
+			agg = &aggHistState{
+				metric: name,
+				base:   aggBase,
+				per:    make([]float64, len(leBounds)),
+			}
+			p.aggState[aggKey] = agg
+		}
+
+		for _, h := range ts.Histograms {
+			t := h.Ts
+			if t == 0 && len(ts.Samples) > 0 {
+				t = ts.Samples[0].Ts
+			}
+			curPer := bucketsPerCell(h)
+			prev, hasPrev := p.rawPrev[rawKey]
+			if !hasPrev || h.Count < prev.count-1e-9 {
+				for j, v := range curPer {
+					agg.per[j] += v
+				}
+				agg.count += h.Count
+				agg.sum += h.Sum
+			} else {
+				for j, v := range curPer {
+					if d := v - prev.per[j]; d > 0 {
+						agg.per[j] += d
+					}
+				}
+				if d := h.Count - prev.count; d > 0 {
+					agg.count += d
+				}
+				if d := h.Sum - prev.sum; d > 0 {
+					agg.sum += d
+				}
+			}
+			p.rawPrev[rawKey] = rawHistState{per: curPer, count: h.Count, sum: h.Sum}
+			if prevMax, seen := touchedMaxTs[aggKey]; !seen {
+				touchedKeys = append(touchedKeys, aggKey)
+				touchedMaxTs[aggKey] = t
+			} else if t > prevMax {
+				touchedMaxTs[aggKey] = t
+			}
+			converted++
+		}
+	}
+
+	for _, aggKey := range touchedKeys {
+		agg := p.aggState[aggKey]
+		t := touchedMaxTs[aggKey]
+		if agg.lastTs > 0 && t <= agg.lastTs {
+			t = agg.lastTs + 1
+		}
+		agg.lastTs = t
+		cum := 0.0
+		for i, v := range agg.per {
+			cum += v
+			lbl := append(append([]Label(nil), agg.base...), Label{"__name__", agg.metric + "_bucket"}, Label{"le", leLabels[i]})
+			out = append(out, TimeSeries{Labels: lbl, Samples: []Sample{{cum, t}}})
+		}
+		infCount := math.Max(agg.count, cum)
+		inf := append(append([]Label(nil), agg.base...), Label{"__name__", agg.metric + "_bucket"}, Label{"le", "+Inf"})
+		out = append(out, TimeSeries{Labels: inf, Samples: []Sample{{infCount, t}}})
+		out = append(out, TimeSeries{Labels: append(append([]Label(nil), agg.base...), Label{"__name__", agg.metric + "_count"}), Samples: []Sample{{infCount, t}}})
+		out = append(out, TimeSeries{Labels: append(append([]Label(nil), agg.base...), Label{"__name__", agg.metric + "_sum"}), Samples: []Sample{{agg.sum, t}}})
+	}
+	return out, converted
 }

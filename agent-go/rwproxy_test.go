@@ -270,3 +270,118 @@ func TestProxyPropagatesUpstreamErrors(t *testing.T) {
 		t.Fatal(resp.StatusCode)
 	}
 }
+
+func TestProxyAggregatesHighCardinalityK6HistogramsAcrossPushesAndBatches(t *testing.T) {
+	var batches [][]TimeSeries
+	up := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		raw, _ := io.ReadAll(r.Body)
+		dec, err := snappy.Decode(nil, raw)
+		if err != nil {
+			t.Fatalf("snappy decode: %v", err)
+		}
+		ts, err := parseWriteRequest(dec)
+		if err != nil {
+			t.Fatalf("parseWriteRequest: %v", err)
+		}
+		batches = append(batches, ts)
+		w.WriteHeader(http.StatusNoContent)
+	}))
+	defer up.Close()
+
+	proxy, err := StartRWProxy(up.URL+"/api/v1/write", nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer proxy.Close()
+
+	// 600 тенантов (590 успешных + 10 неуспешных) с динамическими метками name, url, tenant и status.
+	// Без агрегации один генератор отправлял бы 600 * 172 = 103 200 серий (на 7 генераторах > 720 000 -> HTTP 422 в VictoriaMetrics).
+	sendBatch := func(fromTenant, toTenant int, obsPerTenant int, tsMs int64) {
+		var body []byte
+		for i := fromTenant; i < toTenant; i++ {
+			var vals []float64
+			for k := 0; k < obsPerTenant; k++ {
+				vals = append(vals, 0.04+float64(k%10)*0.01)
+			}
+			h := nativeFromValues(vals, 3)
+			h.Ts = tsMs
+			exp := "true"
+			st := "200"
+			if i >= 590 {
+				exp = "false"
+				st = "500"
+			}
+			tID := string(rune('A'+(i%26))) + "-" + string(rune('0'+(i/100))) + string(rune('0'+((i/10)%10))) + string(rune('0'+(i%10)))
+			lbls := []Label{
+				{"__name__", "k6_http_req_duration_seconds"},
+				{"expected_response", exp},
+				{"generator", "gen-1"},
+				{"method", "POST"},
+				{"name", "https://api.local/v1/tenant/" + tID},
+				{"scenario", "st_send"},
+				{"status", st},
+				{"tenant", tID},
+				{"test_run_id", "129"},
+			}
+			body = append(body, encodeNative(lbls, h)...)
+		}
+		resp, err := http.Post(proxy.URL, "application/x-protobuf", bytes.NewReader(snappy.Encode(nil, body)))
+		if err != nil || resp.StatusCode != http.StatusNoContent {
+			t.Fatalf("push failed: %v %v", resp, err)
+		}
+	}
+
+	// Push 1 (t=5000): все 600 тенантов по 2 запроса (1180 ok + 20 fail = 1200)
+	sendBatch(0, 600, 2, 5000)
+	// Push 2 (t=10000), разбитый k6 на два отдельных HTTP POST с одинаковым timestamp=10000 (кумулятивно по 5 запросов = +3 дельты)
+	sendBatch(0, 300, 5, 10000)
+	sendBatch(300, 600, 5, 10000)
+
+	if len(batches) != 3 {
+		t.Fatalf("ожидалось 3 пересланных батча, получено %d", len(batches))
+	}
+	// В первом батче ровно 2 набора классических гистограмм (expected_response=true и false): 2 * (len(leBounds)+3) = 344 серии вместо 103 200!
+	wantPerGroup := len(leBounds) + 3
+	if len(batches[0]) != 2*wantPerGroup {
+		t.Fatalf("ожидалось %d агрегированных серий вместо 103200, получено %d", 2*wantPerGroup, len(batches[0]))
+	}
+
+	// Проверяем кумулятивные счётчики _count и строгое возрастание timestamp между двумя чанками одного тика t=10000
+	countOf := func(batch []TimeSeries, expResp string) (val float64, ts int64) {
+		for _, s := range batch {
+			isCount := false
+			matchExp := false
+			for _, l := range s.Labels {
+				if l.Name == "__name__" && l.Value == "k6_http_req_duration_seconds_count" {
+					isCount = true
+				}
+				if l.Name == "expected_response" && l.Value == expResp {
+					matchExp = true
+				}
+				if l.Name == "tenant" || l.Name == "name" || l.Name == "status" {
+					t.Fatalf("высококардинальная метка %s не должна попадать в классические корзины: %v", l.Name, s.Labels)
+				}
+			}
+			if isCount && matchExp {
+				return s.Samples[0].Value, s.Samples[0].Ts
+			}
+		}
+		t.Fatalf("не найден _count для expected_response=%s", expResp)
+		return 0, 0
+	}
+
+	ok1, ts1 := countOf(batches[0], "true")
+	fail1, _ := countOf(batches[0], "false")
+	if ok1 != 590*2 || fail1 != 10*2 || ts1 != 5000 {
+		t.Fatalf("push 1: ok=%v fail=%v ts=%d", ok1, fail1, ts1)
+	}
+	ok2a, ts2a := countOf(batches[1], "true") // тенанты 0..299 обновились до 5 (+3*300 = +900 -> 1180+900 = 2080)
+	ok2b, ts2b := countOf(batches[2], "true") // тенанты 300..589 обновились до 5 (+3*290 = +870 -> 2080+870 = 2950 = 590*5)
+	fail2b, _ := countOf(batches[2], "false") // тенанты 590..599 обновились до 5 (10*5 = 50)
+	if ok2a != 2080 || ok2b != 590*5 || fail2b != 10*5 {
+		t.Fatalf("push 2 cumulative counts: ok2a=%v ok2b=%v fail2b=%v", ok2a, ok2b, fail2b)
+	}
+	if !(ts2a == 10000 && ts2b == 10001) {
+		t.Fatalf("ожидались строго монотонные timestamps 10000 и 10001 без дублей, получено %d и %d", ts2a, ts2b)
+	}
+}

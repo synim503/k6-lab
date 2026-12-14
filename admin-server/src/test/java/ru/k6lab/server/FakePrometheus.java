@@ -56,7 +56,13 @@ public final class FakePrometheus implements AutoCloseable {
         String q = p.getOrDefault("query", "");
         queries.add(q);
         double t = Double.parseDouble(p.getOrDefault("time", "0"));
-        Map<String, Double> res = "1".equals(q) ? Map.of("", 1.0) : responder.apply(q, t);
+        Map<String, Double> res;
+        try {
+            res = "1".equals(q) ? Map.of("", 1.0) : responder.apply(q, t);
+        } catch (IllegalStateException err) {
+            sendError(ex, 422, "422", err.getMessage());
+            return;
+        }
         // агрегация по имени метрики: ключи ответа - имена метрик (метка __name__), иначе - значение метки scenario
         String labelName = q.startsWith("count by (__name__)") ? "__name__" : "scenario";
         StringBuilder sb = new StringBuilder("{\"status\":\"success\",\"data\":{\"resultType\":\"vector\",\"result\":[");
@@ -84,7 +90,13 @@ public final class FakePrometheus implements AutoCloseable {
         // ряд на каждый scenario из ответа responder, значения - по времени каждой точки (как настоящий query_range)
         Map<String, StringBuilder> series = new LinkedHashMap<>();
         for (double t = start; t <= end; t += step) {
-            Map<String, Double> res = responder.apply(q, t);
+            Map<String, Double> res;
+            try {
+                res = responder.apply(q, t);
+            } catch (IllegalStateException err) {
+                sendError(ex, 422, "422", err.getMessage());
+                return;
+            }
             if (res == null) {
                 continue;
             }
@@ -104,6 +116,16 @@ public final class FakePrometheus implements AutoCloseable {
                     .append(e.getValue()).append("]}");
         }
         send(ex, sb.append("]}}").toString());
+    }
+
+    private static void sendError(HttpExchange ex, int status, String errType, String errMsg) throws IOException {
+        String safe = (errMsg == null ? "" : errMsg).replace("\\", "\\\\").replace("\"", "\\\"");
+        byte[] b = ("{\"status\":\"error\",\"errorType\":\"" + errType + "\",\"error\":\"" + safe + "\"}")
+                .getBytes(StandardCharsets.UTF_8);
+        ex.getResponseHeaders().add("Content-Type", "application/json");
+        ex.sendResponseHeaders(status, b.length);
+        ex.getResponseBody().write(b);
+        ex.close();
     }
 
     private static void send(HttpExchange ex, String body) throws IOException {

@@ -474,9 +474,10 @@ public class RunMonitor {
                            SettingsService.Prometheus p, com.fasterxml.jackson.databind.JsonNode cfg, Instant start, boolean average) throws IOException {
         PromQueries.Names n = names.names();
         boolean helper = snap.usesHelper();
+        List<String> opNames = snap.operations().stream().filter(RunSnapshot.OpInfo::enabled).map(RunSnapshot.OpInfo::name).toList();
         Map<Integer, Map<String, Double>> pct = new HashMap<>();
         for (int q : snap.operations().stream().filter(RunSnapshot.OpInfo::enabled).map(RunSnapshot.OpInfo::slaPercentile).distinct().toList()) {
-            pct.put(q, byScenario(prom.query(p, PromQueries.percentileMs(n, helper, q, runId, windowSec), at)));
+            pct.put(q, prom.queryPercentilesByScenario(p, n, helper, q, runId, windowSec, opNames, at));
         }
         Map<Integer, Map<String, Double>> iterPct = new HashMap<>();
         for (int q : snap.operations().stream().filter(RunSnapshot.OpInfo::enabled).map(RunSnapshot.OpInfo::slaPercentile).distinct().toList()) {
@@ -493,7 +494,7 @@ public class RunMonitor {
         boolean anyHttp = !helper && snap.operations().stream().anyMatch(o -> o.enabled() && !"CHECKS".equals(o.failureSource()));
         boolean anyChecks = !helper && snap.operations().stream().anyMatch(o -> o.enabled() && "CHECKS".equals(o.failureSource()));
         if (anyHttp) {
-            errHttp = byScenario(prom.query(p, PromQueries.errorPct(n, PromQueries.FailureSource.HTTP, runId, windowSec), at));
+            errHttp = prom.queryHttpErrorPctByScenario(p, n, runId, windowSec, opNames, at);
         }
         if (anyChecks) {
             errChecks = byScenario(prom.query(p, PromQueries.errorPct(n, PromQueries.FailureSource.CHECKS, runId, windowSec), at));
