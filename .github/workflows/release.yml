@@ -16,12 +16,32 @@ jobs:
       - uses: actions/checkout@v4
         with:
           lfs: false           # тянем из LFS только нужное (ниже): vendor/maven на GitHub не нужен, там есть интернет
-      - name: Git LFS - k6, k6 с расширениями xk6 и JRE 17 (без vendor/maven, чтобы не тратить трафик LFS)
-        run: git lfs pull --include="vendor/k6/*,vendor/xk6/*,vendor/jre/*"
+      - name: Бинари k6, xk6 и JRE 17 (Git LFS с автоматическим fallback на предыдущий GitHub Release + Adoptium при исчерпании квоты LFS)
+        run: |
+          git lfs pull --include="vendor/k6/*,vendor/xk6/*,vendor/jre/*" || true
+          if [ "$(wc -c < vendor/k6/k6-linux-amd64 2>/dev/null || echo 0)" -lt 1000000 ]; then
+            echo "== Квота Git LFS исчерпана — берём проверенные k6/xk6 из последнего релиза GitHub"
+            TMP_REL="$(mktemp -d)"
+            curl -fsSL --retry 3 -o "$TMP_REL/prev.zip" "https://github.com/${GITHUB_REPOSITORY}/releases/latest/download/k6-lab-portable.zip"
+            unzip -q "$TMP_REL/prev.zip" "k6-lab/dist/k6/*" "k6-lab/dist/xk6/*" -d "$TMP_REL"
+            mkdir -p vendor/k6 vendor/xk6
+            for arch in amd64 arm64; do
+              cp "$TMP_REL/k6-lab/dist/k6/linux-$arch/k6" "vendor/k6/k6-linux-$arch"
+              cp "$TMP_REL/k6-lab/dist/xk6/full/linux-$arch/k6" "vendor/xk6/xk6-linux-$arch"
+            done
+            rm -rf "$TMP_REL"
+          fi
+          if [ "$(wc -c < vendor/jre/temurin-jre17-linux-amd64.tar.gz 2>/dev/null || echo 0)" -lt 1000000 ]; then
+            echo "== Скачивание Temurin JRE 17 с Adoptium API"
+            mkdir -p vendor/jre
+            curl -fsSL --retry 3 -o vendor/jre/temurin-jre17-linux-amd64.tar.gz "https://api.adoptium.net/v3/binary/latest/17/ga/linux/x64/jre/hotspot/normal/eclipse"
+            curl -fsSL --retry 3 -o vendor/jre/temurin-jre17-linux-arm64.tar.gz "https://api.adoptium.net/v3/binary/latest/17/ga/linux/aarch64/jre/hotspot/normal/eclipse"
+          fi
       - uses: actions/setup-java@v4
         with:
           distribution: temurin
           java-version: '17'
+          cache: 'maven'
       - uses: actions/setup-go@v5
         with:
           go-version: '1.22'
@@ -29,7 +49,7 @@ jobs:
         run: chmod +x mvnw build.sh scripts/*.sh scripts/portable/*.sh
       - name: Сборка (jar, Go-агенты, k6, JRE, архивы)
         # тесты прогоняются локально; в релизной сборке они не нужны и могут задержать публикацию
-        run: bash ./build.sh
+        run: bash ./build.sh --online
       - name: Нарезка архивов частями ≤ 20 МБ (облегчённый slim без JRE и полный с JRE)
         run: |
           cd portable
