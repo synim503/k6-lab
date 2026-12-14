@@ -86,8 +86,10 @@ public class RunResultController {
                                        @RequestParam(required = false) String time,
                                        @RequestParam(required = false) String sort,
                                        @RequestParam(required = false) String dir,
-                                       @RequestParam(required = false) String warmup) {
-        byte[] body = reports.renderHtml(id, absTime(time), parseSortBy(sort), parseSortDir(dir), parseSkipWarmup(warmup))
+                                       @RequestParam(required = false) String warmup,
+                                       @RequestParam(required = false) Long fromOffset,
+                                       @RequestParam(required = false) Long toOffset) {
+        byte[] body = reports.renderHtml(id, absTime(time), parseSortBy(sort), parseSortDir(dir), parseSkipWarmup(warmup), fromOffset, toOffset)
                 .getBytes(StandardCharsets.UTF_8);
         ResponseEntity.BodyBuilder b = ResponseEntity.ok().contentType(new MediaType("text", "html", StandardCharsets.UTF_8));
         if (download) {
@@ -145,29 +147,35 @@ public class RunResultController {
     public ResponseEntity<byte[]> docx(@PathVariable Long id, @RequestParam(required = false) String time,
                                        @RequestParam(required = false) String sort,
                                        @RequestParam(required = false) String dir,
-                                       @RequestParam(required = false) String warmup) {
+                                       @RequestParam(required = false) String warmup,
+                                       @RequestParam(required = false) Long fromOffset,
+                                       @RequestParam(required = false) Long toOffset) {
         String rawTitle = ReportService.title(runService.get(id));
         String name = (rawTitle == null || rawTitle.isBlank() ? ("run-" + id) : rawTitle)
                 .replaceAll("[\\\\/:*?\"<>|\\r\\n]", "_");
         return ResponseEntity.ok().contentType(MediaType.parseMediaType(DOCX))
                 .header(HttpHeaders.CONTENT_DISPOSITION, ContentDisposition.attachment().filename(name + " (запуск " + id + ").docx", StandardCharsets.UTF_8).build().toString())
-                .body(reports.renderDocx(id, absTime(time), parseSortBy(sort), parseSortDir(dir), parseSkipWarmup(warmup)));
+                .body(reports.renderDocx(id, absTime(time), parseSortBy(sort), parseSortDir(dir), parseSkipWarmup(warmup), fromOffset, toOffset));
     }
 
     @GetMapping(value = "/report.pdf", produces = MediaType.APPLICATION_PDF_VALUE)
     public ResponseEntity<byte[]> pdf(@PathVariable Long id, @RequestParam(required = false) String time,
                                       @RequestParam(required = false) String sort,
                                       @RequestParam(required = false) String dir,
-                                      @RequestParam(required = false) String warmup) {
+                                      @RequestParam(required = false) String warmup,
+                                      @RequestParam(required = false) Long fromOffset,
+                                      @RequestParam(required = false) Long toOffset) {
         return ResponseEntity.ok().contentType(MediaType.APPLICATION_PDF)
                 .header(HttpHeaders.CONTENT_DISPOSITION, ContentDisposition.attachment().filename("run-" + id + "-report.pdf").build().toString())
-                .body(reports.renderPdf(id, absTime(time), parseSortBy(sort), parseSortDir(dir), parseSkipWarmup(warmup)));
+                .body(reports.renderPdf(id, absTime(time), parseSortBy(sort), parseSortDir(dir), parseSkipWarmup(warmup), fromOffset, toOffset));
     }
 
     @GetMapping(value = "/report.md", produces = "text/markdown;charset=UTF-8")
     public ResponseEntity<byte[]> markdown(@PathVariable Long id,
-                                           @RequestParam(defaultValue = "false") boolean inline) {
-        byte[] body = reports.renderMarkdown(id).getBytes(StandardCharsets.UTF_8);
+                                           @RequestParam(defaultValue = "false") boolean inline,
+                                           @RequestParam(required = false) Long fromOffset,
+                                           @RequestParam(required = false) Long toOffset) {
+        byte[] body = reports.renderMarkdown(id, null, fromOffset, toOffset).getBytes(StandardCharsets.UTF_8);
         ResponseEntity.BodyBuilder b = ResponseEntity.ok()
                 .contentType(new MediaType("text", "markdown", StandardCharsets.UTF_8));
         if (!inline) {

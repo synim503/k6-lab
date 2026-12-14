@@ -410,4 +410,150 @@ class ReportRenderIT extends AbstractIT {
         // максимум 1 сбой на гистограмме + 1 сбой на _count за весь расчёт 2 ступеней и графиков отчёта!
         assertThat(vm422Count.get()).isLessThanOrEqualTo(2);
     }
+
+    @Test
+    void reportTimeWindowShiftClipsStepsChartsAndExportsWithoutMutatingSavedRunResult() throws Exception {
+        settings.savePrometheus(prom.rwUrl(), prom.baseUrl(), SettingsService.AuthType.NONE, null, null, "");
+        Instant t0 = Instant.now().truncatedTo(java.time.temporal.ChronoUnit.SECONDS).minusSeconds(3600);
+        Instant step3Start = t0.plusSeconds(2L * STEP_SEC);
+        prom.respond((q, t) -> {
+            boolean inTailStep3 = t != null && t > step3Start.getEpochSecond();
+            if (q.contains("histogram_quantile")) {
+                return Map.of("work", inTailStep3 ? 950.0 : 110.0);
+            }
+            if (q.startsWith("100 *") || q.startsWith("(100 *") || q.contains("expected_response")) {
+                return Map.of("work", 0.0);
+            }
+            if (q.contains("k6_iterations_total")) {
+                return Map.of("work", 15.0);
+            }
+            if (q.contains("cpu_usage")) {
+                return Map.of("host-a", inTailStep3 ? 95.0 : 58.0);
+            }
+            return Map.of();
+        });
+
+        String n = UUID.randomUUID().toString().substring(0, 8);
+        ScriptVersion v = scripts.createFromUpload("rep-win-" + n, "", "s.js", new ByteArrayInputStream("""
+                import http from 'k6/http';
+                export function work() { http.get('http://localhost/w'); }
+                export default function () {}
+                """.getBytes(StandardCharsets.UTF_8)), "", null);
+        LoadForm f = new LoadForm();
+        LoadForm.OpForm o = new LoadForm.OpForm();
+        o.setName("work");
+        o.setExecFn("work");
+        o.setRatePerSec(15.0);
+        o.setExpectedDurationSec(0.1);
+        o.setSlaThresholdMs(500.0);
+        o.setSlaPercentile(95);
+        o.setMaxErrorPct(1.0);
+        f.getOps().add(o);
+        LoadForm.CustomCheckForm cc = new LoadForm.CustomCheckForm();
+        cc.setName("CPU SUT");
+        cc.setPromql("avg(cpu_usage)");
+        cc.setThreshold(80.0);
+        cc.setUnit("%");
+        cc.setAgg("AVG");
+        f.getStop().setCustomChecks(new ArrayList<>(List.of(cc)));
+        load.save(v.getScriptId(), f);
+        Script s = scripts.get(v.getScriptId());
+        charts.save(s.getId(), null, "CPU график", List.of(new ChartTemplateStore.Query("avg(cpu_usage)", "CPU")),
+                "%", true, Map.of(), "it");
+
+        Generator g = new Generator();
+        g.setName("rep-win-gen-" + n);
+        g.setHost("127.0.0.1");
+        g.setInstallDir("/opt/k6-agent");
+        g.setServerUrl("ws://127.0.0.1:1/agent/ws");
+        g.setStatus(Generator.Status.INSTALLING);
+        g = generators.save(g);
+
+        Run run = runService.create(new RunService.CreateRequest(s.getId(), List.of(new RunService.GeneratorSel(g.getId(), 1)),
+                Run.FailurePolicy.CONTINUE, 60));
+        runService.update(run.getId(), r -> {
+            r.setStatus(RunStatus.FINISHED);
+            r.setStartedAt(t0);
+            r.setPlannedStartAt(t0);
+            r.setFinishedAt(t0.plusSeconds(3L * STEP_SEC));
+        });
+        for (int i = 1; i <= 3; i++) {
+            Instant ramp = t0.plusSeconds((long) (i - 1) * STEP_SEC);
+            jdbc.update("insert into run_step (run_id, step_no, label, level_pct, ramp_start_at, hold_start_at, hold_end_at) values (?,?,?,?,?,?,?)",
+                    run.getId(), i, "ступень " + i, 100.0 * i, java.sql.Timestamp.from(ramp),
+                    java.sql.Timestamp.from(ramp.plusSeconds(20)), java.sql.Timestamp.from(ramp.plusSeconds(STEP_SEC)));
+        }
+
+        long id = run.getId();
+        var fullData = results.compute(id);
+        assertThat(fullData.steps()).hasSize(3);
+        assertThat(fullData.steps().get(2).status()).isEqualTo("FAILED");
+
+        // 1) Обрезаем хвост на 1 ступень (toOffset = -150s): в окне остаются только ступени 1 и 2 (обе SUCCESS)
+        String offQs = "?fromOffset=0&toOffset=" + (-STEP_SEC);
+        MvcResult apiRes = mvc.perform(get("/api/v1/runs/" + id + "/results" + offQs)).andReturn();
+        assertThat(apiRes.getResponse().getStatus()).isEqualTo(200);
+        String apiJson = apiRes.getResponse().getContentAsString(StandardCharsets.UTF_8);
+        assertThat(apiJson).contains("\"shifted\":true").contains("\"allPassed\":true");
+
+        for (String url : List.of(
+                "/runs/" + id + "/report.html" + offQs,
+                "/runs/" + id + "/report.pdf" + offQs,
+                "/runs/" + id + "/report.docx" + offQs,
+                "/runs/" + id + "/report.md" + offQs,
+                "/api/v1/runs/" + id + "/report.md" + offQs)) {
+            MvcResult r = mvc.perform(get(url)).andReturn();
+            assertThat(r.getResponse().getStatus()).as(url).isEqualTo(200);
+            assertThat(r.getResponse().getContentAsByteArray()).as(url).isNotEmpty();
+        }
+
+        String trimmedHtml = mvc.perform(get("/runs/" + id + "/report.html" + offQs))
+                .andReturn().getResponse().getContentAsString(StandardCharsets.UTF_8);
+        assertThat(trimmedHtml)
+                .contains("Окно отчёта:")
+                .contains("Ступень 1")
+                .contains("Ступень 2")
+                .doesNotContain("Ступень 3");
+
+        String trimmedMd = mvc.perform(get("/api/v1/runs/" + id + "/report.md" + offQs))
+                .andReturn().getResponse().getContentAsString(StandardCharsets.UTF_8);
+        assertThat(trimmedMd)
+                .contains("| Окно отчёта |")
+                .contains("Ступень 2")
+                .doesNotContain("Ступень 3");
+
+        // 2) Расширение окна наружу (-120с до старта и +120с после финиша для фона/остывания на графиках)
+        MvcResult expandedHtml = mvc.perform(get("/runs/" + id + "/report.html?time=abs&fromOffset=-120&toOffset=120")).andReturn();
+        assertThat(expandedHtml.getResponse().getStatus()).isEqualTo(200);
+        assertThat(expandedHtml.getResponse().getContentAsString(StandardCharsets.UTF_8))
+                .contains("Окно отчёта:")
+                .contains("Ступень 3");
+
+        // 3) Сохранение сдвига в reportConfig прогона и проверка, что канонический run_result в БД остался нетронутым (3 ступени)
+        mvc.perform(org.springframework.test.web.servlet.request.MockMvcRequestBuilders.post("/api/v1/runs/" + id + "/report-config")
+                        .with(org.springframework.security.test.web.servlet.request.SecurityMockMvcRequestPostProcessors.csrf())
+                        .contentType(org.springframework.http.MediaType.APPLICATION_JSON)
+                        .content("{\"startOffsetSec\": 150, \"endOffsetSec\": -150}"))
+                .andExpect(org.springframework.test.web.servlet.result.MockMvcResultMatchers.status().isOk());
+
+        // Без query-параметров отчёт берёт сохранённый в reportConfig сдвиг (только Ступень 2)
+        String savedWinMd = mvc.perform(get("/runs/" + id + "/report.md"))
+                .andReturn().getResponse().getContentAsString(StandardCharsets.UTF_8);
+        assertThat(savedWinMd)
+                .contains("| Окно отчёта |")
+                .contains("Ступень 2")
+                .doesNotContain("Ступень 1")
+                .doesNotContain("Ступень 3");
+
+        // Явный ?fromOffset=0&toOffset=0 временно перекрывает сохранённый сдвиг и показывает весь прогон
+        String fullOverrideMd = mvc.perform(get("/runs/" + id + "/report.md?fromOffset=0&toOffset=0"))
+                .andReturn().getResponse().getContentAsString(StandardCharsets.UTF_8);
+        assertThat(fullOverrideMd)
+                .contains("Ступень 1")
+                .contains("Ступень 2")
+                .contains("Ступень 3");
+
+        // Канонический run_result в PostgreSQL по-прежнему хранит все 3 ступени
+        assertThat(results.getOrCompute(id).steps()).hasSize(3);
+    }
 }

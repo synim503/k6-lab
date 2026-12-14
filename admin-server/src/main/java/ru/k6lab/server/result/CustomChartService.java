@@ -134,30 +134,44 @@ public class CustomChartService {
     }
 
     public List<ChartRenderer.Img> charts(Run run) {
-        return charts(run, 0, false);
+        return charts(run, 0, false, null, null);
     }
 
     public List<ChartRenderer.Img> charts(Run run, long warmupSec, boolean skipWarmup) {
+        return charts(run, warmupSec, skipWarmup, null, null);
+    }
+
+    public List<ChartRenderer.Img> charts(Run run, long warmupSec, boolean skipWarmup, Instant windowStart, Instant windowEnd) {
         if (run == null || run.getScriptId() == null) {
             return List.of();
         }
         List<ChartTemplateStore.Template> templates = store.enabled(run.getScriptId());
-        Instant start = run.getPlannedStartAt() != null ? run.getPlannedStartAt() : run.getStartedAt();
-        if (templates.isEmpty() || start == null) {
+        Instant baseStart = run.getPlannedStartAt() != null ? run.getPlannedStartAt() : run.getStartedAt();
+        if (templates.isEmpty() || baseStart == null) {
             return List.of();
         }
-        Instant end = run.getFinishedAt() != null ? run.getFinishedAt() : Instant.now();
-        boolean hasWarmup = warmupSec > 0 && start.plusSeconds(warmupSec).isBefore(end);
-        Instant queryStart = (skipWarmup && hasWarmup) ? start.plusSeconds(warmupSec) : start;
-        double warmupMarkerMin = (!skipWarmup && hasWarmup) ? warmupSec / 60.0 : 0;
+        Instant baseEnd = run.getFinishedAt() != null ? run.getFinishedAt() : Instant.now();
+        boolean customStartGiven = windowStart != null && windowStart.getEpochSecond() != baseStart.getEpochSecond();
+        Instant queryStart = windowStart != null ? windowStart : baseStart;
+        Instant end = windowEnd != null ? windowEnd : baseEnd;
+        if (!end.isAfter(queryStart)) {
+            end = queryStart.plusSeconds(15);
+        }
+        Instant warmupEnd = baseStart.plusSeconds(Math.max(0, warmupSec));
+        if (!customStartGiven && skipWarmup && warmupSec > 0 && queryStart.isBefore(warmupEnd) && warmupEnd.isBefore(end)) {
+            queryStart = warmupEnd;
+        }
+        double warmupMarkerMin = (warmupSec > 0 && queryStart.isBefore(warmupEnd) && warmupEnd.isBefore(end))
+                ? warmupSec / 60.0 : 0;
         long total = Math.max(1, end.getEpochSecond() - queryStart.getEpochSecond());
         int push = settings.pushIntervalSec();
         int step = (int) Math.max(push, (long) Math.ceil(total / (double) MAX_POINTS));
         long window = Math.max(15, 3L * push);
         List<ChartRenderer.Img> out = new ArrayList<>();
         Map<String, String> scriptVars = variables.map(run.getScriptId());
-        long t0 = start.getEpochSecond();
+        long t0 = baseStart.getEpochSecond();
         long minTs = queryStart.getEpochSecond();
+        long maxTs = end.getEpochSecond();
         for (ChartTemplateStore.Template t : templates) {
             Map<String, String> vars = mergeVars(scriptVars, t.variables());
             Map<String, List<RunSeriesService.Pt>> series = new LinkedHashMap<>();
@@ -174,7 +188,8 @@ public class CustomChartService {
                     List<PrometheusClient.Series> raw = prom.rangeSeries(p, expand(q.promql(), run.getId(), window, vars), queryStart, end, step);
                     for (PrometheusClient.Series sr : raw) {
                         String label = seriesName(q.legend(), sr.labels(), sr.labelText(), raw.size());
-                        List<RunSeriesService.Pt> mapped = sr.points().stream().filter(pt -> pt.ts() >= minTs)
+                        List<RunSeriesService.Pt> mapped = sr.points().stream()
+                                .filter(pt -> pt.ts() >= minTs && pt.ts() <= maxTs)
                                 .map(pt -> new RunSeriesService.Pt((pt.ts() - t0) / 60.0, pt.value())).toList();
                         String key = label;
                         for (int i = 2; series.containsKey(key); i++) {
@@ -203,11 +218,17 @@ public class CustomChartService {
      */
     public List<ChartRenderer.Img> customCheckCharts(Run run, List<ru.k6lab.core.analysis.StepAnalysis.CustomCheck> checks,
                                                      Map<String, String> vars, long warmupSec, boolean skipWarmup) {
+        return customCheckCharts(run, checks, vars, warmupSec, skipWarmup, null, null);
+    }
+
+    public List<ChartRenderer.Img> customCheckCharts(Run run, List<ru.k6lab.core.analysis.StepAnalysis.CustomCheck> checks,
+                                                     Map<String, String> vars, long warmupSec, boolean skipWarmup,
+                                                     Instant windowStart, Instant windowEnd) {
         if (checks == null || checks.isEmpty()) {
             return List.of();
         }
-        Instant start = run.getPlannedStartAt() != null ? run.getPlannedStartAt() : run.getStartedAt();
-        if (start == null) {
+        Instant baseStart = run.getPlannedStartAt() != null ? run.getPlannedStartAt() : run.getStartedAt();
+        if (baseStart == null) {
             return List.of();
         }
         java.util.Set<String> existingNames = new java.util.HashSet<>();
@@ -217,16 +238,26 @@ public class CustomChartService {
                 existingNames.add(title(t.name(), mergeVars(vars, t.variables())).strip().toLowerCase(java.util.Locale.ROOT));
             }
         }
-        Instant end = run.getFinishedAt() != null ? run.getFinishedAt() : Instant.now();
-        boolean hasWarmup = warmupSec > 0 && start.plusSeconds(warmupSec).isBefore(end);
-        Instant queryStart = (skipWarmup && hasWarmup) ? start.plusSeconds(warmupSec) : start;
-        double warmupMarkerMin = (!skipWarmup && hasWarmup) ? warmupSec / 60.0 : 0;
+        Instant baseEnd = run.getFinishedAt() != null ? run.getFinishedAt() : Instant.now();
+        boolean customStartGiven = windowStart != null && windowStart.getEpochSecond() != baseStart.getEpochSecond();
+        Instant queryStart = windowStart != null ? windowStart : baseStart;
+        Instant end = windowEnd != null ? windowEnd : baseEnd;
+        if (!end.isAfter(queryStart)) {
+            end = queryStart.plusSeconds(15);
+        }
+        Instant warmupEnd = baseStart.plusSeconds(Math.max(0, warmupSec));
+        if (!customStartGiven && skipWarmup && warmupSec > 0 && queryStart.isBefore(warmupEnd) && warmupEnd.isBefore(end)) {
+            queryStart = warmupEnd;
+        }
+        double warmupMarkerMin = (warmupSec > 0 && queryStart.isBefore(warmupEnd) && warmupEnd.isBefore(end))
+                ? warmupSec / 60.0 : 0;
         long total = Math.max(1, end.getEpochSecond() - queryStart.getEpochSecond());
         int push = settings.pushIntervalSec();
         int step = (int) Math.max(push, (long) Math.ceil(total / (double) MAX_POINTS));
         long window = Math.max(15, 3L * push);
-        long t0 = start.getEpochSecond();
+        long t0 = baseStart.getEpochSecond();
         long minTs = queryStart.getEpochSecond();
+        long maxTs = end.getEpochSecond();
         Map<String, String> effectiveVars = vars == null ? Map.of() : vars;
         List<ChartRenderer.Img> out = new ArrayList<>();
         for (ru.k6lab.core.analysis.StepAnalysis.CustomCheck cc : checks) {
@@ -249,7 +280,8 @@ public class CustomChartService {
                     if (label == null || label.isBlank()) {
                         label = renderedTitle;
                     }
-                    List<RunSeriesService.Pt> mapped = sr.points().stream().filter(pt -> pt.ts() >= minTs)
+                    List<RunSeriesService.Pt> mapped = sr.points().stream()
+                            .filter(pt -> pt.ts() >= minTs && pt.ts() <= maxTs)
                             .map(pt -> new RunSeriesService.Pt((pt.ts() - t0) / 60.0, pt.value())).toList();
                     if (mapped.isEmpty()) {
                         continue;

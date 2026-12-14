@@ -21,8 +21,25 @@ public record ReportConfig(
         String timeAxis,
         String warmup,
         String sortBy,
-        String sortDir
+        String sortDir,
+        long startOffsetSec,
+        long endOffsetSec
 ) {
+    /** Максимально допустимый сдвиг границы отчёта: ±24 часа. */
+    public static final long MAX_OFFSET_SEC = 86_400L;
+
+    public ReportConfig(
+            String customTitle,
+            Map<String, Boolean> sections,
+            List<String> excludedCharts,
+            String timeAxis,
+            String warmup,
+            String sortBy,
+            String sortDir
+    ) {
+        this(customTitle, sections, excludedCharts, timeAxis, warmup, sortBy, sortDir, 0L, 0L);
+    }
+
     public static final List<String> SECTION_KEYS = List.of(
             "summary", "config", "env", "steps", "charts", "generators"
     );
@@ -34,7 +51,9 @@ public record ReportConfig(
             "",
             "",
             "",
-            ""
+            "",
+            0L,
+            0L
     );
 
     private static Map<String, Boolean> defaultSections() {
@@ -149,7 +168,9 @@ public record ReportConfig(
         String warmup = cleanEnum(raw.get("warmup"), Set.of("include", "skip"), true);
         String sortBy = cleanEnum(raw.get("sortBy"), Set.of("NONE", "MAX", "MEAN", "LAST"), false);
         String sortDir = cleanEnum(raw.get("sortDir"), Set.of("DESC", "ASC"), false);
-        return new ReportConfig(title, Map.copyOf(secs), List.copyOf(excl), timeAxis, warmup, sortBy, sortDir);
+        long startOffset = clampOffset(parseLong(raw.get("startOffsetSec")));
+        long endOffset = clampOffset(parseLong(raw.get("endOffsetSec")));
+        return new ReportConfig(title, Map.copyOf(secs), List.copyOf(excl), timeAxis, warmup, sortBy, sortDir, startOffset, endOffset);
     }
 
     public Map<String, Object> toMap() {
@@ -165,7 +186,29 @@ public record ReportConfig(
         m.put("warmup", warmup != null ? warmup : "");
         m.put("sortBy", sortBy != null ? sortBy : "");
         m.put("sortDir", sortDir != null ? sortDir : "");
+        m.put("startOffsetSec", startOffsetSec);
+        m.put("endOffsetSec", endOffsetSec);
         return m;
+    }
+
+    public static long clampOffset(long v) {
+        return Math.max(-MAX_OFFSET_SEC, Math.min(MAX_OFFSET_SEC, v));
+    }
+
+    public static Long parseOptionalOffset(Object o) {
+        if (o == null) return null;
+        String s = o.toString().trim();
+        if (s.isEmpty()) return null;
+        try {
+            return clampOffset(Math.round(Double.parseDouble(s)));
+        } catch (NumberFormatException e) {
+            return null;
+        }
+    }
+
+    private static long parseLong(Object o) {
+        Long v = parseOptionalOffset(o);
+        return v != null ? v : 0L;
     }
 
     private static String str(Object o, int maxLen) {

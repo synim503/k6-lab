@@ -102,38 +102,124 @@ public class ReportService {
         return new ChartStyle(s.theme(), s.width(), s.height(), s.legend(), s.stats(), s.maxLegend(), s.autoWidth(), effBy, effDir);
     }
 
+    public record ReportWindow(Instant baseStart, Instant baseEnd, Instant start, Instant end,
+                               long startOffsetSec, long endOffsetSec) {
+        public boolean shifted() {
+            return startOffsetSec != 0 || endOffsetSec != 0;
+        }
+
+        public long durationSec() {
+            if (start == null || end == null || !end.isAfter(start)) {
+                return 0L;
+            }
+            return java.time.Duration.between(start, end).getSeconds();
+        }
+
+        public String durationLabel() {
+            long sec = durationSec();
+            if (sec <= 0) return "—";
+            if (sec >= 3600) {
+                long h = sec / 3600;
+                long m = (sec % 3600) / 60;
+                long s = sec % 60;
+                return h + " ч" + (m > 0 ? " " + m + " мин" : "") + (s > 0 ? " " + s + " с" : "");
+            }
+            return sec >= 60 ? (sec / 60) + " мин" + (sec % 60 > 0 ? " " + (sec % 60) + " с" : "") : sec + " с";
+        }
+
+        public String shiftLabel() {
+            List<String> parts = new java.util.ArrayList<>(2);
+            if (startOffsetSec != 0) {
+                parts.add("начало " + fmtSignedSec(startOffsetSec));
+            }
+            if (endOffsetSec != 0) {
+                parts.add("конец " + fmtSignedSec(endOffsetSec));
+            }
+            return String.join(", ", parts);
+        }
+
+        private static String fmtSignedSec(long sec) {
+            String sign = sec > 0 ? "+" : "−";
+            long a = Math.abs(sec);
+            if (a % 3600 == 0) return sign + (a / 3600) + " ч";
+            if (a % 60 == 0) return sign + (a / 60) + " мин";
+            if (a > 60) return sign + (a / 60) + " мин " + (a % 60) + " с";
+            return sign + a + " с";
+        }
+    }
+
+    public ReportWindow resolveWindow(Run run, Long fromOffsetSec, Long toOffsetSec) {
+        ReportConfig cfg = ReportConfig.fromRun(run);
+        long sOff = ReportConfig.clampOffset(fromOffsetSec != null ? fromOffsetSec : cfg.startOffsetSec());
+        long eOff = ReportConfig.clampOffset(toOffsetSec != null ? toOffsetSec : cfg.endOffsetSec());
+        Instant baseStart = run != null ? (run.getPlannedStartAt() != null ? run.getPlannedStartAt() : run.getStartedAt()) : null;
+        Instant baseEnd = run != null && run.getFinishedAt() != null ? run.getFinishedAt() : Instant.now();
+        if (baseStart == null) {
+            return new ReportWindow(null, baseEnd, null, baseEnd, 0L, 0L);
+        }
+        if (!baseEnd.isAfter(baseStart)) {
+            baseEnd = baseStart.plusSeconds(15);
+        }
+        Instant effStart = baseStart.plusSeconds(sOff);
+        Instant effEnd = baseEnd.plusSeconds(eOff);
+        if (java.time.Duration.between(effStart, effEnd).getSeconds() < 15L) {
+            effEnd = effStart.plusSeconds(15L);
+            eOff = java.time.Duration.between(baseEnd, effEnd).getSeconds();
+        }
+        return new ReportWindow(baseStart, baseEnd, effStart, effEnd, sOff, eOff);
+    }
+
+    private ResultData dataForWindow(long runId, ReportWindow win) {
+        ResultData data = win.shifted() && win.start() != null
+                ? results.getForWindow(runId, win.start(), win.end())
+                : results.getOrCompute(runId);
+        return data != null ? data : new ResultData(List.of(), false, null, Instant.now(), List.of());
+    }
+
     /** Полный список графиков с категорией и признаком включения в отчёт (для редактора отчёта в SPA). */
     public List<LabeledChart> allChartsForEditor(Run run, RunSnapshot snap, ResultData data, Boolean abs,
                                                  ChartStyle.SortBy sortBy, ChartStyle.SortDir sortDir, Boolean skipWarmup) {
+        return allChartsForEditor(run, snap, data, abs, sortBy, sortDir, skipWarmup, null, null);
+    }
+
+    public List<LabeledChart> allChartsForEditor(Run run, RunSnapshot snap, ResultData data, Boolean abs,
+                                                 ChartStyle.SortBy sortBy, ChartStyle.SortDir sortDir, Boolean skipWarmup,
+                                                 Long fromOffsetSec, Long toOffsetSec) {
         if (data == null || !data.prometheusOk()) {
             return List.of();
         }
-        Instant start = run.getPlannedStartAt() != null ? run.getPlannedStartAt() : run.getStartedAt();
-        Instant end = run.getFinishedAt() != null ? run.getFinishedAt() : Instant.now();
-        ChartRenderer.TimeBase tb = absolute(run, abs) && start != null ? new ChartRenderer.TimeBase(start.toEpochMilli(), end.toEpochMilli()) : null;
+        ReportWindow win = resolveWindow(run, fromOffsetSec, toOffsetSec);
+        ChartRenderer.TimeBase tb = absolute(run, abs) && win.baseStart() != null
+                ? new ChartRenderer.TimeBase(win.baseStart().toEpochMilli(), win.end().toEpochMilli(), win.start().toEpochMilli())
+                : null;
         ChartStyle style = effectiveStyle(run, sortBy, sortDir);
         boolean skip = skipWarmup(run, skipWarmup);
         ReportConfig cfg = ReportConfig.fromRun(run);
-        return ChartRenderer.withTime(tb, () -> ChartRenderer.with(style, () -> buildLabeledCharts(run, snap, data, skip, cfg)));
+        return ChartRenderer.withTime(tb, () -> ChartRenderer.with(style, () -> buildLabeledCharts(run, snap, data, skip, cfg, win)));
     }
 
     private List<ChartRenderer.Img> charts(Run run, RunSnapshot snap, ResultData data, Boolean abs,
-                                           ChartStyle.SortBy sortBy, ChartStyle.SortDir sortDir, Boolean skipWarmup) {
+                                           ChartStyle.SortBy sortBy, ChartStyle.SortDir sortDir, Boolean skipWarmup,
+                                           Long fromOffsetSec, Long toOffsetSec) {
         ReportConfig cfg = ReportConfig.fromRun(run);
         if (!cfg.show("charts")) {
             return List.of();
         }
-        return allChartsForEditor(run, snap, data, abs, sortBy, sortDir, skipWarmup).stream()
+        return allChartsForEditor(run, snap, data, abs, sortBy, sortDir, skipWarmup, fromOffsetSec, toOffsetSec).stream()
                 .filter(LabeledChart::included)
                 .map(LabeledChart::img)
                 .toList();
     }
 
-    private List<LabeledChart> buildLabeledCharts(Run run, RunSnapshot snap, ResultData data, boolean skipWarmup, ReportConfig cfg) {
+    private List<LabeledChart> buildLabeledCharts(Run run, RunSnapshot snap, ResultData data, boolean skipWarmup,
+                                                  ReportConfig cfg, ReportWindow win) {
         List<LabeledChart> out = new java.util.ArrayList<>();
         boolean hasTimeCharts = false;
+        Instant wStart = win.shifted() ? win.start() : null;
+        Instant wEnd = win.shifted() ? win.end() : null;
+        boolean trimWarmupOnK6 = skipWarmup && win.startOffsetSec() == 0;
         try {
-            for (var c : ChartRenderer.timeCharts(seriesService.series(run, snap), skipWarmup)) {
+            for (var c : ChartRenderer.timeCharts(seriesService.series(run, snap, wStart, wEnd), trimWarmupOnK6)) {
                 out.add(new LabeledChart("k6", c, cfg.isChartIncluded(c.title())));
                 hasTimeCharts = true;
             }
@@ -151,7 +237,7 @@ public class ReportService {
         }
         long wSec = warmupSec(snap);
         try {
-            for (var c : customCharts.charts(run, wSec, skipWarmup)) {
+            for (var c : customCharts.charts(run, wSec, skipWarmup, wStart, wEnd)) {
                 out.add(new LabeledChart("custom", c, cfg.isChartIncluded(c.title())));
             }
         } catch (RuntimeException | LinkageError | InternalError | java.awt.AWTError e) {
@@ -159,7 +245,7 @@ public class ReportService {
         }
         try {
             for (var c : customCharts.customCheckCharts(run, results.getEffectiveCustomChecks(run, snap),
-                    results.varsForRun(run, snap), wSec, skipWarmup)) {
+                    results.varsForRun(run, snap), wSec, skipWarmup, wStart, wEnd)) {
                 out.add(new LabeledChart("sla", c, cfg.isChartIncluded(c.title())));
             }
         } catch (RuntimeException | LinkageError | InternalError | java.awt.AWTError e) {
@@ -169,15 +255,19 @@ public class ReportService {
     }
 
     public byte[] renderDocx(long runId) {
-        return renderDocx(runId, null, null, null, null);
+        return renderDocx(runId, null, null, null, null, null, null);
     }
 
     public byte[] renderDocx(long runId, Boolean abs) {
-        return renderDocx(runId, abs, null, null, null);
+        return renderDocx(runId, abs, null, null, null, null, null);
     }
 
     public byte[] renderDocx(long runId, Boolean abs, ChartStyle.SortBy sortBy, ChartStyle.SortDir sortDir) {
-        return renderDocx(runId, abs, sortBy, sortDir, null);
+        return renderDocx(runId, abs, sortBy, sortDir, null, null, null);
+    }
+
+    public byte[] renderDocx(long runId, Boolean abs, ChartStyle.SortBy sortBy, ChartStyle.SortDir sortDir, Boolean skipWarmup) {
+        return renderDocx(runId, abs, sortBy, sortDir, skipWarmup, null, null);
     }
 
     private static List<String> cells(String... vals) {
@@ -188,24 +278,26 @@ public class ReportService {
         return row;
     }
 
-    public byte[] renderDocx(long runId, Boolean abs, ChartStyle.SortBy sortBy, ChartStyle.SortDir sortDir, Boolean skipWarmup) {
+    public byte[] renderDocx(long runId, Boolean abs, ChartStyle.SortBy sortBy, ChartStyle.SortDir sortDir,
+                             Boolean skipWarmup, Long fromOffsetSec, Long toOffsetSec) {
         Run run = runService.get(runId);
         RunSnapshot snap = runService.snapshot(run);
         if (snap == null) {
             snap = RunSnapshot.EMPTY;
         }
-        ResultData data = results.getOrCompute(runId);
-        if (data == null) {
-            data = new ResultData(List.of(), false, null, Instant.now(), List.of());
-        }
+        ReportWindow win = resolveWindow(run, fromOffsetSec, toOffsetSec);
+        ResultData data = dataForWindow(runId, win);
         ReportConfig cfg = ReportConfig.fromRun(run);
         var customChecksConfig = results.getEffectiveCustomChecks(run, snap);
         ReportFormat f = new ReportFormat();
         try {
             DocxBuilder d = new DocxBuilder().title("Отчёт о нагрузочном тесте: " + title(run));
             String statusName = run.getStatus() != null ? run.getStatus().name() : "";
+            String winNote = win.shifted() && win.start() != null
+                    ? " · окно отчёта: " + f.dt(win.start()) + " – " + f.dt(win.end()) + " (" + win.durationLabel() + ", " + win.shiftLabel() + ")"
+                    : "";
             d.muted("Запуск #" + run.getId() + " · статус: " + f.runStatus(statusName) + " · начало " + f.dt(run.getStartedAt())
-                    + " · окончание " + f.dt(run.getFinishedAt()) + " · отчёт сформирован " + f.dt(Instant.now()));
+                    + " · окончание " + f.dt(run.getFinishedAt()) + winNote + " · отчёт сформирован " + f.dt(Instant.now()));
             if (cfg.show("summary")) {
                 d.h1("Итог");
                 if (run.getConclusion() != null) {
@@ -339,7 +431,7 @@ public class ReportService {
                 }
             }
             if (cfg.show("charts")) {
-                List<ChartRenderer.Img> charts = charts(run, snap, data, abs, sortBy, sortDir, skipWarmup);
+                List<ChartRenderer.Img> charts = charts(run, snap, data, abs, sortBy, sortDir, skipWarmup, fromOffsetSec, toOffsetSec);
                 if (!charts.isEmpty()) {
                     d.h1("Графики");
                     for (ChartRenderer.Img c : charts) {
@@ -371,32 +463,35 @@ public class ReportService {
     }
 
     public String renderHtml(long runId) {
-        return renderHtml(runId, null, null, null, null);
+        return renderHtml(runId, null, null, null, null, null, null);
     }
 
     public String renderHtml(long runId, Boolean abs) {
-        return renderHtml(runId, abs, null, null, null);
+        return renderHtml(runId, abs, null, null, null, null, null);
     }
 
     public String renderHtml(long runId, Boolean abs, ChartStyle.SortBy sortBy, ChartStyle.SortDir sortDir) {
-        return renderHtml(runId, abs, sortBy, sortDir, null);
+        return renderHtml(runId, abs, sortBy, sortDir, null, null, null);
     }
 
     public String renderHtml(long runId, Boolean abs, ChartStyle.SortBy sortBy, ChartStyle.SortDir sortDir, Boolean skipWarmup) {
+        return renderHtml(runId, abs, sortBy, sortDir, skipWarmup, null, null);
+    }
+
+    public String renderHtml(long runId, Boolean abs, ChartStyle.SortBy sortBy, ChartStyle.SortDir sortDir,
+                             Boolean skipWarmup, Long fromOffsetSec, Long toOffsetSec) {
         Run run = runService.get(runId);
         RunSnapshot snap = runService.snapshot(run);
         if (snap == null) {
             snap = RunSnapshot.EMPTY;
         }
-        ResultData data = results.getOrCompute(runId);
-        if (data == null) {
-            data = new ResultData(List.of(), false, null, Instant.now(), List.of());
-        }
+        ReportWindow win = resolveWindow(run, fromOffsetSec, toOffsetSec);
+        ResultData data = dataForWindow(runId, win);
         ReportConfig cfg = ReportConfig.fromRun(run);
         ChartStyle style = effectiveStyle(run, sortBy, sortDir);
         boolean skip = skipWarmup(run, skipWarmup);
         long wSec = warmupSec(snap);
-        List<ChartRenderer.Img> charts = charts(run, snap, data, abs, sortBy, sortDir, skipWarmup);
+        List<ChartRenderer.Img> charts = charts(run, snap, data, abs, sortBy, sortDir, skipWarmup, fromOffsetSec, toOffsetSec);
         Context ctx = new Context(new Locale("ru"));
         ctx.setVariable("timeAbs", absolute(run, abs));
         ctx.setVariable("skipWarmup", skip);
@@ -404,6 +499,10 @@ public class ReportService {
         ctx.setVariable("warmupMinLabel", wSec > 0 ? String.format(Locale.ROOT, "%.1f мин", wSec / 60.0) : "");
         ctx.setVariable("sortBy", style.sortBy().name());
         ctx.setVariable("sortDir", style.sortDir().name());
+        ctx.setVariable("reportWin", win);
+        ctx.setVariable("reportWindowShifted", win.shifted() && win.start() != null);
+        ctx.setVariable("offsetQuery", win.shifted()
+                ? ("&fromOffset=" + win.startOffsetSec() + "&toOffset=" + win.endOffsetSec()) : "");
         ctx.setVariable("title", cleanXmlChars(title(run)));
         ctx.setVariable("run", run);
         ctx.setVariable("snap", snap);
@@ -450,19 +549,24 @@ public class ReportService {
     }
 
     public byte[] renderPdf(long runId) {
-        return renderPdf(runId, null, null, null, null);
+        return renderPdf(runId, null, null, null, null, null, null);
     }
 
     public byte[] renderPdf(long runId, Boolean abs) {
-        return renderPdf(runId, abs, null, null, null);
+        return renderPdf(runId, abs, null, null, null, null, null);
     }
 
     public byte[] renderPdf(long runId, Boolean abs, ChartStyle.SortBy sortBy, ChartStyle.SortDir sortDir) {
-        return renderPdf(runId, abs, sortBy, sortDir, null);
+        return renderPdf(runId, abs, sortBy, sortDir, null, null, null);
     }
 
     public byte[] renderPdf(long runId, Boolean abs, ChartStyle.SortBy sortBy, ChartStyle.SortDir sortDir, Boolean skipWarmup) {
-        String html = renderHtml(runId, abs, sortBy, sortDir, skipWarmup);
+        return renderPdf(runId, abs, sortBy, sortDir, skipWarmup, null, null);
+    }
+
+    public byte[] renderPdf(long runId, Boolean abs, ChartStyle.SortBy sortBy, ChartStyle.SortDir sortDir,
+                            Boolean skipWarmup, Long fromOffsetSec, Long toOffsetSec) {
+        String html = renderHtml(runId, abs, sortBy, sortDir, skipWarmup, fromOffsetSec, toOffsetSec);
         var jsoup = Jsoup.parse(html);
         org.w3c.dom.Document doc = new W3CDom().fromJsoup(jsoup);
         try (ByteArrayOutputStream out = new ByteArrayOutputStream()) {
@@ -487,7 +591,11 @@ public class ReportService {
     }
 
     public String renderMarkdown(long runId) {
-        return renderMarkdown(runId, null);
+        return renderMarkdown(runId, null, null, null);
+    }
+
+    public String renderMarkdown(long runId, ReportConfig explicitCfg) {
+        return renderMarkdown(runId, explicitCfg, null, null);
     }
 
     /**
@@ -495,17 +603,17 @@ public class ReportService {
      * сводная таблица параметров, вердикт и подтверждённый максимум, SLA операций, матрица ступеней,
      * кастомные проверки серверов и заключение инженера НТ.
      */
-    public String renderMarkdown(long runId, ReportConfig explicitCfg) {
+    public String renderMarkdown(long runId, ReportConfig explicitCfg, Long fromOffsetSec, Long toOffsetSec) {
         Run run = runService.get(runId);
         RunSnapshot snap = runService.snapshot(run);
         if (snap == null) {
             snap = RunSnapshot.EMPTY;
         }
-        ResultData data = results.getOrCompute(runId);
-        if (data == null) {
-            data = new ResultData(List.of(), false, null, Instant.now(), List.of());
-        }
         ReportConfig cfg = explicitCfg != null ? explicitCfg : ReportConfig.fromRun(run);
+        Long effFrom = fromOffsetSec != null ? fromOffsetSec : (explicitCfg != null ? explicitCfg.startOffsetSec() : null);
+        Long effTo = toOffsetSec != null ? toOffsetSec : (explicitCfg != null ? explicitCfg.endOffsetSec() : null);
+        ReportWindow win = resolveWindow(run, effFrom, effTo);
+        ResultData data = dataForWindow(runId, win);
         var customChecksConfig = results.getEffectiveCustomChecks(run, snap);
         ReportFormat f = new ReportFormat();
         StringBuilder md = new StringBuilder(4096);
@@ -541,6 +649,10 @@ public class ReportService {
         md.append("| Начало | ").append(mdCell(f.dt(run.getStartedAt()))).append(" |\n");
         md.append("| Окончание | ").append(mdCell(f.dt(run.getFinishedAt()))).append(" |\n");
         md.append("| Длительность | ").append(mdCell(durationLabel)).append(" |\n");
+        if (win.shifted() && win.start() != null) {
+            md.append("| Окно отчёта | **").append(mdCell(f.dt(win.start()) + " – " + f.dt(win.end())))
+                    .append("** (").append(mdCell(win.durationLabel() + " · " + win.shiftLabel())).append(") |\n");
+        }
         md.append("| Генераторы | ").append(mdCell(gensLabel)).append(" |\n");
         md.append("| Отчёт сформирован | ").append(mdCell(f.dt(Instant.now()))).append(" |\n\n");
 

@@ -32,6 +32,7 @@ import {
   Clipboard,
   ClipboardCheck,
   ClipboardList,
+  Clock,
   Cpu,
   Download,
   Eraser,
@@ -87,6 +88,75 @@ function fmtClock(sec?: number | null): string {
   const m = Math.floor(s / 60);
   const r = s % 60;
   return `${m}:${r < 10 ? '0' : ''}${r}`;
+}
+
+function fmtSignedOffset(sec: number): string {
+  const rounded = Math.round(sec || 0);
+  if (rounded === 0) return '0 с';
+  const sign = rounded > 0 ? '+' : '−';
+  const abs = Math.abs(rounded);
+  const h = Math.floor(abs / 3600);
+  const m = Math.floor((abs % 3600) / 60);
+  const s = abs % 60;
+  const parts: string[] = [];
+  if (h > 0) parts.push(`${h}ч`);
+  if (m > 0) parts.push(`${m}м`);
+  if (s > 0 || parts.length === 0) parts.push(`${s}с`);
+  return sign + parts.join(' ');
+}
+
+function fmtSignedOffsetInput(sec: number): string {
+  const rounded = Math.round(sec || 0);
+  if (rounded === 0) return '0s';
+  const sign = rounded > 0 ? '+' : '-';
+  const abs = Math.abs(rounded);
+  if (abs % 3600 === 0) return `${sign}${abs / 3600}h`;
+  if (abs % 60 === 0) return `${sign}${abs / 60}m`;
+  if (abs > 60) {
+    const m = Math.floor(abs / 60);
+    const s = abs % 60;
+    return s > 0 ? `${sign}${m}m ${s}s` : `${sign}${m}m`;
+  }
+  return `${sign}${abs}s`;
+}
+
+function parseSignedOffsetText(raw: string): number | null {
+  const trimmed = (raw || '').trim().replace(/−/g, '-');
+  if (!trimmed) return 0;
+  if (/^[+-]?\d+(\.\d+)?$/.test(trimmed)) {
+    return Math.round(Number(trimmed));
+  }
+  const signMatch = trimmed.match(/^([+-])?\s*(.+)$/);
+  if (!signMatch) return null;
+  const sign = signMatch[1] === '-' ? -1 : 1;
+  const body = signMatch[2].trim();
+  const tokenRe = /(\d+(?:\.\d+)?)\s*(h|hr|ч|час|m|min|м|мин|s|sec|с|сек)/gi;
+  let total = 0;
+  let matched = false;
+  let m: RegExpExecArray | null;
+  while ((m = tokenRe.exec(body)) !== null) {
+    matched = true;
+    const val = Number(m[1]);
+    const u = m[2].toLowerCase();
+    if (u.startsWith('h') || u.startsWith('ч')) total += val * 3600;
+    else if (u.startsWith('m') || u.startsWith('м')) total += val * 60;
+    else total += val;
+  }
+  if (!matched) return null;
+  return Math.round(sign * total);
+}
+
+function toLocalDatetimeValue(epochMs: number): string {
+  if (!Number.isFinite(epochMs) || epochMs <= 0) return '';
+  const d = new Date(epochMs);
+  const pad = (n: number) => (n < 10 ? `0${n}` : String(n));
+  return `${d.getFullYear()}-${pad(d.getMonth() + 1)}-${pad(d.getDate())}T${pad(d.getHours())}:${pad(d.getMinutes())}:${pad(d.getSeconds())}`;
+}
+
+function fromLocalDatetimeValue(val: string): number | null {
+  if (!val) return null;
+  const ms = new Date(val).getTime();
+  return Number.isFinite(ms) ? ms : null;
 }
 
 function fmtSpan(sec?: number | null): string {
@@ -373,6 +443,13 @@ export function RunDetailPage() {
   const [repWarmup, setRepWarmup] = useState<'' | 'include' | 'skip'>('');
   const [repSortBy, setRepSortBy] = useState<'' | 'NONE' | 'MAX' | 'MEAN' | 'LAST'>('');
   const [repSortDir, setRepSortDir] = useState<'' | 'DESC' | 'ASC'>('');
+  const [repStartOffsetSec, setRepStartOffsetSec] = useState<number>(0);
+  const [repEndOffsetSec, setRepEndOffsetSec] = useState<number>(0);
+  const [draftStartOffsetSec, setDraftStartOffsetSec] = useState<number>(0);
+  const [draftEndOffsetSec, setDraftEndOffsetSec] = useState<number>(0);
+  const [startOffsetText, setStartOffsetText] = useState<string>('0s');
+  const [endOffsetText, setEndOffsetText] = useState<string>('0s');
+  const [reportWindowOpen, setReportWindowOpen] = useState<boolean>(false);
   const [conclusion, setConclusion] = useState('');
   const [comment, setComment] = useState('');
   const [savedReportSnap, setSavedReportSnap] = useState('');
@@ -451,6 +528,12 @@ export function RunDetailPage() {
     if (repWarmup) qs.set('warmup', repWarmup);
     if (repSortBy) qs.set('sort', repSortBy);
     if (repSortDir) qs.set('dir', repSortDir);
+    const savedS = Number(resData?.reportConfig?.startOffsetSec || 0);
+    const savedE = Number(resData?.reportConfig?.endOffsetSec || 0);
+    if (repStartOffsetSec !== 0 || repEndOffsetSec !== 0 || savedS !== 0 || savedE !== 0) {
+      qs.set('fromOffset', String(repStartOffsetSec));
+      qs.set('toOffset', String(repEndOffsetSec));
+    }
     const s = qs.toString();
     return `/api/v1/runs/${id}/results${s ? `?${s}` : ''}`;
   };
@@ -462,7 +545,7 @@ export function RunDetailPage() {
     refetch: refetchResults,
     isFetching: fetchingResults,
   } = useQuery({
-    queryKey: ['run-results', id, repTimeAxis, repWarmup, repSortBy, repSortDir],
+    queryKey: ['run-results', id, repTimeAxis, repWarmup, repSortBy, repSortDir, repStartOffsetSec, repEndOffsetSec],
     queryFn: () => apiFetch(buildResultsApiUrl(false)),
     enabled: !!id,
   });
@@ -490,7 +573,9 @@ export function RunDetailPage() {
     tAxis: string,
     wMode: string,
     sBy: string,
-    sDir: string
+    sDir: string,
+    sOff = 0,
+    eOff = 0
   ) =>
     JSON.stringify({
       conc: conc.trim(),
@@ -509,6 +594,8 @@ export function RunDetailPage() {
       wMode,
       sBy,
       sDir,
+      sOff: Math.round(sOff || 0),
+      eOff: Math.round(eOff || 0),
     });
 
   useEffect(() => {
@@ -529,6 +616,8 @@ export function RunDetailPage() {
       const wMode = (cfg.warmup || '') as '' | 'include' | 'skip';
       const sBy = (cfg.sortBy || '') as '' | 'NONE' | 'MAX' | 'MEAN' | 'LAST';
       const sDir = (cfg.sortDir || '') as '' | 'DESC' | 'ASC';
+      const sOff = Math.round(Number(cfg.startOffsetSec) || 0);
+      const eOff = Math.round(Number(cfg.endOffsetSec) || 0);
       const conc = resData.conclusion || '';
       const comm = resData.conclusionComment || '';
       const cTitle = cfg.customTitle || '';
@@ -542,9 +631,16 @@ export function RunDetailPage() {
       setRepWarmup(wMode);
       setRepSortBy(sBy);
       setRepSortDir(sDir);
+      setRepStartOffsetSec(sOff);
+      setRepEndOffsetSec(eOff);
+      setDraftStartOffsetSec(sOff);
+      setDraftEndOffsetSec(eOff);
+      setStartOffsetText(fmtSignedOffsetInput(sOff));
+      setEndOffsetText(fmtSignedOffsetInput(eOff));
+      setReportWindowOpen(false);
       setEditingConclusion(false);
       setExpandedStepNos(null);
-      setSavedReportSnap(makeReportSnap(conc, comm, cTitle, secs, excl, tAxis, wMode, sBy, sDir));
+      setSavedReportSnap(makeReportSnap(conc, comm, cTitle, secs, excl, tAxis, wMode, sBy, sDir, sOff, eOff));
     }
   }, [resData, id]);
 
@@ -557,8 +653,20 @@ export function RunDetailPage() {
       warmup: repWarmup,
       sortBy: repSortBy,
       sortDir: repSortDir,
+      startOffsetSec: repStartOffsetSec,
+      endOffsetSec: repEndOffsetSec,
     }),
-    [repCustomTitle, repSections, repExcludedCharts, repTimeAxis, repWarmup, repSortBy, repSortDir]
+    [
+      repCustomTitle,
+      repSections,
+      repExcludedCharts,
+      repTimeAxis,
+      repWarmup,
+      repSortBy,
+      repSortDir,
+      repStartOffsetSec,
+      repEndOffsetSec,
+    ]
   );
 
   const currentReportSnap = useMemo(
@@ -572,9 +680,23 @@ export function RunDetailPage() {
         repTimeAxis,
         repWarmup,
         repSortBy,
-        repSortDir
+        repSortDir,
+        repStartOffsetSec,
+        repEndOffsetSec
       ),
-    [conclusion, comment, repCustomTitle, repSections, repExcludedCharts, repTimeAxis, repWarmup, repSortBy, repSortDir]
+    [
+      conclusion,
+      comment,
+      repCustomTitle,
+      repSections,
+      repExcludedCharts,
+      repTimeAxis,
+      repWarmup,
+      repSortBy,
+      repSortDir,
+      repStartOffsetSec,
+      repEndOffsetSec,
+    ]
   );
 
   const isReportDirty = Boolean(savedReportSnap && currentReportSnap !== savedReportSnap);
@@ -736,7 +858,12 @@ export function RunDetailPage() {
     onError: (err: any) => toast.error(err.message),
   });
 
-  const saveReportConfigQuick = async (nextSecs: Record<string, boolean>, nextExcl: string[]) => {
+  const saveReportConfigQuick = async (
+    nextSecs: Record<string, boolean>,
+    nextExcl: string[],
+    nextStartOff = repStartOffsetSec,
+    nextEndOff = repEndOffsetSec
+  ) => {
     try {
       await apiFetch(`/api/v1/runs/${id}/report-config`, {
         method: 'POST',
@@ -748,6 +875,8 @@ export function RunDetailPage() {
           warmup: repWarmup,
           sortBy: repSortBy,
           sortDir: repSortDir,
+          startOffsetSec: nextStartOff,
+          endOffsetSec: nextEndOff,
         },
       });
       setSavedReportSnap(
@@ -760,11 +889,41 @@ export function RunDetailPage() {
           repTimeAxis,
           repWarmup,
           repSortBy,
-          repSortDir
+          repSortDir,
+          nextStartOff,
+          nextEndOff
         )
       );
     } catch (err: any) {
       toast.error(err.message);
+    }
+  };
+
+  const commitReportWindowOffsets = (rawStartOff: number, rawEndOff: number) => {
+    const r = detail?.run;
+    const baseStartIso = resData?.reportWindow?.baseStart || r?.plannedStartAt || r?.startedAt;
+    const baseEndIso = resData?.reportWindow?.baseEnd || r?.finishedAt;
+    const baseStartMs = baseStartIso ? new Date(baseStartIso).getTime() : 0;
+    const baseEndMs = baseEndIso ? new Date(baseEndIso).getTime() : Date.now();
+    const baseSpanSec = baseStartMs > 0 ? Math.max(15, Math.round((baseEndMs - baseStartMs) / 1000)) : 3600;
+
+    const clamp = (v: number) => Math.max(-86400, Math.min(86400, Math.round(v || 0)));
+    let sOff = clamp(rawStartOff);
+    let eOff = clamp(rawEndOff);
+    if (baseSpanSec + eOff - sOff < 15) {
+      eOff = clamp(sOff - baseSpanSec + 15);
+      if (baseSpanSec + eOff - sOff < 15) {
+        sOff = clamp(baseSpanSec + eOff - 15);
+      }
+    }
+    setRepStartOffsetSec(sOff);
+    setRepEndOffsetSec(eOff);
+    setDraftStartOffsetSec(sOff);
+    setDraftEndOffsetSec(eOff);
+    setStartOffsetText(fmtSignedOffsetInput(sOff));
+    setEndOffsetText(fmtSignedOffsetInput(eOff));
+    if (resData?.terminal && canEdit) {
+      void saveReportConfigQuick(repSections, repExcludedCharts, sOff, eOff);
     }
   };
 
@@ -869,7 +1028,13 @@ export function RunDetailPage() {
     }
     setCopyingMd(true);
     try {
-      const md = await apiFetch<string>(`/api/v1/runs/${id}/report.md?inline=true`, {
+      const savedS = Number(resData?.reportConfig?.startOffsetSec || 0);
+      const savedE = Number(resData?.reportConfig?.endOffsetSec || 0);
+      const offQs =
+        repStartOffsetSec !== 0 || repEndOffsetSec !== 0 || savedS !== 0 || savedE !== 0
+          ? `&fromOffset=${repStartOffsetSec}&toOffset=${repEndOffsetSec}`
+          : '';
+      const md = await apiFetch<string>(`/api/v1/runs/${id}/report.md?inline=true${offQs}`, {
         headers: { Accept: 'text/markdown, text/plain, */*' },
       });
       await navigator.clipboard.writeText(typeof md === 'string' ? md : JSON.stringify(md));
@@ -883,7 +1048,13 @@ export function RunDetailPage() {
 
   const handleDownloadMarkdownReport = async () => {
     if (!id) return;
-    await handleExportAction(`/api/v1/runs/${id}/report.md`, 'download');
+    const savedS = Number(resData?.reportConfig?.startOffsetSec || 0);
+    const savedE = Number(resData?.reportConfig?.endOffsetSec || 0);
+    const offQs =
+      repStartOffsetSec !== 0 || repEndOffsetSec !== 0 || savedS !== 0 || savedE !== 0
+        ? `?fromOffset=${repStartOffsetSec}&toOffset=${repEndOffsetSec}`
+        : '';
+    await handleExportAction(`/api/v1/runs/${id}/report.md${offQs}`, 'download');
   };
 
   const handleGenerateDraft = async () => {
@@ -980,7 +1151,10 @@ export function RunDetailPage() {
     setRefreshingResults(true);
     try {
       const fresh = await apiFetch(buildResultsApiUrl(true));
-      qc.setQueryData(['run-results', id, repTimeAxis, repWarmup, repSortBy, repSortDir], fresh);
+      qc.setQueryData(
+        ['run-results', id, repTimeAxis, repWarmup, repSortBy, repSortDir, repStartOffsetSec, repEndOffsetSec],
+        fresh
+      );
       toast.success('Итоги пересчитаны');
     } catch (err: any) {
       toast.error(err.message);
@@ -1286,6 +1460,12 @@ export function RunDetailPage() {
     if (repWarmup) qs.set('warmup', repWarmup);
     if (repSortBy) qs.set('sort', repSortBy);
     if (repSortDir) qs.set('dir', repSortDir);
+    const savedS = Number(resData?.reportConfig?.startOffsetSec || 0);
+    const savedE = Number(resData?.reportConfig?.endOffsetSec || 0);
+    if (repStartOffsetSec !== 0 || repEndOffsetSec !== 0 || savedS !== 0 || savedE !== 0) {
+      qs.set('fromOffset', String(repStartOffsetSec));
+      qs.set('toOffset', String(repEndOffsetSec));
+    }
     const s = qs.toString();
     return s ? `${base}?${s}` : base;
   };
@@ -2244,11 +2424,65 @@ export function RunDetailPage() {
                 return Math.max(acc, sumPlan);
               }, 0);
 
+              const isWindowShifted = repStartOffsetSec !== 0 || repEndOffsetSec !== 0;
               const isCustomReportSetup = Boolean(
                 repCustomTitle.trim() ||
                   Object.values(repSections).some((v) => v === false) ||
-                  repExcludedCharts.length > 0
+                  repExcludedCharts.length > 0 ||
+                  isWindowShifted
               );
+
+              const baseStartIso = resData?.reportWindow?.baseStart || run.plannedStartAt || run.startedAt;
+              const baseEndIso = resData?.reportWindow?.baseEnd || run.finishedAt;
+              const baseStartMs = baseStartIso ? new Date(baseStartIso).getTime() : 0;
+              const baseEndMs = baseEndIso ? new Date(baseEndIso).getTime() : Date.now();
+              const baseSpanSec = baseStartMs > 0 ? Math.max(15, Math.round((baseEndMs - baseStartMs) / 1000)) : 600;
+              const warmSecNum = Math.max(0, Number(resData?.warmupSec || 0));
+
+              const effDraftStartMs = baseStartMs > 0 ? baseStartMs + draftStartOffsetSec * 1000 : 0;
+              const effDraftEndMs = baseStartMs > 0 ? baseEndMs + draftEndOffsetSec * 1000 : 0;
+              const effDraftDurationSec = Math.max(15, baseSpanSec + draftEndOffsetSec - draftStartOffsetSec);
+
+              const marginSec = Math.max(60, Math.round(baseSpanSec * 0.15));
+              const trackMinSec = Math.min(-marginSec, draftStartOffsetSec - 60);
+              const trackMaxSec = Math.max(baseSpanSec + marginSec, baseSpanSec + draftEndOffsetSec + 60);
+              const trackSpanSec = Math.max(30, trackMaxSec - trackMinSec);
+              const sliderStepSec = baseSpanSec <= 300 ? 5 : baseSpanSec <= 1800 ? 15 : baseSpanSec <= 7200 ? 30 : 60;
+
+              const toTrackPct = (posFromStartSec: number) =>
+                Math.max(0, Math.min(100, ((posFromStartSec - trackMinSec) / trackSpanSec) * 100));
+
+              const startPosSec = draftStartOffsetSec;
+              const endPosSec = baseSpanSec + draftEndOffsetSec;
+              const startPct = toTrackPct(startPosSec);
+              const endPct = toTrackPct(endPosSec);
+              const runZeroPct = toTrackPct(0);
+              const runEndPct = toTrackPct(baseSpanSec);
+              const warmEndPct = toTrackPct(Math.min(baseSpanSec, warmSecNum));
+
+              const rawRunSteps: any[] = Array.isArray(detail?.steps) ? detail.steps : [];
+              const stepPresets = rawRunSteps
+                .map((stItem: any) => {
+                  const hs = stItem.holdStartAt ? new Date(stItem.holdStartAt).getTime() : 0;
+                  const he = stItem.holdEndAt ? new Date(stItem.holdEndAt).getTime() : 0;
+                  if (!baseStartMs || !hs || !he || he <= hs) return null;
+                  return {
+                    stepNo: stItem.stepNo,
+                    label: stItem.label || `Ступень ${stItem.stepNo}`,
+                    sOff: Math.round((hs - baseStartMs) / 1000),
+                    eOff: Math.round((he - baseEndMs) / 1000),
+                    holdStartSec: Math.round((hs - baseStartMs) / 1000),
+                    holdEndSec: Math.round((he - baseStartMs) / 1000),
+                  };
+                })
+                .filter(Boolean) as {
+                stepNo: number;
+                label: string;
+                sOff: number;
+                eOff: number;
+                holdStartSec: number;
+                holdEndSec: number;
+              }[];
 
               return (
                 <>
@@ -2325,17 +2559,53 @@ export function RunDetailPage() {
                         )}
                       </div>
 
-                      {resData.terminal && (
+                      {(resData.terminal || resData.livePreview) && (
                         <div className="flex flex-wrap items-center gap-2">
                           {fetchingResults && !refreshingResults && (
                             <span className="text-[11px] text-indigo-600 animate-pulse">Обновление…</span>
                           )}
 
-                          <Button
-                            variant="primary"
-                            size="sm"
-                            onClick={() => handleExportAction(buildReportHref(`/runs/${run.id}/report.html`), 'preview')}
-                          >
+                          {baseStartMs > 0 && (
+                            <div className="inline-flex items-center">
+                              <button
+                                type="button"
+                                onClick={() => setReportWindowOpen((v) => !v)}
+                                className={`inline-flex items-center gap-1.5 px-2.5 py-1.5 text-xs font-medium border transition-colors cursor-pointer ${
+                                  isWindowShifted
+                                    ? 'rounded-l-lg border-indigo-300 bg-indigo-50 text-indigo-800 hover:bg-indigo-100 dark:border-indigo-700 dark:bg-indigo-950/60 dark:text-indigo-200'
+                                    : reportWindowOpen
+                                      ? 'rounded-lg border-indigo-400 bg-indigo-50/70 text-indigo-800 dark:border-indigo-600 dark:bg-indigo-950/40 dark:text-indigo-200'
+                                      : 'rounded-lg border-slate-300 bg-white text-slate-700 hover:bg-slate-100 dark:border-[#344262] dark:bg-[#192132] dark:text-slate-200 dark:hover:bg-slate-800'
+                                }`}
+                                title="Сдвинуть начало и конец временного окна для формирования отчёта, SLA ступеней и графиков"
+                              >
+                                <Clock className="h-3.5 w-3.5 text-indigo-600 dark:text-indigo-400" />
+                                <span>
+                                  {isWindowShifted
+                                    ? `Окно: ${fmtTimeOnly(new Date(baseStartMs + repStartOffsetSec * 1000).toISOString())}–${fmtTimeOnly(new Date(baseEndMs + repEndOffsetSec * 1000).toISOString())}`
+                                    : 'Окно отчёта'}
+                                </span>
+                              </button>
+                              {isWindowShifted && (
+                                <button
+                                  type="button"
+                                  onClick={() => commitReportWindowOffsets(0, 0)}
+                                  className="inline-flex items-center justify-center px-1.5 py-1.5 text-xs border border-l-0 border-indigo-300 rounded-r-lg bg-indigo-50 text-indigo-700 hover:bg-indigo-100 dark:border-indigo-700 dark:bg-indigo-950/60 dark:text-indigo-300 cursor-pointer"
+                                  title="Сбросить сдвиг на весь прогон"
+                                >
+                                  <X className="h-3.5 w-3.5" />
+                                </button>
+                              )}
+                            </div>
+                          )}
+
+                          {resData.terminal && (
+                            <>
+                              <Button
+                                variant="primary"
+                                size="sm"
+                                onClick={() => handleExportAction(buildReportHref(`/runs/${run.id}/report.html`), 'preview')}
+                              >
                             <Eye className="h-3.5 w-3.5" />
                             Предпросмотр
                           </Button>
@@ -2410,8 +2680,469 @@ export function RunDetailPage() {
                           >
                             <RefreshCw className="h-3.5 w-3.5" />
                           </Button>
+                            </>
+                          )}
                         </div>
                       )}
+                    </Card>
+                  )}
+
+                  {/* Активный баннер сдвинутого окна отчёта (когда панель свёрнута) */}
+                  {isWindowShifted && !reportWindowOpen && baseStartMs > 0 && (
+                    <div className="rounded-xl border border-indigo-200 bg-indigo-50/80 dark:border-indigo-800/70 dark:bg-indigo-950/35 px-3.5 py-2 flex flex-wrap items-center justify-between gap-2 text-xs">
+                      <div className="flex flex-wrap items-center gap-2 text-indigo-950 dark:text-indigo-200">
+                        <Clock className="h-3.5 w-3.5 text-indigo-600 dark:text-indigo-400 shrink-0" />
+                        <span>
+                          <strong>Окно отчёта:</strong>{' '}
+                          {fmtTimeOnly(new Date(baseStartMs + repStartOffsetSec * 1000).toISOString())} –{' '}
+                          {fmtTimeOnly(new Date(baseEndMs + repEndOffsetSec * 1000).toISOString())}
+                          {' · '}
+                          <span className="font-medium">
+                            {resData?.reportWindow?.durationLabel || fmtSpan(Math.max(15, baseSpanSec + repEndOffsetSec - repStartOffsetSec))}
+                          </span>
+                          {' '}
+                          <span className="text-indigo-700 dark:text-indigo-300">
+                            ({repStartOffsetSec !== 0 ? `начало ${fmtSignedOffset(repStartOffsetSec)}` : ''}
+                            {repStartOffsetSec !== 0 && repEndOffsetSec !== 0 ? ', ' : ''}
+                            {repEndOffsetSec !== 0 ? `конец ${fmtSignedOffset(repEndOffsetSec)}` : ''})
+                          </span>
+                        </span>
+                      </div>
+                      <div className="flex items-center gap-1.5">
+                        <Button variant="outline" size="xs" onClick={() => setReportWindowOpen(true)}>
+                          Изменить границы
+                        </Button>
+                        <Button variant="ghost" size="xs" onClick={() => commitReportWindowOffsets(0, 0)}>
+                          <RotateCcw className="h-3 w-3" />
+                          Весь прогон
+                        </Button>
+                      </div>
+                    </div>
+                  )}
+
+                  {/* Интерактивная панель сдвига начала и конца для формирования отчёта */}
+                  {reportWindowOpen && baseStartMs > 0 && (
+                    <Card className="p-3.5 space-y-3 border-indigo-200/90 dark:border-indigo-800/60">
+                      <div className="flex flex-wrap items-center justify-between gap-2">
+                        <div className="flex flex-wrap items-center gap-2">
+                          <span className="text-xs font-semibold text-slate-900 dark:text-slate-100 flex items-center gap-1.5">
+                            <Clock className="h-3.5 w-3.5 text-indigo-600 dark:text-indigo-400" />
+                            Границы времени для формирования отчёта
+                          </span>
+                          <Badge variant={draftStartOffsetSec !== 0 || draftEndOffsetSec !== 0 ? 'info' : 'default'}>
+                            {fmtSpan(effDraftDurationSec)}
+                            {(draftStartOffsetSec !== 0 || draftEndOffsetSec !== 0) &&
+                              ` (${draftStartOffsetSec !== 0 ? `старт ${fmtSignedOffset(draftStartOffsetSec)}` : ''}${
+                                draftStartOffsetSec !== 0 && draftEndOffsetSec !== 0 ? ', ' : ''
+                              }${draftEndOffsetSec !== 0 ? `конец ${fmtSignedOffset(draftEndOffsetSec)}` : ''})`}
+                          </Badge>
+                        </div>
+                        <div className="flex items-center gap-1.5">
+                          {(draftStartOffsetSec !== 0 || draftEndOffsetSec !== 0 || isWindowShifted) && (
+                            <Button variant="ghost" size="xs" onClick={() => commitReportWindowOffsets(0, 0)}>
+                              <RotateCcw className="h-3.5 w-3.5" />
+                              Сбросить (весь прогон)
+                            </Button>
+                          )}
+                          <Button variant="ghost" size="xs" onClick={() => setReportWindowOpen(false)}>
+                            Свернуть
+                          </Button>
+                        </div>
+                      </div>
+
+                      {/* Визуальная шкала прогона с двумя независимыми ползунками */}
+                      <div className="px-2 pt-2 pb-1">
+                        <div
+                          className="relative h-7 select-none touch-none flex items-center"
+                          onPointerDown={(e) => {
+                            if ((e.target as HTMLElement).dataset.handle) return;
+                            const rect = e.currentTarget.getBoundingClientRect();
+                            if (rect.width <= 0) return;
+                            const frac = Math.max(0, Math.min(1, (e.clientX - rect.left) / rect.width));
+                            const rawSec = Math.round((trackMinSec + frac * trackSpanSec) / sliderStepSec) * sliderStepSec;
+                            const distStart = Math.abs(rawSec - startPosSec);
+                            const distEnd = Math.abs(rawSec - endPosSec);
+                            if (distStart <= distEnd) {
+                              const nextS = Math.min(rawSec, endPosSec - 15);
+                              commitReportWindowOffsets(nextS, draftEndOffsetSec);
+                            } else {
+                              const nextE = Math.max(rawSec, startPosSec + 15) - baseSpanSec;
+                              commitReportWindowOffsets(draftStartOffsetSec, nextE);
+                            }
+                          }}
+                        >
+                          {/* Базовая дорожка (включая поля до старта и после финиша) */}
+                          <div className="relative w-full h-2.5 rounded-full bg-slate-200/80 dark:bg-slate-800 overflow-hidden">
+                            {/* Естественный интервал самого прогона [0 .. baseSpanSec] */}
+                            <div
+                              className="absolute top-0 bottom-0 bg-slate-300/70 dark:bg-slate-700/80"
+                              style={{ left: `${runZeroPct}%`, width: `${Math.max(0, runEndPct - runZeroPct)}%` }}
+                            />
+                            {/* Зона прогрева */}
+                            {warmSecNum > 0 && (
+                              <div
+                                className="absolute top-0 bottom-0 bg-amber-300/60 dark:bg-amber-600/40"
+                                style={{ left: `${runZeroPct}%`, width: `${Math.max(0, warmEndPct - runZeroPct)}%` }}
+                                title={`Прогрев (${fmtSpan(warmSecNum)})`}
+                              />
+                            )}
+                            {/* Границы ступеней */}
+                            {stepPresets.map((sp) => (
+                              <div
+                                key={sp.stepNo}
+                                className="absolute top-0 bottom-0 border-l border-slate-500/40 dark:border-slate-400/40"
+                                style={{ left: `${toTrackPct(sp.holdStartSec)}%` }}
+                              />
+                            ))}
+                            {/* Выбранное окно отчёта */}
+                            <div
+                              className="absolute top-0 bottom-0 bg-indigo-500/80 dark:bg-indigo-500/75"
+                              style={{ left: `${startPct}%`, width: `${Math.max(0.5, endPct - startPct)}%` }}
+                            />
+                          </div>
+
+                          {/* Левый ползунок: Начало */}
+                          <button
+                            type="button"
+                            data-handle="start"
+                            aria-label="Сдвиг начала отчёта"
+                            style={{ left: `${startPct}%` }}
+                            onPointerDown={(e) => {
+                              e.stopPropagation();
+                              const btn = e.currentTarget;
+                              const parent = btn.parentElement;
+                              if (!parent) return;
+                              btn.setPointerCapture(e.pointerId);
+                              let latestS = draftStartOffsetSec;
+                              const onMove = (ev: PointerEvent) => {
+                                const rect = parent.getBoundingClientRect();
+                                if (rect.width <= 0) return;
+                                const frac = Math.max(0, Math.min(1, (ev.clientX - rect.left) / rect.width));
+                                const snapped =
+                                  Math.round((trackMinSec + frac * trackSpanSec) / sliderStepSec) * sliderStepSec;
+                                latestS = Math.min(snapped, baseSpanSec + draftEndOffsetSec - 15);
+                                setDraftStartOffsetSec(latestS);
+                                setStartOffsetText(fmtSignedOffsetInput(latestS));
+                              };
+                              const onUp = (ev: PointerEvent) => {
+                                btn.releasePointerCapture(ev.pointerId);
+                                btn.removeEventListener('pointermove', onMove);
+                                btn.removeEventListener('pointerup', onUp);
+                                btn.removeEventListener('pointercancel', onUp);
+                                commitReportWindowOffsets(latestS, draftEndOffsetSec);
+                              };
+                              btn.addEventListener('pointermove', onMove);
+                              btn.addEventListener('pointerup', onUp);
+                              btn.addEventListener('pointercancel', onUp);
+                            }}
+                            onKeyDown={(e) => {
+                              if (e.key === 'ArrowLeft' || e.key === 'ArrowRight') {
+                                e.preventDefault();
+                                const delta = (e.key === 'ArrowRight' ? 1 : -1) * (e.shiftKey ? 60 : 15);
+                                commitReportWindowOffsets(draftStartOffsetSec + delta, draftEndOffsetSec);
+                              }
+                            }}
+                            className="absolute -translate-x-1/2 h-5 w-3.5 rounded-md border-2 border-indigo-600 bg-white dark:bg-slate-900 shadow-sm cursor-ew-resize hover:scale-110 transition-transform focus:outline-none focus:ring-2 focus:ring-indigo-400"
+                            title={`Начало отчёта: ${fmtTimeOnly(new Date(effDraftStartMs).toISOString())} (${fmtSignedOffset(draftStartOffsetSec)})`}
+                          />
+
+                          {/* Правый ползунок: Конец */}
+                          <button
+                            type="button"
+                            data-handle="end"
+                            aria-label="Сдвиг конца отчёта"
+                            style={{ left: `${endPct}%` }}
+                            onPointerDown={(e) => {
+                              e.stopPropagation();
+                              const btn = e.currentTarget;
+                              const parent = btn.parentElement;
+                              if (!parent) return;
+                              btn.setPointerCapture(e.pointerId);
+                              let latestE = draftEndOffsetSec;
+                              const onMove = (ev: PointerEvent) => {
+                                const rect = parent.getBoundingClientRect();
+                                if (rect.width <= 0) return;
+                                const frac = Math.max(0, Math.min(1, (ev.clientX - rect.left) / rect.width));
+                                const snapped =
+                                  Math.round((trackMinSec + frac * trackSpanSec) / sliderStepSec) * sliderStepSec;
+                                const clampedPos = Math.max(snapped, draftStartOffsetSec + 15);
+                                latestE = clampedPos - baseSpanSec;
+                                setDraftEndOffsetSec(latestE);
+                                setEndOffsetText(fmtSignedOffsetInput(latestE));
+                              };
+                              const onUp = (ev: PointerEvent) => {
+                                btn.releasePointerCapture(ev.pointerId);
+                                btn.removeEventListener('pointermove', onMove);
+                                btn.removeEventListener('pointerup', onUp);
+                                btn.removeEventListener('pointercancel', onUp);
+                                commitReportWindowOffsets(draftStartOffsetSec, latestE);
+                              };
+                              btn.addEventListener('pointermove', onMove);
+                              btn.addEventListener('pointerup', onUp);
+                              btn.addEventListener('pointercancel', onUp);
+                            }}
+                            onKeyDown={(e) => {
+                              if (e.key === 'ArrowLeft' || e.key === 'ArrowRight') {
+                                e.preventDefault();
+                                const delta = (e.key === 'ArrowRight' ? 1 : -1) * (e.shiftKey ? 60 : 15);
+                                commitReportWindowOffsets(draftStartOffsetSec, draftEndOffsetSec + delta);
+                              }
+                            }}
+                            className="absolute -translate-x-1/2 h-5 w-3.5 rounded-md border-2 border-indigo-600 bg-white dark:bg-slate-900 shadow-sm cursor-ew-resize hover:scale-110 transition-transform focus:outline-none focus:ring-2 focus:ring-indigo-400"
+                            title={`Конец отчёта: ${fmtTimeOnly(new Date(effDraftEndMs).toISOString())} (${fmtSignedOffset(draftEndOffsetSec)})`}
+                          />
+                        </div>
+
+                        <div className="flex items-center justify-between text-[11px] text-slate-500 mt-1">
+                          <span>Старт теста: {fmtTimeOnly(new Date(baseStartMs).toISOString())}</span>
+                          <span className="font-medium text-indigo-700 dark:text-indigo-300">
+                            Выбрано: {fmtTimeOnly(new Date(effDraftStartMs).toISOString())} –{' '}
+                            {fmtTimeOnly(new Date(effDraftEndMs).toISOString())} ({fmtSpan(effDraftDurationSec)})
+                          </span>
+                          <span>Финиш теста: {fmtTimeOnly(new Date(baseEndMs).toISOString())}</span>
+                        </div>
+                      </div>
+
+                      {/* Точный ввод даты/времени и сдвига для начала и конца */}
+                      <div className="grid grid-cols-1 lg:grid-cols-2 gap-3">
+                        {/* Блок НАЧАЛО */}
+                        <div className="rounded-lg border border-slate-200 dark:border-[#2a3550] bg-slate-50/70 dark:bg-[#141b2b] p-2.5 space-y-2">
+                          <div className="flex items-center justify-between text-xs">
+                            <span className="font-semibold text-slate-800 dark:text-slate-200">Начало отчёта</span>
+                            <span className="text-[11px] font-mono text-indigo-700 dark:text-indigo-300">
+                              сдвиг: {fmtSignedOffset(draftStartOffsetSec)}
+                            </span>
+                          </div>
+                          <div className="flex flex-wrap items-center gap-2">
+                            <input
+                              type="datetime-local"
+                              step={1}
+                              value={toLocalDatetimeValue(effDraftStartMs)}
+                              onChange={(e) => {
+                                const ms = fromLocalDatetimeValue(e.target.value);
+                                if (ms != null && baseStartMs > 0) {
+                                  const nextS = Math.round((ms - baseStartMs) / 1000);
+                                  setDraftStartOffsetSec(nextS);
+                                  setStartOffsetText(fmtSignedOffsetInput(nextS));
+                                }
+                              }}
+                              onBlur={() => {
+                                if (draftStartOffsetSec !== repStartOffsetSec) {
+                                  commitReportWindowOffsets(draftStartOffsetSec, draftEndOffsetSec);
+                                }
+                              }}
+                              onKeyDown={(e) => {
+                                if (e.key === 'Enter') {
+                                  commitReportWindowOffsets(draftStartOffsetSec, draftEndOffsetSec);
+                                }
+                              }}
+                              className="h-8 rounded-lg border border-slate-300 dark:border-[#344262] bg-white dark:bg-[#0d121d] px-2.5 text-xs font-mono text-slate-900 dark:text-slate-100 flex-1 min-w-[175px]"
+                            />
+                            <Input
+                              value={startOffsetText}
+                              onChange={(e) => setStartOffsetText(e.target.value)}
+                              onBlur={() => {
+                                const parsed = parseSignedOffsetText(startOffsetText);
+                                if (parsed != null) {
+                                  commitReportWindowOffsets(parsed, draftEndOffsetSec);
+                                } else {
+                                  setStartOffsetText(fmtSignedOffsetInput(repStartOffsetSec));
+                                }
+                              }}
+                              onKeyDown={(e) => {
+                                if (e.key === 'Enter') {
+                                  const parsed = parseSignedOffsetText(startOffsetText);
+                                  if (parsed != null) {
+                                    commitReportWindowOffsets(parsed, draftEndOffsetSec);
+                                  }
+                                }
+                              }}
+                              placeholder="+5m, -30s…"
+                              title="Сдвиг от старта теста: +5m обрезает первые 5 минут, -5m добавляет 5 минут фона до старта"
+                              className="h-8 w-28 text-xs font-mono bg-white"
+                            />
+                          </div>
+                          <div className="flex flex-wrap items-center gap-1">
+                            {[
+                              [-300, '−5м'],
+                              [-60, '−1м'],
+                              [-15, '−15с'],
+                              [15, '+15с'],
+                              [60, '+1м'],
+                              [300, '+5м'],
+                            ].map(([delta, lbl]) => (
+                              <button
+                                key={String(lbl)}
+                                type="button"
+                                onClick={() =>
+                                  commitReportWindowOffsets(draftStartOffsetSec + Number(delta), draftEndOffsetSec)
+                                }
+                                className="px-2 py-0.5 rounded border border-slate-200 dark:border-[#32405f] bg-white dark:bg-[#1b2437] hover:border-indigo-400 text-[11px] font-mono text-slate-700 dark:text-slate-200 cursor-pointer"
+                              >
+                                {lbl}
+                              </button>
+                            ))}
+                            {draftStartOffsetSec !== 0 && (
+                              <button
+                                type="button"
+                                onClick={() => commitReportWindowOffsets(0, draftEndOffsetSec)}
+                                className="ml-auto px-2 py-0.5 rounded text-[11px] text-slate-500 hover:text-indigo-600 cursor-pointer"
+                              >
+                                0с
+                              </button>
+                            )}
+                          </div>
+                        </div>
+
+                        {/* Блок КОНЕЦ */}
+                        <div className="rounded-lg border border-slate-200 dark:border-[#2a3550] bg-slate-50/70 dark:bg-[#141b2b] p-2.5 space-y-2">
+                          <div className="flex items-center justify-between text-xs">
+                            <span className="font-semibold text-slate-800 dark:text-slate-200">Конец отчёта</span>
+                            <span className="text-[11px] font-mono text-indigo-700 dark:text-indigo-300">
+                              сдвиг: {fmtSignedOffset(draftEndOffsetSec)}
+                            </span>
+                          </div>
+                          <div className="flex flex-wrap items-center gap-2">
+                            <input
+                              type="datetime-local"
+                              step={1}
+                              value={toLocalDatetimeValue(effDraftEndMs)}
+                              onChange={(e) => {
+                                const ms = fromLocalDatetimeValue(e.target.value);
+                                if (ms != null && baseEndMs > 0) {
+                                  const nextE = Math.round((ms - baseEndMs) / 1000);
+                                  setDraftEndOffsetSec(nextE);
+                                  setEndOffsetText(fmtSignedOffsetInput(nextE));
+                                }
+                              }}
+                              onBlur={() => {
+                                if (draftEndOffsetSec !== repEndOffsetSec) {
+                                  commitReportWindowOffsets(draftStartOffsetSec, draftEndOffsetSec);
+                                }
+                              }}
+                              onKeyDown={(e) => {
+                                if (e.key === 'Enter') {
+                                  commitReportWindowOffsets(draftStartOffsetSec, draftEndOffsetSec);
+                                }
+                              }}
+                              className="h-8 rounded-lg border border-slate-300 dark:border-[#344262] bg-white dark:bg-[#0d121d] px-2.5 text-xs font-mono text-slate-900 dark:text-slate-100 flex-1 min-w-[175px]"
+                            />
+                            <Input
+                              value={endOffsetText}
+                              onChange={(e) => setEndOffsetText(e.target.value)}
+                              onBlur={() => {
+                                const parsed = parseSignedOffsetText(endOffsetText);
+                                if (parsed != null) {
+                                  commitReportWindowOffsets(draftStartOffsetSec, parsed);
+                                } else {
+                                  setEndOffsetText(fmtSignedOffsetInput(repEndOffsetSec));
+                                }
+                              }}
+                              onKeyDown={(e) => {
+                                if (e.key === 'Enter') {
+                                  const parsed = parseSignedOffsetText(endOffsetText);
+                                  if (parsed != null) {
+                                    commitReportWindowOffsets(draftStartOffsetSec, parsed);
+                                  }
+                                }
+                              }}
+                              placeholder="-10m, +5m…"
+                              title="Сдвиг от окончания теста: -10m обрезает последние 10 минут, +5m добавляет 5 минут остывания после теста"
+                              className="h-8 w-28 text-xs font-mono bg-white"
+                            />
+                          </div>
+                          <div className="flex flex-wrap items-center gap-1">
+                            {[
+                              [-300, '−5м'],
+                              [-60, '−1м'],
+                              [-15, '−15с'],
+                              [15, '+15с'],
+                              [60, '+1м'],
+                              [300, '+5м'],
+                            ].map(([delta, lbl]) => (
+                              <button
+                                key={String(lbl)}
+                                type="button"
+                                onClick={() =>
+                                  commitReportWindowOffsets(draftStartOffsetSec, draftEndOffsetSec + Number(delta))
+                                }
+                                className="px-2 py-0.5 rounded border border-slate-200 dark:border-[#32405f] bg-white dark:bg-[#1b2437] hover:border-indigo-400 text-[11px] font-mono text-slate-700 dark:text-slate-200 cursor-pointer"
+                              >
+                                {lbl}
+                              </button>
+                            ))}
+                            {draftEndOffsetSec !== 0 && (
+                              <button
+                                type="button"
+                                onClick={() => commitReportWindowOffsets(draftStartOffsetSec, 0)}
+                                className="ml-auto px-2 py-0.5 rounded text-[11px] text-slate-500 hover:text-indigo-600 cursor-pointer"
+                              >
+                                0с
+                              </button>
+                            )}
+                          </div>
+                        </div>
+                      </div>
+
+                      {/* Быстрые пресеты: весь прогон, без прогрева, фон/остывание, отдельные ступени */}
+                      <div className="flex flex-wrap items-center gap-1.5 pt-1 border-t border-slate-100 dark:border-[#243049] text-[11px]">
+                        <span className="text-slate-500 mr-1">Быстрый выбор:</span>
+                        <button
+                          type="button"
+                          onClick={() => commitReportWindowOffsets(0, 0)}
+                          className={`px-2.5 py-1 rounded-md border font-medium cursor-pointer ${
+                            repStartOffsetSec === 0 && repEndOffsetSec === 0
+                              ? 'border-indigo-500 bg-indigo-600 text-white'
+                              : 'border-slate-200 bg-white text-slate-700 hover:bg-slate-50 dark:border-[#32405f] dark:bg-[#1b2437] dark:text-slate-200'
+                          }`}
+                        >
+                          Весь прогон
+                        </button>
+                        {warmSecNum > 0 && (
+                          <button
+                            type="button"
+                            onClick={() => commitReportWindowOffsets(warmSecNum, 0)}
+                            className={`px-2.5 py-1 rounded-md border font-medium cursor-pointer ${
+                              repStartOffsetSec === warmSecNum && repEndOffsetSec === 0
+                                ? 'border-indigo-500 bg-indigo-600 text-white'
+                                : 'border-slate-200 bg-white text-slate-700 hover:bg-slate-50 dark:border-[#32405f] dark:bg-[#1b2437] dark:text-slate-200'
+                            }`}
+                          >
+                            Без прогрева (+{fmtSpan(warmSecNum)})
+                          </button>
+                        )}
+                        <button
+                          type="button"
+                          onClick={() => commitReportWindowOffsets(-300, 300)}
+                          className={`px-2.5 py-1 rounded-md border font-medium cursor-pointer ${
+                            repStartOffsetSec === -300 && repEndOffsetSec === 300
+                              ? 'border-indigo-500 bg-indigo-600 text-white'
+                              : 'border-slate-200 bg-white text-slate-700 hover:bg-slate-50 dark:border-[#32405f] dark:bg-[#1b2437] dark:text-slate-200'
+                          }`}
+                          title="Добавить по 5 минут до старта и после финиша теста для отображения фона и восстановления на графиках"
+                        >
+                          Фон до и после (±5 мин)
+                        </button>
+                        {stepPresets.length >= 2 &&
+                          stepPresets.map((sp) => {
+                            const active = repStartOffsetSec === sp.sOff && repEndOffsetSec === sp.eOff;
+                            return (
+                              <button
+                                key={sp.stepNo}
+                                type="button"
+                                onClick={() => commitReportWindowOffsets(sp.sOff, sp.eOff)}
+                                className={`px-2.5 py-1 rounded-md border font-medium cursor-pointer ${
+                                  active
+                                    ? 'border-indigo-500 bg-indigo-600 text-white'
+                                    : 'border-slate-200 bg-white text-slate-700 hover:bg-slate-50 dark:border-[#32405f] dark:bg-[#1b2437] dark:text-slate-200'
+                                }`}
+                                title={`Сформировать отчёт только по окну ступени #${sp.stepNo}`}
+                              >
+                                Ступень {sp.stepNo}
+                              </button>
+                            );
+                          })}
+                      </div>
                     </Card>
                   )}
 
@@ -3722,6 +4453,30 @@ export function RunDetailPage() {
                 </Button>
               )}
             </div>
+          </div>
+
+          <div className="rounded-lg border border-slate-200 bg-slate-50/80 p-3 flex items-center justify-between gap-3">
+            <div>
+              <div className="font-medium text-slate-800 flex items-center gap-1.5">
+                <Clock className="h-3.5 w-3.5 text-indigo-600" />
+                Временное окно отчёта
+              </div>
+              <div className="text-[11px] text-slate-500 mt-0.5">
+                {repStartOffsetSec !== 0 || repEndOffsetSec !== 0
+                  ? `Сдвиг: начало ${fmtSignedOffset(repStartOffsetSec)}, конец ${fmtSignedOffset(repEndOffsetSec)}`
+                  : 'Весь прогон (без сдвига начала и конца)'}
+              </div>
+            </div>
+            <Button
+              variant="outline"
+              size="xs"
+              onClick={() => {
+                setReportSettingsOpen(false);
+                setReportWindowOpen(true);
+              }}
+            >
+              Сдвинуть границы…
+            </Button>
           </div>
 
           <div>

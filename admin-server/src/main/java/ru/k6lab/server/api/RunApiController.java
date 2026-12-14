@@ -460,8 +460,10 @@ public class RunApiController {
 
     @GetMapping(value = "/runs/{id}/report.md", produces = "text/markdown;charset=UTF-8")
     public ResponseEntity<byte[]> reportMarkdown(@PathVariable Long id,
-                                                 @RequestParam(defaultValue = "false") boolean inline) {
-        byte[] body = reports.renderMarkdown(id).getBytes(StandardCharsets.UTF_8);
+                                                 @RequestParam(defaultValue = "false") boolean inline,
+                                                 @RequestParam(required = false) Long fromOffset,
+                                                 @RequestParam(required = false) Long toOffset) {
+        byte[] body = reports.renderMarkdown(id, null, fromOffset, toOffset).getBytes(StandardCharsets.UTF_8);
         ResponseEntity.BodyBuilder b = ResponseEntity.ok()
                 .contentType(new MediaType("text", "markdown", StandardCharsets.UTF_8));
         if (!inline) {
@@ -496,12 +498,17 @@ public class RunApiController {
                                           @RequestParam(required = false) String warmup,
                                           @RequestParam(required = false) String time,
                                           @RequestParam(required = false) String sort,
-                                          @RequestParam(required = false) String dir) {
+                                          @RequestParam(required = false) String dir,
+                                          @RequestParam(required = false) Long fromOffset,
+                                          @RequestParam(required = false) Long toOffset) {
         Run run = runs.get(id);
         boolean terminal = run.getStatus().isTerminal();
         boolean livePreview = !terminal && (run.getStatus() == RunStatus.RUNNING || run.getStatus() == RunStatus.STOPPING);
+        var win = reports.resolveWindow(run, fromOffset, toOffset);
         ResultData data;
-        if (terminal) {
+        if (win.shifted() && win.start() != null) {
+            data = results.getForWindow(id, win.start(), win.end(), refresh);
+        } else if (terminal) {
             data = refresh ? results.compute(id) : results.getOrCompute(id);
         } else if (livePreview) {
             data = results.preview(id, refresh);
@@ -520,7 +527,7 @@ public class RunApiController {
         List<Map<String, Object>> charts = List.of();
         if (data != null && data.prometheusOk()) {
             try {
-                var imgs = reports.allChartsForEditor(run, snap, data, effAbs, effSort, effDir, effSkip);
+                var imgs = reports.allChartsForEditor(run, snap, data, effAbs, effSort, effDir, effSkip, fromOffset, toOffset);
                 charts = imgs.stream().map(im -> {
                     Map<String, Object> cm = new LinkedHashMap<>();
                     cm.put("category", im.category());
@@ -550,11 +557,24 @@ public class RunApiController {
             }
         }
 
+        Map<String, Object> winDto = new LinkedHashMap<>();
+        winDto.put("baseStart", win.baseStart());
+        winDto.put("baseEnd", win.baseEnd());
+        winDto.put("start", win.start());
+        winDto.put("end", win.end());
+        winDto.put("startOffsetSec", win.startOffsetSec());
+        winDto.put("endOffsetSec", win.endOffsetSec());
+        winDto.put("shifted", win.shifted());
+        winDto.put("durationSec", win.durationSec());
+        winDto.put("durationLabel", win.durationLabel());
+        winDto.put("shiftLabel", win.shiftLabel());
+
         Map<String, Object> out = new LinkedHashMap<>();
         out.put("terminal", terminal);
         out.put("livePreview", livePreview);
         out.put("defaultTitle", ru.k6lab.server.result.ReportService.defaultTitle(run));
         out.put("reportConfig", ru.k6lab.server.result.ReportConfig.fromRun(run).toMap());
+        out.put("reportWindow", winDto);
         out.put("warmupSec", warmSec);
         out.put("conclusions", CONCLUSIONS);
         out.put("conclusion", run.getConclusion());

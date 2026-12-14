@@ -72,6 +72,10 @@
     · начало <span th:text="${fmt.dt(run.startedAt)}"></span> · окончание <span th:text="${fmt.dt(run.finishedAt)}"></span>
     · отчёт сформирован <span th:text="${fmt.dt(generatedAt)}"></span>
 </div>
+<div class="box" th:if="${reportWindowShifted}" style="border-left: 4px solid #4f46e5; background: #eef2ff;">
+    <b>Окно отчёта:</b> <span th:text="${fmt.dt(reportWin.start)}"></span> – <span th:text="${fmt.dt(reportWin.end)}"></span>
+    (<span th:text="${reportWin.durationLabel()}"></span> · <span th:text="${reportWin.shiftLabel()}"></span>)
+</div>
 
 <th:block th:if="${secSummary == null or secSummary}">
 <h2 th:if="${run.conclusion != null or run.conclusionComment != null or run.stopReason != null or run.degraded or (data != null and !data.prometheusOk) or run.error != null}">Итог</h2>
@@ -141,27 +145,31 @@
 <th:block th:if="${(secCharts == null or secCharts) and charts != null and !charts.isEmpty()}">
 <h2>Графики</h2>
 <div class="noprint chart-toolbar"
-     th:with="tParam=${timeAbs ? 'abs' : 'rel'}, wParam=${skipWarmup ? 'skip' : 'include'}, qBase=${'?time=' + tParam + '&amp;warmup=' + wParam + '&amp;sort=' + sortBy + '&amp;dir=' + sortDir}">
+     th:with="tParam=${timeAbs ? 'abs' : 'rel'}, wParam=${skipWarmup ? 'skip' : 'include'}, offQ=${offsetQuery != null ? offsetQuery : ''}, qBase=${'?time=' + tParam + '&amp;warmup=' + wParam + '&amp;sort=' + sortBy + '&amp;dir=' + sortDir + offQ}">
     <span class="grp">
         <span class="lbl">Ось X:</span>
-        <a class="chip" th:classappend="${!timeAbs} ? ' active'" th:href="'/runs/' + ${run.id} + '/report.html?time=rel&amp;warmup=' + ${wParam} + '&amp;sort=' + ${sortBy} + '&amp;dir=' + ${sortDir}">минуты от начала теста</a>
-        <a class="chip" th:classappend="${timeAbs} ? ' active'" th:href="'/runs/' + ${run.id} + '/report.html?time=abs&amp;warmup=' + ${wParam} + '&amp;sort=' + ${sortBy} + '&amp;dir=' + ${sortDir}">абсолютное время</a>
+        <a class="chip" th:classappend="${!timeAbs} ? ' active'" th:href="'/runs/' + ${run.id} + '/report.html?time=rel&amp;warmup=' + ${wParam} + '&amp;sort=' + ${sortBy} + '&amp;dir=' + ${sortDir} + ${offQ}">минуты от начала теста</a>
+        <a class="chip" th:classappend="${timeAbs} ? ' active'" th:href="'/runs/' + ${run.id} + '/report.html?time=abs&amp;warmup=' + ${wParam} + '&amp;sort=' + ${sortBy} + '&amp;dir=' + ${sortDir} + ${offQ}">абсолютное время</a>
     </span>
     <span class="grp">
         <span class="lbl">Прогрев:</span>
-        <a class="chip" th:classappend="${!skipWarmup} ? ' active'" th:href="'/runs/' + ${run.id} + '/report.html?time=' + ${tParam} + '&amp;warmup=include&amp;sort=' + ${sortBy} + '&amp;dir=' + ${sortDir}">С начала теста</a>
-        <a class="chip" th:classappend="${skipWarmup} ? ' active'" th:href="'/runs/' + ${run.id} + '/report.html?time=' + ${tParam} + '&amp;warmup=skip&amp;sort=' + ${sortBy} + '&amp;dir=' + ${sortDir}"
+        <a class="chip" th:classappend="${!skipWarmup} ? ' active'" th:href="'/runs/' + ${run.id} + '/report.html?time=' + ${tParam} + '&amp;warmup=include&amp;sort=' + ${sortBy} + '&amp;dir=' + ${sortDir} + ${offQ}">С начала теста</a>
+        <a class="chip" th:classappend="${skipWarmup} ? ' active'" th:href="'/runs/' + ${run.id} + '/report.html?time=' + ${tParam} + '&amp;warmup=skip&amp;sort=' + ${sortBy} + '&amp;dir=' + ${sortDir} + ${offQ}"
            th:title="${hasWarmup} ? ('Обрезать первые ' + ${warmupMinLabel} + ' прогрева') : 'В этом запуске прогрев не задан'"
            th:text="${hasWarmup} ? ('От конца прогрева (' + ${warmupMinLabel} + ')') : 'От конца прогрева'">От конца прогрева</a>
     </span>
     <span class="grp">
         <span class="lbl">Сортировка легенды:</span>
-        <a class="chip" th:classappend="${sortBy == 'NONE'} ? ' active'" th:href="'/runs/' + ${run.id} + '/report.html?time=' + ${tParam} + '&amp;warmup=' + ${wParam} + '&amp;sort=NONE&amp;dir=' + ${sortDir}">Как в запросе</a>
-        <a class="chip" th:classappend="${sortBy == 'MAX'} ? ' active'" th:href="'/runs/' + ${run.id} + '/report.html?time=' + ${tParam} + '&amp;warmup=' + ${wParam} + '&amp;sort=MAX&amp;dir=' + ${sortDir}">Max</a>
-        <a class="chip" th:classappend="${sortBy == 'MEAN'} ? ' active'" th:href="'/runs/' + ${run.id} + '/report.html?time=' + ${tParam} + '&amp;warmup=' + ${wParam} + '&amp;sort=MEAN&amp;dir=' + ${sortDir}">Mean</a>
-        <a class="chip" th:classappend="${sortBy == 'LAST'} ? ' active'" th:href="'/runs/' + ${run.id} + '/report.html?time=' + ${tParam} + '&amp;warmup=' + ${wParam} + '&amp;sort=LAST&amp;dir=' + ${sortDir}">Last</a>
-        <a class="chip" th:if="${sortBy != 'NONE'}" th:classappend="${sortDir == 'DESC'} ? ' active'" th:href="'/runs/' + ${run.id} + '/report.html?time=' + ${tParam} + '&amp;warmup=' + ${wParam} + '&amp;sort=' + ${sortBy} + '&amp;dir=DESC'">↓ DESC</a>
-        <a class="chip" th:if="${sortBy != 'NONE'}" th:classappend="${sortDir == 'ASC'} ? ' active'" th:href="'/runs/' + ${run.id} + '/report.html?time=' + ${tParam} + '&amp;warmup=' + ${wParam} + '&amp;sort=' + ${sortBy} + '&amp;dir=ASC'">↑ ASC</a>
+        <a class="chip" th:classappend="${sortBy == 'NONE'} ? ' active'" th:href="'/runs/' + ${run.id} + '/report.html?time=' + ${tParam} + '&amp;warmup=' + ${wParam} + '&amp;sort=NONE&amp;dir=' + ${sortDir} + ${offQ}">Как в запросе</a>
+        <a class="chip" th:classappend="${sortBy == 'MAX'} ? ' active'" th:href="'/runs/' + ${run.id} + '/report.html?time=' + ${tParam} + '&amp;warmup=' + ${wParam} + '&amp;sort=MAX&amp;dir=' + ${sortDir} + ${offQ}">Max</a>
+        <a class="chip" th:classappend="${sortBy == 'MEAN'} ? ' active'" th:href="'/runs/' + ${run.id} + '/report.html?time=' + ${tParam} + '&amp;warmup=' + ${wParam} + '&amp;sort=MEAN&amp;dir=' + ${sortDir} + ${offQ}">Mean</a>
+        <a class="chip" th:classappend="${sortBy == 'LAST'} ? ' active'" th:href="'/runs/' + ${run.id} + '/report.html?time=' + ${tParam} + '&amp;warmup=' + ${wParam} + '&amp;sort=LAST&amp;dir=' + ${sortDir} + ${offQ}">Last</a>
+        <a class="chip" th:if="${sortBy != 'NONE'}" th:classappend="${sortDir == 'DESC'} ? ' active'" th:href="'/runs/' + ${run.id} + '/report.html?time=' + ${tParam} + '&amp;warmup=' + ${wParam} + '&amp;sort=' + ${sortBy} + '&amp;dir=DESC' + ${offQ}">↓ DESC</a>
+        <a class="chip" th:if="${sortBy != 'NONE'}" th:classappend="${sortDir == 'ASC'} ? ' active'" th:href="'/runs/' + ${run.id} + '/report.html?time=' + ${tParam} + '&amp;warmup=' + ${wParam} + '&amp;sort=' + ${sortBy} + '&amp;dir=ASC' + ${offQ}">↑ ASC</a>
+    </span>
+    <span class="grp" th:if="${reportWindowShifted}">
+        <span class="lbl">Окно:</span>
+        <a class="chip" th:href="'/runs/' + ${run.id} + '/report.html?time=' + ${tParam} + '&amp;warmup=' + ${wParam} + '&amp;sort=' + ${sortBy} + '&amp;dir=' + ${sortDir} + '&amp;fromOffset=0&amp;toOffset=0'" title="Показать весь прогон без сдвига границ">Весь прогон (сбросить сдвиг)</a>
     </span>
     <span class="spacer"></span>
     <span class="grp">
@@ -169,7 +177,7 @@
         <a class="chip" th:href="'/runs/' + ${run.id} + '/report.html' + ${qBase} + '&amp;download=true'">HTML</a>
         <a class="chip" th:href="'/runs/' + ${run.id} + '/report.pdf' + ${qBase}">PDF</a>
         <a class="chip" th:href="'/runs/' + ${run.id} + '/report.docx' + ${qBase}">Word</a>
-        <a class="chip" th:href="'/runs/' + ${run.id} + '/report.md'">Markdown</a>
+        <a class="chip" th:href="'/runs/' + ${run.id} + '/report.md' + (${reportWindowShifted} ? ('?fromOffset=' + ${reportWin.startOffsetSec} + '&amp;toOffset=' + ${reportWin.endOffsetSec}) : '')">Markdown</a>
     </span>
 </div>
 <div class="chart-card" th:each="c : ${charts}"><img class="chart" th:src="${c.dataUri}" th:alt="${c.title}" title="Нажмите, чтобы увеличить"/></div>

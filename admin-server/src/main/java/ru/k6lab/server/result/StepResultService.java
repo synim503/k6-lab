@@ -66,8 +66,10 @@ public class StepResultService {
 
     /** Максимум записей в previewCache (защита от утечки, если тест никогда не вызвал RunFinished). */
     private static final int MAX_PREVIEW_CACHE = 100;
+    private static final long WINDOW_CACHE_TTL_MS = 60_000L;
 
     private final java.util.concurrent.ConcurrentHashMap<Long, PreviewEntry> previewCache = new java.util.concurrent.ConcurrentHashMap<>();
+    private final java.util.concurrent.ConcurrentHashMap<String, PreviewEntry> windowCache = new java.util.concurrent.ConcurrentHashMap<>();
 
     private final RunService runService;
     private final PrometheusClient prom;
@@ -264,6 +266,8 @@ public class StepResultService {
 
     private void saveResultData(long runId, ResultData data) {
         previewCache.remove(runId);
+        String prefix = runId + "|";
+        windowCache.keySet().removeIf(k -> k.startsWith(prefix));
         try {
             jdbc.update("insert into run_result (run_id, data, computed_at) values (?, ?::jsonb, now()) "
                     + "on conflict (run_id) do update set data = excluded.data, computed_at = now()", runId, mapper.writeValueAsString(data));
@@ -436,7 +440,97 @@ public class StepResultService {
         return data;
     }
 
+    /**
+     * Итоги прогона в пользовательском окне отчёта [clipStart..clipEnd] без перезаписи канонического run_result в БД.
+     * Если окно не обрезает ни одну ступень (например, сдвиг только наружу -5м/+5м или обрезка прогрева), мгновенно возвращает обычные итоги.
+     */
+    public ResultData getForWindow(long runId, Instant clipStart, Instant clipEnd) {
+        return getForWindow(runId, clipStart, clipEnd, false);
+    }
+
+    public ResultData getForWindow(long runId, Instant clipStart, Instant clipEnd, boolean forceRefresh) {
+        Run run = runService.get(runId);
+        boolean terminal = run.getStatus() != null && run.getStatus().isTerminal();
+        boolean live = !terminal && (run.getStatus() == ru.k6lab.core.runstate.RunStatus.RUNNING
+                || run.getStatus() == ru.k6lab.core.runstate.RunStatus.STOPPING);
+        if (!terminal && !live) {
+            return load(runId).orElse(null);
+        }
+        if (clipStart == null && clipEnd == null) {
+            return terminal ? (forceRefresh ? compute(runId) : getOrCompute(runId)) : preview(runId, forceRefresh);
+        }
+        RunSnapshot snap = runService.snapshot(run);
+        if (!terminal) {
+            return build(run, snap, clipStart, clipEnd);
+        }
+        ResultData base = forceRefresh ? compute(runId) : getOrCompute(runId);
+        List<RunStep> steps = effectiveSteps(run, snap == null ? RunSnapshot.EMPTY : snap);
+        boolean anyStepClipped = false;
+        for (RunStep st : steps) {
+            if (st.getHoldStartAt() != null && st.getHoldEndAt() != null) {
+                if ((clipStart != null && clipStart.isAfter(st.getHoldStartAt()))
+                        || (clipEnd != null && clipEnd.isBefore(st.getHoldEndAt()))) {
+                    anyStepClipped = true;
+                    break;
+                }
+            }
+        }
+        if (!anyStepClipped) {
+            return base;
+        }
+        List<StepAnalysis.CustomCheck> customRules = getEffectiveCustomChecks(run, snap);
+        String rulesSig = customRules.stream()
+                .map(c -> c.name() + "|" + c.promql() + "|" + c.normalizedCmp() + "|" + c.threshold() + "|" + c.stepSla() + "|" + c.normalizedAgg())
+                .reduce("", (a, b) -> a + ";" + b);
+        String cacheKey = runId + "|" + (clipStart != null ? clipStart.getEpochSecond() : "min")
+                + "|" + (clipEnd != null ? clipEnd.getEpochSecond() : "max") + "|" + rulesSig.hashCode();
+        long nowMs = System.currentTimeMillis();
+        if (!forceRefresh) {
+            PreviewEntry cached = windowCache.get(cacheKey);
+            if (cached != null && nowMs - cached.createdMs() < WINDOW_CACHE_TTL_MS) {
+                return cached.data();
+            }
+        }
+        ResultData windowed = build(run, snap, clipStart, clipEnd);
+        if ((!windowed.prometheusOk() || (!hasAnyActualRate(windowed) && !windowed.steps().isEmpty()))
+                && base != null && hasAnyActualRate(base)) {
+            windowed = filterSavedStepsByWindow(base, clipStart, clipEnd);
+        }
+        if (windowCache.size() >= MAX_PREVIEW_CACHE) {
+            windowCache.entrySet().removeIf(e -> nowMs - e.getValue().createdMs() >= WINDOW_CACHE_TTL_MS);
+            if (windowCache.size() >= MAX_PREVIEW_CACHE) {
+                windowCache.clear();
+            }
+        }
+        windowCache.put(cacheKey, new PreviewEntry(windowed, nowMs));
+        return windowed;
+    }
+
+    private static ResultData filterSavedStepsByWindow(ResultData base, Instant clipStart, Instant clipEnd) {
+        if (base == null || base.steps() == null || base.steps().isEmpty()) {
+            return base;
+        }
+        List<ResultData.StepRow> filtered = new ArrayList<>();
+        for (ResultData.StepRow s : base.steps()) {
+            Instant hs = s.holdStart() != null ? s.holdStart() : s.windowStart();
+            Instant he = s.holdEnd() != null ? s.holdEnd() : s.windowEnd();
+            if (hs == null || he == null) {
+                continue;
+            }
+            Instant effStart = (clipStart != null && clipStart.isAfter(hs)) ? clipStart : hs;
+            Instant effEnd = (clipEnd != null && clipEnd.isBefore(he)) ? clipEnd : he;
+            if (Duration.between(effStart, effEnd).getSeconds() >= MIN_WINDOW_SEC) {
+                filtered.add(s);
+            }
+        }
+        return new ResultData(filtered, base.prometheusOk(), base.error(), base.computedAt(), base.generators());
+    }
+
     ResultData build(Run run, RunSnapshot snap) {
+        return build(run, snap, null, null);
+    }
+
+    ResultData build(Run run, RunSnapshot snap, Instant clipStart, Instant clipEnd) {
         if (snap == null) {
             snap = RunSnapshot.EMPTY;
         }
@@ -472,11 +566,15 @@ public class StepResultService {
         long lagTrim = run.getInitSec() == null ? 0 : settings.pushIntervalSec();
         Instant finished = run.getFinishedAt() != null ? run.getFinishedAt() : now.minusSeconds(lagTrim);
         String error = null;
+        boolean hasClip = clipStart != null || clipEnd != null;
         List<RunStep> runSteps = effectiveSteps(run, snap);
         for (RunStep step : runSteps) {
             levels.put(step.getStepNo(), step.getLevelPct());
             String label = step.getLabel();
             if (step.getHoldStartAt() == null || step.getHoldEndAt() == null) {
+                if (hasClip) {
+                    continue;
+                }
                 List<ResultData.CustomMetricRow> notRunCustom = customRules.stream()
                         .map(cr -> new ResultData.CustomMetricRow(
                                 CustomChartService.title(cr.name(), vars), cr.promql(), cr.normalizedCmp(),
@@ -488,17 +586,41 @@ public class StepResultService {
                         List.of("ступень не была выполнена"), List.of(), notRunCustom));
                 continue;
             }
+            if (clipStart != null && !step.getHoldEndAt().isAfter(clipStart)) {
+                continue;
+            }
+            if (clipEnd != null && !step.getHoldStartAt().isBefore(clipEnd)) {
+                continue;
+            }
             int holdSec = (int) Math.max(0L, Duration.between(step.getHoldStartAt(), step.getHoldEndAt()).getSeconds());
             Instant winStart = step.getHoldStartAt().plusSeconds(Math.min(SETTLE_SEC, holdSec / 4));
             boolean stepCompleted = !step.getHoldEndAt().isAfter(finished);
-            Instant winEnd = stepCompleted ? step.getHoldEndAt() : finished;
+            Instant naturalUncutEnd = stepCompleted ? step.getHoldEndAt() : finished;
+            Instant winEnd = naturalUncutEnd;
             // шкала привязана к первой точке метрик, а она появляется позже реального начала нагрузки (до интервала отправки k6): на столько же
             // позже реального конца оказался бы конец окна. Хвост без нагрузки занижал бы среднюю интенсивность, поэтому окно короче на интервал
             long trim = stepCompleted ? lagTrim : 0;
             if (Duration.between(winStart, winEnd).getSeconds() - trim >= 2L * MIN_WINDOW_SEC) {
                 winEnd = winEnd.minusSeconds(trim);
             }
+            if (clipStart != null && clipStart.isAfter(winStart)) {
+                winStart = clipStart;
+            }
+            if (clipEnd != null && clipEnd.isBefore(naturalUncutEnd)) {
+                winEnd = clipEnd;
+            }
             long winSec = Duration.between(winStart, winEnd).getSeconds();
+            if (hasClip && winSec < MIN_WINDOW_SEC) {
+                Instant relaxedStart = (clipStart != null && clipStart.isAfter(step.getHoldStartAt()))
+                        ? clipStart : step.getHoldStartAt();
+                long relaxedSec = Duration.between(relaxedStart, winEnd).getSeconds();
+                if (relaxedSec >= MIN_WINDOW_SEC) {
+                    winStart = relaxedStart;
+                    winSec = relaxedSec;
+                } else {
+                    continue;
+                }
+            }
             if (winSec < MIN_WINDOW_SEC) {
                 List<ResultData.CustomMetricRow> notRunCustom = customRules.stream()
                         .map(cr -> new ResultData.CustomMetricRow(

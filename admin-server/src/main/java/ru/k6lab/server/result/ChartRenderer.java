@@ -52,8 +52,11 @@ public final class ChartRenderer {
         }
     }
 
-    /** Привязка оси времени к часам: origin - начало теста, end - конец (или «сейчас»), оба в мс. null - минуты от начала теста. */
-    public record TimeBase(long originMs, long endMs) {
+    /** Привязка оси времени к часам: origin - начало теста (0 мин), end - конец окна, windowStart - начало отображаемого окна (в мс). */
+    public record TimeBase(long originMs, long endMs, long windowStartMs) {
+        public TimeBase(long originMs, long endMs) {
+            this(originMs, endMs, originMs);
+        }
     }
 
     private static final ThreadLocal<TimeBase> TIME = new ThreadLocal<>();
@@ -81,13 +84,14 @@ public final class ChartRenderer {
         return absTime() ? "Время" : "Минуты от начала теста";
     }
 
-    /** Формат подписей оси времени: до 10 минут - с секундами, если тест перешёл за полночь - с датой. */
+    /** Формат подписей оси времени: до 10 минут - с секундами, если окно перешло за полночь - с датой. */
     static String datePattern(TimeBase tb) {
         var zone = java.time.ZoneId.systemDefault();
-        long end = Math.max(tb.originMs(), tb.endMs());
-        var from = java.time.Instant.ofEpochMilli(tb.originMs()).atZone(zone).toLocalDate();
+        long winStart = tb.windowStartMs() > 0 ? tb.windowStartMs() : tb.originMs();
+        long end = Math.max(winStart, tb.endMs());
+        var from = java.time.Instant.ofEpochMilli(winStart).atZone(zone).toLocalDate();
         var to = java.time.Instant.ofEpochMilli(end).atZone(zone).toLocalDate();
-        String time = (end - tb.originMs()) < 10 * 60_000L ? "HH:mm:ss" : "HH:mm";
+        String time = (end - winStart) < 10 * 60_000L ? "HH:mm:ss" : "HH:mm";
         return from.equals(to) ? time : "dd.MM " + time;
     }
 

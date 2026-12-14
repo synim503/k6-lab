@@ -63,24 +63,100 @@ public class RunSeriesService {
     }
 
     public List<OpSeries> series(Run run, RunSnapshot snap) {
-        Instant start = run.getPlannedStartAt() != null ? run.getPlannedStartAt() : run.getStartedAt();
-        if (start == null) {
+        return series(run, snap, null, null);
+    }
+
+    public List<OpSeries> series(Run run, RunSnapshot snap, Instant windowStart, Instant windowEnd) {
+        Instant baseStart = run.getPlannedStartAt() != null ? run.getPlannedStartAt() : run.getStartedAt();
+        if (baseStart == null) {
             return List.of();
         }
-        Instant end = run.getFinishedAt() != null ? run.getFinishedAt() : Instant.now();
+        Instant baseEnd = run.getFinishedAt() != null ? run.getFinishedAt() : Instant.now();
+        Instant qStart = windowStart != null ? windowStart : baseStart;
+        Instant qEnd = windowEnd != null ? windowEnd : baseEnd;
+        if (!qEnd.isAfter(qStart)) {
+            qEnd = qStart.plusSeconds(15);
+        }
         List<OpSeries> out = List.of();
         SettingsService.Prometheus p = settings.prometheus();
         if (p.configured()) {
             try {
-                out = fromPrometheus(run.getId(), snap, p, start, end);
+                out = fromPrometheus(run.getId(), snap, p, baseStart, qStart, qEnd);
             } catch (IOException | RuntimeException e) {
                 log.debug("Run {}: графики отчёта из Prometheus не получены: {}", run.getId(), e.toString());
             }
         }
         if (out.stream().noneMatch(OpSeries::hasData)) {
-            out = fromHistory(run.getId(), snap, start);
+            out = fromHistory(run.getId(), snap, baseStart);
         }
-        return out.stream().anyMatch(OpSeries::hasData) ? withConfigPlans(out, run.getK6Config()) : List.of();
+        if (out.stream().noneMatch(OpSeries::hasData)) {
+            return List.of();
+        }
+        List<OpSeries> planned = withConfigPlans(out, run.getK6Config());
+        if (windowStart != null || windowEnd != null) {
+            double minFrom = (qStart.getEpochSecond() - baseStart.getEpochSecond()) / 60.0;
+            double minTo = (qEnd.getEpochSecond() - baseStart.getEpochSecond()) / 60.0;
+            return clipToWindow(planned, minFrom, minTo);
+        }
+        return planned;
+    }
+
+    static List<OpSeries> clipToWindow(List<OpSeries> ops, double minFrom, double minTo) {
+        if (ops == null || ops.isEmpty()) {
+            return List.of();
+        }
+        List<OpSeries> out = new ArrayList<>(ops.size());
+        for (OpSeries s : ops) {
+            List<Pt> actual = clipPoints(s.actual(), minFrom, minTo, false);
+            List<Pt> pct = clipPoints(s.pct(), minFrom, minTo, false);
+            List<Pt> err = clipPoints(s.err(), minFrom, minTo, false);
+            List<Pt> plan = clipPoints(s.plan(), minFrom, minTo, true);
+            double effWarm = (s.warmupMin() > minFrom + 1e-6 && s.warmupMin() < minTo - 1e-6) ? s.warmupMin() : 0;
+            out.add(new OpSeries(s.op(), s.pctN(), s.slaMs(), s.maxErrPct(), actual, plan, pct, err, effWarm));
+        }
+        return out;
+    }
+
+    static List<Pt> clipPoints(List<Pt> pts, double minFrom, double minTo, boolean interpolate) {
+        if (pts == null || pts.isEmpty() || minTo < minFrom) {
+            return List.of();
+        }
+        double eps = 1e-6;
+        List<Pt> out = new ArrayList<>();
+        if (!interpolate) {
+            for (Pt p : pts) {
+                if (p != null && p.min() >= minFrom - eps && p.min() <= minTo + eps) {
+                    out.add(p);
+                }
+            }
+            return out;
+        }
+        for (int i = 0; i < pts.size(); i++) {
+            Pt cur = pts.get(i);
+            if (cur == null) continue;
+            if (i > 0) {
+                Pt prev = pts.get(i - 1);
+                if (prev != null && prev.min() < minFrom - eps && cur.min() > minFrom - eps) {
+                    double span = cur.min() - prev.min();
+                    if (span > eps) {
+                        double v = prev.v() + ((minFrom - prev.min()) / span) * (cur.v() - prev.v());
+                        out.add(new Pt(minFrom, v));
+                    }
+                }
+                if (prev != null && prev.min() < minTo + eps && cur.min() > minTo + eps) {
+                    double span = cur.min() - prev.min();
+                    if (span > eps) {
+                        double v = prev.v() + ((minTo - prev.min()) / span) * (cur.v() - prev.v());
+                        out.add(new Pt(minTo, v));
+                    }
+                    break;
+                }
+            }
+            if (cur.min() >= minFrom - eps && cur.min() <= minTo + eps) {
+                out.add(cur);
+            }
+        }
+        return out;
     }
 
     /** План - по стадиям сценария из конфига k6 (ломаная); у исполнителей без плана по оп/с остаётся прежний. */
@@ -104,10 +180,11 @@ public class RunSeriesService {
 
     // ------------------------------------------------------------------ Prometheus
 
-    private List<OpSeries> fromPrometheus(long runId, RunSnapshot snap, SettingsService.Prometheus p, Instant start, Instant end)
+    private List<OpSeries> fromPrometheus(long runId, RunSnapshot snap, SettingsService.Prometheus p,
+                                          Instant baseStart, Instant qStart, Instant qEnd)
             throws IOException {
         PromQueries.Names n = names.names();
-        long totalSec = Math.max(1, end.getEpochSecond() - start.getEpochSecond());
+        long totalSec = Math.max(1, qEnd.getEpochSecond() - qStart.getEpochSecond());
         int push = settings.pushIntervalSec();
         // окно: несколько интервалов отправки, чтобы в нём были сэмплы; шаг - так, чтобы точек было не больше MAX_POINTS
         long window = Math.max(15, 3L * push);
@@ -116,20 +193,20 @@ public class RunSeriesService {
         List<String> opNames = snap.operations().stream().filter(RunSnapshot.OpInfo::enabled).map(RunSnapshot.OpInfo::name).toList();
         Map<Integer, Map<String, List<PrometheusClient.Point>>> pct = new HashMap<>();
         for (int q : snap.operations().stream().filter(RunSnapshot.OpInfo::enabled).map(RunSnapshot.OpInfo::slaPercentile).distinct().toList()) {
-            pct.put(q, prom.rangePercentilesByScenario(p, n, helper, q, runId, window, opNames, start, end, step));
+            pct.put(q, prom.rangePercentilesByScenario(p, n, helper, q, runId, window, opNames, qStart, qEnd, step));
         }
-        Map<String, List<PrometheusClient.Point>> rate = prom.rangeByScenario(p, PromQueries.ratePerSec(n, runId, window), start, end, step);
+        Map<String, List<PrometheusClient.Point>> rate = prom.rangeByScenario(p, PromQueries.ratePerSec(n, runId, window), qStart, qEnd, step);
         Map<String, List<PrometheusClient.Point>> errHelper = helper
-                ? prom.rangeByScenario(p, PromQueries.errorPct(n, PromQueries.FailureSource.HELPER, runId, window), start, end, step) : Map.of();
+                ? prom.rangeByScenario(p, PromQueries.errorPct(n, PromQueries.FailureSource.HELPER, runId, window), qStart, qEnd, step) : Map.of();
         Map<String, List<PrometheusClient.Point>> errHttp = Map.of();
         Map<String, List<PrometheusClient.Point>> errChecks = Map.of();
         if (!helper && snap.operations().stream().anyMatch(o -> o.enabled() && !"CHECKS".equals(o.failureSource()))) {
-            errHttp = prom.rangeHttpErrorPctByScenario(p, n, runId, window, opNames, start, end, step);
+            errHttp = prom.rangeHttpErrorPctByScenario(p, n, runId, window, opNames, qStart, qEnd, step);
         }
         if (!helper && snap.operations().stream().anyMatch(o -> o.enabled() && "CHECKS".equals(o.failureSource()))) {
-            errChecks = prom.rangeByScenario(p, PromQueries.errorPct(n, PromQueries.FailureSource.CHECKS, runId, window), start, end, step);
+            errChecks = prom.rangeByScenario(p, PromQueries.errorPct(n, PromQueries.FailureSource.CHECKS, runId, window), qStart, qEnd, step);
         }
-        long t0 = start.getEpochSecond();
+        long t0 = baseStart.getEpochSecond();
         List<OpSeries> out = new ArrayList<>();
         for (RunSnapshot.OpInfo o : snap.operations()) {
             if (!o.enabled()) {
