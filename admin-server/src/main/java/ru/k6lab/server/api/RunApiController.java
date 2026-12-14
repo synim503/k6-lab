@@ -526,7 +526,9 @@ public class RunApiController {
                     cm.put("included", im.included());
                     return cm;
                 }).toList();
-            } catch (RuntimeException ignored) {
+            } catch (RuntimeException | LinkageError | InternalError | java.awt.AWTError e) {
+                // графики не должны ронять экран итогов (например, на сервере без шрифтов для headless AWT)
+                org.slf4j.LoggerFactory.getLogger(RunApiController.class).warn("Run {}: графики отчёта не построены: {}", id, e.toString());
             }
         }
 

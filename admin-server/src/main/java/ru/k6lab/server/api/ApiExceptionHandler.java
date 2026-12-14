@@ -86,11 +86,15 @@ public class ApiExceptionHandler {
 
     @ExceptionHandler(Exception.class)
     public ResponseEntity<Map<String, Object>> generic(Exception e) {
-        log.error("Непредвиденная ошибка REST API", e);
-        if (e instanceof DataAccessException || e instanceof SQLException || hasDatabaseCause(e)) {
-            return error(HttpStatus.INTERNAL_SERVER_ERROR, "Внутренняя ошибка базы данных");
-        }
-        return error(HttpStatus.INTERNAL_SERVER_ERROR, "Внутренняя ошибка сервера");
+        String errorId = ErrorRef.newId();
+        log.error("Непредвиденная ошибка REST API [errorId={}]", errorId, e);
+        String title = e instanceof DataAccessException || e instanceof SQLException || hasDatabaseCause(e)
+                ? "Внутренняя ошибка базы данных" : "Внутренняя ошибка сервера";
+        // код ошибки и короткая причина видны пользователю: по ним сразу находится полный стек в логе сервера
+        ResponseEntity<Map<String, Object>> resp = error(HttpStatus.INTERNAL_SERVER_ERROR,
+                title + ": " + ErrorRef.rootCause(e) + " (код ошибки " + errorId + ")");
+        resp.getBody().put("errorId", errorId);
+        return resp;
     }
 
     private static boolean hasDatabaseCause(Throwable t) {

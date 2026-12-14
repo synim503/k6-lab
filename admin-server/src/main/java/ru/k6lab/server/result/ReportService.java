@@ -131,7 +131,7 @@ public class ReportService {
                 out.add(new LabeledChart("k6", c, cfg.isChartIncluded(c.title())));
                 hasTimeCharts = true;
             }
-        } catch (RuntimeException | LinkageError e) {
+        } catch (RuntimeException | LinkageError | InternalError | java.awt.AWTError e) {
             org.slf4j.LoggerFactory.getLogger(ReportService.class).warn("Run {}: ошибка построения временных графиков: {}", run.getId(), e.toString());
         }
         try {
@@ -140,7 +140,7 @@ public class ReportService {
                     out.add(new LabeledChart("steps", c, cfg.isChartIncluded(c.title())));
                 }
             }
-        } catch (RuntimeException | LinkageError e) {
+        } catch (RuntimeException | LinkageError | InternalError | java.awt.AWTError e) {
             org.slf4j.LoggerFactory.getLogger(ReportService.class).warn("Run {}: ошибка построения ступенчатых графиков: {}", run.getId(), e.toString());
         }
         long wSec = warmupSec(snap);
@@ -148,7 +148,7 @@ public class ReportService {
             for (var c : customCharts.charts(run, wSec, skipWarmup)) {
                 out.add(new LabeledChart("custom", c, cfg.isChartIncluded(c.title())));
             }
-        } catch (RuntimeException | LinkageError e) {
+        } catch (RuntimeException | LinkageError | InternalError | java.awt.AWTError e) {
             org.slf4j.LoggerFactory.getLogger(ReportService.class).warn("Run {}: ошибка построения пользовательских графиков: {}", run.getId(), e.toString());
         }
         try {
@@ -156,7 +156,7 @@ public class ReportService {
                     results.varsForRun(run, snap), wSec, skipWarmup)) {
                 out.add(new LabeledChart("sla", c, cfg.isChartIncluded(c.title())));
             }
-        } catch (RuntimeException | LinkageError e) {
+        } catch (RuntimeException | LinkageError | InternalError | java.awt.AWTError e) {
             org.slf4j.LoggerFactory.getLogger(ReportService.class).warn("Run {}: ошибка построения графиков кастомных проверок: {}", run.getId(), e.toString());
         }
         return out;

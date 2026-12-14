@@ -172,7 +172,7 @@ public class CustomChartService {
                 if (img != null) {
                     out.add(img);
                 }
-            } catch (RuntimeException | LinkageError e) {
+            } catch (RuntimeException | LinkageError | InternalError | java.awt.AWTError e) {
                 log.warn("Run {}: свой график «{}» не нарисован: {}", run.getId(), t.name(), e.toString());
             }
         }
@@ -248,7 +248,7 @@ public class CustomChartService {
                         out.add(img);
                     }
                 }
-            } catch (IOException | RuntimeException | LinkageError e) {
+            } catch (IOException | RuntimeException | LinkageError | InternalError | java.awt.AWTError e) {
                 log.debug("Run {}: график кастомной метрики «{}» не построен: {}", run.getId(), cc.name(), e.toString());
             }
         }
@@ -375,7 +375,7 @@ public class CustomChartService {
                 if (img != null) {
                     dataUri = img.dataUri();
                 }
-            } catch (RuntimeException | LinkageError e) {
+            } catch (RuntimeException | LinkageError | InternalError | java.awt.AWTError e) {
                 renderErr = "Не удалось нарисовать график: " + e.getMessage();
             }
         }
