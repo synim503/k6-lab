@@ -183,4 +183,98 @@ class StepResultSustainedCheckTest {
         assertThat(ev.value()).isEqualTo(91.5);
         assertThat(ev.worstSeries()).isEqualTo("storage-05");
     }
+
+    @Test
+    void avgAggregationEvaluatesStepMeanInsteadOfPeak() {
+        var avgRule = new StepAnalysis.CustomCheck(
+                "Входящий поток данных", "sum(rate(vl_bytes_ingested_total))", "LTE", 1900.0, "mb/sec", true, false, null, "AVG");
+        var worstRule = new StepAnalysis.CustomCheck(
+                "Входящий поток данных", "sum(rate(vl_bytes_ingested_total))", "LTE", 1900.0, "mb/sec", true, false, null, "WORST");
+
+        // Пик 2100 держится 45 с (>= 30 с при consecutive=3), но среднее по ступени = (1500+1600+2100+2050+2050+1500)/6 = 1800 <= 1900
+        var sr = series("vlinsert-pri",
+                0, 1500.0,
+                15, 1600.0,
+                30, 2100.0,
+                45, 2050.0,
+                60, 2050.0,
+                75, 1500.0);
+
+        StepResultService.RangeEval worstEv = StepResultService.evaluateSeriesByAgg(List.of(sr), worstRule, 3, 15);
+        assertThat(worstEv.violated()).isTrue();
+        assertThat(worstEv.value()).isEqualTo(2100.0);
+
+        StepResultService.RangeEval avgEv = StepResultService.evaluateSeriesByAgg(List.of(sr), avgRule, 3, 15);
+        assertThat(avgEv.violated()).isFalse();
+        assertThat(avgEv.value()).isEqualTo(1800.0);
+        assertThat(avgEv.worstSeries()).isEqualTo("vlinsert-pri");
+    }
+
+    @Test
+    void avgAggregationPicksHottestHostAndFailsWhenHostMeanExceedsThreshold() {
+        var avgRule = new StepAnalysis.CustomCheck(
+                "CPU серверов", "cpu_usage", "LTE", 80.0, "%", true, false, null, "AVG");
+
+        var coolHost = series("node-01", 0, 50.0, 15, 60.0, 30, 55.0);
+        var hotHost = series("node-02", 0, 78.0, 15, 84.0, 30, 87.0); // mean = 83.0 > 80.0
+
+        StepResultService.RangeEval ev = StepResultService.evaluateSeriesByAgg(List.of(coolHost, hotHost), avgRule, 4, 15);
+        assertThat(ev.violated()).isTrue();
+        assertThat(ev.value()).isEqualTo(83.0);
+        assertThat(ev.worstSeries()).isEqualTo("node-02");
+    }
+
+    @Test
+    void p95AndLastAggregationAndStepRangeMacroWorkEndToEnd() throws Exception {
+        var p95Rule = new StepAnalysis.CustomCheck(
+                "Ratio compression", "sum(delta(uncompressed)) / sum(delta(compressed))", "LT", 15.0, "x", true, false, null, "P95");
+        var lastRule = new StepAnalysis.CustomCheck(
+                "Ratio total", "sum(increase(uncompressed[{step_range}])) / sum(increase(compressed[{step_range}]))",
+                "GTE", 4.0, "x", true, false, null, "LAST");
+
+        // 21 точка: 20 точек по 10.0 и одна пиковая точка 20.0 -> p95 = 10.0 (в норме < 15.0)
+        double[] pairs = new double[42];
+        for (int i = 0; i < 20; i++) {
+            pairs[2 * i] = i * 15;
+            pairs[2 * i + 1] = 10.0;
+        }
+        pairs[40] = 300;
+        pairs[41] = 20.0;
+        var p95Ev = StepResultService.evaluateSeriesByAgg(List.of(series("vlstorage", pairs)), p95Rule, 3, 15);
+        assertThat(p95Ev.violated()).isFalse();
+        assertThat(p95Ev.value()).isEqualTo(10.0);
+
+        // Проверка макроса {step_range} (подставляет полную длину окна ступени 300s) и режима LAST
+        PrometheusClient prom = org.mockito.Mockito.mock(PrometheusClient.class);
+        var promCfg = new ru.k6lab.server.settings.SettingsService.Prometheus(
+                "http://prom:9090", null, ru.k6lab.server.settings.SettingsService.AuthType.NONE, null, null);
+        java.time.Instant winStart = java.time.Instant.parse("2026-11-26T10:00:00Z");
+        java.time.Instant winEnd = winStart.plusSeconds(300);
+
+        org.mockito.Mockito.when(prom.rangeSeries(
+                        org.mockito.ArgumentMatchers.eq(promCfg),
+                        org.mockito.ArgumentMatchers.contains("[300s]"),
+                        org.mockito.ArgumentMatchers.eq(winStart),
+                        org.mockito.ArgumentMatchers.eq(winEnd),
+                        org.mockito.ArgumentMatchers.eq(15)))
+                .thenReturn(List.of(series("vlstorage",
+                        winStart.getEpochSecond(), 3.2,
+                        winStart.plusSeconds(150).getEpochSecond(), 3.8,
+                        winEnd.getEpochSecond(), 4.5)));
+
+        StepResultService svc = new StepResultService(null, prom, null, null, null, null, null, null, null);
+        List<StepAnalysis.CustomCheckResult> res = svc.evaluateCustomChecks(
+                List.of(lastRule), 1L, winStart, winEnd, 300, Map.of(), promCfg, 4, 60);
+
+        assertThat(res).hasSize(1);
+        assertThat(res.get(0).ok()).isTrue();
+        assertThat(res.get(0).value()).isEqualTo(4.5);
+
+        // Проверка сохранения agg через LoadCriteria и LoadForm
+        var stopMap = ru.k6lab.server.load.LoadCriteria.stopToMap(
+                ru.k6lab.core.analysis.StopCriteriaEvaluator.Config.defaults(false), List.of(p95Rule, lastRule));
+        var parsed = ru.k6lab.server.load.LoadCriteria.customChecks(stopMap);
+        assertThat(parsed).extracting(StepAnalysis.CustomCheck::normalizedAgg).containsExactly("P95", "LAST");
+        assertThat(ru.k6lab.server.load.LoadForm.CustomCheckForm.of(parsed.get(0)).getAgg()).isEqualTo("P95");
+    }
 }

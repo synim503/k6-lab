@@ -464,19 +464,18 @@
                         </div>
                     </div>
                     <div class="small text-muted mb-2">
-                        В PromQL доступны подстановки <code>{range}</code> (окно ступени/автостопа, например <code>60s</code>), <code>{run_id}</code> и переменные скрипта (<code>$instance</code>).
-                        Если запрос возвращает несколько серий (несколько серверов), проверяется наихудшая серия и её имя выводится в отчёте.
-                        Разовые короткие всплески игнорируются: ступень считается нарушенной и срабатывает автостоп, только если порог превышен устойчиво (подряд не меньше заданного числа проверок).
+                        В PromQL доступны подстановки <code>{range}</code> (окно автостопа, например <code>60s</code>), <code>{step_range}</code> (длина всей полки ступени), <code>{run_id}</code> и переменные скрипта (<code>$instance</code>).
+                        Для каждого правила можно выбрать расчёт за ступень: худшее (без разовых всплесков), среднее за ступень, 95-й перцентиль или значение на конец ступени.
                     </div>
                     <div id="ld-cc-rows" class="d-flex flex-column gap-2">
                         <div class="ld-cc-row ld-cc-card" th:each="cc, st : *{stop.customChecks}">
                             <input type="hidden" class="ld-cc-src" th:name="|stop.customChecks[${st.index}].sourceId|" th:value="${cc.sourceId}">
                             <div class="row g-2 align-items-center">
-                                <div class="col-md-5">
+                                <div class="col-md-4">
                                     <input class="form-control form-control-sm ld-cc-name" th:name="|stop.customChecks[${st.index}].name|"
                                            th:value="${cc.name}" maxlength="120" placeholder="Название (например CPU серверов)" aria-label="Название метрики">
                                 </div>
-                                <div class="col-md-4">
+                                <div class="col-md-5">
                                     <div class="input-group input-group-sm">
                                         <span class="input-group-text text-muted">Порог</span>
                                         <select class="form-select ld-cc-cmp" style="max-width:62px" th:name="|stop.customChecks[${st.index}].cmp|" aria-label="Условие">
@@ -489,6 +488,13 @@
                                                th:value="${cc.threshold}" placeholder="80" aria-label="Пороговое значение">
                                         <input class="form-control ld-cc-unit" style="max-width:58px" th:name="|stop.customChecks[${st.index}].unit|"
                                                th:value="${cc.unit}" maxlength="16" placeholder="%" aria-label="Единицы">
+                                        <select class="form-select ld-cc-agg" style="max-width:112px" th:name="|stop.customChecks[${st.index}].agg|"
+                                                title="Способ агрегации за ступень" aria-label="За ступень">
+                                            <option value="WORST" th:selected="${cc.agg == 'WORST' or cc.agg == null}">Худшее</option>
+                                            <option value="AVG" th:selected="${cc.agg == 'AVG'}">Среднее</option>
+                                            <option value="P95" th:selected="${cc.agg == 'P95'}">p95</option>
+                                            <option value="LAST" th:selected="${cc.agg == 'LAST'}">На конец</option>
+                                        </select>
                                     </div>
                                 </div>
                                 <div class="col-md-3 d-flex align-items-center justify-content-md-end gap-2 flex-wrap">

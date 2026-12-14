@@ -83,7 +83,7 @@
             <thead>
             <tr>
                 <th>Кастомная метрика Prometheus</th>
-                <th>Факт (худшее за ступень)</th>
+                <th>Факт за ступень</th>
                 <th>Порог SLA</th>
                 <th>Серия / хост</th>
                 <th>Контроль</th>
@@ -93,7 +93,10 @@
             <tbody>
             <tr th:each="cm : ${s.customChecks()}" th:classappend="${(cm.stepSla or cm.autoStop) and !cm.ok} ? 'row-bad' : ''">
                 <td th:text="${cm.name}"></td>
-                <td class="num" th:text="${cm.value == null} ? 'нет данных' : (${fmt.n(cm.value, 1)} + (${cm.unit != null and !cm.unit.isBlank()} ? ' ' + ${cm.unit} : ''))"></td>
+                <td class="num">
+                    <span th:text="${cm.value == null} ? 'нет данных' : (${fmt.n(cm.value, 1)} + (${cm.unit != null and !cm.unit.isBlank()} ? ' ' + ${cm.unit} : ''))"></span>
+                    <span class="muted" style="font-size:11px" th:if="${cm.value != null}" th:text="' [' + ${cm.aggShortTitle()} + ']'"></span>
+                </td>
                 <td class="num" th:text="${cm.thresholdText()}"></td>
                 <td class="num" th:text="${cm.worstSeries != null and !cm.worstSeries.isBlank()} ? ${cm.worstSeries} : '—'"></td>
                 <td class="num">

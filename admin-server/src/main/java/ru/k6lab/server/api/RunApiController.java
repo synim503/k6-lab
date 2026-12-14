@@ -357,6 +357,9 @@ public class RunApiController {
             cm.put("thresholdText", cc.observationOnly() ? "—" : cc.formatThreshold());
             cm.put("stepSla", cc.stepSla());
             cm.put("autoStop", cc.autoStop());
+            cm.put("agg", cc.normalizedAgg());
+            cm.put("aggTitle", cc.aggTitle());
+            cm.put("aggShort", cc.aggShortTitle());
             return cm;
         }).toList());
         out.put("generators", rv.generators().stream().map(gv -> {

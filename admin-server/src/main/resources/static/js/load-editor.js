@@ -1788,6 +1788,7 @@ window.k6InitLoadEditor = function () {
             var c = row.querySelector('.ld-cc-cmp'); if (c) { c.name = p + '.cmp'; }
             var t = row.querySelector('.ld-cc-thr'); if (t) { t.name = p + '.threshold'; }
             var u = row.querySelector('.ld-cc-unit'); if (u) { u.name = p + '.unit'; }
+            var ag = row.querySelector('.ld-cc-agg'); if (ag) { ag.name = p + '.agg'; }
             var sh = row.querySelector('.ld-cc-sla-h'); if (sh) { sh.name = '_' + p + '.stepSla'; }
             var s = row.querySelector('.ld-cc-sla'); if (s) { s.name = p + '.stepSla'; }
             var a = row.querySelector('.ld-cc-stop'); if (a) { a.name = p + '.autoStop'; }
@@ -1797,14 +1798,14 @@ window.k6InitLoadEditor = function () {
 
     function addCustomCheckRow(preset) {
         if (!ccRowsBox) { return; }
-        var p = preset || { name: '', promql: '', cmp: 'LTE', threshold: 80, unit: '%', stepSla: true, autoStop: false };
+        var p = preset || { name: '', promql: '', cmp: 'LTE', threshold: 80, unit: '%', agg: 'WORST', stepSla: true, autoStop: false };
         var idx = ccRowsBox.querySelectorAll('.ld-cc-row').length;
         var html = '<div class="ld-cc-row ld-cc-card">' +
             '<div class="row g-2 align-items-center">' +
-                '<div class="col-md-5">' +
+                '<div class="col-md-4">' +
                     '<input class="form-control form-control-sm ld-cc-name" name="stop.customChecks[' + idx + '].name" value="' + esc(p.name) + '" maxlength="120" placeholder="Название (например CPU серверов)" aria-label="Название метрики">' +
                 '</div>' +
-                '<div class="col-md-4">' +
+                '<div class="col-md-5">' +
                     '<div class="input-group input-group-sm">' +
                         '<span class="input-group-text text-muted">Порог</span>' +
                         '<select class="form-select ld-cc-cmp" style="max-width:62px" name="stop.customChecks[' + idx + '].cmp" aria-label="Условие">' +
@@ -1815,6 +1816,12 @@ window.k6InitLoadEditor = function () {
                         '</select>' +
                         '<input class="form-control ld-cc-thr" type="number" step="any" name="stop.customChecks[' + idx + '].threshold" value="' + esc(p.threshold) + '" placeholder="80" aria-label="Пороговое значение">' +
                         '<input class="form-control ld-cc-unit" style="max-width:58px" name="stop.customChecks[' + idx + '].unit" value="' + esc(p.unit) + '" maxlength="16" placeholder="%" aria-label="Единицы">' +
+                        '<select class="form-select ld-cc-agg" style="max-width:112px" name="stop.customChecks[' + idx + '].agg" title="Способ агрегации за ступень" aria-label="За ступень">' +
+                            '<option value="WORST"' + (!p.agg || p.agg === 'WORST' ? ' selected' : '') + '>Худшее</option>' +
+                            '<option value="AVG"' + (p.agg === 'AVG' ? ' selected' : '') + '>Среднее</option>' +
+                            '<option value="P95"' + (p.agg === 'P95' ? ' selected' : '') + '>p95</option>' +
+                            '<option value="LAST"' + (p.agg === 'LAST' ? ' selected' : '') + '>На конец</option>' +
+                        '</select>' +
                     '</div>' +
                 '</div>' +
                 '<div class="col-md-3 d-flex align-items-center justify-content-md-end gap-2 flex-wrap">' +

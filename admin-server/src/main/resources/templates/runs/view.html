@@ -137,11 +137,12 @@
                     <div class="card">
                         <div class="card-header"><i class="bi bi-activity me-1 text-primary"></i>Кастомные метрики Prometheus (SLA и Автостоп)</div>
                         <div class="table-responsive"><table class="table table-sm mb-0">
-                            <thead><tr><th>Метрика</th><th>PromQL-запрос</th><th>Порог SLA</th><th>Контроль</th></tr></thead>
+                            <thead><tr><th>Метрика</th><th>PromQL-запрос</th><th>Порог SLA</th><th>За ступень</th><th>Контроль</th></tr></thead>
                             <tbody><tr th:each="cc : ${customChecksConfig}">
                                 <td class="fw-semibold" th:text="${cc.name}"></td>
                                 <td><code th:text="${cc.promql}"></code></td>
                                 <td th:text="${cc.observationOnly()} ? '—' : ${cc.formatThreshold()}"></td>
+                                <td th:text="${cc.aggTitle()}"></td>
                                 <td>
                                     <span class="badge text-bg-light border" th:if="${cc.stepSla and cc.autoStop}">SLA + Автостоп</span>
                                     <span class="badge text-bg-light border" th:if="${cc.stepSla and !cc.autoStop}">SLA отчёта</span>

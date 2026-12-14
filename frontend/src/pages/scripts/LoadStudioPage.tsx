@@ -2763,6 +2763,7 @@ export function LoadStudioPage() {
                             cmp: 'LTE',
                             threshold: 80,
                             unit: ch.unit || '%',
+                            agg: 'WORST',
                             stepSla: true,
                             autoStop: false,
                           },
@@ -2823,7 +2824,7 @@ export function LoadStudioPage() {
                       ...stop,
                       customChecks: [
                         ...(stop.customChecks || []),
-                        { name: '', promql: '', cmp: 'LTE', threshold: 80, unit: '%', stepSla: true, autoStop: false },
+                        { name: '', promql: '', cmp: 'LTE', threshold: 80, unit: '%', agg: 'WORST', stepSla: true, autoStop: false },
                       ],
                     });
                     setDirty(true);
@@ -2914,6 +2915,26 @@ export function LoadStudioPage() {
                             placeholder="%, мс…"
                             className="h-8 text-xs bg-white"
                           />
+                        </div>
+
+                        <div className="w-44">
+                          <label className="block text-[11px] font-semibold text-slate-600 mb-1">За ступень</label>
+                          <Select
+                            value={(cc.agg || 'WORST').toUpperCase()}
+                            onChange={(e) => {
+                              const next = [...stop.customChecks];
+                              next[cIdx] = { ...next[cIdx], agg: e.target.value };
+                              setStop({ ...stop, customChecks: next });
+                              setDirty(true);
+                            }}
+                            className="h-8 text-xs font-medium bg-white"
+                            title="Как агрегировать точки метрики на полке удержания ступени"
+                          >
+                            <option value="WORST">Худшее за ступень</option>
+                            <option value="AVG">Среднее за ступень</option>
+                            <option value="P95">95-й перцентиль (p95)</option>
+                            <option value="LAST">На конец ступени</option>
+                          </Select>
                         </div>
 
                         <div className="flex items-center gap-2 pb-0.5">

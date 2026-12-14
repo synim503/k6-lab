@@ -352,6 +352,7 @@ export function PromqlEditor({
       const baseRanges: SuggestionItem[] = allowMacros
         ? [
             { value: '{range}', insertText: '{range}', kind: 'range', detail: 'Авто-окно расчёта (напр. 60s)' },
+            { value: '{step_range}', insertText: '{step_range}', kind: 'range', detail: 'Длина всей полки ступени (напр. 300s)' },
             { value: '{run_id}', insertText: '{run_id}', kind: 'range', detail: 'ID текущего запуска' },
             { value: '15s', insertText: '15s', kind: 'range', detail: 'Окно 15 секунд' },
             { value: '30s', insertText: '30s', kind: 'range', detail: 'Окно 30 секунд' },

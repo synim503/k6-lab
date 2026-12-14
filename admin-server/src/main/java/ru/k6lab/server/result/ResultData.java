@@ -123,7 +123,8 @@ public record ResultData(List<StepRow> steps, boolean prometheusOk, String error
             List<String> parts = new java.util.ArrayList<>(list.size());
             for (CustomMetricRow cm : list) {
                 String u = cm.unit() == null || cm.unit().isBlank() ? "" : " " + cm.unit();
-                String val = cm.value() == null ? "нет данных" : String.format(java.util.Locale.ROOT, "%.1f%s", cm.value(), u);
+                String aggNote = "WORST".equals(cm.normalizedAgg()) ? "" : cm.aggShortTitle() + " ";
+                String val = cm.value() == null ? "нет данных" : aggNote + String.format(java.util.Locale.ROOT, "%.1f%s", cm.value(), u);
                 parts.add(cm.observationOnly()
                         ? cm.name() + ": " + val
                         : cm.name() + ": " + val + " (" + cm.thresholdText() + ")");
@@ -136,18 +137,45 @@ public record ResultData(List<StepRow> steps, boolean prometheusOk, String error
     @JsonIgnoreProperties(ignoreUnknown = true)
     public record CustomMetricRow(String name, String promql, String cmp, double threshold, String unit,
                                   boolean stepSla, boolean autoStop, Double value, String worstSeries,
-                                  boolean ok, boolean dataMissing) {
+                                  boolean ok, boolean dataMissing, String agg) {
+
+        public CustomMetricRow {
+            agg = new ru.k6lab.core.analysis.StepAnalysis.CustomCheck(
+                    name, promql, cmp, threshold, unit, stepSla, autoStop, null, agg).normalizedAgg();
+        }
+
+        public CustomMetricRow(String name, String promql, String cmp, double threshold, String unit,
+                               boolean stepSla, boolean autoStop, Double value, String worstSeries,
+                               boolean ok, boolean dataMissing) {
+            this(name, promql, cmp, threshold, unit, stepSla, autoStop, value, worstSeries, ok, dataMissing, "WORST");
+        }
 
         public boolean observationOnly() {
             return !stepSla && !autoStop;
+        }
+
+        public String normalizedAgg() {
+            return asCheck().normalizedAgg();
+        }
+
+        public String aggTitle() {
+            return asCheck().aggTitle();
+        }
+
+        public String aggShortTitle() {
+            return asCheck().aggShortTitle();
         }
 
         public String thresholdText() {
             if (observationOnly()) {
                 return "—";
             }
-            return new ru.k6lab.core.analysis.StepAnalysis.CustomCheck(name, promql, cmp, threshold, unit, stepSla, autoStop)
-                    .formatThreshold();
+            return asCheck().formatThreshold();
+        }
+
+        private ru.k6lab.core.analysis.StepAnalysis.CustomCheck asCheck() {
+            return new ru.k6lab.core.analysis.StepAnalysis.CustomCheck(
+                    name, promql, cmp, threshold, unit, stepSla, autoStop, null, agg);
         }
     }
 

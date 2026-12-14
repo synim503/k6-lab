@@ -269,6 +269,8 @@ public class RunMonitor {
             co.put("unit", cr.check().unit() == null ? "" : cr.check().unit());
             co.put("stepSla", cr.check().stepSla());
             co.put("autoStop", cr.check().autoStop());
+            co.put("agg", cr.check().normalizedAgg());
+            co.put("aggShort", cr.check().aggShortTitle());
             putD(co, "value", cr.value());
             co.put("worstSeries", cr.worstSeries() == null ? "" : cr.worstSeries());
             boolean violation = !warm && !cr.check().observationOnly() && !cr.ok() && cr.value() != null;

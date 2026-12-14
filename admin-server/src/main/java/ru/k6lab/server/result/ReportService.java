@@ -256,9 +256,9 @@ public class ReportService {
                     for (var cc : customChecksConfig) {
                         String role = cc.roleTitle("SLA отчёта");
                         String thr = cc.observationOnly() ? "—" : cc.formatThreshold();
-                        ccCfg.add(cells(cc.name(), cc.promql(), thr, role));
+                        ccCfg.add(cells(cc.name(), cc.promql(), thr, cc.aggTitle(), role));
                     }
-                    d.table(List.of("Кастомная метрика Prometheus", "PromQL-запрос", "Порог SLA", "Контроль"), ccCfg, null);
+                    d.table(List.of("Кастомная метрика Prometheus", "PromQL-запрос", "Порог SLA", "За ступень", "Контроль"), ccCfg, null);
                 }
             }
             if (cfg.show("env")) {
@@ -324,7 +324,8 @@ public class ReportService {
                             }
                             String u = cm.unit() == null || cm.unit().isBlank() ? "" : " " + cm.unit();
                             String fact = cm.value() == null ? "нет данных"
-                                    : f.n(cm.value(), 1) + u + (cm.worstSeries() == null || cm.worstSeries().isBlank() ? "" : " (" + cm.worstSeries() + ")");
+                                    : f.n(cm.value(), 1) + u + " [" + cm.aggShortTitle() + "]"
+                                    + (cm.worstSeries() == null || cm.worstSeries().isBlank() ? "" : " (" + cm.worstSeries() + ")");
                             String role = cm.observationOnly()
                                     ? "Только наблюдение"
                                     : (cm.stepSla() ? "SLA ступени" : "") + (cm.stepSla() && cm.autoStop() ? " + " : "") + (cm.autoStop() ? "Автостоп" : "");
@@ -333,7 +334,7 @@ public class ReportService {
                                     : (cm.observationOnly() ? "наблюдение" : (cm.ok() ? "в норме" : "нарушение"));
                             customRows.add(cells(cm.name(), fact, cm.thresholdText(), role, statusTxt));
                         }
-                        d.table(List.of("Кастомная метрика Prometheus", "Факт (худшее за ступень)", "Порог", "Контроль", "Статус"), customRows, badCustom);
+                        d.table(List.of("Кастомная метрика Prometheus", "Факт за ступень", "Порог", "Контроль", "Статус"), customRows, badCustom);
                     }
                 }
             }
@@ -597,14 +598,15 @@ public class ReportService {
 
             if (!customChecksConfig.isEmpty()) {
                 md.append("### Кастомные метрики Prometheus (SLA серверов и Автостоп)\n\n");
-                md.append("| Метрика | PromQL | Порог | Контроль |\n");
-                md.append("| --- | --- | ---: | --- |\n");
+                md.append("| Метрика | PromQL | Порог | За ступень | Контроль |\n");
+                md.append("| --- | --- | ---: | --- | --- |\n");
                 for (var cc : customChecksConfig) {
                     String role = cc.roleTitle("SLA отчёта");
                     String thr = cc.observationOnly() ? "—" : cc.formatThreshold();
                     md.append("| ").append(mdCell(cc.name()))
                             .append(" | `").append(mdCell(cc.promql())).append("`")
                             .append(" | ").append(mdCell(thr))
+                            .append(" | ").append(mdCell(cc.aggTitle()))
                             .append(" | ").append(mdCell(role))
                             .append(" |\n");
                 }
@@ -674,12 +676,13 @@ public class ReportService {
                     md.append("\n");
                 }
                 if (s.customChecks() != null && !s.customChecks().isEmpty()) {
-                    md.append("| Кастомная метрика | Факт (худшее за ступень) | Порог | Контроль | Статус |\n");
+                    md.append("| Кастомная метрика | Факт за ступень | Порог | Контроль | Статус |\n");
                     md.append("| --- | ---: | ---: | --- | --- |\n");
                     for (ResultData.CustomMetricRow cm : s.customChecks()) {
                         String u = cm.unit() == null || cm.unit().isBlank() ? "" : " " + cm.unit();
                         String fact = cm.value() == null ? "нет данных"
-                                : f.n(cm.value(), 1) + u + (cm.worstSeries() == null || cm.worstSeries().isBlank() ? "" : " (" + cm.worstSeries() + ")");
+                                : f.n(cm.value(), 1) + u + " [" + cm.aggShortTitle() + "]"
+                                + (cm.worstSeries() == null || cm.worstSeries().isBlank() ? "" : " (" + cm.worstSeries() + ")");
                         String role = cm.observationOnly()
                                 ? "Только наблюдение"
                                 : (cm.stepSla() ? "SLA ступени" : "") + (cm.stepSla() && cm.autoStop() ? " + " : "") + (cm.autoStop() ? "Автостоп" : "");

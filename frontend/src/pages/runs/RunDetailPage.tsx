@@ -2911,7 +2911,7 @@ export function RunDetailPage() {
                                                     <th className="px-3.5 py-2 text-left font-medium">
                                                       Метрика Prometheus
                                                     </th>
-                                                    <th className="px-3 py-2 text-right font-medium">Факт (худшее)</th>
+                                                    <th className="px-3 py-2 text-right font-medium">Факт за ступень</th>
                                                     <th className="px-3 py-2 text-right font-medium">Порог SLA</th>
                                                     <th className="px-3 py-2 text-left font-medium">Серия / хост</th>
                                                     <th className="px-3 py-2 text-left font-medium">Контроль</th>
@@ -2921,6 +2921,18 @@ export function RunDetailPage() {
                                                 <tbody className="divide-y divide-slate-100">
                                                   {s.customChecks.map((cm: any, idx: number) => {
                                                     const isObs = !cm.stepSla && !cm.autoStop;
+                                                    const aggCode = String(cm.agg || 'WORST').toUpperCase();
+                                                    const upper = !cm.cmp || cm.cmp === 'LTE' || cm.cmp === 'LT';
+                                                    const aggLabel =
+                                                      aggCode === 'AVG'
+                                                        ? 'среднее'
+                                                        : aggCode === 'P95'
+                                                          ? upper
+                                                            ? 'p95'
+                                                            : 'p5'
+                                                          : aggCode === 'LAST'
+                                                            ? 'на конец'
+                                                            : 'худшее';
                                                     const role =
                                                       cm.stepSla && cm.autoStop
                                                         ? 'SLA + Автостоп'
@@ -2936,9 +2948,22 @@ export function RunDetailPage() {
                                                       >
                                                         <td className="px-3.5 py-2 font-medium text-slate-900">{cm.name}</td>
                                                         <td className="px-3 py-2 text-right font-mono">
-                                                          {cm.value == null
-                                                            ? 'нет данных'
-                                                            : `${fmtNum(cm.value, 1)}${cm.unit ? ` ${cm.unit}` : ''}`}
+                                                          {cm.value == null ? (
+                                                            'нет данных'
+                                                          ) : (
+                                                            <span className="inline-flex items-center justify-end gap-1.5">
+                                                              <span>{`${fmtNum(cm.value, 1)}${cm.unit ? ` ${cm.unit}` : ''}`}</span>
+                                                              <span
+                                                                className={`font-sans text-[10px] px-1.5 py-0.5 rounded font-medium ${
+                                                                  aggCode === 'WORST'
+                                                                    ? 'bg-slate-100 text-slate-500 dark:bg-slate-800 dark:text-slate-400'
+                                                                    : 'bg-indigo-50 text-indigo-700 border border-indigo-200/70 dark:bg-indigo-950/50 dark:text-indigo-300 dark:border-indigo-800/60'
+                                                                }`}
+                                                              >
+                                                                {aggLabel}
+                                                              </span>
+                                                            </span>
+                                                          )}
                                                         </td>
                                                         <td className="px-3 py-2 text-right font-mono">
                                                           {isObs
@@ -3488,6 +3513,7 @@ export function RunDetailPage() {
                       <th className="px-3.5 py-2 text-left font-medium">Метрика</th>
                       <th className="px-3 py-2 text-left font-medium">PromQL-запрос</th>
                       <th className="px-3 py-2 text-left font-medium">Порог SLA</th>
+                      <th className="px-3 py-2 text-left font-medium">За ступень</th>
                       <th className="px-3.5 py-2 text-left font-medium">Контроль</th>
                     </tr>
                   </thead>
@@ -3500,6 +3526,9 @@ export function RunDetailPage() {
                         </td>
                         <td className="px-3 py-2 font-mono">
                           {!cc.stepSla && !cc.autoStop ? '—' : cc.thresholdText}
+                        </td>
+                        <td className="px-3 py-2 text-slate-700">
+                          {cc.aggTitle || 'Худшее за ступень'}
                         </td>
                         <td className="px-3.5 py-2">
                           <Badge variant="default">

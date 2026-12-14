@@ -282,7 +282,8 @@ public class StepResultService {
         }
         List<String> expSig = expected.stream()
                 .map(c -> CustomChartService.title(c.name(), vars) + "|" + c.promql() + "|" + c.normalizedCmp() + "|"
-                        + c.threshold() + "|" + (c.unit() == null ? "" : c.unit()) + "|" + c.stepSla() + "|" + c.autoStop())
+                        + c.threshold() + "|" + (c.unit() == null ? "" : c.unit()) + "|" + c.stepSla() + "|" + c.autoStop()
+                        + "|" + c.normalizedAgg())
                 .toList();
         for (ResultData.StepRow s : d.steps()) {
             List<ResultData.CustomMetricRow> actual = s.customChecks();
@@ -292,7 +293,8 @@ public class StepResultService {
             for (int i = 0; i < actual.size(); i++) {
                 ResultData.CustomMetricRow a = actual.get(i);
                 String actSig = a.name() + "|" + a.promql() + "|" + a.cmp() + "|" + a.threshold()
-                        + "|" + (a.unit() == null ? "" : a.unit()) + "|" + a.stepSla() + "|" + a.autoStop();
+                        + "|" + (a.unit() == null ? "" : a.unit()) + "|" + a.stepSla() + "|" + a.autoStop()
+                        + "|" + a.normalizedAgg();
                 if (!expSig.get(i).equals(actSig)) {
                     return true;
                 }
@@ -479,7 +481,7 @@ public class StepResultService {
                         .map(cr -> new ResultData.CustomMetricRow(
                                 CustomChartService.title(cr.name(), vars), cr.promql(), cr.normalizedCmp(),
                                 cr.threshold(), cr.unit(), cr.stepSla(), cr.autoStop(),
-                                null, "", true, true))
+                                null, "", true, true, cr.normalizedAgg()))
                         .toList();
                 rows.add(new ResultData.StepRow(step.getStepNo(), label, step.getLevelPct(), "NOT_RUN", step.getHoldStartAt(),
                         step.getHoldEndAt(), step.getHoldStartAt(), step.getHoldEndAt(), true, null, false,
@@ -502,7 +504,7 @@ public class StepResultService {
                         .map(cr -> new ResultData.CustomMetricRow(
                                 CustomChartService.title(cr.name(), vars), cr.promql(), cr.normalizedCmp(),
                                 cr.threshold(), cr.unit(), cr.stepSla(), cr.autoStop(),
-                                null, "", true, true))
+                                null, "", true, true, cr.normalizedAgg()))
                         .toList();
                 String pendingReason;
                 if (terminal) {
@@ -541,7 +543,7 @@ public class StepResultService {
                         .map(cr -> new ResultData.CustomMetricRow(
                                 cr.check().name(), cr.check().promql(), cr.check().normalizedCmp(),
                                 cr.check().threshold(), cr.check().unit(), cr.check().stepSla(), cr.check().autoStop(),
-                                cr.value(), cr.worstSeries(), cr.ok(), cr.dataMissing()))
+                                cr.value(), cr.worstSeries(), cr.ok(), cr.dataMissing(), cr.check().normalizedAgg()))
                         .toList();
                 rows.add(new ResultData.StepRow(step.getStepNo(), label, step.getLevelPct(), v.status().name(), step.getHoldStartAt(),
                         step.getHoldEndAt(), winStart, winEnd, reliable, cpuMax, overloaded, v.reasons(), ops, customRows));
@@ -833,6 +835,106 @@ public class StepResultService {
     }
 
     /**
+     * Оценивает серии временного ряда на окне ступени согласно выбранному способу агрегации правила {@code agg}:
+     * WORST (по умолчанию) — худшее за ступень с защитой от одиночных всплесков,
+     * AVG — среднее арифметическое за ступень (по каждой серии, затем наихудшая серия),
+     * P95 — 95-й перцентиль за ступень (или p5 для нижнего порога GTE/GT),
+     * LAST — значение последней точки на конец окна ступени.
+     */
+    static RangeEval evaluateSeriesByAgg(List<PrometheusClient.Series> seriesList,
+                                         StepAnalysis.CustomCheck rule,
+                                         int consecutive,
+                                         int stepSec) {
+        if (seriesList == null || seriesList.isEmpty()) {
+            return new RangeEval(null, "", false);
+        }
+        boolean upperBound = rule.upperBound();
+        return switch (rule.normalizedAgg()) {
+            case "AVG" -> {
+                Double bestMean = null;
+                String bestLabel = "";
+                for (PrometheusClient.Series sr : seriesList) {
+                    double sum = 0.0;
+                    int count = 0;
+                    for (PrometheusClient.Point pt : sr.points()) {
+                        double val = pt.value();
+                        if (Double.isFinite(val)) {
+                            sum += val;
+                            count++;
+                        }
+                    }
+                    if (count == 0) {
+                        continue;
+                    }
+                    double mean = sum / count;
+                    if (bestMean == null || (upperBound ? mean > bestMean : mean < bestMean)) {
+                        bestMean = mean;
+                        bestLabel = formatSampleLabels(sr.labels());
+                    }
+                }
+                if (bestMean == null) {
+                    yield new RangeEval(null, "", false);
+                }
+                yield new RangeEval(bestMean, bestLabel, !rule.observationOnly() && !rule.passes(bestMean));
+            }
+            case "P95" -> {
+                double q = upperBound ? 0.95 : 0.05;
+                Double bestQ = null;
+                String bestLabel = "";
+                for (PrometheusClient.Series sr : seriesList) {
+                    double[] vals = sr.points().stream()
+                            .mapToDouble(PrometheusClient.Point::value)
+                            .filter(Double::isFinite)
+                            .sorted()
+                            .toArray();
+                    if (vals.length == 0) {
+                        continue;
+                    }
+                    double pos = q * (vals.length - 1);
+                    int lo = (int) Math.floor(pos);
+                    int hi = (int) Math.ceil(pos);
+                    double qVal = lo == hi ? vals[lo] : vals[lo] + (pos - lo) * (vals[hi] - vals[lo]);
+                    if (bestQ == null || (upperBound ? qVal > bestQ : qVal < bestQ)) {
+                        bestQ = qVal;
+                        bestLabel = formatSampleLabels(sr.labels());
+                    }
+                }
+                if (bestQ == null) {
+                    yield new RangeEval(null, "", false);
+                }
+                yield new RangeEval(bestQ, bestLabel, !rule.observationOnly() && !rule.passes(bestQ));
+            }
+            case "LAST" -> {
+                Double bestLast = null;
+                String bestLabel = "";
+                for (PrometheusClient.Series sr : seriesList) {
+                    Double lastVal = null;
+                    double lastTs = Double.NEGATIVE_INFINITY;
+                    for (PrometheusClient.Point pt : sr.points()) {
+                        double val = pt.value();
+                        if (Double.isFinite(val) && pt.ts() >= lastTs) {
+                            lastTs = pt.ts();
+                            lastVal = val;
+                        }
+                    }
+                    if (lastVal == null) {
+                        continue;
+                    }
+                    if (bestLast == null || (upperBound ? lastVal > bestLast : lastVal < bestLast)) {
+                        bestLast = lastVal;
+                        bestLabel = formatSampleLabels(sr.labels());
+                    }
+                }
+                if (bestLast == null) {
+                    yield new RangeEval(null, "", false);
+                }
+                yield new RangeEval(bestLast, bestLabel, !rule.observationOnly() && !rule.passes(bestLast));
+            }
+            default -> evaluateSeriesSustained(seriesList, rule, consecutive, stepSec);
+        };
+    }
+
+    /**
      * Живая (мгновенная) оценка кастомных правил Prometheus в момент {@code at} для live-мониторинга и автостопа:
      * возвращает текущее наихудшее значение среди серий (без максимума за прошлые 60 с), чтобы одиночный
      * всплеск не держал проверку нарушенной несколько тиков подряд.
@@ -845,10 +947,12 @@ public class StepResultService {
         }
         List<StepAnalysis.CustomCheckResult> out = new ArrayList<>(rules.size());
         for (StepAnalysis.CustomCheck rule : rules) {
-            String q = CustomChartService.expand(rule.promql(), runId, Math.max(15, windowSec), vars);
+            long liveWin = Math.max(15, windowSec);
+            String q = CustomChartService.expand(rule.promql(), runId, liveWin, liveWin, vars);
             String renderedName = CustomChartService.title(rule.name(), vars);
             StepAnalysis.CustomCheck effectiveRule = new StepAnalysis.CustomCheck(
-                    renderedName, rule.promql(), rule.normalizedCmp(), rule.threshold(), rule.unit(), rule.stepSla(), rule.autoStop(), rule.sourceId());
+                    renderedName, rule.promql(), rule.normalizedCmp(), rule.threshold(), rule.unit(),
+                    rule.stepSla(), rule.autoStop(), rule.sourceId(), rule.normalizedAgg());
             boolean upperBound = "LTE".equals(effectiveRule.normalizedCmp()) || "LT".equals(effectiveRule.normalizedCmp());
             Double worstVal = null;
             String worstLabel = "";
@@ -906,26 +1010,27 @@ public class StepResultService {
         if (rules == null || rules.isEmpty()) {
             return List.of();
         }
-        long evalWindow = Math.max(15L, Math.min(Math.max(15L, stopWindowSec), Math.max(15L, winSec)));
+        long cleanStepRange = Math.max(15L, winSec);
+        long evalWindow = Math.max(15L, Math.min(Math.max(15L, stopWindowSec), cleanStepRange));
         boolean canRange = winStart != null && winEnd != null && winEnd.isAfter(winStart);
         int step = (int) Math.max(CHECK_INTERVAL_SEC, Math.max(1L, winSec / 500L));
 
         List<StepAnalysis.CustomCheckResult> out = new ArrayList<>(rules.size());
         for (StepAnalysis.CustomCheck rule : rules) {
-            String q = CustomChartService.expand(rule.promql(), runId, evalWindow, vars);
+            String q = CustomChartService.expand(rule.promql(), runId, evalWindow, cleanStepRange, vars);
             String renderedName = CustomChartService.title(rule.name(), vars);
             StepAnalysis.CustomCheck effectiveRule = new StepAnalysis.CustomCheck(
-                    renderedName, rule.promql(), rule.normalizedCmp(), rule.threshold(), rule.unit(), rule.stepSla(), rule.autoStop(), rule.sourceId());
-            boolean upperBound = "LTE".equals(effectiveRule.normalizedCmp()) || "LT".equals(effectiveRule.normalizedCmp());
+                    renderedName, rule.promql(), rule.normalizedCmp(), rule.threshold(), rule.unit(),
+                    rule.stepSla(), rule.autoStop(), rule.sourceId(), rule.normalizedAgg());
+            boolean upperBound = effectiveRule.upperBound();
             Double resultVal = null;
             String resultLabel = "";
             boolean resultOk = true;
             String queryError = null;
             try {
                 if (canRange) {
-                    // Единый алгоритм для всех кастомных метрик (с {range} и без): сканируем окно ступени по сетке 15 с
-                    // с тем же окном {range} = evalWindow, что и live-автостоп, требуя устойчивого нарушения >= (consecutive-1)*15 с.
-                    RangeEval ev = evaluateSeriesSustained(prom.rangeSeries(ruleSource(rule, p), q, winStart, winEnd, step), effectiveRule, consecutive, step);
+                    // Сканируем окно ступени по сетке 15 с и агрегируем согласно rule.normalizedAgg() (WORST / AVG / P95 / LAST)
+                    RangeEval ev = evaluateSeriesByAgg(prom.rangeSeries(ruleSource(rule, p), q, winStart, winEnd, step), effectiveRule, consecutive, step);
                     if (ev.value() != null) {
                         resultVal = ev.value();
                         resultLabel = ev.worstSeries();

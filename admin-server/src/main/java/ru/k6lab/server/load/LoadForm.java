@@ -156,6 +156,8 @@ public class LoadForm {
         private boolean autoStop = false;
         /** Источник Prometheus для PromQL (null - основной). */
         private Long sourceId;
+        /** Способ расчёта за ступень: WORST (худшее), AVG (среднее), P95 (95-й перцентиль), LAST (на конец ступени). */
+        private String agg = "WORST";
 
         public boolean blank() {
             return (name == null || name.isBlank()) && (promql == null || promql.isBlank());
@@ -187,7 +189,8 @@ public class LoadForm {
                     unit == null ? "" : unit.strip(),
                     stepSla,
                     autoStop,
-                    sourceId != null && sourceId > 0 ? sourceId : null
+                    sourceId != null && sourceId > 0 ? sourceId : null,
+                    agg == null || agg.isBlank() ? "WORST" : agg.strip()
             );
         }
 
@@ -201,6 +204,7 @@ public class LoadForm {
             f.stepSla = cc.stepSla();
             f.autoStop = cc.autoStop();
             f.sourceId = cc.sourceId();
+            f.agg = cc.normalizedAgg();
             return f;
         }
     }

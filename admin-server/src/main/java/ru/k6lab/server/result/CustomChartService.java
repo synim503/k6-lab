@@ -60,17 +60,25 @@ public class CustomChartService {
         return sources != null ? sources.resolve(sourceId) : settings.prometheus();
     }
 
-    /** Подстановка в запрос: переменные скрипта ($имя, ${имя}), затем {run_id} (идентификатор запуска) и {range}/{range_s}/{range_ms}. */
+    /** Подстановка в запрос: переменные скрипта ($имя, ${имя}), затем {run_id} (идентификатор запуска) и {range}/{step_range}. */
     public static String expandQuery(String promql, long runId, long rangeSec, Map<String, String> vars) {
-        return expand(promql, runId, rangeSec, vars);
+        return expand(promql, runId, rangeSec, rangeSec, vars);
     }
 
     static String expand(String promql, long runId, long rangeSec, Map<String, String> vars) {
+        return expand(promql, runId, rangeSec, rangeSec, vars);
+    }
+
+    static String expand(String promql, long runId, long rangeSec, long stepRangeSec, Map<String, String> vars) {
         if (promql == null || promql.isEmpty()) {
             return "";
         }
+        long effStepSec = Math.max(1L, stepRangeSec > 0 ? stepRangeSec : rangeSec);
         String s = GrafanaDashboardImport.substitute(promql, vars == null ? Map.of() : vars);
         return s.replace("{run_id}", String.valueOf(runId))
+                .replace("{step_range_ms}", String.valueOf(effStepSec * 1000L))
+                .replace("{step_range_s}", String.valueOf(effStepSec))
+                .replace("{step_range}", effStepSec + "s")
                 .replace("{range_ms}", String.valueOf(rangeSec * 1000L))
                 .replace("{range_s}", String.valueOf(rangeSec))
                 .replace("{range}", rangeSec + "s");

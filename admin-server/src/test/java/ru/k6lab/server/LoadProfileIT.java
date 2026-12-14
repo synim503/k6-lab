@@ -418,8 +418,8 @@ class LoadProfileIT extends AbstractIT {
                 .build();
         String base = "http://127.0.0.1:" + httpPort;
 
-        // 1. Логинимся через форму, чтобы получить реальную сессию и CSRF
-        var loginPage = client.send(java.net.http.HttpRequest.newBuilder(java.net.URI.create(base + "/login")).GET().build(),
+        // 1. Логинимся через classic-форму, чтобы получить реальную сессию и CSRF
+        var loginPage = client.send(java.net.http.HttpRequest.newBuilder(java.net.URI.create(base + "/login?classic")).GET().build(),
                 java.net.http.HttpResponse.BodyHandlers.ofString());
         String csrf = extractCsrf(loginPage.body());
         String loginBody = "username=admin&password=" + java.net.URLEncoder.encode(ADMIN_PASSWORD, StandardCharsets.UTF_8)

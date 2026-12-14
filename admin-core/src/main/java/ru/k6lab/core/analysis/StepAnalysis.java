@@ -56,17 +56,59 @@ public final class StepAnalysis {
 
     /** Кастомное правило проверки метрики из Prometheus наравне с SLA (например, CPU сервера <= 80%, RAM <= 85%, пул соединений БД <= 90). */
     public record CustomCheck(String name, String promql, String cmp, double threshold, String unit,
-                              boolean stepSla, boolean autoStop, Long sourceId) {
+                              boolean stepSla, boolean autoStop, Long sourceId, String agg) {
 
-        /** Правило к основному Prometheus (sourceId = null). */
+        /** Правило с агрегацией по умолчанию (WORST - худшее за ступень с защитой от разовых всплесков). */
+        public CustomCheck(String name, String promql, String cmp, double threshold, String unit,
+                           boolean stepSla, boolean autoStop, Long sourceId) {
+            this(name, promql, cmp, threshold, unit, stepSla, autoStop, sourceId, "WORST");
+        }
+
+        /** Правило к основному Prometheus (sourceId = null, agg = WORST). */
         public CustomCheck(String name, String promql, String cmp, double threshold, String unit,
                            boolean stepSla, boolean autoStop) {
-            this(name, promql, cmp, threshold, unit, stepSla, autoStop, null);
+            this(name, promql, cmp, threshold, unit, stepSla, autoStop, null, "WORST");
         }
 
         /** Правило без контроля SLA и автостопа: опрашивается справочно в режиме «Только наблюдение». */
         public boolean observationOnly() {
             return !stepSla && !autoStop;
+        }
+
+        public boolean upperBound() {
+            String c = normalizedCmp();
+            return "LTE".equals(c) || "LT".equals(c);
+        }
+
+        /** Нормализованный способ агрегации точек на окне ступени: WORST (по умолчанию), AVG, P95, LAST. */
+        public String normalizedAgg() {
+            if (agg == null || agg.isBlank()) {
+                return "WORST";
+            }
+            return switch (agg.trim().toUpperCase(java.util.Locale.ROOT)) {
+                case "AVG", "MEAN", "AVERAGE" -> "AVG";
+                case "P95", "P05", "P5", "PERCENTILE", "QUANTILE" -> "P95";
+                case "LAST", "END" -> "LAST";
+                default -> "WORST";
+            };
+        }
+
+        public String aggTitle() {
+            return switch (normalizedAgg()) {
+                case "AVG" -> "Среднее за ступень";
+                case "P95" -> upperBound() ? "p95 за ступень" : "p5 за ступень";
+                case "LAST" -> "На конец ступени";
+                default -> "Худшее за ступень";
+            };
+        }
+
+        public String aggShortTitle() {
+            return switch (normalizedAgg()) {
+                case "AVG" -> "среднее";
+                case "P95" -> upperBound() ? "p95" : "p5";
+                case "LAST" -> "на конец";
+                default -> "худшее";
+            };
         }
 
         public String roleTitle(String slaLabel) {
@@ -133,6 +175,14 @@ public final class StepAnalysis {
         }
 
         public String formatViolation(double actual, String seriesLabel) {
+            return formatViolationWithAgg(actual, seriesLabel, false);
+        }
+
+        public String formatStepViolation(double actual, String seriesLabel) {
+            return formatViolationWithAgg(actual, seriesLabel, !"WORST".equals(normalizedAgg()));
+        }
+
+        private String formatViolationWithAgg(double actual, String seriesLabel, boolean includeAgg) {
             String actStr = actual == Math.rint(actual)
                     ? String.format(java.util.Locale.ROOT, "%.0f", actual)
                     : String.format(java.util.Locale.ROOT, "%.1f", actual);
@@ -140,8 +190,9 @@ public final class StepAnalysis {
                     ? String.format(java.util.Locale.ROOT, "%.0f", threshold)
                     : String.format(java.util.Locale.ROOT, "%.1f", threshold);
             String u = unit == null || unit.isBlank() ? "" : " " + unit.trim();
+            String aggSuffix = includeAgg ? " [" + aggShortTitle() + "]" : "";
             String labelSuffix = seriesLabel == null || seriesLabel.isBlank() ? "" : " (" + seriesLabel + ")";
-            return name + labelSuffix + ": " + actStr + u + " " + violationSymbol() + " " + thrStr + u;
+            return name + aggSuffix + labelSuffix + ": " + actStr + u + " " + violationSymbol() + " " + thrStr + u;
         }
     }
 
@@ -227,7 +278,7 @@ public final class StepAnalysis {
                     reasons.add(cr.check().name() + ": нет данных" + detail);
                 } else if (!cr.ok()) {
                     customFailed = true;
-                    reasons.add(cr.check().formatViolation(cr.value(), cr.worstSeries()));
+                    reasons.add(cr.check().formatStepViolation(cr.value(), cr.worstSeries()));
                 }
             }
         }

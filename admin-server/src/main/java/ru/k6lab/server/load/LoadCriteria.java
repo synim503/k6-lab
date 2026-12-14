@@ -58,6 +58,7 @@ public final class LoadCriteria {
                 if (cc.sourceId() != null) {
                     cm.put("sourceId", cc.sourceId());
                 }
+                cm.put("agg", cc.normalizedAgg());
                 list.add(cm);
             }
             m.put("customChecks", list);
@@ -85,8 +86,9 @@ public final class LoadCriteria {
                 String unit = str(cm, "unit");
                 boolean stepSla = bool(cm, "stepSla", true);
                 boolean autoStop = bool(cm, "autoStop", false);
+                String agg = str(cm, "agg");
                 out.add(new StepAnalysis.CustomCheck(name, promql, cmp.isEmpty() ? "LTE" : cmp, threshold, unit, stepSla, autoStop,
-                        sourceId(cm.get("sourceId"))));
+                        sourceId(cm.get("sourceId")), agg.isEmpty() ? "WORST" : agg));
             }
         }
         return out;
