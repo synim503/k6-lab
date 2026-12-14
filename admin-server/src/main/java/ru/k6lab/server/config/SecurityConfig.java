@@ -13,6 +13,10 @@ import org.springframework.security.core.session.SessionRegistryImpl;
 import org.springframework.security.crypto.bcrypt.BCryptPasswordEncoder;
 import org.springframework.security.crypto.password.PasswordEncoder;
 import org.springframework.security.web.SecurityFilterChain;
+import org.springframework.security.web.authentication.UsernamePasswordAuthenticationFilter;
+import org.springframework.security.web.context.NullSecurityContextRepository;
+import ru.k6lab.server.mcp.ApiTokenAuthFilter;
+import ru.k6lab.server.mcp.ApiTokenService;
 
 @Configuration
 @EnableWebSecurity
@@ -46,15 +50,44 @@ public class SecurityConfig {
         return http.build();
     }
 
+    /** Встроенный MCP-сервер (/mcp, /mcp/sse, /mcp/messages): строго stateless по Bearer API-токену без cookie-сессий. */
     @Bean
     @Order(2)
-    SecurityFilterChain webChain(HttpSecurity http, SessionRegistry sessionRegistry) throws Exception {
-        http.authorizeHttpRequests(a -> a
+    SecurityFilterChain mcpChain(HttpSecurity http, ApiTokenService tokens) throws Exception {
+        http.securityMatcher("/mcp", "/mcp/**")
+                .csrf(AbstractHttpConfigurer::disable)
+                .requestCache(AbstractHttpConfigurer::disable)
+                .securityContext(sc -> sc.securityContextRepository(new NullSecurityContextRepository()))
+                .sessionManagement(s -> s.sessionCreationPolicy(SessionCreationPolicy.STATELESS))
+                .addFilterBefore(new ApiTokenAuthFilter(tokens, true), UsernamePasswordAuthenticationFilter.class)
+                .authorizeHttpRequests(a -> a.anyRequest().authenticated())
+                .exceptionHandling(eh -> eh
+                        .authenticationEntryPoint((req, res, ex) -> {
+                            res.setStatus(401);
+                            res.setHeader("WWW-Authenticate", "Bearer realm=\"k6-lab\"");
+                            res.setContentType("application/json;charset=UTF-8");
+                            res.getWriter().write("{\"ok\":false,\"error\":\"Требуется заголовок Authorization: Bearer k6lab_<токен>\"}");
+                        })
+                        .accessDeniedHandler((req, res, ex) -> {
+                            res.setStatus(403);
+                            res.setContentType("application/json;charset=UTF-8");
+                            res.getWriter().write("{\"ok\":false,\"error\":\"Недостаточно прав у API-токена\"}");
+                        }));
+        return http.build();
+    }
+
+    @Bean
+    @Order(3)
+    SecurityFilterChain webChain(HttpSecurity http, SessionRegistry sessionRegistry, ApiTokenService tokens) throws Exception {
+        http.csrf(c -> c.ignoringRequestMatchers(ApiTokenAuthFilter::hasApiTokenHeader))
+                .addFilterBefore(new ApiTokenAuthFilter(tokens), UsernamePasswordAuthenticationFilter.class)
+                .authorizeHttpRequests(a -> a
                         .requestMatchers("/login", "/css/**", "/js/**", "/webjars/**", "/favicon.ico",
                                 "/app/**",
                                 "/api/v1/auth/me", "/api/v1/auth/login", "/api/v1/auth/logout",
                                 "/actuator/health", "/actuator/health/**").permitAll()
                         .requestMatchers(org.springframework.http.HttpMethod.POST, "/api/v1/auth/password", "/logout").authenticated()
+                        .requestMatchers("/api/v1/mcp/**").authenticated()
                         .requestMatchers(org.springframework.http.HttpMethod.GET,
                                 "/settings/report-charts/preview.png",
                                 "/api/v1/settings/report-charts").authenticated()

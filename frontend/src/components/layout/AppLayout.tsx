@@ -9,6 +9,7 @@ import { apiFetch } from '@/lib/api';
 import { cn } from '@/lib/utils';
 import {
   Activity,
+  Bot,
   Box,
   Bug,
   CalendarClock,
@@ -56,6 +57,7 @@ const PRIMARY_NAV: NavEntry[] = [
 ];
 
 const MORE_NAV: NavEntry[] = [
+  { to: '/mcp', label: 'MCP и API-токены', icon: <Bot className="h-4 w-4" />, group: 'Интеграции' },
   { to: '/git-repos', label: 'Git-репозитории', icon: <GitBranch className="h-4 w-4" />, group: 'Интеграции' },
   { to: '/secrets', label: 'Секреты', icon: <KeyRound className="h-4 w-4" />, group: 'Интеграции' },
   { to: '/tuning', label: 'Тюнинг ОС', icon: <Sliders className="h-4 w-4" />, adminOnly: true, group: 'Инфраструктура' },

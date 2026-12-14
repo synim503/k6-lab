@@ -1,0 +1,1987 @@
+package ru.k6lab.server.mcp;
+
+import com.fasterxml.jackson.core.type.TypeReference;
+import com.fasterxml.jackson.databind.JsonNode;
+import com.fasterxml.jackson.databind.ObjectMapper;
+import org.springframework.data.domain.Page;
+import org.springframework.data.domain.PageRequest;
+import org.springframework.data.domain.Sort;
+import org.springframework.stereotype.Service;
+import ru.k6lab.core.model.OperationSpec;
+import ru.k6lab.core.runstate.RunStatus;
+import ru.k6lab.core.util.ZipUtil;
+import ru.k6lab.server.api.DashboardApiController;
+import ru.k6lab.server.api.ScriptApiController;
+import ru.k6lab.server.audit.AuditLog;
+import ru.k6lab.server.audit.AuditLogRepository;
+import ru.k6lab.server.audit.AuditService;
+import ru.k6lab.server.generator.Generator;
+import ru.k6lab.server.generator.GeneratorRepository;
+import ru.k6lab.server.generator.GeneratorView;
+import ru.k6lab.server.generator.GeneratorViewService;
+import ru.k6lab.server.git.GitRepo;
+import ru.k6lab.server.git.GitRepoService;
+import ru.k6lab.server.load.LoadForm;
+import ru.k6lab.server.load.LoadJson;
+import ru.k6lab.server.load.LoadProfileStore;
+import ru.k6lab.server.load.LoadService;
+import ru.k6lab.server.load.RunPlan;
+import ru.k6lab.server.load.RunPlanner;
+import ru.k6lab.server.mcp.McpSchema.CallContext;
+import ru.k6lab.server.mcp.McpSchema.PromptArg;
+import ru.k6lab.server.mcp.McpSchema.PromptSpec;
+import ru.k6lab.server.mcp.McpSchema.ToolSpec;
+import ru.k6lab.server.metrics.PrometheusClient;
+import ru.k6lab.server.metrics.PrometheusSources;
+import ru.k6lab.server.result.ChartTemplateStore;
+import ru.k6lab.server.result.ChartVariableStore;
+import ru.k6lab.server.result.CustomChartService;
+import ru.k6lab.server.result.ReportConfig;
+import ru.k6lab.server.result.ReportFormat;
+import ru.k6lab.server.result.ReportService;
+import ru.k6lab.server.result.ResultData;
+import ru.k6lab.server.result.RunComparisonService;
+import ru.k6lab.server.result.StepResultService;
+import ru.k6lab.server.run.K6Flag;
+import ru.k6lab.server.run.Run;
+import ru.k6lab.server.run.RunLogService;
+import ru.k6lab.server.run.RunOrchestrator;
+import ru.k6lab.server.run.RunService;
+import ru.k6lab.server.run.RunSnapshot;
+import ru.k6lab.server.run.RunViewService;
+import ru.k6lab.server.schedule.ScheduleGuardService;
+import ru.k6lab.server.schedule.ScheduledRunService;
+import ru.k6lab.server.schedule.ScheduledRunStore;
+import ru.k6lab.server.script.SandboxService;
+import ru.k6lab.server.script.Script;
+import ru.k6lab.server.script.ScriptService;
+import ru.k6lab.server.script.ScriptVersion;
+import ru.k6lab.server.settings.SettingsService;
+import ru.k6lab.server.user.Role;
+
+import java.io.ByteArrayInputStream;
+import java.io.IOException;
+import java.nio.charset.StandardCharsets;
+import java.time.Instant;
+import java.util.ArrayList;
+import java.util.Comparator;
+import java.util.HashMap;
+import java.util.LinkedHashMap;
+import java.util.List;
+import java.util.Locale;
+import java.util.Map;
+import java.util.Optional;
+
+import static ru.k6lab.server.mcp.McpSchema.optBool;
+import static ru.k6lab.server.mcp.McpSchema.optDouble;
+import static ru.k6lab.server.mcp.McpSchema.optDoubleMap;
+import static ru.k6lab.server.mcp.McpSchema.optInt;
+import static ru.k6lab.server.mcp.McpSchema.optLong;
+import static ru.k6lab.server.mcp.McpSchema.optLongList;
+import static ru.k6lab.server.mcp.McpSchema.optStr;
+import static ru.k6lab.server.mcp.McpSchema.optStrList;
+import static ru.k6lab.server.mcp.McpSchema.optStrMap;
+import static ru.k6lab.server.mcp.McpSchema.reqLong;
+import static ru.k6lab.server.mcp.McpSchema.reqStr;
+import static ru.k6lab.server.mcp.McpSchema.schema;
+
+/**
+ * Каталог встроенных MCP-инструментов, ресурсов и промптов k6-lab.
+ * Все операции выполняются в контексте аутентифицированного пользователя/токена с проверкой ролей и записью аудита.
+ */
+@Service
+public class McpToolService {
+
+    public static final String CAT_ANALYTICS = "analytics";
+    public static final String CAT_RUNS = "runs";
+    public static final String CAT_CONSTRUCTOR = "constructor";
+    public static final String CAT_INFRA = "infra";
+
+    private static final ObjectMapper MAPPER = new ObjectMapper()
+            .findAndRegisterModules()
+            .disable(com.fasterxml.jackson.databind.SerializationFeature.WRITE_DATES_AS_TIMESTAMPS);
+
+    private final RunService runs;
+    private final RunViewService runViews;
+    private final RunOrchestrator orchestrator;
+    private final RunLogService runLogs;
+    private final RunPlanner planner;
+    private final ScriptService scripts;
+    private final GitRepoService gitRepos;
+    private final SandboxService sandbox;
+    private final LoadService load;
+    private final LoadProfileStore profileStore;
+    private final StepResultService results;
+    private final RunComparisonService comparison;
+    private final ReportService reports;
+    private final ChartTemplateStore chartTemplates;
+    private final ChartVariableStore chartVariables;
+    private final ScheduledRunService schedule;
+    private final ScheduleGuardService guards;
+    private final GeneratorViewService generatorViews;
+    private final GeneratorRepository generatorRepo;
+    private final PrometheusClient prom;
+    private final PrometheusSources promSources;
+    private final SettingsService settings;
+    private final AuditLogRepository auditRepo;
+    private final AuditService audit;
+
+    private final List<ToolSpec> tools;
+    private final Map<String, ToolSpec> toolMap;
+    private final List<PromptSpec> prompts;
+
+    public McpToolService(RunService runs,
+                          RunViewService runViews,
+                          RunOrchestrator orchestrator,
+                          RunLogService runLogs,
+                          RunPlanner planner,
+                          ScriptService scripts,
+                          GitRepoService gitRepos,
+                          SandboxService sandbox,
+                          LoadService load,
+                          LoadProfileStore profileStore,
+                          StepResultService results,
+                          RunComparisonService comparison,
+                          ReportService reports,
+                          ChartTemplateStore chartTemplates,
+                          ChartVariableStore chartVariables,
+                          ScheduledRunService schedule,
+                          ScheduleGuardService guards,
+                          GeneratorViewService generatorViews,
+                          GeneratorRepository generatorRepo,
+                          PrometheusClient prom,
+                          PrometheusSources promSources,
+                          SettingsService settings,
+                          AuditLogRepository auditRepo,
+                          AuditService audit) {
+        this.runs = runs;
+        this.runViews = runViews;
+        this.orchestrator = orchestrator;
+        this.runLogs = runLogs;
+        this.planner = planner;
+        this.scripts = scripts;
+        this.gitRepos = gitRepos;
+        this.sandbox = sandbox;
+        this.load = load;
+        this.profileStore = profileStore;
+        this.results = results;
+        this.comparison = comparison;
+        this.reports = reports;
+        this.chartTemplates = chartTemplates;
+        this.chartVariables = chartVariables;
+        this.schedule = schedule;
+        this.guards = guards;
+        this.generatorViews = generatorViews;
+        this.generatorRepo = generatorRepo;
+        this.prom = prom;
+        this.promSources = promSources;
+        this.settings = settings;
+        this.auditRepo = auditRepo;
+        this.audit = audit;
+
+        this.tools = buildTools();
+        Map<String, ToolSpec> m = new LinkedHashMap<>();
+        for (ToolSpec t : this.tools) {
+            m.put(t.name(), t);
+        }
+        this.toolMap = Map.copyOf(m);
+        this.prompts = buildPrompts();
+    }
+
+    public List<ToolSpec> allTools() {
+        return tools;
+    }
+
+    public List<ToolSpec> toolsForRole(Role role) {
+        return tools.stream()
+                .filter(t -> ApiTokenService.roleRank(role) >= ApiTokenService.roleRank(t.minRole()))
+                .toList();
+    }
+
+    public Optional<ToolSpec> findTool(String name) {
+        return name == null ? Optional.empty() : Optional.ofNullable(toolMap.get(name));
+    }
+
+    public List<PromptSpec> allPrompts() {
+        return prompts;
+    }
+
+    public Optional<PromptSpec> findPrompt(String name) {
+        if (name == null) return Optional.empty();
+        return prompts.stream().filter(p -> p.name().equals(name)).findFirst();
+    }
+
+    // ==================== MCP Resources ====================
+
+    public List<Map<String, Object>> listResources() {
+        return List.of(
+                Map.of(
+                        "uri", "k6lab://status/overview",
+                        "name", "Сводка стенда k6-lab",
+                        "description", "Текущие активные прогоны, свободные генераторы, расписание и статус источников Prometheus",
+                        "mimeType", "application/json"
+                ),
+                Map.of(
+                        "uri", "k6lab://guide/conventions",
+                        "name", "Справочник скриптов, профилей нагрузки и PromQL-макросов k6-lab",
+                        "description", "Правила экспорта функций k6, макросы $RUN_ID и {step_range}, режимы агрегации ступеней WORST/AVG/P95/LAST и сдвиг окна отчёта",
+                        "mimeType", "text/markdown"
+                )
+        );
+    }
+
+    public List<Map<String, Object>> listResourceTemplates() {
+        return List.of(
+                Map.of(
+                        "uriTemplate", "k6lab://scripts/{scriptId}",
+                        "name", "Карточка и исходный код скрипта k6",
+                        "description", "Метаданные скрипта, операции, профили нагрузки и код файлов активной версии",
+                        "mimeType", "application/json"
+                ),
+                Map.of(
+                        "uriTemplate", "k6lab://runs/{runId}/report.md",
+                        "name", "Markdown-отчёт нагрузочного прогона",
+                        "description", "Полный отчёт по ступеням, SLA, кастомным метрикам Prometheus и выводу инженера",
+                        "mimeType", "text/markdown"
+                )
+        );
+    }
+
+    public Map<String, Object> readResource(String uri, CallContext ctx) throws Exception {
+        if ("k6lab://status/overview".equals(uri)) {
+            String json = MAPPER.writerWithDefaultPrettyPrinter().writeValueAsString(overviewTool(MAPPER.createObjectNode(), ctx));
+            return Map.of("contents", List.of(Map.of("uri", uri, "mimeType", "application/json", "text", json)));
+        }
+        if ("k6lab://guide/conventions".equals(uri)) {
+            return Map.of("contents", List.of(Map.of("uri", uri, "mimeType", "text/markdown", "text", conventionsMarkdown())));
+        }
+        if (uri != null && uri.startsWith("k6lab://scripts/")) {
+            long sid = Long.parseLong(uri.substring("k6lab://scripts/".length()).trim());
+            var node = MAPPER.createObjectNode().put("scriptId", sid).put("includeSource", true);
+            String json = MAPPER.writerWithDefaultPrettyPrinter().writeValueAsString(getScriptTool(node));
+            return Map.of("contents", List.of(Map.of("uri", uri, "mimeType", "application/json", "text", json)));
+        }
+        if (uri != null && uri.startsWith("k6lab://runs/") && uri.endsWith("/report.md")) {
+            String mid = uri.substring("k6lab://runs/".length(), uri.length() - "/report.md".length()).trim();
+            long rid = Long.parseLong(mid);
+            String md = reports.renderMarkdown(rid, null, null, null);
+            return Map.of("contents", List.of(Map.of("uri", uri, "mimeType", "text/markdown", "text", md)));
+        }
+        throw new IllegalArgumentException("Ресурс не найден: " + uri);
+    }
+
+    private static String conventionsMarkdown() {
+        return """
+                # Правила проектирования тестов и PromQL в k6-lab
+
+                1. **Операции скрипта (`export function <opName>()`)**:
+                   - Каждая бизнес-операция оформляется отдельной экспортируемой функцией `export function myOp() { ... }`.
+                   - Опции нагрузки (`export const options = ...`) в коде задавать не нужно — `k6-lab` генерирует `scenarios`, распределение сегментов между генераторами и теги `test_run_id` автоматически из конструктора нагрузки или профиля.
+                2. **Профили нагрузки и поиск максимума**:
+                   - Базовая нагрузка хранит общие `env`, прогрев (`warmupDuration`), правила автостопа и SLA.
+                   - Именованные профили (`ST 100%`, `Поиск максимума 50-250%` и т.д.) задают конкретные ступени и интенсивности операций (`ratePerSec`, `executor`).
+                3. **Кастомные проверки SLA / автостопа и графики отчёта (PromQL)**:
+                   - Поддерживаются макросы `$RUN_ID` (ID запуска), `{step_range}` (фактическая длительность текущей ступени, например `300s`, для точного среднего `rate(metric[{step_range}])`), а также переменные графиков скрипта `$VAR` / `${VAR}`.
+                   - Способ расчёта метрики за ступень (`agg`): `WORST` (худшая точка), `AVG` (среднее за ступень), `P95` (95-й перцентиль), `LAST` (значение на конец ступени).
+                   - `sourceId`: `null`/`0` — основной Prometheus стенда; `> 0` — дополнительный источник Prometheus/VictoriaMetrics из настроек.
+                4. **Окно отчёта (`startOffsetSec` / `endOffsetSec`)**:
+                   - Положительный `startOffsetSec` (например `+120`) и отрицательный `endOffsetSec` (например `-300`) подрезают шумный старт или аварийный хвост при расчёте SLA ступеней и графиков без изменения исходного `run_result` в БД.
+                   - Отрицательный `startOffsetSec` и положительный `endOffsetSec` расширяют графики наружу для показа фона до теста и остывания после теста.
+                """;
+    }
+
+    // ==================== MCP Prompts ====================
+
+    private List<PromptSpec> buildPrompts() {
+        return List.of(
+                new PromptSpec(
+                        "analyze-run",
+                        "Глубокий анализ нагрузочного прогона",
+                        "Проверить SLA ступеней, точку деградации, логи ошибок, кастомные метрики Prometheus и подготовить вывод инженера",
+                        List.of(
+                                new PromptArg("runId", "ID запуска в k6-lab", true),
+                                new PromptArg("saveConclusion", "Сохранить ли готовый вывод в карточку запуска (true/false)", false)
+                        ),
+                        args -> {
+                            String rid = optStr(args, "runId");
+                            boolean save = optBool(args, "saveConclusion", false);
+                            return "Проведи полный инженерный разбор нагрузочного прогона #" + (rid != null ? rid : "<runId>") + " в k6-lab:\n" +
+                                    "1. Вызови `k6lab_get_run` и `k6lab_get_run_results` для прогона #" + (rid != null ? rid : "<runId>") + ".\n" +
+                                    "2. Если у прогона есть `baselineRunId`, вызови `k6lab_compare_runs` для сравнения с эталоном.\n" +
+                                    "3. Проверь ошибки в логах генераторов через `k6lab_get_run_logs` (с фильтром `level=\"ERROR\"` и общим хвостом).\n" +
+                                    "4. При необходимости проверь дополнительные PromQL-метрики инфраструктуры через `k6lab_query_prometheus`.\n" +
+                                    "5. Сформулируй чёткий инженерный вердикт (подтверждённый максимум, узкое место, динамика p95/p99 и ошибок)" +
+                                    (save ? " и запиши его в прогон через `k6lab_save_run_conclusion`." : ".");
+                        }
+                ),
+                new PromptSpec(
+                        "author-k6-script",
+                        "Разработка и отладка скрипта k6 в песочнице",
+                        "Создать скрипт k6 под стандарты k6-lab, проверить его в песочнице и настроить профиль нагрузки",
+                        List.of(
+                                new PromptArg("goal", "Описание тестируемого API / сценария и целевых RPS / SLA", true)
+                        ),
+                        args -> {
+                            String goal = optStr(args, "goal");
+                            return "Создай и отладь нагрузочный тест в k6-lab для задачи: " + (goal != null ? goal : "<описание>") + "\n" +
+                                    "1. Оформи каждую операцию как `export function <opName>()` без жёстко зашитого `options.scenarios`.\n" +
+                                    "2. Сначала прогони код через `k6lab_run_sandbox` (1 VU, 1-2 итерации) и убедись, что `exitCode == 0` и нет ошибок.\n" +
+                                    "3. Сохрани скрипт через `k6lab_save_script` и настрой базовую нагрузку и профиль через `k6lab_save_load_profile`.";
+                        }
+                ),
+                new PromptSpec(
+                        "compare-with-baseline",
+                        "Регрессионное сравнение прогона с эталоном",
+                        "Сравнить результаты прогона с эталонным запуском (Baseline) и историческим трендом скрипта",
+                        List.of(new PromptArg("runId", "ID проверяемого запуска", true)),
+                        args -> {
+                            String rid = optStr(args, "runId");
+                            return "Выполни регрессионный анализ запуска #" + (rid != null ? rid : "<runId>") + ":\n" +
+                                    "1. Получи карточку запуска `k6lab_get_run` и вызови `k6lab_compare_runs` с `runIds: [" + (rid != null ? rid : "0") + "]` (эталон подтянется автоматически).\n" +
+                                    "2. Вызови `k6lab_get_script_trends` для оценки динамики по последним прогонам профиля.\n" +
+                                    "3. Выдели операции с ростом задержек p95/p99, ростом ошибок или снижением пропускной способности.";
+                        }
+                )
+        );
+    }
+
+    // ==================== All 27 MCP Tools ====================
+
+    private List<ToolSpec> buildTools() {
+        List<ToolSpec> list = new ArrayList<>();
+
+        // -------------------- 1. АНАЛИТИКА И ОТЧЁТЫ --------------------
+
+        list.add(new ToolSpec(
+                "k6lab_overview",
+                CAT_ANALYTICS,
+                "Сводка стенда k6-lab",
+                "Возвращает общую картину стенда: активные и недавние запуски, количество скриптов, статус генераторов (свободны/заняты/офлайн), очередь расписания и подключённые источники Prometheus.",
+                Role.VIEWER, true, false, true,
+                schema().build(),
+                Map.of(),
+                this::overviewTool
+        ));
+
+        list.add(new ToolSpec(
+                "k6lab_list_runs",
+                CAT_ANALYTICS,
+                "Список и поиск запусков",
+                "Поиск нагрузочных прогонов с фильтрацией по скрипту, статусу (RUNNING, FINISHED, FAILED, STOPPED, QUEUED), группе или текстовому запросу.",
+                Role.VIEWER, true, false, true,
+                schema()
+                        .integer("scriptId", "Фильтр по ID скрипта (необязательно)", false)
+                        .strEnum("status", "Фильтр по точному статусу запуска",
+                                List.of("QUEUED", "PREPARING", "RUNNING", "STOPPING", "FINISHED", "STOPPED", "FAILED", "CANCELLED"), false)
+                        .str("group", "Группа фильтра (active, finished, failed, baseline)", false)
+                        .str("query", "Поиск по названию скрипта, профиля или ID", false)
+                        .integer("page", "Номер страницы с 0 (по умолчанию 0)", false)
+                        .integer("size", "Размер страницы 1..100 (по умолчанию 20)", false)
+                        .build(),
+                Map.of("size", 10),
+                (args, ctx) -> {
+                    Long scriptId = optLong(args, "scriptId");
+                    String stRaw = optStr(args, "status");
+                    RunStatus st = stRaw != null ? RunStatus.valueOf(stRaw.toUpperCase(Locale.ROOT)) : null;
+                    String group = optStr(args, "group");
+                    String q = optStr(args, "query");
+                    int page = optInt(args, "page", 0, 0, 10_000);
+                    int size = optInt(args, "size", 20, 1, 100);
+                    Page<Run> p = runs.searchFiltered(scriptId, st, group, q, page, size);
+                    List<Map<String, Object>> active = runs.activeAndQueuedRuns().stream()
+                            .filter(r -> scriptId == null || scriptId.equals(r.getScriptId()))
+                            .sorted(Comparator.comparing(Run::getId).reversed())
+                            .map(r -> DashboardApiController.toRunViewDto(runViews.view(r.getId())))
+                            .toList();
+                    Map<String, Object> out = new LinkedHashMap<>();
+                    out.put("activeRuns", active);
+                    out.put("items", p.getContent().stream().map(DashboardApiController::toRunSummaryDto).toList());
+                    out.put("counts", runs.groupCounts(scriptId));
+                    out.put("page", p.getNumber());
+                    out.put("size", p.getSize());
+                    out.put("totalElements", p.getTotalElements());
+                    out.put("totalPages", p.getTotalPages());
+                    return out;
+                }
+        ));
+
+        list.add(new ToolSpec(
+                "k6lab_get_run",
+                CAT_ANALYTICS,
+                "Детали запуска и снимок параметров",
+                "Возвращает полную карточку запуска: статус, тайминги, ступени, переменные окружения, операции, правила кастомных проверок SLA/автостопа, статистику генераторов, ссылку в Grafana и ID эталона (baselineRunId).",
+                Role.VIEWER, true, false, true,
+                schema()
+                        .integer("runId", "ID запуска", true)
+                        .bool("includeK6Config", "Включить ли полный сгенерированный JSON-конфиг k6 (по умолчанию false)", false)
+                        .build(),
+                Map.of("runId", 1),
+                (args, ctx) -> {
+                    long id = reqLong(args, "runId");
+                    boolean incCfg = optBool(args, "includeK6Config", false);
+                    RunViewService.RunView rv = runViews.view(id);
+                    Run r = rv.run();
+                    Map<String, Object> runDto = DashboardApiController.toRunViewDto(rv);
+                    runDto.put("initSec", r.getInitSec());
+                    runDto.put("k6Flags", r.getRequest() != null ? r.getRequest().get("k6Flags") : null);
+                    runDto.put("baselineRunId", runs.findBaselineRunId(r));
+                    runDto.put("isExternallyControlled", rv.canControl());
+
+                    Map<String, Object> out = new LinkedHashMap<>();
+                    out.put("run", runDto);
+                    out.put("conclusion", r.getConclusion());
+                    out.put("conclusionComment", r.getConclusionComment());
+                    out.put("reportConfig", ReportConfig.fromRun(r).toMap());
+                    out.put("steps", rv.steps());
+                    out.put("snapshot", rv.snapshot());
+                    out.put("envRows", ReportFormat.envRows(rv.snapshot().env(), r.getK6Config()));
+                    out.put("customChecksConfig", results.getEffectiveCustomChecks(r, rv.snapshot()).stream().map(cc -> {
+                        Map<String, Object> cm = new LinkedHashMap<>();
+                        cm.put("name", cc.name());
+                        cm.put("promql", cc.promql());
+                        cm.put("thresholdText", cc.observationOnly() ? "—" : cc.formatThreshold());
+                        cm.put("stepSla", cc.stepSla());
+                        cm.put("autoStop", cc.autoStop());
+                        cm.put("agg", cc.normalizedAgg());
+                        cm.put("aggTitle", cc.aggTitle());
+                        cm.put("sourceId", cc.sourceId());
+                        return cm;
+                    }).toList());
+                    out.put("generators", rv.generators().stream().map(gv -> {
+                        Map<String, Object> gm = new LinkedHashMap<>();
+                        gm.put("generatorId", gv.rg().getGeneratorId());
+                        gm.put("generatorName", gv.rg().getGeneratorName());
+                        gm.put("status", gv.rg().getStatus().name());
+                        gm.put("exitCode", gv.rg().getExitCode());
+                        gm.put("segment", gv.rg().segment());
+                        gm.put("cpu", gv.cpu());
+                        gm.put("memPct", gv.memPct());
+                        gm.put("cpuHot", gv.cpuHot());
+                        gm.put("offline", gv.offline());
+                        gm.put("vus", gv.live() != null ? gv.live().vus() : gv.rg().getLastVus());
+                        gm.put("iterations", gv.live() != null ? gv.live().iterations() : gv.rg().getLastIterations());
+                        gm.put("dropped", gv.live() != null ? gv.live().dropped() : gv.rg().getLastDropped());
+                        return gm;
+                    }).toList());
+                    if (incCfg) {
+                        out.put("k6Config", r.getK6Config());
+                    }
+                    return out;
+                }
+        ));
+
+        list.add(new ToolSpec(
+                "k6lab_get_run_results",
+                CAT_ANALYTICS,
+                "Итоги ступеней и SLA запуска",
+                "Возвращает рассчитанные метрики по всем ступеням (фактический и плановый RPS, p50/p90/p95/p99, % ошибок, dropped, кастомные проверки Prometheus, причины нарушения SLA и подтверждённый максимум). Поддерживает сдвиг начала и конца окна расчёта (fromOffsetSec / toOffsetSec) без изменения исходного результата в БД.",
+                Role.VIEWER, true, false, true,
+                schema()
+                        .integer("runId", "ID запуска", true)
+                        .integer("fromOffsetSec", "Сдвиг начала окна в секундах (+обрезать старт, -добавить фон до старта; по умолчанию из настроек запуска)", false)
+                        .integer("toOffsetSec", "Сдвиг конца окна в секундах (-обрезать хвост, +добавить остывание после финиша; по умолчанию из настроек запуска)", false)
+                        .bool("refresh", "Принудительно пересчитать метрики из Prometheus (по умолчанию false)", false)
+                        .build(),
+                Map.of("runId", 1),
+                (args, ctx) -> {
+                    long id = reqLong(args, "runId");
+                    Long fromOff = optLong(args, "fromOffsetSec");
+                    Long toOff = optLong(args, "toOffsetSec");
+                    boolean refresh = optBool(args, "refresh", false);
+
+                    Run run = runs.get(id);
+                    boolean terminal = run.getStatus().isTerminal();
+                    boolean livePreview = !terminal && (run.getStatus() == RunStatus.RUNNING || run.getStatus() == RunStatus.STOPPING);
+                    var win = reports.resolveWindow(run, fromOff, toOff);
+
+                    ResultData data;
+                    if (win.shifted() && win.start() != null) {
+                        data = results.getForWindow(id, win.start(), win.end(), refresh);
+                    } else if (terminal) {
+                        data = refresh ? results.compute(id) : results.getOrCompute(id);
+                    } else if (livePreview) {
+                        data = results.preview(id, refresh);
+                    } else {
+                        data = results.load(id).orElse(null);
+                    }
+
+                    RunSnapshot snap = runs.snapshot(run);
+                    Map<String, Object> maxMeta = null;
+                    if (data != null && data.maxCapacity() != null) {
+                        var mc = data.maxCapacity();
+                        Map<String, Object> mm = new LinkedHashMap<>();
+                        mm.put("headline", mc.headline());
+                        mm.put("detail", mc.detail());
+                        mm.put("allPassed", mc.allPassed());
+                        mm.put("confirmedStepNo", mc.confirmedStep() != null ? mc.confirmedStep().stepNo() : null);
+                        mm.put("firstFailedStepNo", mc.firstFailedStep() != null ? mc.firstFailedStep().stepNo() : null);
+                        maxMeta = mm;
+                    }
+
+                    Map<String, Object> winDto = new LinkedHashMap<>();
+                    winDto.put("baseStart", win.baseStart());
+                    winDto.put("baseEnd", win.baseEnd());
+                    winDto.put("start", win.start());
+                    winDto.put("end", win.end());
+                    winDto.put("startOffsetSec", win.startOffsetSec());
+                    winDto.put("endOffsetSec", win.endOffsetSec());
+                    winDto.put("shifted", win.shifted());
+                    winDto.put("durationSec", win.durationSec());
+                    winDto.put("durationLabel", win.durationLabel());
+                    winDto.put("shiftLabel", win.shiftLabel());
+
+                    Map<String, Object> out = new LinkedHashMap<>();
+                    out.put("runId", id);
+                    out.put("status", run.getStatus().name());
+                    out.put("terminal", terminal);
+                    out.put("livePreview", livePreview);
+                    out.put("warmupSec", ReportService.warmupSec(snap));
+                    out.put("reportWindow", winDto);
+                    out.put("conclusion", run.getConclusion());
+                    out.put("conclusionComment", run.getConclusionComment());
+                    out.put("maxSummary", maxMeta);
+                    out.put("data", data);
+                    if (run.getScriptId() != null) {
+                        out.put("customReportCharts", chartTemplates.list(run.getScriptId()).stream().map(t -> Map.of(
+                                "id", t.id(),
+                                "name", t.name(),
+                                "unit", t.unit() != null ? t.unit() : "",
+                                "enabled", t.enabled(),
+                                "queries", t.queries()
+                        )).toList());
+                    }
+                    return out;
+                }
+        ));
+
+        list.add(new ToolSpec(
+                "k6lab_get_run_report_markdown",
+                CAT_ANALYTICS,
+                "Готовый Markdown-отчёт запуска",
+                "Формирует полный текстовый отчёт по запуску в формате Markdown (сводка, конфигурация, переменные, таблицы по ступеням, SLA, кастомные метрики, генераторы) — готов для анализа или публикации в Confluence / Jira.",
+                Role.VIEWER, true, false, true,
+                schema()
+                        .integer("runId", "ID запуска", true)
+                        .integer("fromOffsetSec", "Опциональный сдвиг начала окна отчёта в секундах", false)
+                        .integer("toOffsetSec", "Опциональный сдвиг конца окна отчёта в секундах", false)
+                        .build(),
+                Map.of("runId", 1),
+                (args, ctx) -> {
+                    long id = reqLong(args, "runId");
+                    Long fromOff = optLong(args, "fromOffsetSec");
+                    Long toOff = optLong(args, "toOffsetSec");
+                    return reports.renderMarkdown(id, null, fromOff, toOff);
+                }
+        ));
+
+        list.add(new ToolSpec(
+                "k6lab_get_run_logs",
+                CAT_ANALYTICS,
+                "Логи генераторов по запуску",
+                "Читает хвост логов k6 с генераторов по указанному запуску с возможностью фильтрации по уровню (ERROR, WARN, INFO) и конкретному генератору.",
+                Role.VIEWER, true, false, true,
+                schema()
+                        .integer("runId", "ID запуска", true)
+                        .integer("limit", "Максимум строк 50..2000 (по умолчанию 300)", false)
+                        .integer("generatorId", "Фильтр по ID генератора (необязательно)", false)
+                        .integer("afterId", "Вернуть только записи с id > afterId (необязательно)", false)
+                        .strEnum("level", "Фильтр по уровню сообщений", List.of("ERROR", "WARN", "INFO", "DEBUG"), false)
+                        .build(),
+                Map.of("runId", 1, "limit", 200),
+                (args, ctx) -> {
+                    long id = reqLong(args, "runId");
+                    int limit = optInt(args, "limit", 300, 50, 2000);
+                    Long genId = optLong(args, "generatorId");
+                    Long afterId = optLong(args, "afterId");
+                    String lvl = optStr(args, "level");
+                    List<RunLogService.Row> rows = runLogs.tail(id, limit, genId, afterId);
+                    var filtered = rows.stream()
+                            .filter(r -> lvl == null || lvl.equalsIgnoreCase(r.level()))
+                            .map(r -> {
+                                Map<String, Object> lm = new LinkedHashMap<>();
+                                lm.put("id", r.id());
+                                lm.put("ts", r.ts());
+                                lm.put("generatorId", r.generatorId() != null ? r.generatorId() : 0L);
+                                lm.put("level", r.level() != null ? r.level() : "INFO");
+                                lm.put("line", r.line() != null ? r.line() : "");
+                                return lm;
+                            })
+                            .toList();
+                    return Map.of("runId", id, "count", filtered.size(), "lines", filtered);
+                }
+        ));
+
+        list.add(new ToolSpec(
+                "k6lab_compare_runs",
+                CAT_ANALYTICS,
+                "Сравнение запусков и сравнение с эталоном",
+                "Сравнивает показатели двух и более запусков (RPS, p50/p95/p99, ошибки, ступени). Если передан только один runId, автоматически находит закреплённый эталон (Baseline) этого скрипта и сравнивает с ним.",
+                Role.VIEWER, true, false, true,
+                schema()
+                        .array("runIds", "Список ID запусков для сравнения (если указан 1 ID, эталон подбирается автоматически)",
+                                Map.of("type", "integer"), true)
+                        .build(),
+                Map.of("runIds", List.of(1)),
+                (args, ctx) -> {
+                    List<Long> ids = new ArrayList<>(optLongList(args, "runIds"));
+                    if (ids.isEmpty()) {
+                        throw new IllegalArgumentException("Передайте хотя бы один ID запуска в runIds");
+                    }
+                    if (ids.size() == 1) {
+                        Run target = runs.get(ids.get(0));
+                        Long baseId = runs.findBaselineRunId(target);
+                        if (baseId != null && !baseId.equals(target.getId())) {
+                            ids = List.of(baseId, target.getId());
+                        }
+                    }
+                    return Map.of("comparedRunIds", ids, "runs", comparison.compare(ids));
+                }
+        ));
+
+        list.add(new ToolSpec(
+                "k6lab_get_script_trends",
+                CAT_ANALYTICS,
+                "Исторический тренд показателей скрипта",
+                "Возвращает динамику результатов прошлых запусков скрипта (по всем запускам или конкретному профилю нагрузки): интенсивность, задержки, ошибки и подтверждённые ступени.",
+                Role.VIEWER, true, false, true,
+                schema()
+                        .integer("scriptId", "ID скрипта", true)
+                        .str("profileName", "Фильтр по названию профиля нагрузки (необязательно)", false)
+                        .integer("limit", "Количество последних запусков 2..100 (по умолчанию 30)", false)
+                        .build(),
+                Map.of("scriptId", 1, "limit", 20),
+                (args, ctx) -> {
+                    long scriptId = reqLong(args, "scriptId");
+                    scripts.get(scriptId);
+                    String profileName = optStr(args, "profileName");
+                    int limit = optInt(args, "limit", 30, 2, 100);
+                    return comparison.trends(scriptId, profileName, limit);
+                }
+        ));
+
+        list.add(new ToolSpec(
+                "k6lab_query_prometheus",
+                CAT_ANALYTICS,
+                "Запрос PromQL к Prometheus / VictoriaMetrics",
+                "Выполняет мгновенный (instant) или интервальный (range) PromQL-запрос к основному или дополнительному источнику Prometheus (sourceId). Поддерживает автоподстановку переменных скрипта ($VAR), $RUN_ID и {step_range}, а также автоматическую привязку интервала к времени запуска runId.",
+                Role.VIEWER, true, false, true,
+                schema()
+                        .str("promql", "Выражение PromQL (поддерживаются $RUN_ID, {step_range} и переменные графиков скрипта)", true)
+                        .integer("sourceId", "ID источника Prometheus (не задан или 0 — основной источник стенда)", false)
+                        .integer("runId", "ID запуска для подстановки $RUN_ID и (при mode='range' без startIso/endIso) интервала времени этого запуска", false)
+                        .integer("scriptId", "ID скрипта для подстановки его переменных графиков (если runId не указан)", false)
+                        .strEnum("mode", "Режим запроса: instant (на один момент времени) или range (временной ряд)", List.of("instant", "range"), false)
+                        .str("atIso", "Момент времени ISO-8601 для instant-запроса (по умолчанию конец runId или текущее время)", false)
+                        .str("startIso", "Начало интервала ISO-8601 для range-запроса", false)
+                        .str("endIso", "Конец интервала ISO-8601 для range-запроса", false)
+                        .integer("stepSec", "Шаг дискретизации в секундах для range-запроса (по умолчанию авто 15..60 с)", false)
+                        .integer("rangeSec", "Длительность окна в секундах для подстановки макроса {step_range} (по умолчанию 60)", false)
+                        .objectMap("vars", "Дополнительные переменные для подстановки в запрос", "string", false)
+                        .build(),
+                Map.of("promql", "up", "mode", "instant"),
+                this::queryPrometheusTool
+        ));
+
+        list.add(new ToolSpec(
+                "k6lab_list_prometheus_metrics",
+                CAT_ANALYTICS,
+                "Список источников, метрик и меток Prometheus",
+                "Возвращает список доступных источников Prometheus (основной + дополнительные), имена метрик с поиском по подстроке и список меток выбранной метрики.",
+                Role.VIEWER, true, false, true,
+                schema()
+                        .integer("sourceId", "ID источника Prometheus (0 или пусто — основной)", false)
+                        .str("search", "Подстрока для фильтрации имён метрик (например 'k6_' или 'node_cpu')", false)
+                        .str("metric", "Имя метрики, для которой нужно вернуть список меток (labels)", false)
+                        .integer("limit", "Максимум возвращаемых имён метрик 10..2000 (по умолчанию 200)", false)
+                        .build(),
+                Map.of("search", "k6_", "limit", 100),
+                (args, ctx) -> {
+                    Long sourceId = optLong(args, "sourceId");
+                    String search = optStr(args, "search");
+                    String metric = optStr(args, "metric");
+                    int limit = optInt(args, "limit", 200, 10, 2000);
+
+                    Map<String, Object> out = new LinkedHashMap<>();
+                    out.put("sources", promSources.options());
+                    var p = promSources.resolve(sourceId);
+                    out.put("selectedSource", promSources.name(sourceId));
+                    out.put("queryable", p.queryable());
+                    if (!p.queryable()) {
+                        out.put("metrics", List.of());
+                        out.put("error", "Источник Prometheus не настроен для чтения запросов");
+                        return out;
+                    }
+                    String needle = search != null ? search.toLowerCase(Locale.ROOT) : null;
+                    List<String> allNames = prom.metricNames(p);
+                    List<String> matched = allNames.stream()
+                            .filter(n -> needle == null || n.toLowerCase(Locale.ROOT).contains(needle))
+                            .sorted()
+                            .limit(limit)
+                            .toList();
+                    out.put("totalMetricsInSource", allNames.size());
+                    out.put("metrics", matched);
+                    if (metric != null) {
+                        out.put("metricLabels", prom.labelNames(p, metric).stream().sorted().toList());
+                    }
+                    return out;
+                }
+        ));
+
+        list.add(new ToolSpec(
+                "k6lab_save_run_conclusion",
+                CAT_ANALYTICS,
+                "Сохранить вывод инженера, эталон и окно отчёта",
+                "Записывает в карточку завершённого запуска итоговую оценку (вердикт), аналитический комментарий инженера, пользовательский заголовок отчёта, сдвиг начала/конца окна отчёта (startOffsetSec / endOffsetSec) и опционально закрепляет запуск как эталон (Baseline).",
+                Role.USER, false, false, true,
+                schema()
+                        .integer("runId", "ID запуска", true)
+                        .strEnum("conclusion", "Итоговый вердикт по прогону",
+                                List.of("Нагрузка выдерживается", "Есть нарушения SLA", "Деградация", "Результат недостоверен"), false)
+                        .str("comment", "Подробный аналитический вывод инженера для отчёта (HTML/PDF/Word/Markdown)", false)
+                        .str("customTitle", "Пользовательский заголовок отчёта (необязательно)", false)
+                        .integer("startOffsetSec", "Сдвиг начала окна отчёта в секундах (±86400, 0 — от старта теста)", false)
+                        .integer("endOffsetSec", "Сдвиг конца окна отчёта в секундах (±86400, 0 — до финиша теста)", false)
+                        .bool("baseline", "Закрепить (true) или снять (false) отметку эталонного прогона (Baseline)", false)
+                        .build(),
+                Map.of("runId", 1, "conclusion", "Нагрузка выдерживается"),
+                (args, ctx) -> {
+                    long id = reqLong(args, "runId");
+                    Run current = runs.get(id);
+                    String conc = args.has("conclusion") ? optStr(args, "conclusion") : current.getConclusion();
+                    String comm = args.has("comment") ? (args.get("comment").isNull() ? "" : args.get("comment").asText("")) : current.getConclusionComment();
+
+                    Map<String, Object> cfgMap = new LinkedHashMap<>(ReportConfig.fromRun(current).toMap());
+                    if (args.has("customTitle")) {
+                        cfgMap.put("customTitle", optStr(args, "customTitle") != null ? optStr(args, "customTitle") : "");
+                    }
+                    if (args.has("startOffsetSec") && !args.get("startOffsetSec").isNull()) {
+                        cfgMap.put("startOffsetSec", optLong(args, "startOffsetSec"));
+                    }
+                    if (args.has("endOffsetSec") && !args.get("endOffsetSec").isNull()) {
+                        cfgMap.put("endOffsetSec", optLong(args, "endOffsetSec"));
+                    }
+                    runs.setReportDetails(id, conc, comm, cfgMap);
+
+                    Boolean base = optBool(args, "baseline");
+                    if (base != null) {
+                        runs.setBaseline(id, base);
+                    }
+                    audit.record("mcp.run.conclusion", "run", id, Map.of(
+                            "conclusion", conc != null ? conc : "",
+                            "baseline", base != null ? base : current.isBaseline()
+                    ));
+                    Run updated = runs.get(id);
+                    return Map.of(
+                            "ok", true,
+                            "runId", id,
+                            "conclusion", updated.getConclusion() != null ? updated.getConclusion() : "",
+                            "baseline", updated.isBaseline(),
+                            "reportConfig", ReportConfig.fromRun(updated).toMap()
+                    );
+                }
+        ));
+
+        // -------------------- 2. УПРАВЛЕНИЕ ЗАПУСКАМИ И РАСПИСАНИЕМ --------------------
+
+        list.add(new ToolSpec(
+                "k6lab_start_run",
+                CAT_RUNS,
+                "Запустить нагрузочный прогон",
+                "Немедленно запускает нагрузочный тест по скрипту (с базовой нагрузкой или выбранным профилем profileId) на указанном количестве свободных генераторов или конкретном списке generatorIds.",
+                Role.USER, false, false, false,
+                schema()
+                        .integer("scriptId", "ID скрипта", true)
+                        .integer("profileId", "ID профиля нагрузки (не задан — используется базовая нагрузка скрипта)", false)
+                        .integer("generatorCount", "Количество свободных генераторов (по умолчанию из настроек профиля/скрипта)", false)
+                        .array("generatorIds", "Явный список ID генераторов (необязательно)", Map.of("type", "integer"), false)
+                        .strEnum("httpDebug", "Отладка HTTP-запросов: headers или full", List.of("none", "headers", "full"), false)
+                        .array("flags", "Дополнительные флаги k6 (например INSECURE_SKIP_TLS_VERIFY, NO_CONNECTION_REUSE)",
+                                Map.of("type", "string"), false)
+                        .build(),
+                Map.of("scriptId", 1),
+                (args, ctx) -> {
+                    long scriptId = reqLong(args, "scriptId");
+                    Long profileId = optLong(args, "profileId");
+                    Integer count = optInt(args, "generatorCount");
+                    List<Long> genIds = optLongList(args, "generatorIds");
+                    String httpDebug = optStr(args, "httpDebug");
+                    List<String> flagIds = new ArrayList<>(optStrList(args, "flags"));
+                    if ("headers".equalsIgnoreCase(httpDebug)) {
+                        flagIds.add(K6Flag.HTTP_DEBUG.name());
+                    } else if ("full".equalsIgnoreCase(httpDebug)) {
+                        flagIds.add(K6Flag.HTTP_DEBUG_FULL.name());
+                    }
+                    List<K6Flag> flags = K6Flag.parse(flagIds);
+
+                    List<Long> chosen;
+                    if (!genIds.isEmpty()) {
+                        chosen = genIds.stream().distinct().sorted().toList();
+                    } else {
+                        int n = count != null ? count : (profileId != null && load.profileGeneratorCount(scriptId, profileId) != null
+                                ? load.profileGeneratorCount(scriptId, profileId)
+                                : scripts.get(scriptId).getGeneratorCount());
+                        if (n < 1) {
+                            throw new IllegalArgumentException("Число генераторов должно быть не меньше 1");
+                        }
+                        List<Long> free = generatorRepo.findAll().stream()
+                                .filter(Generator::isAvailableForRuns)
+                                .sorted(Comparator.comparing(Generator::getName))
+                                .map(Generator::getId)
+                                .toList();
+                        if (free.size() < n) {
+                            throw new IllegalArgumentException("Свободных генераторов: " + free.size() + ", а требуется: " + n);
+                        }
+                        chosen = free.subList(0, n);
+                    }
+
+                    List<RunService.GeneratorSel> sel = chosen.stream()
+                            .map(gid -> new RunService.GeneratorSel(gid, 1))
+                            .toList();
+                    RunService.Overrides ov = null;
+                    if (profileId != null) {
+                        String pName = load.fromProfile(scriptId, profileId).profileName();
+                        ov = new RunService.Overrides(null, Map.of(), null, null, profileId, pName);
+                    }
+                    Run run = runs.create(new RunService.CreateRequest(scriptId, sel, Run.FailurePolicy.CONTINUE, 120, flags, ov));
+                    audit.record("mcp.run.start", "run", run.getId(), Map.of("scriptId", scriptId, "generators", chosen));
+                    return Map.of(
+                            "ok", true,
+                            "runId", run.getId(),
+                            "status", run.getStatus().name(),
+                            "scriptId", scriptId,
+                            "profileId", profileId != null ? profileId : 0L,
+                            "generatorIds", chosen
+                    );
+                }
+        ));
+
+        list.add(new ToolSpec(
+                "k6lab_stop_run",
+                CAT_RUNS,
+                "Остановить или прервать запуск",
+                "Останавливает выполняющийся прогон: режим 'graceful' (по умолчанию) мягко завершает текущие итерации k6, режим 'abort' принудительно убивает процессы k6 на генераторах.",
+                Role.USER, false, true, true,
+                schema()
+                        .integer("runId", "ID выполняющегося запуска", true)
+                        .strEnum("mode", "Режим остановки: graceful (мягкая) или abort (принудительная)",
+                                List.of("graceful", "abort"), false)
+                        .str("reason", "Причина остановки для отображения в карточке запуска", false)
+                        .build(),
+                Map.of("runId", 1, "mode", "graceful"),
+                (args, ctx) -> {
+                    long runId = reqLong(args, "runId");
+                    String mode = optStr(args, "mode");
+                    String reason = optStr(args, "reason");
+                    if ("abort".equalsIgnoreCase(mode)) {
+                        orchestrator.abort(runId);
+                        audit.record("mcp.run.abort", "run", runId, Map.of());
+                        return Map.of("ok", true, "runId", runId, "mode", "abort");
+                    }
+                    String msg = reason != null ? reason : "остановлено через MCP (" + ctx.username() + ")";
+                    orchestrator.stop(runId, msg);
+                    audit.record("mcp.run.stop", "run", runId, Map.of("reason", msg));
+                    return Map.of("ok", true, "runId", runId, "mode", "graceful", "reason", msg);
+                }
+        ));
+
+        list.add(new ToolSpec(
+                "k6lab_control_run_vus",
+                CAT_RUNS,
+                "Управление VU на лету (externally-controlled)",
+                "Позволяет ставить нагрузку на паузу (pause), возобновлять (resume) или менять целевое число виртуальных пользователей (scale) на лету для запусков с исполнителем externally-controlled.",
+                Role.USER, false, false, true,
+                schema()
+                        .integer("runId", "ID активного запуска", true)
+                        .strEnum("action", "Действие: pause, resume или scale", List.of("pause", "resume", "scale"), true)
+                        .integer("vus", "Целевое число VU (обязательно для action='scale')", false)
+                        .build(),
+                Map.of("runId", 1, "action", "scale", "vus", 50),
+                (args, ctx) -> {
+                    long runId = reqLong(args, "runId");
+                    String action = reqStr(args, "action").toLowerCase(Locale.ROOT);
+                    Integer vus = optInt(args, "vus");
+                    orchestrator.control(runId, action, vus);
+                    audit.record("mcp.run.control", "run", runId, Map.of("action", action, "vus", vus != null ? vus : -1));
+                    return Map.of("ok", true, "runId", runId, "action", action, "vus", vus != null ? vus : 0);
+                }
+        ));
+
+        list.add(new ToolSpec(
+                "k6lab_list_schedule",
+                CAT_RUNS,
+                "Очередь и расписание запусков",
+                "Возвращает состояние планировщика (активен / на паузе), ожидающие и недавние записи очереди расписания, активные прогоны и настроенные автопроверки (guards).",
+                Role.VIEWER, true, false, true,
+                schema()
+                        .bool("pendingOnly", "Вернуть только ожидающие старта записи очереди (по умолчанию false)", false)
+                        .build(),
+                Map.of("pendingOnly", false),
+                (args, ctx) -> {
+                    boolean pendingOnly = optBool(args, "pendingOnly", false);
+                    Map<Long, String> genNames = new HashMap<>();
+                    generatorRepo.findAll().forEach(g -> genNames.put(g.getId(), g.getName()));
+
+                    List<Map<String, Object>> items = schedule.recent().stream()
+                            .filter(it -> !pendingOnly || it.pending())
+                            .map(it -> scheduleItemDto(it, genNames))
+                            .toList();
+
+                    Map<String, Object> out = new LinkedHashMap<>();
+                    out.put("paused", schedule.paused());
+                    out.put("pauseReason", schedule.pauseReason());
+                    out.put("activeRuns", runs.activeRuns().stream().map(DashboardApiController::toRunSummaryDto).toList());
+                    out.put("items", items);
+                    out.put("guardsCount", guards.list().size());
+                    return out;
+                }
+        ));
+
+        list.add(new ToolSpec(
+                "k6lab_schedule_run",
+                CAT_RUNS,
+                "Поставить запуск в очередь или расписание",
+                "Добавляет тест в очередь расписания (queuePosition='front' — сразу после текущего теста, 'back' — в конец очереди), планирует на точное время ISO-8601 (runAt) или повторно ставит в очередь прошлый запуск (requeueRunId).",
+                Role.USER, false, false, false,
+                schema()
+                        .integer("scriptId", "ID скрипта (обязателен, если не задан requeueRunId)", false)
+                        .integer("requeueRunId", "ID существующего запуска для повторной постановки в очередь с его параметрами", false)
+                        .integer("profileId", "ID профиля нагрузки (пусто — базовая нагрузка скрипта)", false)
+                        .strEnum("queuePosition", "Позиция в живой очереди: front или back (если не задано runAt)", List.of("front", "back"), false)
+                        .str("runAt", "Точное время запуска в формате ISO-8601 UTC (например '2026-12-15T01:00:00Z')", false)
+                        .integer("generatorCount", "Число генераторов (необязательно)", false)
+                        .array("generatorIds", "Конкретные ID генераторов (необязательно)", Map.of("type", "integer"), false)
+                        .bool("shiftForward", "Разрешить автоматический сдвиг вперёд при задержке предыдущего теста", false)
+                        .objectMap("env", "Переопределения переменных окружения KEY -> VALUE", "string", false)
+                        .objectMap("intensityPct", "Масштаб интенсивности по операциям (%) OP_NAME -> PCT", "number", false)
+                        .build(),
+                Map.of("scriptId", 1, "queuePosition", "back"),
+                (args, ctx) -> {
+                    Long requeueId = optLong(args, "requeueRunId");
+                    String qPosRaw = optStr(args, "queuePosition");
+                    if (requeueId != null) {
+                        var pos = "front".equalsIgnoreCase(qPosRaw)
+                                ? ScheduledRunService.QueuePosition.FRONT
+                                : ScheduledRunService.QueuePosition.BACK;
+                        var enq = schedule.requeueRun(requeueId, pos, ctx.username());
+                        return Map.of(
+                                "ok", true,
+                                "scheduleId", enq.scheduleId(),
+                                "runAt", enq.runAt(),
+                                "shiftedCount", enq.shiftedCount(),
+                                "title", enq.title()
+                        );
+                    }
+                    long scriptId = reqLong(args, "scriptId");
+                    Long profileId = optLong(args, "profileId");
+                    Integer count = optInt(args, "generatorCount");
+                    List<Long> gids = optLongList(args, "generatorIds");
+                    Map<String, String> env = optStrMap(args, "env");
+                    Map<String, Double> pct = optDoubleMap(args, "intensityPct");
+                    String runAtStr = optStr(args, "runAt");
+
+                    if (runAtStr == null && qPosRaw == null) {
+                        qPosRaw = "back";
+                    }
+                    if (qPosRaw != null && runAtStr == null) {
+                        var pos = "front".equalsIgnoreCase(qPosRaw)
+                                ? ScheduledRunService.QueuePosition.FRONT
+                                : ScheduledRunService.QueuePosition.BACK;
+                        var enq = schedule.enqueueParams(scriptId, profileId, gids, count, env, pct, pos, ctx.username());
+                        return Map.of(
+                                "ok", true,
+                                "scheduleId", enq.scheduleId(),
+                                "runAt", enq.runAt(),
+                                "shiftedCount", enq.shiftedCount()
+                        );
+                    }
+                    Instant runAt = Instant.parse(runAtStr);
+                    boolean shift = optBool(args, "shiftForward", true);
+                    long sid = schedule.schedule(scriptId, runAt, gids, count, env, pct, profileId, ctx.username(), shift);
+                    return Map.of("ok", true, "scheduleId", sid, "runAt", runAt);
+                }
+        ));
+
+        list.add(new ToolSpec(
+                "k6lab_cancel_scheduled_run",
+                CAT_RUNS,
+                "Отменить запланированный запуск",
+                "Отменяет ожидающую запись из очереди/расписания по её scheduleId.",
+                Role.USER, false, true, true,
+                schema()
+                        .integer("scheduleId", "ID записи в расписании", true)
+                        .build(),
+                Map.of("scheduleId", 1),
+                (args, ctx) -> {
+                    long sid = reqLong(args, "scheduleId");
+                    schedule.cancel(sid, ctx.username());
+                    return Map.of("ok", true, "scheduleId", sid);
+                }
+        ));
+
+        // -------------------- 3. КОНСТРУКТОР ТЕСТОВ (СКРИПТЫ, ПЕСОЧНИЦА, ПРОФИЛИ, ГРАФИКИ) --------------------
+
+        list.add(new ToolSpec(
+                "k6lab_list_scripts",
+                CAT_CONSTRUCTOR,
+                "Список скриптов k6",
+                "Возвращает все нагрузочные скрипты стенда с информацией об активной версии, количестве профилей нагрузки, активном и последнем прогоне.",
+                Role.VIEWER, true, false, true,
+                schema().build(),
+                Map.of(),
+                (args, ctx) -> {
+                    List<Script> all = scripts.list();
+                    Map<Long, Integer> profCounts = profileStore.countsByScript();
+                    Map<Long, Run> activeByScript = new HashMap<>();
+                    for (Run r : runs.activeRuns()) {
+                        if (r.getScriptId() != null) activeByScript.putIfAbsent(r.getScriptId(), r);
+                    }
+                    Map<Long, GitRepo> repoMap = new HashMap<>();
+                    for (GitRepo r : gitRepos.list()) repoMap.put(r.getId(), r);
+                    Map<Long, Run> lastByScript = runs.latestByScriptIds(all.stream().map(Script::getId).toList());
+
+                    List<Map<String, Object>> items = new ArrayList<>(all.size());
+                    for (Script s : all) {
+                        Map<String, Object> dto = ScriptApiController.toScriptDto(s, repoMap.get(s.getGitRepoId()));
+                        dto.put("latestVersion", scripts.latest(s.getId())
+                                .map(v -> ScriptApiController.toVersionSummaryDto(v, scripts.hasFiles(v)))
+                                .orElse(null));
+                        dto.put("loadDefined", load.isDefined(s.getId()));
+                        dto.put("profilesCount", profCounts.getOrDefault(s.getId(), 0));
+                        Run act = activeByScript.get(s.getId());
+                        dto.put("activeRun", act != null ? DashboardApiController.toRunSummaryDto(act) : null);
+                        Run last = lastByScript.get(s.getId());
+                        dto.put("lastRun", last != null ? DashboardApiController.toRunSummaryDto(last) : null);
+                        items.add(dto);
+                    }
+                    return Map.of("count", items.size(), "items", items);
+                }
+        ));
+
+        list.add(new ToolSpec(
+                "k6lab_get_script",
+                CAT_CONSTRUCTOR,
+                "Детали и исходный код скрипта k6",
+                "Возвращает карточку скрипта, версии, профили нагрузки, экспортированные операции и текст файлов выбранной (или активной последней) версии.",
+                Role.VIEWER, true, false, true,
+                schema()
+                        .integer("scriptId", "ID скрипта", true)
+                        .integer("versionId", "ID конкретной версии (не задан — последняя активная версия)", false)
+                        .str("filePath", "Путь конкретного файла внутри архива версии для чтения (необязательно)", false)
+                        .bool("includeSource", "Включить ли исходный код текстовых файлов .js/.mjs/.ts/.json (по умолчанию true)", false)
+                        .build(),
+                Map.of("scriptId", 1, "includeSource", true),
+                (args, ctx) -> getScriptTool(args)
+        ));
+
+        list.add(new ToolSpec(
+                "k6lab_save_script",
+                CAT_CONSTRUCTOR,
+                "Создать скрипт или новую версию скрипта k6",
+                "Создаёт новый скрипт (если scriptId не указан) либо загружает новую версию существующего скрипта из переданного набора файлов. Автоматически выполняет k6-инспекцию и извлекает экспортированные функции операций.",
+                Role.USER, false, false, false,
+                schema()
+                        .integer("scriptId", "ID существующего скрипта для добавления новой версии (не указывайте при создании нового скрипта)", false)
+                        .str("name", "Название нового скрипта (обязательно при создании нового скрипта)", false)
+                        .str("description", "Описание скрипта (для нового скрипта)", false)
+                        .str("entrypoint", "Главный файл запуска (например 'main.js' или 'script.js'; по умолчанию первый файл)", false)
+                        .str("comment", "Комментарий к создаваемой версии", false)
+                        .array("files", "Список файлов версии скрипта: [{ path: 'main.js', content: '...' }]",
+                                Map.of(
+                                        "type", "object",
+                                        "properties", Map.of(
+                                                "path", Map.of("type", "string", "description", "Относительный путь файла, например main.js или lib/helper.js"),
+                                                "content", Map.of("type", "string", "description", "Текстовое содержимое файла в UTF-8")
+                                        ),
+                                        "required", List.of("path", "content")
+                                ), true)
+                        .build(),
+                Map.of(
+                        "name", "demo-api-test",
+                        "entrypoint", "main.js",
+                        "files", List.of(Map.of("path", "main.js", "content", "import http from 'k6/http';\nexport function ping() { http.get('http://localhost/'); }\nexport default function () {}\n"))
+                ),
+                this::saveScriptTool
+        ));
+
+        list.add(new ToolSpec(
+                "k6lab_run_sandbox",
+                CAT_CONSTRUCTOR,
+                "Отладить скрипт k6 в песочнице",
+                "Запускает изолированный отладочный прогон k6 прямо на сервере малым числом VU/итераций — либо по переданным файлам (files), либо по существующему scriptId — дожидается завершения и возвращает exitCode и полный лог stdout/stderr.",
+                Role.USER, false, false, false,
+                schema()
+                        .integer("scriptId", "ID существующего скрипта (если files не переданы, файлы берутся из его версии)", false)
+                        .integer("versionId", "ID версии скрипта (по умолчанию последняя)", false)
+                        .array("files", "Файлы для отладки [{ path, content }] (можно передать вместо scriptId или поверх него)",
+                                Map.of(
+                                        "type", "object",
+                                        "properties", Map.of(
+                                                "path", Map.of("type", "string"),
+                                                "content", Map.of("type", "string")
+                                        ),
+                                        "required", List.of("path", "content")
+                                ), false)
+                        .str("entrypoint", "Основной файл запуска (по умолчанию entrypoint версии или первый файл)", false)
+                        .str("exec", "Имя экспортированной функции для вызова (по умолчанию default или первая операция)", false)
+                        .integer("vus", "Число виртуальных пользователей 1..20 (по умолчанию 1)", false)
+                        .integer("iterations", "Общее число итераций 1..200 (по умолчанию 1)", false)
+                        .integer("maxDurationSec", "Ограничение времени выполнения k6 в секундах 5..120 (по умолчанию 20)", false)
+                        .integer("waitSec", "Сколько секунд ждать завершения процесса 2..90 (по умолчанию 30)", false)
+                        .objectMap("env", "Переменные окружения KEY -> VALUE для отладочного прогона", "string", false)
+                        .array("flags", "Флаги k6 (например HTTP_DEBUG, HTTP_DEBUG_FULL, INSECURE_SKIP_TLS_VERIFY)", Map.of("type", "string"), false)
+                        .build(),
+                Map.of("vus", 1, "iterations", 1, "maxDurationSec", 15),
+                this::runSandboxTool
+        ));
+
+        list.add(new ToolSpec(
+                "k6lab_get_load_config",
+                CAT_CONSTRUCTOR,
+                "Прочитать нагрузку, профили, SLA и графики скрипта",
+                "Возвращает настройки базовой нагрузки скрипта или конкретного профиля (profileId): операции, интенсивность, сценарии, прогрев, env, правила автостопа, кастомные PromQL-проверки SLA (с режимом agg), список всех профилей, шаблоны графиков отчёта и итоговый JSON-конфиг k6.",
+                Role.VIEWER, true, false, true,
+                schema()
+                        .integer("scriptId", "ID скрипта", true)
+                        .integer("profileId", "ID профиля нагрузки (пусто — базовая нагрузка скрипта)", false)
+                        .build(),
+                Map.of("scriptId", 1),
+                (args, ctx) -> {
+                    long scriptId = reqLong(args, "scriptId");
+                    Long profileId = optLong(args, "profileId");
+                    Script s = scripts.get(scriptId);
+                    LoadForm f;
+                    String profileName = null;
+                    String folder = null;
+                    if (profileId != null) {
+                        var p = profileStore.find(scriptId, profileId)
+                                .orElseThrow(() -> new IllegalArgumentException("Профиль #" + profileId + " не найден"));
+                        f = LoadJson.fromJson(p.data());
+                        load.filterAndCompleteForActiveVersion(scriptId, f);
+                        profileName = p.name();
+                        folder = p.folder();
+                    } else {
+                        f = load.toForm(scriptId);
+                    }
+                    int gens = Math.max(1, f.getGeneratorCount() != null ? f.getGeneratorCount() : s.getGeneratorCount());
+                    RunPlan plan = profileId != null
+                            ? planner.plan(scriptId, gens, load.fromProfile(scriptId, profileId))
+                            : planner.plan(scriptId, gens);
+
+                    Map<String, Object> out = new LinkedHashMap<>();
+                    out.put("scriptId", scriptId);
+                    out.put("scriptName", s.getName());
+                    out.put("profileId", profileId);
+                    out.put("profileName", profileName);
+                    out.put("folder", folder);
+                    out.put("generatorCount", gens);
+                    out.put("baseWarmupDuration", f.getBaseWarmupDuration());
+                    out.put("env", LoadForm.parseKv(f.getEnvText()));
+                    out.put("operations", f.getOps());
+                    out.put("stopAndSla", f.getStop());
+                    out.put("planOk", plan.ok());
+                    out.put("planErrors", plan.errors());
+                    out.put("stepsCount", plan.steps() != null ? plan.steps().size() : 0);
+                    out.put("k6Config", plan.config());
+                    out.put("profiles", profileStore.list(scriptId).stream().map(p -> Map.of(
+                            "id", p.id(),
+                            "name", p.name(),
+                            "folder", p.folder() != null ? p.folder() : ""
+                    )).toList());
+                    out.put("reportCharts", chartTemplates.list(scriptId));
+                    out.put("chartVariables", chartVariables.map(scriptId));
+                    return out;
+                }
+        ));
+
+        list.add(new ToolSpec(
+                "k6lab_save_load_profile",
+                CAT_CONSTRUCTOR,
+                "Сохранить базовую нагрузку или профиль нагрузки",
+                "Настраивает и сохраняет базовую нагрузку скрипта (если profileName не указан) либо создаёт/обновляет именованный профиль нагрузки (profileName): интенсивность и исполнители по операциям, сценарии/ступени, прогрев, переменные окружения и кастомные PromQL-проверки SLA/автостопа.",
+                Role.USER, false, false, true,
+                schema()
+                        .integer("scriptId", "ID скрипта", true)
+                        .str("profileName", "Название профиля для создания/обновления (оставьте пустым для сохранения базовой нагрузки скрипта)", false)
+                        .str("folder", "Папка профиля нагрузки (необязательно)", false)
+                        .integer("baseFromProfileId", "Взять за основу существующий profileId перед применением изменений (необязательно)", false)
+                        .integer("generatorCount", "Рекомендуемое число генераторов 1..200", false)
+                        .str("warmupDuration", "Длительность прогрева базовой нагрузки (например '2m', '30s' или '' без прогрева)", false)
+                        .objectMap("env", "Переменные окружения KEY -> VALUE (объединяются с текущими или заменяют их)", "string", false)
+                        .bool("replaceEnv", "Если true — полностью заменить переменные env переданной картой (по умолчанию false — объединить)", false)
+                        .array("operations", "Настройки операций: [{ execFn, name, enabled, ratePerSec, executor, slaPercentile, slaThresholdMs, maxErrorPct, expectedDurationSec, scenario }]",
+                                Map.of("type", "object"), false)
+                        .array("customChecks", "Кастомные проверки Prometheus (SLA ступеней / автостоп): [{ name, promql, cmp, threshold, unit, stepSla, autoStop, agg, sourceId }]",
+                                Map.of("type", "object"), false)
+                        .prop("autoStop", Map.of(
+                                "type", "object",
+                                "description", "Настройки автостопа: { rateEnabled, minRatePct, droppedEnabled, maxDroppedPct, errorsEnabled, percentileEnabled, slaMultiplier, consecutive, windowSec, extraStepOnMaxSearch }"
+                        ), false)
+                        .build(),
+                Map.of(
+                        "scriptId", 1,
+                        "profileName", "ST 100%",
+                        "operations", List.of(Map.of("execFn", "ping", "ratePerSec", 50, "slaPercentile", 95, "slaThresholdMs", 300))
+                ),
+                this::saveLoadProfileTool
+        ));
+
+        list.add(new ToolSpec(
+                "k6lab_save_report_chart",
+                CAT_CONSTRUCTOR,
+                "Создать, обновить или удалить график отчёта скрипта",
+                "Управляет кастомными PromQL-графиками отчёта и переменными графиков скрипта ($VAR). Позволяет добавлять мультизапросные графики с выбором источника Prometheus (sourceId), обновлять переменные или удалять график.",
+                Role.USER, false, false, true,
+                schema()
+                        .integer("scriptId", "ID скрипта", true)
+                        .integer("chartId", "ID существующего шаблона графика (для обновления или удаления)", false)
+                        .bool("delete", "Если true — удалить график с указанным chartId", false)
+                        .str("name", "Название графика в отчёте (например 'CPU серверов SUT')", false)
+                        .str("unit", "Единица измерения по оси Y (например '%', 'мс', 'МБ/с')", false)
+                        .bool("enabled", "Включён ли график в отчёт (по умолчанию true)", false)
+                        .array("queries", "Список PromQL-запросов графика: [{ promql: '...', legend: '{{instance}}', sourceId: 0 }]",
+                                Map.of(
+                                        "type", "object",
+                                        "properties", Map.of(
+                                                "promql", Map.of("type", "string"),
+                                                "legend", Map.of("type", "string"),
+                                                "sourceId", Map.of("type", "integer")
+                                        ),
+                                        "required", List.of("promql")
+                                ), false)
+                        .objectMap("chartVariables", "Локальные переменные этого графика KEY -> VALUE", "string", false)
+                        .objectMap("scriptVariables", "Общие переменные графиков всего скрипта KEY -> VALUE (upsert)", "string", false)
+                        .build(),
+                Map.of(
+                        "scriptId", 1,
+                        "name", "CPU SUT",
+                        "unit", "%",
+                        "queries", List.of(Map.of("promql", "100 - avg by (instance) (irate(node_cpu_seconds_total{mode=\"idle\"}[1m])) * 100", "legend", "{{instance}}"))
+                ),
+                this::saveReportChartTool
+        ));
+
+        // -------------------- 4. ИНФРАСТРУКТУРА И АУДИТ --------------------
+
+        list.add(new ToolSpec(
+                "k6lab_list_generators",
+                CAT_INFRA,
+                "Статус генераторов нагрузки",
+                "Возвращает состояние всех генераторов нагрузки стенда: статус агента, доступность для запусков, CPU, RAM, свободный диск, смещение часов (NTP), версии k6-agent и k6.",
+                Role.VIEWER, true, false, true,
+                schema().build(),
+                Map.of(),
+                (args, ctx) -> {
+                    List<GeneratorView> all = generatorViews.all();
+                    boolean isAdmin = ctx.canExecute(Role.ADMIN);
+                    List<Map<String, Object>> items = all.stream().map(v -> {
+                        Map<String, Object> dto = DashboardApiController.toGenDto(v);
+                        if (isAdmin) {
+                            Generator g = v.g();
+                            dto.put("installMode", g.getInstallMode() != null ? g.getInstallMode().name() : "SYSTEM");
+                            dto.put("installDir", g.getInstallDir());
+                            dto.put("osName", g.getOsName());
+                            dto.put("arch", g.getArch());
+                            dto.put("serverUrl", g.getServerUrl());
+                        }
+                        return dto;
+                    }).toList();
+                    long available = all.stream().filter(v -> v.g().isAvailableForRuns()).count();
+                    long busy = all.stream().filter(v -> v.g().isBusy()).count();
+                    return Map.of(
+                            "total", items.size(),
+                            "availableForRuns", available,
+                            "busy", busy,
+                            "items", items
+                    );
+                }
+        ));
+
+        list.add(new ToolSpec(
+                "k6lab_check_prometheus_sources",
+                CAT_INFRA,
+                "Проверка источников Prometheus (ADMIN)",
+                "Проверяет подключение и отзывчивость основного и всех дополнительных источников Prometheus/VictoriaMetrics (пинг, число доступных метрик и задержка в мс без раскрытия секретов).",
+                Role.ADMIN, true, false, true,
+                schema()
+                        .bool("ping", "Выполнить живую сетевую проверку каждого источника (по умолчанию true)", false)
+                        .build(),
+                Map.of("ping", true),
+                (args, ctx) -> {
+                    boolean doPing = optBool(args, "ping", true);
+                    List<Map<String, Object>> outList = new ArrayList<>();
+
+                    // 1) Основной источник
+                    outList.add(checkSinglePromSource(0L, "Основной Prometheus", promSources.resolve(null), doPing));
+                    // 2) Дополнительные источники
+                    for (var src : promSources.list()) {
+                        outList.add(checkSinglePromSource(src.id(), src.name(), promSources.resolve(src.id()), doPing));
+                    }
+                    return Map.of("sources", outList);
+                }
+        ));
+
+        list.add(new ToolSpec(
+                "k6lab_list_audit_logs",
+                CAT_INFRA,
+                "Журнал аудита системы (ADMIN)",
+                "Поиск и просмотр записей системного журнала аудита действий пользователей и MCP-агентов.",
+                Role.ADMIN, true, false, true,
+                schema()
+                        .str("query", "Поисковая строка по пользователю, действию или типу сущности (необязательно)", false)
+                        .integer("page", "Номер страницы с 0 (по умолчанию 0)", false)
+                        .integer("size", "Размер страницы 1..100 (по умолчанию 30)", false)
+                        .build(),
+                Map.of("size", 20),
+                (args, ctx) -> {
+                    String q = optStr(args, "query");
+                    int page = optInt(args, "page", 0, 0, 10_000);
+                    int size = optInt(args, "size", 30, 1, 100);
+                    var pr = PageRequest.of(page, size, Sort.by(Sort.Direction.DESC, "ts", "id"));
+                    Page<AuditLog> p = (q == null) ? auditRepo.findAll(pr) : auditRepo.search(q, pr);
+                    return Map.of(
+                            "items", p.getContent(),
+                            "page", p.getNumber(),
+                            "size", p.getSize(),
+                            "totalElements", p.getTotalElements(),
+                            "totalPages", p.getTotalPages()
+                    );
+                }
+        ));
+
+        return List.copyOf(list);
+    }
+
+    // ==================== Tool Implementations ====================
+
+    private Map<String, Object> overviewTool(JsonNode args, CallContext ctx) {
+        List<GeneratorView> gens = generatorViews.all();
+        long online = gens.stream().filter(v -> v.g().getStatus() == Generator.Status.ONLINE && !v.g().isMaintenance()).count();
+        long available = gens.stream().filter(v -> v.g().isAvailableForRuns()).count();
+        long busy = gens.stream().filter(v -> v.g().isBusy()).count();
+
+        List<Map<String, Object>> activeRuns = runs.activeAndQueuedRuns().stream()
+                .sorted(Comparator.comparing(Run::getId).reversed())
+                .map(r -> DashboardApiController.toRunViewDto(runViews.view(r.getId())))
+                .toList();
+        List<Map<String, Object>> recentRuns = runs.search(null, null, 8).stream()
+                .map(DashboardApiController::toRunSummaryDto)
+                .toList();
+        List<ScheduledRunStore.Item> pendingSched = schedule.recent().stream()
+                .filter(ScheduledRunStore.Item::pending)
+                .limit(10)
+                .toList();
+
+        Map<String, Object> out = new LinkedHashMap<>();
+        out.put("authenticatedAs", Map.of("username", ctx.username(), "role", ctx.role().name()));
+        out.put("generators", Map.of(
+                "total", gens.size(),
+                "online", online,
+                "availableForRuns", available,
+                "busy", busy
+        ));
+        out.put("scriptsCount", scripts.list().size());
+        out.put("activeRuns", activeRuns);
+        out.put("recentRuns", recentRuns);
+        out.put("schedule", Map.of(
+                "paused", schedule.paused(),
+                "pauseReason", schedule.pauseReason() != null ? schedule.pauseReason() : "",
+                "pendingCount", pendingSched.size()
+        ));
+        out.put("prometheus", Map.of(
+                "primaryConfigured", settings.prometheus().configured(),
+                "sources", promSources.options()
+        ));
+        return out;
+    }
+
+    private Map<String, Object> queryPrometheusTool(JsonNode args, CallContext ctx) throws IOException {
+        String rawPromql = reqStr(args, "promql");
+        Long sourceId = optLong(args, "sourceId");
+        Long runId = optLong(args, "runId");
+        Long scriptId = optLong(args, "scriptId");
+        String mode = optStr(args, "mode");
+        if (mode == null) mode = "instant";
+
+        var p = promSources.resolve(sourceId);
+        if (!p.queryable()) {
+            throw new IllegalArgumentException("Источник Prometheus (" + promSources.name(sourceId) + ") не настроен для выполнения PromQL-запросов");
+        }
+
+        Run targetRun = runId != null ? runs.get(runId) : null;
+        Long effScriptId = scriptId != null ? scriptId : (targetRun != null ? targetRun.getScriptId() : null);
+        Map<String, String> mergedVars = new LinkedHashMap<>();
+        if (effScriptId != null) {
+            mergedVars.putAll(chartVariables.map(effScriptId));
+        }
+        mergedVars.putAll(optStrMap(args, "vars"));
+
+        long rangeSec = optInt(args, "rangeSec", 60, 1, 86_400);
+        long effRunId = targetRun != null ? targetRun.getId() : 0L;
+        String expanded = CustomChartService.expandQuery(rawPromql, effRunId, rangeSec, mergedVars);
+
+        if ("range".equalsIgnoreCase(mode)) {
+            Instant start;
+            Instant end;
+            String startIso = optStr(args, "startIso");
+            String endIso = optStr(args, "endIso");
+            if (startIso != null && endIso != null) {
+                start = Instant.parse(startIso);
+                end = Instant.parse(endIso);
+            } else if (targetRun != null && targetRun.getStartedAt() != null) {
+                start = targetRun.getPlannedStartAt() != null ? targetRun.getPlannedStartAt() : targetRun.getStartedAt();
+                end = targetRun.getFinishedAt() != null ? targetRun.getFinishedAt() : Instant.now();
+            } else {
+                end = Instant.now();
+                start = end.minusSeconds(900);
+            }
+            if (!end.isAfter(start)) {
+                end = start.plusSeconds(60);
+            }
+            long spanSec = Math.max(15L, end.getEpochSecond() - start.getEpochSecond());
+            int autoStep = (int) Math.max(5L, Math.min(300L, spanSec / 120L));
+            int stepSec = optInt(args, "stepSec", autoStep, 1, 3600);
+
+            List<PrometheusClient.Point> points = prom.rangePoints(p, expanded, start, end, stepSec);
+            List<Map<String, Object>> ptDtos = points.stream().map(pt -> Map.<String, Object>of(
+                    "ts", Instant.ofEpochMilli((long) (pt.ts() * 1000.0)).toString(),
+                    "value", pt.value()
+            )).toList();
+
+            Map<String, Object> out = new LinkedHashMap<>();
+            out.put("ok", true);
+            out.put("mode", "range");
+            out.put("source", promSources.name(sourceId));
+            out.put("expandedQuery", expanded);
+            out.put("start", start.toString());
+            out.put("end", end.toString());
+            out.put("stepSec", stepSec);
+            out.put("pointsCount", ptDtos.size());
+            out.put("points", ptDtos);
+            return out;
+        }
+
+        String atIso = optStr(args, "atIso");
+        Instant at = atIso != null ? Instant.parse(atIso)
+                : (targetRun != null && targetRun.getFinishedAt() != null ? targetRun.getFinishedAt() : Instant.now());
+
+        List<PrometheusClient.Sample> samples = prom.query(p, expanded, at);
+        List<Map<String, Object>> sampleDtos = samples.stream().limit(100).map(s -> {
+            Map<String, Object> sm = new LinkedHashMap<>();
+            sm.put("labels", s.labels());
+            sm.put("value", Double.isFinite(s.value()) ? s.value() : null);
+            return sm;
+        }).toList();
+
+        Map<String, Object> out = new LinkedHashMap<>();
+        out.put("ok", true);
+        out.put("mode", "instant");
+        out.put("source", promSources.name(sourceId));
+        out.put("expandedQuery", expanded);
+        out.put("evaluatedAt", at.toString());
+        out.put("totalSeries", samples.size());
+        out.put("samples", sampleDtos);
+        return out;
+    }
+
+    private Map<String, Object> getScriptTool(JsonNode args) throws IOException {
+        long scriptId = reqLong(args, "scriptId");
+        Long versionId = optLong(args, "versionId");
+        String filePath = optStr(args, "filePath");
+        boolean includeSource = optBool(args, "includeSource", true);
+
+        Script s = scripts.get(scriptId);
+        GitRepo repo = s.getGitRepoId() != null ? safeRepo(s.getGitRepoId()) : null;
+        List<ScriptVersion> vers = scripts.versionsOf(scriptId);
+        ScriptVersion targetVer = versionId != null
+                ? scripts.version(scriptId, versionId)
+                : (vers.isEmpty() ? null : vers.get(0));
+
+        Map<String, Object> out = new LinkedHashMap<>();
+        out.put("script", ScriptApiController.toScriptDto(s, repo));
+        out.put("loadDefined", load.isDefined(scriptId));
+        out.put("profiles", profileStore.list(scriptId).stream().map(p -> Map.of(
+                "id", p.id(),
+                "name", p.name(),
+                "folder", p.folder() != null ? p.folder() : "",
+                "updatedAt", p.updatedAt() != null ? p.updatedAt().toString() : ""
+        )).toList());
+        out.put("versions", vers.stream().limit(20)
+                .map(v -> ScriptApiController.toVersionSummaryDto(v, scripts.hasFiles(v)))
+                .toList());
+
+        if (targetVer != null) {
+            boolean hasFiles = scripts.hasFiles(targetVer);
+            out.put("version", ScriptApiController.toVersionDto(targetVer, hasFiles));
+            if (hasFiles && (filePath != null || includeSource)) {
+                byte[] zipBytes = scripts.zipBytes(targetVer);
+                Map<String, String> sourceFiles = new LinkedHashMap<>();
+                if (filePath != null) {
+                    byte[] raw = ZipUtil.read(new ByteArrayInputStream(zipBytes), filePath);
+                    if (raw == null) {
+                        throw new IllegalArgumentException("Файл не найден в версии скрипта: " + filePath);
+                    }
+                    sourceFiles.put(filePath, new String(raw, StandardCharsets.UTF_8));
+                } else if (targetVer.getFiles() != null) {
+                    long budget = 128 * 1024L;
+                    for (ScriptVersion.FileEntry fe : targetVer.getFiles()) {
+                        String p = fe.path();
+                        if (p == null) continue;
+                        String low = p.toLowerCase(Locale.ROOT);
+                        boolean textCode = low.endsWith(".js") || low.endsWith(".mjs") || low.endsWith(".ts") || low.endsWith(".json");
+                        if (!textCode || fe.size() > budget) continue;
+                        byte[] raw = ZipUtil.read(new ByteArrayInputStream(zipBytes), p);
+                        if (raw != null) {
+                            budget -= raw.length;
+                            sourceFiles.put(p, new String(raw, StandardCharsets.UTF_8));
+                            if (budget <= 0) break;
+                        }
+                    }
+                }
+                out.put("sourceFiles", sourceFiles);
+            }
+        }
+        return out;
+    }
+
+    private Map<String, Object> saveScriptTool(JsonNode args, CallContext ctx) throws IOException {
+        Long scriptId = optLong(args, "scriptId");
+        String name = optStr(args, "name");
+        String description = optStr(args, "description");
+        String entrypoint = optStr(args, "entrypoint");
+        String comment = optStr(args, "comment");
+
+        JsonNode filesNode = args != null ? args.get("files") : null;
+        if (filesNode == null || !filesNode.isArray() || filesNode.isEmpty()) {
+            throw new IllegalArgumentException("Передайте непустой массив files: [{ path, content }]");
+        }
+        Map<String, byte[]> fileBytes = new LinkedHashMap<>();
+        String firstPath = null;
+        for (JsonNode fn : filesNode) {
+            String rawPath = reqStr(fn, "path");
+            String safe = ZipUtil.safePath(rawPath);
+            if (safe == null) {
+                throw new IllegalArgumentException("Недопустимый путь файла: " + rawPath);
+            }
+            String content = fn.has("content") && !fn.get("content").isNull() ? fn.get("content").asText("") : "";
+            fileBytes.put(safe, content.getBytes(StandardCharsets.UTF_8));
+            if (firstPath == null) firstPath = safe;
+        }
+        String effEntry = entrypoint != null ? ZipUtil.safePath(entrypoint) : firstPath;
+        if (effEntry == null || !fileBytes.containsKey(effEntry)) {
+            throw new IllegalArgumentException("entrypoint должен указывать на один из переданных файлов");
+        }
+
+        byte[] uploadPayload;
+        String uploadFilename;
+        if (fileBytes.size() == 1 && effEntry.indexOf('/') < 0) {
+            uploadFilename = effEntry;
+            uploadPayload = fileBytes.get(effEntry);
+        } else {
+            uploadFilename = "bundle.zip";
+            uploadPayload = SandboxService.zip(fileBytes);
+        }
+
+        ScriptVersion savedVer;
+        if (scriptId == null) {
+            if (name == null) {
+                throw new IllegalArgumentException("Для создания нового скрипта укажите параметр name");
+            }
+            savedVer = scripts.createFromUpload(
+                    name,
+                    description != null ? description : "",
+                    uploadFilename,
+                    new ByteArrayInputStream(uploadPayload),
+                    effEntry,
+                    comment != null ? comment : "Создано через MCP (" + ctx.username() + ")"
+            );
+        } else {
+            savedVer = scripts.addVersionFromUpload(
+                    scriptId,
+                    uploadFilename,
+                    new ByteArrayInputStream(uploadPayload),
+                    effEntry,
+                    comment != null ? comment : "Обновлено через MCP (" + ctx.username() + ")"
+            );
+        }
+
+        Map<String, Object> out = new LinkedHashMap<>();
+        out.put("ok", true);
+        out.put("createdNewScript", scriptId == null);
+        out.put("scriptId", savedVer.getScriptId());
+        out.put("versionId", savedVer.getId());
+        out.put("versionNumber", savedVer.getNumber());
+        out.put("validForModel", savedVer.isValidForModel());
+        out.put("invalidReason", savedVer.getInvalidReason());
+        out.put("operations", savedVer.getOperations() != null ? savedVer.getOperations() : List.of());
+        out.put("warnings", savedVer.getWarnings() != null ? savedVer.getWarnings() : List.of());
+        return out;
+    }
+
+    private Map<String, Object> runSandboxTool(JsonNode args, CallContext ctx) throws Exception {
+        Long scriptId = optLong(args, "scriptId");
+        Long versionId = optLong(args, "versionId");
+        String entrypoint = optStr(args, "entrypoint");
+        String exec = optStr(args, "exec");
+        int vus = optInt(args, "vus", 1, 1, 20);
+        int iterations = optInt(args, "iterations", 1, 1, 200);
+        int maxDurationSec = optInt(args, "maxDurationSec", 20, 5, 120);
+        int waitSec = optInt(args, "waitSec", 30, 2, 90);
+        Map<String, String> env = new LinkedHashMap<>();
+        List<String> flags = optStrList(args, "flags");
+
+        Map<String, SandboxService.FileIn> mergedFiles = new LinkedHashMap<>();
+        ScriptVersion ver = null;
+        if (scriptId != null) {
+            Script s = scripts.get(scriptId);
+            if (s.getEnv() != null) {
+                env.putAll(s.getEnv());
+            }
+            ver = versionId != null
+                    ? scripts.version(scriptId, versionId)
+                    : scripts.latest(scriptId).orElseThrow(() -> new IllegalArgumentException("У скрипта нет версий"));
+            byte[] zipBytes = scripts.zipBytes(ver);
+            Map<String, byte[]> extracted = ZipUtil.readAll(new ByteArrayInputStream(zipBytes));
+            for (var e : extracted.entrySet()) {
+                mergedFiles.put(e.getKey(), new SandboxService.FileIn(
+                        e.getKey(),
+                        null,
+                        java.util.Base64.getEncoder().encodeToString(e.getValue())
+                ));
+            }
+            if (entrypoint == null) {
+                entrypoint = ver.getEntrypoint();
+            }
+            if (exec == null && ver.getOperations() != null && !ver.getOperations().isEmpty()) {
+                exec = ver.getOperations().get(0).name();
+            }
+        }
+
+        env.putAll(optStrMap(args, "env"));
+
+        JsonNode filesNode = args != null ? args.get("files") : null;
+        if (filesNode != null && filesNode.isArray()) {
+            for (JsonNode fn : filesNode) {
+                String p = ZipUtil.safePath(reqStr(fn, "path"));
+                if (p == null) {
+                    throw new IllegalArgumentException("Недопустимый путь файла в files");
+                }
+                String content = fn.has("content") && !fn.get("content").isNull() ? fn.get("content").asText("") : "";
+                mergedFiles.put(p, new SandboxService.FileIn(p, content, null));
+                if (entrypoint == null) {
+                    entrypoint = p;
+                }
+            }
+        }
+
+        if (mergedFiles.isEmpty()) {
+            throw new IllegalArgumentException("Укажите scriptId либо передайте массив files для запуска в песочнице");
+        }
+        if (entrypoint == null || !mergedFiles.containsKey(entrypoint)) {
+            entrypoint = mergedFiles.keySet().iterator().next();
+        }
+
+        String sessionId = sandbox.start(new SandboxService.RunRequest(
+                new ArrayList<>(mergedFiles.values()),
+                entrypoint,
+                exec,
+                vus,
+                iterations,
+                maxDurationSec,
+                env,
+                flags
+        ));
+
+        long deadline = System.currentTimeMillis() + waitSec * 1000L;
+        SandboxService.Chunk latest = sandbox.read(sessionId, 0);
+        while (!latest.done() && System.currentTimeMillis() < deadline) {
+            Thread.sleep(250L);
+            latest = sandbox.read(sessionId, 0);
+        }
+        boolean timedOutWaiting = false;
+        if (!latest.done()) {
+            timedOutWaiting = true;
+            sandbox.stop(sessionId);
+            Thread.sleep(300L);
+            latest = sandbox.read(sessionId, 0);
+        }
+
+        List<String> formattedLines = latest.lines().stream()
+                .limit(500)
+                .map(l -> "[" + l.level() + "] " + l.text())
+                .toList();
+
+        Map<String, Object> out = new LinkedHashMap<>();
+        out.put("ok", latest.exitCode() != null && latest.exitCode() == 0);
+        out.put("sessionId", sessionId);
+        out.put("entrypoint", entrypoint);
+        out.put("exec", exec != null ? exec : "default");
+        out.put("done", latest.done());
+        out.put("timedOutWaiting", timedOutWaiting);
+        out.put("exitCode", latest.exitCode());
+        out.put("note", latest.note());
+        out.put("linesCount", latest.lines().size());
+        out.put("output", formattedLines);
+        return out;
+    }
+
+    private Map<String, Object> saveLoadProfileTool(JsonNode args, CallContext ctx) {
+        long scriptId = reqLong(args, "scriptId");
+        String profileName = optStr(args, "profileName");
+        String folder = optStr(args, "folder");
+        Long baseFromProfileId = optLong(args, "baseFromProfileId");
+
+        Script s = scripts.get(scriptId);
+        LoadForm form;
+        if (baseFromProfileId != null) {
+            var p = profileStore.find(scriptId, baseFromProfileId)
+                    .orElseThrow(() -> new IllegalArgumentException("Профиль #" + baseFromProfileId + " не найден"));
+            form = LoadJson.fromJson(p.data());
+        } else if (profileName != null) {
+            var existing = profileStore.list(scriptId).stream()
+                    .filter(p -> p.name().equalsIgnoreCase(profileName))
+                    .findFirst();
+            form = existing.isPresent() ? LoadJson.fromJson(existing.get().data()) : load.toForm(scriptId);
+        } else {
+            form = load.toForm(scriptId);
+        }
+        load.filterAndCompleteForActiveVersion(scriptId, form);
+
+        Integer genCount = optInt(args, "generatorCount");
+        if (genCount != null) {
+            form.setGeneratorCount(Math.max(1, Math.min(200, genCount)));
+        }
+        if (args != null && args.has("warmupDuration")) {
+            String w = optStr(args, "warmupDuration");
+            form.setBaseWarmupDuration(w != null ? w : "");
+        }
+
+        if (args != null && args.hasNonNull("env")) {
+            boolean replaceEnv = optBool(args, "replaceEnv", false);
+            Map<String, String> mergedEnv = replaceEnv ? new LinkedHashMap<>() : new LinkedHashMap<>(LoadForm.parseKv(form.getEnvText()));
+            mergedEnv.putAll(optStrMap(args, "env"));
+            form.setEnvText(LoadForm.formatKv(mergedEnv));
+        }
+
+        if (args != null && args.hasNonNull("operations") && args.get("operations").isArray()) {
+            Map<String, LoadForm.OpForm> byExec = new LinkedHashMap<>();
+            if (form.getOps() != null) {
+                for (LoadForm.OpForm op : form.getOps()) {
+                    String key = op.getExecFn() != null && !op.getExecFn().isBlank() ? op.getExecFn() : op.getName();
+                    if (key != null) byExec.put(key, op);
+                }
+            }
+            for (JsonNode on : args.get("operations")) {
+                String execFn = optStr(on, "execFn");
+                String opName = optStr(on, "name");
+                String lookup = execFn != null ? execFn : opName;
+                if (lookup == null) {
+                    throw new IllegalArgumentException("Каждая операция в operations должна содержать execFn или name");
+                }
+                LoadForm.OpForm target = byExec.computeIfAbsent(lookup, k -> {
+                    LoadForm.OpForm nf = new LoadForm.OpForm();
+                    nf.setExecFn(execFn != null ? execFn : k);
+                    nf.setName(opName != null ? opName : k);
+                    return nf;
+                });
+                if (opName != null) target.setName(opName);
+                if (execFn != null) target.setExecFn(execFn);
+                if (on.has("enabled")) target.setEnabled(optBool(on, "enabled", true));
+                if (on.has("ratePerSec")) target.setRatePerSec(optDouble(on, "ratePerSec"));
+                if (on.has("executor") && optStr(on, "executor") != null) target.setExecutor(optStr(on, "executor"));
+                if (on.has("slaPercentile") && optInt(on, "slaPercentile") != null) target.setSlaPercentile(optInt(on, "slaPercentile"));
+                if (on.has("slaThresholdMs")) target.setSlaThresholdMs(optDouble(on, "slaThresholdMs"));
+                if (on.has("maxErrorPct")) target.setMaxErrorPct(optDouble(on, "maxErrorPct"));
+                if (on.has("expectedDurationSec")) target.setExpectedDurationSec(optDouble(on, "expectedDurationSec"));
+                if (on.has("failureSource") && optStr(on, "failureSource") != null) {
+                    target.setFailureSource(OperationSpec.FailureSource.valueOf(optStr(on, "failureSource").toUpperCase(Locale.ROOT)));
+                }
+                if (on.hasNonNull("scenario") && on.get("scenario").isObject()) {
+                    Map<String, Object> scMap = MAPPER.convertValue(on.get("scenario"), new TypeReference<>() {});
+                    target.setScenario(scMap);
+                }
+            }
+            form.setOps(new ArrayList<>(byExec.values()));
+        }
+
+        LoadForm.StopForm stop = form.getStop() != null ? form.getStop() : new LoadForm.StopForm();
+        if (args != null && args.hasNonNull("autoStop") && args.get("autoStop").isObject()) {
+            JsonNode as = args.get("autoStop");
+            if (as.has("rateEnabled")) stop.setRateEnabled(optBool(as, "rateEnabled", stop.isRateEnabled()));
+            if (as.has("minRatePct") && optDouble(as, "minRatePct") != null) stop.setMinRatePct(optDouble(as, "minRatePct"));
+            if (as.has("droppedEnabled")) stop.setDroppedEnabled(optBool(as, "droppedEnabled", stop.isDroppedEnabled()));
+            if (as.has("maxDroppedPct") && optDouble(as, "maxDroppedPct") != null) stop.setMaxDroppedPct(optDouble(as, "maxDroppedPct"));
+            if (as.has("errorsEnabled")) stop.setErrorsEnabled(optBool(as, "errorsEnabled", stop.isErrorsEnabled()));
+            if (as.has("percentileEnabled")) stop.setPercentileEnabled(optBool(as, "percentileEnabled", stop.isPercentileEnabled()));
+            if (as.has("slaMultiplier") && optDouble(as, "slaMultiplier") != null) stop.setSlaMultiplier(optDouble(as, "slaMultiplier"));
+            if (as.has("consecutive") && optInt(as, "consecutive") != null) stop.setConsecutive(optInt(as, "consecutive"));
+            if (as.has("windowSec") && optInt(as, "windowSec") != null) stop.setWindowSec(optInt(as, "windowSec"));
+            if (as.has("extraStepOnMaxSearch")) stop.setExtraStepOnMaxSearch(optBool(as, "extraStepOnMaxSearch", stop.isExtraStepOnMaxSearch()));
+        }
+
+        if (args != null && args.hasNonNull("customChecks") && args.get("customChecks").isArray()) {
+            List<LoadForm.CustomCheckForm> checks = new ArrayList<>();
+            for (JsonNode cn : args.get("customChecks")) {
+                LoadForm.CustomCheckForm cf = new LoadForm.CustomCheckForm();
+                cf.setName(reqStr(cn, "name"));
+                cf.setPromql(reqStr(cn, "promql"));
+                if (optStr(cn, "cmp") != null) cf.setCmp(optStr(cn, "cmp"));
+                if (optDouble(cn, "threshold") != null) cf.setThreshold(optDouble(cn, "threshold"));
+                if (cn.has("unit")) cf.setUnit(optStr(cn, "unit") != null ? optStr(cn, "unit") : "");
+                if (cn.has("stepSla")) cf.setStepSla(optBool(cn, "stepSla", true));
+                if (cn.has("autoStop")) cf.setAutoStop(optBool(cn, "autoStop", false));
+                if (cn.has("agg") && optStr(cn, "agg") != null) cf.setAgg(optStr(cn, "agg"));
+                if (cn.has("sourceId")) cf.setSourceId(optLong(cn, "sourceId"));
+                checks.add(cf);
+            }
+            stop.setCustomChecks(checks);
+        }
+        form.setStop(stop);
+
+        if (profileName == null) {
+            load.save(scriptId, form);
+            audit.record("mcp.load.save_base", "script", scriptId, Map.of());
+            int gens = Math.max(1, form.getGeneratorCount() != null ? form.getGeneratorCount() : s.getGeneratorCount());
+            RunPlan plan = planner.plan(scriptId, gens);
+            return Map.of(
+                    "ok", true,
+                    "mode", "base",
+                    "scriptId", scriptId,
+                    "planOk", plan.ok(),
+                    "planErrors", plan.errors()
+            );
+        }
+
+        if (form.getOps() != null) {
+            form.getOps().removeIf(LoadForm.OpForm::blank);
+            form.getOps().forEach(LoadForm.OpForm::parseScenario);
+        }
+        if (form.getOps() == null || form.getOps().stream().noneMatch(LoadForm.OpForm::isEnabled)) {
+            throw new IllegalArgumentException("В профиле должна быть хотя бы одна включённая операция");
+        }
+        load.build(scriptId, form);
+        LoadForm toStore = load.withPreservedInactiveProfileOps(scriptId, profileName, form);
+        var saved = profileStore.save(scriptId, profileName, folder, LoadJson.toJson(toStore), ctx.username());
+        audit.record("mcp.load.save_profile", "load_profile", saved.id(), Map.of("scriptId", scriptId, "name", profileName));
+        return Map.of(
+                "ok", true,
+                "mode", "profile",
+                "scriptId", scriptId,
+                "profileId", saved.id(),
+                "profileName", profileName,
+                "updated", saved.updated()
+        );
+    }
+
+    private Map<String, Object> saveReportChartTool(JsonNode args, CallContext ctx) {
+        long scriptId = reqLong(args, "scriptId");
+        scripts.get(scriptId);
+
+        Map<String, String> scriptVars = optStrMap(args, "scriptVariables");
+        for (var e : scriptVars.entrySet()) {
+            chartVariables.save(scriptId, e.getKey(), e.getValue());
+        }
+
+        Long chartId = optLong(args, "chartId");
+        boolean del = optBool(args, "delete", false);
+        if (del) {
+            if (chartId == null) {
+                throw new IllegalArgumentException("Для удаления графика укажите chartId");
+            }
+            boolean removed = chartTemplates.delete(scriptId, chartId);
+            audit.record("mcp.chart.delete", "chart_template", chartId, Map.of("scriptId", scriptId));
+            return Map.of("ok", removed, "deletedChartId", chartId, "chartVariables", chartVariables.map(scriptId));
+        }
+
+        String name = optStr(args, "name");
+        JsonNode qArr = args != null ? args.get("queries") : null;
+        if (name == null && (qArr == null || qArr.isNull()) && !scriptVars.isEmpty()) {
+            return Map.of("ok", true, "scriptId", scriptId, "chartVariables", chartVariables.map(scriptId));
+        }
+        if (name == null) {
+            throw new IllegalArgumentException("Укажите название графика name");
+        }
+        if (qArr == null || !qArr.isArray() || qArr.isEmpty()) {
+            throw new IllegalArgumentException("Передайте хотя бы один PromQL-запрос в массиве queries");
+        }
+
+        List<ChartTemplateStore.Query> queries = new ArrayList<>();
+        for (JsonNode qn : qArr) {
+            String expr = reqStr(qn, "promql");
+            String legend = optStr(qn, "legend");
+            Long srcId = optLong(qn, "sourceId");
+            queries.add(new ChartTemplateStore.Query(expr, legend != null ? legend : "", srcId != null && srcId > 0 ? srcId : null));
+        }
+        String unit = optStr(args, "unit");
+        boolean enabled = optBool(args, "enabled", true);
+        Map<String, String> localVars = optStrMap(args, "chartVariables");
+
+        ChartTemplateStore.Template saved = chartTemplates.save(
+                scriptId, chartId, name, queries, unit, enabled, localVars, ctx.username()
+        );
+        audit.record("mcp.chart.save", "chart_template", saved.id(), Map.of("scriptId", scriptId, "name", saved.name()));
+        return Map.of(
+                "ok", true,
+                "template", saved,
+                "chartVariables", chartVariables.map(scriptId)
+        );
+    }
+
+    private Map<String, Object> checkSinglePromSource(long id, String name, SettingsService.Prometheus p, boolean doPing) {
+        Map<String, Object> m = new LinkedHashMap<>();
+        m.put("id", id);
+        m.put("name", name);
+        m.put("queryUrl", p.queryUrl() != null ? p.queryUrl() : "");
+        m.put("authType", p.authType() != null ? p.authType().name() : "NONE");
+        m.put("queryable", p.queryable());
+        if (!p.queryable()) {
+            m.put("ok", false);
+            m.put("error", "URL чтения не задан");
+            return m;
+        }
+        if (!doPing) {
+            m.put("ok", true);
+            return m;
+        }
+        long t0 = System.nanoTime();
+        try {
+            prom.ping(p);
+            int metricsCount = prom.metricNames(p).size();
+            m.put("ok", true);
+            m.put("metricsCount", metricsCount);
+            m.put("elapsedMs", Math.max(1L, (System.nanoTime() - t0) / 1_000_000L));
+        } catch (IOException | RuntimeException e) {
+            m.put("ok", false);
+            m.put("elapsedMs", Math.max(1L, (System.nanoTime() - t0) / 1_000_000L));
+            m.put("error", e.getMessage() != null ? e.getMessage() : e.toString());
+        }
+        return m;
+    }
+
+    private Map<String, Object> scheduleItemDto(ScheduledRunStore.Item it, Map<Long, String> genNames) {
+        Map<String, Object> m = new LinkedHashMap<>();
+        m.put("id", it.id());
+        m.put("scriptId", it.scriptId());
+        m.put("scriptName", it.scriptName());
+        m.put("profileId", it.profileId());
+        m.put("profileName", it.profileName());
+        m.put("runAt", it.runAt());
+        m.put("status", it.status().name());
+        m.put("pending", it.pending());
+        m.put("runId", it.runId());
+        m.put("error", it.error());
+        m.put("durationSec", schedule.durationSecOf(it));
+        m.put("generatorCount", it.generatorCount());
+        m.put("generatorNames", it.generatorIds().stream().map(gid -> genNames.getOrDefault(gid, "#" + gid)).toList());
+        m.put("shiftForward", it.shiftForward());
+        m.put("createdBy", it.createdBy());
+        return m;
+    }
+
+    private GitRepo safeRepo(Long repoId) {
+        try {
+            return gitRepos.get(repoId);
+        } catch (RuntimeException e) {
+            return null;
+        }
+    }
+}

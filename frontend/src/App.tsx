@@ -61,6 +61,7 @@ const SshCredentialsPage = lazy(() =>
 const UsersPage = lazy(() => import('@/pages/admin/UsersPage').then((m) => ({ default: m.UsersPage })));
 const SettingsPage = lazy(() => import('@/pages/admin/SettingsPage').then((m) => ({ default: m.SettingsPage })));
 const AuditPage = lazy(() => import('@/pages/admin/AuditPage').then((m) => ({ default: m.AuditPage })));
+const McpPage = lazy(() => import('@/pages/McpPage').then((m) => ({ default: m.McpPage })));
 
 const queryClient = new QueryClient({
   defaultOptions: {
@@ -152,6 +153,7 @@ function AuthenticatedRoutes() {
           <Route path="schedule" element={<SchedulePage />} />
 
           {/* Интеграции */}
+          <Route path="mcp" element={<McpPage />} />
           <Route path="git-repos" element={<GitReposPage />} />
           <Route path="secrets" element={<SecretsPage />} />
 
