@@ -899,7 +899,7 @@ export function RunDetailPage() {
     }
   };
 
-  const commitReportWindowOffsets = (rawStartOff: number, rawEndOff: number) => {
+  const clampReportWindowOffsets = (rawStartOff: number, rawEndOff: number): [number, number] => {
     const r = detail?.run;
     const baseStartIso = resData?.reportWindow?.baseStart || r?.plannedStartAt || r?.startedAt;
     const baseEndIso = resData?.reportWindow?.baseEnd || r?.finishedAt;
@@ -916,6 +916,28 @@ export function RunDetailPage() {
         sOff = clamp(baseSpanSec + eOff - 15);
       }
     }
+    return [sOff, eOff];
+  };
+
+  const updateDraftWindowOffsets = (rawStartOff: number, rawEndOff: number, syncText = true) => {
+    const [sOff, eOff] = clampReportWindowOffsets(rawStartOff, rawEndOff);
+    setDraftStartOffsetSec(sOff);
+    setDraftEndOffsetSec(eOff);
+    if (syncText) {
+      setStartOffsetText(fmtSignedOffsetInput(sOff));
+      setEndOffsetText(fmtSignedOffsetInput(eOff));
+    }
+  };
+
+  const resetDraftWindowToApplied = () => {
+    setDraftStartOffsetSec(repStartOffsetSec);
+    setDraftEndOffsetSec(repEndOffsetSec);
+    setStartOffsetText(fmtSignedOffsetInput(repStartOffsetSec));
+    setEndOffsetText(fmtSignedOffsetInput(repEndOffsetSec));
+  };
+
+  const commitReportWindowOffsets = (rawStartOff: number, rawEndOff: number) => {
+    const [sOff, eOff] = clampReportWindowOffsets(rawStartOff, rawEndOff);
     setRepStartOffsetSec(sOff);
     setRepEndOffsetSec(eOff);
     setDraftStartOffsetSec(sOff);
@@ -925,6 +947,14 @@ export function RunDetailPage() {
     if (resData?.terminal && canEdit) {
       void saveReportConfigQuick(repSections, repExcludedCharts, sOff, eOff);
     }
+  };
+
+  const applyDraftReportWindow = () => {
+    const parsedS = parseSignedOffsetText(startOffsetText);
+    const parsedE = parseSignedOffsetText(endOffsetText);
+    const nextS = parsedS != null ? parsedS : draftStartOffsetSec;
+    const nextE = parsedE != null ? parsedE : draftEndOffsetSec;
+    commitReportWindowOffsets(nextS, nextE);
   };
 
   const handleToggleReportSection = (secKey: string) => {
@@ -2425,6 +2455,8 @@ export function RunDetailPage() {
               }, 0);
 
               const isWindowShifted = repStartOffsetSec !== 0 || repEndOffsetSec !== 0;
+              const hasPendingWindowChanges =
+                draftStartOffsetSec !== repStartOffsetSec || draftEndOffsetSec !== repEndOffsetSec;
               const isCustomReportSetup = Boolean(
                 repCustomTitle.trim() ||
                   Object.values(repSections).some((v) => v === false) ||
@@ -2585,6 +2617,12 @@ export function RunDetailPage() {
                                     ? `Окно: ${fmtTimeOnly(new Date(baseStartMs + repStartOffsetSec * 1000).toISOString())}–${fmtTimeOnly(new Date(baseEndMs + repEndOffsetSec * 1000).toISOString())}`
                                     : 'Окно отчёта'}
                                 </span>
+                                {hasPendingWindowChanges && !reportWindowOpen && (
+                                  <span
+                                    className="h-2 w-2 rounded-full bg-amber-500"
+                                    title="Есть неприменённые изменения границ — откройте панель и нажмите «Применить границы»"
+                                  />
+                                )}
                               </button>
                               {isWindowShifted && (
                                 <button
@@ -2736,12 +2774,15 @@ export function RunDetailPage() {
                                 draftStartOffsetSec !== 0 && draftEndOffsetSec !== 0 ? ', ' : ''
                               }${draftEndOffsetSec !== 0 ? `конец ${fmtSignedOffset(draftEndOffsetSec)}` : ''})`}
                           </Badge>
+                          {hasPendingWindowChanges && (
+                            <Badge variant="warning">Не применено — нажмите «Применить границы»</Badge>
+                          )}
                         </div>
                         <div className="flex items-center gap-1.5">
-                          {(draftStartOffsetSec !== 0 || draftEndOffsetSec !== 0 || isWindowShifted) && (
-                            <Button variant="ghost" size="xs" onClick={() => commitReportWindowOffsets(0, 0)}>
+                          {(draftStartOffsetSec !== 0 || draftEndOffsetSec !== 0) && (
+                            <Button variant="ghost" size="xs" onClick={() => updateDraftWindowOffsets(0, 0)}>
                               <RotateCcw className="h-3.5 w-3.5" />
-                              Сбросить (весь прогон)
+                              В границы прогона (0с)
                             </Button>
                           )}
                           <Button variant="ghost" size="xs" onClick={() => setReportWindowOpen(false)}>
@@ -2764,10 +2805,10 @@ export function RunDetailPage() {
                             const distEnd = Math.abs(rawSec - endPosSec);
                             if (distStart <= distEnd) {
                               const nextS = Math.min(rawSec, endPosSec - 15);
-                              commitReportWindowOffsets(nextS, draftEndOffsetSec);
+                              updateDraftWindowOffsets(nextS, draftEndOffsetSec);
                             } else {
                               const nextE = Math.max(rawSec, startPosSec + 15) - baseSpanSec;
-                              commitReportWindowOffsets(draftStartOffsetSec, nextE);
+                              updateDraftWindowOffsets(draftStartOffsetSec, nextE);
                             }
                           }}
                         >
@@ -2794,9 +2835,13 @@ export function RunDetailPage() {
                                 style={{ left: `${toTrackPct(sp.holdStartSec)}%` }}
                               />
                             ))}
-                            {/* Выбранное окно отчёта */}
+                            {/* Выбранное (черновое) окно отчёта */}
                             <div
-                              className="absolute top-0 bottom-0 bg-indigo-500/80 dark:bg-indigo-500/75"
+                              className={`absolute top-0 bottom-0 ${
+                                hasPendingWindowChanges
+                                  ? 'bg-amber-500/80 dark:bg-amber-400/75'
+                                  : 'bg-indigo-500/80 dark:bg-indigo-500/75'
+                              }`}
                               style={{ left: `${startPct}%`, width: `${Math.max(0.5, endPct - startPct)}%` }}
                             />
                           </div>
@@ -2813,13 +2858,15 @@ export function RunDetailPage() {
                               const parent = btn.parentElement;
                               if (!parent) return;
                               btn.setPointerCapture(e.pointerId);
+                              const fixedMin = trackMinSec;
+                              const fixedSpan = trackSpanSec;
                               let latestS = draftStartOffsetSec;
                               const onMove = (ev: PointerEvent) => {
                                 const rect = parent.getBoundingClientRect();
                                 if (rect.width <= 0) return;
                                 const frac = Math.max(0, Math.min(1, (ev.clientX - rect.left) / rect.width));
                                 const snapped =
-                                  Math.round((trackMinSec + frac * trackSpanSec) / sliderStepSec) * sliderStepSec;
+                                  Math.round((fixedMin + frac * fixedSpan) / sliderStepSec) * sliderStepSec;
                                 latestS = Math.min(snapped, baseSpanSec + draftEndOffsetSec - 15);
                                 setDraftStartOffsetSec(latestS);
                                 setStartOffsetText(fmtSignedOffsetInput(latestS));
@@ -2829,7 +2876,7 @@ export function RunDetailPage() {
                                 btn.removeEventListener('pointermove', onMove);
                                 btn.removeEventListener('pointerup', onUp);
                                 btn.removeEventListener('pointercancel', onUp);
-                                commitReportWindowOffsets(latestS, draftEndOffsetSec);
+                                updateDraftWindowOffsets(latestS, draftEndOffsetSec);
                               };
                               btn.addEventListener('pointermove', onMove);
                               btn.addEventListener('pointerup', onUp);
@@ -2839,7 +2886,7 @@ export function RunDetailPage() {
                               if (e.key === 'ArrowLeft' || e.key === 'ArrowRight') {
                                 e.preventDefault();
                                 const delta = (e.key === 'ArrowRight' ? 1 : -1) * (e.shiftKey ? 60 : 15);
-                                commitReportWindowOffsets(draftStartOffsetSec + delta, draftEndOffsetSec);
+                                updateDraftWindowOffsets(draftStartOffsetSec + delta, draftEndOffsetSec);
                               }
                             }}
                             className="absolute -translate-x-1/2 h-5 w-3.5 rounded-md border-2 border-indigo-600 bg-white dark:bg-slate-900 shadow-sm cursor-ew-resize hover:scale-110 transition-transform focus:outline-none focus:ring-2 focus:ring-indigo-400"
@@ -2858,13 +2905,15 @@ export function RunDetailPage() {
                               const parent = btn.parentElement;
                               if (!parent) return;
                               btn.setPointerCapture(e.pointerId);
+                              const fixedMin = trackMinSec;
+                              const fixedSpan = trackSpanSec;
                               let latestE = draftEndOffsetSec;
                               const onMove = (ev: PointerEvent) => {
                                 const rect = parent.getBoundingClientRect();
                                 if (rect.width <= 0) return;
                                 const frac = Math.max(0, Math.min(1, (ev.clientX - rect.left) / rect.width));
                                 const snapped =
-                                  Math.round((trackMinSec + frac * trackSpanSec) / sliderStepSec) * sliderStepSec;
+                                  Math.round((fixedMin + frac * fixedSpan) / sliderStepSec) * sliderStepSec;
                                 const clampedPos = Math.max(snapped, draftStartOffsetSec + 15);
                                 latestE = clampedPos - baseSpanSec;
                                 setDraftEndOffsetSec(latestE);
@@ -2875,7 +2924,7 @@ export function RunDetailPage() {
                                 btn.removeEventListener('pointermove', onMove);
                                 btn.removeEventListener('pointerup', onUp);
                                 btn.removeEventListener('pointercancel', onUp);
-                                commitReportWindowOffsets(draftStartOffsetSec, latestE);
+                                updateDraftWindowOffsets(draftStartOffsetSec, latestE);
                               };
                               btn.addEventListener('pointermove', onMove);
                               btn.addEventListener('pointerup', onUp);
@@ -2885,7 +2934,7 @@ export function RunDetailPage() {
                               if (e.key === 'ArrowLeft' || e.key === 'ArrowRight') {
                                 e.preventDefault();
                                 const delta = (e.key === 'ArrowRight' ? 1 : -1) * (e.shiftKey ? 60 : 15);
-                                commitReportWindowOffsets(draftStartOffsetSec, draftEndOffsetSec + delta);
+                                updateDraftWindowOffsets(draftStartOffsetSec, draftEndOffsetSec + delta);
                               }
                             }}
                             className="absolute -translate-x-1/2 h-5 w-3.5 rounded-md border-2 border-indigo-600 bg-white dark:bg-slate-900 shadow-sm cursor-ew-resize hover:scale-110 transition-transform focus:outline-none focus:ring-2 focus:ring-indigo-400"
@@ -2893,11 +2942,26 @@ export function RunDetailPage() {
                           />
                         </div>
 
-                        <div className="flex items-center justify-between text-[11px] text-slate-500 mt-1">
+                        <div className="flex flex-wrap items-center justify-between gap-2 text-[11px] text-slate-500 mt-1">
                           <span>Старт теста: {fmtTimeOnly(new Date(baseStartMs).toISOString())}</span>
                           <span className="font-medium text-indigo-700 dark:text-indigo-300">
-                            Выбрано: {fmtTimeOnly(new Date(effDraftStartMs).toISOString())} –{' '}
-                            {fmtTimeOnly(new Date(effDraftEndMs).toISOString())} ({fmtSpan(effDraftDurationSec)})
+                            {hasPendingWindowChanges ? (
+                              <>
+                                Текущий отчёт:{' '}
+                                {fmtTimeOnly(new Date(baseStartMs + repStartOffsetSec * 1000).toISOString())} –{' '}
+                                {fmtTimeOnly(new Date(baseEndMs + repEndOffsetSec * 1000).toISOString())}
+                                {' → '}
+                                <strong className="text-amber-700 dark:text-amber-300">
+                                  Новое окно: {fmtTimeOnly(new Date(effDraftStartMs).toISOString())} –{' '}
+                                  {fmtTimeOnly(new Date(effDraftEndMs).toISOString())} ({fmtSpan(effDraftDurationSec)})
+                                </strong>
+                              </>
+                            ) : (
+                              <>
+                                Выбрано: {fmtTimeOnly(new Date(effDraftStartMs).toISOString())} –{' '}
+                                {fmtTimeOnly(new Date(effDraftEndMs).toISOString())} ({fmtSpan(effDraftDurationSec)})
+                              </>
+                            )}
                           </span>
                           <span>Финиш теста: {fmtTimeOnly(new Date(baseEndMs).toISOString())}</span>
                         </div>
@@ -2922,39 +2986,27 @@ export function RunDetailPage() {
                                 const ms = fromLocalDatetimeValue(e.target.value);
                                 if (ms != null && baseStartMs > 0) {
                                   const nextS = Math.round((ms - baseStartMs) / 1000);
-                                  setDraftStartOffsetSec(nextS);
-                                  setStartOffsetText(fmtSignedOffsetInput(nextS));
-                                }
-                              }}
-                              onBlur={() => {
-                                if (draftStartOffsetSec !== repStartOffsetSec) {
-                                  commitReportWindowOffsets(draftStartOffsetSec, draftEndOffsetSec);
-                                }
-                              }}
-                              onKeyDown={(e) => {
-                                if (e.key === 'Enter') {
-                                  commitReportWindowOffsets(draftStartOffsetSec, draftEndOffsetSec);
+                                  updateDraftWindowOffsets(nextS, draftEndOffsetSec);
                                 }
                               }}
                               className="h-8 rounded-lg border border-slate-300 dark:border-[#344262] bg-white dark:bg-[#0d121d] px-2.5 text-xs font-mono text-slate-900 dark:text-slate-100 flex-1 min-w-[175px]"
                             />
                             <Input
                               value={startOffsetText}
-                              onChange={(e) => setStartOffsetText(e.target.value)}
+                              onChange={(e) => {
+                                const val = e.target.value;
+                                setStartOffsetText(val);
+                                const parsed = parseSignedOffsetText(val);
+                                if (parsed != null) {
+                                  updateDraftWindowOffsets(parsed, draftEndOffsetSec, false);
+                                }
+                              }}
                               onBlur={() => {
                                 const parsed = parseSignedOffsetText(startOffsetText);
                                 if (parsed != null) {
-                                  commitReportWindowOffsets(parsed, draftEndOffsetSec);
+                                  updateDraftWindowOffsets(parsed, draftEndOffsetSec, true);
                                 } else {
-                                  setStartOffsetText(fmtSignedOffsetInput(repStartOffsetSec));
-                                }
-                              }}
-                              onKeyDown={(e) => {
-                                if (e.key === 'Enter') {
-                                  const parsed = parseSignedOffsetText(startOffsetText);
-                                  if (parsed != null) {
-                                    commitReportWindowOffsets(parsed, draftEndOffsetSec);
-                                  }
+                                  setStartOffsetText(fmtSignedOffsetInput(draftStartOffsetSec));
                                 }
                               }}
                               placeholder="+5m, -30s…"
@@ -2975,7 +3027,7 @@ export function RunDetailPage() {
                                 key={String(lbl)}
                                 type="button"
                                 onClick={() =>
-                                  commitReportWindowOffsets(draftStartOffsetSec + Number(delta), draftEndOffsetSec)
+                                  updateDraftWindowOffsets(draftStartOffsetSec + Number(delta), draftEndOffsetSec)
                                 }
                                 className="px-2 py-0.5 rounded border border-slate-200 dark:border-[#32405f] bg-white dark:bg-[#1b2437] hover:border-indigo-400 text-[11px] font-mono text-slate-700 dark:text-slate-200 cursor-pointer"
                               >
@@ -2985,7 +3037,7 @@ export function RunDetailPage() {
                             {draftStartOffsetSec !== 0 && (
                               <button
                                 type="button"
-                                onClick={() => commitReportWindowOffsets(0, draftEndOffsetSec)}
+                                onClick={() => updateDraftWindowOffsets(0, draftEndOffsetSec)}
                                 className="ml-auto px-2 py-0.5 rounded text-[11px] text-slate-500 hover:text-indigo-600 cursor-pointer"
                               >
                                 0с
@@ -3011,39 +3063,27 @@ export function RunDetailPage() {
                                 const ms = fromLocalDatetimeValue(e.target.value);
                                 if (ms != null && baseEndMs > 0) {
                                   const nextE = Math.round((ms - baseEndMs) / 1000);
-                                  setDraftEndOffsetSec(nextE);
-                                  setEndOffsetText(fmtSignedOffsetInput(nextE));
-                                }
-                              }}
-                              onBlur={() => {
-                                if (draftEndOffsetSec !== repEndOffsetSec) {
-                                  commitReportWindowOffsets(draftStartOffsetSec, draftEndOffsetSec);
-                                }
-                              }}
-                              onKeyDown={(e) => {
-                                if (e.key === 'Enter') {
-                                  commitReportWindowOffsets(draftStartOffsetSec, draftEndOffsetSec);
+                                  updateDraftWindowOffsets(draftStartOffsetSec, nextE);
                                 }
                               }}
                               className="h-8 rounded-lg border border-slate-300 dark:border-[#344262] bg-white dark:bg-[#0d121d] px-2.5 text-xs font-mono text-slate-900 dark:text-slate-100 flex-1 min-w-[175px]"
                             />
                             <Input
                               value={endOffsetText}
-                              onChange={(e) => setEndOffsetText(e.target.value)}
+                              onChange={(e) => {
+                                const val = e.target.value;
+                                setEndOffsetText(val);
+                                const parsed = parseSignedOffsetText(val);
+                                if (parsed != null) {
+                                  updateDraftWindowOffsets(draftStartOffsetSec, parsed, false);
+                                }
+                              }}
                               onBlur={() => {
                                 const parsed = parseSignedOffsetText(endOffsetText);
                                 if (parsed != null) {
-                                  commitReportWindowOffsets(draftStartOffsetSec, parsed);
+                                  updateDraftWindowOffsets(draftStartOffsetSec, parsed, true);
                                 } else {
-                                  setEndOffsetText(fmtSignedOffsetInput(repEndOffsetSec));
-                                }
-                              }}
-                              onKeyDown={(e) => {
-                                if (e.key === 'Enter') {
-                                  const parsed = parseSignedOffsetText(endOffsetText);
-                                  if (parsed != null) {
-                                    commitReportWindowOffsets(draftStartOffsetSec, parsed);
-                                  }
+                                  setEndOffsetText(fmtSignedOffsetInput(draftEndOffsetSec));
                                 }
                               }}
                               placeholder="-10m, +5m…"
@@ -3064,7 +3104,7 @@ export function RunDetailPage() {
                                 key={String(lbl)}
                                 type="button"
                                 onClick={() =>
-                                  commitReportWindowOffsets(draftStartOffsetSec, draftEndOffsetSec + Number(delta))
+                                  updateDraftWindowOffsets(draftStartOffsetSec, draftEndOffsetSec + Number(delta))
                                 }
                                 className="px-2 py-0.5 rounded border border-slate-200 dark:border-[#32405f] bg-white dark:bg-[#1b2437] hover:border-indigo-400 text-[11px] font-mono text-slate-700 dark:text-slate-200 cursor-pointer"
                               >
@@ -3074,7 +3114,7 @@ export function RunDetailPage() {
                             {draftEndOffsetSec !== 0 && (
                               <button
                                 type="button"
-                                onClick={() => commitReportWindowOffsets(draftStartOffsetSec, 0)}
+                                onClick={() => updateDraftWindowOffsets(draftStartOffsetSec, 0)}
                                 className="ml-auto px-2 py-0.5 rounded text-[11px] text-slate-500 hover:text-indigo-600 cursor-pointer"
                               >
                                 0с
@@ -3084,64 +3124,84 @@ export function RunDetailPage() {
                         </div>
                       </div>
 
-                      {/* Быстрые пресеты: весь прогон, без прогрева, фон/остывание, отдельные ступени */}
-                      <div className="flex flex-wrap items-center gap-1.5 pt-1 border-t border-slate-100 dark:border-[#243049] text-[11px]">
-                        <span className="text-slate-500 mr-1">Быстрый выбор:</span>
-                        <button
-                          type="button"
-                          onClick={() => commitReportWindowOffsets(0, 0)}
-                          className={`px-2.5 py-1 rounded-md border font-medium cursor-pointer ${
-                            repStartOffsetSec === 0 && repEndOffsetSec === 0
-                              ? 'border-indigo-500 bg-indigo-600 text-white'
-                              : 'border-slate-200 bg-white text-slate-700 hover:bg-slate-50 dark:border-[#32405f] dark:bg-[#1b2437] dark:text-slate-200'
-                          }`}
-                        >
-                          Весь прогон
-                        </button>
-                        {warmSecNum > 0 && (
+                      {/* Быстрые пресеты + кнопка «Применить границы» (без автоперерисовки при сдвиге) */}
+                      <div className="flex flex-wrap items-center justify-between gap-2 pt-2 border-t border-slate-100 dark:border-[#243049] text-[11px]">
+                        <div className="flex flex-wrap items-center gap-1.5">
+                          <span className="text-slate-500 mr-1">Быстрый выбор:</span>
                           <button
                             type="button"
-                            onClick={() => commitReportWindowOffsets(warmSecNum, 0)}
+                            onClick={() => updateDraftWindowOffsets(0, 0)}
                             className={`px-2.5 py-1 rounded-md border font-medium cursor-pointer ${
-                              repStartOffsetSec === warmSecNum && repEndOffsetSec === 0
+                              draftStartOffsetSec === 0 && draftEndOffsetSec === 0
                                 ? 'border-indigo-500 bg-indigo-600 text-white'
                                 : 'border-slate-200 bg-white text-slate-700 hover:bg-slate-50 dark:border-[#32405f] dark:bg-[#1b2437] dark:text-slate-200'
                             }`}
                           >
-                            Без прогрева (+{fmtSpan(warmSecNum)})
+                            Весь прогон
                           </button>
-                        )}
-                        <button
-                          type="button"
-                          onClick={() => commitReportWindowOffsets(-300, 300)}
-                          className={`px-2.5 py-1 rounded-md border font-medium cursor-pointer ${
-                            repStartOffsetSec === -300 && repEndOffsetSec === 300
-                              ? 'border-indigo-500 bg-indigo-600 text-white'
-                              : 'border-slate-200 bg-white text-slate-700 hover:bg-slate-50 dark:border-[#32405f] dark:bg-[#1b2437] dark:text-slate-200'
-                          }`}
-                          title="Добавить по 5 минут до старта и после финиша теста для отображения фона и восстановления на графиках"
-                        >
-                          Фон до и после (±5 мин)
-                        </button>
-                        {stepPresets.length >= 2 &&
-                          stepPresets.map((sp) => {
-                            const active = repStartOffsetSec === sp.sOff && repEndOffsetSec === sp.eOff;
-                            return (
-                              <button
-                                key={sp.stepNo}
-                                type="button"
-                                onClick={() => commitReportWindowOffsets(sp.sOff, sp.eOff)}
-                                className={`px-2.5 py-1 rounded-md border font-medium cursor-pointer ${
-                                  active
-                                    ? 'border-indigo-500 bg-indigo-600 text-white'
-                                    : 'border-slate-200 bg-white text-slate-700 hover:bg-slate-50 dark:border-[#32405f] dark:bg-[#1b2437] dark:text-slate-200'
-                                }`}
-                                title={`Сформировать отчёт только по окну ступени #${sp.stepNo}`}
-                              >
-                                Ступень {sp.stepNo}
-                              </button>
-                            );
-                          })}
+                          {warmSecNum > 0 && (
+                            <button
+                              type="button"
+                              onClick={() => updateDraftWindowOffsets(warmSecNum, 0)}
+                              className={`px-2.5 py-1 rounded-md border font-medium cursor-pointer ${
+                                draftStartOffsetSec === warmSecNum && draftEndOffsetSec === 0
+                                  ? 'border-indigo-500 bg-indigo-600 text-white'
+                                  : 'border-slate-200 bg-white text-slate-700 hover:bg-slate-50 dark:border-[#32405f] dark:bg-[#1b2437] dark:text-slate-200'
+                              }`}
+                            >
+                              Без прогрева (+{fmtSpan(warmSecNum)})
+                            </button>
+                          )}
+                          <button
+                            type="button"
+                            onClick={() => updateDraftWindowOffsets(-300, 300)}
+                            className={`px-2.5 py-1 rounded-md border font-medium cursor-pointer ${
+                              draftStartOffsetSec === -300 && draftEndOffsetSec === 300
+                                ? 'border-indigo-500 bg-indigo-600 text-white'
+                                : 'border-slate-200 bg-white text-slate-700 hover:bg-slate-50 dark:border-[#32405f] dark:bg-[#1b2437] dark:text-slate-200'
+                            }`}
+                            title="Добавить по 5 минут до старта и после финиша теста для отображения фона и восстановления на графиках"
+                          >
+                            Фон до и после (±5 мин)
+                          </button>
+                          {stepPresets.length >= 2 &&
+                            stepPresets.map((sp) => {
+                              const active = draftStartOffsetSec === sp.sOff && draftEndOffsetSec === sp.eOff;
+                              return (
+                                <button
+                                  key={sp.stepNo}
+                                  type="button"
+                                  onClick={() => updateDraftWindowOffsets(sp.sOff, sp.eOff)}
+                                  className={`px-2.5 py-1 rounded-md border font-medium cursor-pointer ${
+                                    active
+                                      ? 'border-indigo-500 bg-indigo-600 text-white'
+                                      : 'border-slate-200 bg-white text-slate-700 hover:bg-slate-50 dark:border-[#32405f] dark:bg-[#1b2437] dark:text-slate-200'
+                                  }`}
+                                  title={`Выбрать окно ступени #${sp.stepNo}`}
+                                >
+                                  Ступень {sp.stepNo}
+                                </button>
+                              );
+                            })}
+                        </div>
+
+                        <div className="flex items-center gap-2 ml-auto">
+                          {hasPendingWindowChanges && (
+                            <Button variant="outline" size="sm" onClick={resetDraftWindowToApplied}>
+                              Отменить
+                            </Button>
+                          )}
+                          <Button
+                            variant="primary"
+                            size="sm"
+                            disabled={!hasPendingWindowChanges || fetchingResults}
+                            loading={fetchingResults}
+                            onClick={applyDraftReportWindow}
+                          >
+                            <Check className="h-3.5 w-3.5" />
+                            {hasPendingWindowChanges ? 'Применить границы' : 'Границы применены'}
+                          </Button>
+                        </div>
                       </div>
                     </Card>
                   )}
