@@ -19,8 +19,14 @@ jobs:
       - name: Бинари k6, xk6 и JRE 17 (Git LFS с автоматическим fallback на предыдущий GitHub Release + Adoptium при исчерпании квоты LFS)
         run: |
           git lfs pull --include="vendor/k6/*,vendor/xk6/*,vendor/jre/*" || true
-          if [ "$(wc -c < vendor/k6/k6-linux-amd64 2>/dev/null || echo 0)" -lt 1000000 ]; then
-            echo "== Квота Git LFS исчерпана — берём проверенные k6/xk6 из последнего релиза GitHub"
+          need_k6=0
+          for f in vendor/k6/k6-linux-amd64 vendor/k6/k6-linux-arm64 vendor/xk6/xk6-linux-amd64 vendor/xk6/xk6-linux-arm64; do
+            if [ "$(wc -c < "$f" 2>/dev/null || echo 0)" -lt 1000000 ]; then
+              need_k6=1
+            fi
+          done
+          if [ "$need_k6" -eq 1 ]; then
+            echo "== Квота Git LFS исчерпана (полностью или частично) — берём проверенные k6/xk6 из последнего релиза GitHub"
             TMP_REL="$(mktemp -d)"
             curl -fsSL --retry 3 -o "$TMP_REL/prev.zip" "https://github.com/${GITHUB_REPOSITORY}/releases/latest/download/k6-lab-portable.zip"
             unzip -q "$TMP_REL/prev.zip" "k6-lab/dist/k6/*" "k6-lab/dist/xk6/*" -d "$TMP_REL"
@@ -31,13 +37,16 @@ jobs:
             done
             rm -rf "$TMP_REL"
           fi
+          mkdir -p vendor/jre
           if [ "$(wc -c < vendor/jre/temurin-jre17-linux-amd64.tar.gz 2>/dev/null || echo 0)" -lt 1000000 ]; then
-            echo "== Скачивание Temurin JRE 17 с Adoptium API"
-            mkdir -p vendor/jre
+            echo "== Скачивание Temurin JRE 17 (x64) с Adoptium API"
             curl -fsSL --retry 3 -o vendor/jre/temurin-jre17-linux-amd64.tar.gz "https://api.adoptium.net/v3/binary/latest/17/ga/linux/x64/jre/hotspot/normal/eclipse"
+          fi
+          if [ "$(wc -c < vendor/jre/temurin-jre17-linux-arm64.tar.gz 2>/dev/null || echo 0)" -lt 1000000 ]; then
+            echo "== Скачивание Temurin JRE 17 (aarch64) с Adoptium API"
             curl -fsSL --retry 3 -o vendor/jre/temurin-jre17-linux-arm64.tar.gz "https://api.adoptium.net/v3/binary/latest/17/ga/linux/aarch64/jre/hotspot/normal/eclipse"
           fi
-      - uses: actions/setup-java@v4
+      - uses: actions/setup-java@v5
         with:
           distribution: temurin
           java-version: '17'
