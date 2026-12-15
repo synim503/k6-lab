@@ -345,9 +345,9 @@ export function McpPage() {
       ),
     },
     claude: {
-      title: 'Claude Code CLI',
-      hint: 'Выполните команду в терминале для регистрации удалённого HTTP MCP-сервера k6-lab.',
-      code: `claude mcp add --transport http k6-lab "${httpUrl}" --header "Authorization: Bearer ${tokenPlaceholder}"`,
+      title: 'Claude Code CLI / VS Code',
+      hint: 'Выполните команду в терминале для глобальной регистрации (-s user) удалённого HTTP MCP-сервера k6-lab.',
+      code: `claude mcp add -s user --transport http k6-lab "${httpUrl}" --header "Authorization: Bearer ${tokenPlaceholder}"`,
     },
     sse: {
       title: 'Continue / клиенты HTTP+SSE (2024-11-05)',

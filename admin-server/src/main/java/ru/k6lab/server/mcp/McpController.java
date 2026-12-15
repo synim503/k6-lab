@@ -38,7 +38,8 @@ import java.util.Map;
 public class McpController {
 
     public static final String HEADER_MCP_SESSION = "Mcp-Session-Id";
-    private static final long SSE_TIMEOUT_MS = 30 * 60_000L;
+    /** Бессрочный SSE-канал (поддерживается периодическим keep-alive комментарием в McpProtocolService). */
+    private static final long SSE_TIMEOUT_MS = 0L;
 
     private final McpProtocolService protocol;
     private final McpToolService tools;
@@ -116,8 +117,10 @@ public class McpController {
         String acc = accept != null ? accept.toLowerCase(Locale.ROOT) : "";
         if (acc.contains("text/event-stream") && !acc.contains("application/json")) {
             SseEmitter emitter = new SseEmitter(SSE_TIMEOUT_MS);
+            synchronized (emitter) {
+                emitter.send(SseEmitter.event().comment("k6-lab mcp stream connected"));
+            }
             protocol.openSseSession(ctx.username(), emitter);
-            emitter.send(SseEmitter.event().comment("k6-lab mcp stream connected"));
             return emitter;
         }
 
@@ -153,7 +156,9 @@ public class McpController {
         McpProtocolService.McpSession session = protocol.openSseSession(ctx.username(), emitter);
         String ctxPath = req.getContextPath() != null ? req.getContextPath() : "";
         String messagesEndpoint = ctxPath + "/mcp/messages?sessionId=" + session.id();
-        emitter.send(SseEmitter.event().name("endpoint").data(messagesEndpoint));
+        synchronized (emitter) {
+            emitter.send(SseEmitter.event().name("endpoint").data(messagesEndpoint));
+        }
         return emitter;
     }
 

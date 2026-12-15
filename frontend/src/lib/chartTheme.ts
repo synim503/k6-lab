@@ -192,6 +192,7 @@ export interface CategoryStepSpan {
   fromIdx: number;
   toIdx: number;
   label?: string;
+  clippedStart?: boolean;
 }
 
 /**
@@ -201,7 +202,8 @@ export interface CategoryStepSpan {
 export function createCategoryPhasesAndStepsPlugin(
   phases: string[],
   steps: CategoryStepSpan[],
-  isDark: boolean
+  isDark: boolean,
+  showStepPillsAlways = false
 ): Plugin<'line'> {
   return {
     id: 'k6UnifiedCategoryZones',
@@ -255,15 +257,15 @@ export function createCategoryPhasesAndStepsPlugin(
       }
 
       // 2. Зебра и вертикальные границы ступеней
-      steps.forEach((st, idx) => {
+      steps.forEach((st) => {
         if (st.toIdx < st.fromIdx) return;
         const x0 = Math.max(area.left, xs.getPixelForValue(st.fromIdx));
         const x1 = Math.min(area.right, xs.getPixelForValue(st.toIdx));
-        if (x1 > x0 + 1 && idx % 2 === 1) {
+        if (x1 > x0 + 1 && st.stepNo % 2 === 0) {
           ctx.fillStyle = isDark ? 'rgba(129, 140, 248, 0.06)' : 'rgba(99, 102, 241, 0.04)';
           ctx.fillRect(x0, area.top, x1 - x0, area.bottom - area.top);
         }
-        if (x0 > area.left + 2) {
+        if (!st.clippedStart && x0 > area.left + 2) {
           ctx.strokeStyle = isDark ? 'rgba(129, 140, 248, 0.42)' : 'rgba(99, 102, 241, 0.34)';
           ctx.setLineDash([3, 3]);
           ctx.lineWidth = 1;
@@ -328,7 +330,7 @@ export function createCategoryPhasesAndStepsPlugin(
         i = j + 1;
       }
 
-      if (steps.length >= 2) {
+      if (steps.length >= 2 || (showStepPillsAlways && steps.length >= 1)) {
         for (const st of steps) {
           if (st.toIdx < st.fromIdx) continue;
           const x0 = Math.max(area.left, xs.getPixelForValue(st.fromIdx));
@@ -368,6 +370,8 @@ export function buildUnifiedLineOptions({
   stacked = false,
   showBottomLegend = false,
   animate = false,
+  pointRadius = 0,
+  tooltipTitleCallback,
 }: {
   isDark: boolean;
   xType?: 'linear' | 'category';
@@ -376,6 +380,8 @@ export function buildUnifiedLineOptions({
   stacked?: boolean;
   showBottomLegend?: boolean;
   animate?: boolean;
+  pointRadius?: number;
+  tooltipTitleCallback?: (dataIndex: number, fallbackTitle: string) => string;
 }): ChartOptions<'line'> {
   const tickColor = isDark ? '#9fb0c9' : '#64748b';
   const titleColor = isDark ? '#cbd5e1' : '#475569';
@@ -446,11 +452,22 @@ export function buildUnifiedLineOptions({
         padding: 10,
         cornerRadius: 8,
         boxPadding: 4,
+        ...(tooltipTitleCallback
+          ? {
+              callbacks: {
+                title(items) {
+                  const first = items[0];
+                  if (!first) return '';
+                  return tooltipTitleCallback(first.dataIndex, first.label || '');
+                },
+              },
+            }
+          : {}),
       },
     },
     elements: {
       line: { tension: 0 },
-      point: { radius: 0, hoverRadius: 4, hoverBorderWidth: 2 },
+      point: { radius: pointRadius, hoverRadius: Math.max(4, pointRadius + 1.5), hoverBorderWidth: 2 },
     },
   };
 }

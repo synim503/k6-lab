@@ -7,6 +7,7 @@ import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 import org.springframework.beans.factory.ObjectProvider;
 import org.springframework.boot.info.BuildProperties;
+import org.springframework.scheduling.annotation.Scheduled;
 import org.springframework.stereotype.Service;
 import org.springframework.web.servlet.mvc.method.annotation.SseEmitter;
 import ru.k6lab.server.mcp.McpSchema.CallContext;
@@ -53,7 +54,7 @@ public class McpProtocolService {
         this.toolService = toolService;
         this.prettyMapper = springMapper.copy().disable(SerializationFeature.WRITE_DATES_AS_TIMESTAMPS);
         BuildProperties bp = buildProps.getIfAvailable();
-        this.serverVersion = bp != null && bp.getVersion() != null ? bp.getVersion() : "0.1.89";
+        this.serverVersion = bp != null && bp.getVersion() != null ? bp.getVersion() : "0.1.90";
     }
 
     public String serverVersion() {
@@ -305,7 +306,26 @@ public class McpProtocolService {
 
     public void sendOverSse(SseEmitter emitter, Object payload) throws IOException {
         String json = prettyMapper.writeValueAsString(payload);
-        emitter.send(SseEmitter.event().name("message").data(json));
+        synchronized (emitter) {
+            emitter.send(SseEmitter.event().name("message").data(json));
+        }
+    }
+
+    @Scheduled(fixedDelay = 20_000)
+    public void keepAliveSseSessions() {
+        for (var entry : sessions.entrySet()) {
+            SseEmitter emitter = entry.getValue().emitter();
+            if (emitter == null) {
+                continue;
+            }
+            try {
+                synchronized (emitter) {
+                    emitter.send(SseEmitter.event().comment("ka"));
+                }
+            } catch (IOException | IllegalStateException ex) {
+                sessions.remove(entry.getKey());
+            }
+        }
     }
 
     private static Map<String, Object> toolCallPayload(String text, Object structured, boolean isError) {

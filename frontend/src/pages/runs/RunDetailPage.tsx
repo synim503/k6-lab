@@ -62,6 +62,7 @@ import {
   Upload,
   WrapText,
   X,
+  ZoomOut,
 } from 'lucide-react';
 import { apiFetch } from '@/lib/api';
 import { DashboardImportModal } from '@/components/charts/DashboardImportModal';
@@ -245,6 +246,44 @@ function logLineSignature(l: any): string {
   return `${l?.id ?? ''}|${l?.ts ?? l?.timestamp ?? ''}|${l?.generatorId ?? ''}|${l?.level ?? ''}|${l?.line ?? ''}`;
 }
 
+function fmtCompactDuration(sec: number): string {
+  const s = Math.max(0, Math.round(sec || 0));
+  const h = Math.floor(s / 3600);
+  const m = Math.floor((s % 3600) / 60);
+  const r = s % 60;
+  if (h > 0) return m > 0 ? `${h}ч ${m}м` : `${h}ч`;
+  if (m > 0) return r > 0 && m < 15 ? `${m}м ${r}с` : `${m}м`;
+  return `${r}с`;
+}
+
+type ChartTimePreset = 'all' | '1m' | '5m' | '15m' | '30m' | '1h' | '3h' | '6h';
+
+type ChartTimeRange =
+  | { kind: 'preset'; preset: ChartTimePreset }
+  | { kind: 'step'; stepNo: number }
+  | { kind: 'custom'; fromMs: number; toMs: number };
+
+const CHART_PRESET_SECONDS: Record<Exclude<ChartTimePreset, 'all'>, number> = {
+  '1m': 60,
+  '5m': 5 * 60,
+  '15m': 15 * 60,
+  '30m': 30 * 60,
+  '1h': 3600,
+  '3h': 3 * 3600,
+  '6h': 6 * 3600,
+};
+
+const CHART_PRESET_LABELS: Record<ChartTimePreset, string> = {
+  all: 'Весь тест',
+  '1m': 'Последняя 1 мин',
+  '5m': 'Последние 5 мин',
+  '15m': 'Последние 15 мин',
+  '30m': 'Последние 30 мин',
+  '1h': 'Последний 1 ч',
+  '3h': 'Последние 3 ч',
+  '6h': 'Последние 6 ч',
+};
+
 interface GrafanaChartSeries {
   group: string;
   label: string;
@@ -254,39 +293,479 @@ interface GrafanaChartSeries {
   data: (number | null)[];
 }
 
+function pixelToCategoryIndex(chart: ChartJS<'line'>, px: number, count: number): number {
+  const xs = chart.scales?.x;
+  const area = chart.chartArea;
+  if (!xs || !area || count <= 1) return 0;
+  const clampedPx = Math.max(area.left, Math.min(area.right, px));
+  const raw = xs.getValueForPixel(clampedPx);
+  if (typeof raw === 'number' && Number.isFinite(raw)) {
+    return Math.max(0, Math.min(count - 1, Math.round(raw)));
+  }
+  const ratio = (clampedPx - area.left) / Math.max(1, area.right - area.left);
+  return Math.max(0, Math.min(count - 1, Math.round(ratio * (count - 1))));
+}
+
+function ChartTimeRangeToolbar({
+  chartTimeRange,
+  isZoomed,
+  canZoomBack,
+  isLive,
+  firstDataMs,
+  lastDataMs,
+  visibleFromMs,
+  visibleToMs,
+  visiblePointsCount,
+  totalPointsCount,
+  runSteps,
+  onSelectPreset,
+  onSelectStep,
+  onSelectCustomRange,
+  onZoomBack,
+  onZoomOut2x,
+  onPan,
+}: {
+  chartTimeRange: ChartTimeRange;
+  isZoomed: boolean;
+  canZoomBack: boolean;
+  isLive: boolean;
+  firstDataMs: number;
+  lastDataMs: number;
+  visibleFromMs: number;
+  visibleToMs: number;
+  visiblePointsCount: number;
+  totalPointsCount: number;
+  runSteps: any[];
+  onSelectPreset: (preset: ChartTimePreset) => void;
+  onSelectStep: (stepNo: number) => void;
+  onSelectCustomRange: (fromMs: number, toMs: number) => void;
+  onZoomBack: () => void;
+  onZoomOut2x: () => void;
+  onPan: (dir: -1 | 1) => void;
+}) {
+  const [menuOpen, setMenuOpen] = useState(false);
+  const [customFromInput, setCustomFromInput] = useState('');
+  const [customToInput, setCustomToInput] = useState('');
+  const menuRef = useRef<HTMLDivElement>(null);
+
+  useEffect(() => {
+    if (!menuOpen) return;
+    setCustomFromInput(toLocalDatetimeValue(visibleFromMs || firstDataMs));
+    setCustomToInput(toLocalDatetimeValue(visibleToMs || lastDataMs));
+    const onDoc = (e: MouseEvent) => {
+      if (menuRef.current && !menuRef.current.contains(e.target as Node)) {
+        setMenuOpen(false);
+      }
+    };
+    const onKey = (e: KeyboardEvent) => {
+      if (e.key === 'Escape') setMenuOpen(false);
+    };
+    document.addEventListener('mousedown', onDoc);
+    window.addEventListener('keydown', onKey);
+    return () => {
+      document.removeEventListener('mousedown', onDoc);
+      window.removeEventListener('keydown', onKey);
+    };
+  }, [menuOpen, visibleFromMs, visibleToMs, firstDataMs, lastDataMs]);
+
+  const visibleSpanSec =
+    visibleFromMs > 0 && visibleToMs >= visibleFromMs ? Math.round((visibleToMs - visibleFromMs) / 1000) : 0;
+  const sameDay =
+    visibleFromMs > 0 &&
+    visibleToMs > 0 &&
+    new Date(visibleFromMs).toDateString() === new Date(visibleToMs).toDateString();
+  const rangeText =
+    visibleFromMs > 0 && visibleToMs > 0
+      ? sameDay
+        ? `${fmtTimeOnly(visibleFromMs)} — ${fmtTimeOnly(visibleToMs)}`
+        : `${stampMs(visibleFromMs)} — ${stampMs(visibleToMs)}`
+      : '';
+
+  const quickPresets: { key: ChartTimePreset; shortLabel: string }[] = [
+    { key: 'all', shortLabel: 'Весь тест' },
+    { key: '5m', shortLabel: 'Последние 5 мин' },
+    { key: '15m', shortLabel: '15 мин' },
+    { key: '30m', shortLabel: '30 мин' },
+    { key: '1h', shortLabel: '1 ч' },
+  ];
+
+  const isQuickPreset =
+    chartTimeRange.kind === 'preset' && quickPresets.some((p) => p.key === chartTimeRange.preset);
+
+  const extraActiveLabel =
+    chartTimeRange.kind === 'step'
+      ? `Ступень ${chartTimeRange.stepNo}`
+      : chartTimeRange.kind === 'preset' && !isQuickPreset
+        ? CHART_PRESET_LABELS[chartTimeRange.preset]
+        : chartTimeRange.kind === 'custom'
+          ? rangeText || 'Участок'
+          : null;
+
+  const validSteps = (runSteps || []).filter((st: any) => {
+    const s = new Date(st?.rampStartAt || st?.holdStartAt || 0).getTime();
+    const e = new Date(st?.holdEndAt || 0).getTime();
+    return Number.isFinite(s) && Number.isFinite(e) && e > s;
+  });
+
+  const handleApplyManualRange = () => {
+    const fMs = fromLocalDatetimeValue(customFromInput);
+    const tMs = fromLocalDatetimeValue(customToInput);
+    if (!fMs || !tMs) {
+      toast.error('Укажите корректное время начала и окончания диапазона');
+      return;
+    }
+    if (tMs <= fMs) {
+      toast.error('Время окончания должно быть позже времени начала');
+      return;
+    }
+    onSelectCustomRange(fMs, tMs);
+    setMenuOpen(false);
+  };
+
+  return (
+    <div className="flex flex-wrap items-center justify-between gap-2 rounded-xl border border-slate-200 dark:border-[#2a3650] bg-white dark:bg-[#151c2c] px-3 py-2">
+      <div className="flex flex-wrap items-center gap-2 text-xs text-slate-500 dark:text-slate-400 min-w-0">
+        <span className="inline-flex items-center gap-1.5 font-medium text-slate-700 dark:text-slate-200">
+          <Clock className="h-3.5 w-3.5 text-indigo-600 dark:text-indigo-400 shrink-0" />
+          {rangeText ? (
+            <span className="font-mono">{rangeText}</span>
+          ) : (
+            <span>Графики прогона</span>
+          )}
+        </span>
+        {visibleSpanSec > 0 && (
+          <Badge variant={isZoomed ? 'info' : 'neutral'}>{fmtCompactDuration(visibleSpanSec)}</Badge>
+        )}
+        {isLive && chartTimeRange.kind === 'preset' && (
+          <span
+            className="inline-flex items-center gap-1 text-[11px] text-emerald-700 dark:text-emerald-400"
+            title="Окно графиков автоматически сдвигается с поступлением новых точек"
+          >
+            <span className="h-1.5 w-1.5 rounded-full bg-emerald-500 animate-pulse" />
+            live
+          </span>
+        )}
+        <span className="hidden md:inline text-[11px] text-slate-400 dark:text-slate-500">
+          {isZoomed
+            ? `Показано точек: ${visiblePointsCount} из ${totalPointsCount} · двойной клик по графику — весь тест`
+            : 'Выделите участок мышью на графике для приближения (как в Grafana)'}
+        </span>
+      </div>
+
+      <div className="flex flex-wrap items-center gap-1.5 ml-auto">
+        {isZoomed && (
+          <div className="inline-flex items-center rounded-lg border border-slate-200 dark:border-[#32405f] bg-slate-50 dark:bg-[#1b2438] overflow-hidden">
+            <button
+              type="button"
+              onClick={() => onPan(-1)}
+              disabled={visibleFromMs <= firstDataMs + 1000}
+              title="Сдвинуть окно назад по времени"
+              className="inline-flex items-center justify-center h-7 w-7 text-slate-600 dark:text-slate-300 hover:bg-slate-200/70 dark:hover:bg-slate-700/60 border-r border-slate-200 dark:border-[#32405f] cursor-pointer disabled:opacity-35 disabled:cursor-not-allowed"
+            >
+              <ChevronLeft className="h-3.5 w-3.5" />
+            </button>
+            <button
+              type="button"
+              onClick={onZoomOut2x}
+              title="Отдалить масштаб 2× (Zoom out)"
+              className="inline-flex items-center gap-1 h-7 px-2 text-[11px] font-medium text-slate-700 dark:text-slate-200 hover:bg-slate-200/70 dark:hover:bg-slate-700/60 border-r border-slate-200 dark:border-[#32405f] cursor-pointer"
+            >
+              <ZoomOut className="h-3.5 w-3.5 text-indigo-600 dark:text-indigo-400" />
+              <span className="hidden sm:inline">Отдалить</span>
+            </button>
+            <button
+              type="button"
+              onClick={() => onPan(1)}
+              disabled={visibleToMs >= lastDataMs - 1000}
+              title="Сдвинуть окно вперёд по времени"
+              className="inline-flex items-center justify-center h-7 w-7 text-slate-600 dark:text-slate-300 hover:bg-slate-200/70 dark:hover:bg-slate-700/60 cursor-pointer disabled:opacity-35 disabled:cursor-not-allowed"
+            >
+              <ChevronRight className="h-3.5 w-3.5" />
+            </button>
+          </div>
+        )}
+
+        {canZoomBack && (
+          <button
+            type="button"
+            onClick={onZoomBack}
+            title="Вернуться к предыдущему масштабу"
+            className="inline-flex items-center gap-1 h-7 px-2 rounded-lg border border-slate-200 dark:border-[#32405f] bg-white dark:bg-[#1b2438] text-[11px] font-medium text-slate-600 dark:text-slate-300 hover:bg-slate-50 dark:hover:bg-slate-800 cursor-pointer"
+          >
+            <RotateCcw className="h-3 w-3" />
+            <span className="hidden sm:inline">Назад</span>
+          </button>
+        )}
+
+        {extraActiveLabel && (
+          <span className="inline-flex items-center gap-1 h-7 pl-2.5 pr-1.5 rounded-lg bg-indigo-600 text-white text-xs font-medium shadow-2xs">
+            <span className="font-mono text-[11px]">{extraActiveLabel}</span>
+            <button
+              type="button"
+              onClick={() => onSelectPreset('all')}
+              title="Сбросить на весь тест"
+              className="inline-flex items-center justify-center h-4 w-4 rounded hover:bg-indigo-500 cursor-pointer"
+            >
+              <X className="h-3 w-3" />
+            </button>
+          </span>
+        )}
+
+        <div ref={menuRef} className="relative inline-flex">
+          <div className="inline-flex items-center rounded-lg border border-slate-300 dark:border-[#32405f] bg-white dark:bg-[#1b2438] overflow-hidden">
+            {quickPresets.map((p) => {
+              const active = chartTimeRange.kind === 'preset' && chartTimeRange.preset === p.key;
+              return (
+                <button
+                  key={p.key}
+                  type="button"
+                  onClick={() => onSelectPreset(p.key)}
+                  className={`h-7 px-2.5 text-xs font-medium border-r border-slate-200 dark:border-[#32405f] transition-colors cursor-pointer ${
+                    active
+                      ? 'bg-indigo-600 text-white'
+                      : 'text-slate-600 dark:text-slate-300 hover:bg-slate-50 dark:hover:bg-slate-800'
+                  }`}
+                >
+                  {p.shortLabel}
+                </button>
+              );
+            })}
+
+            <button
+              type="button"
+              onClick={() => setMenuOpen((v) => !v)}
+              title="Дополнительные диапазоны времени, ступени и ручной выбор интервала"
+              className={`inline-flex items-center gap-1 h-7 px-2 text-xs font-medium cursor-pointer transition-colors ${
+                menuOpen
+                  ? 'bg-slate-100 dark:bg-slate-800 text-indigo-600 dark:text-indigo-300'
+                  : 'text-slate-600 dark:text-slate-300 hover:bg-slate-50 dark:hover:bg-slate-800'
+              }`}
+            >
+              <ChevronDown className="h-3.5 w-3.5" />
+            </button>
+          </div>
+
+          {menuOpen && (
+            <div className="absolute right-0 top-full mt-1.5 z-40 w-80 rounded-xl border border-slate-200 dark:border-[#32405f] bg-white dark:bg-[#161d2c] p-3 shadow-xl space-y-3 text-xs">
+              <div>
+                <div className="text-[11px] font-semibold uppercase tracking-wide text-slate-400 mb-1.5">
+                  Быстрый выбор диапазона
+                </div>
+                <div className="grid grid-cols-2 gap-1">
+                  {(['all', '1m', '5m', '15m', '30m', '1h', '3h', '6h'] as ChartTimePreset[]).map((pk) => {
+                    const active = chartTimeRange.kind === 'preset' && chartTimeRange.preset === pk;
+                    return (
+                      <button
+                        key={pk}
+                        type="button"
+                        onClick={() => {
+                          onSelectPreset(pk);
+                          setMenuOpen(false);
+                        }}
+                        className={`text-left rounded-lg px-2.5 py-1.5 font-medium cursor-pointer transition-colors ${
+                          active
+                            ? 'bg-indigo-600 text-white'
+                            : 'text-slate-700 dark:text-slate-200 hover:bg-slate-100 dark:hover:bg-slate-800'
+                        }`}
+                      >
+                        {CHART_PRESET_LABELS[pk]}
+                      </button>
+                    );
+                  })}
+                </div>
+              </div>
+
+              {validSteps.length >= 2 && (
+                <div className="border-t border-slate-100 dark:border-[#2a3650] pt-2.5">
+                  <div className="text-[11px] font-semibold uppercase tracking-wide text-slate-400 mb-1.5">
+                    Перейти к ступени нагрузки
+                  </div>
+                  <div className="flex flex-wrap gap-1 max-h-28 overflow-y-auto">
+                    {validSteps.map((stItem: any) => {
+                      const active = chartTimeRange.kind === 'step' && chartTimeRange.stepNo === stItem.stepNo;
+                      return (
+                        <button
+                          key={stItem.stepNo}
+                          type="button"
+                          onClick={() => {
+                            onSelectStep(stItem.stepNo);
+                            setMenuOpen(false);
+                          }}
+                          className={`rounded-md px-2 py-1 text-[11px] font-medium border cursor-pointer ${
+                            active
+                              ? 'border-indigo-600 bg-indigo-600 text-white'
+                              : 'border-slate-200 dark:border-[#32405f] bg-slate-50 dark:bg-[#1b2438] text-slate-700 dark:text-slate-200 hover:bg-slate-100 dark:hover:bg-slate-800'
+                          }`}
+                        >
+                          С{stItem.stepNo}
+                          {stItem.levelPct != null ? ` (${fmtNum(stItem.levelPct, 0)}%)` : ''}
+                        </button>
+                      );
+                    })}
+                  </div>
+                </div>
+              )}
+
+              <div className="border-t border-slate-100 dark:border-[#2a3650] pt-2.5 space-y-2">
+                <div className="text-[11px] font-semibold uppercase tracking-wide text-slate-400">
+                  Точный интервал (От / До)
+                </div>
+                <div className="space-y-1.5">
+                  <div>
+                    <label className="block text-[11px] text-slate-500 mb-0.5">От</label>
+                    <Input
+                      type="datetime-local"
+                      step={1}
+                      value={customFromInput}
+                      onChange={(e) => setCustomFromInput(e.target.value)}
+                      className="h-7 text-xs font-mono"
+                    />
+                  </div>
+                  <div>
+                    <label className="block text-[11px] text-slate-500 mb-0.5">До</label>
+                    <Input
+                      type="datetime-local"
+                      step={1}
+                      value={customToInput}
+                      onChange={(e) => setCustomToInput(e.target.value)}
+                      className="h-7 text-xs font-mono"
+                    />
+                  </div>
+                </div>
+                <div className="flex items-center justify-end gap-1.5 pt-0.5">
+                  {isZoomed && (
+                    <Button
+                      variant="outline"
+                      size="xs"
+                      onClick={() => {
+                        onSelectPreset('all');
+                        setMenuOpen(false);
+                      }}
+                    >
+                      Весь тест
+                    </Button>
+                  )}
+                  <Button variant="primary" size="xs" onClick={handleApplyManualRange}>
+                    Применить диапазон
+                  </Button>
+                </div>
+              </div>
+            </div>
+          )}
+        </div>
+      </div>
+    </div>
+  );
+}
+
 function GrafanaMetricCard({
   title,
   unit,
   decimals = 1,
   labels,
+  fullLabels,
+  pointTimesMs,
   phases,
   stepSpans,
+  totalRunStepsCount = 0,
   series,
   selectable = true,
   selectedOps,
   onToggleOp,
   onResetOps,
+  isZoomed = false,
+  onSelectTimeRange,
+  onResetTimeRange,
 }: {
   title: string;
   unit: string;
   decimals?: number;
   labels: string[];
+  fullLabels?: string[];
+  pointTimesMs: number[];
   phases: string[];
   stepSpans: CategoryStepSpan[];
+  totalRunStepsCount?: number;
   series: GrafanaChartSeries[];
   firstColTitle?: string;
   selectable?: boolean;
   selectedOps: Set<string> | null;
   onToggleOp?: (op: string, multi: boolean) => void;
   onResetOps?: () => void;
+  isZoomed?: boolean;
+  onSelectTimeRange?: (fromMs: number, toMs: number) => void;
+  onResetTimeRange?: () => void;
 }) {
   const { resolvedTheme } = useTheme();
   const isDark = resolvedTheme === 'dark';
 
-  const plugin = useMemo(
-    () => createCategoryPhasesAndStepsPlugin(phases, stepSpans, isDark),
-    [phases, stepSpans, isDark]
+  const chartRef = useRef<ChartJS<'line'> | null>(null);
+  const selectionBoxRef = useRef<HTMLDivElement | null>(null);
+  const selectionBadgeRef = useRef<HTMLDivElement | null>(null);
+  const pointTimesRef = useRef<number[]>(pointTimesMs);
+  pointTimesRef.current = pointTimesMs;
+  const fullLabelsRef = useRef<string[]>(fullLabels || labels);
+  fullLabelsRef.current = fullLabels || labels;
+
+  const dragRef = useRef<{
+    active: boolean;
+    pointerId: number;
+    startX: number;
+    curX: number;
+    dragging: boolean;
+  }>({
+    active: false,
+    pointerId: -1,
+    startX: 0,
+    curX: 0,
+    dragging: false,
+  });
+
+  const hideSelectionOverlay = () => {
+    if (selectionBoxRef.current) {
+      selectionBoxRef.current.style.display = 'none';
+    }
+    if (selectionBadgeRef.current) {
+      selectionBadgeRef.current.style.display = 'none';
+    }
+  };
+
+  useEffect(() => {
+    const onKeyDown = (e: KeyboardEvent) => {
+      if (e.key === 'Escape' && dragRef.current.active) {
+        dragRef.current.active = false;
+        dragRef.current.dragging = false;
+        hideSelectionOverlay();
+      }
+    };
+    window.addEventListener('keydown', onKeyDown);
+    return () => window.removeEventListener('keydown', onKeyDown);
+  }, []);
+
+  const pluginDelegateRef = useRef(
+    createCategoryPhasesAndStepsPlugin(phases, stepSpans, isDark, totalRunStepsCount >= 2)
   );
+  pluginDelegateRef.current = createCategoryPhasesAndStepsPlugin(
+    phases,
+    stepSpans,
+    isDark,
+    totalRunStepsCount >= 2
+  );
+
+  const stablePlugin = useMemo(
+    () => ({
+      id: 'k6UnifiedCategoryZonesLive',
+      beforeDatasetsDraw(chart: any, args: any, opts: any) {
+        (pluginDelegateRef.current.beforeDatasetsDraw as any)?.(chart, args, opts);
+      },
+      afterDatasetsDraw(chart: any, args: any, opts: any) {
+        (pluginDelegateRef.current.afterDatasetsDraw as any)?.(chart, args, opts);
+      },
+    }),
+    []
+  );
+
+  const pointRadius = labels.length > 0 && labels.length <= 25 ? 3 : labels.length <= 45 ? 2 : 0;
 
   const chartOptions = useMemo(
     () =>
@@ -296,9 +775,137 @@ function GrafanaMetricCard({
         yTitle: unit,
         showBottomLegend: false,
         animate: false,
+        pointRadius,
+        tooltipTitleCallback: (dataIndex, fallbackTitle) =>
+          fullLabelsRef.current[dataIndex] || fallbackTitle,
       }),
-    [isDark, unit]
+    [isDark, unit, pointRadius]
   );
+
+  const handlePointerDown = (e: React.PointerEvent<HTMLDivElement>) => {
+    if (e.button !== 0 || !onSelectTimeRange || pointTimesRef.current.length < 2) return;
+    const chart = chartRef.current;
+    const canvas = chart?.canvas;
+    const area = chart?.chartArea;
+    if (!chart || !canvas || !area) return;
+    const rect = canvas.getBoundingClientRect();
+    const x = e.clientX - rect.left;
+    const y = e.clientY - rect.top;
+    if (x < area.left - 4 || x > area.right + 4 || y < area.top - 4 || y > area.bottom + 4) return;
+    const clampedX = Math.max(area.left, Math.min(area.right, x));
+    dragRef.current = {
+      active: true,
+      pointerId: e.pointerId,
+      startX: clampedX,
+      curX: clampedX,
+      dragging: false,
+    };
+  };
+
+  const handlePointerMove = (e: React.PointerEvent<HTMLDivElement>) => {
+    if (!dragRef.current.active) return;
+    const chart = chartRef.current;
+    const canvas = chart?.canvas;
+    const area = chart?.chartArea;
+    if (!chart || !canvas || !area) return;
+    const rect = canvas.getBoundingClientRect();
+    const x = Math.max(area.left, Math.min(area.right, e.clientX - rect.left));
+    dragRef.current.curX = x;
+
+    if (!dragRef.current.dragging && Math.abs(x - dragRef.current.startX) >= 6) {
+      dragRef.current.dragging = true;
+      try {
+        e.currentTarget.setPointerCapture(e.pointerId);
+      } catch {
+        // ignore pointer capture failures
+      }
+      try {
+        chart.setActiveElements([]);
+        chart.tooltip?.setActiveElements([], { x: 0, y: 0 });
+        chart.update('none');
+      } catch {
+        // ignore tooltip clear
+      }
+    }
+
+    if (!dragRef.current.dragging) return;
+    const leftPx = Math.min(dragRef.current.startX, x);
+    const rightPx = Math.max(dragRef.current.startX, x);
+    const widthPx = Math.max(2, rightPx - leftPx);
+
+    if (selectionBoxRef.current) {
+      const box = selectionBoxRef.current;
+      box.style.display = 'block';
+      box.style.left = `${leftPx}px`;
+      box.style.top = `${area.top}px`;
+      box.style.width = `${widthPx}px`;
+      box.style.height = `${Math.max(0, area.bottom - area.top)}px`;
+    }
+
+    const pts = pointTimesRef.current;
+    if (selectionBadgeRef.current && pts.length >= 2) {
+      const i0 = pixelToCategoryIndex(chart, leftPx, pts.length);
+      const i1 = pixelToCategoryIndex(chart, rightPx, pts.length);
+      const t0 = pts[Math.min(i0, i1)] || 0;
+      const t1 = pts[Math.max(i0, i1)] || 0;
+      const spanSec = Math.max(0, Math.round((t1 - t0) / 1000));
+      const badge = selectionBadgeRef.current;
+      badge.textContent =
+        t0 > 0 && t1 > 0
+          ? `${fmtTimeOnly(t0)} — ${fmtTimeOnly(t1)} (${fmtCompactDuration(spanSec)})`
+          : '';
+      badge.style.display = badge.textContent ? 'block' : 'none';
+      const centerPx = (leftPx + rightPx) / 2;
+      const clampedCenter = Math.max(area.left + 68, Math.min(area.right - 68, centerPx));
+      badge.style.left = `${clampedCenter}px`;
+      badge.style.top = `${area.top + 8}px`;
+    }
+  };
+
+  const finishPointerDrag = (e: React.PointerEvent<HTMLDivElement>, commit: boolean) => {
+    if (!dragRef.current.active) return;
+    const wasDragging = dragRef.current.dragging;
+    const startX = dragRef.current.startX;
+    const curX = dragRef.current.curX;
+    dragRef.current = { active: false, pointerId: -1, startX: 0, curX: 0, dragging: false };
+    hideSelectionOverlay();
+
+    if (wasDragging) {
+      try {
+        if (e.currentTarget.hasPointerCapture(e.pointerId)) {
+          e.currentTarget.releasePointerCapture(e.pointerId);
+        }
+      } catch {
+        // ignore
+      }
+    }
+
+    if (!commit || !wasDragging || !onSelectTimeRange) return;
+    const chart = chartRef.current;
+    const pts = pointTimesRef.current;
+    if (!chart || pts.length < 2) return;
+
+    const leftPx = Math.min(startX, curX);
+    const rightPx = Math.max(startX, curX);
+    if (rightPx - leftPx < 8) return;
+
+    let i0 = pixelToCategoryIndex(chart, leftPx, pts.length);
+    let i1 = pixelToCategoryIndex(chart, rightPx, pts.length);
+    if (i0 > i1) {
+      const tmp = i0;
+      i0 = i1;
+      i1 = tmp;
+    }
+    if (i0 === i1) {
+      if (i1 < pts.length - 1) i1++;
+      else if (i0 > 0) i0--;
+    }
+    const t0 = pts[i0] || 0;
+    const t1 = pts[i1] || 0;
+    if (t0 > 0 && t1 > t0) {
+      onSelectTimeRange(t0, t1);
+    }
+  };
 
   const calcStats = (arr: (number | null)[]) => {
     let n = 0;
@@ -329,17 +936,28 @@ function GrafanaMetricCard({
   }));
 
   const legendSeries = series.filter((s) => (s.inLegend === undefined ? !s.dashed : s.inLegend));
+  const canBrushZoom = Boolean(onSelectTimeRange && pointTimesMs.length >= 2);
 
   return (
     <Card className="p-4 flex flex-col">
       <div className="flex flex-wrap items-center justify-between gap-2 mb-3">
-        <div className="text-xs font-semibold text-slate-800 flex items-center gap-1.5 min-w-0">
-          <Activity className="h-4 w-4 text-indigo-600 shrink-0" />
+        <div className="text-xs font-semibold text-slate-800 dark:text-slate-100 flex items-center gap-1.5 min-w-0">
+          <Activity className="h-4 w-4 text-indigo-600 dark:text-indigo-400 shrink-0" />
           <span className="truncate" title={title}>
             {title}
           </span>
         </div>
         <div className="flex items-center gap-1.5 shrink-0">
+          {isZoomed && onResetTimeRange && (
+            <button
+              type="button"
+              onClick={onResetTimeRange}
+              title="Сбросить зум (показать весь тест)"
+              className="inline-flex items-center gap-1 rounded-md border border-indigo-200 dark:border-indigo-500/40 bg-indigo-50/70 dark:bg-indigo-500/15 px-1.5 py-0.5 text-[11px] font-medium text-indigo-700 dark:text-indigo-300 hover:bg-indigo-100 dark:hover:bg-indigo-500/25 cursor-pointer"
+            >
+              <ZoomOut className="h-3 w-3" />
+            </button>
+          )}
           {unit && <Badge variant="neutral">{unit}</Badge>}
           {selectable && selectedOps && onResetOps && (
             <Button variant="outline" size="xs" onClick={onResetOps}>
@@ -349,17 +967,37 @@ function GrafanaMetricCard({
         </div>
       </div>
 
-      <div className="h-60 w-full">
+      <div
+        className={`relative h-60 w-full select-none ${canBrushZoom ? 'cursor-crosshair' : ''}`}
+        onPointerDown={handlePointerDown}
+        onPointerMove={handlePointerMove}
+        onPointerUp={(e) => finishPointerDrag(e, true)}
+        onPointerCancel={(e) => finishPointerDrag(e, false)}
+        onDoubleClick={() => {
+          if (isZoomed && onResetTimeRange) onResetTimeRange();
+        }}
+      >
         <Line
-          key={`${title}-${isDark}-${phases.length}-${stepSpans.length}`}
-          plugins={[plugin]}
+          ref={chartRef}
+          key={`${title}-${isDark}`}
+          plugins={[stablePlugin]}
           data={{ labels, datasets }}
           options={chartOptions}
+        />
+        <div
+          ref={selectionBoxRef}
+          style={{ display: 'none' }}
+          className="pointer-events-none absolute border-x-2 border-indigo-500 bg-indigo-500/20 dark:border-indigo-400 dark:bg-indigo-400/20"
+        />
+        <div
+          ref={selectionBadgeRef}
+          style={{ display: 'none' }}
+          className="pointer-events-none absolute -translate-x-1/2 rounded-md bg-slate-900/92 dark:bg-slate-950/95 px-2 py-0.5 text-[10px] font-mono font-medium text-white shadow-md whitespace-nowrap ring-1 ring-indigo-400/50"
         />
       </div>
 
       {legendSeries.length > 0 && (
-        <div className="mt-3 pt-2.5 border-t border-slate-100 flex flex-wrap items-center gap-1.5">
+        <div className="mt-3 pt-2.5 border-t border-slate-100 dark:border-[#253047] flex flex-wrap items-center gap-1.5">
           {legendSeries.map((s) => {
             const st = calcStats(s.data);
             const off = selectable && !!selectedOps && !selectedOps.has(s.group);
@@ -379,15 +1017,15 @@ function GrafanaMetricCard({
                   selectable ? 'cursor-pointer' : 'cursor-default'
                 } ${
                   off
-                    ? 'opacity-40 border-slate-200 bg-slate-50 text-slate-500'
+                    ? 'opacity-40 border-slate-200 dark:border-slate-700 bg-slate-50 dark:bg-slate-800/40 text-slate-500'
                     : highlighted
-                      ? 'border-indigo-400 bg-indigo-50/80 text-indigo-950 font-semibold'
-                      : 'border-slate-200 bg-slate-50/70 text-slate-700 hover:bg-slate-100'
+                      ? 'border-indigo-400 bg-indigo-50/80 dark:bg-indigo-500/20 text-indigo-950 dark:text-indigo-100 font-semibold'
+                      : 'border-slate-200 dark:border-[#2d3a56] bg-slate-50/70 dark:bg-[#1a2336] text-slate-700 dark:text-slate-200 hover:bg-slate-100 dark:hover:bg-slate-800'
                 }`}
               >
                 <span className="h-2.5 w-2.5 rounded-xs shrink-0" style={{ background: s.color }} />
                 <span className="font-medium truncate max-w-[140px]">{s.group}</span>
-                <span className="font-mono text-[10px] text-slate-500">
+                <span className="font-mono text-[10px] text-slate-500 dark:text-slate-400">
                   {fmtNum(st.last, decimals)} · ср. {fmtNum(st.mean, decimals)} · макс. {fmtNum(st.max, decimals)}
                 </span>
               </button>
@@ -427,6 +1065,8 @@ export function RunDetailPage() {
     }
   });
   const [selectedOps, setSelectedOps] = useState<Set<string> | null>(null);
+  const [chartTimeRange, setChartTimeRange] = useState<ChartTimeRange>({ kind: 'preset', preset: 'all' });
+  const [chartZoomHistory, setChartZoomHistory] = useState<ChartTimeRange[]>([]);
 
   // Results & Report Studio state
   const [repCustomTitle, setRepCustomTitle] = useState('');
@@ -490,6 +1130,8 @@ export function RunDetailPage() {
 
   useEffect(() => {
     metricsAccRef.current = { runId: id || '', lastTs: 0, points: [] };
+    setChartTimeRange({ kind: 'preset', preset: 'all' });
+    setChartZoomHistory([]);
   }, [id]);
 
   useEffect(() => {
@@ -1376,8 +2018,10 @@ export function RunDetailPage() {
       hasData: deduped.some((m) => m.phase !== 'init'),
       lastPoint,
       labels,
+      pointTimesMs,
       phases,
       stepSpans,
+      totalStepsCount: rawRunSteps.length,
       rateSeries,
       pctSeries,
       iterSeries,
@@ -1386,6 +2030,225 @@ export function RunDetailPage() {
       dropSeries,
     };
   }, [metricsPoints, detail?.steps]);
+
+  const viewMetrics = useMemo(() => {
+    const pts = parsedMetrics.pointTimesMs;
+    const n = pts.length;
+    if (!parsedMetrics.hasData || n === 0) {
+      return {
+        axisLabels: parsedMetrics.labels,
+        fullLabels: parsedMetrics.labels,
+        pointTimesMs: pts,
+        phases: parsedMetrics.phases,
+        stepSpans: parsedMetrics.stepSpans,
+        rateSeries: parsedMetrics.rateSeries,
+        pctSeries: parsedMetrics.pctSeries,
+        iterSeries: parsedMetrics.iterSeries,
+        errSeries: parsedMetrics.errSeries,
+        vusSeries: parsedMetrics.vusSeries,
+        dropSeries: parsedMetrics.dropSeries,
+        firstDataMs: 0,
+        lastDataMs: 0,
+        visibleFromMs: 0,
+        visibleToMs: 0,
+        visiblePointsCount: 0,
+        totalPointsCount: n,
+        isZoomed: false,
+      };
+    }
+
+    let firstDataMs = 0;
+    let lastDataMs = 0;
+    for (let k = 0; k < n; k++) {
+      const t = pts[k] || 0;
+      if (t > 0) {
+        if (firstDataMs === 0) firstDataMs = t;
+        lastDataMs = t;
+      }
+    }
+
+    let startIdx = 0;
+    let endIdx = n - 1;
+    let isZoomed = false;
+
+    if (!(chartTimeRange.kind === 'preset' && chartTimeRange.preset === 'all')) {
+      isZoomed = true;
+      let targetFromMs = firstDataMs;
+      let targetToMs = lastDataMs;
+
+      if (chartTimeRange.kind === 'preset' && chartTimeRange.preset !== 'all') {
+        const durMs = CHART_PRESET_SECONDS[chartTimeRange.preset] * 1000;
+        targetToMs = lastDataMs;
+        targetFromMs = lastDataMs - durMs;
+      } else if (chartTimeRange.kind === 'step') {
+        const stItem = (detail?.steps || []).find((s: any) => s?.stepNo === chartTimeRange.stepNo);
+        if (stItem) {
+          const hs = new Date(stItem.rampStartAt || stItem.holdStartAt || 0).getTime();
+          const he = new Date(stItem.holdEndAt || 0).getTime();
+          if (Number.isFinite(hs) && Number.isFinite(he) && he > hs) {
+            targetFromMs = hs;
+            targetToMs = he;
+          }
+        }
+      } else if (chartTimeRange.kind === 'custom') {
+        targetFromMs = Math.min(chartTimeRange.fromMs, chartTimeRange.toMs);
+        targetToMs = Math.max(chartTimeRange.fromMs, chartTimeRange.toMs);
+      }
+
+      let sIdx = -1;
+      let eIdx = -1;
+      for (let k = 0; k < n; k++) {
+        const t = pts[k];
+        if (!t) continue;
+        if (t >= targetFromMs - 500 && sIdx < 0) sIdx = k;
+        if (t <= targetToMs + 500) eIdx = k;
+      }
+
+      if (sIdx < 0 || eIdx < sIdx) {
+        const mid = (targetFromMs + targetToMs) / 2;
+        let nearest = 0;
+        let bestDist = Infinity;
+        for (let k = 0; k < n; k++) {
+          const d = Math.abs((pts[k] || 0) - mid);
+          if (d < bestDist) {
+            bestDist = d;
+            nearest = k;
+          }
+        }
+        sIdx = Math.max(0, nearest - 1);
+        eIdx = Math.min(n - 1, nearest + 1);
+      }
+
+      if (eIdx === sIdx && n >= 2) {
+        if (eIdx < n - 1) eIdx++;
+        else if (sIdx > 0) sIdx--;
+      }
+
+      startIdx = sIdx;
+      endIdx = eIdx;
+    }
+
+    const sliceEnd = endIdx + 1;
+    const visPointTimesMs = pts.slice(startIdx, sliceEnd);
+    const visFullLabels = parsedMetrics.labels.slice(startIdx, sliceEnd);
+    const visFromMs = visPointTimesMs[0] || firstDataMs;
+    const visToMs = visPointTimesMs[visPointTimesMs.length - 1] || lastDataMs;
+
+    const sameDay =
+      visFromMs > 0 &&
+      visToMs > 0 &&
+      new Date(visFromMs).toDateString() === new Date(visToMs).toDateString();
+    const axisLabels = sameDay
+      ? visPointTimesMs.map((t, i) => (t > 0 ? new Date(t).toTimeString().slice(0, 8) : visFullLabels[i] || ''))
+      : visFullLabels;
+
+    const visPhases = parsedMetrics.phases.slice(startIdx, sliceEnd);
+    const visStepSpans: CategoryStepSpan[] = [];
+    for (const sp of parsedMetrics.stepSpans) {
+      if (sp.toIdx < startIdx || sp.fromIdx > endIdx) continue;
+      visStepSpans.push({
+        stepNo: sp.stepNo,
+        fromIdx: Math.max(0, sp.fromIdx - startIdx),
+        toIdx: Math.min(endIdx - startIdx, sp.toIdx - startIdx),
+        label: sp.label,
+        clippedStart: sp.fromIdx < startIdx,
+      });
+    }
+
+    const sliceSeries = (arr: GrafanaChartSeries[]): GrafanaChartSeries[] =>
+      arr.map((s) => ({
+        ...s,
+        data: s.data.slice(startIdx, sliceEnd),
+      }));
+
+    return {
+      axisLabels,
+      fullLabels: visFullLabels,
+      pointTimesMs: visPointTimesMs,
+      phases: visPhases,
+      stepSpans: visStepSpans,
+      rateSeries: sliceSeries(parsedMetrics.rateSeries),
+      pctSeries: sliceSeries(parsedMetrics.pctSeries),
+      iterSeries: sliceSeries(parsedMetrics.iterSeries),
+      errSeries: sliceSeries(parsedMetrics.errSeries),
+      vusSeries: sliceSeries(parsedMetrics.vusSeries),
+      dropSeries: sliceSeries(parsedMetrics.dropSeries),
+      firstDataMs,
+      lastDataMs,
+      visibleFromMs: visFromMs,
+      visibleToMs: visToMs,
+      visiblePointsCount: visPointTimesMs.length,
+      totalPointsCount: n,
+      isZoomed,
+    };
+  }, [parsedMetrics, chartTimeRange, detail?.steps]);
+
+  const handleSelectChartPreset = (preset: ChartTimePreset) => {
+    if (preset === 'all') {
+      setChartZoomHistory([]);
+    }
+    setChartTimeRange({ kind: 'preset', preset });
+  };
+
+  const handleSelectChartStep = (stepNo: number) => {
+    setChartZoomHistory((prev) => [...prev.slice(-11), chartTimeRange]);
+    setChartTimeRange({ kind: 'step', stepNo });
+  };
+
+  const handleChartBrushZoom = (fromMs: number, toMs: number) => {
+    const lo = Math.min(fromMs, toMs);
+    const hi = Math.max(fromMs, toMs);
+    if (hi <= lo) return;
+    setChartZoomHistory((prev) => [...prev.slice(-11), chartTimeRange]);
+    setChartTimeRange({ kind: 'custom', fromMs: lo, toMs: hi });
+  };
+
+  const handleChartZoomBack = () => {
+    setChartZoomHistory((prev) => {
+      if (prev.length === 0) {
+        setChartTimeRange({ kind: 'preset', preset: 'all' });
+        return prev;
+      }
+      const nextHist = prev.slice(0, -1);
+      setChartTimeRange(prev[prev.length - 1]);
+      return nextHist;
+    });
+  };
+
+  const handleChartZoomOut2x = () => {
+    const { firstDataMs, lastDataMs, visibleFromMs, visibleToMs } = viewMetrics;
+    if (!firstDataMs || !lastDataMs || lastDataMs <= firstDataMs) {
+      handleSelectChartPreset('all');
+      return;
+    }
+    const span = Math.max(10_000, visibleToMs - visibleFromMs);
+    const mid = (visibleFromMs + visibleToMs) / 2;
+    const nextFrom = Math.max(firstDataMs, Math.round(mid - span));
+    const nextTo = Math.min(lastDataMs, Math.round(mid + span));
+    if (nextFrom <= firstDataMs + 2000 && nextTo >= lastDataMs - 2000) {
+      handleSelectChartPreset('all');
+    } else {
+      setChartTimeRange({ kind: 'custom', fromMs: nextFrom, toMs: nextTo });
+    }
+  };
+
+  const handleChartPan = (dir: -1 | 1) => {
+    const { firstDataMs, lastDataMs, visibleFromMs, visibleToMs } = viewMetrics;
+    if (!firstDataMs || !lastDataMs || lastDataMs <= firstDataMs) return;
+    const span = Math.max(10_000, visibleToMs - visibleFromMs);
+    const delta = Math.round(span * 0.5) * dir;
+    let nextFrom = visibleFromMs + delta;
+    let nextTo = visibleToMs + delta;
+    if (nextFrom < firstDataMs) {
+      nextFrom = firstDataMs;
+      nextTo = Math.min(lastDataMs, firstDataMs + span);
+    }
+    if (nextTo > lastDataMs) {
+      nextTo = lastDataMs;
+      nextFrom = Math.max(firstDataMs, lastDataMs - span);
+    }
+    setChartTimeRange({ kind: 'custom', fromMs: nextFrom, toMs: nextTo });
+  };
 
   useEffect(() => {
     if (!id || !detail?.run?.live || !isExternallyControlled) return;
@@ -2069,6 +2932,7 @@ export function RunDetailPage() {
           <div className="flex flex-wrap items-center justify-between gap-2">
             <span className="text-xs text-slate-500">{metricPhaseText}</span>
             <div className="flex flex-wrap items-center gap-2 ml-auto">
+              <span className="text-[11px] text-slate-400">Таблица:</span>
               <div className="inline-flex rounded-lg border border-slate-300 bg-white overflow-hidden">
                 {(
                   [
@@ -2266,57 +3130,103 @@ export function RunDetailPage() {
             </Card>
           )}
 
-          {/* 4 живых графика в едином стиле конструктора нагрузки */}
+          {/* Панель диапазона времени (как в Grafana) + 4 живых графика */}
           {parsedMetrics.hasData && (
-            <div className="grid grid-cols-1 xl:grid-cols-2 gap-4">
-              <GrafanaMetricCard
-                title="Интенсивность: факт (сплошная) и план (пунктир)"
-                unit="оп/с"
-                decimals={1}
-                labels={parsedMetrics.labels}
-                phases={parsedMetrics.phases}
-                stepSpans={parsedMetrics.stepSpans}
-                series={parsedMetrics.rateSeries}
-                selectedOps={selectedOps}
-                onToggleOp={handleToggleOp}
-                onResetOps={() => setSelectedOps(null)}
+            <div className="space-y-3">
+              <ChartTimeRangeToolbar
+                chartTimeRange={chartTimeRange}
+                isZoomed={viewMetrics.isZoomed}
+                canZoomBack={chartZoomHistory.length > 0}
+                isLive={Boolean(run.live)}
+                firstDataMs={viewMetrics.firstDataMs}
+                lastDataMs={viewMetrics.lastDataMs}
+                visibleFromMs={viewMetrics.visibleFromMs}
+                visibleToMs={viewMetrics.visibleToMs}
+                visiblePointsCount={viewMetrics.visiblePointsCount}
+                totalPointsCount={viewMetrics.totalPointsCount}
+                runSteps={detail?.steps || []}
+                onSelectPreset={handleSelectChartPreset}
+                onSelectStep={handleSelectChartStep}
+                onSelectCustomRange={handleChartBrushZoom}
+                onZoomBack={handleChartZoomBack}
+                onZoomOut2x={handleChartZoomOut2x}
+                onPan={handleChartPan}
               />
-              <GrafanaMetricCard
-                title="Время запросов (HTTP): перцентиль SLA и порог"
-                unit="мс"
-                decimals={0}
-                labels={parsedMetrics.labels}
-                phases={parsedMetrics.phases}
-                stepSpans={parsedMetrics.stepSpans}
-                series={parsedMetrics.pctSeries}
-                selectedOps={selectedOps}
-                onToggleOp={handleToggleOp}
-                onResetOps={() => setSelectedOps(null)}
-              />
-              <GrafanaMetricCard
-                title="Время метода целиком (итерация k6) — перцентиль SLA"
-                unit="мс"
-                decimals={0}
-                labels={parsedMetrics.labels}
-                phases={parsedMetrics.phases}
-                stepSpans={parsedMetrics.stepSpans}
-                series={parsedMetrics.iterSeries}
-                selectedOps={selectedOps}
-                onToggleOp={handleToggleOp}
-                onResetOps={() => setSelectedOps(null)}
-              />
-              <GrafanaMetricCard
-                title="Ошибки: факт (сплошная) и порог SLA (пунктир)"
-                unit="%"
-                decimals={2}
-                labels={parsedMetrics.labels}
-                phases={parsedMetrics.phases}
-                stepSpans={parsedMetrics.stepSpans}
-                series={parsedMetrics.errSeries}
-                selectedOps={selectedOps}
-                onToggleOp={handleToggleOp}
-                onResetOps={() => setSelectedOps(null)}
-              />
+
+              <div className="grid grid-cols-1 xl:grid-cols-2 gap-4">
+                <GrafanaMetricCard
+                  title="Интенсивность: факт (сплошная) и план (пунктир)"
+                  unit="оп/с"
+                  decimals={1}
+                  labels={viewMetrics.axisLabels}
+                  fullLabels={viewMetrics.fullLabels}
+                  pointTimesMs={viewMetrics.pointTimesMs}
+                  phases={viewMetrics.phases}
+                  stepSpans={viewMetrics.stepSpans}
+                  totalRunStepsCount={parsedMetrics.totalStepsCount}
+                  series={viewMetrics.rateSeries}
+                  selectedOps={selectedOps}
+                  onToggleOp={handleToggleOp}
+                  onResetOps={() => setSelectedOps(null)}
+                  isZoomed={viewMetrics.isZoomed}
+                  onSelectTimeRange={handleChartBrushZoom}
+                  onResetTimeRange={() => handleSelectChartPreset('all')}
+                />
+                <GrafanaMetricCard
+                  title="Время запросов (HTTP): перцентиль SLA и порог"
+                  unit="мс"
+                  decimals={0}
+                  labels={viewMetrics.axisLabels}
+                  fullLabels={viewMetrics.fullLabels}
+                  pointTimesMs={viewMetrics.pointTimesMs}
+                  phases={viewMetrics.phases}
+                  stepSpans={viewMetrics.stepSpans}
+                  totalRunStepsCount={parsedMetrics.totalStepsCount}
+                  series={viewMetrics.pctSeries}
+                  selectedOps={selectedOps}
+                  onToggleOp={handleToggleOp}
+                  onResetOps={() => setSelectedOps(null)}
+                  isZoomed={viewMetrics.isZoomed}
+                  onSelectTimeRange={handleChartBrushZoom}
+                  onResetTimeRange={() => handleSelectChartPreset('all')}
+                />
+                <GrafanaMetricCard
+                  title="Время метода целиком (итерация k6) — перцентиль SLA"
+                  unit="мс"
+                  decimals={0}
+                  labels={viewMetrics.axisLabels}
+                  fullLabels={viewMetrics.fullLabels}
+                  pointTimesMs={viewMetrics.pointTimesMs}
+                  phases={viewMetrics.phases}
+                  stepSpans={viewMetrics.stepSpans}
+                  totalRunStepsCount={parsedMetrics.totalStepsCount}
+                  series={viewMetrics.iterSeries}
+                  selectedOps={selectedOps}
+                  onToggleOp={handleToggleOp}
+                  onResetOps={() => setSelectedOps(null)}
+                  isZoomed={viewMetrics.isZoomed}
+                  onSelectTimeRange={handleChartBrushZoom}
+                  onResetTimeRange={() => handleSelectChartPreset('all')}
+                />
+                <GrafanaMetricCard
+                  title="Ошибки: факт (сплошная) и порог SLA (пунктир)"
+                  unit="%"
+                  decimals={2}
+                  labels={viewMetrics.axisLabels}
+                  fullLabels={viewMetrics.fullLabels}
+                  pointTimesMs={viewMetrics.pointTimesMs}
+                  phases={viewMetrics.phases}
+                  stepSpans={viewMetrics.stepSpans}
+                  totalRunStepsCount={parsedMetrics.totalStepsCount}
+                  series={viewMetrics.errSeries}
+                  selectedOps={selectedOps}
+                  onToggleOp={handleToggleOp}
+                  onResetOps={() => setSelectedOps(null)}
+                  isZoomed={viewMetrics.isZoomed}
+                  onSelectTimeRange={handleChartBrushZoom}
+                  onResetTimeRange={() => handleSelectChartPreset('all')}
+                />
+              </div>
             </div>
           )}
         </div>
@@ -2331,30 +3241,64 @@ export function RunDetailPage() {
           {!parsedMetrics.hasData ? (
             <Card className="p-8 text-center text-xs text-slate-400">Ожидание данных из Prometheus…</Card>
           ) : (
-            <div className="grid grid-cols-1 xl:grid-cols-2 gap-4">
-              <GrafanaMetricCard
-                title="Виртуальные пользователи (VU): активные и максимум"
-                unit="VU"
-                decimals={0}
-                labels={parsedMetrics.labels}
-                phases={parsedMetrics.phases}
-                stepSpans={parsedMetrics.stepSpans}
-                series={parsedMetrics.vusSeries}
-                selectable={false}
-                selectedOps={null}
+            <div className="space-y-3">
+              <ChartTimeRangeToolbar
+                chartTimeRange={chartTimeRange}
+                isZoomed={viewMetrics.isZoomed}
+                canZoomBack={chartZoomHistory.length > 0}
+                isLive={Boolean(run.live)}
+                firstDataMs={viewMetrics.firstDataMs}
+                lastDataMs={viewMetrics.lastDataMs}
+                visibleFromMs={viewMetrics.visibleFromMs}
+                visibleToMs={viewMetrics.visibleToMs}
+                visiblePointsCount={viewMetrics.visiblePointsCount}
+                totalPointsCount={viewMetrics.totalPointsCount}
+                runSteps={detail?.steps || []}
+                onSelectPreset={handleSelectChartPreset}
+                onSelectStep={handleSelectChartStep}
+                onSelectCustomRange={handleChartBrushZoom}
+                onZoomBack={handleChartZoomBack}
+                onZoomOut2x={handleChartZoomOut2x}
+                onPan={handleChartPan}
               />
-              <GrafanaMetricCard
-                title="Пропущенные итерации (Dropped iterations)"
-                unit="ит/с"
-                decimals={2}
-                labels={parsedMetrics.labels}
-                phases={parsedMetrics.phases}
-                stepSpans={parsedMetrics.stepSpans}
-                series={parsedMetrics.dropSeries}
-                selectedOps={selectedOps}
-                onToggleOp={handleToggleOp}
-                onResetOps={() => setSelectedOps(null)}
-              />
+
+              <div className="grid grid-cols-1 xl:grid-cols-2 gap-4">
+                <GrafanaMetricCard
+                  title="Виртуальные пользователи (VU): активные и максимум"
+                  unit="VU"
+                  decimals={0}
+                  labels={viewMetrics.axisLabels}
+                  fullLabels={viewMetrics.fullLabels}
+                  pointTimesMs={viewMetrics.pointTimesMs}
+                  phases={viewMetrics.phases}
+                  stepSpans={viewMetrics.stepSpans}
+                  totalRunStepsCount={parsedMetrics.totalStepsCount}
+                  series={viewMetrics.vusSeries}
+                  selectable={false}
+                  selectedOps={null}
+                  isZoomed={viewMetrics.isZoomed}
+                  onSelectTimeRange={handleChartBrushZoom}
+                  onResetTimeRange={() => handleSelectChartPreset('all')}
+                />
+                <GrafanaMetricCard
+                  title="Пропущенные итерации (Dropped iterations)"
+                  unit="ит/с"
+                  decimals={2}
+                  labels={viewMetrics.axisLabels}
+                  fullLabels={viewMetrics.fullLabels}
+                  pointTimesMs={viewMetrics.pointTimesMs}
+                  phases={viewMetrics.phases}
+                  stepSpans={viewMetrics.stepSpans}
+                  totalRunStepsCount={parsedMetrics.totalStepsCount}
+                  series={viewMetrics.dropSeries}
+                  selectedOps={selectedOps}
+                  onToggleOp={handleToggleOp}
+                  onResetOps={() => setSelectedOps(null)}
+                  isZoomed={viewMetrics.isZoomed}
+                  onSelectTimeRange={handleChartBrushZoom}
+                  onResetTimeRange={() => handleSelectChartPreset('all')}
+                />
+              </div>
             </div>
           )}
         </div>
