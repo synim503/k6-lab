@@ -7,18 +7,27 @@ import {
   Copy,
   Download,
   ExternalLink,
+  FileKey2,
+  FolderOpen,
   Lock,
   RefreshCw,
+  RotateCcw,
   ShieldAlert,
   ShieldCheck,
   Terminal,
+  Upload,
 } from 'lucide-react';
 import { apiFetch } from '@/lib/api';
-import { Badge, Button, Card, CardBody, CardHeader, Spinner, Switch, Textarea } from '@/components/ui/primitives';
+import { useConfirm } from '@/components/ui/ConfirmContext';
+import { Badge, Button, Card, CardBody, CardHeader, Input, Spinner, Switch, Textarea } from '@/components/ui/primitives';
+
+export type TlsMode = 'AUTO_CA' | 'CUSTOM_CA' | 'CUSTOM_SERVER_CERT';
 
 export interface TlsStatusResponse {
   enabled: boolean;
   active: boolean;
+  mode: TlsMode;
+  chainLength?: number;
   httpsPort: number;
   bindError?: string | null;
   httpsOrigin: string;
@@ -32,12 +41,14 @@ export interface TlsStatusResponse {
   serverCertFile: string;
   subject: string;
   issuer: string;
+  keyAlgorithm?: string;
   serialHex: string;
   notBefore: string;
   notAfter: string;
   daysRemaining: number;
   sha256Fingerprint: string;
   caSubject: string;
+  caKeyAlgorithm?: string;
   caNotAfter: string;
   caSha256Fingerprint: string;
   dnsSans: string[];
@@ -45,6 +56,12 @@ export interface TlsStatusResponse {
   extraSans: string[];
   autoDetectedSans: string[];
 }
+
+const MODE_LABELS: Record<TlsMode, { label: string; variant: 'info' | 'success' | 'warning' }> = {
+  AUTO_CA: { label: 'Авто-CA k6-lab', variant: 'info' },
+  CUSTOM_CA: { label: 'Свой CA (автовыпуск SAN от вашего CA)', variant: 'success' },
+  CUSTOM_SERVER_CERT: { label: 'Свой готовый сертификат сервера', variant: 'warning' },
+};
 
 function fmtDate(iso?: string | null): string {
   if (!iso) return '—';
@@ -84,12 +101,49 @@ async function copyWithFallback(text: string): Promise<boolean> {
   }
 }
 
+function readFileAsText(file: File): Promise<string> {
+  return new Promise((resolve, reject) => {
+    const reader = new FileReader();
+    reader.onload = () => resolve(String(reader.result || ''));
+    reader.onerror = () => reject(new Error('Не удалось прочитать файл'));
+    reader.readAsText(file, 'utf-8');
+  });
+}
+
+function readFileAsBase64(file: File): Promise<string> {
+  return new Promise((resolve, reject) => {
+    const reader = new FileReader();
+    reader.onload = () => {
+      const res = String(reader.result || '');
+      const comma = res.indexOf(',');
+      resolve(comma >= 0 ? res.slice(comma + 1) : res);
+    };
+    reader.onerror = () => reject(new Error('Не удалось прочитать файл PKCS#12'));
+    reader.readAsDataURL(file);
+  });
+}
+
 export function HttpsTlsCard() {
   const qc = useQueryClient();
+  const confirm = useConfirm();
+
   const [extraSansText, setExtraSansText] = useState('');
   const [rotateRootCa, setRotateRootCa] = useState(false);
   const [copiedKey, setCopiedKey] = useState<string | null>(null);
   const [hydrated, setHydrated] = useState(false);
+
+  // Состояние импорта своего CA / готового сертификата сервера
+  const [importKind, setImportKind] = useState<'ca' | 'server'>('ca');
+  const [importFormat, setImportFormat] = useState<'pem' | 'p12'>('pem');
+
+  const [certPem, setCertPem] = useState('');
+  const [keyPem, setKeyPem] = useState('');
+  const [caChainPem, setCaChainPem] = useState('');
+  const [keyPassword, setKeyPassword] = useState('');
+
+  const [p12FileName, setP12FileName] = useState('');
+  const [p12Base64, setP12Base64] = useState('');
+  const [p12Password, setP12Password] = useState('');
 
   const { data, isLoading } = useQuery<TlsStatusResponse>({
     queryKey: ['tls-status'],
@@ -103,6 +157,11 @@ export function HttpsTlsCard() {
     }
   }, [data, hydrated]);
 
+  const invalidateAllTls = () => {
+    qc.invalidateQueries({ queryKey: ['tls-status'] });
+    qc.invalidateQueries({ queryKey: ['mcp-info'] });
+  };
+
   const copyItem = async (key: string, val: string, label: string) => {
     const ok = await copyWithFallback(val);
     if (ok) {
@@ -114,26 +173,26 @@ export function HttpsTlsCard() {
     }
   };
 
+  const parseExtraSansList = () =>
+    extraSansText
+      .split(/[\n,;]+/)
+      .map((s) => s.trim())
+      .filter(Boolean);
+
   const regenMut = useMutation({
-    mutationFn: () => {
-      const list = extraSansText
-        .split(/[\n,;]+/)
-        .map((s) => s.trim())
-        .filter(Boolean);
-      return apiFetch<TlsStatusResponse & { hotReloaded?: boolean; rotatedRootCa?: boolean }>('/api/v1/tls/regenerate', {
+    mutationFn: () =>
+      apiFetch<TlsStatusResponse & { hotReloaded?: boolean }>('/api/v1/tls/regenerate', {
         method: 'POST',
         body: {
-          extraSans: list,
+          extraSans: parseExtraSansList(),
           rotateRootCa,
           includeCurrentHost: true,
         },
-      });
-    },
+      }),
     onSuccess: (res) => {
       setExtraSansText((res.extraSans || []).join('\n'));
       setRotateRootCa(false);
-      qc.invalidateQueries({ queryKey: ['tls-status'] });
-      qc.invalidateQueries({ queryKey: ['mcp-info'] });
+      invalidateAllTls();
       toast.success(
         res.hotReloaded
           ? 'Сертификат перевыпущен на сервере и применён к HTTPS-порту без перезапуска'
@@ -143,12 +202,129 @@ export function HttpsTlsCard() {
     onError: (e: Error) => toast.error(e.message || 'Не удалось перевыпустить сертификат'),
   });
 
+  const uploadCustomCaMut = useMutation({
+    mutationFn: () =>
+      apiFetch<TlsStatusResponse & { hotReloaded?: boolean }>('/api/v1/tls/custom-ca', {
+        method: 'POST',
+        body:
+          importFormat === 'p12'
+            ? {
+                p12Base64,
+                p12Password,
+                extraSans: parseExtraSansList(),
+                includeCurrentHost: true,
+              }
+            : {
+                caCertPem: certPem,
+                caKeyPem: keyPem,
+                keyPassword: keyPassword || undefined,
+                extraSans: parseExtraSansList(),
+                includeCurrentHost: true,
+              },
+      }),
+    onSuccess: (res) => {
+      setCertPem('');
+      setKeyPem('');
+      setKeyPassword('');
+      setP12Base64('');
+      setP12FileName('');
+      setP12Password('');
+      setExtraSansText((res.extraSans || []).join('\n'));
+      invalidateAllTls();
+      toast.success(
+        res.hotReloaded
+          ? 'Ваш CA установлен, серверный SAN-сертификат выпущен от вашего CA и применён без рестарта'
+          : 'Ваш CA установлен и серверный сертификат выпущен'
+      );
+    },
+    onError: (e: Error) => toast.error(e.message || 'Не удалось установить CA-сертификат'),
+  });
+
+  const uploadCustomServerMut = useMutation({
+    mutationFn: () =>
+      apiFetch<TlsStatusResponse & { hotReloaded?: boolean }>('/api/v1/tls/custom-server', {
+        method: 'POST',
+        body:
+          importFormat === 'p12'
+            ? {
+                p12Base64,
+                p12Password,
+              }
+            : {
+                certPem,
+                keyPem,
+                caChainPem: caChainPem || undefined,
+                keyPassword: keyPassword || undefined,
+              },
+      }),
+    onSuccess: (res) => {
+      setCertPem('');
+      setKeyPem('');
+      setCaChainPem('');
+      setKeyPassword('');
+      setP12Base64('');
+      setP12FileName('');
+      setP12Password('');
+      invalidateAllTls();
+      toast.success(
+        res.hotReloaded
+          ? 'Сертификат сервера установлен и горячо применён к HTTPS-порту без перезапуска'
+          : 'Сертификат сервера установлен'
+      );
+    },
+    onError: (e: Error) => toast.error(e.message || 'Не удалось установить сертификат сервера'),
+  });
+
+  const resetAutoMut = useMutation({
+    mutationFn: () =>
+      apiFetch<TlsStatusResponse & { hotReloaded?: boolean }>('/api/v1/tls/reset-auto', {
+        method: 'POST',
+      }),
+    onSuccess: (res) => {
+      invalidateAllTls();
+      toast.success(
+        res.hotReloaded
+          ? 'Возвращён автогенерируемый локальный Root CA k6-lab (применён без рестарта)'
+          : 'Возвращён автогенерируемый локальный Root CA k6-lab'
+      );
+    },
+    onError: (e: Error) => toast.error(e.message || 'Не удалось сбросить режим сертификата'),
+  });
+
+  const handleLoadTextFile = async (e: React.ChangeEvent<HTMLInputElement>, setter: (v: string) => void) => {
+    const file = e.target.files?.[0];
+    e.target.value = '';
+    if (!file) return;
+    try {
+      const txt = await readFileAsText(file);
+      setter(txt);
+      toast.success(`Загружен файл ${file.name}`);
+    } catch (err: any) {
+      toast.error(err?.message || 'Ошибка чтения файла');
+    }
+  };
+
+  const handleLoadP12File = async (e: React.ChangeEvent<HTMLInputElement>) => {
+    const file = e.target.files?.[0];
+    e.target.value = '';
+    if (!file) return;
+    try {
+      const b64 = await readFileAsBase64(file);
+      setP12Base64(b64);
+      setP12FileName(file.name);
+      toast.success(`Выбран файл ${file.name}`);
+    } catch (err: any) {
+      toast.error(err?.message || 'Ошибка чтения PKCS#12 файла');
+    }
+  };
+
   if (isLoading && !data) {
     return <Spinner label="Загрузка параметров HTTPS и TLS-сертификатов…" />;
   }
   if (!data) return null;
 
   const isOnHttps = window.location.protocol === 'https:';
+  const modeMeta = MODE_LABELS[data.mode || 'AUTO_CA'] || MODE_LABELS.AUTO_CA;
 
   return (
     <div className="space-y-4">
@@ -162,7 +338,7 @@ export function HttpsTlsCard() {
             <div>
               <div className="flex flex-wrap items-center gap-2">
                 <span className="font-semibold text-sm text-slate-900 dark:text-slate-100">
-                  Встроенный HTTPS-сервер и автогенерация сертификатов
+                  Встроенный HTTPS-сервер и управление TLS / CA сертификатами
                 </span>
                 {data.active ? (
                   <Badge variant="success">
@@ -175,6 +351,7 @@ export function HttpsTlsCard() {
                     {data.enabled ? 'Не запущен' : 'Отключён'}
                   </Badge>
                 )}
+                <Badge variant={modeMeta.variant}>{modeMeta.label}</Badge>
                 {isOnHttps && (
                   <Badge variant="info">
                     <Lock className="h-3 w-3" />
@@ -183,7 +360,7 @@ export function HttpsTlsCard() {
                 )}
               </div>
               <p className="text-xs text-slate-500 mt-0.5">
-                Сервер сам выпускает локальный корневой центр сертификации (Root CA, 10 лет) и серверный SAN-сертификат (397 дней с автопродлением) в каталоге <code>{data.tlsDir}</code>.
+                Хранилище сертификатов на сервере: <code>{data.tlsDir}</code> (сохраняется при обновлениях <code>./install.sh</code>).
               </p>
             </div>
           </div>
@@ -195,7 +372,7 @@ export function HttpsTlsCard() {
               className="inline-flex items-center gap-1.5 rounded-lg bg-indigo-600 px-3 py-1.5 text-xs font-medium text-white shadow-2xs hover:bg-indigo-700 transition-colors"
             >
               <Download className="h-3.5 w-3.5" />
-              Скачать Root CA (k6-lab-root-ca.crt)
+              Скачать CA (k6-lab-root-ca.crt)
             </a>
             <a
               href={data.serverCertDownloadUrl}
@@ -203,8 +380,28 @@ export function HttpsTlsCard() {
               className="inline-flex items-center gap-1.5 rounded-lg border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-800 px-3 py-1.5 text-xs font-medium text-slate-700 dark:text-slate-200 hover:bg-slate-50 dark:hover:bg-slate-700 transition-colors"
             >
               <Download className="h-3.5 w-3.5" />
-              Сертификат сервера (.crt)
+              Цепочка сервера (.crt)
             </a>
+            {data.mode !== 'AUTO_CA' && (
+              <Button
+                variant="outline"
+                size="sm"
+                loading={resetAutoMut.isPending}
+                onClick={async () => {
+                  const ok = await confirm({
+                    title: 'Вернуться к автогенерируемому CA k6-lab?',
+                    message:
+                      'Загруженный пользовательский сертификат будет заменён новым локальным Root CA и серверным SAN-сертификатом k6-lab без перезапуска сервера.',
+                    confirmText: 'Сбросить на авто-CA',
+                    variant: 'warning',
+                  });
+                  if (ok) resetAutoMut.mutate();
+                }}
+              >
+                <RotateCcw className="h-3.5 w-3.5" />
+                Вернуть авто-CA k6-lab
+              </Button>
+            )}
           </div>
         </CardHeader>
 
@@ -271,9 +468,15 @@ export function HttpsTlsCard() {
           {/* Детали выпущенных сертификатов и SAN */}
           <div className="grid grid-cols-1 lg:grid-cols-2 gap-3 text-xs">
             <div className="rounded-xl border border-slate-200 dark:border-slate-800 p-3 space-y-1.5">
-              <div className="font-semibold text-slate-900 dark:text-slate-100">Серверный сертификат (Leaf TLS)</div>
+              <div className="flex items-center justify-between gap-2">
+                <span className="font-semibold text-slate-900 dark:text-slate-100">Активный сертификат сервера (Leaf TLS)</span>
+                {data.keyAlgorithm && <Badge variant="neutral">{data.keyAlgorithm}</Badge>}
+              </div>
               <div className="text-slate-600 dark:text-slate-300">
                 <span className="text-slate-400">Subject:</span> <code className="break-all">{data.subject}</code>
+              </div>
+              <div className="text-slate-600 dark:text-slate-300">
+                <span className="text-slate-400">Issuer:</span> <code className="break-all">{data.issuer}</code>
               </div>
               <div className="text-slate-600 dark:text-slate-300">
                 <span className="text-slate-400">Действителен:</span> {fmtDate(data.notBefore)} — {fmtDate(data.notAfter)}{' '}
@@ -286,7 +489,16 @@ export function HttpsTlsCard() {
             </div>
 
             <div className="rounded-xl border border-slate-200 dark:border-slate-800 p-3 space-y-1.5">
-              <div className="font-semibold text-slate-900 dark:text-slate-100">Локальный корневой центр (Root CA)</div>
+              <div className="flex items-center justify-between gap-2">
+                <span className="font-semibold text-slate-900 dark:text-slate-100">
+                  {data.mode === 'CUSTOM_CA'
+                    ? 'Ваш центр сертификации (Custom CA)'
+                    : data.mode === 'CUSTOM_SERVER_CERT'
+                      ? 'Корневой / выпускающий CA из цепочки'
+                      : 'Локальный корневой центр (Auto Root CA)'}
+                </span>
+                {data.caKeyAlgorithm && <Badge variant="neutral">{data.caKeyAlgorithm}</Badge>}
+              </div>
               <div className="text-slate-600 dark:text-slate-300">
                 <span className="text-slate-400">Subject:</span> <code className="break-all">{data.caSubject}</code>
               </div>
@@ -304,30 +516,269 @@ export function HttpsTlsCard() {
             <div className="text-xs font-semibold text-slate-800 dark:text-slate-200">
               Включённые в сертификат адреса Subject Alternative Name (DNS и IP)
             </div>
-            <div className="flex flex-wrap gap-1.5">
-              {data.dnsSans.map((d) => (
-                <Badge key={`dns-${d}`} variant="info">
-                  DNS: {d}
-                </Badge>
-              ))}
-              {data.ipSans.map((ip) => (
-                <Badge key={`ip-${ip}`} variant="neutral">
-                  IP: {ip}
-                </Badge>
-              ))}
-            </div>
+            {data.dnsSans.length === 0 && data.ipSans.length === 0 ? (
+              <div className="text-xs text-slate-500">В загруженном сертификате не указаны расширения SAN.</div>
+            ) : (
+              <div className="flex flex-wrap gap-1.5">
+                {data.dnsSans.map((d) => (
+                  <Badge key={`dns-${d}`} variant="info">
+                    DNS: {d}
+                  </Badge>
+                ))}
+                {data.ipSans.map((ip) => (
+                  <Badge key={`ip-${ip}`} variant="neutral">
+                    IP: {ip}
+                  </Badge>
+                ))}
+              </div>
+            )}
           </div>
         </CardBody>
       </Card>
 
-      {/* Перевыпуск сертификата с кастомными SAN без рестарта */}
+      {/* Загрузка своего CA-сертификата или готового корпоративного сертификата сервера */}
+      <Card>
+        <CardHeader className="flex flex-wrap items-center justify-between gap-3">
+          <div>
+            <div className="flex items-center gap-2 font-semibold text-sm text-slate-900 dark:text-slate-100">
+              <FileKey2 className="h-4 w-4 text-indigo-600 dark:text-indigo-400" />
+              <span>Добавить свой CA-сертификат или готовый сертификат сервера</span>
+            </div>
+            <p className="text-xs text-slate-500 mt-0.5">
+              Поддерживаются ключи RSA и ECDSA (P-256/P-384/P-521), форматы PEM (PKCS#8, PKCS#1, SEC1, в том числе с паролем) и PKCS#12 (<code>.p12</code> / <code>.pfx</code>). Применяется мгновенно без рестарта сервера.
+            </p>
+          </div>
+
+          <div className="flex flex-wrap items-center gap-2">
+            <div className="inline-flex rounded-lg border border-slate-200 dark:border-slate-700 bg-slate-100/80 dark:bg-slate-800 p-0.5 text-xs">
+              <button
+                type="button"
+                onClick={() => setImportKind('ca')}
+                className={`rounded-md px-3 py-1 font-medium cursor-pointer transition-colors ${
+                  importKind === 'ca'
+                    ? 'bg-indigo-600 text-white'
+                    : 'text-slate-600 dark:text-slate-300 hover:text-slate-900'
+                }`}
+              >
+                Свой CA (сертификат + ключ CA)
+              </button>
+              <button
+                type="button"
+                onClick={() => setImportKind('server')}
+                className={`rounded-md px-3 py-1 font-medium cursor-pointer transition-colors ${
+                  importKind === 'server'
+                    ? 'bg-indigo-600 text-white'
+                    : 'text-slate-600 dark:text-slate-300 hover:text-slate-900'
+                }`}
+              >
+                Готовый сертификат сервера
+              </button>
+            </div>
+
+            <div className="inline-flex rounded-lg border border-slate-200 dark:border-slate-700 bg-slate-100/80 dark:bg-slate-800 p-0.5 text-xs">
+              <button
+                type="button"
+                onClick={() => setImportFormat('pem')}
+                className={`rounded-md px-2.5 py-1 font-medium cursor-pointer transition-colors ${
+                  importFormat === 'pem'
+                    ? 'bg-slate-900 text-white dark:bg-slate-100 dark:text-slate-900'
+                    : 'text-slate-600 dark:text-slate-300'
+                }`}
+              >
+                PEM (.crt + .key)
+              </button>
+              <button
+                type="button"
+                onClick={() => setImportFormat('p12')}
+                className={`rounded-md px-2.5 py-1 font-medium cursor-pointer transition-colors ${
+                  importFormat === 'p12'
+                    ? 'bg-slate-900 text-white dark:bg-slate-100 dark:text-slate-900'
+                    : 'text-slate-600 dark:text-slate-300'
+                }`}
+              >
+                PKCS#12 (.p12 / .pfx)
+              </button>
+            </div>
+          </div>
+        </CardHeader>
+
+        <CardBody className="space-y-3.5">
+          {importKind === 'ca' ? (
+            <div className="rounded-lg bg-indigo-50/70 dark:bg-indigo-950/30 border border-indigo-200/70 dark:border-indigo-500/30 px-3 py-2 text-xs text-indigo-950 dark:text-indigo-200">
+              <strong>Режим «Свой CA»:</strong> вы загружаете ваш корневой или промежуточный CA вместе с закрытым ключом CA. Сервер <code>k6-lab</code> автоматически выпустит от вашего CA серверный TLS-сертификат со всеми DNS-именами и IP-адресами стенда (и будет продлевать его от вашего CA). Все ПК в компании, где ваш CA уже добавлен в доверенные, сразу откроют <code>https://…:{data.httpsPort}</code> без предупреждений.
+            </div>
+          ) : (
+            <div className="rounded-lg bg-slate-50 dark:bg-slate-900/60 border border-slate-200 dark:border-slate-800 px-3 py-2 text-xs text-slate-700 dark:text-slate-300">
+              <strong>Режим «Готовый сертификат сервера»:</strong> используйте, если корпоративный УЦ (PKI / Vault / FreeIPA / AD CS) выдал вам готовый сертификат и закрытый ключ для этого сервера без передачи ключа самого CA. Вы также можете приложить сертификат корпоративного CA (цепочку), чтобы клиенты могли скачивать его со стенда.
+            </div>
+          )}
+
+          {importFormat === 'pem' ? (
+            <div className="space-y-3">
+              <div className="grid grid-cols-1 lg:grid-cols-2 gap-3">
+                <div className="space-y-1">
+                  <div className="flex items-center justify-between gap-2">
+                    <label className="text-xs font-medium text-slate-700 dark:text-slate-300">
+                      {importKind === 'ca'
+                        ? 'Сертификат вашего CA (или цепочка Intermediate + Root CA в PEM)'
+                        : 'Сертификат сервера (PEM)'}
+                    </label>
+                    <label className="inline-flex items-center gap-1 text-xs font-medium text-indigo-600 dark:text-indigo-400 hover:underline cursor-pointer">
+                      <FolderOpen className="h-3.5 w-3.5" />
+                      <span>Из файла…</span>
+                      <input
+                        type="file"
+                        accept=".crt,.pem,.cer,text/plain"
+                        className="hidden"
+                        onChange={(e) => void handleLoadTextFile(e, setCertPem)}
+                      />
+                    </label>
+                  </div>
+                  <Textarea
+                    rows={6}
+                    className="font-mono text-[11px]"
+                    placeholder={'-----BEGIN CERTIFICATE-----\n...\n-----END CERTIFICATE-----'}
+                    value={certPem}
+                    onChange={(e) => setCertPem(e.target.value)}
+                  />
+                </div>
+
+                <div className="space-y-1">
+                  <div className="flex items-center justify-between gap-2">
+                    <label className="text-xs font-medium text-slate-700 dark:text-slate-300">
+                      {importKind === 'ca' ? 'Закрытый ключ вашего CA (PEM)' : 'Закрытый ключ сервера (PEM)'}
+                    </label>
+                    <label className="inline-flex items-center gap-1 text-xs font-medium text-indigo-600 dark:text-indigo-400 hover:underline cursor-pointer">
+                      <FolderOpen className="h-3.5 w-3.5" />
+                      <span>Из файла…</span>
+                      <input
+                        type="file"
+                        accept=".key,.pem,text/plain"
+                        className="hidden"
+                        onChange={(e) => void handleLoadTextFile(e, setKeyPem)}
+                      />
+                    </label>
+                  </div>
+                  <Textarea
+                    rows={6}
+                    className="font-mono text-[11px]"
+                    placeholder={'-----BEGIN PRIVATE KEY-----\n...\n-----END PRIVATE KEY-----'}
+                    value={keyPem}
+                    onChange={(e) => setKeyPem(e.target.value)}
+                  />
+                </div>
+              </div>
+
+              {importKind === 'server' && (
+                <div className="space-y-1">
+                  <div className="flex items-center justify-between gap-2">
+                    <label className="text-xs font-medium text-slate-700 dark:text-slate-300">
+                      Сертификат корпоративного CA / промежуточная цепочка (PEM, необязательно — если ещё не включён выше)
+                    </label>
+                    <label className="inline-flex items-center gap-1 text-xs font-medium text-indigo-600 dark:text-indigo-400 hover:underline cursor-pointer">
+                      <FolderOpen className="h-3.5 w-3.5" />
+                      <span>Из файла…</span>
+                      <input
+                        type="file"
+                        accept=".crt,.pem,.cer,text/plain"
+                        className="hidden"
+                        onChange={(e) => void handleLoadTextFile(e, setCaChainPem)}
+                      />
+                    </label>
+                  </div>
+                  <Textarea
+                    rows={4}
+                    className="font-mono text-[11px]"
+                    placeholder={'-----BEGIN CERTIFICATE-----\n... (корневой / промежуточный CA)\n-----END CERTIFICATE-----'}
+                    value={caChainPem}
+                    onChange={(e) => setCaChainPem(e.target.value)}
+                  />
+                </div>
+              )}
+
+              <div className="max-w-sm">
+                <label className="block text-xs font-medium text-slate-700 dark:text-slate-300 mb-1">
+                  Пароль закрытого ключа (только если PEM-ключ зашифрован)
+                </label>
+                <Input
+                  type="password"
+                  autoComplete="new-password"
+                  placeholder="Оставьте пустым для незашифрованного ключа"
+                  value={keyPassword}
+                  onChange={(e) => setKeyPassword(e.target.value)}
+                />
+              </div>
+            </div>
+          ) : (
+            <div className="grid grid-cols-1 md:grid-cols-2 gap-3 items-end">
+              <div>
+                <label className="block text-xs font-medium text-slate-700 dark:text-slate-300 mb-1">
+                  Файл хранилища PKCS#12 (<code>.p12</code> / <code>.pfx</code>)
+                </label>
+                <label className="flex items-center justify-between gap-2 rounded-lg border border-dashed border-slate-300 dark:border-slate-700 bg-slate-50 dark:bg-slate-900/50 px-3 py-2 text-xs cursor-pointer hover:border-indigo-400">
+                  <span className="truncate text-slate-700 dark:text-slate-200">
+                    {p12FileName ? `Выбран: ${p12FileName}` : 'Нажмите, чтобы выбрать .p12 или .pfx файл…'}
+                  </span>
+                  <span className="inline-flex items-center gap-1 font-medium text-indigo-600 dark:text-indigo-400 shrink-0">
+                    <FolderOpen className="h-3.5 w-3.5" />
+                    Обзор
+                  </span>
+                  <input type="file" accept=".p12,.pfx,application/x-pkcs12" className="hidden" onChange={handleLoadP12File} />
+                </label>
+              </div>
+              <div>
+                <label className="block text-xs font-medium text-slate-700 dark:text-slate-300 mb-1">
+                  Пароль хранилища PKCS#12
+                </label>
+                <Input
+                  type="password"
+                  autoComplete="new-password"
+                  placeholder="Пароль от .p12 / .pfx (если задан)"
+                  value={p12Password}
+                  onChange={(e) => setP12Password(e.target.value)}
+                />
+              </div>
+            </div>
+          )}
+
+          <div className="flex justify-end pt-1">
+            {importKind === 'ca' ? (
+              <Button
+                size="sm"
+                loading={uploadCustomCaMut.isPending}
+                disabled={importFormat === 'p12' ? !p12Base64 : !certPem.trim() || !keyPem.trim()}
+                onClick={() => uploadCustomCaMut.mutate()}
+              >
+                <Upload className="h-3.5 w-3.5" />
+                Установить свой CA и выпустить сертификат сервера
+              </Button>
+            ) : (
+              <Button
+                size="sm"
+                loading={uploadCustomServerMut.isPending}
+                disabled={importFormat === 'p12' ? !p12Base64 : !certPem.trim() || !keyPem.trim()}
+                onClick={() => uploadCustomServerMut.mutate()}
+              >
+                <Upload className="h-3.5 w-3.5" />
+                Установить сертификат сервера
+              </Button>
+            )}
+          </div>
+        </CardBody>
+      </Card>
+
+      {/* Перевыпуск сертификата с кастомными SAN без рестарта (доступен для AUTO_CA и CUSTOM_CA) */}
       <Card>
         <CardHeader>
           <div className="font-semibold text-sm text-slate-900 dark:text-slate-100">
-            Дополнительные имена / IP (SAN) и горячий перевыпуск сертификата
+            Дополнительные имена / IP (SAN) и горячий перевыпуск серверного сертификата
           </div>
           <p className="text-xs text-slate-500 mt-0.5">
-            Сервер автоматически включает свои сетевые IP и системный FQDN. Если к стенду обращаются по внешнему DNS-алиасу, балансировщику или VIP, укажите их ниже и перевыпустите сертификат — он применится мгновенно без остановки тестов.
+            {data.mode === 'CUSTOM_CA'
+              ? 'Сервер подпишет новый SAN-сертификат вашим загруженным CA и применит его без остановки тестов.'
+              : data.mode === 'CUSTOM_SERVER_CERT'
+                ? 'В режиме готового сертификата сервера набор SAN фиксирован внутри загруженного сертификата. Чтобы выпускать SAN-сертификаты на сервере, загрузите свой CA с ключом или верните авто-CA k6-lab.'
+                : 'Сервер автоматически включает свои сетевые IP и системный FQDN. Укажите дополнительные DNS-алиасы или VIP ниже и перевыпустите сертификат без остановки тестов.'}
           </p>
         </CardHeader>
         <CardBody className="space-y-3">
@@ -340,23 +791,35 @@ export function HttpsTlsCard() {
               className="font-mono text-xs"
               placeholder={'k6lab.corp.internal\n*.esrt.sber.ru\n10.20.30.40'}
               value={extraSansText}
+              disabled={data.mode === 'CUSTOM_SERVER_CERT'}
               onChange={(e) => setExtraSansText(e.target.value)}
             />
           </div>
 
-          <Switch
-            checked={rotateRootCa}
-            onChange={setRotateRootCa}
-            label="Также пересоздать корневой сертификат Root CA (включайте только при компрометации; иначе оставьте выключенным, чтобы ранее установленный k6-lab-root-ca.crt продолжал доверяться)"
-          />
+          {data.mode === 'AUTO_CA' && (
+            <Switch
+              checked={rotateRootCa}
+              onChange={setRotateRootCa}
+              label="Также пересоздать корневой сертификат Root CA (включайте только при компрометации; иначе оставьте выключенным, чтобы ранее установленный k6-lab-root-ca.crt продолжал доверяться)"
+            />
+          )}
 
           <div className="flex flex-wrap items-center justify-between gap-3 pt-1">
             <span className="text-[11px] text-slate-500">
-              Файлы сохраняются в <code>{data.tlsDir}</code> и автоматически переносятся при обновлении <code>./install.sh</code>.
+              {data.mode === 'CUSTOM_CA'
+                ? 'Подпись выполняется вашим установленным CA без его замены.'
+                : `Файлы хранятся в ${data.tlsDir}.`}
             </span>
-            <Button size="sm" loading={regenMut.isPending} onClick={() => regenMut.mutate()}>
+            <Button
+              size="sm"
+              loading={regenMut.isPending}
+              disabled={data.mode === 'CUSTOM_SERVER_CERT'}
+              onClick={() => regenMut.mutate()}
+            >
               <RefreshCw className="h-3.5 w-3.5" />
-              Перевыпустить сертификат на сервере
+              {data.mode === 'CUSTOM_CA'
+                ? 'Перевыпустить сертификат сервера от вашего CA'
+                : 'Перевыпустить сертификат на сервере'}
             </Button>
           </div>
         </CardBody>
@@ -367,14 +830,14 @@ export function HttpsTlsCard() {
         <CardHeader className="flex items-center gap-2">
           <Terminal className="h-4 w-4 text-slate-500" />
           <span className="font-semibold text-sm text-slate-900 dark:text-slate-100">
-            Как убрать предупреждение браузера / IDE об автосгенерированном сертификате (один раз)
+            Как добавить корневой сертификат CA на рабочую станцию или в ИИ-агент
           </span>
         </CardHeader>
         <CardBody className="grid grid-cols-1 md:grid-cols-2 gap-3 text-xs text-slate-600 dark:text-slate-300">
           <div className="rounded-lg bg-slate-50 dark:bg-slate-900/60 p-3 space-y-1">
             <div className="font-semibold text-slate-800 dark:text-slate-100">Windows / macOS (браузеры Chrome, Edge)</div>
             <div>
-              Скачайте <code>k6-lab-root-ca.crt</code> кнопкой выше:
+              Если вы используете корпоративный CA, который уже установлен в организации, ничего делать не нужно. Иначе скачайте <code>k6-lab-root-ca.crt</code>:
               <ul className="list-disc pl-4 mt-1 space-y-0.5">
                 <li>
                   <strong>Windows:</strong> двойной клик → Установить сертификат → <em>Доверенные корневые центры сертификации</em> (или{' '}

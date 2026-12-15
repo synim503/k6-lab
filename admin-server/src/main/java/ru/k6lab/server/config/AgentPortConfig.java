@@ -61,7 +61,7 @@ public class AgentPortConfig {
 
                     SSLHostConfig sslConfig = new SSLHostConfig();
                     sslConfig.setProtocols("TLSv1.2+TLSv1.3");
-                    SSLHostConfigCertificate cert = new SSLHostConfigCertificate(sslConfig, SSLHostConfigCertificate.Type.RSA);
+                    SSLHostConfigCertificate cert = new SSLHostConfigCertificate(sslConfig, SSLHostConfigCertificate.Type.UNDEFINED);
                     cert.setCertificateKeystoreFile(mat.keystorePath().toAbsolutePath().toString());
                     cert.setCertificateKeystorePassword(mat.keystorePassword());
                     cert.setCertificateKeystoreType("PKCS12");

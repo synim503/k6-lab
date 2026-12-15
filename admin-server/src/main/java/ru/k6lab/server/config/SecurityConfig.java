@@ -97,7 +97,8 @@ public class SecurityConfig {
                                 "/audit/**", "/schedule/guards/**",
                                 "/api/v1/distributions/**", "/api/v1/ssh-credentials/**", "/api/v1/users/**",
                                 "/api/v1/settings/**", "/api/v1/audit/**", "/api/v1/schedule/guards/**",
-                                "/api/v1/tuning/**", "/api/v1/tls/regenerate").hasRole("ADMIN")
+                                "/api/v1/tuning/**",
+                                "/api/v1/tls/regenerate", "/api/v1/tls/custom-ca", "/api/v1/tls/custom-server", "/api/v1/tls/reset-auto").hasRole("ADMIN")
                         .requestMatchers("/api/v1/sandbox/**", "/scripts/sandbox/**").hasAnyRole("ADMIN", "USER")
                         .requestMatchers(org.springframework.http.HttpMethod.POST,
                                 "/api/v1/**", "/scripts/**", "/runs/**", "/schedule/**", "/secrets/**").hasAnyRole("ADMIN", "USER")
