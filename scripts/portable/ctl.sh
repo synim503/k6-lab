@@ -464,6 +464,18 @@ do_cmd() {
       do_cmd stop
       do_cmd start
       ;;
+    reset-tls)
+      rm -f "$DIR/config/tls/tls-mode.txt" \
+            "$DIR/config/tls/keystore.p12" \
+            "$DIR/config/tls/k6-lab-server.crt" \
+            "$DIR/config/tls/k6-lab-server.key" \
+            "$DIR/config/tls/k6-lab-root-ca.crt" \
+            "$DIR/config/tls/k6-lab-root-ca.key" 2>/dev/null || true
+      echo "✔ Пользовательские TLS-сертификаты сброшены (будет перевыпущен встроенный авто-CA k6-lab)."
+      if is_app_running || (has_system_unit && systemctl is-active --quiet "$SERVICE_NAME") || (has_user_unit && user_systemctl is-active --quiet "$SERVICE_NAME"); then
+        do_cmd restart
+      fi
+      ;;
     status)
       if has_system_unit && systemctl is-active --quiet "$SERVICE_NAME"; then
         echo "running (systemd: $SERVICE_NAME, $PORT_SUMMARY, dir $DIR)"
@@ -492,7 +504,7 @@ do_cmd() {
       fi
       ;;
     *)
-      echo "Использование: $0 {start|stop|stop-all|restart|ensure|status|logs}" >&2
+      echo "Использование: $0 {start|stop|stop-all|restart|reset-tls|ensure|status|logs}" >&2
       exit 2
       ;;
   esac

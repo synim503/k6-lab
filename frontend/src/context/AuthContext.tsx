@@ -1,6 +1,6 @@
 import React, { createContext, useCallback, useContext, useEffect, useMemo, useState } from 'react';
 import { useQueryClient } from '@tanstack/react-query';
-import { apiFetch, setCsrf } from '@/lib/api';
+import { ApiError, apiFetch, setCsrf } from '@/lib/api';
 import type { UserRole } from '@/types/domain';
 
 export interface AuthUser {
@@ -21,6 +21,8 @@ export interface AuthState {
   buildLabel: string | null;
   httpsActive: boolean;
   httpsPort: number | null;
+  httpPort: number | null;
+  connectionError: string | null;
 }
 
 interface AuthContextValue extends AuthState {
@@ -44,6 +46,19 @@ function resolveUserRole(data: any): UserRole | null {
   return 'USER';
 }
 
+function readCachedHttpPort(): number | null {
+  try {
+    const raw = localStorage.getItem('k6lab.httpPort');
+    if (raw) {
+      const n = Number(raw);
+      if (Number.isFinite(n) && n > 0 && n <= 65535) return n;
+    }
+  } catch {
+    // ignore storage errors
+  }
+  return null;
+}
+
 export function AuthProvider({ children }: { children: React.ReactNode }) {
   const queryClient = useQueryClient();
 
@@ -57,6 +72,8 @@ export function AuthProvider({ children }: { children: React.ReactNode }) {
     buildLabel: null,
     httpsActive: false,
     httpsPort: null,
+    httpPort: readCachedHttpPort(),
+    connectionError: null,
   });
 
   const applyMe = useCallback((data: any) => {
@@ -64,6 +81,13 @@ export function AuthProvider({ children }: { children: React.ReactNode }) {
     const authenticated = !!data.authenticated;
     const username = authenticated ? data.username || null : null;
     const role = resolveUserRole(data);
+    const httpPort =
+      typeof data.httpPort === 'number' && data.httpPort > 0 ? data.httpPort : readCachedHttpPort() || 8080;
+    try {
+      localStorage.setItem('k6lab.httpPort', String(httpPort));
+    } catch {
+      // ignore storage errors
+    }
     setState({
       loading: false,
       authenticated,
@@ -74,6 +98,8 @@ export function AuthProvider({ children }: { children: React.ReactNode }) {
       buildLabel: data.buildLabel || null,
       httpsActive: !!data.httpsActive,
       httpsPort: typeof data.httpsPort === 'number' && data.httpsPort > 0 ? data.httpsPort : null,
+      httpPort,
+      connectionError: null,
     });
   }, []);
 
@@ -81,7 +107,8 @@ export function AuthProvider({ children }: { children: React.ReactNode }) {
     try {
       const data = await apiFetch('/api/v1/auth/me', { skipAuthRedirect: true });
       applyMe(data);
-    } catch {
+    } catch (err: any) {
+      const isNetworkOrTlsFailure = !(err instanceof ApiError) || err.status === 0;
       setState((prev) => ({
         ...prev,
         loading: false,
@@ -89,6 +116,9 @@ export function AuthProvider({ children }: { children: React.ReactNode }) {
         username: null,
         role: null,
         isAdmin: false,
+        connectionError: isNetworkOrTlsFailure
+          ? err?.message || 'Не удалось установить соединение с сервером k6-lab'
+          : null,
       }));
     }
   }, [applyMe]);

@@ -2,66 +2,80 @@ import React, { Suspense, lazy } from 'react';
 import { BrowserRouter, Navigate, Route, Routes } from 'react-router-dom';
 import { QueryClient, QueryClientProvider } from '@tanstack/react-query';
 import { Toaster } from 'sonner';
+import { Download, ExternalLink, RefreshCw, ShieldAlert } from 'lucide-react';
 import { AuthProvider, useAuth } from '@/context/AuthContext';
 import { ThemeProvider, useTheme } from '@/context/ThemeContext';
 import { ConfirmProvider } from '@/components/ui/ConfirmContext';
 import { AppLayout } from '@/components/layout/AppLayout';
-import { Spinner } from '@/components/ui/primitives';
+import { Button, Card, Spinner } from '@/components/ui/primitives';
+import { LoginPage } from '@/pages/LoginPage';
 
-const LoginPage = lazy(() => import('@/pages/LoginPage').then((m) => ({ default: m.LoginPage })));
-const DashboardPage = lazy(() => import('@/pages/DashboardPage').then((m) => ({ default: m.DashboardPage })));
-const ScriptsListPage = lazy(() =>
+function lazyPage<T extends React.ComponentType<any>>(loader: () => Promise<{ default: T }>) {
+  return lazy(() =>
+    loader().catch((err) => {
+      const msg = err?.message || String(err);
+      throw new Error(
+        window.location.protocol === 'https:'
+          ? `Не удалось загрузить модуль интерфейса по HTTPS (вероятно, обновился TLS-сертификат сервера и требуется переподключение вкладки): ${msg}`
+          : `Не удалось загрузить модуль интерфейса (возможно, сервер был обновлён): ${msg}`
+      );
+    })
+  );
+}
+
+const DashboardPage = lazyPage(() => import('@/pages/DashboardPage').then((m) => ({ default: m.DashboardPage })));
+const ScriptsListPage = lazyPage(() =>
   import('@/pages/scripts/ScriptsListPage').then((m) => ({ default: m.ScriptsListPage }))
 );
-const ScriptNewPage = lazy(() => import('@/pages/scripts/ScriptNewPage').then((m) => ({ default: m.ScriptNewPage })));
-const ScriptDetailPage = lazy(() =>
+const ScriptNewPage = lazyPage(() => import('@/pages/scripts/ScriptNewPage').then((m) => ({ default: m.ScriptNewPage })));
+const ScriptDetailPage = lazyPage(() =>
   import('@/pages/scripts/ScriptDetailPage').then((m) => ({ default: m.ScriptDetailPage }))
 );
-const ScriptVersionPage = lazy(() =>
+const ScriptVersionPage = lazyPage(() =>
   import('@/pages/scripts/ScriptVersionPage').then((m) => ({ default: m.ScriptVersionPage }))
 );
-const ScriptEditorPage = lazy(() =>
+const ScriptEditorPage = lazyPage(() =>
   import('@/pages/scripts/ScriptEditorPage').then((m) => ({ default: m.ScriptEditorPage }))
 );
-const LoadStudioPage = lazy(() =>
+const LoadStudioPage = lazyPage(() =>
   import('@/pages/scripts/LoadStudioPage').then((m) => ({ default: m.LoadStudioPage }))
 );
-const ChartsStudioPage = lazy(() =>
+const ChartsStudioPage = lazyPage(() =>
   import('@/pages/scripts/ChartsStudioPage').then((m) => ({ default: m.ChartsStudioPage }))
 );
-const ScriptRunPage = lazy(() => import('@/pages/runs/ScriptRunPage').then((m) => ({ default: m.ScriptRunPage })));
-const RunsListPage = lazy(() => import('@/pages/runs/RunsListPage').then((m) => ({ default: m.RunsListPage })));
-const RunsComparePage = lazy(() =>
+const ScriptRunPage = lazyPage(() => import('@/pages/runs/ScriptRunPage').then((m) => ({ default: m.ScriptRunPage })));
+const RunsListPage = lazyPage(() => import('@/pages/runs/RunsListPage').then((m) => ({ default: m.RunsListPage })));
+const RunsComparePage = lazyPage(() =>
   import('@/pages/runs/RunsComparePage').then((m) => ({ default: m.RunsComparePage }))
 );
-const RunDetailPage = lazy(() => import('@/pages/runs/RunDetailPage').then((m) => ({ default: m.RunDetailPage })));
-const SchedulePage = lazy(() => import('@/pages/SchedulePage').then((m) => ({ default: m.SchedulePage })));
-const SandboxPage = lazy(() => import('@/pages/SandboxPage').then((m) => ({ default: m.SandboxPage })));
-const GitReposPage = lazy(() => import('@/pages/GitReposPage').then((m) => ({ default: m.GitReposPage })));
-const GeneratorsListPage = lazy(() =>
+const RunDetailPage = lazyPage(() => import('@/pages/runs/RunDetailPage').then((m) => ({ default: m.RunDetailPage })));
+const SchedulePage = lazyPage(() => import('@/pages/SchedulePage').then((m) => ({ default: m.SchedulePage })));
+const SandboxPage = lazyPage(() => import('@/pages/SandboxPage').then((m) => ({ default: m.SandboxPage })));
+const GitReposPage = lazyPage(() => import('@/pages/GitReposPage').then((m) => ({ default: m.GitReposPage })));
+const GeneratorsListPage = lazyPage(() =>
   import('@/pages/generators/GeneratorsListPage').then((m) => ({ default: m.GeneratorsListPage }))
 );
-const GeneratorDetailPage = lazy(() =>
+const GeneratorDetailPage = lazyPage(() =>
   import('@/pages/generators/GeneratorDetailPage').then((m) => ({ default: m.GeneratorDetailPage }))
 );
-const DeploymentsPage = lazy(() =>
+const DeploymentsPage = lazyPage(() =>
   import('@/pages/deployments/DeploymentsPage').then((m) => ({ default: m.DeploymentsPage }))
 );
-const DeploymentDetailPage = lazy(() =>
+const DeploymentDetailPage = lazyPage(() =>
   import('@/pages/deployments/DeploymentDetailPage').then((m) => ({ default: m.DeploymentDetailPage }))
 );
-const TuningPage = lazy(() => import('@/pages/TuningPage').then((m) => ({ default: m.TuningPage })));
-const SecretsPage = lazy(() => import('@/pages/admin/SecretsPage').then((m) => ({ default: m.SecretsPage })));
-const DistributionsPage = lazy(() =>
+const TuningPage = lazyPage(() => import('@/pages/TuningPage').then((m) => ({ default: m.TuningPage })));
+const SecretsPage = lazyPage(() => import('@/pages/admin/SecretsPage').then((m) => ({ default: m.SecretsPage })));
+const DistributionsPage = lazyPage(() =>
   import('@/pages/admin/DistributionsPage').then((m) => ({ default: m.DistributionsPage }))
 );
-const SshCredentialsPage = lazy(() =>
+const SshCredentialsPage = lazyPage(() =>
   import('@/pages/admin/SshCredentialsPage').then((m) => ({ default: m.SshCredentialsPage }))
 );
-const UsersPage = lazy(() => import('@/pages/admin/UsersPage').then((m) => ({ default: m.UsersPage })));
-const SettingsPage = lazy(() => import('@/pages/admin/SettingsPage').then((m) => ({ default: m.SettingsPage })));
-const AuditPage = lazy(() => import('@/pages/admin/AuditPage').then((m) => ({ default: m.AuditPage })));
-const McpPage = lazy(() => import('@/pages/McpPage').then((m) => ({ default: m.McpPage })));
+const UsersPage = lazyPage(() => import('@/pages/admin/UsersPage').then((m) => ({ default: m.UsersPage })));
+const SettingsPage = lazyPage(() => import('@/pages/admin/SettingsPage').then((m) => ({ default: m.SettingsPage })));
+const AuditPage = lazyPage(() => import('@/pages/admin/AuditPage').then((m) => ({ default: m.AuditPage })));
+const McpPage = lazyPage(() => import('@/pages/McpPage').then((m) => ({ default: m.McpPage })));
 
 const queryClient = new QueryClient({
   defaultOptions: {
@@ -84,8 +98,117 @@ function CanEditRoute({ children }: { children: React.ReactElement }) {
   return children;
 }
 
+function resolveFallbackHttpOrigin(httpPort?: number | null): string {
+  const port = httpPort && httpPort > 0 ? httpPort : 8080;
+  const host = typeof window !== 'undefined' ? window.location.hostname : 'localhost';
+  const formattedHost = host.includes(':') && !host.startsWith('[') ? `[${host}]` : host;
+  return `http://${formattedHost}${port === 80 ? '' : ':' + port}`;
+}
+
+function ConnectionRecoveryCard({
+  title,
+  detail,
+  httpPort,
+  onRetry,
+}: {
+  title: string;
+  detail: string;
+  httpPort?: number | null;
+  onRetry?: () => void;
+}) {
+  const isHttps = typeof window !== 'undefined' && window.location.protocol === 'https:';
+  const httpOrigin = resolveFallbackHttpOrigin(httpPort);
+  const httpSettingsUrl = `${httpOrigin}/app/settings?tab=https`;
+  const httpCaUrl = `${httpOrigin}/api/v1/tls/root-ca.crt`;
+
+  const hardReconnect = () => {
+    const base = `${window.location.origin}${window.location.pathname}`;
+    window.location.assign(`${base}?_tls=${Date.now()}`);
+  };
+
+  return (
+    <div className="min-h-screen flex flex-col items-center justify-center bg-gradient-to-br from-slate-900 via-slate-900 to-indigo-950 p-4">
+      <Card className="w-full max-w-lg p-6 shadow-2xl border-slate-800/20 space-y-4">
+        <div className="flex items-start gap-3">
+          <span className="inline-flex h-10 w-10 shrink-0 items-center justify-center rounded-xl bg-amber-50 text-amber-600 ring-1 ring-inset ring-amber-200 dark:bg-amber-500/15 dark:text-amber-300">
+            <ShieldAlert className="h-5 w-5" />
+          </span>
+          <div>
+            <h1 className="text-base font-bold text-slate-900 dark:text-slate-100">{title}</h1>
+            <p className="text-xs text-slate-600 dark:text-slate-300 mt-1 leading-relaxed">
+              {isHttps
+                ? 'Браузер отклонил фоновый HTTPS-запрос к серверу. Обычно это происходит сразу после загрузки или смены TLS-сертификата на порту ' +
+                  (window.location.port || '8443') +
+                  ', когда корневой CA ещё не добавлен в доверенные ОС или новому сертификату требуется повторное подтверждение в браузере.'
+                : 'Сервер k6-lab временно недоступен или перезапускается.'}
+            </p>
+          </div>
+        </div>
+
+        <pre className="rounded-lg bg-slate-950 text-amber-200 p-3 text-[11px] font-mono whitespace-pre-wrap break-all max-h-36 overflow-auto">
+          {detail}
+        </pre>
+
+        <div className="flex flex-wrap items-center gap-2">
+          <Button size="sm" onClick={onRetry || hardReconnect}>
+            <RefreshCw className="h-3.5 w-3.5" />
+            {isHttps ? 'Переподключить HTTPS-вкладку' : 'Повторить подключение'}
+          </Button>
+          {isHttps && (
+            <>
+              <a
+                href={httpSettingsUrl}
+                className="inline-flex items-center gap-1.5 rounded-lg border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-800 px-3 py-1.5 text-xs font-medium text-slate-700 dark:text-slate-200 hover:bg-slate-50 dark:hover:bg-slate-700"
+              >
+                <ExternalLink className="h-3.5 w-3.5" />
+                Открыть настройки TLS по HTTP (:{httpPort || 8080})
+              </a>
+              <a
+                href={httpCaUrl}
+                download="k6-lab-root-ca.crt"
+                className="inline-flex items-center gap-1.5 rounded-lg border border-indigo-200 dark:border-indigo-500/40 bg-indigo-50 dark:bg-indigo-500/10 px-3 py-1.5 text-xs font-medium text-indigo-700 dark:text-indigo-300 hover:bg-indigo-100"
+              >
+                <Download className="h-3.5 w-3.5" />
+                Скачать Root CA
+              </a>
+            </>
+          )}
+        </div>
+      </Card>
+    </div>
+  );
+}
+
+class RootErrorBoundary extends React.Component<{ children: React.ReactNode }, { error: Error | null }> {
+  state: { error: Error | null } = { error: null };
+
+  static getDerivedStateFromError(error: Error) {
+    return { error };
+  }
+
+  render() {
+    if (this.state.error) {
+      let cachedPort = 8080;
+      try {
+        const p = Number(localStorage.getItem('k6lab.httpPort'));
+        if (p > 0) cachedPort = p;
+      } catch {
+        // ignore
+      }
+      return (
+        <ConnectionRecoveryCard
+          title="Требуется обновление вкладки интерфейса"
+          detail={this.state.error.message || String(this.state.error)}
+          httpPort={cachedPort}
+        />
+      );
+    }
+    return this.props.children;
+  }
+}
+
 function AuthenticatedRoutes() {
-  const { loading, authenticated } = useAuth();
+  const { loading, authenticated, connectionError, httpPort, refreshAuth } = useAuth();
 
   if (loading) {
     return (
@@ -95,18 +218,29 @@ function AuthenticatedRoutes() {
     );
   }
 
-  if (!authenticated) {
+  if (!authenticated && connectionError) {
     return (
-      <Suspense
-        fallback={
-          <div className="min-h-screen flex items-center justify-center bg-slate-50 dark:bg-[#0b1120]">
-            <Spinner label="Загрузка…" />
-          </div>
+      <ConnectionRecoveryCard
+        title={
+          typeof window !== 'undefined' && window.location.protocol === 'https:'
+            ? 'Не удалось проверить сессию по HTTPS после смены сертификата'
+            : 'Нет связи с сервером k6-lab'
         }
-      >
-        <LoginPage />
-      </Suspense>
+        detail={connectionError}
+        httpPort={httpPort}
+        onRetry={() => {
+          if (typeof window !== 'undefined' && window.location.protocol === 'https:') {
+            window.location.assign(`${window.location.origin}${window.location.pathname}?_tls=${Date.now()}`);
+          } else {
+            void refreshAuth();
+          }
+        }}
+      />
     );
+  }
+
+  if (!authenticated) {
+    return <LoginPage />;
   }
 
   return (
@@ -238,16 +372,18 @@ function ThemedToaster() {
 export default function App() {
   return (
     <ThemeProvider>
-      <QueryClientProvider client={queryClient}>
-        <AuthProvider>
-          <ConfirmProvider>
-            <BrowserRouter basename="/app">
-              <AuthenticatedRoutes />
-            </BrowserRouter>
-            <ThemedToaster />
-          </ConfirmProvider>
-        </AuthProvider>
-      </QueryClientProvider>
+      <RootErrorBoundary>
+        <QueryClientProvider client={queryClient}>
+          <AuthProvider>
+            <ConfirmProvider>
+              <BrowserRouter basename="/app">
+                <AuthenticatedRoutes />
+              </BrowserRouter>
+              <ThemedToaster />
+            </ConfirmProvider>
+          </AuthProvider>
+        </QueryClientProvider>
+      </RootErrorBoundary>
     </ThemeProvider>
   );
 }

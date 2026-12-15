@@ -35,6 +35,11 @@ server:
   servlet:
     session:
       timeout: 12h
+      cookie:
+        name: K6LAB_SID
+        http-only: true
+        same-site: lax
+        path: /
   tomcat:
     max-http-form-post-size: 20MB
     max-part-count: 500

@@ -133,8 +133,11 @@ public class SecurityConfig {
                             }
                         }))
                 .sessionManagement(s -> s.maximumSessions(-1).sessionRegistry(sessionRegistry))
-                // CSRF включён; htmx и React SPA передают токен заголовком X-CSRF-TOKEN
-                .headers(h -> h.frameOptions(fo -> fo.sameOrigin()));
+                // CSRF включён; htmx и React SPA передают токен заголовком X-CSRF-TOKEN.
+                // HSTS отключён (max-age=0), чтобы браузер после входа на :8443 не блокировал параллельный HTTP-порт (:8080).
+                .headers(h -> h
+                        .frameOptions(fo -> fo.sameOrigin())
+                        .httpStrictTransportSecurity(hsts -> hsts.maxAgeInSeconds(0)));
         return http.build();
     }
 

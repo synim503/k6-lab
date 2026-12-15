@@ -39,6 +39,12 @@ import org.springframework.stereotype.Service;
 import ru.k6lab.server.audit.AuditService;
 import ru.k6lab.server.config.AppProperties;
 
+import javax.net.ssl.KeyManagerFactory;
+import javax.net.ssl.SSLContext;
+import javax.net.ssl.SSLEngine;
+import javax.net.ssl.SSLEngineResult;
+import javax.net.ssl.TrustManager;
+import javax.net.ssl.X509ExtendedTrustManager;
 import java.io.ByteArrayInputStream;
 import java.io.IOException;
 import java.io.OutputStream;
@@ -48,13 +54,16 @@ import java.net.Inet4Address;
 import java.net.Inet6Address;
 import java.net.InetAddress;
 import java.net.NetworkInterface;
+import java.net.Socket;
 import java.net.URI;
+import java.nio.ByteBuffer;
 import java.nio.charset.StandardCharsets;
 import java.nio.file.Files;
 import java.nio.file.Path;
 import java.nio.file.StandardCopyOption;
 import java.nio.file.attribute.PosixFileAttributeView;
 import java.nio.file.attribute.PosixFilePermissions;
+import java.security.KeyFactory;
 import java.security.KeyPair;
 import java.security.KeyPairGenerator;
 import java.security.KeyStore;
@@ -65,6 +74,7 @@ import java.security.Signature;
 import java.security.cert.Certificate;
 import java.security.cert.CertificateFactory;
 import java.security.cert.X509Certificate;
+import java.security.spec.PKCS8EncodedKeySpec;
 import java.time.Duration;
 import java.time.Instant;
 import java.time.temporal.ChronoUnit;
@@ -117,7 +127,7 @@ public class TlsCertificateService {
     private static final String MODE_FILE = "tls-mode.txt";
 
     private static final int CA_VALIDITY_DAYS = 3650;
-    private static final int LEAF_VALIDITY_DAYS = 397;
+    private static final int LEAF_VALIDITY_DAYS = 365;
     private static final long AUTO_RENEW_BEFORE_DAYS = 30L;
 
     private static final Pattern IPV4_LITERAL = Pattern.compile("^\\d{1,3}(\\.\\d{1,3}){3}$");
@@ -234,13 +244,18 @@ public class TlsCertificateService {
 
             TlsMode mode = readMode(dir);
 
-            // Режим 3: Готовый загруженный пользователем сертификат сервера (никогда не перезаписывается автогенерацией)
+            // Режим 3: Готовый загруженный пользователем сертификат сервера (самовосстановление на AUTO_CA, если файл повреждён или не является серверным TLS-сертификатом)
             if (mode == TlsMode.CUSTOM_SERVER_CERT && Files.isRegularFile(srvCertPath) && Files.isRegularFile(srvKeyPath)) {
                 try {
-                    List<X509Certificate> srvChain = readPemCertificateChain(srvCertPath);
+                    List<X509Certificate> rawSrvChain = readPemCertificateChain(srvCertPath);
                     PrivateKey srvKey = parsePemPrivateKey(Files.readString(srvKeyPath, StandardCharsets.UTF_8), null);
-                    if (!srvChain.isEmpty()) {
-                        X509Certificate leaf = srvChain.get(0);
+                    if (!rawSrvChain.isEmpty()) {
+                        X509Certificate leaf = rawSrvChain.get(0);
+                        checkNotExpired(leaf, "Сертификат сервера");
+                        verifyKeyMatchesCert(srvKey, leaf);
+                        validateServerLeafCertificate(leaf);
+                        List<X509Certificate> srvChain = orderCertificateChain(leaf, rawSrvChain.subList(1, rawSrvChain.size()));
+                        verifyJsseServerHandshake(srvKey, srvChain, pwd);
                         List<X509Certificate> caChain = Files.isRegularFile(caCertPath)
                                 ? readPemCertificateChain(caCertPath)
                                 : (srvChain.size() > 1 ? srvChain.subList(1, srvChain.size()) : List.of(leaf));
@@ -251,7 +266,8 @@ public class TlsCertificateService {
                         return new TlsMaterial(TlsMode.CUSTOM_SERVER_CERT, dir, ksPath, pwd, caCertPath, srvCertPath, topCa, leaf, srvChain.size());
                     }
                 } catch (Exception e) {
-                    log.warn("Не удалось загрузить пользовательский сертификат сервера ({}), переключаемся на AUTO_CA", e.getMessage());
+                    log.warn("Пользовательский сертификат сервера не прошёл проверку TLS ({}), автоматически переключаемся на AUTO_CA", e.getMessage());
+                    Files.deleteIfExists(ksPath);
                     mode = TlsMode.AUTO_CA;
                     saveMode(dir, TlsMode.AUTO_CA);
                 }
@@ -386,9 +402,7 @@ public class TlsCertificateService {
                     : normalizeExtraSans(readSavedExtraSans(dir), currentRequestHost);
             saveExtraSans(dir, effectiveExtra);
 
-            List<X509Certificate> caChain = new ArrayList<>();
-            caChain.add(signingCa);
-            caChain.addAll(parsed.extraChain());
+            List<X509Certificate> caChain = orderCertificateChain(signingCa, parsed.extraChain());
 
             String pwd = loadOrCreateKeystorePassword(dir.resolve(KEYSTORE_PWD_FILE));
             Path caCertPath = dir.resolve(ROOT_CA_CERT_FILE);
@@ -397,16 +411,19 @@ public class TlsCertificateService {
             Path srvKeyPath = dir.resolve(SERVER_KEY_FILE);
             Path ksPath = dir.resolve(KEYSTORE_FILE);
 
-            writePemAtomically(caCertPath, toPemCertificates(caChain), false);
-            writePemAtomically(caKeyPath, toPemPrivateKey(parsed.privateKey()), true);
-            saveMode(dir, TlsMode.CUSTOM_CA);
-
             SanBundle sans = collectSans(effectiveExtra, currentRequestHost);
             LeafPair leaf = generateServerLeaf(signingCa, parsed.privateKey(), sans);
 
             List<X509Certificate> fullChain = new ArrayList<>(1 + caChain.size());
             fullChain.add(leaf.cert());
             fullChain.addAll(caChain);
+
+            // Проверяем реальное JSSE TLS-рукопожатие в памяти ДО перезаписи файлов на диске
+            verifyJsseServerHandshake(leaf.key(), fullChain, pwd);
+
+            writePemAtomically(caCertPath, toPemCertificates(caChain), false);
+            writePemAtomically(caKeyPath, toPemPrivateKey(parsed.privateKey()), true);
+            saveMode(dir, TlsMode.CUSTOM_CA);
 
             writePemAtomically(srvCertPath, toPemCertificates(fullChain), false);
             writePemAtomically(srvKeyPath, toPemPrivateKey(leaf.key()), true);
@@ -449,6 +466,7 @@ public class TlsCertificateService {
             KeyAndChain parsed = extractKeyAndChain(certPem, keyPem, caChainPem, keyPassword, p12Base64, p12Password, false);
             X509Certificate serverCert = parsed.primaryCert();
             checkNotExpired(serverCert, "Сертификат сервера");
+            validateServerLeafCertificate(serverCert);
 
             Path dir = tlsDir();
             Files.createDirectories(dir);
@@ -460,11 +478,11 @@ public class TlsCertificateService {
             Path srvKeyPath = dir.resolve(SERVER_KEY_FILE);
             Path ksPath = dir.resolve(KEYSTORE_FILE);
 
-            List<X509Certificate> fullChain = new ArrayList<>();
-            fullChain.add(serverCert);
-            fullChain.addAll(parsed.extraChain());
+            List<X509Certificate> fullChain = orderCertificateChain(serverCert, parsed.extraChain());
+            List<X509Certificate> caToPublish = fullChain.size() > 1 ? fullChain.subList(1, fullChain.size()) : List.of(serverCert);
 
-            List<X509Certificate> caToPublish = parsed.extraChain().isEmpty() ? List.of(serverCert) : parsed.extraChain();
+            // Проверяем реальное JSSE TLS-рукопожатие в памяти ДО перезаписи keystore.p12
+            verifyJsseServerHandshake(parsed.privateKey(), fullChain, pwd);
 
             Files.deleteIfExists(caKeyPath);
             writePemAtomically(caCertPath, toPemCertificates(caToPublish), false);
@@ -685,6 +703,17 @@ public class TlsCertificateService {
         out.put("ipSans", certIps);
         out.put("extraSans", savedExtra);
         out.put("autoDetectedSans", currentAuto.autoDetected());
+
+        String reqHostClean = stripPortFromHostHeader(requestHostHeader);
+        boolean sanMatchesHost = reqHostClean == null || reqHostClean.isBlank() || doesSanMatchHost(reqHostClean, certDns, certIps);
+        List<String> warnings = new ArrayList<>();
+        if (certDns.isEmpty() && certIps.isEmpty()) {
+            warnings.add("В активном сертификате сервера отсутствуют расширения Subject Alternative Name (SAN). Современные браузеры (Chrome, Edge) отклоняют сертификаты без SAN даже при доверенном корневом CA.");
+        } else if (!sanMatchesHost) {
+            warnings.add("Текущий адрес «" + reqHostClean + "» не входит в список SAN активного сертификата сервера — браузер покажет предупреждение несоответствия имени хоста на HTTPS-порту.");
+        }
+        out.put("sanMatchesCurrentHost", sanMatchesHost);
+        out.put("warnings", warnings);
         return out;
     }
 
@@ -771,15 +800,18 @@ public class TlsCertificateService {
     }
 
     private KeyAndChain parsePkcs12Bundle(byte[] p12Bytes, String password) throws Exception {
-        KeyStore ks = KeyStore.getInstance("PKCS12");
         char[] pwdChars = password != null ? password.toCharArray() : new char[0];
-        try {
-            ks.load(new ByteArrayInputStream(p12Bytes), pwdChars);
-        } catch (IOException e) {
-            if (password == null || password.isEmpty()) {
-                ks.load(new ByteArrayInputStream(p12Bytes), null);
-            } else {
-                throw new IllegalArgumentException("Не удалось открыть PKCS#12 (.p12/.pfx): проверьте пароль хранилища (" + e.getMessage() + ")");
+        KeyStore ks = loadPkcs12KeystoreWithFallback(p12Bytes, password, pwdChars);
+
+        List<X509Certificate> allExtraCertEntries = new ArrayList<>();
+        Enumeration<String> certAliases = ks.aliases();
+        while (certAliases.hasMoreElements()) {
+            String a = certAliases.nextElement();
+            if (ks.isCertificateEntry(a)) {
+                Certificate c = ks.getCertificate(a);
+                if (c instanceof X509Certificate x) {
+                    allExtraCertEntries.add(x);
+                }
             }
         }
 
@@ -795,6 +827,7 @@ public class TlsCertificateService {
             } catch (Exception e) {
                 throw new IllegalArgumentException("Не удалось прочитать закрытый ключ из PKCS#12 (проверьте пароль ключа)");
             }
+            pk = normalizeJcaPrivateKey(pk);
             Certificate[] rawChain = ks.getCertificateChain(alias);
             if (rawChain == null || rawChain.length == 0) {
                 Certificate single = ks.getCertificate(alias);
@@ -812,11 +845,37 @@ public class TlsCertificateService {
                 if (!x509List.isEmpty()) {
                     X509Certificate primary = x509List.get(0);
                     verifyKeyMatchesCert(pk, primary);
-                    return new KeyAndChain(pk, primary, x509List.subList(1, x509List.size()));
+                    List<X509Certificate> rest = new ArrayList<>(x509List.subList(1, x509List.size()));
+                    rest.addAll(allExtraCertEntries);
+                    List<X509Certificate> ordered = orderCertificateChain(primary, rest);
+                    return new KeyAndChain(pk, primary, ordered.subList(1, ordered.size()));
                 }
             }
         }
         throw new IllegalArgumentException("В файле PKCS#12 (.p12/.pfx) не найдено пары «закрытый ключ + X.509 сертификат»");
+    }
+
+    private static KeyStore loadPkcs12KeystoreWithFallback(byte[] p12Bytes, String password, char[] pwdChars) throws Exception {
+        KeyStore ks = KeyStore.getInstance("PKCS12");
+        try {
+            ks.load(new ByteArrayInputStream(p12Bytes), pwdChars);
+            return ks;
+        } catch (IOException e) {
+            if (password == null || password.isEmpty()) {
+                try {
+                    ks.load(new ByteArrayInputStream(p12Bytes), null);
+                    return ks;
+                } catch (IOException ignored) {
+                }
+            }
+            try {
+                KeyStore bcKs = KeyStore.getInstance("PKCS12", BC);
+                bcKs.load(new ByteArrayInputStream(p12Bytes), pwdChars);
+                return bcKs;
+            } catch (Exception ignored) {
+                throw new IllegalArgumentException("Не удалось открыть PKCS#12 (.p12/.pfx): проверьте пароль хранилища (" + e.getMessage() + ")");
+            }
+        }
     }
 
     private PrivateKey parsePemPrivateKey(String pemText, String password) throws Exception {
@@ -830,10 +889,10 @@ public class TlsCertificateService {
             Object obj;
             while ((obj = parser.readObject()) != null) {
                 if (obj instanceof PrivateKeyInfo pki) {
-                    return converter.getPrivateKey(pki);
+                    return normalizeJcaPrivateKey(converter.getPrivateKey(pki));
                 }
                 if (obj instanceof PEMKeyPair kp) {
-                    return converter.getKeyPair(kp).getPrivate();
+                    return normalizeJcaPrivateKey(converter.getKeyPair(kp).getPrivate());
                 }
                 if (obj instanceof PEMEncryptedKeyPair ekp) {
                     if (passChars.length == 0) {
@@ -841,7 +900,7 @@ public class TlsCertificateService {
                     }
                     try {
                         var dec = new JcePEMDecryptorProviderBuilder().setProvider(BC).build(passChars);
-                        return converter.getKeyPair(ekp.decryptKeyPair(dec)).getPrivate();
+                        return normalizeJcaPrivateKey(converter.getKeyPair(ekp.decryptKeyPair(dec)).getPrivate());
                     } catch (Exception e) {
                         throw new IllegalArgumentException("Не удалось расшифровать закрытый ключ (неверный пароль)");
                     }
@@ -852,7 +911,7 @@ public class TlsCertificateService {
                     }
                     try {
                         InputDecryptorProvider dec = new JceOpenSSLPKCS8DecryptorProviderBuilder().setProvider(BC).build(passChars);
-                        return converter.getPrivateKey(epki.decryptPrivateKeyInfo(dec));
+                        return normalizeJcaPrivateKey(converter.getPrivateKey(epki.decryptPrivateKeyInfo(dec)));
                     } catch (Exception e) {
                         throw new IllegalArgumentException("Не удалось расшифровать закрытый ключ PKCS#8 (неверный пароль)");
                     }
@@ -860,6 +919,251 @@ public class TlsCertificateService {
             }
         }
         throw new IllegalArgumentException("Не удалось распознать закрытый ключ (поддерживаются RSA и ECDSA в PKCS#8, PKCS#1 и SEC1)");
+    }
+
+    private static PrivateKey normalizeJcaPrivateKey(PrivateKey key) {
+        if (key == null || key.getEncoded() == null) {
+            return key;
+        }
+        String alg = key.getAlgorithm();
+        if (alg == null) {
+            return key;
+        }
+        String upper = alg.toUpperCase(Locale.ROOT);
+        String stdAlg = upper.contains("EC") && !upper.contains("GOST") ? "EC" : alg;
+        try {
+            KeyFactory kf = KeyFactory.getInstance(stdAlg);
+            return kf.generatePrivate(new PKCS8EncodedKeySpec(key.getEncoded()));
+        } catch (Exception e) {
+            return key;
+        }
+    }
+
+    /**
+     * Выстраивает цепочку сертификатов строго в порядке RFC 8446 [leaf/signingCa -> intermediate -> ... -> root],
+     * даже если пользователь передал PEM-блоки в обратном порядке [root -> intermediate -> leaf].
+     */
+    private static List<X509Certificate> orderCertificateChain(X509Certificate primary, List<X509Certificate> extra) {
+        List<X509Certificate> ordered = new ArrayList<>();
+        ordered.add(primary);
+        if (extra == null || extra.isEmpty()) {
+            return ordered;
+        }
+        Set<String> usedFp = new LinkedHashSet<>();
+        usedFp.add(sha256Fingerprint(primary));
+        List<X509Certificate> pool = new ArrayList<>();
+        for (X509Certificate c : extra) {
+            if (c != null && usedFp.add(sha256Fingerprint(c))) {
+                pool.add(c);
+            }
+        }
+        X509Certificate current = primary;
+        while (!pool.isEmpty() && !isSelfSigned(current)) {
+            X509Certificate nextIssuer = null;
+            for (X509Certificate candidate : pool) {
+                if (doesCertSign(candidate, current)) {
+                    nextIssuer = candidate;
+                    break;
+                }
+            }
+            if (nextIssuer == null) {
+                for (X509Certificate candidate : pool) {
+                    if (current.getIssuerX500Principal().equals(candidate.getSubjectX500Principal())) {
+                        nextIssuer = candidate;
+                        break;
+                    }
+                }
+            }
+            if (nextIssuer == null) {
+                break;
+            }
+            ordered.add(nextIssuer);
+            pool.remove(nextIssuer);
+            current = nextIssuer;
+        }
+        ordered.addAll(pool);
+        return ordered;
+    }
+
+    private static boolean isSelfSigned(X509Certificate cert) {
+        return cert.getSubjectX500Principal().equals(cert.getIssuerX500Principal()) && doesCertSign(cert, cert);
+    }
+
+    private static boolean doesCertSign(X509Certificate issuerCandidate, X509Certificate child) {
+        try {
+            child.verify(issuerCandidate.getPublicKey());
+            return true;
+        } catch (Exception e) {
+            return false;
+        }
+    }
+
+    private static void validateServerLeafCertificate(X509Certificate leaf) throws Exception {
+        List<String> eku = leaf.getExtendedKeyUsage();
+        boolean hasServerAuthEku = eku != null && (eku.contains(KeyPurposeId.id_kp_serverAuth.getId()) || eku.contains("2.5.29.37.0"));
+        if (leaf.getBasicConstraints() >= 0 && !hasServerAuthEku) {
+            throw new IllegalArgumentException(
+                    "Загруженный сертификат является центром сертификации (BasicConstraints CA:TRUE), а не конечным сертификатом сервера. " +
+                    "Выберите режим «Свой CA (сертификат + ключ CA)» — и k6-lab автоматически выпустит от вашего CA серверный SAN-сертификат."
+            );
+        }
+        if (eku != null && !eku.isEmpty() && !hasServerAuthEku) {
+            throw new IllegalArgumentException(
+                    "Сертификат не предназначен для HTTPS-сервера (в ExtendedKeyUsage отсутствует serverAuth — вероятно, загружен клиентский сертификат mTLS). " +
+                    "Загрузите серверный TLS-сертификат или сертификат вашего CA."
+            );
+        }
+        boolean[] ku = leaf.getKeyUsage();
+        if (ku != null) {
+            boolean digitalSig = ku.length > 0 && ku[0];
+            boolean keyEnciph = ku.length > 2 && ku[2];
+            if (!digitalSig && !keyEnciph) {
+                throw new IllegalArgumentException(
+                        "В сертификате сервера отсутствуют обязательные для TLS флаги KeyUsage (digitalSignature / keyEncipherment)"
+                );
+            }
+            if (!digitalSig) {
+                throw new IllegalArgumentException(
+                        "В сертификате сервера отсутствует флаг KeyUsage: digitalSignature, необходимый для современных браузеров и TLS 1.3"
+                );
+            }
+        }
+    }
+
+    private void verifyJsseServerHandshake(PrivateKey serverKey, List<X509Certificate> fullChain, String password) {
+        try {
+            KeyStore ks = KeyStore.getInstance("PKCS12");
+            ks.load(null, null);
+            ks.setKeyEntry(KEY_ALIAS, serverKey, password.toCharArray(), fullChain.toArray(new Certificate[0]));
+
+            KeyManagerFactory kmf = KeyManagerFactory.getInstance(KeyManagerFactory.getDefaultAlgorithm());
+            kmf.init(ks, password.toCharArray());
+
+            SSLContext serverCtx = SSLContext.getInstance("TLS");
+            serverCtx.init(kmf.getKeyManagers(), null, random);
+
+            TrustManager[] trustAny = new TrustManager[]{
+                    new X509ExtendedTrustManager() {
+                        @Override public void checkClientTrusted(X509Certificate[] c, String a, Socket s) {}
+                        @Override public void checkServerTrusted(X509Certificate[] c, String a, Socket s) {}
+                        @Override public void checkClientTrusted(X509Certificate[] c, String a, SSLEngine e) {}
+                        @Override public void checkServerTrusted(X509Certificate[] c, String a, SSLEngine e) {}
+                        @Override public void checkClientTrusted(X509Certificate[] c, String a) {}
+                        @Override public void checkServerTrusted(X509Certificate[] c, String a) {}
+                        @Override public X509Certificate[] getAcceptedIssuers() { return new X509Certificate[0]; }
+                    }
+            };
+            SSLContext clientCtx = SSLContext.getInstance("TLS");
+            clientCtx.init(null, trustAny, random);
+
+            SSLEngine server = serverCtx.createSSLEngine("localhost", 8443);
+            server.setUseClientMode(false);
+            SSLEngine client = clientCtx.createSSLEngine("localhost", 8443);
+            client.setUseClientMode(true);
+
+            int pktSize = Math.max(32768, server.getSession().getPacketBufferSize() * 2);
+            int appSize = Math.max(32768, server.getSession().getApplicationBufferSize() * 2);
+            ByteBuffer cOut = ByteBuffer.allocate(pktSize);
+            ByteBuffer sOut = ByteBuffer.allocate(pktSize);
+            ByteBuffer empty = ByteBuffer.allocate(0);
+            ByteBuffer sink = ByteBuffer.allocate(appSize);
+
+            client.beginHandshake();
+            server.beginHandshake();
+
+            int guard = 0;
+            while (!isHandshakeDone(client) || !isHandshakeDone(server)) {
+                if (++guard > 80) {
+                    throw new IllegalStateException("Превышено число шагов самопроверки TLS-рукопожатия");
+                }
+                stepSslEngine(client, empty, cOut, sOut, sink);
+                stepSslEngine(server, empty, sOut, cOut, sink);
+            }
+        } catch (IllegalArgumentException e) {
+            throw e;
+        } catch (Exception e) {
+            throw new IllegalArgumentException(
+                    "Сертификат или закрытый ключ несовместим с TLS-движком сервера (поддерживаются RSA и стандартные кривые ECDSA P-256/P-384/P-521): "
+                            + e.getMessage(), e);
+        }
+    }
+
+    private static boolean isHandshakeDone(SSLEngine engine) {
+        SSLEngineResult.HandshakeStatus hs = engine.getHandshakeStatus();
+        return hs == SSLEngineResult.HandshakeStatus.FINISHED || hs == SSLEngineResult.HandshakeStatus.NOT_HANDSHAKING;
+    }
+
+    private static void stepSslEngine(SSLEngine engine,
+                                      ByteBuffer emptyOut,
+                                      ByteBuffer netOut,
+                                      ByteBuffer netIn,
+                                      ByteBuffer appSink) throws Exception {
+        while (true) {
+            SSLEngineResult.HandshakeStatus hs = engine.getHandshakeStatus();
+            if (hs == SSLEngineResult.HandshakeStatus.NEED_WRAP) {
+                SSLEngineResult res = engine.wrap(emptyOut, netOut);
+                if (res.getStatus() != SSLEngineResult.Status.OK) {
+                    throw new IllegalStateException("TLS wrap: " + res.getStatus());
+                }
+            } else if (hs == SSLEngineResult.HandshakeStatus.NEED_UNWRAP) {
+                netIn.flip();
+                if (!netIn.hasRemaining()) {
+                    netIn.compact();
+                    return;
+                }
+                SSLEngineResult res = engine.unwrap(netIn, appSink);
+                netIn.compact();
+                appSink.clear();
+                if (res.getStatus() == SSLEngineResult.Status.BUFFER_UNDERFLOW) {
+                    return;
+                }
+                if (res.getStatus() != SSLEngineResult.Status.OK) {
+                    throw new IllegalStateException("TLS unwrap: " + res.getStatus());
+                }
+            } else if (hs == SSLEngineResult.HandshakeStatus.NEED_TASK) {
+                Runnable task;
+                while ((task = engine.getDelegatedTask()) != null) {
+                    task.run();
+                }
+            } else {
+                return;
+            }
+        }
+    }
+
+    private static boolean doesSanMatchHost(String rawHost, List<String> certDns, List<String> certIps) {
+        String host = stripBrackets(stripScopeId(rawHost.strip()));
+        if (host.isEmpty()) {
+            return true;
+        }
+        if (isValidIpLiteral(host)) {
+            try {
+                String canonical = stripScopeId(InetAddress.getByName(host).getHostAddress());
+                for (String ip : certIps) {
+                    String cand = stripScopeId(InetAddress.getByName(ip).getHostAddress());
+                    if (canonical.equalsIgnoreCase(cand)) {
+                        return true;
+                    }
+                }
+            } catch (Exception ignored) {
+            }
+            return certIps.contains(host);
+        }
+        String lower = host.toLowerCase(Locale.ROOT);
+        for (String dns : certDns) {
+            String d = dns.toLowerCase(Locale.ROOT);
+            if (d.equals(lower)) {
+                return true;
+            }
+            if (d.startsWith("*.") && d.length() > 2) {
+                String suffix = d.substring(1); // ".domain.corp"
+                int firstDot = lower.indexOf('.');
+                if (firstDot > 0 && lower.substring(firstDot).equals(suffix)) {
+                    return true;
+                }
+            }
+        }
+        return false;
     }
 
     private void verifyKeyMatchesCert(PrivateKey key, X509Certificate cert) {
@@ -960,7 +1264,12 @@ public class TlsCertificateService {
                 .build();
 
         Instant now = Instant.now();
-        Date notBefore = Date.from(now.minus(1, ChronoUnit.HOURS));
+        Instant desiredNotBefore = now.minus(1, ChronoUnit.HOURS);
+        Instant caNotBefore = caCert.getNotBefore().toInstant();
+        Instant effectiveNotBefore = caNotBefore.isAfter(desiredNotBefore) && !caNotBefore.isAfter(now)
+                ? caNotBefore
+                : desiredNotBefore;
+        Date notBefore = Date.from(effectiveNotBefore);
         // Срок действия серверного листа не должен выходить за пределы срока действия подписывающего CA
         Instant desiredNotAfter = now.plus(LEAF_VALIDITY_DAYS, ChronoUnit.DAYS);
         Instant caNotAfter = caCert.getNotAfter().toInstant();

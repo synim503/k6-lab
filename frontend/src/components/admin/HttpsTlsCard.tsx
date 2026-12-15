@@ -18,6 +18,7 @@ import {
   Upload,
 } from 'lucide-react';
 import { apiFetch } from '@/lib/api';
+import { useAuth } from '@/context/AuthContext';
 import { useConfirm } from '@/components/ui/ConfirmContext';
 import { Badge, Button, Card, CardBody, CardHeader, Input, Spinner, Switch, Textarea } from '@/components/ui/primitives';
 
@@ -55,6 +56,8 @@ export interface TlsStatusResponse {
   ipSans: string[];
   extraSans: string[];
   autoDetectedSans: string[];
+  sanMatchesCurrentHost?: boolean;
+  warnings?: string[];
 }
 
 const MODE_LABELS: Record<TlsMode, { label: string; variant: 'info' | 'success' | 'warning' }> = {
@@ -126,11 +129,13 @@ function readFileAsBase64(file: File): Promise<string> {
 export function HttpsTlsCard() {
   const qc = useQueryClient();
   const confirm = useConfirm();
+  const { httpPort } = useAuth();
 
   const [extraSansText, setExtraSansText] = useState('');
   const [rotateRootCa, setRotateRootCa] = useState(false);
   const [copiedKey, setCopiedKey] = useState<string | null>(null);
   const [hydrated, setHydrated] = useState(false);
+  const [httpsCertSwapped, setHttpsCertSwapped] = useState(false);
 
   // Состояние импорта своего CA / готового сертификата сервера
   const [importKind, setImportKind] = useState<'ca' | 'server'>('ca');
@@ -157,9 +162,14 @@ export function HttpsTlsCard() {
     }
   }, [data, hydrated]);
 
-  const invalidateAllTls = () => {
-    qc.invalidateQueries({ queryKey: ['tls-status'] });
-    qc.invalidateQueries({ queryKey: ['mcp-info'] });
+  const applyUpdatedTlsResponse = (res: TlsStatusResponse) => {
+    qc.setQueryData(['tls-status'], res);
+    if (window.location.protocol === 'https:') {
+      setHttpsCertSwapped(true);
+    } else {
+      qc.invalidateQueries({ queryKey: ['tls-status'] });
+      qc.invalidateQueries({ queryKey: ['mcp-info'] });
+    }
   };
 
   const copyItem = async (key: string, val: string, label: string) => {
@@ -192,7 +202,7 @@ export function HttpsTlsCard() {
     onSuccess: (res) => {
       setExtraSansText((res.extraSans || []).join('\n'));
       setRotateRootCa(false);
-      invalidateAllTls();
+      applyUpdatedTlsResponse(res);
       toast.success(
         res.hotReloaded
           ? 'Сертификат перевыпущен на сервере и применён к HTTPS-порту без перезапуска'
@@ -230,7 +240,7 @@ export function HttpsTlsCard() {
       setP12FileName('');
       setP12Password('');
       setExtraSansText((res.extraSans || []).join('\n'));
-      invalidateAllTls();
+      applyUpdatedTlsResponse(res);
       toast.success(
         res.hotReloaded
           ? 'Ваш CA установлен, серверный SAN-сертификат выпущен от вашего CA и применён без рестарта'
@@ -265,7 +275,7 @@ export function HttpsTlsCard() {
       setP12Base64('');
       setP12FileName('');
       setP12Password('');
-      invalidateAllTls();
+      applyUpdatedTlsResponse(res);
       toast.success(
         res.hotReloaded
           ? 'Сертификат сервера установлен и горячо применён к HTTPS-порту без перезапуска'
@@ -281,7 +291,7 @@ export function HttpsTlsCard() {
         method: 'POST',
       }),
     onSuccess: (res) => {
-      invalidateAllTls();
+      applyUpdatedTlsResponse(res);
       toast.success(
         res.hotReloaded
           ? 'Возвращён автогенерируемый локальный Root CA k6-lab (применён без рестарта)'
@@ -406,6 +416,41 @@ export function HttpsTlsCard() {
         </CardHeader>
 
         <CardBody className="space-y-4">
+          {httpsCertSwapped && isOnHttps && (
+            <div className="rounded-lg border border-indigo-300 bg-indigo-50 dark:border-indigo-500/40 dark:bg-indigo-950/40 px-3.5 py-2.5 text-xs text-indigo-950 dark:text-indigo-200 flex flex-wrap items-center justify-between gap-3">
+              <div>
+                <strong>TLS-сертификат на порту :{data.httpsPort} горячо обновлён.</strong> Переподключите текущую HTTPS-вкладку, чтобы браузер установил соединение уже по новому сертификату (или откройте панель по HTTP :{httpPort || 8080}).
+              </div>
+              <div className="flex flex-wrap items-center gap-2 shrink-0">
+                <Button
+                  size="sm"
+                  onClick={() => window.location.assign(`${window.location.origin}/app/settings?tab=https&_tls=${Date.now()}`)}
+                >
+                  <RefreshCw className="h-3.5 w-3.5" />
+                  Переподключить HTTPS-вкладку
+                </Button>
+                <a
+                  href={`http://${window.location.hostname}${(httpPort || 8080) === 80 ? '' : ':' + (httpPort || 8080)}/app/settings?tab=https`}
+                  className="inline-flex items-center gap-1 rounded-lg border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-800 px-2.5 py-1.5 text-xs font-medium text-slate-700 dark:text-slate-200 hover:bg-slate-50"
+                >
+                  <ExternalLink className="h-3.5 w-3.5" />
+                  HTTP (:{httpPort || 8080})
+                </a>
+              </div>
+            </div>
+          )}
+
+          {data.warnings && data.warnings.length > 0 && (
+            <div className="rounded-lg border border-amber-300 bg-amber-50 dark:border-amber-500/40 dark:bg-amber-950/30 px-3.5 py-2.5 text-xs text-amber-900 dark:text-amber-200 space-y-1">
+              {data.warnings.map((w, idx) => (
+                <div key={idx} className="flex items-start gap-2">
+                  <ShieldAlert className="h-4 w-4 text-amber-600 dark:text-amber-400 shrink-0 mt-0.5" />
+                  <span>{w}</span>
+                </div>
+              ))}
+            </div>
+          )}
+
           {data.bindError && (
             <div className="rounded-lg border border-amber-300 bg-amber-50 dark:border-amber-500/40 dark:bg-amber-950/30 px-3.5 py-2.5 text-xs text-amber-900 dark:text-amber-200">
               <strong>Внимание:</strong> {data.bindError}. Изменить порт можно через <code>./install.sh --https-port 9443</code> или переменную <code>K6LAB_HTTPS_PORT</code> в <code>config/env.conf</code>.

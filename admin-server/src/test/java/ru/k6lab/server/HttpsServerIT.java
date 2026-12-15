@@ -35,6 +35,9 @@ import javax.net.ssl.TrustManagerFactory;
 import java.io.ByteArrayInputStream;
 import java.io.ByteArrayOutputStream;
 import java.math.BigInteger;
+import java.net.CookieManager;
+import java.net.CookiePolicy;
+import java.net.HttpCookie;
 import java.net.InetAddress;
 import java.net.URI;
 import java.net.http.HttpClient;
@@ -298,6 +301,181 @@ class HttpsServerIT extends AbstractIT {
         assertThat(freshHealth.statusCode()).isEqualTo(200);
     }
 
+    @Test
+    void httpsAndHttpSessionsAreIsolatedAndInvalidServerCertsAreRejected() throws Exception {
+        if (!userRepo.existsByUsername("admin")) {
+            userService.create("admin", ADMIN_PASSWORD, Role.ADMIN);
+        }
+
+        // Гарантируем старт теста с чистого AUTO_CA
+        mvc.perform(post("/api/v1/tls/reset-auto").with(user("admin").roles("ADMIN")).with(csrf()))
+                .andExpect(status().isOk());
+
+        byte[] rootCaBytes = mvc.perform(get("/api/v1/tls/root-ca.crt"))
+                .andExpect(status().isOk())
+                .andReturn().getResponse().getContentAsByteArray();
+        CertificateFactory cf = CertificateFactory.getInstance("X.509");
+        X509Certificate autoRootCa = (X509Certificate) cf.generateCertificate(new ByteArrayInputStream(rootCaBytes));
+
+        // 1. Симулируем единое хранилище cookie браузера для localhost (общее между :8443 и :8080, как в Chrome RFC 6265bis),
+        //    в котором УЖЕ лежит «отравленная» Secure-кука JSESSIONID от прошлых версий.
+        CookieManager browserJar = new CookieManager(null, CookiePolicy.ACCEPT_ALL);
+        HttpCookie poisonedLegacy = new HttpCookie("JSESSIONID", "legacy-secure-jsessionid");
+        poisonedLegacy.setPath("/");
+        poisonedLegacy.setSecure(true);
+        browserJar.getCookieStore().add(URI.create("https://localhost/"), poisonedLegacy);
+
+        SSLContext sslContext = buildStrictSslContext(autoRootCa);
+        SSLParameters sslParams = new SSLParameters();
+        sslParams.setEndpointIdentificationAlgorithm("HTTPS");
+        HttpClient browser = HttpClient.newBuilder()
+                .cookieHandler(browserJar)
+                .sslContext(sslContext)
+                .sslParameters(sslParams)
+                .connectTimeout(Duration.ofSeconds(10))
+                .build();
+
+        // Проверяем HTML SPA на :8443 — запрет disk cache (no-store) и отсутствие блокирующего HSTS (max-age=0)
+        HttpResponse<String> httpsSpa = browser.send(
+                HttpRequest.newBuilder(URI.create("https://localhost:" + HTTPS_PORT + "/app/")).GET().build(),
+                HttpResponse.BodyHandlers.ofString()
+        );
+        assertThat(httpsSpa.statusCode()).isEqualTo(200);
+        assertThat(httpsSpa.headers().firstValue("Cache-Control").orElse("")).contains("no-store");
+        assertThat(httpsSpa.headers().firstValue("Strict-Transport-Security").orElse("")).contains("max-age=0");
+
+        // Логинимся по HTTPS (:8443) -> должна выставиться K6LAB_HTTPS_SID (Secure), а НЕ K6LAB_SID (Secure)
+        HttpResponse<String> httpsMeBefore = browser.send(
+                HttpRequest.newBuilder(URI.create("https://localhost:" + HTTPS_PORT + "/api/v1/auth/me"))
+                        .header("Accept", "application/json")
+                        .GET().build(),
+                HttpResponse.BodyHandlers.ofString()
+        );
+        assertThat(httpsMeBefore.statusCode()).isEqualTo(200);
+        List<String> httpsSetCookies = httpsMeBefore.headers().allValues("Set-Cookie");
+        assertThat(httpsSetCookies).anyMatch(h -> h.startsWith("K6LAB_HTTPS_SID=") && h.toLowerCase().contains("secure"));
+        assertThat(httpsSetCookies).noneMatch(h -> h.startsWith("K6LAB_SID="));
+
+        String httpsCsrf = json.readTree(httpsMeBefore.body()).path("csrfToken").asText();
+        HttpResponse<String> httpsLogin = browser.send(
+                HttpRequest.newBuilder(URI.create("https://localhost:" + HTTPS_PORT + "/api/v1/auth/login"))
+                        .header("Content-Type", "application/json")
+                        .header("Accept", "application/json")
+                        .header("X-CSRF-TOKEN", httpsCsrf)
+                        .POST(HttpRequest.BodyPublishers.ofString(
+                                json.writeValueAsString(Map.of("username", "admin", "password", ADMIN_PASSWORD))
+                        )).build(),
+                HttpResponse.BodyHandlers.ofString()
+        );
+        assertThat(httpsLogin.statusCode()).isEqualTo(200);
+        assertThat(json.readTree(httpsLogin.body()).path("authenticated").asBoolean()).isTrue();
+        assertThat(httpsLogin.headers().allValues("Set-Cookie").stream().filter(h -> h.startsWith("K6LAB_HTTPS_SID=")).count())
+                .isEqualTo(1);
+
+        // Теперь в ЭТОМ ЖЕ браузере переходим на HTTP (:httpPort) и логинимся — вход НЕ должен падать с 403 «Недостаточно прав»!
+        HttpResponse<String> httpMeBefore = browser.send(
+                HttpRequest.newBuilder(URI.create("http://localhost:" + httpPort + "/api/v1/auth/me"))
+                        .header("Accept", "application/json")
+                        .GET().build(),
+                HttpResponse.BodyHandlers.ofString()
+        );
+        assertThat(httpMeBefore.statusCode()).isEqualTo(200);
+        assertThat(httpMeBefore.headers().allValues("Set-Cookie"))
+                .anyMatch(h -> h.startsWith("K6LAB_SID=") && !h.toLowerCase().contains("secure"));
+        JsonNode httpMeJson = json.readTree(httpMeBefore.body());
+        assertThat(httpMeJson.path("httpPort").asInt()).isEqualTo(httpPort);
+        String httpCsrf = httpMeJson.path("csrfToken").asText();
+
+        HttpResponse<String> httpLogin = browser.send(
+                HttpRequest.newBuilder(URI.create("http://localhost:" + httpPort + "/api/v1/auth/login"))
+                        .header("Content-Type", "application/json")
+                        .header("Accept", "application/json")
+                        .header("X-CSRF-TOKEN", httpCsrf)
+                        .POST(HttpRequest.BodyPublishers.ofString(
+                                json.writeValueAsString(Map.of("username", "admin", "password", ADMIN_PASSWORD))
+                        )).build(),
+                HttpResponse.BodyHandlers.ofString()
+        );
+        assertThat(httpLogin.statusCode()).isEqualTo(200);
+        assertThat(json.readTree(httpLogin.body()).path("authenticated").asBoolean()).isTrue();
+
+        // Оба протокола одновременно сохраняют независимые авторизованные сессии
+        HttpResponse<String> httpMeAfter = browser.send(
+                HttpRequest.newBuilder(URI.create("http://localhost:" + httpPort + "/api/v1/auth/me")).GET().build(),
+                HttpResponse.BodyHandlers.ofString()
+        );
+        HttpResponse<String> httpsMeAfter = browser.send(
+                HttpRequest.newBuilder(URI.create("https://localhost:" + HTTPS_PORT + "/api/v1/auth/me")).GET().build(),
+                HttpResponse.BodyHandlers.ofString()
+        );
+        assertThat(json.readTree(httpMeAfter.body()).path("authenticated").asBoolean()).isTrue();
+        assertThat(json.readTree(httpsMeAfter.body()).path("authenticated").asBoolean()).isTrue();
+
+        // 2. Защита от ошибочной загрузки CA-сертификата или клиентского mTLS-сертификата в режим «Готовый сертификат сервера»
+        KeyPairGenerator rsaKpg = KeyPairGenerator.getInstance("RSA");
+        rsaKpg.initialize(2048, random);
+        KeyPair rootKp = rsaKpg.generateKeyPair();
+        X509Certificate rootCert = generateTestCa(rootKp, "Test Root CA", "SHA256withRSA");
+
+        String caInServerErr = mvc.perform(post("/api/v1/tls/custom-server")
+                        .with(user("admin").roles("ADMIN"))
+                        .with(csrf())
+                        .contentType(MediaType.APPLICATION_JSON)
+                        .content(json.writeValueAsString(Map.of(
+                                "certPem", toPem("CERTIFICATE", rootCert.getEncoded()),
+                                "keyPem", toPem("PRIVATE KEY", rootKp.getPrivate().getEncoded())
+                        ))))
+                .andExpect(status().isBadRequest())
+                .andReturn().getResponse().getContentAsString();
+        assertThat(caInServerErr).contains("Свой CA");
+
+        // Клиентский mTLS-сертификат (ExtendedKeyUsage = clientAuth без serverAuth) отклоняется с 400
+        KeyPair clientKp = rsaKpg.generateKeyPair();
+        X509Certificate clientOnlyCert = generateClientOnlyLeaf(rootCert, rootKp.getPrivate(), clientKp);
+        String clientInServerErr = mvc.perform(post("/api/v1/tls/custom-server")
+                        .with(user("admin").roles("ADMIN"))
+                        .with(csrf())
+                        .contentType(MediaType.APPLICATION_JSON)
+                        .content(json.writeValueAsString(Map.of(
+                                "certPem", toPem("CERTIFICATE", clientOnlyCert.getEncoded()),
+                                "keyPem", toPem("PRIVATE KEY", clientKp.getPrivate().getEncoded())
+                        ))))
+                .andExpect(status().isBadRequest())
+                .andReturn().getResponse().getContentAsString();
+        assertThat(clientInServerErr).contains("serverAuth");
+
+        // 3. Трёхуровневая цепочка [Root -> Intermediate -> Leaf], переданная в ОБРАТНОМ порядке PEM, автоматически сортируется по RFC 8446
+        KeyPair interKp = rsaKpg.generateKeyPair();
+        X509Certificate interCert = generateIntermediateCa(rootCert, rootKp.getPrivate(), interKp, "Test Intermediate CA");
+        KeyPair leafKp = rsaKpg.generateKeyPair();
+        X509Certificate leafCert = generateTestLeaf(interCert, interKp.getPrivate(), leafKp);
+
+        String reversedBundlePem = toPem("CERTIFICATE", rootCert.getEncoded())
+                + toPem("CERTIFICATE", interCert.getEncoded())
+                + toPem("CERTIFICATE", leafCert.getEncoded());
+
+        mvc.perform(post("/api/v1/tls/custom-server")
+                        .with(user("admin").roles("ADMIN"))
+                        .with(csrf())
+                        .contentType(MediaType.APPLICATION_JSON)
+                        .content(json.writeValueAsString(Map.of(
+                                "certPem", reversedBundlePem,
+                                "keyPem", toPem("PRIVATE KEY", leafKp.getPrivate().getEncoded())
+                        ))))
+                .andExpect(status().isOk());
+
+        // Клиент знает ТОЛЬКО Root CA (без Intermediate CA в своём trustStore) — рукопожатие проходит только если сервер отдал цепочку в верном порядке [Leaf, Intermediate, Root]!
+        HttpResponse<String> chainHealth = buildStrictHttpsClient(rootCert).send(
+                HttpRequest.newBuilder(URI.create("https://localhost:" + HTTPS_PORT + "/actuator/health")).GET().build(),
+                HttpResponse.BodyHandlers.ofString()
+        );
+        assertThat(chainHealth.statusCode()).isEqualTo(200);
+
+        // Возвращаем AUTO_CA после теста
+        mvc.perform(post("/api/v1/tls/reset-auto").with(user("admin").roles("ADMIN")).with(csrf()))
+                .andExpect(status().isOk());
+    }
+
     private X509Certificate generateTestCa(KeyPair kp, String cn, String sigAlg) throws Exception {
         X500Name subject = new X500NameBuilder(BCStyle.INSTANCE)
                 .addRDN(BCStyle.O, "Corp Test PKI")
@@ -317,6 +495,52 @@ class HttpsServerIT extends AbstractIT {
         b.addExtension(Extension.keyUsage, true, new KeyUsage(KeyUsage.keyCertSign | KeyUsage.cRLSign));
         b.addExtension(Extension.subjectKeyIdentifier, false, ext.createSubjectKeyIdentifier(kp.getPublic()));
         ContentSigner signer = new JcaContentSignerBuilder(sigAlg).build(kp.getPrivate());
+        return new JcaX509CertificateConverter().getCertificate(b.build(signer));
+    }
+
+    private X509Certificate generateIntermediateCa(X509Certificate rootCert, PrivateKey rootKey, KeyPair interKp, String cn) throws Exception {
+        X500Name issuer = new org.bouncycastle.cert.X509CertificateHolder(rootCert.getEncoded()).getSubject();
+        X500Name subject = new X500NameBuilder(BCStyle.INSTANCE)
+                .addRDN(BCStyle.O, "Corp Test PKI")
+                .addRDN(BCStyle.CN, cn)
+                .build();
+        Instant now = Instant.now();
+        JcaX509v3CertificateBuilder b = new JcaX509v3CertificateBuilder(
+                issuer,
+                new BigInteger(128, random).max(BigInteger.ONE),
+                Date.from(now.minus(1, ChronoUnit.HOURS)),
+                Date.from(now.plus(300, ChronoUnit.DAYS)),
+                subject,
+                interKp.getPublic()
+        );
+        JcaX509ExtensionUtils ext = new JcaX509ExtensionUtils();
+        b.addExtension(Extension.basicConstraints, true, new BasicConstraints(0));
+        b.addExtension(Extension.keyUsage, true, new KeyUsage(KeyUsage.keyCertSign | KeyUsage.cRLSign));
+        b.addExtension(Extension.subjectKeyIdentifier, false, ext.createSubjectKeyIdentifier(interKp.getPublic()));
+        b.addExtension(Extension.authorityKeyIdentifier, false, ext.createAuthorityKeyIdentifier(rootCert));
+        ContentSigner signer = new JcaContentSignerBuilder("SHA256withRSA").build(rootKey);
+        return new JcaX509CertificateConverter().getCertificate(b.build(signer));
+    }
+
+    private X509Certificate generateClientOnlyLeaf(X509Certificate caCert, PrivateKey caKey, KeyPair leafKp) throws Exception {
+        X500Name issuer = new org.bouncycastle.cert.X509CertificateHolder(caCert.getEncoded()).getSubject();
+        X500Name subject = new X500NameBuilder(BCStyle.INSTANCE)
+                .addRDN(BCStyle.O, "Corp mTLS Client")
+                .addRDN(BCStyle.CN, "mtls-client")
+                .build();
+        Instant now = Instant.now();
+        JcaX509v3CertificateBuilder b = new JcaX509v3CertificateBuilder(
+                issuer,
+                new BigInteger(128, random).max(BigInteger.ONE),
+                Date.from(now.minus(1, ChronoUnit.HOURS)),
+                Date.from(now.plus(90, ChronoUnit.DAYS)),
+                subject,
+                leafKp.getPublic()
+        );
+        b.addExtension(Extension.basicConstraints, true, new BasicConstraints(false));
+        b.addExtension(Extension.keyUsage, true, new KeyUsage(KeyUsage.digitalSignature));
+        b.addExtension(Extension.extendedKeyUsage, true, new ExtendedKeyUsage(KeyPurposeId.id_kp_clientAuth));
+        ContentSigner signer = new JcaContentSignerBuilder("SHA256withRSA").build(caKey);
         return new JcaX509CertificateConverter().getCertificate(b.build(signer));
     }
 

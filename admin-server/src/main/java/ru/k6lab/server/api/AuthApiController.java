@@ -30,13 +30,16 @@ public class AuthApiController {
     private final GlobalModel globalModel;
     private final ru.k6lab.server.user.UserService userService;
     private final ru.k6lab.server.tls.TlsCertificateService tls;
+    private final org.springframework.core.env.Environment env;
 
     public AuthApiController(GlobalModel globalModel,
                              ru.k6lab.server.user.UserService userService,
-                             ru.k6lab.server.tls.TlsCertificateService tls) {
+                             ru.k6lab.server.tls.TlsCertificateService tls,
+                             org.springframework.core.env.Environment env) {
         this.globalModel = globalModel;
         this.userService = userService;
         this.tls = tls;
+        this.env = env;
     }
 
     public record LoginRequest(String username, String password) {
@@ -69,7 +72,26 @@ public class AuthApiController {
         out.put("csrfHeader", headerName);
         out.put("httpsActive", tls.isHttpsActive());
         out.put("httpsPort", tls.effectiveHttpsPort());
+        out.put("httpPort", effectiveHttpPort());
         return out;
+    }
+
+    private int effectiveHttpPort() {
+        String local = env.getProperty("local.server.port");
+        if (local != null) {
+            try {
+                int p = Integer.parseInt(local.strip());
+                if (p > 0) return p;
+            } catch (NumberFormatException ignored) {
+            }
+        }
+        String cfg = env.getProperty("server.port", "8080");
+        try {
+            int p = Integer.parseInt(cfg.strip());
+            return p > 0 ? p : 8080;
+        } catch (NumberFormatException e) {
+            return 8080;
+        }
     }
 
     @PostMapping("/login")
