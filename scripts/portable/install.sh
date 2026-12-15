@@ -1,11 +1,12 @@
 #!/bin/sh
-# Штатная установка или обновление портативной сборки k6-lab ОДНОЙ КОМАНДОЙ — с root/sudo или полностью БЕЗ sudo.
-# Гарантированно останавливает прежние экземпляры (включая <каталог>.prev) перед запуском новой версии.
+# Штатная установка или обновление портативной сборки k6-lab ОДНОЙ КОМАНДОЙ — автоматически определяет и использует sudo (либо работает полностью БЕЗ sudo).
+# Гарантированно останавливает прежние экземпляры (системный systemd, systemd --user, crontab и <каталог>.prev) перед запуском новой версии.
 set -eu
 
 SRC_DIR="$(cd "$(dirname "$0")" && pwd)"
 TARGET_DIR=""
 FORCE_USER=0
+FORCE_SUDO=0
 IN_PLACE=0
 NO_START=0
 NO_WAIT=0
@@ -20,14 +21,15 @@ JAVA_OPTS_ARG=""
 
 usage() {
   cat <<'EOF'
-Штатная установка / обновление k6-lab (работает с root/sudo и БЕЗ sudo/root):
+Штатная установка / обновление k6-lab (автоматически видит sudo, либо работает БЕЗ sudo):
 
   ./install.sh [параметры]
 
 Параметры:
-  --dir ПУТЬ           Каталог установки (по умолчанию: ~/k6-lab без root, /opt/k6-lab от root)
+  --dir ПУТЬ           Каталог установки (по умолчанию: существующий каталог при обновлении, /opt/k6-lab с sudo/root, ~/k6-lab без sudo)
   --in-place           Установить прямо в текущем распакованном каталоге без копирования
-  --user               Пользовательский режим без системного systemd
+  --sudo               Принудительно запросить установку через sudo (системный systemd)
+  --user               Принудительно пользовательский режим БЕЗ sudo / системного systemd
   --port ПОРТ          HTTP-порт веб-интерфейса (по умолчанию 8080)
   --https-port ПОРТ    HTTPS-порт с автогенерацией сертификатов на сервере (по умолчанию 8443)
   --no-https           Отключить встроенный HTTPS-коннектор
@@ -42,25 +44,31 @@ usage() {
 EOF
 }
 
-while [ $# -gt 0 ]; do
-  case "$1" in
-    --dir) TARGET_DIR="$2"; shift 2 ;;
-    --in-place) IN_PLACE=1; shift ;;
-    --user) FORCE_USER=1; shift ;;
-    --port) HTTP_PORT="$2"; shift 2 ;;
-    --https-port) HTTPS_PORT="$2"; HTTPS_ENABLED="true"; shift 2 ;;
-    --no-https) HTTPS_ENABLED="false"; shift ;;
-    --tls-sans) TLS_SANS="$2"; shift 2 ;;
-    --agent-port) AGENT_PORT="$2"; shift 2 ;;
-    --setup-host) SETUP_HOST="$2"; shift 2 ;;
-    --storage-dir) STORAGE_DIR="$2"; shift 2 ;;
-    --java-opts) JAVA_OPTS_ARG="$2"; shift 2 ;;
-    --no-start) NO_START=1; shift ;;
-    --no-wait) NO_WAIT=1; shift ;;
-    -h|--help) usage; exit 0 ;;
-    *) echo "✖ Неизвестный параметр: $1 (см. ./install.sh --help)" >&2; exit 2 ;;
-  esac
-done
+# Сохраняем исходные аргументы для прозрачного перезапуска через sudo с пробелами в параметрах (POSIX "$@" сохраняется до разбора? Нет, разберём копию через функцию)
+parse_args() {
+  while [ $# -gt 0 ]; do
+    case "$1" in
+      --dir) TARGET_DIR="$2"; shift 2 ;;
+      --in-place) IN_PLACE=1; shift ;;
+      --user) FORCE_USER=1; shift ;;
+      --sudo) FORCE_SUDO=1; shift ;;
+      --port) HTTP_PORT="$2"; shift 2 ;;
+      --https-port) HTTPS_PORT="$2"; HTTPS_ENABLED="true"; shift 2 ;;
+      --no-https) HTTPS_ENABLED="false"; shift ;;
+      --tls-sans) TLS_SANS="$2"; shift 2 ;;
+      --agent-port) AGENT_PORT="$2"; shift 2 ;;
+      --setup-host) SETUP_HOST="$2"; shift 2 ;;
+      --storage-dir) STORAGE_DIR="$2"; shift 2 ;;
+      --java-opts) JAVA_OPTS_ARG="$2"; shift 2 ;;
+      --no-start) NO_START=1; shift ;;
+      --no-wait) NO_WAIT=1; shift ;;
+      -h|--help) usage; exit 0 ;;
+      *) echo "✖ Неизвестный параметр: $1 (см. ./install.sh --help)" >&2; exit 2 ;;
+    esac
+  done
+}
+
+parse_args "$@"
 
 [ -f "$SRC_DIR/k6-lab-admin.jar" ] || {
   echo "✖ В каталоге $SRC_DIR не найден k6-lab-admin.jar. Запускайте install.sh из распакованного архива k6-lab." >&2
@@ -68,8 +76,45 @@ done
 }
 chmod +x "$SRC_DIR"/*.sh 2>/dev/null || true
 
+MY_UID="$(id -u)"
+ORIG_USER="${K6LAB_ORIG_USER:-${SUDO_USER:-$(id -un)}}"
+ORIG_UID="${K6LAB_ORIG_UID:-${SUDO_UID:-$MY_UID}}"
+ORIG_HOME="${K6LAB_ORIG_HOME:-${HOME:-}}"
+
+# Автоматическое обнаружение и повышение привилегий через sudo (если не передан --user)
+if [ "$MY_UID" -ne 0 ] && [ "$FORCE_USER" -eq 0 ] && [ "${K6LAB_NO_SUDO:-0}" != "1" ] &&
+   [ "${K6LAB_SUDO_TRIED:-0}" != "1" ] && command -v sudo >/dev/null 2>&1; then
+  if sudo -n true >/dev/null 2>&1; then
+    exec sudo K6LAB_SUDO_TRIED=1 K6LAB_ORIG_USER="$ORIG_USER" K6LAB_ORIG_UID="$ORIG_UID" K6LAB_ORIG_HOME="$ORIG_HOME" "$0" "$@"
+  elif [ -t 0 ] && [ -t 1 ]; then
+    if [ "$FORCE_SUDO" -eq 1 ] ||
+       [ -f /etc/systemd/system/k6-lab.service ] ||
+       { [ -e "$SRC_DIR/run" ] && [ ! -w "$SRC_DIR/run" ]; } ||
+       { [ -n "$TARGET_DIR" ] && [ -e "$TARGET_DIR" ] && [ ! -w "$TARGET_DIR" ]; } ||
+       id -Gn 2>/dev/null | tr ' ' '\n' | grep -Eq '^(sudo|wheel)$' ||
+       LC_ALL=C sudo -n true 2>&1 | grep -qi "password is required"; then
+      echo "== Обнаружен sudo — запрашиваем права администратора для системной установки (для режима без sudo укажите --user)..."
+      if sudo -v; then
+        exec sudo K6LAB_SUDO_TRIED=1 K6LAB_ORIG_USER="$ORIG_USER" K6LAB_ORIG_UID="$ORIG_UID" K6LAB_ORIG_HOME="$ORIG_HOME" "$0" "$@"
+      elif [ "$FORCE_SUDO" -eq 1 ]; then
+        echo "✖ Не удалось получить права sudo." >&2
+        exit 1
+      else
+        echo "⚠ Права sudo для $ORIG_USER недоступны — продолжаем установку в пользовательском режиме без sudo."
+      fi
+    fi
+  elif [ "$FORCE_SUDO" -eq 1 ]; then
+    echo "✖ Запрошен --sudo, но sudo без пароля (NOPASSWD) недоступен в неинтерактивной сессии." >&2
+    exit 1
+  fi
+fi
+
 IS_ROOT=0
 [ "$(id -u)" -eq 0 ] && [ "$FORCE_USER" -eq 0 ] && IS_ROOT=1
+
+if [ "$IS_ROOT" -eq 1 ] && [ -z "$ORIG_HOME" ] && [ -n "$ORIG_USER" ]; then
+  ORIG_HOME="$(awk -F: -v u="$ORIG_USER" '$1==u {print $6; exit}' /etc/passwd 2>/dev/null || true)"
+fi
 
 is_writable_target() {
   _probe="$1"
@@ -81,11 +126,25 @@ is_writable_target() {
   [ -w "$_probe" ]
 }
 
+# Умный выбор каталога установки/обновления:
+# 1) если архив распакован поверх уже настроенного каталога (есть config/k6lab.properties или config/env.conf) — обновляем прямо на месте ($SRC_DIR);
+# 2) если уже существует системный /etc/systemd/system/k6-lab.service — обновляем его WorkingDirectory;
+# 3) иначе для root/sudo -> /opt/k6-lab, для обычного пользователя без sudo -> ~/k6-lab.
 if [ "$IN_PLACE" -eq 1 ]; then
   TARGET_DIR="$SRC_DIR"
 elif [ -z "$TARGET_DIR" ]; then
-  if [ "$IS_ROOT" -eq 1 ]; then
-    TARGET_DIR="/opt/k6-lab"
+  if [ -f "$SRC_DIR/config/k6lab.properties" ] || [ -f "$SRC_DIR/config/env.conf" ]; then
+    TARGET_DIR="$SRC_DIR"
+  elif [ "$IS_ROOT" -eq 1 ]; then
+    _sys_wd=""
+    if [ -f /etc/systemd/system/k6-lab.service ]; then
+      _sys_wd="$(sed -n 's/^WorkingDirectory=//p' /etc/systemd/system/k6-lab.service 2>/dev/null | head -n 1 | tr -d '\r')"
+    fi
+    if [ -n "$_sys_wd" ] && [ -d "$_sys_wd" ]; then
+      TARGET_DIR="$_sys_wd"
+    else
+      TARGET_DIR="/opt/k6-lab"
+    fi
   else
     DEFAULT_HOME_DIR="${HOME:-}/k6-lab"
     if [ -n "${HOME:-}" ] && is_writable_target "$DEFAULT_HOME_DIR"; then
@@ -118,22 +177,49 @@ else
   TARGET_ABS="$(cd "$(dirname "$TARGET_DIR")" && pwd)/$(basename "$TARGET_DIR")"
 fi
 
+# Определяем пользователя, от которого будет работать сервис при установке через sudo/root
+EFF_SVC_USER=""
+if [ "$IS_ROOT" -eq 1 ]; then
+  _owner_cand=""
+  [ -d "$TARGET_ABS" ] && _owner_cand="$(stat -c %U "$TARGET_ABS" 2>/dev/null || true)"
+  if [ -n "$_owner_cand" ] && [ "$_owner_cand" != "root" ]; then
+    EFF_SVC_USER="$_owner_cand"
+  elif [ -n "$ORIG_USER" ] && [ "$ORIG_USER" != "root" ]; then
+    # Если TARGET_ABS находится в /home/other или /root, куда ORIG_USER не имеет доступа, оставим root; для /opt и /data назначаем ORIG_USER
+    case "$TARGET_ABS" in
+      /root/*) EFF_SVC_USER="root" ;;
+      *) EFF_SVC_USER="$ORIG_USER" ;;
+    esac
+  else
+    EFF_SVC_USER="root"
+  fi
+fi
+
 echo "== Установка k6-lab"
 if [ "$IS_ROOT" -eq 1 ]; then
-  echo "   Режим: системный (root)"
+  if [ -n "$ORIG_USER" ] && [ "$ORIG_USER" != "root" ]; then
+    echo "   Режим: системный (через sudo от $ORIG_USER, сервис работает от $EFF_SVC_USER)"
+  else
+    echo "   Режим: системный (root, сервис работает от $EFF_SVC_USER)"
+  fi
 else
   echo "   Режим: пользовательский (БЕЗ root / sudo, от пользователя $(id -un))"
 fi
 echo "   Каталог: $TARGET_ABS"
 
-# ВАЖНО: Сначала временно убираем cron-автозапуск и останавливаем ВСЕ старые процессы k6-lab (и в $TARGET_ABS, и в .prev!)
-# через НОВЫЙ ctl.sh из архива (в котором нет зависания на flock старой версии!).
+# 1. Временно убираем cron-автозапуск и останавливаем ВСЕ старые процессы k6-lab (системный systemd, systemd --user, .prev)
 if command -v crontab >/dev/null 2>&1; then
   if crontab -l 2>/dev/null | grep -Fq "k6-lab"; then
     (crontab -l 2>/dev/null | grep -Fv "# k6-lab-admin" | grep -Fv "/ctl.sh ensure" | grep -Fv "/ctl.sh start" || true) | crontab - 2>/dev/null || true
   fi
+  if [ "$IS_ROOT" -eq 1 ] && [ -n "$ORIG_USER" ] && [ "$ORIG_USER" != "root" ]; then
+    if crontab -u "$ORIG_USER" -l 2>/dev/null | grep -Fq "k6-lab"; then
+      (crontab -u "$ORIG_USER" -l 2>/dev/null | grep -Fv "# k6-lab-admin" | grep -Fv "/ctl.sh ensure" | grep -Fv "/ctl.sh start" || true) | crontab -u "$ORIG_USER" - 2>/dev/null || true
+    fi
+  fi
 fi
-"$SRC_DIR/ctl.sh" stop-all
+
+K6LAB_NO_SUDO=1 K6LAB_ORIG_USER="$ORIG_USER" K6LAB_ORIG_UID="$ORIG_UID" K6LAB_ORIG_HOME="$ORIG_HOME" "$SRC_DIR/ctl.sh" stop-all
 
 if [ "$SRC_DIR" != "$TARGET_ABS" ]; then
   NEW_DIR="${TARGET_ABS}.new"
@@ -152,17 +238,16 @@ if [ "$SRC_DIR" != "$TARGET_ABS" ]; then
     done
     rm -rf "$PREV_DIR"
     mv "$TARGET_ABS" "$PREV_DIR"
-    # Помечаем .prev остановленным и убираем PID/lock файлы внутри .prev, чтобы оттуда никогда ничего не поднималось
     rm -rf "$PREV_DIR/run" 2>/dev/null || true
     mkdir -p "$PREV_DIR/run" 2>/dev/null || true
-    : > "$PREV_DIR/run/stopped" 2>/dev/null || true
+    ( umask 002; printf '' > "$PREV_DIR/run/stopped" ) 2>/dev/null || true
     chmod -x "$PREV_DIR/ctl.sh" "$PREV_DIR/start.sh" 2>/dev/null || true
     echo "   Резервная копия данных сохранена в $PREV_DIR (запуск из .prev заблокирован)"
   fi
   rm -rf "$NEW_DIR/run"
   mv "$NEW_DIR" "$TARGET_ABS"
 else
-  rm -f "$TARGET_ABS/run/k6-lab.pid" "$TARGET_ABS/run/supervisor.pid" "$TARGET_ABS/run/watchdog.pid" "$TARGET_ABS/run/ctl.lock" 2>/dev/null || true
+  rm -f "$TARGET_ABS/run/k6-lab.pid" "$TARGET_ABS/run/supervisor.pid" "$TARGET_ABS/run/watchdog.pid" "$TARGET_ABS/run/ctl.lock" "$TARGET_ABS/run/stopped" 2>/dev/null || true
 fi
 
 mkdir -p "$TARGET_ABS/config" "$TARGET_ABS/data" "$TARGET_ABS/logs" "$TARGET_ABS/run"
@@ -192,6 +277,12 @@ set_env_var "K6LAB_SETUP_HOST" "$SETUP_HOST"
 set_env_var "K6LAB_STORAGE_DIR" "$STORAGE_DIR"
 set_env_var "JAVA_OPTS" "$JAVA_OPTS_ARG"
 
+# Назначаем владельца каталога при установке через sudo, чтобы у пользователя не возникало Permission denied на run/stopped и логах
+if [ "$IS_ROOT" -eq 1 ] && [ -n "$EFF_SVC_USER" ] && [ "$EFF_SVC_USER" != "root" ]; then
+  chown -R "$EFF_SVC_USER" "$TARGET_ABS" 2>/dev/null || chown -R "$EFF_SVC_USER" "$TARGET_ABS/config" "$TARGET_ABS/data" "$TARGET_ABS/logs" "$TARGET_ABS/run" 2>/dev/null || true
+  [ -d "$SRC_DIR/run" ] && chown -R "$EFF_SVC_USER" "$SRC_DIR/run" "$SRC_DIR/logs" 2>/dev/null || true
+fi
+
 if [ -f "$ENV_FILE" ]; then
   set -a
   # shellcheck disable=SC1090
@@ -204,11 +295,16 @@ EFF_HTTPS_PORT="${K6LAB_HTTPS_PORT:-8443}"
 EFF_HTTPS_ENABLED="${K6LAB_HTTPS_ENABLED:-true}"
 EFF_AGENT_PORT="${K6LAB_AGENT_PORT:-47331}"
 
-SVC_ARGS=""
-[ "$FORCE_USER" -eq 1 ] && SVC_ARGS="--user"
+export K6LAB_NO_SUDO=1
+export K6LAB_ORIG_USER="$ORIG_USER"
+export K6LAB_ORIG_UID="$ORIG_UID"
+export K6LAB_ORIG_HOME="$ORIG_HOME"
+
 if [ "$NO_START" -eq 1 ]; then
-  if [ -n "$SVC_ARGS" ]; then
+  if [ "$FORCE_USER" -eq 1 ]; then
     "$TARGET_ABS/install-service.sh" --user --no-start
+  elif [ "$IS_ROOT" -eq 1 ] && [ -n "$EFF_SVC_USER" ]; then
+    "$TARGET_ABS/install-service.sh" --no-start "$EFF_SVC_USER"
   else
     "$TARGET_ABS/install-service.sh" --no-start
   fi
@@ -217,8 +313,10 @@ if [ "$NO_START" -eq 1 ]; then
   exit 0
 fi
 
-if [ -n "$SVC_ARGS" ]; then
+if [ "$FORCE_USER" -eq 1 ]; then
   "$TARGET_ABS/install-service.sh" --user
+elif [ "$IS_ROOT" -eq 1 ] && [ -n "$EFF_SVC_USER" ]; then
+  "$TARGET_ABS/install-service.sh" "$EFF_SVC_USER"
 else
   "$TARGET_ABS/install-service.sh"
 fi
@@ -253,7 +351,7 @@ fi
 echo
 echo "====================================================================="
 echo " k6-lab установлен: $TARGET_ABS"
-echo " Статус процесса:   $("$TARGET_ABS/ctl.sh" status || true)"
+echo " Статус процесса:   $(K6LAB_NO_SUDO=1 "$TARGET_ABS/ctl.sh" status || true)"
 if [ "$EFF_HTTPS_ENABLED" != "false" ] && [ "$EFF_HTTPS_ENABLED" != "0" ]; then
   echo " HTTPS интерфейс:   https://127.0.0.1:$EFF_HTTPS_PORT  (MCP: https://<хост>:$EFF_HTTPS_PORT/mcp)"
   echo " Сертификат RootCA: $TARGET_ABS/config/tls/k6-lab-root-ca.crt"
