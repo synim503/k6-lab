@@ -9,6 +9,7 @@ import org.springframework.data.domain.Sort;
 import org.springframework.stereotype.Service;
 import ru.k6lab.core.model.OperationSpec;
 import ru.k6lab.core.runstate.RunStatus;
+import ru.k6lab.core.script.ScriptAnalyzer;
 import ru.k6lab.core.util.ZipUtil;
 import ru.k6lab.server.api.DashboardApiController;
 import ru.k6lab.server.api.ScriptApiController;
@@ -23,6 +24,7 @@ import ru.k6lab.server.git.GitRepo;
 import ru.k6lab.server.git.GitRepoService;
 import ru.k6lab.server.load.LoadForm;
 import ru.k6lab.server.load.LoadJson;
+import ru.k6lab.server.load.LoadOperation;
 import ru.k6lab.server.load.LoadProfileStore;
 import ru.k6lab.server.load.LoadService;
 import ru.k6lab.server.load.RunPlan;
@@ -61,9 +63,14 @@ import ru.k6lab.server.user.Role;
 
 import java.io.ByteArrayInputStream;
 import java.io.IOException;
+import java.nio.ByteBuffer;
+import java.nio.charset.CharacterCodingException;
+import java.nio.charset.CodingErrorAction;
 import java.nio.charset.StandardCharsets;
 import java.time.Instant;
 import java.util.ArrayList;
+import java.util.Base64;
+import java.util.Collection;
 import java.util.Comparator;
 import java.util.HashMap;
 import java.util.LinkedHashMap;
@@ -71,6 +78,8 @@ import java.util.List;
 import java.util.Locale;
 import java.util.Map;
 import java.util.Optional;
+import java.util.Set;
+import java.util.regex.Pattern;
 
 import static ru.k6lab.server.mcp.McpSchema.optBool;
 import static ru.k6lab.server.mcp.McpSchema.optDouble;
@@ -795,7 +804,7 @@ public class McpToolService {
                         .integer("generatorCount", "Количество свободных генераторов (по умолчанию из настроек профиля/скрипта)", false)
                         .array("generatorIds", "Явный список ID генераторов (необязательно)", Map.of("type", "integer"), false)
                         .strEnum("httpDebug", "Отладка HTTP-запросов: headers или full", List.of("none", "headers", "full"), false)
-                        .array("flags", "Дополнительные флаги k6 (например INSECURE_SKIP_TLS_VERIFY, NO_CONNECTION_REUSE)",
+                        .array("flags", "Дополнительные флаги k6: HTTP_DEBUG, HTTP_DEBUG_FULL, VERBOSE, THROW, INSECURE_TLS, NO_CONN_REUSE, NO_VU_CONN_REUSE, DISCARD_BODIES, NO_SETUP, NO_TEARDOWN, NO_THRESHOLDS (также принимаются CLI-флаги вида --insecure-skip-tls-verify)",
                                 Map.of("type", "string"), false)
                         .build(),
                 Map.of("scriptId", 1),
@@ -1077,23 +1086,28 @@ public class McpToolService {
                 "k6lab_save_script",
                 CAT_CONSTRUCTOR,
                 "Создать скрипт или новую версию скрипта k6",
-                "Создаёт новый скрипт (если scriptId не указан) либо загружает новую версию существующего скрипта из переданного набора файлов. Автоматически выполняет k6-инспекцию и извлекает экспортированные функции операций.",
+                "Создаёт новый скрипт (если scriptId не указан) либо загружает новую версию существующего скрипта. При обновлении существующего scriptId по умолчанию сохраняет все остальные файлы предыдущей версии (CSV-датапулы, сертификаты, модули), накладывая переданные files поверх них.",
                 Role.USER, false, false, false,
                 schema()
                         .integer("scriptId", "ID существующего скрипта для добавления новой версии (не указывайте при создании нового скрипта)", false)
                         .str("name", "Название нового скрипта (обязательно при создании нового скрипта)", false)
                         .str("description", "Описание скрипта (для нового скрипта)", false)
-                        .str("entrypoint", "Главный файл запуска (например 'main.js' или 'script.js'; по умолчанию первый файл)", false)
+                        .str("entrypoint", "Главный файл запуска (например 'main.js' или 'script.js'; по умолчанию entrypoint предыдущей версии или main.js)", false)
                         .str("comment", "Комментарий к создаваемой версии", false)
-                        .array("files", "Список файлов версии скрипта: [{ path: 'main.js', content: '...' }]",
+                        .array("files", "Список новых или изменённых файлов: [{ path: 'main.js', content: '...' }] либо [{ path: 'cert.p12', base64: '...' }]",
                                 Map.of(
                                         "type", "object",
                                         "properties", Map.of(
                                                 "path", Map.of("type", "string", "description", "Относительный путь файла, например main.js или lib/helper.js"),
-                                                "content", Map.of("type", "string", "description", "Текстовое содержимое файла в UTF-8")
+                                                "content", Map.of("type", "string", "description", "Текстовое содержимое файла в UTF-8"),
+                                                "base64", Map.of("type", "string", "description", "Бинарное содержимое файла в Base64 (для сертификатов/архивов)")
                                         ),
-                                        "required", List.of("path", "content")
+                                        "required", List.of("path")
                                 ), true)
+                        .array("deleteFiles", "Список путей файлов для удаления из новой версии (при обновлении scriptId)", Map.of("type", "string"), false)
+                        .bool("replaceAllFiles", "Если true — не переносить файлы предыдущей версии scriptId, оставить только переданные files (по умолчанию false)", false)
+                        .objectMap("env", "Переменные окружения скрипта KEY -> VALUE (необязательно)", "string", false)
+                        .bool("replaceEnv", "Если true — полностью заменить переменные env скрипта переданной картой (по умолчанию false — объединить)", false)
                         .build(),
                 Map.of(
                         "name", "demo-api-test",
@@ -1107,30 +1121,42 @@ public class McpToolService {
                 "k6lab_run_sandbox",
                 CAT_CONSTRUCTOR,
                 "Отладить скрипт k6 в песочнице",
-                "Запускает изолированный отладочный прогон k6 прямо на сервере малым числом VU/итераций — либо по переданным файлам (files), либо по существующему scriptId — дожидается завершения и возвращает exitCode и полный лог stdout/stderr.",
+                "Запускает изолированный отладочный прогон k6 прямо на сервере малым числом VU/итераций — по переданным файлам (files) и/или по существующему scriptId (с автоматической подстановкой файлов версии, env профиля profileId и безопасным раскрытием/маскированием ${secret:...}) — дожидается завершения и возвращает exitCode и лог stdout/stderr.",
                 Role.USER, false, false, false,
                 schema()
-                        .integer("scriptId", "ID существующего скрипта (если files не переданы, файлы берутся из его версии)", false)
+                        .integer("scriptId", "ID существующего скрипта (если files не переданы, файлы берутся из его версии; если переданы — накладываются поверх)", false)
                         .integer("versionId", "ID версии скрипта (по умолчанию последняя)", false)
-                        .array("files", "Файлы для отладки [{ path, content }] (можно передать вместо scriptId или поверх него)",
+                        .integer("profileId", "ID профиля нагрузки для подстановки его переменных env и выбора операции (необязательно)", false)
+                        .array("files", "Файлы для отладки [{ path, content }] либо [{ path, base64 }] (вместо scriptId или поверх него)",
                                 Map.of(
                                         "type", "object",
                                         "properties", Map.of(
-                                                "path", Map.of("type", "string"),
-                                                "content", Map.of("type", "string")
+                                                "path", Map.of("type", "string", "description", "Относительный путь файла, например main.js"),
+                                                "content", Map.of("type", "string", "description", "Текстовое содержимое файла в UTF-8"),
+                                                "base64", Map.of("type", "string", "description", "Бинарное содержимое файла в Base64")
                                         ),
-                                        "required", List.of("path", "content")
+                                        "required", List.of("path")
                                 ), false)
-                        .str("entrypoint", "Основной файл запуска (по умолчанию entrypoint версии или первый файл)", false)
-                        .str("exec", "Имя экспортированной функции для вызова (по умолчанию default или первая операция)", false)
+                        .str("entrypoint", "Основной файл запуска (по умолчанию entrypoint версии или main.js)", false)
+                        .str("exec", "Имя экспортированной функции для вызова (по умолчанию default или первая экспортированная операция)", false)
                         .integer("vus", "Число виртуальных пользователей 1..20 (по умолчанию 1)", false)
-                        .integer("iterations", "Общее число итераций 1..200 (по умолчанию 1)", false)
+                        .integer("iterations", "Число итераций на VU 1..200 (по умолчанию 1)", false)
                         .integer("maxDurationSec", "Ограничение времени выполнения k6 в секундах 5..120 (по умолчанию 20)", false)
-                        .integer("waitSec", "Сколько секунд ждать завершения процесса 2..90 (по умолчанию 30)", false)
-                        .objectMap("env", "Переменные окружения KEY -> VALUE для отладочного прогона", "string", false)
-                        .array("flags", "Флаги k6 (например HTTP_DEBUG, HTTP_DEBUG_FULL, INSECURE_SKIP_TLS_VERIFY)", Map.of("type", "string"), false)
+                        .integer("waitSec", "Сколько секунд ждать завершения процесса 2..130 (по умолчанию maxDurationSec + 10)", false)
+                        .integer("maxOutputLines", "Максимум возвращаемых строк лога 50..5000 (по умолчанию 800, сохраняются начало и хвост вывода)", false)
+                        .objectMap("env", "Переменные окружения KEY -> VALUE для отладочного прогона (поддерживаются ссылки ${secret:NAME})", "string", false)
+                        .array("flags", "Флаги k6: HTTP_DEBUG, HTTP_DEBUG_FULL, VERBOSE, THROW, INSECURE_TLS, NO_CONN_REUSE, NO_VU_CONN_REUSE, DISCARD_BODIES, NO_SETUP, NO_TEARDOWN, NO_THRESHOLDS (также принимаются CLI-флаги вида --insecure-skip-tls-verify)",
+                                Map.of("type", "string"), false)
                         .build(),
-                Map.of("vus", 1, "iterations", 1, "maxDurationSec", 15),
+                Map.of(
+                        "files", List.of(Map.of(
+                                "path", "main.js",
+                                "content", "import { op, check } from './__admin/admin.js';\n\nexport function smokeOp() {\n  op(() => {\n    check(200, { 'status 200': (s) => s === 200 });\n    console.log('Sandbox debug ok');\n  });\n}\n"
+                        )),
+                        "vus", 1,
+                        "iterations", 1,
+                        "maxDurationSec", 15
+                ),
                 this::runSandboxTool
         ));
 
@@ -1483,6 +1509,9 @@ public class McpToolService {
         return out;
     }
 
+    private static final List<String> PREFERRED_ENTRYPOINTS = List.of("main.js", "script.js", "index.js", "test.js");
+    private static final Pattern MCP_ENV_NAME = Pattern.compile("^[A-Za-z_][A-Za-z0-9_]{0,100}$");
+
     private Map<String, Object> getScriptTool(JsonNode args) throws IOException {
         long scriptId = reqLong(args, "scriptId");
         Long versionId = optLong(args, "versionId");
@@ -1515,29 +1544,43 @@ public class McpToolService {
             if (hasFiles && (filePath != null || includeSource)) {
                 byte[] zipBytes = scripts.zipBytes(targetVer);
                 Map<String, String> sourceFiles = new LinkedHashMap<>();
+                Map<String, String> binaryFiles = new LinkedHashMap<>();
                 if (filePath != null) {
-                    byte[] raw = ZipUtil.read(new ByteArrayInputStream(zipBytes), filePath);
-                    if (raw == null) {
-                        throw new IllegalArgumentException("Файл не найден в версии скрипта: " + filePath);
+                    String safePath = ZipUtil.safePath(filePath);
+                    if (safePath == null) {
+                        throw new IllegalArgumentException("Недопустимый путь файла: " + filePath);
                     }
-                    sourceFiles.put(filePath, new String(raw, StandardCharsets.UTF_8));
+                    byte[] raw = ZipUtil.read(new ByteArrayInputStream(zipBytes), safePath);
+                    if (raw == null) {
+                        throw new IllegalArgumentException("Файл не найден в версии скрипта: " + safePath);
+                    }
+                    String text = tryDecodeUtf8(raw);
+                    if (text != null) {
+                        sourceFiles.put(safePath, text);
+                    } else {
+                        binaryFiles.put(safePath, Base64.getEncoder().encodeToString(raw));
+                    }
                 } else if (targetVer.getFiles() != null) {
                     long budget = 128 * 1024L;
                     for (ScriptVersion.FileEntry fe : targetVer.getFiles()) {
                         String p = fe.path();
                         if (p == null) continue;
-                        String low = p.toLowerCase(Locale.ROOT);
-                        boolean textCode = low.endsWith(".js") || low.endsWith(".mjs") || low.endsWith(".ts") || low.endsWith(".json");
-                        if (!textCode || fe.size() > budget) continue;
+                        if (!isInlineSourceExt(p) || fe.size() > budget) continue;
                         byte[] raw = ZipUtil.read(new ByteArrayInputStream(zipBytes), p);
                         if (raw != null) {
-                            budget -= raw.length;
-                            sourceFiles.put(p, new String(raw, StandardCharsets.UTF_8));
-                            if (budget <= 0) break;
+                            String text = tryDecodeUtf8(raw);
+                            if (text != null) {
+                                budget -= raw.length;
+                                sourceFiles.put(p, text);
+                                if (budget <= 0) break;
+                            }
                         }
                     }
                 }
                 out.put("sourceFiles", sourceFiles);
+                if (!binaryFiles.isEmpty()) {
+                    out.put("binaryFiles", binaryFiles);
+                }
             }
         }
         return out;
@@ -1549,36 +1592,55 @@ public class McpToolService {
         String description = optStr(args, "description");
         String entrypoint = optStr(args, "entrypoint");
         String comment = optStr(args, "comment");
+        boolean replaceAllFiles = optBool(args, "replaceAllFiles", false);
+        List<String> deleteFiles = optStrList(args, "deleteFiles");
 
         JsonNode filesNode = args != null ? args.get("files") : null;
         if (filesNode == null || !filesNode.isArray() || filesNode.isEmpty()) {
-            throw new IllegalArgumentException("Передайте непустой массив files: [{ path, content }]");
-        }
-        Map<String, byte[]> fileBytes = new LinkedHashMap<>();
-        String firstPath = null;
-        for (JsonNode fn : filesNode) {
-            String rawPath = reqStr(fn, "path");
-            String safe = ZipUtil.safePath(rawPath);
-            if (safe == null) {
-                throw new IllegalArgumentException("Недопустимый путь файла: " + rawPath);
-            }
-            String content = fn.has("content") && !fn.get("content").isNull() ? fn.get("content").asText("") : "";
-            fileBytes.put(safe, content.getBytes(StandardCharsets.UTF_8));
-            if (firstPath == null) firstPath = safe;
-        }
-        String effEntry = entrypoint != null ? ZipUtil.safePath(entrypoint) : firstPath;
-        if (effEntry == null || !fileBytes.containsKey(effEntry)) {
-            throw new IllegalArgumentException("entrypoint должен указывать на один из переданных файлов");
+            throw new IllegalArgumentException("Передайте непустой массив files: [{ path, content }] или [{ path, base64 }]");
         }
 
-        byte[] uploadPayload;
-        String uploadFilename;
-        if (fileBytes.size() == 1 && effEntry.indexOf('/') < 0) {
-            uploadFilename = effEntry;
-            uploadPayload = fileBytes.get(effEntry);
+        Map<String, byte[]> fileBytes = new LinkedHashMap<>();
+        String prevEntrypoint = null;
+        if (scriptId != null && !replaceAllFiles) {
+            Optional<ScriptVersion> latestOpt = scripts.latest(scriptId);
+            if (latestOpt.isPresent() && scripts.hasFiles(latestOpt.get())) {
+                ScriptVersion prev = latestOpt.get();
+                prevEntrypoint = prev.getEntrypoint();
+                fileBytes.putAll(ZipUtil.readAll(new ByteArrayInputStream(scripts.zipBytes(prev))));
+            }
+            for (String del : deleteFiles) {
+                String safeDel = ZipUtil.safePath(del);
+                if (safeDel != null) {
+                    fileBytes.remove(safeDel);
+                }
+            }
+        }
+
+        List<String> uploadedPaths = new ArrayList<>();
+        for (JsonNode fn : filesNode) {
+            SandboxService.FileIn parsed = parseMcpFileNode(fn);
+            byte[] data = parsed.base64() != null
+                    ? Base64.getDecoder().decode(parsed.base64())
+                    : (parsed.text() != null ? parsed.text() : "").getBytes(StandardCharsets.UTF_8);
+            fileBytes.put(parsed.path(), data);
+            uploadedPaths.add(parsed.path());
+        }
+
+        if (fileBytes.isEmpty()) {
+            throw new IllegalArgumentException("Набор файлов версии скрипта пуст");
+        }
+
+        String effEntry;
+        if (entrypoint != null) {
+            effEntry = ZipUtil.safePath(entrypoint);
+            if (effEntry == null || !fileBytes.containsKey(effEntry)) {
+                throw new IllegalArgumentException("entrypoint «" + entrypoint + "» должен указывать на один из файлов версии: " + fileBytes.keySet());
+            }
+        } else if (prevEntrypoint != null && fileBytes.containsKey(prevEntrypoint)) {
+            effEntry = prevEntrypoint;
         } else {
-            uploadFilename = "bundle.zip";
-            uploadPayload = SandboxService.zip(fileBytes);
+            effEntry = chooseScriptEntrypoint(uploadedPaths.isEmpty() ? fileBytes.keySet() : uploadedPaths, fileBytes.keySet());
         }
 
         ScriptVersion savedVer;
@@ -1586,22 +1648,36 @@ public class McpToolService {
             if (name == null) {
                 throw new IllegalArgumentException("Для создания нового скрипта укажите параметр name");
             }
-            savedVer = scripts.createFromUpload(
+            savedVer = scripts.createFromFiles(
                     name,
                     description != null ? description : "",
-                    uploadFilename,
-                    new ByteArrayInputStream(uploadPayload),
+                    fileBytes,
                     effEntry,
                     comment != null ? comment : "Создано через MCP (" + ctx.username() + ")"
             );
         } else {
-            savedVer = scripts.addVersionFromUpload(
+            savedVer = scripts.addVersionFromFiles(
                     scriptId,
-                    uploadFilename,
-                    new ByteArrayInputStream(uploadPayload),
+                    fileBytes,
                     effEntry,
                     comment != null ? comment : "Обновлено через MCP (" + ctx.username() + ")"
             );
+        }
+
+        if (args != null && args.hasNonNull("env")) {
+            boolean replaceEnv = optBool(args, "replaceEnv", false);
+            Script targetScript = scripts.get(savedVer.getScriptId());
+            Map<String, String> mergedEnv = new LinkedHashMap<>();
+            if (!replaceEnv && targetScript.getEnv() != null) {
+                mergedEnv.putAll(targetScript.getEnv());
+            }
+            optStrMap(args, "env").forEach((k, v) -> {
+                if (!MCP_ENV_NAME.matcher(k).matches()) {
+                    throw new IllegalArgumentException("Некорректное имя переменной окружения «" + k + "»");
+                }
+                mergedEnv.put(k, v);
+            });
+            scripts.updateEnv(savedVer.getScriptId(), mergedEnv);
         }
 
         Map<String, Object> out = new LinkedHashMap<>();
@@ -1610,6 +1686,8 @@ public class McpToolService {
         out.put("scriptId", savedVer.getScriptId());
         out.put("versionId", savedVer.getId());
         out.put("versionNumber", savedVer.getNumber());
+        out.put("entrypoint", savedVer.getEntrypoint());
+        out.put("filesCount", savedVer.getFiles() != null ? savedVer.getFiles().size() : fileBytes.size());
         out.put("validForModel", savedVer.isValidForModel());
         out.put("invalidReason", savedVer.getInvalidReason());
         out.put("operations", savedVer.getOperations() != null ? savedVer.getOperations() : List.of());
@@ -1620,21 +1698,43 @@ public class McpToolService {
     private Map<String, Object> runSandboxTool(JsonNode args, CallContext ctx) throws Exception {
         Long scriptId = optLong(args, "scriptId");
         Long versionId = optLong(args, "versionId");
-        String entrypoint = optStr(args, "entrypoint");
-        String exec = optStr(args, "exec");
+        Long profileId = optLong(args, "profileId");
+        String requestedEntrypoint = optStr(args, "entrypoint");
+        String requestedExec = optStr(args, "exec");
         int vus = optInt(args, "vus", 1, 1, 20);
         int iterations = optInt(args, "iterations", 1, 1, 200);
         int maxDurationSec = optInt(args, "maxDurationSec", 20, 5, 120);
-        int waitSec = optInt(args, "waitSec", 30, 2, 90);
+        Integer rawWaitSec = optInt(args, "waitSec");
+        int waitSec = rawWaitSec != null
+                ? Math.max(2, Math.min(130, rawWaitSec))
+                : Math.min(130, Math.max(30, maxDurationSec + 10));
+        int maxOutputLines = optInt(args, "maxOutputLines", 800, 50, 5000);
         Map<String, String> env = new LinkedHashMap<>();
         List<String> flags = optStrList(args, "flags");
 
         Map<String, SandboxService.FileIn> mergedFiles = new LinkedHashMap<>();
         ScriptVersion ver = null;
+        List<String> profileEnabledOps = new ArrayList<>();
         if (scriptId != null) {
             Script s = scripts.get(scriptId);
             if (s.getEnv() != null) {
                 env.putAll(s.getEnv());
+            }
+            if (profileId != null) {
+                var prof = profileStore.find(scriptId, profileId)
+                        .orElseThrow(() -> new IllegalArgumentException("Профиль нагрузки #" + profileId + " не найден"));
+                LoadForm pf = LoadJson.fromJson(prof.data());
+                env.putAll(LoadForm.parseKv(pf.getEnvText()));
+                if (pf.getOps() != null) {
+                    for (LoadForm.OpForm op : pf.getOps()) {
+                        if (op != null && op.isEnabled() && !op.blank()) {
+                            String fn = op.getExecFn() != null && !op.getExecFn().isBlank() ? op.getExecFn().strip() : op.getName().strip();
+                            if (!fn.isEmpty()) {
+                                profileEnabledOps.add(fn);
+                            }
+                        }
+                    }
+                }
             }
             ver = versionId != null
                     ? scripts.version(scriptId, versionId)
@@ -1645,42 +1745,64 @@ public class McpToolService {
                 mergedFiles.put(e.getKey(), new SandboxService.FileIn(
                         e.getKey(),
                         null,
-                        java.util.Base64.getEncoder().encodeToString(e.getValue())
+                        Base64.getEncoder().encodeToString(e.getValue())
                 ));
             }
-            if (entrypoint == null) {
-                entrypoint = ver.getEntrypoint();
-            }
-            if (exec == null && ver.getOperations() != null && !ver.getOperations().isEmpty()) {
-                exec = ver.getOperations().get(0).name();
-            }
+        } else if (profileId != null) {
+            throw new IllegalArgumentException("Для использования profileId укажите также scriptId");
         }
 
         env.putAll(optStrMap(args, "env"));
 
+        List<String> inlinePaths = new ArrayList<>();
         JsonNode filesNode = args != null ? args.get("files") : null;
-        if (filesNode != null && filesNode.isArray()) {
+        if (filesNode != null && !filesNode.isNull()) {
+            if (!filesNode.isArray()) {
+                throw new IllegalArgumentException("Параметр files должен быть массивом объектов [{ path, content }]");
+            }
             for (JsonNode fn : filesNode) {
-                String p = ZipUtil.safePath(reqStr(fn, "path"));
-                if (p == null) {
-                    throw new IllegalArgumentException("Недопустимый путь файла в files");
-                }
-                String content = fn.has("content") && !fn.get("content").isNull() ? fn.get("content").asText("") : "";
-                mergedFiles.put(p, new SandboxService.FileIn(p, content, null));
-                if (entrypoint == null) {
-                    entrypoint = p;
-                }
+                SandboxService.FileIn fileIn = parseMcpFileNode(fn);
+                mergedFiles.put(fileIn.path(), fileIn);
+                inlinePaths.add(fileIn.path());
             }
         }
 
         if (mergedFiles.isEmpty()) {
             throw new IllegalArgumentException("Укажите scriptId либо передайте массив files для запуска в песочнице");
         }
-        if (entrypoint == null || !mergedFiles.containsKey(entrypoint)) {
-            entrypoint = mergedFiles.keySet().iterator().next();
+
+        String entrypoint;
+        if (requestedEntrypoint != null) {
+            String safeEntry = ZipUtil.safePath(requestedEntrypoint);
+            if (safeEntry == null || !mergedFiles.containsKey(safeEntry)) {
+                throw new IllegalArgumentException("Указанный entrypoint «" + requestedEntrypoint
+                        + "» не найден среди файлов: " + mergedFiles.keySet());
+            }
+            entrypoint = safeEntry;
+        } else if (ver != null && ver.getEntrypoint() != null && mergedFiles.containsKey(ver.getEntrypoint())) {
+            entrypoint = ver.getEntrypoint();
+        } else {
+            entrypoint = chooseScriptEntrypoint(inlinePaths.isEmpty() ? mergedFiles.keySet() : inlinePaths, mergedFiles.keySet());
         }
 
-        String sessionId = sandbox.start(new SandboxService.RunRequest(
+        String exec = requestedExec;
+        if (exec == null) {
+            List<String> analyzedOps = extractFileOperations(mergedFiles.get(entrypoint));
+            for (String profFn : profileEnabledOps) {
+                if (analyzedOps.isEmpty() || analyzedOps.contains(profFn)) {
+                    exec = profFn;
+                    break;
+                }
+            }
+            if (exec == null && !analyzedOps.isEmpty()) {
+                exec = analyzedOps.get(0);
+            }
+            if (exec == null && ver != null && ver.getOperations() != null && !ver.getOperations().isEmpty()) {
+                exec = ver.getOperations().get(0).name();
+            }
+        }
+
+        SandboxService.StartResult started = sandbox.startDetailed(new SandboxService.RunRequest(
                 new ArrayList<>(mergedFiles.values()),
                 entrypoint,
                 exec,
@@ -1690,37 +1812,182 @@ public class McpToolService {
                 env,
                 flags
         ));
+        String sessionId = started.id();
 
         long deadline = System.currentTimeMillis() + waitSec * 1000L;
         SandboxService.Chunk latest = sandbox.read(sessionId, 0);
         while (!latest.done() && System.currentTimeMillis() < deadline) {
-            Thread.sleep(250L);
+            Thread.sleep(200L);
             latest = sandbox.read(sessionId, 0);
         }
         boolean timedOutWaiting = false;
         if (!latest.done()) {
             timedOutWaiting = true;
-            sandbox.stop(sessionId);
-            Thread.sleep(300L);
+            sandbox.stopByWaitTimeout(sessionId, waitSec, 5_000L);
             latest = sandbox.read(sessionId, 0);
         }
 
-        List<String> formattedLines = latest.lines().stream()
-                .limit(500)
-                .map(l -> "[" + l.level() + "] " + l.text())
+        List<String> formattedLines = formatSandboxOutput(latest.lines(), maxOutputLines);
+        long errorLinesCount = latest.lines().stream()
+                .filter(l -> "ERROR".equalsIgnoreCase(l.level()))
+                .count();
+        List<String> errors = latest.lines().stream()
+                .filter(l -> "ERROR".equalsIgnoreCase(l.level()))
+                .limit(25)
+                .map(SandboxService.Line::text)
                 .toList();
+        boolean ok = !timedOutWaiting
+                && latest.done()
+                && latest.exitCode() != null
+                && latest.exitCode() == 0
+                && latest.note() == null
+                && errorLinesCount == 0;
 
         Map<String, Object> out = new LinkedHashMap<>();
-        out.put("ok", latest.exitCode() != null && latest.exitCode() == 0);
+        out.put("ok", ok);
         out.put("sessionId", sessionId);
-        out.put("entrypoint", entrypoint);
-        out.put("exec", exec != null ? exec : "default");
+        out.put("entrypoint", started.entrypoint());
+        out.put("exec", started.exec());
         out.put("done", latest.done());
         out.put("timedOutWaiting", timedOutWaiting);
         out.put("exitCode", latest.exitCode());
+        out.put("errorLinesCount", errorLinesCount);
+        if (!errors.isEmpty()) {
+            out.put("errors", errors);
+        }
         out.put("note", latest.note());
         out.put("linesCount", latest.lines().size());
+        out.put("truncated", latest.lines().size() > maxOutputLines);
         out.put("output", formattedLines);
+        return out;
+    }
+
+    private static SandboxService.FileIn parseMcpFileNode(JsonNode fn) {
+        if (fn == null || !fn.isObject()) {
+            throw new IllegalArgumentException("Каждый элемент files должен быть объектом { path, content | base64 }");
+        }
+        String rawPath = reqStr(fn, "path");
+        String safePath = ZipUtil.safePath(rawPath);
+        if (safePath == null) {
+            throw new IllegalArgumentException("Недопустимый путь файла: " + rawPath);
+        }
+        boolean hasBase64 = fn.hasNonNull("base64") && !fn.get("base64").asText("").isBlank();
+        boolean hasContent = fn.has("content") && !fn.get("content").isNull();
+        boolean hasText = fn.has("text") && !fn.get("text").isNull();
+        if (!hasBase64 && !hasContent && !hasText) {
+            throw new IllegalArgumentException("Для файла «" + safePath + "» укажите текстовое поле content либо бинарное поле base64");
+        }
+        if (hasBase64) {
+            String b64 = fn.get("base64").asText("").strip();
+            int comma = b64.indexOf(',');
+            if (b64.startsWith("data:") && comma > 0) {
+                b64 = b64.substring(comma + 1).strip();
+            }
+            try {
+                Base64.getDecoder().decode(b64);
+            } catch (IllegalArgumentException e) {
+                throw new IllegalArgumentException("Некорректный Base64 для файла «" + safePath + "»: " + e.getMessage());
+            }
+            return new SandboxService.FileIn(safePath, null, b64);
+        }
+        String text = hasContent ? fn.get("content").asText("") : fn.get("text").asText("");
+        return new SandboxService.FileIn(safePath, text, null);
+    }
+
+    private static String chooseScriptEntrypoint(Collection<String> preferredOrder, Set<String> allPaths) {
+        for (String std : PREFERRED_ENTRYPOINTS) {
+            if (allPaths.contains(std)) {
+                return std;
+            }
+        }
+        for (String p : preferredOrder) {
+            if (isJsCodeExt(p) && allPaths.contains(p)) {
+                return p;
+            }
+        }
+        for (String p : allPaths) {
+            if (isJsCodeExt(p)) {
+                return p;
+            }
+        }
+        return preferredOrder.isEmpty() ? allPaths.iterator().next() : preferredOrder.iterator().next();
+    }
+
+    private static boolean isJsCodeExt(String path) {
+        if (path == null) return false;
+        String low = path.toLowerCase(Locale.ROOT);
+        return low.endsWith(".js") || low.endsWith(".mjs") || low.endsWith(".cjs") || low.endsWith(".ts");
+    }
+
+    private static boolean isInlineSourceExt(String path) {
+        if (path == null) return false;
+        String low = path.toLowerCase(Locale.ROOT);
+        return isJsCodeExt(low) || low.endsWith(".json") || low.endsWith(".yaml") || low.endsWith(".yml")
+                || low.endsWith(".proto") || low.endsWith(".avsc") || low.endsWith(".graphql")
+                || low.endsWith(".gql") || low.endsWith(".sql");
+    }
+
+    private static List<String> extractFileOperations(SandboxService.FileIn file) {
+        if (file == null || !isJsCodeExt(file.path())) {
+            return List.of();
+        }
+        String src;
+        if (file.text() != null) {
+            src = file.text();
+        } else if (file.base64() != null && !file.base64().isEmpty()) {
+            src = tryDecodeUtf8(Base64.getDecoder().decode(file.base64()));
+        } else {
+            src = null;
+        }
+        if (src == null || src.isBlank()) {
+            return List.of();
+        }
+        return ScriptAnalyzer.analyze(src).operations().stream()
+                .map(ScriptAnalyzer.Operation::name)
+                .toList();
+    }
+
+    private static String tryDecodeUtf8(byte[] data) {
+        if (data == null) return null;
+        for (byte b : data) {
+            if (b == 0) {
+                return null;
+            }
+        }
+        try {
+            return StandardCharsets.UTF_8.newDecoder()
+                    .onMalformedInput(CodingErrorAction.REPORT)
+                    .onUnmappableCharacter(CodingErrorAction.REPORT)
+                    .decode(ByteBuffer.wrap(data))
+                    .toString();
+        } catch (CharacterCodingException e) {
+            return null;
+        }
+    }
+
+    static List<String> formatSandboxOutput(List<SandboxService.Line> lines, int maxOutputLines) {
+        if (lines == null || lines.isEmpty()) {
+            return List.of();
+        }
+        if (lines.size() <= maxOutputLines) {
+            return lines.stream()
+                    .map(l -> "[" + l.level() + "] " + l.text())
+                    .toList();
+        }
+        int headCount = Math.min(250, Math.max(15, maxOutputLines / 3));
+        int tailCount = Math.max(20, maxOutputLines - headCount);
+        int skipped = lines.size() - headCount - tailCount;
+        List<String> out = new ArrayList<>(headCount + tailCount + 1);
+        for (int i = 0; i < headCount; i++) {
+            SandboxService.Line l = lines.get(i);
+            out.add("[" + l.level() + "] " + l.text());
+        }
+        out.add("[WARN] … пропущено " + skipped + " строк вывода (всего " + lines.size()
+                + ", при необходимости увеличьте maxOutputLines) …");
+        for (int i = lines.size() - tailCount; i < lines.size(); i++) {
+            SandboxService.Line l = lines.get(i);
+            out.add("[" + l.level() + "] " + l.text());
+        }
         return out;
     }
 

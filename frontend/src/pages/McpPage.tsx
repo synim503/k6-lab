@@ -242,7 +242,14 @@ export function McpPage() {
           throw new Error('Некорректный JSON аргументов: ' + (e?.message || 'ошибка синтаксиса'));
         }
       }
-      return apiFetch<{ ok: boolean; tool: string; elapsedMs: number; text: string }>('/api/v1/mcp/playground', {
+      return apiFetch<{
+        ok: boolean;
+        isError?: boolean;
+        tool: string;
+        elapsedMs: number;
+        text: string;
+        structured?: Record<string, unknown> | null;
+      }>('/api/v1/mcp/playground', {
         method: 'POST',
         body: {
           tool: selectedTool.name,
@@ -251,11 +258,14 @@ export function McpPage() {
       });
     },
     onSuccess: (res) => {
+      const toolReportedFailure =
+        Boolean(res.isError) ||
+        Boolean(res.structured && typeof res.structured === 'object' && 'ok' in res.structured && res.structured.ok === false);
       setPlaygroundResult({
         tool: res.tool,
         elapsedMs: res.elapsedMs,
         text: res.text,
-        error: false,
+        error: toolReportedFailure,
       });
     },
     onError: (err: any) => {

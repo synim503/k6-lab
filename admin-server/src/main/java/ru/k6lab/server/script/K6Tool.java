@@ -65,7 +65,8 @@ public class K6Tool {
     }
 
     public synchronized Optional<Path> locate() {
-        if (cached != null && System.currentTimeMillis() - cachedAt < 60_000 && Files.isExecutable(cached)) {
+        if (cached != null && System.currentTimeMillis() - cachedAt < 60_000
+                && (Files.isExecutable(cached) || "k6".equals(cached.toString()))) {
             return Optional.of(cached);
         }
         cached = null;
@@ -156,6 +157,29 @@ public class K6Tool {
     }
 
     private Optional<Path> fromPath() {
+        String pathEnv = System.getenv("PATH");
+        boolean windows = System.getProperty("os.name", "").toLowerCase().contains("win");
+        List<String> names = windows ? List.of("k6.exe", "k6") : List.of("k6");
+        if (pathEnv != null && !pathEnv.isBlank()) {
+            for (String entry : pathEnv.split(java.util.regex.Pattern.quote(java.io.File.pathSeparator))) {
+                if (entry == null || entry.isBlank()) {
+                    continue;
+                }
+                try {
+                    Path dir = Path.of(entry.strip());
+                    for (String name : names) {
+                        Path candidate = dir.resolve(name);
+                        if (Files.isRegularFile(candidate) && Files.isExecutable(candidate)) {
+                            Result r = exec(List.of(candidate.toAbsolutePath().toString(), "version"), null, Duration.ofSeconds(10));
+                            if (r.ok()) {
+                                return Optional.of(candidate.toAbsolutePath());
+                            }
+                        }
+                    }
+                } catch (RuntimeException | IOException ignored) {
+                }
+            }
+        }
         try {
             Result r = exec(List.of("k6", "version"), null, Duration.ofSeconds(10));
             return r.ok() ? Optional.of(Path.of("k6")) : Optional.empty();

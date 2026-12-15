@@ -18,6 +18,9 @@ public final class ScriptOptionsStripper {
     public static final Set<String> MANAGED_KEYS = Set.of("scenarios", "stages", "vus", "duration", "iterations",
             "thresholds", "tags", "systemTags", "summaryTrendStats");
 
+    /** Опции интенсивности/сценариев, которые в режиме отладки (Sandbox) перекрыли бы 1 VU / 1 итерацию из --config. */
+    public static final Set<String> SANDBOX_BLOCKING_KEYS = Set.copyOf(ScriptAnalyzer.BLOCKING_OPTIONS);
+
     private static final Pattern OPTIONS_DECL = Pattern.compile(
             "\\bexport\\s+(?:const|let|var)\\s+options\\s*(?::[^=;{]+)?=\\s*\\{");
     private static final Pattern KEY = Pattern.compile("^\\s*(?:(['\"])(.*?)\\1|([A-Za-z_$][\\w$]*))\\s*(?::|,|$)", Pattern.DOTALL);
@@ -33,6 +36,13 @@ public final class ScriptOptionsStripper {
     }
 
     public static Result strip(String src) {
+        return strip(src, MANAGED_KEYS);
+    }
+
+    public static Result strip(String src, Set<String> keysToStrip) {
+        if (src == null || keysToStrip == null || keysToStrip.isEmpty()) {
+            return new Result(src == null ? "" : src, List.of());
+        }
         String masked = mask(src);
         Matcher m = OPTIONS_DECL.matcher(masked);
         if (!m.find()) {
@@ -73,7 +83,7 @@ public final class ScriptOptionsStripper {
             if (k.find()) {
                 key = k.group(2) != null ? k.group(2) : k.group(3);
             }
-            if (key != null && MANAGED_KEYS.contains(key)) {
+            if (key != null && keysToStrip.contains(key)) {
                 removed.add(key);
             } else {
                 kept.add(seg);

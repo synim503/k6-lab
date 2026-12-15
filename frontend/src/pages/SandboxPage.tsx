@@ -280,6 +280,7 @@ export function SandboxPage() {
     const { id: sid, seq } = activeSession;
     let cancelled = false;
     let nextIdx = 0;
+    let sawErrorLine = false;
     let timerId: ReturnType<typeof setTimeout> | null = null;
 
     const poll = async () => {
@@ -287,6 +288,9 @@ export function SandboxPage() {
         const chunk = await apiFetch(`/scripts/sandbox/${sid}/log?from=${nextIdx}`);
         if (cancelled || seq !== runSeqRef.current) return;
         if (chunk.lines?.length) {
+          if (chunk.lines.some((ln: any) => String(ln.level || '').toUpperCase() === 'ERROR')) {
+            sawErrorLine = true;
+          }
           setLines((prev) => [...prev, ...chunk.lines]);
           requestAnimationFrame(() => {
             if (logBoxRef.current) {
@@ -297,11 +301,13 @@ export function SandboxPage() {
         nextIdx = chunk.next ?? nextIdx;
         if (chunk.done) {
           setRunning(false);
-          const ok = chunk.exitCode === 0 && !chunk.note;
+          const ok = chunk.exitCode === 0 && !chunk.note && !sawErrorLine;
           const label =
             chunk.note ||
             (chunk.exitCode === 0
-              ? 'Завершено успешно (код 0)'
+              ? sawErrorLine
+                ? 'Завершено с ошибками в логе (код 0)'
+                : 'Завершено успешно (код 0)'
               : chunk.exitCode === 99
                 ? 'Пороги k6 не пройдены (код 99)'
                 : `Код выхода: ${chunk.exitCode}`);

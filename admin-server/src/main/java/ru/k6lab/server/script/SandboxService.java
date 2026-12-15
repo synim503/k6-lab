@@ -4,9 +4,15 @@ import com.fasterxml.jackson.databind.ObjectMapper;
 import com.fasterxml.jackson.databind.node.ObjectNode;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
+import org.springframework.beans.factory.annotation.Autowired;
+import org.springframework.lang.Nullable;
 import org.springframework.stereotype.Service;
+import ru.k6lab.core.script.ScriptAnalyzer;
+import ru.k6lab.core.script.ScriptOptionsStripper;
 import ru.k6lab.core.util.ZipUtil;
+import ru.k6lab.server.common.SecretMasker;
 import ru.k6lab.server.run.K6Flag;
+import ru.k6lab.server.secret.SecretService;
 
 import java.io.BufferedReader;
 import java.io.ByteArrayOutputStream;
@@ -20,10 +26,13 @@ import java.util.Base64;
 import java.util.Comparator;
 import java.util.LinkedHashMap;
 import java.util.List;
+import java.util.Locale;
 import java.util.Map;
+import java.util.Set;
 import java.util.UUID;
 import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.TimeUnit;
+import java.util.regex.Matcher;
 import java.util.zip.ZipEntry;
 import java.util.zip.ZipOutputStream;
 
@@ -58,8 +67,12 @@ public class SandboxService {
     public record Chunk(List<Line> lines, int next, boolean done, Integer exitCode, String note) {
     }
 
+    public record StartResult(String id, String entrypoint, String exec) {
+    }
+
     private static final class Session {
         final Path dir;
+        final SecretMasker masker;
         final List<Line> lines = new ArrayList<>();
         volatile Process process;
         volatile boolean done;
@@ -68,23 +81,45 @@ public class SandboxService {
         final long created = System.currentTimeMillis();
         volatile long finished;
 
-        Session(Path dir) {
+        Session(Path dir, SecretMasker masker) {
             this.dir = dir;
+            this.masker = masker != null ? masker : new SecretMasker();
         }
     }
 
     private final K6Tool k6;
     private final AdminHelper helper;
+    @Nullable
+    private final SecretService secrets;
     private final Map<String, Session> sessions = new ConcurrentHashMap<>();
 
     public SandboxService(K6Tool k6, AdminHelper helper) {
+        this(k6, helper, null);
+    }
+
+    @Autowired
+    public SandboxService(K6Tool k6, AdminHelper helper, @Nullable SecretService secrets) {
         this.k6 = k6;
         this.helper = helper;
+        this.secrets = secrets;
     }
 
     // ------------------------------------------------------------------ файлы
 
-    /** Проверенные файлы: безопасные пути, лимиты на число и размер. */
+    private static boolean isScriptOrJsonPath(String path) {
+        if (path == null) return false;
+        String low = path.toLowerCase(Locale.ROOT);
+        return low.endsWith(".js") || low.endsWith(".mjs") || low.endsWith(".cjs")
+                || low.endsWith(".ts") || low.endsWith(".json");
+    }
+
+    private static boolean isScriptPath(String path) {
+        if (path == null) return false;
+        String low = path.toLowerCase(Locale.ROOT);
+        return low.endsWith(".js") || low.endsWith(".mjs") || low.endsWith(".cjs") || low.endsWith(".ts");
+    }
+
+    /** Проверенные файлы: безопасные пути, лимиты на число и размер, очистка UTF-8 BOM у скриптов/JSON. */
     static Map<String, byte[]> decode(List<FileIn> files) {
         if (files == null || files.isEmpty()) {
             throw new IllegalArgumentException("Добавьте хотя бы один файл");
@@ -99,8 +134,22 @@ public class SandboxService {
             if (path == null) {
                 throw new IllegalArgumentException("Недопустимый путь файла: " + f.path());
             }
-            byte[] data = f.base64() != null && !f.base64().isEmpty() ? Base64.getDecoder().decode(f.base64())
-                    : (f.text() == null ? new byte[0] : f.text().getBytes(StandardCharsets.UTF_8));
+            byte[] data;
+            if (f.base64() != null && !f.base64().isEmpty()) {
+                data = Base64.getDecoder().decode(f.base64());
+                if (isScriptOrJsonPath(path) && data.length >= 3
+                        && (data[0] & 0xFF) == 0xEF && (data[1] & 0xFF) == 0xBB && (data[2] & 0xFF) == 0xBF) {
+                    byte[] strippedBom = new byte[data.length - 3];
+                    System.arraycopy(data, 3, strippedBom, 0, strippedBom.length);
+                    data = strippedBom;
+                }
+            } else {
+                String txt = f.text() == null ? "" : f.text();
+                if (isScriptOrJsonPath(path) && !txt.isEmpty() && txt.charAt(0) == '\uFEFF') {
+                    txt = txt.substring(1);
+                }
+                data = txt.getBytes(StandardCharsets.UTF_8);
+            }
             total += data.length;
             if (total > MAX_TOTAL_BYTES) {
                 throw new IllegalArgumentException("Файлы больше " + MAX_TOTAL_BYTES / 1024 / 1024 + " МБ");
@@ -135,6 +184,10 @@ public class SandboxService {
     // ------------------------------------------------------------------ запуск
 
     public String start(RunRequest req) throws IOException {
+        return startDetailed(req).id();
+    }
+
+    public StartResult startDetailed(RunRequest req) throws IOException {
         cleanup();
         if (!activeSlots.tryAcquire()) {
             throw new IllegalStateException("Уже идёт " + MAX_ACTIVE + " отладочных запусков: дождитесь завершения или остановите их");
@@ -154,6 +207,35 @@ public class SandboxService {
             entry = ZipUtil.safePath(entry);
             List<K6Flag> flags = K6Flag.parse(req.flags());
 
+            List<String> preflightNotes = new ArrayList<>();
+            String effectiveExec = req.exec() == null || req.exec().isBlank() ? "default" : req.exec().trim();
+            if (isScriptPath(entry)) {
+                String entrySource = new String(files.get(entry), StandardCharsets.UTF_8);
+                var stripped = ScriptOptionsStripper.strip(entrySource, ScriptOptionsStripper.SANDBOX_BLOCKING_KEYS);
+                if (stripped.changed()) {
+                    entrySource = stripped.source();
+                    files.put(entry, entrySource.getBytes(StandardCharsets.UTF_8));
+                    preflightNotes.add("Из options скрипта для отладки исключены параметры нагрузки: "
+                            + String.join(", ", stripped.removed()) + " (применены параметры песочницы)");
+                }
+                if ("default".equals(effectiveExec)) {
+                    List<String> ops = ScriptAnalyzer.analyze(entrySource).operations().stream()
+                            .map(ScriptAnalyzer.Operation::name)
+                            .toList();
+                    if (!ops.isEmpty() && !ops.contains(ScriptAnalyzer.DEFAULT_FUNCTION)) {
+                        effectiveExec = ops.get(0);
+                        preflightNotes.add("Функция default не экспортирована — автоматически выбрана операция: " + effectiveExec + "()");
+                    }
+                }
+            }
+
+            SecretMasker masker = new SecretMasker();
+            Map<String, String> resolvedEnv = resolveEnvSecrets(req.env(), masker);
+
+            RunRequest effectiveReq = new RunRequest(
+                    req.files(), entry, effectiveExec, req.vus(), req.iterations(), req.maxDurationSec(), resolvedEnv, req.flags()
+            );
+
             dir = Files.createTempDirectory("k6lab-sandbox");
             for (var e : files.entrySet()) {
                 Path p = dir.resolve(e.getKey()).normalize();
@@ -166,7 +248,7 @@ public class SandboxService {
             Files.createDirectories(dir.resolve("__admin"));
             Files.write(dir.resolve("__admin/admin.js"), helper.content());
             Path cfg = dir.resolve("__sandbox-config.json");
-            Files.writeString(cfg, config(req), StandardCharsets.UTF_8);
+            Files.writeString(cfg, config(effectiveReq), StandardCharsets.UTF_8);
 
             List<String> cmd = new ArrayList<>(List.of(k6bin.toString(), "run", "--quiet", "--no-color", "--address=", "--config", cfg.toString()));
             flags.forEach(f -> cmd.add(f.getArg()));
@@ -187,28 +269,29 @@ public class SandboxService {
             pb.environment().put("K6_NO_USAGE_REPORT", "true");
             pb.environment().put("K6_NO_VERSION_CHECK", "true");
             pb.environment().put("K6_AUTO_EXTENSION_RESOLUTION", "false");
-            if (req.env() != null) {
-                req.env().forEach((k, v) -> {
-                    if (k != null && k.matches("[A-Za-z_][A-Za-z0-9_]*") && v != null) {
-                        pb.environment().put(k, v);
-                    }
-                });
-            }
-            s = new Session(dir);
+            resolvedEnv.forEach((k, v) -> {
+                if (k != null && k.matches("[A-Za-z_][A-Za-z0-9_]*") && v != null) {
+                    pb.environment().put(k, v);
+                }
+            });
+            s = new Session(dir, masker);
             id = UUID.randomUUID().toString().substring(0, 12);
             sessions.put(id, s);
             Path finalDir = dir;
             add(s, "INFO", "$ k6 run " + String.join(" ", cmd.subList(2, cmd.size()).stream()
                     .map(a -> a.startsWith(finalDir.toString()) ? a.substring(finalDir.toString().length() + 1) : a).toList()));
+            for (String note : preflightNotes) {
+                add(s, "INFO", note);
+            }
             s.process = pb.start();
             s.process.getOutputStream().close();
-            int limit = Math.max(10, Math.min(req.maxDurationSec() == null ? 300 : req.maxDurationSec(), 3600));
+            int limit = Math.max(5, Math.min(req.maxDurationSec() == null ? 300 : req.maxDurationSec(), 3600));
             Session fs = s;
             Thread t = new Thread(() -> pump(fs, limit), "sandbox-" + id);
             t.setDaemon(true);
             handoffToPump = true;
             t.start();
-            return id;
+            return new StartResult(id, entry, effectiveExec);
         } catch (IOException | RuntimeException e) {
             if (id != null) {
                 sessions.remove(id);
@@ -227,13 +310,49 @@ public class SandboxService {
         }
     }
 
+    private Map<String, String> resolveEnvSecrets(Map<String, String> rawEnv, SecretMasker masker) {
+        Map<String, String> out = new LinkedHashMap<>();
+        if (rawEnv == null || rawEnv.isEmpty()) {
+            return out;
+        }
+        Set<String> referenced = SecretService.referencedNames(rawEnv);
+        Map<String, String> secretValues = Map.of();
+        if (!referenced.isEmpty()) {
+            if (secrets == null) {
+                throw new IllegalStateException("Сервис секретов недоступен для раскрытия ${secret:...}");
+            }
+            secrets.requireExist(referenced);
+            secretValues = secrets.resolve(referenced);
+            masker.addAll(secretValues.values());
+        }
+        Map<String, String> resolvedSecrets = secretValues;
+        rawEnv.forEach((k, v) -> {
+            if (k == null) {
+                return;
+            }
+            if (v == null || resolvedSecrets.isEmpty()) {
+                out.put(k, v);
+                return;
+            }
+            Matcher m = SecretService.REF.matcher(v);
+            StringBuilder sb = new StringBuilder();
+            while (m.find()) {
+                String val = resolvedSecrets.getOrDefault(m.group(1), "");
+                m.appendReplacement(sb, Matcher.quoteReplacement(val));
+            }
+            m.appendTail(sb);
+            out.put(k, sb.toString());
+        });
+        return out;
+    }
+
     /** Конфиг для k6: один сценарий, выполняющий выбранную функцию (или default), по умолчанию 1 VU и 1 итерация. */
     static String config(RunRequest req) {
         ObjectNode sc = MAPPER.createObjectNode();
         sc.put("executor", "per-vu-iterations");
         sc.put("vus", clamp(req.vus(), 1, 50, 1));
         sc.put("iterations", clamp(req.iterations(), 1, 1000, 1));
-        sc.put("maxDuration", clamp(req.maxDurationSec(), 10, 3600, 300) + "s");
+        sc.put("maxDuration", clamp(req.maxDurationSec(), 5, 3600, 300) + "s");
         // «default» - основная функция: поле exec для неё не задаётся
         if (req.exec() != null && !req.exec().isBlank() && !"default".equals(req.exec().trim())) {
             if (!req.exec().trim().matches("[A-Za-z_$][A-Za-z0-9_$]*")) {
@@ -267,9 +386,21 @@ public class SandboxService {
             if (e instanceof InterruptedException) {
                 Thread.currentThread().interrupt();
             }
-            s.note = "Ошибка чтения вывода: " + e.getMessage();
+            if (s.note == null) {
+                s.note = "Ошибка чтения вывода: " + e.getMessage();
+            }
         } finally {
             timeoutTask.cancel(false);
+            if (s.exitCode == null && s.process != null) {
+                try {
+                    if (s.process.waitFor(2, TimeUnit.SECONDS)) {
+                        s.exitCode = s.process.exitValue();
+                    }
+                } catch (InterruptedException ie) {
+                    Thread.currentThread().interrupt();
+                } catch (IllegalThreadStateException ignored) {
+                }
+            }
             s.finished = System.currentTimeMillis();
             s.done = true;
             activeSlots.release();
@@ -277,7 +408,8 @@ public class SandboxService {
     }
 
     private static void add(Session s, String level, String text) {
-        String t = text.length() > MAX_LINE_CHARS ? text.substring(0, MAX_LINE_CHARS) + "…" : text;
+        String masked = s.masker.mask(text == null ? "" : text);
+        String t = masked.length() > MAX_LINE_CHARS ? masked.substring(0, MAX_LINE_CHARS) + "…" : masked;
         synchronized (s.lines) {
             if (s.lines.size() < MAX_LINES) {
                 s.lines.add(new Line(System.currentTimeMillis(), level, t));
@@ -317,7 +449,7 @@ public class SandboxService {
             part = new ArrayList<>(s.lines.subList(start, s.lines.size()));
             next = s.lines.size();
         }
-        return new Chunk(part, next, s.done, s.exitCode, s.note);
+        return new Chunk(part, next, s.done, s.exitCode, s.masker.mask(s.note));
     }
 
     public void stop(String id) {
@@ -331,6 +463,27 @@ public class SandboxService {
                     killTree(s.process, true);
                 }
             }, 5, TimeUnit.SECONDS);
+        }
+    }
+
+    /** Принудительная остановка по таймауту ожидания MCP с дожиданием завершения pump-потока и освобождения слота. */
+    public void stopByWaitTimeout(String id, int waitSec, long awaitDoneMs) {
+        Session s = sessions.get(id);
+        if (s == null) {
+            return;
+        }
+        if (s.process != null && s.process.isAlive()) {
+            s.note = "Остановлено по таймауту ожидания MCP (" + waitSec + " с)";
+            killTree(s.process, true);
+        }
+        long deadline = System.currentTimeMillis() + Math.max(200L, awaitDoneMs);
+        while (!s.done && System.currentTimeMillis() < deadline) {
+            try {
+                Thread.sleep(100L);
+            } catch (InterruptedException e) {
+                Thread.currentThread().interrupt();
+                break;
+            }
         }
     }
 

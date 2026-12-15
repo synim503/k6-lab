@@ -56,4 +56,23 @@ class ScriptOptionsStripperTest {
         assertThat(r.removed()).containsExactly("stages", "iterations");
         assertThat(r.source()).doesNotContain("stages").contains("export default function () {}");
     }
+
+    @Test
+    void sandboxBlockingKeysStripStagesAndScenariosWhileKeepingThresholdsAndTlsAuth() {
+        String src = """
+                export const options = {
+                  stages: [{ duration: '10m', target: 200 }],
+                  thresholds: { checks: ['rate==1.0'] },
+                  tlsAuth: [{ domains: ['api.internal'], cert: 'CERT', key: 'KEY' }],
+                };
+                export function myOp() {}
+                """;
+        var r = ScriptOptionsStripper.strip(src, ScriptOptionsStripper.SANDBOX_BLOCKING_KEYS);
+        assertThat(r.removed()).containsExactly("stages");
+        assertThat(r.source())
+                .doesNotContain("stages")
+                .contains("thresholds")
+                .contains("tlsAuth")
+                .contains("export function myOp()");
+    }
 }

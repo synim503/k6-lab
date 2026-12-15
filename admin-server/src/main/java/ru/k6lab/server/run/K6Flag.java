@@ -1,7 +1,11 @@
 package ru.k6lab.server.run;
 
 import java.util.ArrayList;
+import java.util.Arrays;
 import java.util.List;
+import java.util.Locale;
+import java.util.Optional;
+import java.util.stream.Collectors;
 
 /**
  * Флаги командной строки {@code k6 run}, которые можно включить для конкретного запуска (отладка, упрощение, отключение
@@ -76,7 +80,40 @@ public enum K6Flag {
         return changesLoad;
     }
 
-    /** Идентификаторы из формы -> список флагов; неизвестное значение - ошибка, «full» побеждает обычный http-debug. */
+    /**
+     * Распознаёт флаг k6 по имени enum (без учёта регистра), CLI-аргументу (--insecure-skip-tls-verify, --http-debug=full)
+     * либо общепринятому алиасу (INSECURE_SKIP_TLS_VERIFY, NO_CONNECTION_REUSE и т.д.).
+     */
+    public static Optional<K6Flag> resolve(String raw) {
+        if (raw == null || raw.isBlank()) {
+            return Optional.empty();
+        }
+        String t = raw.strip();
+        for (K6Flag f : values()) {
+            if (f.name().equalsIgnoreCase(t) || f.arg.equalsIgnoreCase(t)) {
+                return Optional.of(f);
+            }
+        }
+        String norm = t.toUpperCase(Locale.ROOT);
+        while (norm.startsWith("-")) {
+            norm = norm.substring(1);
+        }
+        norm = norm.replace('-', '_').replace('=', '_');
+        for (K6Flag f : values()) {
+            if (f.name().equals(norm)) {
+                return Optional.of(f);
+            }
+        }
+        return switch (norm) {
+            case "INSECURE_SKIP_TLS_VERIFY", "SKIP_TLS_VERIFY", "INSECURE" -> Optional.of(INSECURE_TLS);
+            case "NO_CONNECTION_REUSE" -> Optional.of(NO_CONN_REUSE);
+            case "NO_VU_CONNECTION_REUSE" -> Optional.of(NO_VU_CONN_REUSE);
+            case "DISCARD_RESPONSE_BODIES" -> Optional.of(DISCARD_BODIES);
+            default -> Optional.empty();
+        };
+    }
+
+    /** Идентификаторы из формы/MCP -> список флагов; неизвестное значение - ошибка, «full» побеждает обычный http-debug. */
     public static List<K6Flag> parse(List<String> ids) {
         List<K6Flag> out = new ArrayList<>();
         if (ids == null) {
@@ -86,13 +123,11 @@ public enum K6Flag {
             if (id == null || id.isBlank()) {
                 continue;
             }
-            try {
-                K6Flag f = valueOf(id.trim());
-                if (!out.contains(f)) {
-                    out.add(f);
-                }
-            } catch (IllegalArgumentException e) {
-                throw new IllegalArgumentException("Неизвестный флаг k6: " + id);
+            K6Flag f = resolve(id).orElseThrow(() -> new IllegalArgumentException(
+                    "Неизвестный флаг k6: " + id + " (допустимые: "
+                            + Arrays.stream(values()).map(Enum::name).collect(Collectors.joining(", ")) + ")"));
+            if (!out.contains(f)) {
+                out.add(f);
             }
         }
         if (out.contains(HTTP_DEBUG_FULL)) {
@@ -107,15 +142,11 @@ public enum K6Flag {
         if (ids == null) {
             return out;
         }
-        List<String> names = ids.stream().map(String::valueOf).toList();
-        for (K6Flag f : parse(names.stream().filter(n -> {
-            try {
-                valueOf(n);
-                return true;
-            } catch (IllegalArgumentException e) {
-                return false;
-            }
-        }).toList())) {
+        List<String> valid = ids.stream()
+                .map(String::valueOf)
+                .filter(n -> resolve(n).isPresent())
+                .toList();
+        for (K6Flag f : parse(valid)) {
             out.add(f.arg);
         }
         return out;

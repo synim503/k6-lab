@@ -73,7 +73,7 @@ public class McpController {
 
     // ==================== Streamable HTTP Transport (/mcp) ====================
 
-    @PostMapping(consumes = MediaType.ALL_VALUE, produces = MediaType.APPLICATION_JSON_VALUE)
+    @PostMapping(consumes = MediaType.ALL_VALUE)
     public ResponseEntity<Object> handleStreamablePost(
             @RequestBody(required = false) String rawBody,
             @RequestHeader(value = HEADER_MCP_SESSION, required = false) String sessionId,

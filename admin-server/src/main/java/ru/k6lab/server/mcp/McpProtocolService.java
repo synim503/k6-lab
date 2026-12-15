@@ -54,7 +54,7 @@ public class McpProtocolService {
         this.toolService = toolService;
         this.prettyMapper = springMapper.copy().disable(SerializationFeature.WRITE_DATES_AS_TIMESTAMPS);
         BuildProperties bp = buildProps.getIfAvailable();
-        this.serverVersion = bp != null && bp.getVersion() != null ? bp.getVersion() : "0.1.91";
+        this.serverVersion = bp != null && bp.getVersion() != null ? bp.getVersion() : "0.1.92";
     }
 
     public String serverVersion() {
@@ -271,6 +271,7 @@ public class McpProtocolService {
 
         Map<String, Object> out = new LinkedHashMap<>();
         out.put("ok", true);
+        out.put("isError", false);
         out.put("tool", toolName);
         out.put("elapsedMs", elapsedMs);
         out.put("text", formatted);
