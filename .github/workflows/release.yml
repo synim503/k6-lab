@@ -54,6 +54,13 @@ jobs:
       - uses: actions/setup-go@v5
         with:
           go-version: '1.22'
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '22'
+          cache: 'npm'
+          cache-dependency-path: 'frontend/package-lock.json'
+      - name: Установка зависимостей фронтенда
+        run: cd frontend && npm ci
       - name: Права на скрипты
         run: chmod +x mvnw build.sh scripts/*.sh scripts/portable/*.sh
       - name: Сборка (jar, Go-агенты, k6, JRE, архивы)
