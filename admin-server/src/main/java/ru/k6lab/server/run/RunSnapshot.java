@@ -29,6 +29,16 @@ public record RunSnapshot(ScriptInfo script, Map<String, String> env, List<OpInf
     public static final RunSnapshot EMPTY = new RunSnapshot(
             null, Map.of(), List.of(), List.of(), 0, 0, List.of(), Map.of(), Map.of(), false, List.of(), null, List.of(), null);
 
+    /** Snapshot живого прогона: одна стартовая ступень на весь тест (дальше ступени добавляются при смене уровня), без прогрева. */
+    public RunSnapshot withLive(List<StepInfo> liveSteps, List<String> liveWarnings) {
+        List<OpInfo> ops = operations.stream()
+                .map(o -> new OpInfo(o.name(), o.execFn(), o.ratePerSec(), o.expectedDurationSec(), o.slaPercentile(), o.slaThresholdMs(),
+                        o.maxErrorPct(), o.failureSource(), o.enabled(), 0))
+                .toList();
+        return new RunSnapshot(script, env, ops, liveSteps, gracefulStopSec, gracefulRampDownSec, dataFiles, stopCriteria,
+                successCriteria, usesHelper, generators, segmentSequence, liveWarnings, null);
+    }
+
     @JsonIgnoreProperties(ignoreUnknown = true)
     public record ScriptInfo(Long id, String name, Long versionId, int versionNumber, String sha256, String entrypoint,
                              String source, String commit, String branch) {

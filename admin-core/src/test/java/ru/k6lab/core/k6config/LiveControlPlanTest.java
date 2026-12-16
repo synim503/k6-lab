@@ -1,0 +1,70 @@
+package ru.k6lab.core.k6config;
+
+import com.fasterxml.jackson.databind.JsonNode;
+import org.junit.jupiter.api.Test;
+
+import java.util.List;
+
+import static org.assertj.core.api.Assertions.assertThat;
+import static org.assertj.core.api.Assertions.assertThatThrownBy;
+
+class LiveControlPlanTest {
+
+    @Test
+    void lowRateProfileGetsFineGrainedVuSteps() {
+        // PVV: 18 операций по 0.1 оп/с = 1.8 оп/с на весь кластер
+        List<LiveControlPlan.Op> ops = new java.util.ArrayList<>();
+        for (int i = 0; i < 18; i++) {
+            ops.add(new LiveControlPlan.Op("op" + i, "op" + i, 0.1, 0.3));
+        }
+        LiveControlPlan p = LiveControlPlan.of(ops, 200, 600, 2);
+        assertThat(p.totalRatePerSec()).isEqualTo(1.8, org.assertj.core.data.Offset.offset(1e-9));
+        // не меньше 20 VU на 100%: шаг регулировки не грубее 5%
+        assertThat(p.vusAt100()).isGreaterThanOrEqualTo(20.0 - 1e-6);
+        assertThat(p.pacingMs()).isEqualTo(11_112);
+        assertThat(p.maxVus()).isEqualTo(41);
+        assertThat(p.vusFor(100)).isEqualTo(20);
+        assertThat(p.vusFor(50)).isEqualTo(10);
+        assertThat(p.vusFor(500)).isEqualTo(40); // упирается в потолок
+        assertThat(p.levelFor(p.vusFor(73))).isEqualTo(75.0);
+    }
+
+    @Test
+    void highRateProfileUsesPacingFromResponseTime() {
+        LiveControlPlan p = LiveControlPlan.of(List.of(
+                new LiveControlPlan.Op("search", "search", 300, 0.5),
+                new LiveControlPlan.Op("get", "get", 200, 0.2)), 150, 300, 4);
+        assertThat(p.pacingMs()).isEqualTo(1_500); // 3 x 0.5 с
+        assertThat(p.vusAt100()).isEqualTo(750.0, org.assertj.core.data.Offset.offset(1e-9));
+        assertThat(p.maxVus()).isEqualTo(1125);
+
+        JsonNode cfg = p.config(80);
+        JsonNode sc = cfg.path("scenarios").path(LiveControlPlan.SCENARIO);
+        assertThat(sc.path("executor").asText()).isEqualTo("externally-controlled");
+        assertThat(sc.path("vus").asInt()).isEqualTo(600);
+        assertThat(sc.path("maxVUs").asInt()).isEqualTo(1125);
+        assertThat(sc.path("duration").asText()).isEqualTo("300s");
+        assertThat(sc.path("exec").asText()).isEqualTo(LiveControlPlan.EXEC_FN);
+        assertThat(sc.path("env").path("PACING_MS").asText()).isEqualTo("0");
+        assertThat(sc.path("env").path("K6LAB_LIVE_PLAN").asText()).contains("\"name\":\"search\"").contains("\"w\":300.0");
+    }
+
+    @Test
+    void validatesInput() {
+        assertThatThrownBy(() -> LiveControlPlan.of(List.of(new LiveControlPlan.Op("a", "a", 0, 0.3)), 200, 60, 1))
+                .hasMessageContaining("хотя бы одна операция");
+        assertThatThrownBy(() -> LiveControlPlan.of(List.of(new LiveControlPlan.Op("a", "a", 1, 0.3)), 50, 60, 1))
+                .hasMessageContaining("Потолок");
+    }
+
+    @Test
+    void wrapperReexportsUserScriptAndDispatchesOperations() {
+        String src = LiveControlPlan.entrypointSource("main.js");
+        assertThat(src)
+                .contains("import * as __m from '../main.js';")
+                .contains("export * from '../main.js';")
+                .contains("export function k6labLive(data)")
+                .contains("exec.vu.metrics.tags.scenario = op.name;");
+        assertThat(LiveControlPlan.entrypointSource("tests/pvv.js")).contains("from '../tests/pvv.js'");
+    }
+}

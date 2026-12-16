@@ -58,17 +58,66 @@ public class RunService {
         }
     }
 
+    /** Живое управление интенсивностью: стартовый уровень и потолок регулировки, % от плана. */
+    public record LiveControl(double startPct, double maxPct) {
+    }
+
     public record CreateRequest(Long scriptId, List<GeneratorSel> generators, Run.FailurePolicy failurePolicy,
-                                Integer prepareTimeoutSec, List<K6Flag> flags, Overrides overrides) {
+                                Integer prepareTimeoutSec, List<K6Flag> flags, Overrides overrides, LiveControl live) {
+
+        public CreateRequest(Long scriptId, List<GeneratorSel> generators, Run.FailurePolicy failurePolicy,
+                             Integer prepareTimeoutSec, List<K6Flag> flags, Overrides overrides) {
+            this(scriptId, generators, failurePolicy, prepareTimeoutSec, flags, overrides, null);
+        }
 
         public CreateRequest(Long scriptId, List<GeneratorSel> generators, Run.FailurePolicy failurePolicy, Integer prepareTimeoutSec,
                              List<K6Flag> flags) {
-            this(scriptId, generators, failurePolicy, prepareTimeoutSec, flags, null);
+            this(scriptId, generators, failurePolicy, prepareTimeoutSec, flags, null, null);
         }
 
         public CreateRequest(Long scriptId, List<GeneratorSel> generators, Run.FailurePolicy failurePolicy, Integer prepareTimeoutSec) {
-            this(scriptId, generators, failurePolicy, prepareTimeoutSec, List.of(), null);
+            this(scriptId, generators, failurePolicy, prepareTimeoutSec, List.of(), null, null);
         }
+    }
+
+    /** Ключ параметров живого управления в run.request. */
+    public static final String LIVE_KEY = "liveControl";
+
+    /** План живого управления запуска (null - обычный запуск). */
+    @SuppressWarnings("unchecked")
+    public static ru.k6lab.core.k6config.LiveControlPlan livePlan(Run run) {
+        if (run == null || run.getRequest() == null || !(run.getRequest().get(LIVE_KEY) instanceof Map<?, ?> m)) {
+            return null;
+        }
+        List<ru.k6lab.core.k6config.LiveControlPlan.Op> ops = new ArrayList<>();
+        if (m.get("ops") instanceof List<?> l) {
+            for (Object o : l) {
+                if (o instanceof Map<?, ?> om) {
+                    ops.add(new ru.k6lab.core.k6config.LiveControlPlan.Op(String.valueOf(om.get("name")), String.valueOf(om.get("execFn")),
+                            num(om.get("ratePerSec")), num(om.get("expectedDurationSec"))));
+                }
+            }
+        }
+        int gens = run.getRequest().get("generators") instanceof List<?> g ? Math.max(1, g.size()) : 1;
+        return ru.k6lab.core.k6config.LiveControlPlan.of(ops, num(m.get("maxPct")), (int) num(m.get("durationSec")), gens);
+    }
+
+    private static double num(Object v) {
+        return v instanceof Number n ? n.doubleValue() : v == null ? 0 : Double.parseDouble(String.valueOf(v));
+    }
+
+    /** Процент без лишних нулей: 100, 72.5. */
+    public static String fmtPct(double v) {
+        return java.math.BigDecimal.valueOf(Math.round(v * 10) / 10.0).stripTrailingZeros().toPlainString();
+    }
+
+    /** Заменяет ступени запуска (живое управление: смена уровня закрывает текущую ступень и открывает новую). */
+    public void replaceSteps(Long runId, List<RunStep> steps) {
+        tx.executeWithoutResult(st -> {
+            runSteps.deleteByRunId(runId);
+            runSteps.flush();
+            runSteps.saveAll(steps);
+        });
     }
 
     /** Проверяет наличие указанного executor в scenarios конфига k6 (без хрупкого toString().contains). */
@@ -193,7 +242,7 @@ public class RunService {
         if (!plan.ok()) {
             throw new IllegalArgumentException("Скрипт нельзя запустить: " + String.join("; ", plan.errors()));
         }
-        if (count > 1 && hasExecutor(plan.config(), "externally-controlled")) {
+        if (count > 1 && hasExecutor(plan.config(), "externally-controlled") && req.live() == null) {
             throw new IllegalArgumentException("Executor externally-controlled не поддерживает деление на execution segments: "
                     + "запускайте такую нагрузку на одном генераторе");
         }
@@ -231,9 +280,60 @@ public class RunService {
         if (effectiveConfig != null && effectiveConfig.path("scenarios").isEmpty()) {
             throw new IllegalArgumentException("Все операции имеют нулевую интенсивность — нагрузки не будет");
         }
+        ru.k6lab.core.k6config.LiveControlPlan live = null;
+        if (req.live() != null) {
+            // живой режим: интенсивность меняется числом VU одного управляемого сценария (k6 не меняет rate сценариев на лету)
+            double f = 1.0;
+            List<ru.k6lab.core.k6config.LiveControlPlan.Op> liveOps = new ArrayList<>();
+            for (LoadOperation o : plan.operations()) {
+                if (!o.isEnabled()) {
+                    continue;
+                }
+                double pf = ov == null || ov.intensityPct() == null || ov.intensityPct().get(o.getName()) == null
+                        ? f : ov.intensityPct().get(o.getName()) / 100.0;
+                double rate = o.getRatePerSec() * pf;
+                if (rate > 0) {
+                    liveOps.add(new ru.k6lab.core.k6config.LiveControlPlan.Op(o.getName(), o.getExecFn(), rate, o.getExpectedDurationSec()));
+                }
+            }
+            int durationSec = (int) Math.max(60, ru.k6lab.core.k6config.ConfigDuration.of(effectiveConfig).totalSec());
+            live = ru.k6lab.core.k6config.LiveControlPlan.of(liveOps, req.live().maxPct(), durationSec, count);
+            double startPct = req.live().startPct();
+            if (!Double.isFinite(startPct) || startPct < 1 || startPct > live.maxPct()) {
+                throw new IllegalArgumentException("Стартовый уровень живого прогона: от 1 до " + (int) live.maxPct() + " %");
+            }
+            effectiveConfig = live.config(startPct);
+            Map<String, Object> lc = new LinkedHashMap<>();
+            lc.put("startPct", startPct);
+            lc.put("maxPct", live.maxPct());
+            lc.put("durationSec", durationSec);
+            lc.put("pacingMs", live.pacingMs());
+            lc.put("vusAt100", live.vusAt100());
+            lc.put("maxVus", live.maxVus());
+            lc.put("totalRatePerSec", live.totalRatePerSec());
+            lc.put("ops", live.ops().stream().map(o -> {
+                Map<String, Object> om = new LinkedHashMap<>();
+                om.put("name", o.name());
+                om.put("execFn", o.execFn());
+                om.put("ratePerSec", o.ratePerSec());
+                om.put("expectedDurationSec", o.expectedDurationSec());
+                return om;
+            }).toList());
+            request.put(LIVE_KEY, lc);
+            run.setRequest(request);
+        }
         run.setK6Config(effectiveConfig);
         run.setScriptVersionId(plan.version().getId());
-        run.setSnapshot(MAPPER.convertValue(buildSnapshot(plan, ov, built), new com.fasterxml.jackson.core.type.TypeReference<Map<String, Object>>() {
+        RunSnapshot snapshot = buildSnapshot(plan, ov, built);
+        if (live != null) {
+            double startLevel = live.levelFor(live.vusFor(req.live().startPct()));
+            List<String> warn = new ArrayList<>(snapshot.warnings() == null ? List.of() : snapshot.warnings());
+            warn.add(0, String.format(java.util.Locale.ROOT,
+                    "Живое управление интенсивностью: старт %s%%, потолок %s%%, итерация каждые %d мс на VU, 100%% = %.1f VU",
+                    fmtPct(startLevel), fmtPct(live.maxPct()), live.pacingMs(), live.vusAt100()));
+            snapshot = snapshot.withLive(List.of(new RunSnapshot.StepInfo(1, fmtPct(startLevel) + "%", startLevel, 0, live.durationSec())), warn);
+        }
+        run.setSnapshot(MAPPER.convertValue(snapshot, new com.fasterxml.jackson.core.type.TypeReference<Map<String, Object>>() {
         }));
         var auth = SecurityContextHolder.getContext().getAuthentication();
         run.setCreatedBy(auth == null ? "system" : auth.getName());

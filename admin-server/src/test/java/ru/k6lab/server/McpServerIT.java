@@ -192,7 +192,7 @@ class McpServerIT extends AbstractIT {
                 .doesNotContain("k6lab_save_script", "k6lab_start_run", "k6lab_list_audit_logs", "k6lab_check_prometheus_sources");
         assertThat(userTools).contains("k6lab_overview", "k6lab_save_script", "k6lab_save_load_profile", "k6lab_start_run", "k6lab_run_sandbox")
                 .doesNotContain("k6lab_list_audit_logs", "k6lab_check_prometheus_sources");
-        assertThat(adminTools).hasSize(27)
+        assertThat(adminTools).hasSize(28)
                 .contains("k6lab_list_audit_logs", "k6lab_check_prometheus_sources");
 
         // Прямой вызов пишущего инструмента с VIEWER-токеном отклоняется на уровне tools/call

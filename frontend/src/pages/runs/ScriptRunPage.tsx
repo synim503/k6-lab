@@ -44,6 +44,9 @@ export function ScriptRunPage() {
   const [selectedFlags, setSelectedFlags] = useState<string[]>([]);
   const [submitting, setSubmitting] = useState(false);
   const [batchOpen, setBatchOpen] = useState(false);
+  const [liveControl, setLiveControl] = useState(false);
+  const [liveStartPct, setLiveStartPct] = useState<number>(100);
+  const [liveMaxPct, setLiveMaxPct] = useState<number>(200);
 
   // Schedule fields
   const [timePreset, setTimePreset] = useState<TimePreset>('auto');
@@ -190,6 +193,9 @@ export function ScriptRunPage() {
           generatorIds: nowHosts,
           httpDebug,
           flags: selectedFlags,
+          liveControl,
+          liveStartPct: liveControl ? Math.min(liveMaxPct, liveStartPct) : null,
+          liveMaxPct: liveControl ? liveMaxPct : null,
         },
       });
       toast.success(`Запуск #${res.runId} стартовал`);
@@ -511,6 +517,67 @@ export function ScriptRunPage() {
                           </div>
                         </div>
                       </details>
+
+                      {/* Живое управление интенсивностью */}
+                      <div
+                        className={`rounded-xl border p-3 space-y-2.5 transition-colors ${
+                          liveControl
+                            ? 'border-indigo-300 bg-indigo-50/60 dark:border-indigo-500/45 dark:bg-indigo-950/25'
+                            : 'border-slate-200 dark:border-[#2a3650]'
+                        }`}
+                      >
+                        <Switch
+                          checked={liveControl}
+                          onChange={setLiveControl}
+                          label={
+                            <span className="inline-flex items-center gap-1.5 text-xs font-semibold text-slate-800 dark:text-slate-100">
+                              <Sliders className="h-3.5 w-3.5 text-indigo-600 dark:text-indigo-400" />
+                              Живое управление интенсивностью
+                            </span>
+                          }
+                        />
+                        <div className="text-[11px] text-slate-500 dark:text-slate-400 leading-relaxed">
+                          Во время теста можно двигать уровень нагрузки в % от плана (все операции пропорционально). Каждая смена
+                          уровня — новая ступень отчёта со своими итогами, SLA и автостопом. Операции выполняются одним управляемым
+                          сценарием k6 с равномерным темпом; собственные ступени и исполнители профиля в этом режиме не используются.
+                        </div>
+                        {liveControl && (
+                          <div className="flex flex-wrap items-end gap-3">
+                            <div>
+                              <label className="block text-[11px] font-semibold text-slate-700 dark:text-slate-200 mb-1">
+                                Стартовый уровень, %
+                              </label>
+                              <Input
+                                type="number"
+                                min={1}
+                                max={liveMaxPct}
+                                value={liveStartPct}
+                                onChange={(e) => setLiveStartPct(Math.max(1, Number(e.target.value) || 1))}
+                                className="h-8 w-28 text-xs font-mono"
+                              />
+                            </div>
+                            <div>
+                              <label className="block text-[11px] font-semibold text-slate-700 dark:text-slate-200 mb-1">
+                                Потолок регулировки, %
+                              </label>
+                              <Select
+                                value={String(liveMaxPct)}
+                                onChange={(e) => setLiveMaxPct(Number(e.target.value))}
+                                className="h-8 w-28 text-xs"
+                              >
+                                {[100, 150, 200, 300, 500, 1000].map((v) => (
+                                  <option key={v} value={v}>
+                                    {v}%
+                                  </option>
+                                ))}
+                              </Select>
+                            </div>
+                            <div className="text-[11px] text-slate-500 dark:text-slate-400 max-w-sm">
+                              Под потолок k6 заранее создаёт VU на генераторах: не ставьте больше, чем реально понадобится.
+                            </div>
+                          </div>
+                        )}
+                      </div>
                     </>
                   )}
 

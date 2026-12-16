@@ -1,0 +1,239 @@
+package ru.k6lab.core.k6config;
+
+import com.fasterxml.jackson.databind.ObjectMapper;
+import com.fasterxml.jackson.databind.node.ArrayNode;
+import com.fasterxml.jackson.databind.node.ObjectNode;
+
+import java.util.ArrayList;
+import java.util.List;
+import java.util.Locale;
+
+/**
+ * «Живое» управление интенсивностью во время прогона.
+ * <p>
+ * k6 не умеет менять rate/stages сценариев после старта; единственный рычаг на лету - число VU исполнителя
+ * {@code externally-controlled} через REST API k6. Поэтому в живом режиме все операции выполняет один управляемый сценарий
+ * {@value #SCENARIO}: каждый VU делает одну итерацию за период {@code pacingMs}, выбирая операцию взвешенно по её плановой
+ * интенсивности (smooth weighted round-robin), и помечает метрики тегом {@code scenario=<операция>}. Тогда
+ * <pre>интенсивность = активные VU / pacing</pre>
+ * и уровень нагрузки в процентах задаётся числом VU. При нарезке на генераторы k6 сам делит общее число VU по сегментам.
+ */
+public final class LiveControlPlan {
+
+    public static final String SCENARIO = "k6lab_live";
+    public static final String EXEC_FN = "k6labLive";
+    /** Обёртка-entrypoint, которую админка кладёт в архив запуска рядом с admin.js. */
+    public static final String ENTRYPOINT = "__admin/k6lab-live.js";
+
+    /** Минимум VU на 100% - чтобы шаг регулировки уровня был не грубее ~5%. */
+    static final int MIN_VUS_AT_100 = 20;
+    static final long MIN_PACING_MS = 1_000;
+    static final long MAX_PACING_MS = 120_000;
+    public static final double MIN_MAX_PCT = 100;
+    public static final double MAX_MAX_PCT = 1000;
+
+    private static final ObjectMapper MAPPER = new ObjectMapper();
+
+    /** Операция живого прогона: плановая интенсивность (оп/с на 100%, весь кластер) и ожидаемая длительность. */
+    public record Op(String name, String execFn, double ratePerSec, double expectedDurationSec) {
+    }
+
+    private final List<Op> ops;
+    private final double totalRatePerSec;
+    private final long pacingMs;
+    private final double vusAt100;
+    private final double maxPct;
+    private final int maxVus;
+    private final int durationSec;
+
+    private LiveControlPlan(List<Op> ops, double totalRatePerSec, long pacingMs, double vusAt100, double maxPct, int maxVus,
+                            int durationSec) {
+        this.ops = ops;
+        this.totalRatePerSec = totalRatePerSec;
+        this.pacingMs = pacingMs;
+        this.vusAt100 = vusAt100;
+        this.maxPct = maxPct;
+        this.maxVus = maxVus;
+        this.durationSec = durationSec;
+    }
+
+    /**
+     * @param ops            операции с ненулевой плановой интенсивностью
+     * @param maxPct         потолок регулировки, % от плана (под него заранее создаются VU)
+     * @param durationSec    длительность прогона
+     * @param generatorCount число генераторов (минимум по VU на генератор)
+     */
+    public static LiveControlPlan of(List<Op> ops, double maxPct, int durationSec, int generatorCount) {
+        List<Op> active = new ArrayList<>();
+        if (ops != null) {
+            for (Op o : ops) {
+                if (o != null && o.ratePerSec() > 0 && o.name() != null && o.execFn() != null) {
+                    active.add(o);
+                }
+            }
+        }
+        if (active.isEmpty()) {
+            throw new IllegalArgumentException("Для живого управления нужна хотя бы одна операция с интенсивностью больше 0");
+        }
+        if (!Double.isFinite(maxPct) || maxPct < MIN_MAX_PCT || maxPct > MAX_MAX_PCT) {
+            throw new IllegalArgumentException("Потолок живого управления: от " + (int) MIN_MAX_PCT + " до " + (int) MAX_MAX_PCT + " %");
+        }
+        if (durationSec < 10) {
+            throw new IllegalArgumentException("Длительность живого прогона должна быть не меньше 10 секунд");
+        }
+        double total = active.stream().mapToDouble(Op::ratePerSec).sum();
+        double maxDur = active.stream().mapToDouble(o -> o.expectedDurationSec() > 0 ? o.expectedDurationSec() : 0.3).max().orElse(0.3);
+        // период итерации: с запасом в 3 ожидаемые длительности (иначе ответ не уложится и интенсивность просядет)
+        // и не короче, чем нужно для MIN_VUS_AT_100 VU (иначе регулировка процентами будет слишком грубой)
+        long pacing = Math.max(MIN_PACING_MS, (long) Math.ceil(Math.max(maxDur * 3_000, MIN_VUS_AT_100 / total * 1_000) - 1e-9));
+        pacing = Math.min(MAX_PACING_MS, pacing);
+        double vus100 = total * pacing / 1000.0;
+        int gens = Math.max(1, generatorCount);
+        int maxVus = Math.max(gens, (int) Math.ceil(vus100 * maxPct / 100.0 - 1e-9));
+        return new LiveControlPlan(List.copyOf(active), total, pacing, vus100, maxPct, maxVus, durationSec);
+    }
+
+    /** Число VU (на весь кластер) для уровня в процентах, в пределах [0, maxVus]. */
+    public int vusFor(double levelPct) {
+        double pct = Math.max(0, Math.min(maxPct, levelPct));
+        return (int) Math.max(0, Math.min(maxVus, Math.round(vusAt100 * pct / 100.0)));
+    }
+
+    /** Фактический уровень, который даёт целое число VU. */
+    public double levelFor(int vus) {
+        return vusAt100 <= 0 ? 0 : Math.round(vus / vusAt100 * 1000.0) / 10.0;
+    }
+
+    /** Конфиг k6: один сценарий externally-controlled, выполняющий диспетчер операций. */
+    public ObjectNode config(double startPct) {
+        ObjectNode root = MAPPER.createObjectNode();
+        ArrayNode sysTags = root.putArray("systemTags");
+        ConfigInput.SYSTEM_TAGS.forEach(sysTags::add);
+        ArrayNode stats = root.putArray("summaryTrendStats");
+        ConfigInput.TREND_STATS.forEach(stats::add);
+        ObjectNode sc = root.putObject("scenarios").putObject(SCENARIO);
+        sc.put("executor", "externally-controlled");
+        sc.put("vus", Math.max(1, vusFor(startPct)));
+        sc.put("maxVUs", maxVus);
+        sc.put("duration", durationSec + "s");
+        sc.put("exec", EXEC_FN);
+        ObjectNode env = sc.putObject("env");
+        env.put("K6LAB_LIVE_PLAN", planJson());
+        env.put("K6LAB_LIVE_PACING_MS", String.valueOf(pacingMs));
+        // pacing делает диспетчер: собственный pacing op() из admin.js отключается
+        env.put("PACING_MS", "0");
+        root.putObject("thresholds");
+        return root;
+    }
+
+    String planJson() {
+        ArrayNode arr = MAPPER.createArrayNode();
+        for (Op o : ops) {
+            arr.addObject().put("name", o.name()).put("fn", o.execFn()).put("w", o.ratePerSec());
+        }
+        return arr.toString();
+    }
+
+    /** Код обёртки-entrypoint: реэкспорт скрипта пользователя + диспетчер операций. */
+    public static String entrypointSource(String userEntrypoint) {
+        String rel = "../" + userEntrypoint.replace('\\', '/');
+        String q = rel.replace("\\", "\\\\").replace("'", "\\'");
+        return String.join("\n",
+                "// Сгенерировано k6-lab: живое управление интенсивностью (не редактировать).",
+                "// Все операции выполняет один сценарий externally-controlled: VU делает одну итерацию за K6LAB_LIVE_PACING_MS,",
+                "// выбирая операцию взвешенно по её плановой интенсивности. Интенсивность = активные VU / pacing.",
+                "import * as __m from '" + q + "';",
+                "import exec from 'k6/execution';",
+                "import { sleep } from 'k6';",
+                "export * from '" + q + "';",
+                "",
+                "let PLAN = null, PACING = 1000, TOTAL = 0, cur = null, warmed = false;",
+                "",
+                "function fnOf(o) { return o.fn === 'default' ? __m.default : __m[o.fn]; }",
+                "",
+                "// env сценария виден только в итерациях, поэтому план читается при первом вызове",
+                "function init() {",
+                "  try { PLAN = JSON.parse(__ENV.K6LAB_LIVE_PLAN || '[]'); } catch (e) { PLAN = []; }",
+                "  PLAN = PLAN.filter((o) => o && o.w > 0 && typeof fnOf(o) === 'function');",
+                "  if (PLAN.length === 0) console.error('k6-lab: в плане живого прогона нет доступных функций операций');",
+                "  PACING = Math.max(1, Number(__ENV.K6LAB_LIVE_PACING_MS) || 1000);",
+                "  TOTAL = PLAN.reduce((s, o) => s + o.w, 0);",
+                "  cur = PLAN.map((o) => Math.random() * o.w);",
+                "}",
+                "",
+                "// smooth weighted round-robin: доли операций сохраняются при любом числе VU",
+                "function pick() {",
+                "  let best = 0;",
+                "  for (let i = 0; i < PLAN.length; i++) {",
+                "    cur[i] += PLAN[i].w;",
+                "    if (cur[i] > cur[best]) best = i;",
+                "  }",
+                "  cur[best] -= TOTAL;",
+                "  return PLAN[best];",
+                "}",
+                "",
+                "function pace(t0) {",
+                "  const left = PACING - (Date.now() - t0);",
+                "  if (left > 0) sleep(left / 1000);",
+                "}",
+                "",
+                "export function " + EXEC_FN + "(data) {",
+                "  if (PLAN === null) init();",
+                "  if (PLAN.length === 0) { sleep(1); return undefined; }",
+                "  // новый VU (старт или повышение уровня) входит со случайной задержкой - без залпа запросов;",
+                "  // эта итерация не относится ни к одной операции (тег scenario остаётся служебным)",
+                "  if (!warmed) { warmed = true; sleep((Math.random() * PACING) / 1000); return undefined; }",
+                "  const op = pick();",
+                "  exec.vu.metrics.tags.scenario = op.name;",
+                "  const fn = fnOf(op);",
+                "  const t0 = Date.now();",
+                "  let res;",
+                "  try {",
+                "    res = fn(data);",
+                "  } catch (e) {",
+                "    pace(t0);",
+                "    throw e;",
+                "  }",
+                "  if (res && typeof res.then === 'function') {",
+                "    return res.then((v) => { pace(t0); return v; }, (e) => { pace(t0); throw e; });",
+                "  }",
+                "  pace(t0);",
+                "  return res;",
+                "}",
+                "");
+    }
+
+    public List<Op> ops() {
+        return ops;
+    }
+
+    public double totalRatePerSec() {
+        return totalRatePerSec;
+    }
+
+    public long pacingMs() {
+        return pacingMs;
+    }
+
+    public double vusAt100() {
+        return vusAt100;
+    }
+
+    public double maxPct() {
+        return maxPct;
+    }
+
+    public int maxVus() {
+        return maxVus;
+    }
+
+    public int durationSec() {
+        return durationSec;
+    }
+
+    @Override
+    public String toString() {
+        return String.format(Locale.ROOT, "LiveControlPlan{total=%.3f op/s, pacing=%d ms, vus100=%.2f, maxVus=%d}",
+                totalRatePerSec, pacingMs, vusAt100, maxVus);
+    }
+}

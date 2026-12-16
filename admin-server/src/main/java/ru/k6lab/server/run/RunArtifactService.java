@@ -41,8 +41,14 @@ public class RunArtifactService {
         }
         Map<String, byte[]> files = ZipUtil.readAll(new ByteArrayInputStream(scripts.zipBytes(v)));
         files.put(AdminHelper.PATH, helper.content());
+        // обёртка живого управления интенсивностью (используется только запусками в живом режиме)
+        if (v.getEntrypoint() != null && !v.getEntrypoint().isBlank()) {
+            files.put(ru.k6lab.core.k6config.LiveControlPlan.ENTRYPOINT,
+                    ru.k6lab.core.k6config.LiveControlPlan.entrypointSource(v.getEntrypoint())
+                            .getBytes(java.nio.charset.StandardCharsets.UTF_8));
+        }
         byte[] zip = ZipUtil.write(files);
-        var stored = storage.store("run-artifacts", "v" + v.getId() + ".zip", new ByteArrayInputStream(zip));
+        var stored = storage.store("run-artifacts", "v" + v.getId() + "-l1.zip", new ByteArrayInputStream(zip));
         Artifact a = new Artifact(stored.key(), stored.sha256(), stored.size());
         if (cache.size() >= MAX_CACHE_ENTRIES) {
             cache.keySet().stream().min(Long::compare).ifPresent(cache::remove);

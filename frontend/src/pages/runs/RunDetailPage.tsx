@@ -1449,6 +1449,29 @@ export function RunDetailPage() {
     onError: (err: any) => toast.error(err.message),
   });
 
+  const liveCtl: any = detail?.run?.liveControl || null;
+  const [liveLevelInput, setLiveLevelInput] = useState<number>(100);
+  const liveHydratedRef = useRef<string | null>(null);
+  useEffect(() => {
+    if (!liveCtl || !id) return;
+    const key = `${id}:${liveCtl.levelPct}`;
+    if (liveHydratedRef.current === key) return;
+    liveHydratedRef.current = key;
+    setLiveLevelInput(Number(liveCtl.levelPct) || 0);
+  }, [id, liveCtl?.levelPct]);
+
+  const levelMut = useMutation({
+    mutationFn: (levelPct: number) =>
+      apiFetch(`/api/v1/runs/${id}/level`, { method: 'POST', body: { levelPct } }),
+    onSuccess: (res: any) => {
+      toast.success(
+        `Уровень ${res.levelPct}% (${res.vus} VU, план ${Number(res.targetRatePerSec).toFixed(2)} оп/с) — ступень ${res.stepNo}`
+      );
+      qc.invalidateQueries({ queryKey: ['run', id] });
+    },
+    onError: (err: any) => toast.error(err.message),
+  });
+
   const controlMut = useMutation({
     mutationFn: (payload: { action: 'pause' | 'resume' | 'scale'; vus?: number }) =>
       apiFetch(`/api/v1/runs/${id}/control`, {
@@ -2652,8 +2675,131 @@ export function RunDetailPage() {
           )}
         </div>
 
+        {/* Живое управление интенсивностью (запуск с liveControl) */}
+        {run.live && liveCtl && canEdit && (
+          <Card className="p-4 border-indigo-300 dark:border-indigo-500/45 bg-indigo-50/55 dark:bg-indigo-950/25 space-y-3">
+            <div className="flex flex-wrap items-center justify-between gap-3">
+              <div className="flex flex-wrap items-center gap-2.5">
+                <span className="inline-flex items-center gap-1.5 text-sm font-bold text-indigo-950 dark:text-indigo-100">
+                  <Gauge className="h-4 w-4 text-indigo-600 dark:text-indigo-400" />
+                  Живое управление интенсивностью
+                </span>
+                <Badge variant="info">сейчас {liveCtl.levelPct}%</Badge>
+                <span className="text-xs font-mono text-slate-700 dark:text-slate-300">
+                  план {Number(liveCtl.targetRatePerSec).toFixed(2)} оп/с · {liveCtl.vus} VU
+                  {(lastM?.vus ?? null) != null ? ` (активно ${lastM?.vus})` : ''} · потолок {liveCtl.maxPct}%
+                </span>
+              </div>
+              <div className="flex items-center gap-2">
+                <Button
+                  variant="outline"
+                  size="xs"
+                  loading={controlMut.isPending}
+                  onClick={() => controlMut.mutate({ action: 'pause' })}
+                >
+                  <Pause className="h-3.5 w-3.5 text-amber-600" />
+                  Пауза
+                </Button>
+                <Button
+                  variant="outline"
+                  size="xs"
+                  loading={controlMut.isPending}
+                  onClick={() => controlMut.mutate({ action: 'resume' })}
+                >
+                  <Play className="h-3.5 w-3.5 text-emerald-600 fill-emerald-600" />
+                  Продолжить
+                </Button>
+              </div>
+            </div>
+
+            <div className="flex flex-wrap items-center gap-3">
+              <input
+                type="range"
+                min={0}
+                max={Number(liveCtl.maxPct) || 200}
+                step={1}
+                value={liveLevelInput}
+                onChange={(e) => setLiveLevelInput(Number(e.target.value))}
+                className="flex-1 min-w-[220px] accent-indigo-600 cursor-pointer"
+              />
+              <div className="flex items-center gap-1.5">
+                <Input
+                  type="number"
+                  min={0}
+                  max={Number(liveCtl.maxPct) || 200}
+                  value={liveLevelInput}
+                  onChange={(e) =>
+                    setLiveLevelInput(Math.max(0, Math.min(Number(liveCtl.maxPct) || 200, Number(e.target.value) || 0)))
+                  }
+                  onKeyDown={(e) => {
+                    if (e.key === 'Enter') {
+                      e.preventDefault();
+                      levelMut.mutate(liveLevelInput);
+                    }
+                  }}
+                  className="h-8 w-20 font-mono text-xs bg-white dark:bg-[#0f1523]"
+                />
+                <span className="text-xs text-slate-600 dark:text-slate-300">%</span>
+                <Button
+                  variant="primary"
+                  size="xs"
+                  loading={levelMut.isPending}
+                  disabled={Number(liveLevelInput) === Number(liveCtl.levelPct)}
+                  onClick={() => levelMut.mutate(liveLevelInput)}
+                >
+                  Применить
+                </Button>
+              </div>
+            </div>
+
+            <div className="flex flex-wrap items-center gap-1.5">
+              {[-25, -10, -5, 5, 10, 25].map((d) => (
+                <button
+                  key={`d${d}`}
+                  type="button"
+                  disabled={levelMut.isPending}
+                  onClick={() => {
+                    const next = Math.max(0, Math.min(Number(liveCtl.maxPct) || 200, Number(liveCtl.levelPct) + d));
+                    setLiveLevelInput(next);
+                    levelMut.mutate(next);
+                  }}
+                  className="rounded-md border border-indigo-200 dark:border-indigo-500/40 bg-white dark:bg-[#192236] px-2 py-1 text-xs font-mono font-semibold text-indigo-800 dark:text-indigo-200 hover:bg-indigo-100 dark:hover:bg-indigo-500/25 cursor-pointer disabled:opacity-50"
+                >
+                  {d > 0 ? `+${d}%` : `${d}%`}
+                </button>
+              ))}
+              <span className="mx-1 h-4 w-px bg-indigo-200 dark:bg-indigo-500/30" />
+              {[50, 100, 150, 200].filter((v) => v <= (Number(liveCtl.maxPct) || 200)).map((v) => (
+                <button
+                  key={`a${v}`}
+                  type="button"
+                  disabled={levelMut.isPending}
+                  onClick={() => {
+                    setLiveLevelInput(v);
+                    levelMut.mutate(v);
+                  }}
+                  className={`rounded-md border px-2 py-1 text-xs font-mono font-semibold cursor-pointer disabled:opacity-50 ${
+                    Number(liveCtl.levelPct) === v
+                      ? 'border-indigo-600 bg-indigo-600 text-white'
+                      : 'border-indigo-200 dark:border-indigo-500/40 bg-white dark:bg-[#192236] text-indigo-800 dark:text-indigo-200 hover:bg-indigo-100 dark:hover:bg-indigo-500/25'
+                  }`}
+                >
+                  {v}%
+                </button>
+              ))}
+            </div>
+
+            <div className="text-[11px] text-slate-500 dark:text-slate-400 leading-relaxed">
+              Шаг регулировки ≈ {liveCtl.stepPct}% (100% = {Number(liveCtl.vusAt100).toFixed(1)} VU, итерация каждые{' '}
+              {(Number(liveCtl.pacingMs) / 1000).toFixed(1)} с на VU). Каждая смена уровня закрывает текущую ступень и открывает
+              новую: итоги, SLA и автостоп считаются по каждой полке отдельно; первые ~{Math.max(5, Math.min(60, Math.ceil(Number(liveCtl.pacingMs) / 1000)))} с
+              новой ступени — разгон.
+            </div>
+          </Card>
+        )}
+
         {/* Интерактивная панель управления VU в реальном времени для externally-controlled */}
-        {run.live && isExternallyControlled && canEdit && (
+        {run.live && isExternallyControlled && !liveCtl && canEdit && (
           <Card className="p-3.5 border-indigo-300 dark:border-indigo-500/45 bg-indigo-50/55 dark:bg-indigo-950/25">
             <div className="flex flex-wrap items-center justify-between gap-3">
               <div className="flex flex-wrap items-center gap-2.5">

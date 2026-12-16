@@ -114,7 +114,11 @@ public class RunApiController {
     }
 
     public record StartRunPayload(Long profileId, Integer count, List<Long> generatorIds,
-                                  String httpDebug, List<String> flags) {
+                                  String httpDebug, List<String> flags,
+                                  Boolean liveControl, Double liveStartPct, Double liveMaxPct) {
+    }
+
+    public record LevelPayload(Double levelPct) {
     }
 
     public record ScheduleRunPayload(Long profileId, String runAt, String queuePosition,
@@ -247,7 +251,11 @@ public class RunApiController {
             String pName = load.fromProfile(id, req.profileId()).profileName();
             ov = new RunService.Overrides(null, Map.of(), null, null, req.profileId(), pName);
         }
-        Run run = runs.create(new RunService.CreateRequest(id, sel, Run.FailurePolicy.CONTINUE, 120, flags, ov));
+        RunService.LiveControl live = Boolean.TRUE.equals(req.liveControl())
+                ? new RunService.LiveControl(req.liveStartPct() == null ? 100 : req.liveStartPct(),
+                req.liveMaxPct() == null ? 200 : req.liveMaxPct())
+                : null;
+        Run run = runs.create(new RunService.CreateRequest(id, sel, Run.FailurePolicy.CONTINUE, 120, flags, ov, live));
         if ((req.generatorIds() == null || req.generatorIds().isEmpty()) && req.count() != null && req.count() >= 1) {
             scripts.rememberGeneratorCount(id, req.count());
         }
@@ -332,6 +340,7 @@ public class RunApiController {
         runDto.put("k6Flags", r.getRequest() != null ? r.getRequest().get("k6Flags") : null);
         runDto.put("baselineRunId", runs.findBaselineRunId(r));
         runDto.put("isExternallyControlled", rv.canControl());
+        runDto.put("liveControl", liveControlDto(r, rv.steps()));
 
         String grafanaUrl = null;
         String tpl = settings.get(ru.k6lab.server.settings.SettingsService.GRAFANA_URL_TPL, "");
@@ -489,6 +498,47 @@ public class RunApiController {
     public Map<String, Object> control(@PathVariable Long id, @RequestBody ControlPayload req) {
         orchestrator.control(id, req.action(), req.vus());
         return Map.of("ok", true);
+    }
+
+    /** Живое управление интенсивностью: новый уровень в % от плана (новая ступень в отчёте). */
+    @PostMapping("/runs/{id}/level")
+    public Map<String, Object> setLevel(@PathVariable Long id, @RequestBody LevelPayload req, Principal user) {
+        if (req == null || req.levelPct() == null) {
+            throw new IllegalArgumentException("Укажите уровень интенсивности levelPct");
+        }
+        var ch = orchestrator.setLevel(id, req.levelPct(), user != null ? user.getName() : "system");
+        Map<String, Object> out = new LinkedHashMap<>();
+        out.put("ok", true);
+        out.put("levelPct", ch.appliedPct());
+        out.put("vus", ch.vus());
+        out.put("stepNo", ch.stepNo());
+        out.put("targetRatePerSec", ch.targetRatePerSec());
+        return out;
+    }
+
+    /** Состояние живого управления для страницы запуска (null - обычный запуск). */
+    static Map<String, Object> liveControlDto(Run r, List<ru.k6lab.server.run.RunStep> steps) {
+        var plan = RunService.livePlan(r);
+        if (plan == null) {
+            return null;
+        }
+        double level = r.getRequest().get(RunService.LIVE_KEY) instanceof Map<?, ?> m && m.get("startPct") instanceof Number n
+                ? plan.levelFor(plan.vusFor(n.doubleValue())) : 100;
+        if (steps != null && !steps.isEmpty()) {
+            level = steps.stream().max(Comparator.comparingInt(ru.k6lab.server.run.RunStep::getStepNo)).get().getLevelPct();
+        }
+        Map<String, Object> out = new LinkedHashMap<>();
+        out.put("levelPct", level);
+        out.put("maxPct", plan.maxPct());
+        out.put("vus", plan.vusFor(level));
+        out.put("vusAt100", plan.vusAt100());
+        out.put("maxVus", plan.maxVus());
+        out.put("pacingMs", plan.pacingMs());
+        out.put("totalRatePerSec", plan.totalRatePerSec());
+        out.put("targetRatePerSec", plan.totalRatePerSec() * level / 100.0);
+        out.put("stepPct", plan.vusAt100() > 0 ? Math.round(1000.0 / plan.vusAt100()) / 10.0 : 100);
+        out.put("ops", plan.ops().stream().map(o -> Map.of("name", o.name(), "ratePerSec", o.ratePerSec())).toList());
+        return out;
     }
 
     @GetMapping("/runs/{id}/results")

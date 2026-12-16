@@ -261,7 +261,8 @@ public class RunOrchestrator implements AgentEventListener {
         pendingCmds.put(cmdId, new CmdRef(run.getId(), rg.getGeneratorId(), "PREPARE"));
         session.send(new Messages.Prepare(cmdId, String.valueOf(run.getId()), artifactUrl(gen.getServerUrl(), run.getId(), token),
                 artifact.sha256(), run.getK6Config(), snap.env(), secretValues, rg.segment(), snap.segmentSequence(),
-                tags, rules, promParams, rg.getK6ApiPort(), ConfigInput.SYSTEM_TAGS, snap.script().entrypoint(),
+                tags, rules, promParams, rg.getK6ApiPort(), ConfigInput.SYSTEM_TAGS,
+                RunService.livePlan(run) != null ? ru.k6lab.core.k6config.LiveControlPlan.ENTRYPOINT : snap.script().entrypoint(),
                 settings.logLinesPerSecond(), K6Flag.args(run.getRequest() == null ? null
                         : run.getRequest().get("k6Flags") instanceof List<?> l ? l : null)));
     }
@@ -983,7 +984,11 @@ public class RunOrchestrator implements AgentEventListener {
     }
 
     /** Pause/Resume/Scale: k6 поддерживает их только для externally-controlled (на одном генераторе). */
-    public void control(Long runId, String action, Integer vus) {
+    public void control(Long runId, String rawAction, Integer vus) {
+        String action = rawAction == null ? "" : rawAction.trim().toUpperCase(java.util.Locale.ROOT);
+        if (action.equals("SCALE") || action.equals("VUS")) {
+            action = "SCALE_VUS";
+        }
         Ctx ctx = contexts.get(runId);
         if (ctx == null) {
             throw new IllegalStateException("Run не выполняется");
@@ -994,31 +999,144 @@ public class RunOrchestrator implements AgentEventListener {
             }
             if (!ctx.externallyControlled) {
                 throw new IllegalStateException("k6 поддерживает pause/resume и смену VU только для executor externally-controlled "
-                        + "(в экспертном режиме); для arrival-rate и ramping-vus - нет");
+                        + "(в экспертном режиме) или для запуска с живым управлением интенсивностью; для arrival-rate и ramping-vus - нет");
             }
-            for (GenCtx g : ctx.gens.values()) {
-                if (g.status != RunGenerator.Status.RUNNING) {
-                    continue;
-                }
-                String cmdId = UUID.randomUUID().toString();
-                Message cmd = switch (action) {
-                    case "PAUSE" -> new Messages.Pause(cmdId, String.valueOf(runId));
-                    case "RESUME" -> new Messages.Resume(cmdId, String.valueOf(runId));
-                    case "SCALE_VUS" -> new Messages.ScaleVus(cmdId, String.valueOf(runId), vus == null ? 1 : vus);
-                    default -> throw new IllegalArgumentException("Неизвестное действие " + action);
-                };
-                AgentSession session = registry.get(g.genId)
-                        .orElseThrow(() -> new IllegalStateException("Генератор не подключён"));
-                pendingCmds.put(cmdId, new CmdRef(runId, g.genId, action));
-                try {
-                    session.send(cmd);
-                } catch (RuntimeException e) {
-                    pendingCmds.remove(cmdId);
-                    throw e;
-                }
-            }
+            sendToRunning(ctx, runId, action, vus);
             logs.addSystem(runId, "INFO", "Команда " + action + (vus != null ? " " + vus : "") + " отправлена");
         }
+    }
+
+    private void sendToRunning(Ctx ctx, Long runId, String action, Integer vus) {
+        int sent = 0;
+        for (GenCtx g : ctx.gens.values()) {
+            if (g.status != RunGenerator.Status.RUNNING) {
+                continue;
+            }
+            String cmdId = UUID.randomUUID().toString();
+            Message cmd = switch (action) {
+                case "PAUSE" -> new Messages.Pause(cmdId, String.valueOf(runId));
+                case "RESUME" -> new Messages.Resume(cmdId, String.valueOf(runId));
+                // k6 делит общее число VU по execution segment сам: каждому генератору уходит одно и то же общее значение
+                case "SCALE_VUS" -> new Messages.ScaleVus(cmdId, String.valueOf(runId), vus == null ? 1 : Math.max(0, vus));
+                default -> throw new IllegalArgumentException("Неизвестное действие " + action);
+            };
+            AgentSession session = registry.get(g.genId)
+                    .orElseThrow(() -> new IllegalStateException("Генератор " + g.name + " не подключён"));
+            pendingCmds.put(cmdId, new CmdRef(runId, g.genId, action));
+            try {
+                session.send(cmd);
+                sent++;
+            } catch (RuntimeException e) {
+                pendingCmds.remove(cmdId);
+                throw e;
+            }
+        }
+        if (sent == 0) {
+            throw new IllegalStateException("Нет генераторов в состоянии RUNNING: дождитесь фактического старта нагрузки");
+        }
+    }
+
+    /** Результат смены уровня живого прогона. */
+    public record LevelChange(double requestedPct, double appliedPct, int vus, int stepNo, double targetRatePerSec) {
+    }
+
+    /** Ступень короче этого порога при следующей смене уровня не сохраняется отдельно, а заменяется новым уровнем. */
+    static final long LIVE_MIN_STEP_SEC = 15;
+
+    /**
+     * Живое управление интенсивностью: новый уровень (% от плана) = новое число VU управляемого сценария на всех генераторах.
+     * Текущая ступень закрывается в момент смены, открывается новая (разгон - период итерации, пока новые VU входят со случайной
+     * задержкой; удержание - до планового конца), поэтому итоги, SLA и автостоп считаются отдельно по каждой полке.
+     */
+    public LevelChange setLevel(Long runId, double levelPct, String who) {
+        Ctx ctx = contexts.get(runId);
+        if (ctx == null) {
+            throw new IllegalStateException("Запуск не выполняется");
+        }
+        synchronized (ctx) {
+            if (ctx.finalized || ctx.stopRequested) {
+                throw new IllegalStateException("Запуск уже останавливается или завершён");
+            }
+            Run run = runService.get(runId);
+            var plan = RunService.livePlan(run);
+            if (plan == null) {
+                throw new IllegalStateException("Запуск выполняется без живого управления интенсивностью: включите его при старте теста");
+            }
+            if (run.getStatus() != RunStatus.RUNNING || ctx.plannedStart == null) {
+                throw new IllegalStateException("Менять интенсивность можно после фактического старта теста");
+            }
+            if (!Double.isFinite(levelPct) || levelPct < 0 || levelPct > plan.maxPct()) {
+                throw new IllegalArgumentException("Уровень интенсивности: от 0 до " + RunService.fmtPct(plan.maxPct())
+                        + " % (потолок, заданный при старте)");
+            }
+            int vus = plan.vusFor(levelPct);
+            double applied = plan.levelFor(vus);
+            sendToRunning(ctx, runId, "SCALE_VUS", vus);
+
+            Instant now = Instant.now();
+            List<RunStep> steps = new ArrayList<>(runService.stepsOf(runId));
+            steps.sort(java.util.Comparator.comparingInt(RunStep::getStepNo));
+            Instant end = steps.isEmpty() ? now.plusSeconds(60) : steps.get(steps.size() - 1).getHoldEndAt();
+            if (!end.isAfter(now)) {
+                end = now.plusSeconds(1);
+            }
+            long settleSec = Math.max(5, Math.min(60, (long) Math.ceil(plan.pacingMs() / 1000.0)));
+            RunStep last = steps.isEmpty() ? null : steps.get(steps.size() - 1);
+            List<RunStep> out = new ArrayList<>();
+            int no;
+            if (last != null && Duration.between(last.getRampStartAt(), now).getSeconds() < LIVE_MIN_STEP_SEC) {
+                // слишком короткая полка: не плодим ступени-однодневки, а переписываем последнюю
+                for (RunStep s : steps) {
+                    if (s != last) {
+                        out.add(copyStep(s));
+                    }
+                }
+                no = last.getStepNo();
+            } else {
+                for (RunStep s : steps) {
+                    RunStep c = copyStep(s);
+                    if (s == last) {
+                        c.setHoldEndAt(now);
+                        if (c.getHoldStartAt().isAfter(now)) {
+                            c.setHoldStartAt(now);
+                        }
+                    }
+                    out.add(c);
+                }
+                no = last == null ? 1 : last.getStepNo() + 1;
+            }
+            RunStep n = new RunStep();
+            n.setRunId(runId);
+            n.setStepNo(no);
+            n.setLabel(RunService.fmtPct(applied) + "%");
+            n.setLevelPct(applied);
+            n.setRampStartAt(now);
+            Instant holdStart = now.plusSeconds(settleSec);
+            n.setHoldStartAt(holdStart.isAfter(end) ? end : holdStart);
+            n.setHoldEndAt(end);
+            out.add(n);
+            runService.replaceSteps(runId, out);
+
+            double target = plan.totalRatePerSec() * applied / 100.0;
+            logs.addSystem(runId, "INFO", String.format(java.util.Locale.ROOT,
+                    "Живое управление: уровень %s%% (%d VU, план %.2f оп/с), ступень %d, задал %s",
+                    RunService.fmtPct(applied), vus, target, no, who == null ? "system" : who));
+            broadcaster.publishStatus(runId, runStatusName(ctx));
+            return new LevelChange(levelPct, applied, vus, no, target);
+        }
+    }
+
+    private static RunStep copyStep(RunStep s) {
+        RunStep c = new RunStep();
+        c.setRunId(s.getRunId());
+        c.setStepNo(s.getStepNo());
+        c.setLabel(s.getLabel());
+        c.setLevelPct(s.getLevelPct());
+        c.setRampStartAt(s.getRampStartAt());
+        c.setHoldStartAt(s.getHoldStartAt());
+        c.setHoldEndAt(s.getHoldEndAt());
+        c.setReliable(s.isReliable());
+        return c;
     }
 
     private void sendQuietly(long generatorId, long runId, String kind) {

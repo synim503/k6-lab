@@ -35,6 +35,7 @@ import java.nio.charset.StandardCharsets;
 import java.nio.file.Files;
 import java.nio.file.Path;
 import java.time.Duration;
+import java.time.Instant;
 import java.util.ArrayList;
 import java.util.LinkedHashMap;
 import java.util.List;
@@ -325,6 +326,59 @@ class RunE2EIT extends AbstractIT {
         await().atMost(Duration.ofSeconds(15)).until(() -> logLines(id).stream().anyMatch(l -> l.contains("Run завершён: FINISHED")));
         assertThat(logLines(id)).anyMatch(l -> l.contains("Тест запущен"));
         assertThat(orchestrator.isActive(id)).isFalse();
+    }
+
+    @Test
+    @Order(40)
+    void liveControlChangesIntensityOnTwoGeneratorsAndOpensNewStep() throws Exception {
+        Agent a = startAgent("e2elive1", 1);
+        Agent b = startAgent("e2elive2", 1);
+        // 10 оп/с на 100%, ожидаемое время 0.1 с: pacing = 20 VU / 10 оп/с = 2 с, 100% = 20 VU
+        Script s = scriptWithLoad("live", 45, false, "work");
+        Run run = runService.create(new RunService.CreateRequest(s.getId(),
+                List.of(new RunService.GeneratorSel(a.id(), 1), new RunService.GeneratorSel(b.id(), 1)),
+                Run.FailurePolicy.CONTINUE, 90, List.of(), null, new RunService.LiveControl(50, 200)));
+        long id = run.getId();
+        var sc = run.getK6Config().path("scenarios").path(ru.k6lab.core.k6config.LiveControlPlan.SCENARIO);
+        assertThat(sc.path("executor").asText()).isEqualTo("externally-controlled");
+        assertThat(sc.path("vus").asInt()).isEqualTo(10);
+        assertThat(sc.path("maxVUs").asInt()).isEqualTo(40);
+        assertThat(runService.snapshot(run).steps()).hasSize(1);
+
+        awaitStatus(id, Duration.ofSeconds(60), RunStatus.RUNNING);
+        // оба генератора работают и в сумме держат 10 VU (k6 сам поделил общее число по сегментам)
+        await().atMost(Duration.ofSeconds(40)).pollInterval(Duration.ofMillis(500)).until(() ->
+                orchestrator.liveGenerators(id).stream().mapToLong(RunOrchestrator.LiveGen::vus).sum() == 10
+                        && runService.generatorsOf(id).stream().allMatch(g -> g.getStatus() == RunGenerator.Status.RUNNING));
+        // ступень короче 15 с при смене уровня переписывается: ждём, чтобы получить вторую ступень
+        Instant planned = runService.get(id).getPlannedStartAt();
+        long wait = Duration.between(Instant.now(), planned.plusSeconds(17)).toMillis();
+        if (wait > 0) {
+            Thread.sleep(wait);
+        }
+
+        var ch = orchestrator.setLevel(id, 150, "it");
+        assertThat(ch.vus()).isEqualTo(30);
+        assertThat(ch.appliedPct()).isEqualTo(150.0);
+        assertThat(ch.stepNo()).isEqualTo(2);
+        await().atMost(Duration.ofSeconds(20)).pollInterval(Duration.ofMillis(500)).until(() ->
+                orchestrator.liveGenerators(id).stream().mapToLong(RunOrchestrator.LiveGen::vus).sum() == 30);
+
+        List<RunStep> steps = runService.stepsOf(id).stream().sorted(java.util.Comparator.comparingInt(RunStep::getStepNo)).toList();
+        assertThat(steps).hasSize(2);
+        assertThat(steps.get(0).getLevelPct()).isEqualTo(50.0);
+        assertThat(steps.get(1).getLevelPct()).isEqualTo(150.0);
+        assertThat(steps.get(0).getHoldEndAt()).isEqualTo(steps.get(1).getRampStartAt());
+        assertThat(steps.get(1).getHoldStartAt()).isEqualTo(steps.get(1).getRampStartAt().plusSeconds(5));
+
+        org.assertj.core.api.Assertions.assertThatThrownBy(() -> orchestrator.setLevel(id, 250, "it"))
+                .hasMessageContaining("потолок");
+
+        Run finished = awaitStatus(id, Duration.ofSeconds(120), RunStatus.FINISHED, RunStatus.FAILED);
+        assertThat(finished.getStatus()).as(dump(id)).isEqualTo(RunStatus.FINISHED);
+        assertThat(runService.generatorsOf(id)).allMatch(g -> g.getExitCode() != null && g.getExitCode() == 0);
+        assertThat(logLines(id)).anyMatch(l -> l.contains("Живое управление: уровень 150%"));
+        assertThat(logLines(id)).noneMatch(l -> l.contains("level=error"));
     }
 
     @Test

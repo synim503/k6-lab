@@ -809,6 +809,9 @@ public class McpToolService {
                         .strEnum("httpDebug", "Отладка HTTP-запросов: headers или full", List.of("none", "headers", "full"), false)
                         .array("flags", "Дополнительные флаги k6: HTTP_DEBUG, HTTP_DEBUG_FULL, VERBOSE, THROW, INSECURE_TLS, NO_CONN_REUSE, NO_VU_CONN_REUSE, DISCARD_BODIES, NO_SETUP, NO_TEARDOWN, NO_THRESHOLDS (также принимаются CLI-флаги вида --insecure-skip-tls-verify)",
                                 Map.of("type", "string"), false)
+                        .bool("liveControl", "Живое управление интенсивностью: уровень (% от плана) можно менять во время прогона через k6lab_set_run_intensity, каждая смена — новая ступень отчёта", false)
+                        .number("liveStartPct", "Стартовый уровень живого прогона, % от плана (по умолчанию 100)", false)
+                        .number("liveMaxPct", "Потолок регулировки живого прогона, % от плана (100..1000, по умолчанию 200; под него заранее создаются VU)", false)
                         .build(),
                 Map.of("scriptId", 1),
                 (args, ctx) -> {
@@ -817,6 +820,11 @@ public class McpToolService {
                     Integer count = optInt(args, "generatorCount");
                     List<Long> genIds = optLongList(args, "generatorIds");
                     String httpDebug = optStr(args, "httpDebug");
+                    RunService.LiveControl live = optBool(args, "liveControl", false)
+                            ? new RunService.LiveControl(
+                            optDouble(args, "liveStartPct") != null ? optDouble(args, "liveStartPct") : 100,
+                            optDouble(args, "liveMaxPct") != null ? optDouble(args, "liveMaxPct") : 200)
+                            : null;
                     List<String> flagIds = new ArrayList<>(optStrList(args, "flags"));
                     if ("headers".equalsIgnoreCase(httpDebug)) {
                         flagIds.add(K6Flag.HTTP_DEBUG.name());
@@ -854,7 +862,7 @@ public class McpToolService {
                         String pName = load.fromProfile(scriptId, profileId).profileName();
                         ov = new RunService.Overrides(null, Map.of(), null, null, profileId, pName);
                     }
-                    Run run = runs.create(new RunService.CreateRequest(scriptId, sel, Run.FailurePolicy.CONTINUE, 120, flags, ov));
+                    Run run = runs.create(new RunService.CreateRequest(scriptId, sel, Run.FailurePolicy.CONTINUE, 120, flags, ov, live));
                     audit.record("mcp.run.start", "run", run.getId(), Map.of("scriptId", scriptId, "generators", chosen));
                     return Map.of(
                             "ok", true,
@@ -862,7 +870,40 @@ public class McpToolService {
                             "status", run.getStatus().name(),
                             "scriptId", scriptId,
                             "profileId", profileId != null ? profileId : 0L,
-                            "generatorIds", chosen
+                            "generatorIds", chosen,
+                            "liveControl", live != null
+                    );
+                }
+        ));
+
+        list.add(new ToolSpec(
+                "k6lab_set_run_intensity",
+                CAT_RUNS,
+                "Изменить интенсивность выполняющегося прогона",
+                "Живое управление интенсивностью: задаёт новый уровень нагрузки в % от плана для прогона, запущенного с liveControl=true. "
+                        + "Все операции масштабируются пропорционально (меняется число VU управляемого сценария на всех генераторах); "
+                        + "каждая смена уровня закрывает текущую ступень и открывает новую, поэтому итоги, SLA и автостоп считаются по каждой полке отдельно.",
+                Role.USER, false, false, false,
+                schema()
+                        .integer("runId", "ID выполняющегося запуска (запущен с liveControl=true)", true)
+                        .number("levelPct", "Новый уровень, % от плана (0..потолок liveMaxPct)", true)
+                        .build(),
+                Map.of("runId", 1, "levelPct", 150),
+                (args, ctx) -> {
+                    long runId = reqLong(args, "runId");
+                    Double level = optDouble(args, "levelPct");
+                    if (level == null) {
+                        throw new IllegalArgumentException("Укажите levelPct");
+                    }
+                    var ch = orchestrator.setLevel(runId, level, ctx.username() + " (MCP)");
+                    audit.record("mcp.run.level", "run", runId, Map.of("levelPct", ch.appliedPct(), "vus", ch.vus()));
+                    return Map.of(
+                            "ok", true,
+                            "runId", runId,
+                            "levelPct", ch.appliedPct(),
+                            "vus", ch.vus(),
+                            "stepNo", ch.stepNo(),
+                            "targetRatePerSec", ch.targetRatePerSec()
                     );
                 }
         ));
