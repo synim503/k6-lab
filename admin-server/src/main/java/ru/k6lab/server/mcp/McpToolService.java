@@ -880,31 +880,43 @@ public class McpToolService {
                 "k6lab_set_run_intensity",
                 CAT_RUNS,
                 "Изменить интенсивность выполняющегося прогона",
-                "Живое управление интенсивностью: задаёт новый уровень нагрузки в % от плана для прогона, запущенного с liveControl=true. "
-                        + "Все операции масштабируются пропорционально (меняется число VU управляемого сценария на всех генераторах); "
-                        + "каждая смена уровня закрывает текущую ступень и открывает новую, поэтому итоги, SLA и автостоп считаются по каждой полке отдельно.",
+                "Живое управление интенсивностью для прогона, запущенного с liveControl=true (в одном процессе k6 без перезапуска). "
+                        + "Можно либо задать общий уровень levelPct (% от плана — все операции масштабируются пропорционально), "
+                        + "либо менять отдельные операции на лету через opRates (оп/с) и/или opPcts (% от базы операции; 0 — выключить операцию). "
+                        + "Неуказанные в opRates/opPcts операции сохраняют текущий уровень. Каждая смена открывает новую ступень отчёта.",
                 Role.USER, false, false, false,
                 schema()
                         .integer("runId", "ID выполняющегося запуска (запущен с liveControl=true)", true)
-                        .number("levelPct", "Новый уровень, % от плана (0..потолок liveMaxPct)", true)
+                        .number("levelPct", "Общий уровень, % от плана (0..потолок liveMaxPct) — сбрасывает перекосы к базовым пропорциям", false)
+                        .objectMap("opRates", "Пометодная интенсивность в оп/с: { \"имяОперации\": 25.0, \"другая\": 0 }", "number", false)
+                        .objectMap("opPcts", "Пометодная интенсивность в % от базы операции: { \"имяОперации\": 150, \"другая\": 0 }", "number", false)
                         .build(),
-                Map.of("runId", 1, "levelPct", 150),
+                Map.of("runId", 1, "opRates", Map.of("search", 25.0, "insert", 10.0)),
                 (args, ctx) -> {
                     long runId = reqLong(args, "runId");
                     Double level = optDouble(args, "levelPct");
-                    if (level == null) {
-                        throw new IllegalArgumentException("Укажите levelPct");
+                    Map<String, Double> opRates = optDoubleMap(args, "opRates");
+                    Map<String, Double> opPcts = optDoubleMap(args, "opPcts");
+                    boolean hasOp = !opRates.isEmpty() || !opPcts.isEmpty();
+                    String who = ctx.username() + " (MCP)";
+                    RunOrchestrator.LevelChange ch;
+                    if (hasOp) {
+                        ch = orchestrator.setOpRates(runId, opRates, opPcts, who);
+                    } else if (level != null) {
+                        ch = orchestrator.setLevel(runId, level, who);
+                    } else {
+                        throw new IllegalArgumentException("Укажите levelPct или opRates / opPcts");
                     }
-                    var ch = orchestrator.setLevel(runId, level, ctx.username() + " (MCP)");
                     audit.record("mcp.run.level", "run", runId, Map.of("levelPct", ch.appliedPct(), "vus", ch.vus()));
-                    return Map.of(
-                            "ok", true,
-                            "runId", runId,
-                            "levelPct", ch.appliedPct(),
-                            "vus", ch.vus(),
-                            "stepNo", ch.stepNo(),
-                            "targetRatePerSec", ch.targetRatePerSec()
-                    );
+                    Map<String, Object> out = new LinkedHashMap<>();
+                    out.put("ok", true);
+                    out.put("runId", runId);
+                    out.put("levelPct", ch.appliedPct());
+                    out.put("vus", ch.vus());
+                    out.put("stepNo", ch.stepNo());
+                    out.put("targetRatePerSec", ch.targetRatePerSec());
+                    out.put("opRates", ch.opRates());
+                    return out;
                 }
         ));
 

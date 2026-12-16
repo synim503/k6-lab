@@ -1451,18 +1451,34 @@ export function RunDetailPage() {
 
   const liveCtl: any = detail?.run?.liveControl || null;
   const [liveLevelInput, setLiveLevelInput] = useState<number>(100);
+  const [liveOpInputs, setLiveOpInputs] = useState<Record<string, number>>({});
+  const [liveOpLastNonZero, setLiveOpLastNonZero] = useState<Record<string, number>>({});
+  const [liveOpsOpen, setLiveOpsOpen] = useState<boolean>(true);
   const liveHydratedRef = useRef<string | null>(null);
   useEffect(() => {
     if (!liveCtl || !id) return;
-    const key = `${id}:${liveCtl.levelPct}`;
-    if (liveHydratedRef.current === key) return;
-    liveHydratedRef.current = key;
+    const opsArr: any[] = Array.isArray(liveCtl.ops) ? liveCtl.ops : [];
+    const sig = `${id}:${liveCtl.levelPct}:${opsArr.map((o) => `${o.name}=${o.currentRatePerSec ?? o.ratePerSec}`).join(',')}`;
+    if (liveHydratedRef.current === sig) return;
+    liveHydratedRef.current = sig;
     setLiveLevelInput(Number(liveCtl.levelPct) || 0);
-  }, [id, liveCtl?.levelPct]);
+    const nextOps: Record<string, number> = {};
+    const nextNonZero: Record<string, number> = {};
+    for (const o of opsArr) {
+      const cur = Number(o.currentRatePerSec ?? o.ratePerSec) || 0;
+      nextOps[o.name] = cur;
+      if (cur > 0) nextNonZero[o.name] = cur;
+    }
+    setLiveOpInputs(nextOps);
+    setLiveOpLastNonZero((prev) => ({ ...prev, ...nextNonZero }));
+  }, [id, liveCtl]);
 
   const levelMut = useMutation({
-    mutationFn: (levelPct: number) =>
-      apiFetch(`/api/v1/runs/${id}/level`, { method: 'POST', body: { levelPct } }),
+    mutationFn: (payload: number | { levelPct?: number; opRates?: Record<string, number> }) =>
+      apiFetch(`/api/v1/runs/${id}/level`, {
+        method: 'POST',
+        body: typeof payload === 'number' ? { levelPct: payload } : payload,
+      }),
     onSuccess: (res: any) => {
       toast.success(
         `Уровень ${res.levelPct}% (${res.vus} VU, план ${Number(res.targetRatePerSec).toFixed(2)} оп/с) — ступень ${res.stepNo}`
@@ -2788,6 +2804,165 @@ export function RunDetailPage() {
                 </button>
               ))}
             </div>
+
+            {/* Пометодная регулировка в одном процессе k6 */}
+            {Array.isArray(liveCtl.ops) && liveCtl.ops.length > 0 && (() => {
+              const opsArr: any[] = liveCtl.ops;
+              const maxRate = Number(liveCtl.maxRatePerSec) || (Number(liveCtl.totalRatePerSec) * (Number(liveCtl.maxPct) || 200)) / 100;
+              const sumDraft = opsArr.reduce((acc, o) => acc + (Number(liveOpInputs[o.name] ?? o.currentRatePerSec ?? o.ratePerSec) || 0), 0);
+              const draftPct = Number(liveCtl.totalRatePerSec) > 0 ? (sumDraft / Number(liveCtl.totalRatePerSec)) * 100 : 0;
+              const draftVus = sumDraft > 0
+                ? Math.max(1, Math.min(Number(liveCtl.maxVus) || 1, Math.round((sumDraft * (Number(liveCtl.pacingMs) || 1000)) / 1000)))
+                : 0;
+              const overCap = sumDraft > maxRate + 1e-6;
+              const hasChanges = opsArr.some((o) => {
+                const cur = Number(o.currentRatePerSec ?? o.ratePerSec) || 0;
+                const val = Number(liveOpInputs[o.name] ?? cur) || 0;
+                return Math.abs(val - cur) > 1e-4;
+              });
+              const applyOps = () => {
+                const changed: Record<string, number> = {};
+                for (const o of opsArr) {
+                  const val = Math.max(0, Number(liveOpInputs[o.name] ?? o.currentRatePerSec ?? o.ratePerSec) || 0);
+                  changed[o.name] = Math.round(val * 1000) / 1000;
+                }
+                levelMut.mutate({ opRates: changed });
+              };
+              const resetDraft = () => {
+                const m: Record<string, number> = {};
+                for (const o of opsArr) {
+                  m[o.name] = Number(o.currentRatePerSec ?? o.ratePerSec) || 0;
+                }
+                setLiveOpInputs(m);
+              };
+              return (
+                <div className="pt-2 border-t border-indigo-200/70 dark:border-indigo-500/25 space-y-2">
+                  <div className="flex flex-wrap items-center justify-between gap-2">
+                    <button
+                      type="button"
+                      onClick={() => setLiveOpsOpen((v) => !v)}
+                      className="inline-flex items-center gap-1.5 text-xs font-semibold text-indigo-900 dark:text-indigo-200 hover:underline cursor-pointer"
+                    >
+                      <span>{liveOpsOpen ? '▾' : '▸'}</span>
+                      <span>По операциям ({opsArr.length}) — можно менять каждый метод отдельно или выключать (0 оп/с)</span>
+                    </button>
+                    <span className={`text-xs font-mono ${overCap ? 'text-rose-600 dark:text-rose-400 font-semibold' : 'text-slate-600 dark:text-slate-300'}`}>
+                      Сумма: {sumDraft.toFixed(2)} / {maxRate.toFixed(2)} оп/с ({draftPct.toFixed(0)}% · ~{draftVus}/{liveCtl.maxVus} VU)
+                    </span>
+                  </div>
+
+                  {liveOpsOpen && (
+                    <div className="space-y-1.5 max-h-72 overflow-y-auto pr-1">
+                      {opsArr.map((o) => {
+                        const base = Number(o.ratePerSec) || 0;
+                        const cur = Number(o.currentRatePerSec ?? base) || 0;
+                        const val = Number(liveOpInputs[o.name] ?? cur) || 0;
+                        const pct = base > 0 ? Math.round((val / base) * 100) : 0;
+                        const enabled = val > 0;
+                        const sliderMax = Math.max(base * ((Number(liveCtl.maxPct) || 200) / 100), Math.min(maxRate, Math.max(val, base * 2)));
+                        const stepVal = sliderMax >= 100 ? 1 : sliderMax >= 10 ? 0.5 : 0.1;
+                        return (
+                          <div
+                            key={o.name}
+                            className={`flex flex-wrap items-center gap-2 rounded-lg border px-2.5 py-1.5 transition-colors ${
+                              enabled
+                                ? 'border-indigo-200/80 dark:border-indigo-500/30 bg-white/80 dark:bg-[#101829]/80'
+                                : 'border-slate-200 dark:border-slate-700/60 bg-slate-100/70 dark:bg-slate-900/40 opacity-75'
+                            }`}
+                          >
+                            <input
+                              type="checkbox"
+                              checked={enabled}
+                              title={enabled ? 'Выключить операцию (0 оп/с)' : 'Включить операцию'}
+                              onChange={(e) => {
+                                if (e.target.checked) {
+                                  const restore = liveOpLastNonZero[o.name] || base || 1;
+                                  setLiveOpInputs((p) => ({ ...p, [o.name]: restore }));
+                                } else {
+                                  if (val > 0) setLiveOpLastNonZero((p) => ({ ...p, [o.name]: val }));
+                                  setLiveOpInputs((p) => ({ ...p, [o.name]: 0 }));
+                                }
+                              }}
+                              className="h-3.5 w-3.5 accent-indigo-600 cursor-pointer"
+                            />
+                            <div className="min-w-[140px] max-w-[220px] flex-shrink-0">
+                              <div className="text-xs font-mono font-semibold text-slate-800 dark:text-slate-100 truncate" title={o.name}>
+                                {o.name}
+                              </div>
+                              <div className="text-[10px] font-mono text-slate-500 dark:text-slate-400">
+                                база {base} оп/с
+                              </div>
+                            </div>
+                            <input
+                              type="range"
+                              min={0}
+                              max={Number(sliderMax.toFixed(2))}
+                              step={stepVal}
+                              value={val}
+                              onChange={(e) => {
+                                const nv = Number(e.target.value) || 0;
+                                if (nv > 0) setLiveOpLastNonZero((p) => ({ ...p, [o.name]: nv }));
+                                setLiveOpInputs((p) => ({ ...p, [o.name]: nv }));
+                              }}
+                              className="flex-1 min-w-[140px] accent-indigo-600 cursor-pointer"
+                            />
+                            <div className="flex items-center gap-1.5">
+                              <Input
+                                type="number"
+                                min={0}
+                                max={Number(maxRate.toFixed(2))}
+                                step={stepVal}
+                                value={val}
+                                onChange={(e) => {
+                                  const nv = Math.max(0, Number(e.target.value) || 0);
+                                  if (nv > 0) setLiveOpLastNonZero((p) => ({ ...p, [o.name]: nv }));
+                                  setLiveOpInputs((p) => ({ ...p, [o.name]: nv }));
+                                }}
+                                onKeyDown={(e) => {
+                                  if (e.key === 'Enter' && !overCap && hasChanges) {
+                                    e.preventDefault();
+                                    applyOps();
+                                  }
+                                }}
+                                className="h-7 w-20 font-mono text-xs bg-white dark:bg-[#0f1523]"
+                              />
+                              <span className="text-[11px] text-slate-500 dark:text-slate-400 w-8">оп/с</span>
+                              <span className="text-[11px] font-mono text-indigo-700 dark:text-indigo-300 w-11 text-right">
+                                {pct}%
+                              </span>
+                            </div>
+                          </div>
+                        );
+                      })}
+                    </div>
+                  )}
+
+                  {liveOpsOpen && (
+                    <div className="flex flex-wrap items-center justify-between gap-2 pt-1">
+                      <span className="text-[11px] text-rose-600 dark:text-rose-400">
+                        {overCap ? `Превышен потолок ${maxRate.toFixed(2)} оп/с — снизьте одну из операций или задайте потолок выше при старте.` : ''}
+                      </span>
+                      <div className="flex items-center gap-2">
+                        {hasChanges && (
+                          <Button variant="ghost" size="xs" disabled={levelMut.isPending} onClick={resetDraft}>
+                            Сбросить
+                          </Button>
+                        )}
+                        <Button
+                          variant="primary"
+                          size="xs"
+                          loading={levelMut.isPending}
+                          disabled={!hasChanges || overCap}
+                          onClick={applyOps}
+                        >
+                          Применить операции
+                        </Button>
+                      </div>
+                    </div>
+                  )}
+                </div>
+              );
+            })()}
 
             <div className="text-[11px] text-slate-500 dark:text-slate-400 leading-relaxed">
               Шаг регулировки ≈ {liveCtl.stepPct}% (100% = {Number(liveCtl.vusAt100).toFixed(1)} VU, итерация каждые{' '}

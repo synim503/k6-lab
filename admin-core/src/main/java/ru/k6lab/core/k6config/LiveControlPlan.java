@@ -7,6 +7,7 @@ import com.fasterxml.jackson.databind.node.ObjectNode;
 import java.util.ArrayList;
 import java.util.List;
 import java.util.Locale;
+import java.util.Map;
 
 /**
  * «Живое» управление интенсивностью во время прогона.
@@ -99,6 +100,19 @@ public final class LiveControlPlan {
         return (int) Math.max(0, Math.min(maxVus, Math.round(vusAt100 * pct / 100.0)));
     }
 
+    /** Число VU (на весь кластер) для суммарной целевой интенсивности (оп/с), в пределах [0, maxVus]. */
+    public int vusForRate(double ratePerSec) {
+        if (!Double.isFinite(ratePerSec) || ratePerSec <= 0) {
+            return 0;
+        }
+        return (int) Math.max(0, Math.min(maxVus, Math.round(ratePerSec * pacingMs / 1000.0)));
+    }
+
+    /** Максимальная суммарная интенсивность (оп/с), достижимая в пределах потолка maxPct. */
+    public double maxRatePerSec() {
+        return totalRatePerSec * maxPct / 100.0;
+    }
+
     /** Фактический уровень, который даёт целое число VU. */
     public double levelFor(int vus) {
         return vusAt100 <= 0 ? 0 : Math.round(vus / vusAt100 * 1000.0) / 10.0;
@@ -126,15 +140,23 @@ public final class LiveControlPlan {
         return root;
     }
 
-    String planJson() {
+    public String planJson() {
+        return planJson(null);
+    }
+
+    /** JSON-план операций с пользовательскими весами (оп/с); операции с весом <= 0 исключаются. */
+    public String planJson(Map<String, Double> opRates) {
         ArrayNode arr = MAPPER.createArrayNode();
         for (Op o : ops) {
-            arr.addObject().put("name", o.name()).put("fn", o.execFn()).put("w", o.ratePerSec());
+            double w = opRates != null && opRates.containsKey(o.name()) ? opRates.get(o.name()) : o.ratePerSec();
+            if (Double.isFinite(w) && w > 0) {
+                arr.addObject().put("name", o.name()).put("fn", o.execFn()).put("w", w);
+            }
         }
         return arr.toString();
     }
 
-    /** Код обёртки-entrypoint: реэкспорт скрипта пользователя + диспетчер операций. */
+    /** Код обёртки-entrypoint: реэкспорт скрипта пользователя + диспетчер операций с горячим обновлением весов. */
     public static String entrypointSource(String userEntrypoint) {
         String rel = "../" + userEntrypoint.replace('\\', '/');
         String q = rel.replace("\\", "\\\\").replace("'", "\\'");
@@ -142,23 +164,54 @@ public final class LiveControlPlan {
                 "// Сгенерировано k6-lab: живое управление интенсивностью (не редактировать).",
                 "// Все операции выполняет один сценарий externally-controlled: VU делает одну итерацию за K6LAB_LIVE_PACING_MS,",
                 "// выбирая операцию взвешенно по её плановой интенсивности. Интенсивность = активные VU / pacing.",
+                "// Веса операций могут обновляться на лету через локальный контроллер агента (K6LAB_LIVE_CTRL_URL).",
                 "import * as __m from '" + q + "';",
+                "import __http from 'k6/http';",
                 "import exec from 'k6/execution';",
                 "import { sleep } from 'k6';",
                 "export * from '" + q + "';",
                 "",
                 "let PLAN = null, PACING = 1000, TOTAL = 0, cur = null, warmed = false;",
+                "let ctrlUrl = '', ctrlVer = 1, lastSync = 0;",
                 "",
                 "function fnOf(o) { return o.fn === 'default' ? __m.default : __m[o.fn]; }",
                 "",
-                "// env сценария виден только в итерациях, поэтому план читается при первом вызове",
-                "function init() {",
-                "  try { PLAN = JSON.parse(__ENV.K6LAB_LIVE_PLAN || '[]'); } catch (e) { PLAN = []; }",
-                "  PLAN = PLAN.filter((o) => o && o.w > 0 && typeof fnOf(o) === 'function');",
-                "  if (PLAN.length === 0) console.error('k6-lab: в плане живого прогона нет доступных функций операций');",
-                "  PACING = Math.max(1, Number(__ENV.K6LAB_LIVE_PACING_MS) || 1000);",
+                "function applyPlan(raw) {",
+                "  PLAN = (Array.isArray(raw) ? raw : []).filter((o) => o && o.w > 0 && typeof fnOf(o) === 'function');",
                 "  TOTAL = PLAN.reduce((s, o) => s + o.w, 0);",
                 "  cur = PLAN.map((o) => Math.random() * o.w);",
+                "}",
+                "",
+                "// env сценария виден только в итерациях, поэтому план читается при первом вызове",
+                "function init() {",
+                "  let initial = [];",
+                "  try { initial = JSON.parse(__ENV.K6LAB_LIVE_PLAN || '[]'); } catch (e) { initial = []; }",
+                "  applyPlan(initial);",
+                "  if (PLAN.length === 0) console.error('k6-lab: в плане живого прогона нет доступных функций операций');",
+                "  PACING = Math.max(1, Number(__ENV.K6LAB_LIVE_PACING_MS) || 1000);",
+                "  ctrlUrl = (__ENV.K6LAB_LIVE_CTRL_URL || '').trim();",
+                "  lastSync = Date.now();",
+                "}",
+                "",
+                "function syncPlan() {",
+                "  if (!ctrlUrl) return;",
+                "  const now = Date.now();",
+                "  if (now - lastSync < 1500) return;",
+                "  lastSync = now;",
+                "  exec.vu.metrics.tags.scenario = '" + SCENARIO + "';",
+                "  try {",
+                "    const r = __http.get(ctrlUrl + '?v=' + ctrlVer, {",
+                "      tags: { k6lab_internal: '1', name: 'k6lab_live_ctrl' },",
+                "      timeout: '1s',",
+                "    });",
+                "    if (r && r.status === 200 && r.body) {",
+                "      const d = JSON.parse(r.body);",
+                "      if (d && typeof d.v === 'number') ctrlVer = d.v;",
+                "      if (d && Array.isArray(d.ops)) applyPlan(d.ops);",
+                "    }",
+                "  } catch (_) {",
+                "    // локальный контроллер временно недоступен - продолжаем по последнему плану",
+                "  }",
                 "}",
                 "",
                 "// smooth weighted round-robin: доли операций сохраняются при любом числе VU",
@@ -179,7 +232,8 @@ public final class LiveControlPlan {
                 "",
                 "export function " + EXEC_FN + "(data) {",
                 "  if (PLAN === null) init();",
-                "  if (PLAN.length === 0) { sleep(1); return undefined; }",
+                "  syncPlan();",
+                "  if (PLAN.length === 0) { sleep(0.5); return undefined; }",
                 "  // новый VU (старт или повышение уровня) входит со случайной задержкой - без залпа запросов;",
                 "  // эта итерация не относится ни к одной операции (тег scenario остаётся служебным)",
                 "  if (!warmed) { warmed = true; sleep((Math.random() * PACING) / 1000); return undefined; }",

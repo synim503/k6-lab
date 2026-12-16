@@ -106,10 +106,23 @@ func allowed(name string, patterns []string) bool {
 	return false
 }
 
+// isInternalSeries: служебные запросы обёртки k6-lab (например, опрос локального плана весов) не должны попадать в Prometheus.
+func isInternalSeries(labels []Label) bool {
+	for _, l := range labels {
+		if l.Name == "k6lab_internal" && l.Value == "1" {
+			return true
+		}
+	}
+	return false
+}
+
 // convertSeriesAllow - как convertSeries, но при непустом белом списке allow в результат попадают только метрики,
 // подходящие под одну из масок; остальные отбрасываются.
 func convertSeriesAllow(in []TimeSeries, keep map[string]bool, allow []string) (out []TimeSeries, converted int) {
 	for _, ts := range in {
+		if isInternalSeries(ts.Labels) {
+			continue
+		}
 		if len(ts.Histograms) == 0 {
 			if len(ts.Samples) > 0 {
 				if len(allow) > 0 {
@@ -167,6 +180,9 @@ func convertSeriesAllow(in []TimeSeries, keep map[string]bool, allow []string) (
 func filterSeriesNative(in []TimeSeries, keep map[string]bool, allow []string) []TimeSeries {
 	var out []TimeSeries
 	for _, ts := range in {
+		if isInternalSeries(ts.Labels) {
+			continue
+		}
 		name := ""
 		for _, l := range ts.Labels {
 			if l.Name == "__name__" {

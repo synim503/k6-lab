@@ -170,6 +170,10 @@ public final class Messages {
     public record ScaleVus(String cmdId, String runId, int vus) implements Command {
     }
 
+    /** Живое обновление весов операций на лету (и опционально числа VU) для управляемого прогона. */
+    public record LivePlan(String cmdId, String runId, String planJson, Integer vus) implements Command {
+    }
+
     public record CancelPrepare(String cmdId, String runId) implements Command {
     }
 }

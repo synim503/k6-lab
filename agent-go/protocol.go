@@ -216,6 +216,13 @@ type RunCmd struct {
 	Vus   int    `json:"vus"`
 }
 
+type LivePlanCmd struct {
+	CmdID    string `json:"cmdId"`
+	RunID    string `json:"runId"`
+	PlanJSON string `json:"planJson"`
+	Vus      *int   `json:"vus"`
+}
+
 // decodeType читает значение поля type.
 func decodeType(raw []byte) (string, error) {
 	var t struct {

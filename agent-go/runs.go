@@ -66,6 +66,7 @@ type Run struct {
 	apiPort       int
 	api           *K6Api
 	proxy         *RWProxy
+	liveSrv       *LivePlanServer
 }
 
 func NewRunManager(cfg *Config, emit func(factory func(seq int64) any)) *RunManager {
@@ -305,6 +306,34 @@ func (m *RunManager) HandleCommand(typ string, raw []byte) CmdAck {
 		}
 		if err != nil {
 			return ackErr(c.CmdID, err.Error())
+		}
+		return ackOK(c.CmdID)
+	case "LIVE_PLAN":
+		var c LivePlanCmd
+		if err := json.Unmarshal(raw, &c); err != nil {
+			return ackErr(base.CmdID, err.Error())
+		}
+		r := m.get(c.RunID)
+		if r == nil {
+			return ackErr(c.CmdID, "run "+c.RunID+" не найден на агенте")
+		}
+		r.mu.Lock()
+		liveSrv := r.liveSrv
+		r.mu.Unlock()
+		if liveSrv == nil {
+			return ackErr(c.CmdID, "run "+c.RunID+" запущен без живого управления операциями")
+		}
+		if err := liveSrv.Update(c.PlanJSON); err != nil {
+			return ackErr(c.CmdID, err.Error())
+		}
+		if c.Vus != nil {
+			api, err := r.apiClient()
+			if err != nil {
+				return ackErr(c.CmdID, err.Error())
+			}
+			if err := api.ScaleVus(*c.Vus); err != nil {
+				return ackErr(c.CmdID, err.Error())
+			}
 		}
 		return ackOK(c.CmdID)
 	}
@@ -602,8 +631,24 @@ func (m *RunManager) launch(r *Run) {
 			m.finishCancelledBeforeStart(r)
 			return
 		}
+		if strings.EqualFold(filepath.ToSlash(p.Entrypoint), "__admin/k6lab-live.js") {
+			liveSrv, lerr := StartLivePlanServer(extractInitialLivePlan(p.K6Config))
+			if lerr != nil {
+				err = fmt.Errorf("не удалось запустить локальный контроллер живого плана: %w", lerr)
+				goto failed
+			}
+			r.mu.Lock()
+			r.liveSrv = liveSrv
+			r.mu.Unlock()
+			envCopy := make(map[string]string, len(env)+1)
+			for k, v := range env {
+				envCopy[k] = v
+			}
+			envCopy["K6LAB_LIVE_CTRL_URL"] = liveSrv.URL
+			env = envCopy
+		}
 		if pr := p.Prometheus; pr != nil && strings.TrimSpace(pr.URL) != "" &&
-			(pr.ClassicHistograms || len(pr.AllowMetrics) > 0 || len(pr.KeepHistograms) > 0) {
+			(pr.ClassicHistograms || len(pr.AllowMetrics) > 0 || len(pr.KeepHistograms) > 0 || r.liveSrv != nil) {
 			// k6 шлёт метрики локальному приёмнику: фильтрация allowMetrics/keepHistograms и (при classicHistograms) перевод в классические корзины
 			proxy, perr := StartRWProxy(pr.URL, pr.Headers, pr.KeepHistograms...)
 			if perr != nil {
@@ -702,7 +747,12 @@ failed:
 	logs := r.logs
 	proxy := r.proxy
 	r.proxy = nil
+	liveSrv := r.liveSrv
+	r.liveSrv = nil
 	r.mu.Unlock()
+	if liveSrv != nil {
+		liveSrv.Close()
+	}
 	if proxy != nil {
 		proxy.Close()
 	}
@@ -720,6 +770,8 @@ func (m *RunManager) finishCancelledBeforeStart(r *Run) {
 	logs := r.logs
 	proxy := r.proxy
 	r.proxy = nil
+	liveSrv := r.liveSrv
+	r.liveSrv = nil
 	aborted := r.aborted
 	stopReq := r.stopRequested
 	if aborted {
@@ -730,6 +782,9 @@ func (m *RunManager) finishCancelledBeforeStart(r *Run) {
 		r.exitCode = &code
 	}
 	r.mu.Unlock()
+	if liveSrv != nil {
+		liveSrv.Close()
+	}
 	if proxy != nil {
 		proxy.Close()
 	}
@@ -908,10 +963,15 @@ func (m *RunManager) awaitExit(r *Run, cmd *exec.Cmd, wg *sync.WaitGroup, outR, 
 	}
 	proxy := r.proxy
 	r.proxy = nil
+	liveSrv := r.liveSrv
+	r.liveSrv = nil
 	r.exitCode = &code
 	logs := r.logs
 	aborted, stopReq := r.aborted, r.stopRequested
 	r.mu.Unlock()
+	if liveSrv != nil {
+		liveSrv.Close()
+	}
 	if proxy != nil {
 		// Graceful shutdown прокси (до 20 с) сам дождётся активных запросов в Prometheus и сразу вернётся, если их нет
 		proxy.Close()

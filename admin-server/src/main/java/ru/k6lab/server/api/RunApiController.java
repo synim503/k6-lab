@@ -118,7 +118,7 @@ public class RunApiController {
                                   Boolean liveControl, Double liveStartPct, Double liveMaxPct) {
     }
 
-    public record LevelPayload(Double levelPct) {
+    public record LevelPayload(Double levelPct, Map<String, Double> opRates, Map<String, Double> opPcts) {
     }
 
     public record ScheduleRunPayload(Long profileId, String runAt, String queuePosition,
@@ -340,7 +340,7 @@ public class RunApiController {
         runDto.put("k6Flags", r.getRequest() != null ? r.getRequest().get("k6Flags") : null);
         runDto.put("baselineRunId", runs.findBaselineRunId(r));
         runDto.put("isExternallyControlled", rv.canControl());
-        runDto.put("liveControl", liveControlDto(r, rv.steps()));
+        runDto.put("liveControl", liveControlDto(r, rv.steps(), orchestrator.liveOpRates(r.getId())));
 
         String grafanaUrl = null;
         String tpl = settings.get(ru.k6lab.server.settings.SettingsService.GRAFANA_URL_TPL, "");
@@ -500,24 +500,35 @@ public class RunApiController {
         return Map.of("ok", true);
     }
 
-    /** Живое управление интенсивностью: новый уровень в % от плана (новая ступень в отчёте). */
+    /** Живое управление интенсивностью: общий уровень в % от плана ИЛИ пометодно (opRates/opPcts) — новая ступень в отчёте. */
     @PostMapping("/runs/{id}/level")
     public Map<String, Object> setLevel(@PathVariable Long id, @RequestBody LevelPayload req, Principal user) {
-        if (req == null || req.levelPct() == null) {
-            throw new IllegalArgumentException("Укажите уровень интенсивности levelPct");
+        if (req == null) {
+            throw new IllegalArgumentException("Укажите levelPct или opRates / opPcts");
         }
-        var ch = orchestrator.setLevel(id, req.levelPct(), user != null ? user.getName() : "system");
+        String who = user != null ? user.getName() : "system";
+        boolean hasOp = (req.opRates() != null && !req.opRates().isEmpty())
+                || (req.opPcts() != null && !req.opPcts().isEmpty());
+        RunOrchestrator.LevelChange ch;
+        if (hasOp) {
+            ch = orchestrator.setOpRates(id, req.opRates(), req.opPcts(), who);
+        } else if (req.levelPct() != null) {
+            ch = orchestrator.setLevel(id, req.levelPct(), who);
+        } else {
+            throw new IllegalArgumentException("Укажите уровень интенсивности levelPct или карту операций opRates / opPcts");
+        }
         Map<String, Object> out = new LinkedHashMap<>();
         out.put("ok", true);
         out.put("levelPct", ch.appliedPct());
         out.put("vus", ch.vus());
         out.put("stepNo", ch.stepNo());
         out.put("targetRatePerSec", ch.targetRatePerSec());
+        out.put("opRates", ch.opRates());
         return out;
     }
 
     /** Состояние живого управления для страницы запуска (null - обычный запуск). */
-    static Map<String, Object> liveControlDto(Run r, List<ru.k6lab.server.run.RunStep> steps) {
+    static Map<String, Object> liveControlDto(Run r, List<ru.k6lab.server.run.RunStep> steps, Map<String, Double> liveRates) {
         var plan = RunService.livePlan(r);
         if (plan == null) {
             return null;
@@ -527,17 +538,32 @@ public class RunApiController {
         if (steps != null && !steps.isEmpty()) {
             level = steps.stream().max(Comparator.comparingInt(ru.k6lab.server.run.RunStep::getStepNo)).get().getLevelPct();
         }
+        final double effLevel = level;
+        List<Map<String, Object>> opDtos = new ArrayList<>();
+        for (var o : plan.ops()) {
+            double curRate = liveRates != null && liveRates.containsKey(o.name())
+                    ? liveRates.get(o.name())
+                    : Math.round(o.ratePerSec() * effLevel / 100.0 * 1000.0) / 1000.0;
+            double curPct = o.ratePerSec() > 0 ? Math.round(curRate / o.ratePerSec() * 1000.0) / 10.0 : 0;
+            Map<String, Object> om = new LinkedHashMap<>();
+            om.put("name", o.name());
+            om.put("ratePerSec", o.ratePerSec());
+            om.put("currentRatePerSec", curRate);
+            om.put("currentPct", curPct);
+            opDtos.add(om);
+        }
         Map<String, Object> out = new LinkedHashMap<>();
-        out.put("levelPct", level);
+        out.put("levelPct", effLevel);
         out.put("maxPct", plan.maxPct());
-        out.put("vus", plan.vusFor(level));
+        out.put("maxRatePerSec", plan.maxRatePerSec());
+        out.put("vus", plan.vusFor(effLevel));
         out.put("vusAt100", plan.vusAt100());
         out.put("maxVus", plan.maxVus());
         out.put("pacingMs", plan.pacingMs());
         out.put("totalRatePerSec", plan.totalRatePerSec());
-        out.put("targetRatePerSec", plan.totalRatePerSec() * level / 100.0);
+        out.put("targetRatePerSec", plan.totalRatePerSec() * effLevel / 100.0);
         out.put("stepPct", plan.vusAt100() > 0 ? Math.round(1000.0 / plan.vusAt100()) / 10.0 : 100);
-        out.put("ops", plan.ops().stream().map(o -> Map.of("name", o.name(), "ratePerSec", o.ratePerSec())).toList());
+        out.put("ops", opDtos);
         return out;
     }
 

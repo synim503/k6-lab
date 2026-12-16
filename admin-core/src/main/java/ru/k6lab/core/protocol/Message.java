@@ -32,6 +32,7 @@ import com.fasterxml.jackson.annotation.JsonTypeInfo;
         @Type(value = Messages.Pause.class, name = "PAUSE"),
         @Type(value = Messages.Resume.class, name = "RESUME"),
         @Type(value = Messages.ScaleVus.class, name = "SCALE_VUS"),
+        @Type(value = Messages.LivePlan.class, name = "LIVE_PLAN"),
         @Type(value = Messages.CancelPrepare.class, name = "CANCEL_PREPARE"),
 })
 public interface Message {

@@ -97,6 +97,8 @@ public class RunOrchestrator implements AgentEventListener {
         volatile boolean anchored;
         Instant stopRequestedAt;
         final Map<Long, GenCtx> gens = new LinkedHashMap<>();
+        final Map<String, Double> liveOpRates = new LinkedHashMap<>();
+        boolean liveCustomMix;
         ScheduledFuture<?> prepareTimeout;
         ScheduledFuture<?> startTimer;
         ScheduledFuture<?> escalation;
@@ -1036,12 +1038,48 @@ public class RunOrchestrator implements AgentEventListener {
         }
     }
 
-    /** Результат смены уровня живого прогона. */
-    public record LevelChange(double requestedPct, double appliedPct, int vus, int stepNo, double targetRatePerSec) {
+    private void sendLivePlanToRunning(Ctx ctx, Long runId, String planJson, int vus) {
+        int sent = 0;
+        for (GenCtx g : ctx.gens.values()) {
+            if (g.status != RunGenerator.Status.RUNNING) {
+                continue;
+            }
+            String cmdId = UUID.randomUUID().toString();
+            Message cmd = new Messages.LivePlan(cmdId, String.valueOf(runId), planJson, Math.max(0, vus));
+            AgentSession session = registry.get(g.genId)
+                    .orElseThrow(() -> new IllegalStateException("Генератор " + g.name + " не подключён"));
+            pendingCmds.put(cmdId, new CmdRef(runId, g.genId, "LIVE_PLAN"));
+            try {
+                session.send(cmd);
+                sent++;
+            } catch (RuntimeException e) {
+                pendingCmds.remove(cmdId);
+                throw e;
+            }
+        }
+        if (sent == 0) {
+            throw new IllegalStateException("Нет генераторов в состоянии RUNNING: дождитесь фактического старта нагрузки");
+        }
+    }
+
+    /** Результат смены уровня или пометодной интенсивности живого прогона. */
+    public record LevelChange(double requestedPct, double appliedPct, int vus, int stepNo, double targetRatePerSec,
+                              Map<String, Double> opRates) {
     }
 
     /** Ступень короче этого порога при следующей смене уровня не сохраняется отдельно, а заменяется новым уровнем. */
     static final long LIVE_MIN_STEP_SEC = 15;
+
+    /** Текущие целевые интенсивности операций (оп/с) активного живого прогона, если заданы; иначе null. */
+    public Map<String, Double> liveOpRates(long runId) {
+        Ctx ctx = contexts.get(runId);
+        if (ctx == null) {
+            return null;
+        }
+        synchronized (ctx) {
+            return ctx.liveOpRates.isEmpty() ? null : new LinkedHashMap<>(ctx.liveOpRates);
+        }
+    }
 
     /**
      * Живое управление интенсивностью: новый уровень (% от плана) = новое число VU управляемого сценария на всех генераторах.
@@ -1054,76 +1092,207 @@ public class RunOrchestrator implements AgentEventListener {
             throw new IllegalStateException("Запуск не выполняется");
         }
         synchronized (ctx) {
-            if (ctx.finalized || ctx.stopRequested) {
-                throw new IllegalStateException("Запуск уже останавливается или завершён");
-            }
-            Run run = runService.get(runId);
-            var plan = RunService.livePlan(run);
-            if (plan == null) {
-                throw new IllegalStateException("Запуск выполняется без живого управления интенсивностью: включите его при старте теста");
-            }
-            if (run.getStatus() != RunStatus.RUNNING || ctx.plannedStart == null) {
-                throw new IllegalStateException("Менять интенсивность можно после фактического старта теста");
-            }
+            var plan = requireLiveRunning(ctx, runId);
             if (!Double.isFinite(levelPct) || levelPct < 0 || levelPct > plan.maxPct()) {
                 throw new IllegalArgumentException("Уровень интенсивности: от 0 до " + RunService.fmtPct(plan.maxPct())
                         + " % (потолок, заданный при старте)");
             }
             int vus = plan.vusFor(levelPct);
             double applied = plan.levelFor(vus);
-            sendToRunning(ctx, runId, "SCALE_VUS", vus);
-
-            Instant now = Instant.now();
-            List<RunStep> steps = new ArrayList<>(runService.stepsOf(runId));
-            steps.sort(java.util.Comparator.comparingInt(RunStep::getStepNo));
-            Instant end = steps.isEmpty() ? now.plusSeconds(60) : steps.get(steps.size() - 1).getHoldEndAt();
-            if (!end.isAfter(now)) {
-                end = now.plusSeconds(1);
-            }
-            long settleSec = Math.max(5, Math.min(60, (long) Math.ceil(plan.pacingMs() / 1000.0)));
-            RunStep last = steps.isEmpty() ? null : steps.get(steps.size() - 1);
-            List<RunStep> out = new ArrayList<>();
-            int no;
-            if (last != null && Duration.between(last.getRampStartAt(), now).getSeconds() < LIVE_MIN_STEP_SEC) {
-                // слишком короткая полка: не плодим ступени-однодневки, а переписываем последнюю
-                for (RunStep s : steps) {
-                    if (s != last) {
-                        out.add(copyStep(s));
-                    }
-                }
-                no = last.getStepNo();
+            if (ctx.liveCustomMix) {
+                sendLivePlanToRunning(ctx, runId, plan.planJson(), vus);
+                ctx.liveCustomMix = false;
             } else {
-                for (RunStep s : steps) {
-                    RunStep c = copyStep(s);
-                    if (s == last) {
-                        c.setHoldEndAt(now);
-                        if (c.getHoldStartAt().isAfter(now)) {
-                            c.setHoldStartAt(now);
-                        }
-                    }
-                    out.add(c);
-                }
-                no = last == null ? 1 : last.getStepNo() + 1;
+                sendToRunning(ctx, runId, "SCALE_VUS", vus);
             }
-            RunStep n = new RunStep();
-            n.setRunId(runId);
-            n.setStepNo(no);
-            n.setLabel(RunService.fmtPct(applied) + "%");
-            n.setLevelPct(applied);
-            n.setRampStartAt(now);
-            Instant holdStart = now.plusSeconds(settleSec);
-            n.setHoldStartAt(holdStart.isAfter(end) ? end : holdStart);
-            n.setHoldEndAt(end);
-            out.add(n);
-            runService.replaceSteps(runId, out);
+            Map<String, Double> rates = new LinkedHashMap<>();
+            for (var op : plan.ops()) {
+                rates.put(op.name(), roundRate(op.ratePerSec() * applied / 100.0));
+            }
+            ctx.liveOpRates.clear();
+            ctx.liveOpRates.putAll(rates);
 
+            int no = recordLiveStep(runId, plan, applied, RunService.fmtPct(applied) + "%");
             double target = plan.totalRatePerSec() * applied / 100.0;
             logs.addSystem(runId, "INFO", String.format(java.util.Locale.ROOT,
                     "Живое управление: уровень %s%% (%d VU, план %.2f оп/с), ступень %d, задал %s",
                     RunService.fmtPct(applied), vus, target, no, who == null ? "system" : who));
             broadcaster.publishStatus(runId, runStatusName(ctx));
-            return new LevelChange(levelPct, applied, vus, no, target);
+            return new LevelChange(levelPct, applied, vus, no, target, rates);
         }
+    }
+
+    /**
+     * Пометодное живое управление: меняет целевую интенсивность (оп/с и/или % от базы) отдельных операций на лету
+     * в рамках одного процесса k6 без перезапуска теста. Неуказанные операции сохраняют текущий уровень.
+     */
+    public LevelChange setOpRates(Long runId, Map<String, Double> requestedRates, Map<String, Double> requestedPcts, String who) {
+        Ctx ctx = contexts.get(runId);
+        if (ctx == null) {
+            throw new IllegalStateException("Запуск не выполняется");
+        }
+        boolean hasRates = requestedRates != null && !requestedRates.isEmpty();
+        boolean hasPcts = requestedPcts != null && !requestedPcts.isEmpty();
+        if (!hasRates && !hasPcts) {
+            throw new IllegalArgumentException("Укажите хотя бы одну операцию в opRates или opPcts");
+        }
+        synchronized (ctx) {
+            var plan = requireLiveRunning(ctx, runId);
+            Map<String, Double> baseMap = new LinkedHashMap<>();
+            for (var op : plan.ops()) {
+                baseMap.put(op.name(), op.ratePerSec());
+            }
+            Map<String, Double> next = new LinkedHashMap<>();
+            if (!ctx.liveOpRates.isEmpty()) {
+                for (var op : plan.ops()) {
+                    next.put(op.name(), ctx.liveOpRates.getOrDefault(op.name(), op.ratePerSec()));
+                }
+            } else {
+                double curPct = currentStepLevelPct(runId, plan);
+                for (var op : plan.ops()) {
+                    next.put(op.name(), roundRate(op.ratePerSec() * curPct / 100.0));
+                }
+            }
+            List<String> changed = new ArrayList<>();
+            if (hasPcts) {
+                for (var e : requestedPcts.entrySet()) {
+                    String name = e.getKey();
+                    Double base = baseMap.get(name);
+                    if (base == null) {
+                        throw new IllegalArgumentException("Операция «" + name + "» не найдена в живом плане прогона");
+                    }
+                    Double pct = e.getValue();
+                    if (pct == null || !Double.isFinite(pct) || pct < 0) {
+                        throw new IllegalArgumentException("Некорректный процент для операции «" + name + "»: должно быть число >= 0");
+                    }
+                    double r = roundRate(base * pct / 100.0);
+                    next.put(name, r);
+                    changed.add(name + "=" + fmtRate(r));
+                }
+            }
+            if (hasRates) {
+                for (var e : requestedRates.entrySet()) {
+                    String name = e.getKey();
+                    if (!baseMap.containsKey(name)) {
+                        throw new IllegalArgumentException("Операция «" + name + "» не найдена в живом плане прогона");
+                    }
+                    Double r = e.getValue();
+                    if (r == null || !Double.isFinite(r) || r < 0) {
+                        throw new IllegalArgumentException("Некорректная интенсивность для операции «" + name + "»: должно быть число >= 0");
+                    }
+                    double rounded = roundRate(r);
+                    next.put(name, rounded);
+                    changed.add(name + "=" + fmtRate(rounded));
+                }
+            }
+            double totalRate = next.values().stream().mapToDouble(Double::doubleValue).sum();
+            double maxRate = plan.maxRatePerSec();
+            if (totalRate > maxRate + 1e-6) {
+                throw new IllegalArgumentException(String.format(java.util.Locale.ROOT,
+                        "Суммарная интенсивность %.2f оп/с превышает потолок %.2f оп/с (%s%%, заданный при старте)",
+                        totalRate, maxRate, RunService.fmtPct(plan.maxPct())));
+            }
+            int vus = totalRate > 0 ? Math.max(1, plan.vusForRate(totalRate)) : 0;
+            double requestedPct = plan.totalRatePerSec() > 0 ? totalRate / plan.totalRatePerSec() * 100.0 : 0;
+            double applied = plan.levelFor(vus);
+            String planJson = plan.planJson(next);
+            sendLivePlanToRunning(ctx, runId, planJson, vus);
+
+            ctx.liveOpRates.clear();
+            ctx.liveOpRates.putAll(next);
+            ctx.liveCustomMix = true;
+
+            String suffix = changed.size() == 1 ? " (" + changed.get(0) + ")"
+                    : (changed.size() <= 2 ? " (" + String.join(", ", changed) + ")" : " (изм. " + changed.size() + " оп.)");
+            String label = totalRate <= 0 ? "0% (пауза)" : RunService.fmtPct(applied) + "%" + suffix;
+            int no = recordLiveStep(runId, plan, applied, label);
+            double target = plan.totalRatePerSec() * applied / 100.0;
+            logs.addSystem(runId, "INFO", String.format(java.util.Locale.ROOT,
+                    "Живое управление (по операциям): %s · %d VU, план %.2f оп/с (%s%%), ступень %d, задал %s",
+                    String.join(", ", changed), vus, target, RunService.fmtPct(applied), no, who == null ? "system" : who));
+            broadcaster.publishStatus(runId, runStatusName(ctx));
+            return new LevelChange(requestedPct, applied, vus, no, target, new LinkedHashMap<>(next));
+        }
+    }
+
+    private ru.k6lab.core.k6config.LiveControlPlan requireLiveRunning(Ctx ctx, Long runId) {
+        if (ctx.finalized || ctx.stopRequested) {
+            throw new IllegalStateException("Запуск уже останавливается или завершён");
+        }
+        Run run = runService.get(runId);
+        var plan = RunService.livePlan(run);
+        if (plan == null) {
+            throw new IllegalStateException("Запуск выполняется без живого управления интенсивностью: включите его при старте теста");
+        }
+        if (run.getStatus() != RunStatus.RUNNING || ctx.plannedStart == null) {
+            throw new IllegalStateException("Менять интенсивность можно после фактического старта теста");
+        }
+        return plan;
+    }
+
+    private double currentStepLevelPct(Long runId, ru.k6lab.core.k6config.LiveControlPlan plan) {
+        List<RunStep> steps = runService.stepsOf(runId);
+        if (steps != null && !steps.isEmpty()) {
+            return steps.stream().max(java.util.Comparator.comparingInt(RunStep::getStepNo)).get().getLevelPct();
+        }
+        return 100.0;
+    }
+
+    private int recordLiveStep(Long runId, ru.k6lab.core.k6config.LiveControlPlan plan, double applied, String label) {
+        Instant now = Instant.now();
+        List<RunStep> steps = new ArrayList<>(runService.stepsOf(runId));
+        steps.sort(java.util.Comparator.comparingInt(RunStep::getStepNo));
+        Instant end = steps.isEmpty() ? now.plusSeconds(60) : steps.get(steps.size() - 1).getHoldEndAt();
+        if (!end.isAfter(now)) {
+            end = now.plusSeconds(1);
+        }
+        long settleSec = Math.max(5, Math.min(60, (long) Math.ceil(plan.pacingMs() / 1000.0)));
+        RunStep last = steps.isEmpty() ? null : steps.get(steps.size() - 1);
+        List<RunStep> out = new ArrayList<>();
+        int no;
+        if (last != null && Duration.between(last.getRampStartAt(), now).getSeconds() < LIVE_MIN_STEP_SEC) {
+            for (RunStep s : steps) {
+                if (s != last) {
+                    out.add(copyStep(s));
+                }
+            }
+            no = last.getStepNo();
+        } else {
+            for (RunStep s : steps) {
+                RunStep c = copyStep(s);
+                if (s == last) {
+                    c.setHoldEndAt(now);
+                    if (c.getHoldStartAt().isAfter(now)) {
+                        c.setHoldStartAt(now);
+                    }
+                }
+                out.add(c);
+            }
+            no = last == null ? 1 : last.getStepNo() + 1;
+        }
+        RunStep n = new RunStep();
+        n.setRunId(runId);
+        n.setStepNo(no);
+        n.setLabel(label.length() > 64 ? label.substring(0, 63) + "…" : label);
+        n.setLevelPct(applied);
+        n.setRampStartAt(now);
+        Instant holdStart = now.plusSeconds(settleSec);
+        n.setHoldStartAt(holdStart.isAfter(end) ? end : holdStart);
+        n.setHoldEndAt(end);
+        out.add(n);
+        runService.replaceSteps(runId, out);
+        return no;
+    }
+
+    private static double roundRate(double v) {
+        return Math.round(v * 1000.0) / 1000.0;
+    }
+
+    private static String fmtRate(double v) {
+        if (v == Math.floor(v)) {
+            return String.valueOf((long) v);
+        }
+        return String.format(java.util.Locale.ROOT, "%.2f", v).replaceAll("0+$", "").replaceAll("\\.$", "");
     }
 
     private static RunStep copyStep(RunStep s) {

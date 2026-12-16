@@ -355,7 +355,7 @@ func (c *Conn) onMessage(data []byte, receivedAt int64) bool {
 		var p Ping
 		_ = json.Unmarshal(data, &p)
 		c.SendTransient(Pong{Type: "PONG", PingID: p.PingID, T1: p.T1, T2: receivedAt, T3: time.Now().UnixMilli()})
-	case "PREPARE", "CANCEL_PREPARE", "START", "STOP", "ABORT", "PAUSE", "RESUME", "SCALE_VUS", "STOP_ALL", "CLEANUP", "CONTROL":
+	case "PREPARE", "CANCEL_PREPARE", "START", "STOP", "ABORT", "PAUSE", "RESUME", "SCALE_VUS", "LIVE_PLAN", "STOP_ALL", "CLEANUP", "CONTROL":
 		// Отправляем в упорядоченную очередь одного воркера: readLoop никогда не блокируется на тяжёлых командах
 		// (PING/PONG и ACK обрабатываются мгновенно), а PREPARE->CANCEL_PREPARE и START->STOP не обгоняют друг друга.
 		c.enqueueCommand(typ, data)
