@@ -49,7 +49,8 @@ public class SandboxService {
     static final int MAX_FILES = 500;
     static final long MAX_TOTAL_BYTES = 50L * 1024 * 1024;
     private static final int MAX_LINES = 20_000;
-    private static final int MAX_LINE_CHARS = 4_000;
+    private static final int MAX_LINE_CHARS = 65_536;
+    private static final int MAX_SESSION_CHARS = 8 * 1024 * 1024;
     private static final int MAX_ACTIVE = 3;
     private static final long KEEP_MS = 30 * 60_000L;
 
@@ -74,6 +75,8 @@ public class SandboxService {
         final Path dir;
         final SecretMasker masker;
         final List<Line> lines = new ArrayList<>();
+        long totalChars;
+        boolean truncatedNoticeAdded;
         volatile Process process;
         volatile boolean done;
         volatile Integer exitCode;
@@ -411,20 +414,28 @@ public class SandboxService {
         String masked = s.masker.mask(text == null ? "" : text);
         String t = masked.length() > MAX_LINE_CHARS ? masked.substring(0, MAX_LINE_CHARS) + "…" : masked;
         synchronized (s.lines) {
-            if (s.lines.size() < MAX_LINES) {
+            if (s.lines.size() < MAX_LINES && s.totalChars + t.length() <= MAX_SESSION_CHARS) {
                 s.lines.add(new Line(System.currentTimeMillis(), level, t));
-            } else if (s.lines.size() == MAX_LINES) {
-                s.lines.add(new Line(System.currentTimeMillis(), "WARN", "… вывод обрезан (больше " + MAX_LINES + " строк)"));
+                s.totalChars += t.length();
+            } else if (!s.truncatedNoticeAdded) {
+                s.truncatedNoticeAdded = true;
+                s.lines.add(new Line(System.currentTimeMillis(), "WARN",
+                        "… вывод обрезан (превышен лимит буфера отладки: " + MAX_LINES + " строк / 8 МБ)"));
             }
         }
     }
 
-    /** Уровень по формату лога k6 (level=warn ...), для остального вывода (итог, console.log) - INFO. */
+    /** Уровень по формату лога k6 (time="..." level=warning msg=...), для остального вывода (итог, console.log) - INFO. */
     static String level(String line) {
-        int i = line.indexOf("level=");
+        if (line == null || line.isEmpty()) {
+            return "INFO";
+        }
+        int msgIdx = line.indexOf(" msg=");
+        String header = msgIdx > 0 ? line.substring(0, msgIdx) : line;
+        int i = header.startsWith("level=") ? 0 : header.indexOf(" level=");
         if (i >= 0) {
-            String rest = line.substring(i + 6);
-            if (rest.startsWith("error") || rest.startsWith("fatal")) {
+            String rest = header.substring(i + (header.startsWith("level=") ? 6 : 7));
+            if (rest.startsWith("error") || rest.startsWith("fatal") || rest.startsWith("panic")) {
                 return "ERROR";
             }
             if (rest.startsWith("warn")) {
@@ -433,6 +444,13 @@ public class SandboxService {
             if (rest.startsWith("debug")) {
                 return "DEBUG";
             }
+            return "INFO";
+        }
+        if (line.startsWith("ERRO[")) {
+            return "ERROR";
+        }
+        if (line.startsWith("WARN[")) {
+            return "WARN";
         }
         return "INFO";
     }

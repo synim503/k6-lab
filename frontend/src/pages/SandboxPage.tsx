@@ -8,22 +8,35 @@ import { confirmDiscardIfDirty, useUnsavedChangesGuard } from '@/hooks/useUnsave
 import { MonacoEditor } from '@/components/ui/MonacoEditor';
 import { SCRIPT_EXAMPLES, type ScriptExampleTemplate } from '@/data/scriptExamples';
 import {
+  formatEntriesForClipboard,
+  parseSandboxLogLines,
+  type ParsedSandboxEntry,
+} from '@/lib/k6LogFormatter';
+import {
   AlertTriangle,
   ArrowLeft,
   BookOpen,
   Bug,
+  ChevronDown,
+  ChevronRight,
   Clipboard,
+  Download,
   Eraser,
   FilePlus,
+  GripHorizontal,
   List,
+  Maximize2,
+  Minimize2,
   Play,
   Save,
+  Search,
   Square,
   Star,
   Terminal,
   Trash2,
   Upload,
   WrapText,
+  X,
 } from 'lucide-react';
 import { toast } from 'sonner';
 
@@ -92,11 +105,24 @@ export function SandboxPage() {
   const [running, setRunning] = useState(false);
   const [lines, setLines] = useState<{ t: number; level: string; text: string }[]>([]);
   const [exitInfo, setExitInfo] = useState<{ text: string; ok: boolean } | null>(null);
-  const [logLevelFilter, setLogLevelFilter] = useState<'' | 'WARN' | 'ERROR'>('');
+  const [logFilter, setLogFilter] = useState<'ALL' | 'CONSOLE' | 'HTTP' | 'SUMMARY' | 'WARN' | 'ERROR'>('ALL');
+  const [logSearch, setLogSearch] = useState('');
+  const [logRawMode, setLogRawMode] = useState(false);
   const [logWrap, setLogWrap] = useState(true);
+  const [logExpanded, setLogExpanded] = useState(false);
+  const [logHeight, setLogHeight] = useState<number>(() => {
+    try {
+      const saved = Number(localStorage.getItem('k6lab.sandbox.logHeight'));
+      if (Number.isFinite(saved) && saved >= 260 && saved <= 960) return saved;
+    } catch {
+      // ignore storage errors
+    }
+    return 460;
+  });
+  const [openHttpHeaders, setOpenHttpHeaders] = useState<Record<number, boolean>>({});
   const [dragOver, setDragOver] = useState(false);
 
-  const logBoxRef = useRef<HTMLPreElement | null>(null);
+  const logBoxRef = useRef<HTMLDivElement | null>(null);
   const loadSeqRef = useRef(0);
   const runSeqRef = useRef(0);
 
@@ -376,6 +402,7 @@ export function SandboxPage() {
     // Сбрасываем старую сессию ДО запроса, чтобы исключить чтение логов предыдущего запуска
     setActiveSession(null);
     setLines([]);
+    setOpenHttpHeaders({});
     setExitInfo(null);
     setStarting(true);
 
@@ -410,9 +437,14 @@ export function SandboxPage() {
     await apiFetch(`/scripts/sandbox/${activeSession.id}/stop`, { method: 'POST' }).catch(() => {});
   }, [activeSession]);
 
-  // Глобальные горячие клавиши Ctrl+Enter (прогнать) и Ctrl+S (сохранить) вне Monaco
+  // Глобальные горячие клавиши Ctrl+Enter (прогнать), Ctrl+S (сохранить) и Esc (свернуть полный экран лога)
   useEffect(() => {
     const onKeyDown = (e: KeyboardEvent) => {
+      if (e.key === 'Escape' && logExpanded) {
+        e.preventDefault();
+        setLogExpanded(false);
+        return;
+      }
       if ((e.ctrlKey || e.metaKey) && e.key === 'Enter') {
         e.preventDefault();
         handleRun();
@@ -423,7 +455,32 @@ export function SandboxPage() {
     };
     window.addEventListener('keydown', onKeyDown);
     return () => window.removeEventListener('keydown', onKeyDown);
-  }, [handleRun]);
+  }, [handleRun, logExpanded]);
+
+  const startResizeLogHeight = useCallback(
+    (e: React.MouseEvent<HTMLDivElement>, direction: 1 | -1) => {
+      e.preventDefault();
+      const startY = e.clientY;
+      const startH = logHeight;
+      const onMove = (ev: MouseEvent) => {
+        const delta = (ev.clientY - startY) * direction;
+        const next = Math.max(260, Math.min(960, Math.round(startH + delta)));
+        setLogHeight(next);
+        try {
+          localStorage.setItem('k6lab.sandbox.logHeight', String(next));
+        } catch {
+          // ignore
+        }
+      };
+      const onUp = () => {
+        window.removeEventListener('mousemove', onMove);
+        window.removeEventListener('mouseup', onUp);
+      };
+      window.addEventListener('mousemove', onMove);
+      window.addEventListener('mouseup', onUp);
+    },
+    [logHeight]
+  );
 
   const importLocalFiles = (fileList: FileList | File[]) => {
     const arr = Array.from(fileList);
@@ -502,27 +559,94 @@ export function SandboxPage() {
     }
   };
 
-  const visibleLines = useMemo(() => {
-    if (!logLevelFilter) return lines;
-    return lines.filter((ln) => {
-      const lv = String(ln.level || '').toUpperCase();
-      if (logLevelFilter === 'ERROR') {
-        return lv === 'ERROR' || lv === 'ERR' || ln.text.includes('level=error') || ln.text.includes('ERRO');
+  const parsedEntries = useMemo(() => parseSandboxLogLines(lines), [lines]);
+
+  const logCounts = useMemo(() => {
+    let consoleCnt = 0;
+    let httpCnt = 0;
+    let warnCnt = 0;
+    let errCnt = 0;
+    let hasSummary = false;
+    for (const e of parsedEntries) {
+      if (e.kind === 'console') consoleCnt++;
+      if (e.kind === 'http') httpCnt++;
+      if (e.kind === 'summary') hasSummary = true;
+      if (e.level === 'ERROR') {
+        errCnt++;
+        warnCnt++;
+      } else if (e.level === 'WARN') {
+        warnCnt++;
       }
-      if (logLevelFilter === 'WARN') {
-        return (
-          lv === 'WARN' ||
-          lv === 'ERROR' ||
-          lv === 'ERR' ||
-          ln.text.includes('level=warn') ||
-          ln.text.includes('level=error') ||
-          ln.text.includes('WARN') ||
-          ln.text.includes('ERRO')
-        );
+    }
+    return { consoleCnt, httpCnt, warnCnt, errCnt, hasSummary };
+  }, [parsedEntries]);
+
+  const filteredEntries = useMemo(() => {
+    const q = logSearch.trim().toLowerCase();
+    return parsedEntries.filter((e) => {
+      if (logFilter === 'CONSOLE' && e.kind !== 'console') return false;
+      if (logFilter === 'HTTP' && e.kind !== 'http') return false;
+      if (logFilter === 'SUMMARY' && e.kind !== 'summary') return false;
+      if (logFilter === 'ERROR' && e.level !== 'ERROR') return false;
+      if (logFilter === 'WARN' && e.level !== 'WARN' && e.level !== 'ERROR') return false;
+      if (q) {
+        const hay = [
+          e.title,
+          e.body,
+          e.jsonBlock || '',
+          e.errorDetail || '',
+          e.hintDetail || '',
+          e.rawText,
+        ]
+          .join('\n')
+          .toLowerCase();
+        if (!hay.includes(q)) return false;
       }
       return true;
     });
-  }, [lines, logLevelFilter]);
+  }, [parsedEntries, logFilter, logSearch]);
+
+  const renderGroups = useMemo(() => {
+    const groups: (
+      | { type: 'entry'; entry: ParsedSandboxEntry }
+      | { type: 'summary-block'; entries: ParsedSandboxEntry[] }
+    )[] = [];
+    for (const entry of filteredEntries) {
+      if (entry.kind === 'summary') {
+        const prev = groups[groups.length - 1];
+        if (prev && prev.type === 'summary-block') {
+          prev.entries.push(entry);
+        } else {
+          groups.push({ type: 'summary-block', entries: [entry] });
+        }
+      } else {
+        groups.push({ type: 'entry', entry });
+      }
+    }
+    return groups;
+  }, [filteredEntries]);
+
+  const copyCurrentLog = useCallback(() => {
+    const text = logRawMode
+      ? filteredEntries.map((e) => e.rawText).join('\n')
+      : formatEntriesForClipboard(filteredEntries);
+    navigator.clipboard.writeText(text);
+    toast.success('Лог скопирован в буфер обмена');
+  }, [filteredEntries, logRawMode]);
+
+  const downloadCurrentLog = useCallback(() => {
+    const text = logRawMode
+      ? filteredEntries.map((e) => e.rawText).join('\n')
+      : formatEntriesForClipboard(filteredEntries);
+    const blob = new Blob([text], { type: 'text/plain;charset=utf-8' });
+    const url = URL.createObjectURL(blob);
+    const a = document.createElement('a');
+    a.href = url;
+    const baseName = existingScript?.name || 'sandbox';
+    a.download = `${baseName}-k6-debug.log`;
+    a.click();
+    URL.revokeObjectURL(url);
+  }, [filteredEntries, logRawMode, existingScript]);
 
   if (isLoading) return <Spinner label="Загрузка отладчика…" />;
 
@@ -848,7 +972,9 @@ export function SandboxPage() {
                 placeholder={'BASE_URL=http://stand.example\nAPI_USER=test'}
                 className="font-mono text-xs"
               />
-              <div className="text-[11px] text-slate-400 mt-0.5">По одной на строку. Секреты админки здесь не подставляются.</div>
+              <div className="text-[11px] text-slate-400 mt-0.5">
+                По одной на строку. Поддерживаются ссылки <code className="font-mono">{'${secret:NAME}'}</code> (в логе маскируются).
+              </div>
             </div>
 
             <details className="pt-1 border-t border-slate-100">
@@ -946,109 +1072,568 @@ export function SandboxPage() {
             )}
           </div>
 
-          {/* Консоль вывода k6 */}
-          <Card className="overflow-hidden border-slate-800 bg-slate-950 text-slate-200">
-            <div className="flex flex-wrap items-center gap-2 border-b border-slate-800 px-3 py-1.5 text-xs">
-              <span className="font-semibold text-slate-300 inline-flex items-center gap-1.5">
-                <Terminal className="h-3.5 w-3.5 text-indigo-400" />
+          {/* Консоль вывода k6 (увеличенная, с растягиванием по высоте и полноэкранным режимом) */}
+          {logExpanded && (
+            <div
+              className="fixed inset-0 z-40 bg-slate-950/70 backdrop-blur-[1px]"
+              onClick={() => setLogExpanded(false)}
+            />
+          )}
+
+          <Card
+            className={
+              logExpanded
+                ? 'fixed inset-3 z-50 flex flex-col overflow-hidden border-slate-700 bg-slate-950 text-slate-200 shadow-2xl'
+                : 'flex flex-col overflow-hidden border-slate-800 bg-slate-950 text-slate-200'
+            }
+          >
+            {/* Верхняя полоса перетаскивания высоты (в обычном режиме) */}
+            {!logExpanded && (
+              <div
+                onMouseDown={(e) => startResizeLogHeight(e, -1)}
+                title="Потяните вверх/вниз для изменения высоты окна лога"
+                className="group flex h-2 cursor-ns-resize items-center justify-center bg-slate-900/90 hover:bg-indigo-950/80 border-b border-slate-800/80 transition-colors"
+              >
+                <GripHorizontal className="h-3 w-3 text-slate-600 group-hover:text-indigo-400" />
+              </div>
+            )}
+
+            {/* Шапка консоли */}
+            <div
+              onDoubleClick={() => setLogExpanded((v) => !v)}
+              className="flex flex-wrap items-center gap-2 border-b border-slate-800 bg-slate-900/70 px-3 py-2 text-xs"
+            >
+              <span className="font-semibold text-slate-200 inline-flex items-center gap-1.5">
+                <Terminal className="h-4 w-4 text-indigo-400" />
                 Лог k6
               </span>
 
-              <div className="inline-flex rounded-md border border-slate-700 overflow-hidden ml-2">
+              {/* Фильтры по категориям и уровням */}
+              <div className="inline-flex flex-wrap rounded-md border border-slate-700 overflow-hidden ml-1">
                 {(
                   [
-                    ['', 'Все'],
-                    ['WARN', 'WARN+'],
-                    ['ERROR', 'ERROR'],
+                    ['ALL', 'Все', 0],
+                    ['CONSOLE', 'Скрипт', logCounts.consoleCnt],
+                    ['HTTP', 'HTTP', logCounts.httpCnt],
+                    ['SUMMARY', 'Итоги', logCounts.hasSummary ? 1 : 0],
+                    ['WARN', 'WARN+', logCounts.warnCnt],
+                    ['ERROR', 'ERROR', logCounts.errCnt],
                   ] as const
-                ).map(([lvl, title]) => (
-                  <button
-                    key={title}
-                    type="button"
-                    onClick={() => setLogLevelFilter(lvl)}
-                    className={`px-2 py-0.5 text-[11px] font-medium border-r last:border-r-0 border-slate-700 cursor-pointer ${
-                      logLevelFilter === lvl ? 'bg-indigo-600 text-white' : 'bg-slate-900 text-slate-400 hover:text-slate-200'
-                    }`}
-                  >
-                    {title}
-                  </button>
-                ))}
+                ).map(([key, title, cnt]) => {
+                  const active = logFilter === key;
+                  return (
+                    <button
+                      key={key}
+                      type="button"
+                      onClick={() => setLogFilter(key)}
+                      className={`inline-flex items-center gap-1 px-2.5 py-1 text-[11px] font-medium border-r last:border-r-0 border-slate-700 cursor-pointer transition-colors ${
+                        active
+                          ? key === 'ERROR'
+                            ? 'bg-rose-600 text-white'
+                            : 'bg-indigo-600 text-white'
+                          : 'bg-slate-900 text-slate-400 hover:text-slate-200 hover:bg-slate-800/80'
+                      }`}
+                    >
+                      <span>{title}</span>
+                      {cnt > 0 && key !== 'SUMMARY' && (
+                        <span
+                          className={`rounded-full px-1.5 text-[10px] leading-4 ${
+                            active
+                              ? 'bg-white/20 text-white'
+                              : key === 'ERROR'
+                                ? 'bg-rose-950 text-rose-300'
+                                : key === 'WARN'
+                                  ? 'bg-amber-950 text-amber-300'
+                                  : 'bg-slate-800 text-slate-300'
+                          }`}
+                        >
+                          {cnt}
+                        </span>
+                      )}
+                    </button>
+                  );
+                })}
               </div>
 
-              {exitInfo && (
-                <span className={`font-mono text-[11px] ml-2 ${exitInfo.ok ? 'text-emerald-400' : 'text-amber-400'}`}>
-                  {exitInfo.text}
+              {/* Поиск по логу */}
+              <div className="relative flex items-center">
+                <Search className="pointer-events-none absolute left-2 h-3.5 w-3.5 text-slate-500" />
+                <input
+                  type="text"
+                  value={logSearch}
+                  onChange={(e) => setLogSearch(e.target.value)}
+                  placeholder="Поиск в логе…"
+                  className="h-7 w-40 sm:w-48 rounded-md border border-slate-700 bg-slate-900 pl-7 pr-6 text-[11px] text-slate-200 placeholder:text-slate-500 focus:border-indigo-500 focus:outline-none"
+                />
+                {logSearch && (
+                  <button
+                    type="button"
+                    onClick={() => setLogSearch('')}
+                    className="absolute right-1.5 text-slate-500 hover:text-slate-300 cursor-pointer"
+                    title="Сбросить поиск"
+                  >
+                    <X className="h-3 w-3" />
+                  </button>
+                )}
+              </div>
+
+              {running ? (
+                <span className="inline-flex items-center gap-1.5 font-mono text-[11px] text-sky-400 ml-1">
+                  <span className="h-2 w-2 rounded-full bg-sky-400 animate-pulse" />
+                  выполняется ({execFn})…
                 </span>
+              ) : (
+                exitInfo && (
+                  <span
+                    className={`font-mono text-[11px] ml-1 px-2 py-0.5 rounded ${
+                      exitInfo.ok
+                        ? 'bg-emerald-950/70 text-emerald-300 border border-emerald-800/60'
+                        : 'bg-amber-950/70 text-amber-300 border border-amber-800/60'
+                    }`}
+                  >
+                    {exitInfo.text}
+                  </span>
+                )
               )}
 
-              <div className="ml-auto flex items-center gap-1">
+              <div className="ml-auto flex flex-wrap items-center gap-1.5">
+                {/* В развёрнутом режиме можно перезапускать и останавливать прямо из шапки лога */}
+                {logExpanded &&
+                  (running ? (
+                    <button
+                      type="button"
+                      onClick={handleStop}
+                      className="inline-flex items-center gap-1 rounded-md bg-rose-600 hover:bg-rose-500 px-2.5 py-1 text-[11px] font-semibold text-white cursor-pointer"
+                    >
+                      <Square className="h-3 w-3 fill-current" />
+                      Стоп
+                    </button>
+                  ) : (
+                    <button
+                      type="button"
+                      disabled={starting || !initData?.k6Version || Object.keys(files).length === 0}
+                      onClick={handleRun}
+                      className="inline-flex items-center gap-1 rounded-md bg-emerald-600 hover:bg-emerald-500 disabled:opacity-50 px-2.5 py-1 text-[11px] font-semibold text-white cursor-pointer"
+                    >
+                      <Play className="h-3 w-3 fill-current" />
+                      Прогнать
+                    </button>
+                  ))}
+
+                {/* Переключатель Форматированный / Сырой (RAW) */}
+                <button
+                  type="button"
+                  onClick={() => setLogRawMode((v) => !v)}
+                  title={
+                    logRawMode
+                      ? 'Включён сырой вывод k6 (нажмите для структурированного форматирования)'
+                      : 'Включено умное форматирование k6 (нажмите для просмотра сырого logfmt)'
+                  }
+                  className={`rounded-md border px-2 py-0.5 text-[11px] font-mono cursor-pointer transition-colors ${
+                    logRawMode
+                      ? 'border-amber-700/70 bg-amber-950/60 text-amber-300'
+                      : 'border-indigo-700/60 bg-indigo-950/50 text-indigo-300 hover:bg-indigo-900/50'
+                  }`}
+                >
+                  {logRawMode ? 'RAW' : 'Формат'}
+                </button>
+
                 <button
                   type="button"
                   onClick={() => setLogWrap((v) => !v)}
-                  title="Перенос строк"
-                  className={`rounded p-1 cursor-pointer ${
-                    logWrap ? 'bg-slate-800 text-white' : 'text-slate-400 hover:bg-slate-800'
+                  title={logWrap ? 'Перенос длинных строк включён' : 'Перенос длинных строк выключен'}
+                  className={`rounded p-1.5 cursor-pointer ${
+                    logWrap ? 'bg-slate-800 text-white' : 'text-slate-400 hover:bg-slate-800 hover:text-white'
                   }`}
                 >
                   <WrapText className="h-3.5 w-3.5" />
                 </button>
                 <button
                   type="button"
-                  onClick={() => {
-                    navigator.clipboard.writeText(visibleLines.map((l) => l.text).join('\n'));
-                    toast.success('Лог скопирован');
-                  }}
+                  disabled={filteredEntries.length === 0}
+                  onClick={copyCurrentLog}
                   title="Копировать лог"
-                  className="rounded p-1 text-slate-400 hover:bg-slate-800 hover:text-white cursor-pointer"
+                  className="rounded p-1.5 text-slate-400 hover:bg-slate-800 hover:text-white disabled:opacity-40 cursor-pointer"
                 >
                   <Clipboard className="h-3.5 w-3.5" />
                 </button>
                 <button
                   type="button"
+                  disabled={filteredEntries.length === 0}
+                  onClick={downloadCurrentLog}
+                  title="Скачать лог (.log)"
+                  className="rounded p-1.5 text-slate-400 hover:bg-slate-800 hover:text-white disabled:opacity-40 cursor-pointer"
+                >
+                  <Download className="h-3.5 w-3.5" />
+                </button>
+                <button
+                  type="button"
                   onClick={() => {
                     setLines([]);
+                    setOpenHttpHeaders({});
                     setExitInfo(null);
                   }}
                   title="Очистить лог"
-                  className="rounded p-1 text-slate-400 hover:bg-slate-800 hover:text-white cursor-pointer"
+                  className="rounded p-1.5 text-slate-400 hover:bg-slate-800 hover:text-white cursor-pointer"
                 >
                   <Eraser className="h-3.5 w-3.5" />
+                </button>
+
+                <button
+                  type="button"
+                  onClick={() => setLogExpanded((v) => !v)}
+                  title={logExpanded ? 'Свернуть обратно (Esc)' : 'Развернуть окно лога на весь экран'}
+                  className="inline-flex items-center gap-1 rounded-md border border-slate-700 bg-slate-800 hover:bg-slate-700 px-2.5 py-1 text-[11px] font-medium text-slate-100 cursor-pointer"
+                >
+                  {logExpanded ? (
+                    <>
+                      <Minimize2 className="h-3.5 w-3.5 text-indigo-400" />
+                      <span>Свернуть</span>
+                    </>
+                  ) : (
+                    <>
+                      <Maximize2 className="h-3.5 w-3.5 text-indigo-400" />
+                      <span>Развернуть</span>
+                    </>
+                  )}
                 </button>
               </div>
             </div>
 
-            <pre
+            {/* Основная область вывода лога */}
+            <div
               ref={logBoxRef}
-              className={`h-56 overflow-auto p-3 font-mono text-xs m-0 space-y-0.5 ${
-                logWrap ? 'whitespace-pre-wrap break-all' : 'whitespace-pre'
-              }`}
+              style={logExpanded ? undefined : { height: `${logHeight}px` }}
+              className={`${
+                logExpanded ? 'flex-1 min-h-0' : ''
+              } overflow-auto p-3 font-mono text-xs leading-relaxed`}
             >
-              {visibleLines.length === 0 ? (
-                <span className="text-slate-500">
+              {filteredEntries.length === 0 ? (
+                <div className="flex h-full min-h-32 items-center justify-center text-slate-500">
                   {lines.length === 0
-                    ? 'Нажмите «Прогнать», чтобы выполнить скрипт и увидеть вывод k6…'
-                    : 'Нет строк для выбранного уровня фильтра.'}
-                </span>
-              ) : (
-                visibleLines.map((ln, idx) => {
-                  const lv = String(ln.level || '').toUpperCase();
-                  return (
+                    ? 'Нажмите «Прогнать (Ctrl+Enter)», чтобы выполнить скрипт и увидеть структурированный вывод k6…'
+                    : 'Нет записей, подходящих под выбранный фильтр или поисковый запрос.'}
+                </div>
+              ) : logRawMode ? (
+                <pre
+                  className={`m-0 font-mono text-xs leading-5 ${
+                    logWrap ? 'whitespace-pre-wrap break-words' : 'whitespace-pre'
+                  }`}
+                >
+                  {filteredEntries.map((e) => (
                     <div
-                      key={idx}
+                      key={e.index}
                       className={
-                        lv === 'ERROR' || lv === 'ERR' || ln.text.includes('level=error') || ln.text.includes('ERRO')
+                        e.level === 'ERROR'
                           ? 'text-rose-400'
-                          : lv === 'WARN' || ln.text.includes('level=warn') || ln.text.includes('WARN')
+                          : e.level === 'WARN'
                             ? 'text-amber-300'
                             : 'text-slate-200'
                       }
                     >
-                      {ln.text}
+                      {e.rawText}
                     </div>
-                  );
-                })
+                  ))}
+                </pre>
+              ) : (
+                <div className="space-y-2">
+                  {renderGroups.map((grp, gIdx) => {
+                    if (grp.type === 'summary-block') {
+                      return (
+                        <div
+                          key={`sum-${gIdx}`}
+                          className="rounded-lg border border-slate-800 bg-slate-900/75 px-3.5 py-2.5 overflow-x-auto"
+                        >
+                          <div className="mb-1.5 flex items-center justify-between border-b border-slate-800/80 pb-1 text-[11px] text-slate-400">
+                            <span className="font-semibold text-indigo-300">Итоговая сводка метрик и проверок k6</span>
+                            <span>{grp.entries.filter((x) => x.summaryStyle !== 'blank').length} стр.</span>
+                          </div>
+                          <div className="whitespace-pre leading-5">
+                            {grp.entries.map((se) => {
+                              if (se.summaryStyle === 'blank') {
+                                return <div key={se.index} className="h-2" />;
+                              }
+                              const rowCls =
+                                se.summaryStyle === 'banner'
+                                  ? 'text-indigo-300 font-bold pt-0.5'
+                                  : se.summaryStyle === 'section'
+                                    ? 'text-sky-300 font-semibold pt-1'
+                                    : se.summaryStyle === 'check-pass'
+                                      ? 'text-emerald-400 font-medium'
+                                      : se.summaryStyle === 'check-fail'
+                                        ? 'text-rose-400 font-semibold'
+                                        : se.summaryStyle === 'metric-warn'
+                                          ? 'text-amber-300'
+                                          : 'text-slate-200';
+                              return (
+                                <div key={se.index} className={rowCls}>
+                                  {se.rawText}
+                                </div>
+                              );
+                            })}
+                          </div>
+                        </div>
+                      );
+                    }
+
+                    const e = grp.entry;
+
+                    if (e.kind === 'command') {
+                      return (
+                        <div
+                          key={e.index}
+                          className="flex items-center gap-2 rounded-lg border border-slate-800 bg-slate-900/90 px-3 py-1.5 text-[11px] text-slate-300"
+                        >
+                          <span className="text-indigo-400 font-bold select-none">❯</span>
+                          <span className={logWrap ? 'whitespace-pre-wrap break-words' : 'whitespace-pre'}>
+                            {e.title.replace(/^\$\s*/, '')}
+                          </span>
+                        </div>
+                      );
+                    }
+
+                    if (e.kind === 'system') {
+                      return (
+                        <div
+                          key={e.index}
+                          className={`flex items-start gap-2 rounded-md px-2.5 py-1 text-[11px] ${
+                            e.level === 'WARN'
+                              ? 'bg-amber-950/30 text-amber-300 border border-amber-900/50'
+                              : 'bg-slate-900/50 text-slate-400'
+                          }`}
+                        >
+                          {e.timeShort && <span className="text-slate-500 shrink-0 tabular-nums">{e.timeShort}</span>}
+                          <span className="rounded bg-slate-800 px-1.5 py-0.2 text-[10px] font-semibold text-slate-400 shrink-0">
+                            k6
+                          </span>
+                          <span className={logWrap ? 'whitespace-pre-wrap break-words' : 'whitespace-pre'}>
+                            {e.title}
+                          </span>
+                        </div>
+                      );
+                    }
+
+                    if (e.kind === 'console') {
+                      const badgeCls =
+                        e.level === 'ERROR'
+                          ? 'bg-rose-950 text-rose-300 border-rose-800/70'
+                          : e.level === 'WARN'
+                            ? 'bg-amber-950 text-amber-300 border-amber-800/70'
+                            : 'bg-cyan-950/70 text-cyan-300 border-cyan-800/60';
+                      const badgeLabel = e.level === 'ERROR' ? 'ERR' : e.level === 'WARN' ? 'WARN' : 'LOG';
+                      return (
+                        <div
+                          key={e.index}
+                          className={`rounded-lg border px-3 py-1.5 ${
+                            e.level === 'ERROR'
+                              ? 'border-rose-900/60 bg-rose-950/20'
+                              : e.level === 'WARN'
+                                ? 'border-amber-900/50 bg-amber-950/15'
+                                : 'border-slate-800/80 bg-slate-900/40'
+                          }`}
+                        >
+                          <div className="flex items-start gap-2">
+                            {e.timeShort && (
+                              <span className="text-slate-500 text-[11px] shrink-0 tabular-nums pt-0.5">
+                                {e.timeShort}
+                              </span>
+                            )}
+                            <span
+                              className={`rounded border px-1.5 py-0.2 text-[10px] font-semibold shrink-0 mt-0.5 ${badgeCls}`}
+                            >
+                              {badgeLabel}
+                            </span>
+                            {e.vu && (
+                              <span className="text-[10px] text-slate-500 shrink-0 pt-0.5">VU#{e.vu}</span>
+                            )}
+                            <div className="min-w-0 flex-1 space-y-1.5">
+                              {e.title && (
+                                <div
+                                  className={`${
+                                    logWrap ? 'whitespace-pre-wrap break-words' : 'whitespace-pre overflow-x-auto'
+                                  } ${
+                                    e.level === 'ERROR'
+                                      ? 'text-rose-200'
+                                      : e.level === 'WARN'
+                                        ? 'text-amber-200'
+                                        : 'text-slate-100'
+                                  }`}
+                                >
+                                  {e.title}
+                                </div>
+                              )}
+                              {e.jsonBlock && (
+                                <pre
+                                  className={`m-0 rounded-md border border-slate-800 bg-slate-950/90 px-3 py-2 text-[11px] leading-5 text-emerald-200 overflow-x-auto ${
+                                    logWrap ? 'whitespace-pre-wrap break-words' : 'whitespace-pre'
+                                  }`}
+                                >
+                                  {e.jsonBlock}
+                                </pre>
+                              )}
+                            </div>
+                          </div>
+                        </div>
+                      );
+                    }
+
+                    if (e.kind === 'http' && e.http) {
+                      const isReq = e.http.direction === 'request';
+                      const sc = e.http.statusCode;
+                      const statusBorder = isReq
+                        ? 'border-sky-900/60 bg-sky-950/15'
+                        : sc !== null && sc >= 500
+                          ? 'border-rose-900/70 bg-rose-950/20'
+                          : sc !== null && sc >= 400
+                            ? 'border-amber-900/70 bg-amber-950/20'
+                            : 'border-emerald-900/60 bg-emerald-950/15';
+                      const pillCls = isReq
+                        ? 'bg-sky-950 text-sky-300 border-sky-800'
+                        : sc !== null && sc >= 500
+                          ? 'bg-rose-950 text-rose-300 border-rose-800'
+                          : sc !== null && sc >= 400
+                            ? 'bg-amber-950 text-amber-300 border-amber-800'
+                            : 'bg-emerald-950 text-emerald-300 border-emerald-800';
+                      const headersOpen = openHttpHeaders[e.index] ?? e.http.headers.length <= 6;
+
+                      return (
+                        <div key={e.index} className={`rounded-lg border p-2.5 space-y-2 ${statusBorder}`}>
+                          <div className="flex flex-wrap items-center gap-2">
+                            {e.timeShort && (
+                              <span className="text-slate-500 text-[11px] tabular-nums">{e.timeShort}</span>
+                            )}
+                            <span className={`rounded border px-1.5 py-0.5 text-[10px] font-bold ${pillCls}`}>
+                              {isReq ? '→ HTTP REQUEST' : `← HTTP RESPONSE${sc ? ` ${sc}` : ''}`}
+                            </span>
+                            <span className="font-semibold text-slate-100 break-all">{e.http.firstLine}</span>
+                            <span className="ml-auto text-[11px] text-slate-400">
+                              {[e.vu ? `VU #${e.vu}` : '', e.iter !== null ? `итер. ${e.iter}` : '']
+                                .filter(Boolean)
+                                .join(' · ')}
+                            </span>
+                          </div>
+
+                          {e.http.headers.length > 0 && (
+                            <div>
+                              <button
+                                type="button"
+                                onClick={() =>
+                                  setOpenHttpHeaders((prev) => ({ ...prev, [e.index]: !headersOpen }))
+                                }
+                                className="inline-flex items-center gap-1 text-[11px] text-slate-400 hover:text-slate-200 cursor-pointer"
+                              >
+                                {headersOpen ? (
+                                  <ChevronDown className="h-3.5 w-3.5" />
+                                ) : (
+                                  <ChevronRight className="h-3.5 w-3.5" />
+                                )}
+                                <span>Заголовки ({e.http.headers.length})</span>
+                              </button>
+                              {headersOpen && (
+                                <div className="mt-1 rounded-md border border-slate-800/90 bg-slate-950/75 px-2.5 py-1.5 text-[11px] space-y-0.5">
+                                  {e.http.headers.map((h, hi) => (
+                                    <div key={hi} className="break-words">
+                                      <span className="text-slate-400">{h.name}:</span>{' '}
+                                      <span className="text-slate-200">{h.value}</span>
+                                    </div>
+                                  ))}
+                                </div>
+                              )}
+                            </div>
+                          )}
+
+                          {e.http.body && (
+                            <div>
+                              <div className="text-[10px] uppercase tracking-wider text-slate-400 mb-1">
+                                Тело {e.http.isJsonBody ? '(JSON, отформатировано)' : `(${e.http.body.length} симв.)`}
+                              </div>
+                              <pre
+                                className={`m-0 max-h-96 overflow-auto rounded-md border border-slate-800 bg-slate-950/90 px-3 py-2 text-[11px] leading-5 ${
+                                  e.http.isJsonBody ? 'text-emerald-200' : 'text-slate-200'
+                                } ${logWrap ? 'whitespace-pre-wrap break-words' : 'whitespace-pre'}`}
+                              >
+                                {e.http.body}
+                              </pre>
+                            </div>
+                          )}
+                        </div>
+                      );
+                    }
+
+                    if (e.kind === 'error') {
+                      const isErr = e.level === 'ERROR';
+                      return (
+                        <div
+                          key={e.index}
+                          className={`rounded-lg border-l-4 border px-3 py-2 space-y-1 ${
+                            isErr
+                              ? 'border-rose-900/70 border-l-rose-500 bg-rose-950/30 text-rose-200'
+                              : 'border-amber-900/70 border-l-amber-500 bg-amber-950/25 text-amber-200'
+                          }`}
+                        >
+                          <div className="flex flex-wrap items-center gap-2">
+                            {e.timeShort && (
+                              <span className="text-slate-400 text-[11px] tabular-nums">{e.timeShort}</span>
+                            )}
+                            <span
+                              className={`rounded px-1.5 py-0.5 text-[10px] font-bold ${
+                                isErr ? 'bg-rose-600 text-white' : 'bg-amber-600 text-white'
+                              }`}
+                            >
+                              {e.level}
+                            </span>
+                            <span className="font-semibold">{e.title}</span>
+                          </div>
+                          {e.body && (
+                            <pre
+                              className={`m-0 pt-1 text-[11px] leading-5 ${
+                                isErr ? 'text-rose-200/95' : 'text-amber-200/95'
+                              } ${logWrap ? 'whitespace-pre-wrap break-words' : 'whitespace-pre overflow-x-auto'}`}
+                            >
+                              {e.body}
+                            </pre>
+                          )}
+                          {e.errorDetail && (
+                            <div className="text-[11px] pt-0.5 break-words">
+                              <span className="font-semibold opacity-80">Причина: </span>
+                              <span>{e.errorDetail}</span>
+                            </div>
+                          )}
+                          {e.hintDetail && (
+                            <div className="text-[11px] pt-0.5 break-words text-indigo-300">
+                              <span className="font-semibold">Подсказка: </span>
+                              <span>{e.hintDetail}</span>
+                            </div>
+                          )}
+                        </div>
+                      );
+                    }
+
+                    return (
+                      <div
+                        key={e.index}
+                        className={`px-2 py-0.5 text-slate-200 ${
+                          logWrap ? 'whitespace-pre-wrap break-words' : 'whitespace-pre'
+                        }`}
+                      >
+                        {e.title}
+                      </div>
+                    );
+                  })}
+                </div>
               )}
-            </pre>
+            </div>
+
+            {/* Нижняя полоса перетаскивания высоты (в обычном режиме) */}
+            {!logExpanded && (
+              <div
+                onMouseDown={(e) => startResizeLogHeight(e, 1)}
+                title="Потяните вниз/вверх для изменения высоты окна лога"
+                className="group flex h-2.5 cursor-ns-resize items-center justify-center bg-slate-900/90 hover:bg-indigo-950/80 border-t border-slate-800/80 transition-colors"
+              >
+                <GripHorizontal className="h-3 w-3 text-slate-600 group-hover:text-indigo-400" />
+              </div>
+            )}
           </Card>
         </div>
       </div>
