@@ -121,6 +121,11 @@ public class K6Tool {
                 }
                 tmp.toFile().setExecutable(true, false);
                 Files.move(tmp, bin, StandardCopyOption.REPLACE_EXISTING);
+                bin.toFile().setExecutable(true, false);
+            }
+            if (!Files.isExecutable(bin)) {
+                log.warn("Бинарник k6 в {} не имеет прав на исполнение (возможно, раздел смонтирован с noexec) — пробуем dist/ или PATH", bin);
+                return Optional.empty();
             }
             return Optional.of(bin);
         } catch (IOException e) {
@@ -294,6 +299,7 @@ public class K6Tool {
             env.put("HOME", System.getenv("HOME"));
         }
         env.put("K6_NO_USAGE_REPORT", "true");
+        env.put("K6_NO_VERSION_CHECK", "true");
         env.put("K6_NO_COLOR", "true");
         // без интернета и без зависаний: k6 не докачивает расширения сам (скрипты с k6/x/... проверяются статически)
         env.put("K6_AUTO_EXTENSION_RESOLUTION", "false");

@@ -2,6 +2,11 @@ package ru.k6lab.server;
 
 import com.fasterxml.jackson.databind.JsonNode;
 import com.fasterxml.jackson.databind.ObjectMapper;
+import org.bouncycastle.asn1.x500.X500Name;
+import org.bouncycastle.cert.jcajce.JcaX509CertificateConverter;
+import org.bouncycastle.cert.jcajce.JcaX509v3CertificateBuilder;
+import org.bouncycastle.operator.ContentSigner;
+import org.bouncycastle.operator.jcajce.JcaContentSignerBuilder;
 import org.junit.jupiter.api.AfterEach;
 import org.junit.jupiter.api.Assumptions;
 import org.junit.jupiter.api.BeforeEach;
@@ -20,8 +25,16 @@ import ru.k6lab.server.user.Role;
 import ru.k6lab.server.user.UserRepository;
 import ru.k6lab.server.user.UserService;
 
+import java.math.BigInteger;
 import java.nio.charset.StandardCharsets;
+import java.security.KeyPair;
+import java.security.KeyPairGenerator;
+import java.security.cert.X509Certificate;
+import java.time.Instant;
+import java.time.temporal.ChronoUnit;
+import java.util.ArrayList;
 import java.util.Base64;
+import java.util.Date;
 import java.util.HashSet;
 import java.util.List;
 import java.util.Map;
@@ -612,6 +625,205 @@ class McpServerIT extends AbstractIT {
         assertThat(timeoutOut.path("done").asBoolean()).isTrue();
         assertThat(timeoutOut.path("ok").asBoolean()).isFalse();
         assertThat(timeoutOut.path("note").asText()).contains("таймауту ожидания MCP");
+
+        // 7. Полный 20-файловый сценарий PVV (18 операций + default + setup, mTLS tlsAuth с gatm.pem/gatm_pkcs8.key,
+        //    4 .dat-датапула, 3 LOGA-шаблона и 10 R5-шаблонов с UTF-8 BOM + фабричные экспорты R5_PVV_request_*)
+        //    -> k6lab_save_load_profile (без явного enabled:true: открытая модель ratePerSec=0.1 и закрытая модель vus+pacingMs=10000)
+        //    -> k6lab_run_sandbox (передача данных из setup() в операцию и флаг NO_SETUP)
+        String[] mtls = generateTestMtlsPemAndPkcs8Key();
+        List<String> r1Ops = List.of(
+                "R1_PVV_LOGA_search", "R1_PVV_LOGA_SOLR_search", "R1_PVV_LOGA_facet_get", "R1_PVV_LOGA_history",
+                "R1_PVV_MD_dashboards", "R1_PVV_MD_starred", "R1_PVV_MD_folders", "R1_PVV_MD_plugins"
+        );
+        List<String> r5Labels = List.of(
+                "2_7_KB", "5_7_KB", "12_4_KB", "28_KB", "46_KB",
+                "64_KB", "132_KB", "212_KB", "325_KB", "1_7_MB"
+        );
+        List<Map<String, Object>> pvvFiles = new ArrayList<>();
+        pvvFiles.add(Map.of("path", "gatm.pem", "content", mtls[0]));
+        pvvFiles.add(Map.of("path", "gatm_pkcs8.key", "content", mtls[1]));
+        pvvFiles.add(Map.of("path", "index.dat", "content", "projA,idx-001\nprojB,idx-002\n"));
+        pvvFiles.add(Map.of("path", "ose_obj.dat", "content", "pod,nginx\nnamespace,default\n"));
+        pvvFiles.add(Map.of("path", "ose_obj_counter.dat", "content", "001\n002\n019\n"));
+        pvvFiles.add(Map.of("path", "words-search.dat", "content", "ERROR\nWARN\nINFO\n"));
+        // Добавляем UTF-8 BOM (\uFEFF) в JSON-шаблоны (как после Windows PowerShell Set-Content -Encoding UTF8)
+        pvvFiles.add(Map.of("path", "loga_search.json", "content", "\uFEFF{\"query\":\"{{WORD}}\"}"));
+        pvvFiles.add(Map.of("path", "loga_solr_search.json", "content", "\uFEFF{\"solr\":\"*:*\"}"));
+        pvvFiles.add(Map.of("path", "loga_facet_get.json", "content", "\uFEFF{\"facet\":\"pod\"}"));
+        for (String lbl : r5Labels) {
+            pvvFiles.add(Map.of("path", "r5_" + lbl + ".json", "content", "\uFEFF{\"r5\":\"" + lbl + "\",\"payload\":\"ok\"}"));
+        }
+
+        StringBuilder pvvMain = new StringBuilder();
+        pvvMain.append("\uFEFFimport { check } from 'k6';\n");
+        pvvMain.append("import { op } from './__admin/admin.js';\n");
+        pvvMain.append("const CERT = open('./gatm.pem');\n");
+        pvvMain.append("const KEY = open('./gatm_pkcs8.key');\n");
+        pvvMain.append("const IDX = open('./index.dat').trim().split('\\n');\n");
+        pvvMain.append("const OSE = open('./ose_obj.dat').trim().split('\\n');\n");
+        pvvMain.append("const CNT = open('./ose_obj_counter.dat').trim().split('\\n');\n");
+        pvvMain.append("const WORDS = open('./words-search.dat').trim().split('\\n');\n");
+        pvvMain.append("const LOGA_SEARCH = JSON.parse(open('./loga_search.json'));\n");
+        pvvMain.append("const LOGA_SOLR = JSON.parse(open('./loga_solr_search.json'));\n");
+        pvvMain.append("const LOGA_FACET = JSON.parse(open('./loga_facet_get.json'));\n");
+        pvvMain.append("export const options = {\n");
+        pvvMain.append("  insecureSkipTLSVerify: true,\n");
+        pvvMain.append("  tlsAuth: [{ domains: ['pvv.internal.local'], cert: CERT, key: KEY }]\n");
+        pvvMain.append("};\n");
+        pvvMain.append("export function setup() {\n");
+        pvvMain.append("  return { bootTag: 'PVV_SETUP_READY', idxCount: IDX.length, wordsCount: WORDS.length };\n");
+        pvvMain.append("}\n");
+        for (String r1 : r1Ops) {
+            pvvMain.append("export function ").append(r1).append("(data) {\n");
+            pvvMain.append("  op(() => {\n");
+            pvvMain.append("    check(LOGA_SEARCH, { 'loga parsed': (o) => !!o.query });\n");
+            pvvMain.append("    console.log('OP=").append(r1).append("|BOOT=' + (data ? data.bootTag : 'NO_DATA'));\n");
+            pvvMain.append("  });\n");
+            pvvMain.append("}\n");
+        }
+        // Фабрика для 10 операций R5_PVV_request_*
+        pvvMain.append("function makeR5Operation(fileName, opName) {\n");
+        pvvMain.append("  const parsed = JSON.parse(open('./' + fileName));\n");
+        pvvMain.append("  return function (data) {\n");
+        pvvMain.append("    op(() => {\n");
+        pvvMain.append("      check(parsed, { 'r5 json valid': (p) => p.payload === 'ok' });\n");
+        pvvMain.append("      console.log('R5_EXEC=' + opName + '|LABEL=' + parsed.r5 + '|BOOT=' + (data ? data.bootTag : 'NO_DATA') + '|CNT=' + CNT[2]);\n");
+        pvvMain.append("    });\n");
+        pvvMain.append("  };\n");
+        pvvMain.append("}\n");
+        for (String lbl : r5Labels) {
+            String opName = "R5_PVV_request_" + lbl;
+            pvvMain.append("export const ").append(opName)
+                    .append(" = makeR5Operation('r5_").append(lbl).append(".json', '").append(opName).append("');\n");
+        }
+        pvvMain.append("export default function (data) { R1_PVV_LOGA_search(data); }\n");
+        pvvFiles.add(Map.of("path", "main.js", "content", pvvMain.toString()));
+        assertThat(pvvFiles).hasSize(20);
+
+        String pvvName = "PVV-" + UUID.randomUUID().toString().substring(0, 6);
+        JsonNode savePvv = callToolViaMcp(rawToken, "k6lab_save_script", Map.of(
+                "name", pvvName,
+                "entrypoint", "main.js",
+                "description", "Порт 18 операций PVV с нагружатора на k6",
+                "comment", "20 файлов PVV одним вызовом",
+                "files", pvvFiles
+        ));
+        assertThat(savePvv.path("result").path("isError").asBoolean()).isFalse();
+        JsonNode pvvMeta = savePvv.path("result").path("structuredContent");
+        assertThat(pvvMeta.path("filesCount").asInt()).isEqualTo(20);
+        assertThat(pvvMeta.path("validForModel").asBoolean())
+                .as("k6 inspect обязан пройти успешно со всеми 20 файлами и tlsAuth: %s", pvvMeta.path("invalidReason"))
+                .isTrue();
+        Set<String> detectedPvvOps = new HashSet<>();
+        for (JsonNode opNode : pvvMeta.path("operations")) {
+            detectedPvvOps.add(opNode.path("name").asText());
+        }
+        assertThat(detectedPvvOps)
+                .hasSize(19) // 18 операций + default (без setup)
+                .containsAll(r1Ops)
+                .contains("R5_PVV_request_2_7_KB", "R5_PVV_request_1_7_MB", "default")
+                .doesNotContain("setup", "options");
+
+        long pvvScriptId = pvvMeta.path("scriptId").asLong();
+
+        // Создаём открытый профиль нагрузки всех 18 операций БЕЗ поля enabled:true (ratePerSec=0.1 => 1 запрос в 10 с, duration='10m')
+        List<Map<String, Object>> openOps = new ArrayList<>();
+        for (String r1 : r1Ops) {
+            openOps.add(Map.of("execFn", r1, "ratePerSec", 0.1, "slaPercentile", 95, "slaThresholdMs", 1500));
+        }
+        for (String lbl : r5Labels) {
+            openOps.add(Map.of("execFn", "R5_PVV_request_" + lbl, "ratePerSec", 0.1, "slaPercentile", 95, "slaThresholdMs", 3000));
+        }
+        JsonNode saveOpenProf = callToolViaMcp(rawToken, "k6lab_save_load_profile", Map.of(
+                "scriptId", pvvScriptId,
+                "profileName", "PVV ID 271-288 Open 10s",
+                "duration", "10m",
+                "operations", openOps
+        ));
+        assertThat(saveOpenProf.path("result").path("isError").asBoolean()).isFalse();
+        JsonNode openProfMeta = saveOpenProf.path("result").path("structuredContent");
+        assertThat(openProfMeta.path("enabledOperationsCount").asInt()).isEqualTo(18);
+        assertThat(openProfMeta.path("planOk").asBoolean())
+                .as("План открытого профиля из 18 операций обязан быть валидным: %s", openProfMeta.path("planErrors"))
+                .isTrue();
+        long openProfId = openProfMeta.path("profileId").asLong();
+
+        JsonNode getOpenCfg = callToolViaMcp(rawToken, "k6lab_get_load_config", Map.of(
+                "scriptId", pvvScriptId,
+                "profileId", openProfId
+        ));
+        JsonNode openK6Scenarios = getOpenCfg.path("result").path("structuredContent").path("k6Config").path("scenarios");
+        assertThat(openK6Scenarios.size()).isEqualTo(18);
+        assertThat(openK6Scenarios.path("R1_PVV_LOGA_search").path("executor").asText()).isEqualTo("constant-arrival-rate");
+        assertThat(openK6Scenarios.path("R1_PVV_LOGA_search").path("rate").asInt()).isEqualTo(1);
+        assertThat(openK6Scenarios.path("R1_PVV_LOGA_search").path("timeUnit").asText()).isEqualTo("10s");
+        assertThat(openK6Scenarios.path("R1_PVV_LOGA_search").path("duration").asText()).isEqualTo("10m");
+
+        // Создаём закрытый профиль с pacing 10 с (vus=2, pacingMs=10000, duration='10m') также без enabled:true
+        List<Map<String, Object>> closedOps = new ArrayList<>();
+        for (String r1 : r1Ops) {
+            closedOps.add(Map.of("execFn", r1, "vus", 1, "pacingMs", 10_000));
+        }
+        for (String lbl : r5Labels) {
+            closedOps.add(Map.of("execFn", "R5_PVV_request_" + lbl, "vus", 1, "pacingMs", 10_000));
+        }
+        JsonNode saveClosedProf = callToolViaMcp(rawToken, "k6lab_save_load_profile", Map.of(
+                "scriptId", pvvScriptId,
+                "profileName", "PVV ID 271-288 Closed Pacing 10s",
+                "duration", "10m",
+                "operations", closedOps
+        ));
+        assertThat(saveClosedProf.path("result").path("isError").asBoolean()).isFalse();
+        JsonNode closedProfMeta = saveClosedProf.path("result").path("structuredContent");
+        assertThat(closedProfMeta.path("planOk").asBoolean())
+                .as("План закрытого профиля с pacing 10s обязан быть валидным: %s", closedProfMeta.path("planErrors"))
+                .isTrue();
+        long closedProfId = closedProfMeta.path("profileId").asLong();
+
+        JsonNode getClosedCfg = callToolViaMcp(rawToken, "k6lab_get_load_config", Map.of(
+                "scriptId", pvvScriptId,
+                "profileId", closedProfId
+        ));
+        JsonNode closedR5Sc = getClosedCfg.path("result").path("structuredContent")
+                .path("k6Config").path("scenarios").path("R5_PVV_request_1_7_MB");
+        assertThat(closedR5Sc.path("executor").asText()).isEqualTo("constant-vus");
+        assertThat(closedR5Sc.path("vus").asInt()).isEqualTo(1);
+        assertThat(closedR5Sc.path("duration").asText()).isEqualTo("10m");
+        assertThat(closedR5Sc.path("env").path("PACING_MS").asText()).isEqualTo("10000");
+
+        // Отладка конкретной R5-операции по scriptId с вызовом setup()
+        JsonNode pvvSandboxRun = callToolViaMcp(rawToken, "k6lab_run_sandbox", Map.of(
+                "scriptId", pvvScriptId,
+                "exec", "R5_PVV_request_1_7_MB"
+        ));
+        JsonNode pvvSandboxOut = pvvSandboxRun.path("result").path("structuredContent");
+        assertThat(pvvSandboxOut.path("ok").asBoolean())
+                .as("Отладка PVV R5_PVV_request_1_7_MB должна пройти успешно: %s", pvvSandboxOut)
+                .isTrue();
+        assertThat(pvvSandboxOut.path("output").toString())
+                .contains("R5_EXEC=R5_PVV_request_1_7_MB|LABEL=1_7_MB|BOOT=PVV_SETUP_READY|CNT=019");
+    }
+
+    private static String[] generateTestMtlsPemAndPkcs8Key() throws Exception {
+        KeyPairGenerator kpg = KeyPairGenerator.getInstance("RSA");
+        kpg.initialize(2048);
+        KeyPair kp = kpg.generateKeyPair();
+        Instant now = Instant.now();
+        X500Name dn = new X500Name("CN=gatm-client.pvv.local,O=k6-lab-test");
+        JcaX509v3CertificateBuilder cb = new JcaX509v3CertificateBuilder(
+                dn,
+                BigInteger.valueOf(System.nanoTime()),
+                Date.from(now.minus(1, ChronoUnit.HOURS)),
+                Date.from(now.plus(365, ChronoUnit.DAYS)),
+                dn,
+                kp.getPublic()
+        );
+        ContentSigner signer = new JcaContentSignerBuilder("SHA256withRSA").build(kp.getPrivate());
+        X509Certificate cert = new JcaX509CertificateConverter().getCertificate(cb.build(signer));
+        Base64.Encoder mime = Base64.getMimeEncoder(64, "\n".getBytes(StandardCharsets.US_ASCII));
+        String certPem = "-----BEGIN CERTIFICATE-----\n" + mime.encodeToString(cert.getEncoded()) + "\n-----END CERTIFICATE-----\n";
+        String keyPem = "-----BEGIN PRIVATE KEY-----\n" + mime.encodeToString(kp.getPrivate().getEncoded()) + "\n-----END PRIVATE KEY-----\n";
+        return new String[]{certPem, keyPem};
     }
 
     private Set<String> listToolNames(String rawToken) throws Exception {

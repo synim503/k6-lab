@@ -7,6 +7,8 @@ import org.springframework.data.domain.Page;
 import org.springframework.data.domain.PageRequest;
 import org.springframework.data.domain.Sort;
 import org.springframework.stereotype.Service;
+import ru.k6lab.core.k6config.ConfigDuration;
+import ru.k6lab.core.k6config.ProfileConverter;
 import ru.k6lab.core.model.OperationSpec;
 import ru.k6lab.core.runstate.RunStatus;
 import ru.k6lab.core.script.ScriptAnalyzer;
@@ -59,6 +61,7 @@ import ru.k6lab.server.script.Script;
 import ru.k6lab.server.script.ScriptService;
 import ru.k6lab.server.script.ScriptVersion;
 import ru.k6lab.server.settings.SettingsService;
+import ru.k6lab.server.testdata.ScriptDataFile;
 import ru.k6lab.server.user.Role;
 
 import java.io.ByteArrayInputStream;
@@ -1106,6 +1109,7 @@ public class McpToolService {
                                 ), true)
                         .array("deleteFiles", "Список путей файлов для удаления из новой версии (при обновлении scriptId)", Map.of("type", "string"), false)
                         .bool("replaceAllFiles", "Если true — не переносить файлы предыдущей версии scriptId, оставить только переданные files (по умолчанию false)", false)
+                        .array("operations", "Явный список имён экспортируемых JS-операций для регистрации в версии (необязательно; дополняет автоматическое распознавание)", Map.of("type", "string"), false)
                         .objectMap("env", "Переменные окружения скрипта KEY -> VALUE (необязательно)", "string", false)
                         .bool("replaceEnv", "Если true — полностью заменить переменные env скрипта переданной картой (по умолчанию false — объединить)", false)
                         .build(),
@@ -1231,10 +1235,16 @@ public class McpToolService {
                         .str("folder", "Папка профиля нагрузки (необязательно)", false)
                         .integer("baseFromProfileId", "Взять за основу существующий profileId перед применением изменений (необязательно)", false)
                         .integer("generatorCount", "Рекомендуемое число генераторов 1..200", false)
+                        .str("duration", "Общая длительность удержания ступени/профиля (например '10m', '600s', '1h'; по умолчанию 5m)", false)
+                        .number("holdMinutes", "Длительность удержания в минутах (альтернатива duration, например 10)", false)
+                        .number("levelPct", "Общий масштаб интенсивности профиля в процентах (по умолчанию 100)", false)
                         .str("warmupDuration", "Длительность прогрева базовой нагрузки (например '2m', '30s' или '' без прогрева)", false)
                         .objectMap("env", "Переменные окружения KEY -> VALUE (объединяются с текущими или заменяют их)", "string", false)
                         .bool("replaceEnv", "Если true — полностью заменить переменные env переданной картой (по умолчанию false — объединить)", false)
-                        .array("operations", "Настройки операций: [{ execFn, name, enabled, ratePerSec, executor, slaPercentile, slaThresholdMs, maxErrorPct, expectedDurationSec, scenario }]",
+                        .bool("replaceOperations", "Если true — выключить все операции, не перечисленные в operations (по умолчанию false)", false)
+                        .array("operations", "Настройки операций (перечисленные операции включаются автоматически, если не задано enabled:false): [{ execFn, name, enabled, ratePerSec, vus, iterations, duration, pacingMs, executor, slaPercentile, slaThresholdMs, maxErrorPct, expectedDurationSec, failureSource, scenario }]",
+                                Map.of("type", "object"), false)
+                        .array("dataFiles", "Режимы файлов данных/сертификатов: [{ path, mode: 'SHARED' | 'SPLIT', hasHeader, consumed }]",
                                 Map.of("type", "object"), false)
                         .array("customChecks", "Кастомные проверки Prometheus (SLA ступеней / автостоп): [{ name, promql, cmp, threshold, unit, stepSla, autoStop, agg, sourceId }]",
                                 Map.of("type", "object"), false)
@@ -1664,6 +1674,13 @@ public class McpToolService {
             );
         }
 
+        List<String> manualOperations = optStrList(args, "operations");
+        for (String manualOp : manualOperations) {
+            if (manualOp != null && !manualOp.isBlank()) {
+                savedVer = scripts.addOperation(savedVer.getScriptId(), savedVer.getId(), manualOp.strip());
+            }
+        }
+
         if (args != null && args.hasNonNull("env")) {
             boolean replaceEnv = optBool(args, "replaceEnv", false);
             Script targetScript = scripts.get(savedVer.getScriptId());
@@ -2017,6 +2034,30 @@ public class McpToolService {
         if (genCount != null) {
             form.setGeneratorCount(Math.max(1, Math.min(200, genCount)));
         }
+        int effGens = Math.max(1, form.getGeneratorCount() != null ? form.getGeneratorCount() : s.getGeneratorCount());
+
+        Double levelPct = optDouble(args, "levelPct");
+        if (levelPct != null) {
+            if (levelPct <= 0) {
+                throw new IllegalArgumentException("Параметр levelPct должен быть больше 0");
+            }
+            form.setLevelPct(levelPct);
+        }
+        Double holdMinutes = optDouble(args, "holdMinutes");
+        if (holdMinutes != null) {
+            if (holdMinutes * 60 < 1) {
+                throw new IllegalArgumentException("Параметр holdMinutes должен быть не меньше 1 секунды (0.02 мин)");
+            }
+            form.setHoldMinutes(holdMinutes);
+        }
+        String topDuration = optStr(args, "duration");
+        if (topDuration != null) {
+            double durSec = ConfigDuration.parse(topDuration, -1);
+            if (durSec < 1) {
+                throw new IllegalArgumentException("Некорректная длительность duration «" + topDuration + "» (например '10m', '600s', '1h')");
+            }
+            form.setHoldMinutes(durSec / 60.0);
+        }
         if (args != null && args.has("warmupDuration")) {
             String w = optStr(args, "warmupDuration");
             form.setBaseWarmupDuration(w != null ? w : "");
@@ -2030,9 +2071,13 @@ public class McpToolService {
         }
 
         if (args != null && args.hasNonNull("operations") && args.get("operations").isArray()) {
+            boolean replaceOperations = optBool(args, "replaceOperations", false);
             Map<String, LoadForm.OpForm> byExec = new LinkedHashMap<>();
             if (form.getOps() != null) {
                 for (LoadForm.OpForm op : form.getOps()) {
+                    if (replaceOperations) {
+                        op.setEnabled(false);
+                    }
                     String key = op.getExecFn() != null && !op.getExecFn().isBlank() ? op.getExecFn() : op.getName();
                     if (key != null) byExec.put(key, op);
                 }
@@ -2052,9 +2097,6 @@ public class McpToolService {
                 });
                 if (opName != null) target.setName(opName);
                 if (execFn != null) target.setExecFn(execFn);
-                if (on.has("enabled")) target.setEnabled(optBool(on, "enabled", true));
-                if (on.has("ratePerSec")) target.setRatePerSec(optDouble(on, "ratePerSec"));
-                if (on.has("executor") && optStr(on, "executor") != null) target.setExecutor(optStr(on, "executor"));
                 if (on.has("slaPercentile") && optInt(on, "slaPercentile") != null) target.setSlaPercentile(optInt(on, "slaPercentile"));
                 if (on.has("slaThresholdMs")) target.setSlaThresholdMs(optDouble(on, "slaThresholdMs"));
                 if (on.has("maxErrorPct")) target.setMaxErrorPct(optDouble(on, "maxErrorPct"));
@@ -2062,12 +2104,38 @@ public class McpToolService {
                 if (on.has("failureSource") && optStr(on, "failureSource") != null) {
                     target.setFailureSource(OperationSpec.FailureSource.valueOf(optStr(on, "failureSource").toUpperCase(Locale.ROOT)));
                 }
-                if (on.hasNonNull("scenario") && on.get("scenario").isObject()) {
-                    Map<String, Object> scMap = MAPPER.convertValue(on.get("scenario"), new TypeReference<>() {});
-                    target.setScenario(scMap);
-                }
+                normalizeMcpOperationForm(on, target, form, topDuration, effGens);
             }
             form.setOps(new ArrayList<>(byExec.values()));
+        }
+
+        if (args != null && args.hasNonNull("dataFiles") && args.get("dataFiles").isArray()) {
+            Map<String, LoadForm.DataForm> byPath = new LinkedHashMap<>();
+            if (form.getDataFiles() != null) {
+                for (LoadForm.DataForm df : form.getDataFiles()) {
+                    if (df != null && df.getPath() != null) {
+                        byPath.put(df.getPath(), df);
+                    }
+                }
+            }
+            for (JsonNode dn : args.get("dataFiles")) {
+                String path = ZipUtil.safePath(reqStr(dn, "path"));
+                if (path == null) {
+                    continue;
+                }
+                LoadForm.DataForm df = byPath.computeIfAbsent(path, p -> {
+                    LoadForm.DataForm n = new LoadForm.DataForm();
+                    n.setPath(p);
+                    return n;
+                });
+                String modeStr = optStr(dn, "mode");
+                if (modeStr != null) {
+                    df.setMode(ScriptDataFile.Mode.valueOf(modeStr.toUpperCase(Locale.ROOT)));
+                }
+                if (dn.has("hasHeader")) df.setHasHeader(optBool(dn, "hasHeader", df.isHasHeader()));
+                if (dn.has("consumed")) df.setConsumed(optBool(dn, "consumed", df.isConsumed()));
+            }
+            form.setDataFiles(new ArrayList<>(byPath.values()));
         }
 
         LoadForm.StopForm stop = form.getStop() != null ? form.getStop() : new LoadForm.StopForm();
@@ -2107,15 +2175,17 @@ public class McpToolService {
         if (profileName == null) {
             load.save(scriptId, form);
             audit.record("mcp.load.save_base", "script", scriptId, Map.of());
-            int gens = Math.max(1, form.getGeneratorCount() != null ? form.getGeneratorCount() : s.getGeneratorCount());
-            RunPlan plan = planner.plan(scriptId, gens);
-            return Map.of(
-                    "ok", true,
-                    "mode", "base",
-                    "scriptId", scriptId,
-                    "planOk", plan.ok(),
-                    "planErrors", plan.errors()
-            );
+            RunPlan plan = planner.plan(scriptId, effGens);
+            long enabledCount = form.getOps() == null ? 0 : form.getOps().stream().filter(LoadForm.OpForm::isEnabled).count();
+            Map<String, Object> res = new LinkedHashMap<>();
+            res.put("ok", true);
+            res.put("mode", "base");
+            res.put("scriptId", scriptId);
+            res.put("enabledOperationsCount", enabledCount);
+            res.put("planOk", plan.ok());
+            res.put("planErrors", plan.errors());
+            res.put("planWarnings", plan.warnings());
+            return res;
         }
 
         if (form.getOps() != null) {
@@ -2129,14 +2199,229 @@ public class McpToolService {
         LoadForm toStore = load.withPreservedInactiveProfileOps(scriptId, profileName, form);
         var saved = profileStore.save(scriptId, profileName, folder, LoadJson.toJson(toStore), ctx.username());
         audit.record("mcp.load.save_profile", "load_profile", saved.id(), Map.of("scriptId", scriptId, "name", profileName));
-        return Map.of(
-                "ok", true,
-                "mode", "profile",
-                "scriptId", scriptId,
-                "profileId", saved.id(),
-                "profileName", profileName,
-                "updated", saved.updated()
-        );
+        RunPlan plan = planner.plan(scriptId, effGens, load.fromProfile(scriptId, saved.id()));
+        long enabledCount = form.getOps().stream().filter(LoadForm.OpForm::isEnabled).count();
+        Map<String, Object> res = new LinkedHashMap<>();
+        res.put("ok", true);
+        res.put("mode", "profile");
+        res.put("scriptId", scriptId);
+        res.put("profileId", saved.id());
+        res.put("profileName", profileName);
+        res.put("updated", saved.updated());
+        res.put("enabledOperationsCount", enabledCount);
+        res.put("planOk", plan.ok());
+        res.put("planErrors", plan.errors());
+        res.put("planWarnings", plan.warnings());
+        return res;
+    }
+
+    private static void normalizeMcpOperationForm(JsonNode on, LoadForm.OpForm target, LoadForm form,
+                                                  String topDuration, int effGens) {
+        boolean hasScenarioObj = on.hasNonNull("scenario") && on.get("scenario").isObject();
+        Double reqRate = on.has("ratePerSec") ? optDouble(on, "ratePerSec") : null;
+        if (reqRate != null) {
+            target.setRatePerSec(reqRate);
+        }
+        Integer reqVus = optInt(on, "vus");
+        Integer reqIterations = optInt(on, "iterations");
+        Integer reqPacingMs = optInt(on, "pacingMs");
+        String explicitExec = on.has("executor") ? optStr(on, "executor") : null;
+
+        if (on.has("enabled")) {
+            target.setEnabled(optBool(on, "enabled", true));
+        } else if (reqRate != null && reqRate <= 0 && !hasScenarioObj && reqVus == null && reqIterations == null) {
+            target.setEnabled(false);
+        } else {
+            // Любая операция, явно переданная в operations, включается автоматически
+            target.setEnabled(true);
+        }
+
+        if (!target.isEnabled()) {
+            if (explicitExec != null) {
+                target.setExecutor(explicitExec);
+            }
+            if (hasScenarioObj) {
+                target.setScenario(MAPPER.convertValue(on.get("scenario"), new TypeReference<>() {}));
+            }
+            return;
+        }
+
+        int defaultHoldSec = Math.max(1, (int) Math.round(form.getHoldMinutes() * 60));
+        String opDurRaw = optStr(on, "duration");
+        int opHoldSec = defaultHoldSec;
+        if (opDurRaw != null) {
+            double sec = ConfigDuration.parse(opDurRaw, -1);
+            if (sec < 1) {
+                throw new IllegalArgumentException("Операция «" + target.getName() + "»: некорректная длительность duration «" + opDurRaw + "»");
+            }
+            opHoldSec = (int) Math.round(sec);
+        }
+        String opDurStr = opDurRaw != null ? opDurRaw : (topDuration != null ? topDuration : (opHoldSec + "s"));
+        if (reqPacingMs != null && reqPacingMs > 0 && !on.has("expectedDurationSec")) {
+            target.setExpectedDurationSec(Math.max(0.3, reqPacingMs / 1000.0));
+        }
+        double expDur = target.getExpectedDurationSec() != null && target.getExpectedDurationSec() > 0
+                ? target.getExpectedDurationSec()
+                : 0.3;
+
+        if (hasScenarioObj) {
+            Map<String, Object> scMap = new LinkedHashMap<>(
+                    MAPPER.convertValue(on.get("scenario"), new TypeReference<Map<String, Object>>() {}));
+            String exec = explicitExec != null ? explicitExec : inferExecutorFromScenario(scMap, target.getExecutor(), reqRate);
+            if ("constant-arrival-rate".equals(exec)) {
+                if (!scMap.containsKey("rate") && target.getRatePerSec() != null && target.getRatePerSec() > 0) {
+                    var conv = ProfileConverter.toConstantArrivalRate(
+                            target.getRatePerSec(), form.getLevelPct(), opHoldSec, expDur, effGens, scMap);
+                    scMap = new LinkedHashMap<>(conv.scenario());
+                    if (opDurRaw != null || topDuration != null) {
+                        scMap.put("duration", opDurStr);
+                    }
+                    target.setRatePerSec(conv.ratePerSec());
+                } else {
+                    scMap.putIfAbsent("timeUnit", "1s");
+                    scMap.putIfAbsent("duration", opDurStr);
+                    double rateNum = scMap.get("rate") instanceof Number n ? n.doubleValue() : 1.0;
+                    double unitSec = Math.max(1.0, ConfigDuration.seconds(scMap.get("timeUnit"), 1.0));
+                    double rps = rateNum / unitSec;
+                    long clusterPre = Math.max(effGens, (long) Math.ceil(rps * expDur * 1.5 - 1e-9));
+                    long perGenPre = Math.max(1L, (long) Math.ceil((double) clusterPre / effGens));
+                    scMap.putIfAbsent("preAllocatedVUs", perGenPre);
+                    long preVal = scMap.get("preAllocatedVUs") instanceof Number n ? Math.max(1L, n.longValue()) : perGenPre;
+                    scMap.putIfAbsent("maxVUs", preVal * 3);
+                }
+            } else if ("ramping-arrival-rate".equals(exec) && !scMap.isEmpty()) {
+                scMap.putIfAbsent("timeUnit", "1s");
+                double unitSec = Math.max(1.0, ConfigDuration.seconds(scMap.get("timeUnit"), 1.0));
+                double peakTarget = scMap.get("startRate") instanceof Number n ? n.doubleValue() : 1.0;
+                if (scMap.get("stages") instanceof Iterable<?> stages) {
+                    for (Object st : stages) {
+                        if (st instanceof Map<?, ?> sm && sm.get("target") instanceof Number tn) {
+                            peakTarget = Math.max(peakTarget, tn.doubleValue());
+                        }
+                    }
+                }
+                double rps = Math.max(0.1, peakTarget / unitSec);
+                long clusterPre = Math.max(effGens, (long) Math.ceil(rps * expDur * 1.5 - 1e-9));
+                long perGenPre = Math.max(1L, (long) Math.ceil((double) clusterPre / effGens));
+                scMap.putIfAbsent("preAllocatedVUs", perGenPre);
+                long preVal = scMap.get("preAllocatedVUs") instanceof Number n ? Math.max(1L, n.longValue()) : perGenPre;
+                scMap.putIfAbsent("maxVUs", preVal * 3);
+            } else if ("constant-vus".equals(exec)) {
+                scMap.putIfAbsent("vus", reqVus != null ? Math.max(1, reqVus) : 1);
+                scMap.putIfAbsent("duration", opDurStr);
+            } else if ("per-vu-iterations".equals(exec) || "shared-iterations".equals(exec)) {
+                scMap.putIfAbsent("vus", reqVus != null ? Math.max(1, reqVus) : 1);
+                scMap.putIfAbsent("iterations", reqIterations != null ? Math.max(1, reqIterations) : 1);
+            }
+            mergePacingEnv(scMap, reqPacingMs);
+            target.setExecutor(exec);
+            target.setScenario(scMap);
+            return;
+        }
+
+        boolean vuMode = reqVus != null || reqIterations != null
+                || "constant-vus".equals(explicitExec)
+                || "per-vu-iterations".equals(explicitExec)
+                || "shared-iterations".equals(explicitExec)
+                || "externally-controlled".equals(explicitExec);
+        if (vuMode) {
+            Map<String, Object> scMap = new LinkedHashMap<>();
+            if (target.getScenario().get("env") instanceof Map<?, ?> oldEnv) {
+                scMap.put("env", new LinkedHashMap<>(oldEnv));
+            }
+            if (target.getScenario().get("tags") instanceof Map<?, ?> oldTags) {
+                scMap.put("tags", new LinkedHashMap<>(oldTags));
+            }
+            if (target.getScenario().containsKey("startTime")) {
+                scMap.put("startTime", target.getScenario().get("startTime"));
+            }
+            if (target.getScenario().containsKey("gracefulStop")) {
+                scMap.put("gracefulStop", target.getScenario().get("gracefulStop"));
+            }
+            int vusVal = reqVus != null ? Math.max(1, reqVus)
+                    : (target.getScenario().get("vus") instanceof Number n ? Math.max(1, n.intValue()) : 1);
+            if (reqIterations != null || "per-vu-iterations".equals(explicitExec) || "shared-iterations".equals(explicitExec)) {
+                String exec = "shared-iterations".equals(explicitExec) ? "shared-iterations" : "per-vu-iterations";
+                int iterVal = reqIterations != null ? Math.max(1, reqIterations)
+                        : (target.getScenario().get("iterations") instanceof Number n ? Math.max(1, n.intValue()) : 1);
+                scMap.put("vus", vusVal);
+                scMap.put("iterations", iterVal);
+                if (opDurRaw != null) {
+                    scMap.put("maxDuration", opDurRaw);
+                }
+                mergePacingEnv(scMap, reqPacingMs);
+                target.setExecutor(exec);
+                target.setScenario(scMap);
+            } else {
+                String exec = "externally-controlled".equals(explicitExec) ? "externally-controlled" : "constant-vus";
+                scMap.put("vus", vusVal);
+                scMap.put("duration", opDurStr);
+                if (target.getScenario().containsKey("warmup") && !"externally-controlled".equals(exec)) {
+                    scMap.put("warmup", target.getScenario().get("warmup"));
+                }
+                mergePacingEnv(scMap, reqPacingMs);
+                target.setExecutor(exec);
+                target.setScenario(scMap);
+            }
+            return;
+        }
+
+        // Открытая модель по ratePerSec (или пересчёт существующей constant-arrival-rate при новой длительности)
+        Double rps = target.getRatePerSec();
+        if (rps != null && rps > 0) {
+            Map<String, Object> extras = new LinkedHashMap<>();
+            Map<String, Object> prev = target.getScenario();
+            for (String keepKey : List.of("startTime", "gracefulStop", "env", "tags", "warmup")) {
+                if (prev.containsKey(keepKey)) {
+                    extras.put(keepKey, prev.get(keepKey));
+                }
+            }
+            mergePacingEnv(extras, reqPacingMs);
+            var conv = ProfileConverter.toConstantArrivalRate(rps, form.getLevelPct(), opHoldSec, expDur, effGens, extras);
+            Map<String, Object> scMap = new LinkedHashMap<>(conv.scenario());
+            if (opDurRaw != null || topDuration != null) {
+                scMap.put("duration", opDurStr);
+            }
+            target.setExecutor("constant-arrival-rate");
+            target.setScenario(scMap);
+            target.setRatePerSec(conv.ratePerSec());
+        } else if (explicitExec != null) {
+            target.setExecutor(explicitExec);
+        }
+    }
+
+    private static String inferExecutorFromScenario(Map<String, Object> scMap, String currentExec, Double reqRate) {
+        if (scMap.containsKey("stages")) {
+            if (scMap.containsKey("startVUs") || scMap.containsKey("gracefulRampDown")) {
+                return "ramping-vus";
+            }
+            if (scMap.containsKey("startRate") || scMap.containsKey("timeUnit") || scMap.containsKey("preAllocatedVUs") || reqRate != null) {
+                return "ramping-arrival-rate";
+            }
+            return currentExec != null && currentExec.startsWith("ramping-") ? currentExec : "ramping-vus";
+        }
+        if (scMap.containsKey("iterations")) {
+            return "shared-iterations".equals(currentExec) ? "shared-iterations" : "per-vu-iterations";
+        }
+        if (scMap.containsKey("vus") && !scMap.containsKey("rate")) {
+            return "externally-controlled".equals(currentExec) ? "externally-controlled" : "constant-vus";
+        }
+        if (scMap.containsKey("rate")) {
+            return "constant-arrival-rate";
+        }
+        return currentExec != null && !currentExec.isBlank() ? currentExec : "constant-arrival-rate";
+    }
+
+    @SuppressWarnings("unchecked")
+    private static void mergePacingEnv(Map<String, Object> scMap, Integer pacingMs) {
+        if (pacingMs == null || pacingMs <= 0) {
+            return;
+        }
+        Map<String, Object> envMap = scMap.get("env") instanceof Map<?, ?> existing
+                ? new LinkedHashMap<>((Map<String, Object>) existing)
+                : new LinkedHashMap<>();
+        envMap.put("PACING_MS", String.valueOf(pacingMs));
+        scMap.put("env", envMap);
     }
 
     private Map<String, Object> saveReportChartTool(JsonNode args, CallContext ctx) {

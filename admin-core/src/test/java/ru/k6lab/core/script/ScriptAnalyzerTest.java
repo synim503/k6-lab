@@ -40,6 +40,43 @@ class ScriptAnalyzerTest {
     }
 
     @Test
+    void extractsFactoryAndWrapperExportedOperationsWithoutDataConstants() {
+        var a = ScriptAnalyzer.analyze("""
+                import http from 'k6/http';
+                import { Trend } from 'k6/metrics';
+                import { makeImportedOp } from './lib/ops.js';
+
+                export const latency = new Trend('pvv_latency');
+                export const rawPool = open('./index.dat');
+                export const limit = parseInt(__ENV.LIMIT || '10', 10);
+
+                function makeR5(tplName) {
+                    const body = open('./' + tplName);
+                    return function (data) {
+                        http.post('http://localhost/r5', body);
+                    };
+                }
+                const makeArrowR5 = (tpl) => (data) => http.post('http://localhost/r5', tpl);
+                function withTrace(label, fn) { return fn; }
+
+                export const R5_PVV_request_2_7_KB = makeR5('r5_2_7_KB.json');
+                export const R5_PVV_request_1_7_MB = makeArrowR5('r5_1_7_MB.json');
+                export const R1_PVV_wrapped = withTrace('loga', () => {});
+                export const R1_PVV_fromLib = makeImportedOp('cfg');
+                export function setup() { return { token: 'ok' }; }
+                export default function () {}
+                """);
+        assertThat(a.operations()).extracting(ScriptAnalyzer.Operation::name)
+                .containsExactly(
+                        "R5_PVV_request_2_7_KB",
+                        "R5_PVV_request_1_7_MB",
+                        "R1_PVV_wrapped",
+                        "R1_PVV_fromLib",
+                        "default"
+                );
+    }
+
+    @Test
     void defaultFunctionIsAnOperationInAnyDeclarationForm() {
         for (String src : new String[]{"export default function () {}", "export default function main() {}",
                 "export default async function () {}", "export default () => {};", "function f(){} export { f as default };"}) {

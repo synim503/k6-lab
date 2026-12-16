@@ -29,10 +29,13 @@ import java.nio.charset.StandardCharsets;
 import java.nio.file.Files;
 import java.nio.file.Path;
 import java.util.ArrayList;
+import java.util.Arrays;
 import java.util.Comparator;
+import java.util.HashSet;
 import java.util.LinkedHashMap;
 import java.util.LinkedHashSet;
 import java.util.List;
+import java.util.Locale;
 import java.util.Map;
 import java.util.Optional;
 import java.util.Set;
@@ -47,7 +50,7 @@ public class ScriptService {
     private static final Logger log = LoggerFactory.getLogger(ScriptService.class);
     private static final long MAX_UPLOAD = 512L * 1024 * 1024;
     private static final List<String> DEFAULT_ENTRYPOINTS = List.of("main.js", "script.js", "index.js", "test.js");
-    private static final Set<String> SCRIPT_EXT = Set.of("js", "mjs", "ts");
+    private static final Set<String> SCRIPT_EXT = Set.of("js", "mjs", "cjs", "ts");
 
     private final ScriptRepository scripts;
     private final ScriptVersionRepository versions;
@@ -473,7 +476,8 @@ public class ScriptService {
     }
 
     private PreparedVersion prepareVersion(Map<String, byte[]> rawFiles, String entrypoint, List<String> notes) throws IOException {
-        Map<String, byte[]> files = new LinkedHashMap<>(rawFiles);
+        Map<String, byte[]> files = new LinkedHashMap<>();
+        rawFiles.forEach((path, bytes) -> files.put(path, stripUtf8BomIfTextCodeOrJson(path, bytes)));
         // __admin/ принадлежит админке и подкладывается при подготовке запуска; пользовательскую копию не храним
         if (files.keySet().removeIf(p -> p.startsWith("__admin/"))) {
             notes.add("Каталог __admin/ из архива проигнорирован: актуальный admin.js админка кладёт сама при запуске.");
@@ -494,9 +498,10 @@ public class ScriptService {
         byte[] zip = ZipUtil.write(files);
         String sha = sha256(zip);
 
-        // анализ исходников
+        // анализ исходников (включая реэкспорты export * from './...')
         String entrySource = new String(files.get(entrypoint), StandardCharsets.UTF_8);
         ScriptAnalyzer.Analysis analysis = ScriptAnalyzer.analyze(entrySource);
+        List<ScriptAnalyzer.Operation> mergedOps = collectReexportedOperations(entrypoint, entrySource, files, analysis.operations());
         boolean usesHelper = analysis.usesHelper();
         for (Map.Entry<String, byte[]> f : files.entrySet()) {
             if (!usesHelper && isScript(f.getKey())) {
@@ -505,7 +510,7 @@ public class ScriptService {
         }
         List<String> warnings = new ArrayList<>(notes);
         warnings.addAll(analysis.warnings());
-        if (analysis.operations().isEmpty()) {
+        if (mergedOps.isEmpty()) {
             warnings.add("Экспортируемые функции-операции не найдены (список определяется эвристикой): добавьте операции вручную на странице версии.");
         }
 
@@ -556,9 +561,78 @@ public class ScriptService {
         }
         fileList.sort(Comparator.comparing(FileEntry::path));
 
-        List<OpEntry> ops = new ArrayList<>(analysis.operations().stream()
+        List<OpEntry> ops = new ArrayList<>(mergedOps.stream()
                 .map(o -> new OpEntry(o.name(), o.origin())).toList());
         return new PreparedVersion(zip, sha, entrypoint, inspect, ops, valid, invalidReason, usesHelper, warnings, fileList);
+    }
+
+    private static void collectReexportsRecursive(String currentPath, String source, Map<String, byte[]> files,
+                                                  Set<String> visited, Map<String, ScriptAnalyzer.Operation> byName) {
+        int slash = currentPath.lastIndexOf('/');
+        String baseDir = slash >= 0 ? currentPath.substring(0, slash + 1) : "";
+        for (String rel : ScriptAnalyzer.reexportModules(source)) {
+            String target = resolveArchiveModule(baseDir + rel, files);
+            if (target != null && visited.add(target)) {
+                String subSrc = new String(files.get(target), StandardCharsets.UTF_8);
+                for (ScriptAnalyzer.Operation op : ScriptAnalyzer.analyze(subSrc).operations()) {
+                    if (!ScriptAnalyzer.DEFAULT_FUNCTION.equals(op.name())) {
+                        byName.putIfAbsent(op.name(), op);
+                    }
+                }
+                collectReexportsRecursive(target, subSrc, files, visited, byName);
+            }
+        }
+    }
+
+    private static byte[] stripUtf8BomIfTextCodeOrJson(String path, byte[] bytes) {
+        if (bytes == null || bytes.length < 3 || path == null) {
+            return bytes;
+        }
+        if ((bytes[0] & 0xFF) == 0xEF && (bytes[1] & 0xFF) == 0xBB && (bytes[2] & 0xFF) == 0xBF) {
+            String low = path.toLowerCase(Locale.ROOT);
+            if (isScript(low) || low.endsWith(".json")) {
+                return Arrays.copyOfRange(bytes, 3, bytes.length);
+            }
+        }
+        return bytes;
+    }
+
+    private static List<ScriptAnalyzer.Operation> collectReexportedOperations(String entrypoint, String entrySource,
+                                                                              Map<String, byte[]> files,
+                                                                              List<ScriptAnalyzer.Operation> initial) {
+        Map<String, ScriptAnalyzer.Operation> byName = new LinkedHashMap<>();
+        ScriptAnalyzer.Operation defOp = null;
+        for (ScriptAnalyzer.Operation op : initial) {
+            if (ScriptAnalyzer.DEFAULT_FUNCTION.equals(op.name())) {
+                defOp = op;
+            } else {
+                byName.putIfAbsent(op.name(), op);
+            }
+        }
+        Set<String> visited = new HashSet<>();
+        visited.add(entrypoint);
+        collectReexportsRecursive(entrypoint, entrySource, files, visited, byName);
+        List<ScriptAnalyzer.Operation> out = new ArrayList<>(byName.values());
+        if (defOp != null) {
+            out.add(defOp);
+        }
+        return out;
+    }
+
+    private static String resolveArchiveModule(String rawRelPath, Map<String, byte[]> files) {
+        String norm = ZipUtil.safePath(rawRelPath);
+        if (norm == null) {
+            return null;
+        }
+        if (files.containsKey(norm)) {
+            return norm;
+        }
+        for (String ext : List.of(".js", ".mjs", ".ts", "/index.js")) {
+            if (files.containsKey(norm + ext)) {
+                return norm + ext;
+            }
+        }
+        return null;
     }
 
     private static void applyPrepared(ScriptVersion v, PreparedVersion prep, String storageKey) {
