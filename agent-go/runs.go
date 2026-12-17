@@ -39,6 +39,7 @@ type RunManager struct {
 	mu                sync.Mutex
 	runs              map[string]*Run
 	usedPorts         map[int]bool
+	portLocks         map[int]net.Listener
 	cleanupTimers     map[*Run]*time.Timer
 	cleanupDelay      time.Duration
 	cleanupRetryDelay time.Duration
@@ -144,6 +145,7 @@ func NewRunManager(cfg *Config, emit func(factory func(seq int64) any)) *RunMana
 		emit:              emit,
 		runs:              map[string]*Run{},
 		usedPorts:         map[int]bool{},
+		portLocks:         map[int]net.Listener{},
 		cleanupTimers:     map[*Run]*time.Timer{},
 		cleanupDelay:      10 * time.Minute,
 		cleanupRetryDelay: 30 * time.Second,
@@ -188,7 +190,12 @@ func (m *RunManager) releasePort(r *Run) {
 	if port > 0 {
 		m.mu.Lock()
 		delete(m.usedPorts, port)
+		ln := m.portLocks[port]
+		delete(m.portLocks, port)
 		m.mu.Unlock()
+		if ln != nil {
+			_ = ln.Close()
+		}
 	}
 }
 
@@ -352,6 +359,19 @@ func (m *RunManager) Shutdown() {
 		if logs != nil {
 			logs.Close()
 		}
+	}
+	m.mu.Lock()
+	locks := make([]net.Listener, 0, len(m.portLocks))
+	for p, ln := range m.portLocks {
+		if ln != nil {
+			locks = append(locks, ln)
+		}
+		delete(m.portLocks, p)
+	}
+	m.usedPorts = map[int]bool{}
+	m.mu.Unlock()
+	for _, ln := range locks {
+		_ = ln.Close()
 	}
 }
 
@@ -1880,12 +1900,26 @@ func (m *RunManager) reservePort(preferred int) (int, error) {
 		if m.usedPorts[port] {
 			return false
 		}
+		var lockLn net.Listener
+		if port >= 1024 && port <= 29150 {
+			var lerr error
+			lockLn, lerr = net.Listen("tcp", fmt.Sprintf("127.0.0.1:%d", port+20001))
+			if lerr != nil {
+				return false
+			}
+		}
 		l, err := net.Listen("tcp", fmt.Sprintf("127.0.0.1:%d", port))
 		if err != nil {
+			if lockLn != nil {
+				_ = lockLn.Close()
+			}
 			return false
 		}
 		_ = l.Close()
 		m.usedPorts[port] = true
+		if lockLn != nil {
+			m.portLocks[port] = lockLn
+		}
 		return true
 	}
 	if preferred >= 1024 && preferred <= 65535 {

@@ -169,6 +169,7 @@ public class RunReservation {
         ExecutionSegments.Plan plan = ExecutionSegments.weighted(weights);
         List<RunGenerator> out = new ArrayList<>();
         List<Map<String, Object>> info = new ArrayList<>();
+        Map<String, Set<Integer>> hostPortsCache = new HashMap<>();
         for (int i = 0; i < picked.size(); i++) {
             Generator g = picked.get(i);
             RunGenerator rg = new RunGenerator();
@@ -182,9 +183,19 @@ public class RunReservation {
             rg.setStatus(RunGenerator.Status.RESERVED);
             rg.setSlotReleased(false);
             Set<Integer> usedPorts = new HashSet<>(runGenerators.activePortsByGeneratorId(g.getId()));
+            String hostKey = g.getHost() == null ? "" : g.getHost().trim().toLowerCase();
+            Set<Integer> sameHostPorts = null;
+            if (!hostKey.isEmpty()) {
+                sameHostPorts = hostPortsCache.computeIfAbsent(hostKey,
+                        hk -> new HashSet<>(runGenerators.activePortsByHost(hk)));
+                usedPorts.addAll(sameHostPorts);
+            }
             int apiPort = BASE_API_PORT;
             while (usedPorts.contains(apiPort)) {
                 apiPort++;
+            }
+            if (sameHostPorts != null) {
+                sameHostPorts.add(apiPort);
             }
             rg.setK6ApiPort(apiPort);
             generators.incrementActiveRuns(g.getId());

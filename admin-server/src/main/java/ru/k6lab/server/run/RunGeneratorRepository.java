@@ -23,6 +23,10 @@ public interface RunGeneratorRepository extends JpaRepository<RunGenerator, Long
     @Query("select rg.k6ApiPort from RunGenerator rg where rg.generatorId = :genId and rg.slotReleased = false and rg.k6ApiPort is not null")
     List<Integer> activePortsByGeneratorId(@Param("genId") Long genId);
 
+    @Query("select rg.k6ApiPort from RunGenerator rg, ru.k6lab.server.generator.Generator g "
+            + "where rg.generatorId = g.id and lower(g.host) = lower(:host) and rg.slotReleased = false and rg.k6ApiPort is not null")
+    List<Integer> activePortsByHost(@Param("host") String host);
+
     @Query("select rg.k6ApiPort from RunGenerator rg where rg.generatorId = :genId and rg.slotReleased = false and rg.status not in :done and rg.k6ApiPort is not null")
     List<Integer> activePortsByGeneratorId(@Param("genId") Long genId, @Param("done") Collection<RunGenerator.Status> done);
 
