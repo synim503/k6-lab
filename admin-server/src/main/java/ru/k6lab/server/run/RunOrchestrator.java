@@ -101,6 +101,8 @@ public class RunOrchestrator implements AgentEventListener {
         volatile List<LiveGen> liveGenSnapshot = List.of();
         final Map<String, Double> liveOpRates = new LinkedHashMap<>();
         boolean liveCustomMix;
+        int lastTargetVus;
+        boolean softPaused;
         ScheduledFuture<?> prepareTimeout;
         ScheduledFuture<?> startTimer;
         ScheduledFuture<?> escalation;
@@ -255,6 +257,7 @@ public class RunOrchestrator implements AgentEventListener {
         ctx.gracefulStopSec = (int) Math.max(snap.gracefulStopSec(), span.gracefulStopSec());
         ctx.totalSec = (int) Math.max(snap.steps().stream().mapToInt(s -> s.rampSec() + s.holdSec()).sum(), span.totalSec());
         ctx.externallyControlled = RunService.hasExecutor(run.getK6Config(), "externally-controlled");
+        ctx.lastTargetVus = (int) initialExternallyControlledVus(run.getK6Config());
         ctx.plannedStart = run.getPlannedStartAt();
         ctx.anchored = run.getInitSec() != null;
         ctx.startSent = run.getPlannedStartAt() != null;
@@ -280,7 +283,8 @@ public class RunOrchestrator implements AgentEventListener {
     private static void refreshLiveSnapshot(Ctx ctx) {
         List<LiveGen> snap = new ArrayList<>(ctx.gens.size());
         for (GenCtx g : ctx.gens.values()) {
-            snap.add(new LiveGen(g.genId, g.name, g.status.name(), g.vus, g.vusMax, g.iterations, g.dropped, g.k6Status, g.offline));
+            String k6St = ctx.softPaused && "running".equalsIgnoreCase(g.k6Status) ? "paused" : g.k6Status;
+            snap.add(new LiveGen(g.genId, g.name, g.status.name(), g.vus, g.vusMax, g.iterations, g.dropped, k6St, g.offline));
         }
         ctx.liveGenSnapshot = List.copyOf(snap);
     }
@@ -1176,12 +1180,58 @@ public class RunOrchestrator implements AgentEventListener {
                 throw new IllegalStateException("k6 поддерживает pause/resume и смену VU только для executor externally-controlled "
                         + "(в экспертном режиме) или для запуска с живым управлением интенсивностью; для arrival-rate и ramping-vus - нет");
             }
-            cmds = buildRunningCmds(ctx, runId, action, vus);
+            if ("SCALE_VUS".equals(action)) {
+                ctx.lastTargetVus = vus;
+                ctx.softPaused = false;
+                cmds = buildRunningCmds(ctx, runId, "SCALE_VUS", vus);
+                refreshLiveSnapshot(ctx);
+            } else if (ctx.gens.size() > 1 && "PAUSE".equals(action)) {
+                // Обход бага upstream k6 (panic index out of range в externally_controlled.go при paused=true + --execution-segment):
+                // на мультигенераторном запуске пауза выполняется через SCALE_VUS 0 с сохранением целевого уровня кластера.
+                if (!ctx.softPaused) {
+                    int liveSum = (int) ctx.gens.values().stream().mapToLong(g -> Math.max(0, g.vus)).sum();
+                    if (ctx.lastTargetVus <= 0 && liveSum > 0) {
+                        ctx.lastTargetVus = liveSum;
+                    }
+                    ctx.softPaused = true;
+                }
+                cmds = buildRunningCmds(ctx, runId, "SCALE_VUS", 0);
+                refreshLiveSnapshot(ctx);
+            } else if (ctx.gens.size() > 1 && "RESUME".equals(action)) {
+                int restore = ctx.lastTargetVus > 0
+                        ? ctx.lastTargetVus
+                        : Math.max(1, (int) initialExternallyControlledVus(runService.get(runId).getK6Config()));
+                ctx.softPaused = false;
+                cmds = buildRunningCmds(ctx, runId, "SCALE_VUS", restore);
+                refreshLiveSnapshot(ctx);
+            } else {
+                ctx.softPaused = "PAUSE".equals(action);
+                cmds = buildRunningCmds(ctx, runId, action, vus);
+                refreshLiveSnapshot(ctx);
+            }
         }
         for (OutboundCmd cmd : cmds) {
             dispatchOutbound(cmd);
         }
         logs.addSystem(runId, "INFO", "Команда " + action + (vus != null ? " " + vus : "") + " отправлена (" + cmds.size() + " ген.)");
+    }
+
+    private static long initialExternallyControlledVus(com.fasterxml.jackson.databind.JsonNode k6Config) {
+        if (k6Config == null || !k6Config.path("scenarios").isObject()) {
+            return 0L;
+        }
+        long initVus = 0L;
+        var fields = k6Config.path("scenarios").fields();
+        while (fields.hasNext()) {
+            var sc = fields.next().getValue();
+            if ("externally-controlled".equals(sc.path("executor").asText(""))) {
+                long v = sc.path("vus").asLong(0L);
+                if (v > initVus) {
+                    initVus = v;
+                }
+            }
+        }
+        return initVus;
     }
 
     private static long maxExternallyControlledVus(com.fasterxml.jackson.databind.JsonNode k6Config) {
@@ -1291,6 +1341,8 @@ public class RunOrchestrator implements AgentEventListener {
             }
             int vus = plan.vusFor(levelPct);
             double applied = plan.levelFor(vus);
+            ctx.lastTargetVus = vus;
+            ctx.softPaused = false;
             if (ctx.liveCustomMix) {
                 cmds = buildLivePlanCmds(ctx, runId, plan.planJson(), vus);
                 ctx.liveCustomMix = false;
@@ -1391,6 +1443,8 @@ public class RunOrchestrator implements AgentEventListener {
                         totalRate, maxRate, RunService.fmtPct(plan.maxPct())));
             }
             int vus = totalRate > 0 ? Math.max(1, plan.vusForRate(totalRate)) : 0;
+            ctx.lastTargetVus = vus;
+            ctx.softPaused = false;
             double requestedPct = plan.totalRatePerSec() > 0 ? totalRate / plan.totalRatePerSec() * 100.0 : 0;
             double applied = plan.levelFor(vus);
             String planJson = plan.planJson(next);

@@ -77,6 +77,10 @@ type Run struct {
 	api           *K6Api
 	proxy         *RWProxy
 	liveSrv       *LivePlanServer
+	segmented     bool
+	lastScaleVus  int
+	pausedVus     int
+	softPaused    bool
 }
 
 func NewRunManager(cfg *Config, emit func(factory func(seq int64) any)) *RunManager {
@@ -362,10 +366,37 @@ func (m *RunManager) HandleCommand(typ string, raw []byte) CmdAck {
 			if api, err = r.apiClient(); err == nil {
 				switch typ {
 				case "PAUSE":
-					err = api.Pause(true)
+					r.mu.Lock()
+					seg := r.segmented
+					if seg && !r.softPaused {
+						r.pausedVus = r.lastScaleVus
+						r.softPaused = true
+					}
+					r.mu.Unlock()
+					if seg {
+						err = api.ScaleVus(0)
+					} else {
+						err = api.Pause(true)
+					}
 				case "RESUME":
-					err = api.Pause(false)
+					r.mu.Lock()
+					seg := r.segmented
+					restore := r.pausedVus
+					if restore <= 0 {
+						restore = r.lastScaleVus
+					}
+					r.softPaused = false
+					r.mu.Unlock()
+					if seg {
+						err = api.ScaleVus(restore)
+					} else {
+						err = api.Pause(false)
+					}
 				default:
+					r.mu.Lock()
+					r.lastScaleVus = c.Vus
+					r.softPaused = false
+					r.mu.Unlock()
 					err = api.ScaleVus(c.Vus)
 				}
 			}
@@ -393,6 +424,10 @@ func (m *RunManager) HandleCommand(typ string, raw []byte) CmdAck {
 			return ackErr(c.CmdID, err.Error())
 		}
 		if c.Vus != nil {
+			r.mu.Lock()
+			r.lastScaleVus = *c.Vus
+			r.softPaused = false
+			r.mu.Unlock()
 			api, err := r.apiClient()
 			if err != nil {
 				return ackErr(c.CmdID, err.Error())
@@ -675,10 +710,33 @@ func (m *RunManager) prepareSteps(r *Run) error {
 	if st, err := os.Stat(m.cfg.K6Path); err != nil || st.IsDir() {
 		return fmt.Errorf("k6 не найден или не исполняемый: %s", m.cfg.K6Path)
 	}
+	seg := strings.TrimSpace(p.ExecutionSegment)
+	initVus := parseInitialExternallyControlledVus(cfgJSON)
 	r.mu.Lock()
 	r.env, r.masker, r.notes = env, NewMasker(secretValues), notes
+	r.segmented = seg != "" && seg != "0:1"
+	r.lastScaleVus = initVus
 	r.mu.Unlock()
 	return nil
+}
+
+func parseInitialExternallyControlledVus(cfgJSON []byte) int {
+	var doc struct {
+		Scenarios map[string]struct {
+			Executor string `json:"executor"`
+			Vus      int    `json:"vus"`
+		} `json:"scenarios"`
+	}
+	if json.Unmarshal(cfgJSON, &doc) != nil {
+		return 0
+	}
+	best := 0
+	for _, sc := range doc.Scenarios {
+		if sc.Executor == "externally-controlled" && sc.Vus > best {
+			best = sc.Vus
+		}
+	}
+	return best
 }
 
 // download скачивает архив скрипта и потоково считает его SHA-256 через io.TeeReader за один проход без повторного чтения файла с диска.
@@ -1095,15 +1153,19 @@ func (m *RunManager) poll(r *Run, stop <-chan struct{}, done chan<- struct{}) {
 				lastDr = v
 			}
 			it, dr := lastIt, lastDr
+			r.mu.Lock()
+			softPaused := r.softPaused
+			r.mu.Unlock()
+			paused := s.Paused || softPaused
 			text := "running"
 			if !s.Running {
 				text = "stopped"
-			} else if s.Paused {
+			} else if paused {
 				text = "paused"
 			}
 			m.emit(func(seq int64) any {
 				return K6Status{Type: "K6_STATUS", Seq: seq, Ts: nowMs(), RunID: r.id, Vus: s.Vus, VusMax: s.VusMax, Iterations: it,
-					DroppedIterations: dr, Status: text, Paused: s.Paused, Running: s.Running}
+					DroppedIterations: dr, Status: text, Paused: paused, Running: s.Running}
 			})
 		case <-stop:
 			return

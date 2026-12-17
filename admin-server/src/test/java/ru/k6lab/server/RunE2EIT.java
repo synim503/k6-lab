@@ -393,7 +393,7 @@ class RunE2EIT extends AbstractIT {
         ec.setExecFn("work");
         ec.setExecutor("externally-controlled");
         // vus = 6 (суммарно на кластер -> по 3 VU на ген.), maxVUs = 20 / ген. -> 40 суммарно на 2 генератора
-        ec.setScenarioJson("{\"vus\": 6, \"maxVUs\": 20, \"duration\": \"18s\"}");
+        ec.setScenarioJson("{\"vus\": 6, \"maxVUs\": 20, \"duration\": \"25s\"}");
         ec.setSlaThresholdMs(500.0);
         f.getOps().clear();
         f.getOps().add(ec);
@@ -423,9 +423,13 @@ class RunE2EIT extends AbstractIT {
         org.assertj.core.api.Assertions.assertThatThrownBy(() -> orchestrator.control(id, "SCALE", 50))
                 .hasMessageContaining("потолок maxVUs");
 
-        // Пауза и возобновление на обоих генераторах
+        // Пауза и возобновление на обоих генераторах (без паники k6 на execution-segment)
         orchestrator.control(id, "PAUSE", null);
+        await().atMost(Duration.ofSeconds(15)).pollInterval(Duration.ofMillis(500)).until(() ->
+                orchestrator.liveGenerators(id).stream().mapToLong(RunOrchestrator.LiveGen::vus).sum() == 0);
         orchestrator.control(id, "RESUME", null);
+        await().atMost(Duration.ofSeconds(15)).pollInterval(Duration.ofMillis(500)).until(() ->
+                orchestrator.liveGenerators(id).stream().mapToLong(RunOrchestrator.LiveGen::vus).sum() == 24);
 
         Run finished = awaitStatus(id, Duration.ofSeconds(90), RunStatus.FINISHED, RunStatus.FAILED);
         assertThat(finished.getStatus()).as(dump(id)).isEqualTo(RunStatus.FINISHED);
