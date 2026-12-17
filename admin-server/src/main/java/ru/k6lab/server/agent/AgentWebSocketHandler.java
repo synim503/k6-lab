@@ -81,7 +81,9 @@ public class AgentWebSocketHandler extends TextWebSocketHandler {
         }
         // если соединение уже заменено новым (в т.ч. в окне гонки после unregister), статус не трогаем
         if (registry.unregister(session) && state.markOfflineIfDisconnected(session.generatorId(), registry::isConnected)) {
-            publisher.publishEvent(new AgentLifecycleEvents.Disconnected(session.generatorId(), session.generatorName()));
+            if (session.helloReceived()) {
+                publisher.publishEvent(new AgentLifecycleEvents.Disconnected(session.generatorId(), session.generatorName()));
+            }
             log.info("Агент {} отключился ({})", session.generatorName(), status);
         }
     }

@@ -31,19 +31,43 @@ public class ProfileImportService {
     private final LoadProfileStore profiles;
     private final ScriptService scripts;
     private final RunPlanner planner;
+    private final org.springframework.transaction.support.TransactionTemplate tx;
 
     public ProfileImportService(LoadService load, LoadProfileStore profiles, ScriptService scripts, RunPlanner planner) {
+        this(load, profiles, scripts, planner, null);
+    }
+
+    @org.springframework.beans.factory.annotation.Autowired
+    public ProfileImportService(LoadService load, LoadProfileStore profiles, ScriptService scripts, RunPlanner planner,
+                                org.springframework.transaction.PlatformTransactionManager txm) {
         this.planner = planner;
         this.load = load;
         this.profiles = profiles;
         this.scripts = scripts;
+        this.tx = txm != null ? new org.springframework.transaction.support.TransactionTemplate(txm) : null;
     }
 
     private record Ready(Script script, String name, String folder, String data) {
     }
 
+    private record ScriptCtx(Script script, ru.k6lab.server.script.ScriptVersion latest,
+                             List<LoadOperation> baseActiveOps,
+                             java.util.Map<String, LoadProfileStore.Profile> existingByName) {
+    }
+
+    private ScriptCtx loadScriptCtx(Script s) {
+        var latest = scripts.latest(s.getId()).orElse(null);
+        List<LoadOperation> baseActiveOps = load.activeOf(latest, load.operations(s.getId())).stream()
+                .filter(LoadOperation::isEnabled)
+                .toList();
+        java.util.Map<String, LoadProfileStore.Profile> existingByName = new java.util.LinkedHashMap<>();
+        for (var p : profiles.list(s.getId())) {
+            existingByName.put(p.name(), p);
+        }
+        return new ScriptCtx(s, latest, baseActiveOps, existingByName);
+    }
+
     /** scriptId != null - профили этого скрипта (поле script в JSON не нужно); null - скрипт берётся из поля script каждого профиля. */
-    @org.springframework.transaction.annotation.Transactional
     public List<Imported> importProfiles(Long scriptId, String json, String user) {
         JsonNode root;
         try {
@@ -62,13 +86,17 @@ public class ProfileImportService {
                 scriptsByName.put(s.getName(), s);
             }
         }
+        java.util.Map<Long, ScriptCtx> ctxByScript = new java.util.LinkedHashMap<>();
+        if (fixed != null) {
+            ctxByScript.put(fixed.getId(), loadScriptCtx(fixed));
+        }
         List<Ready> ready = new ArrayList<>();
         Set<String> seen = new HashSet<>();
         int n = 0;
         for (JsonNode item : list) {
             n++;
             try {
-                ready.add(prepare(item, fixed, scriptsByName));
+                ready.add(prepare(item, fixed, scriptsByName, ctxByScript));
             } catch (IllegalArgumentException | IllegalStateException e) {
                 throw new IllegalArgumentException("Профиль №" + n + ": " + e.getMessage(), e);
             }
@@ -77,15 +105,19 @@ public class ProfileImportService {
                 throw new IllegalArgumentException("Профиль №" + n + ": имя «" + r.name() + "» повторяется для скрипта «" + r.script().getName() + "»");
             }
         }
-        List<Imported> out = new ArrayList<>();
-        for (Ready r : ready) {
-            var saved = profiles.save(r.script().getId(), r.name(), r.folder(), r.data(), user);
-            out.add(new Imported(r.script().getId(), r.script().getName(), saved.id(), r.name(), saved.updated()));
-        }
-        return out;
+        java.util.function.Supplier<List<Imported>> persistAll = () -> {
+            List<Imported> out = new ArrayList<>(ready.size());
+            for (Ready r : ready) {
+                var saved = profiles.save(r.script().getId(), r.name(), r.folder(), r.data(), user);
+                out.add(new Imported(r.script().getId(), r.script().getName(), saved.id(), r.name(), saved.updated()));
+            }
+            return out;
+        };
+        return tx != null ? tx.execute(st -> persistAll.get()) : persistAll.get();
     }
 
-    private Ready prepare(JsonNode item, Script fixed, java.util.Map<String, Script> scriptsByName) {
+    private Ready prepare(JsonNode item, Script fixed, java.util.Map<String, Script> scriptsByName,
+                          java.util.Map<Long, ScriptCtx> ctxByScript) {
         if (!(item instanceof ObjectNode obj)) {
             throw new IllegalArgumentException("профиль должен быть JSON-объектом");
         }
@@ -109,37 +141,42 @@ public class ProfileImportService {
                 throw new IllegalArgumentException("скрипт «" + scriptName + "» не найден");
             }
         }
+        final Script resolvedScript = script;
+        ScriptCtx sc = ctxByScript.computeIfAbsent(resolvedScript.getId(), id -> loadScriptCtx(resolvedScript));
         LoadForm f = LoadJson.fromJson(cfg.toString());
         f.getOps().removeIf(LoadForm.OpForm::blank);
         f.getOps().forEach(LoadForm.OpForm::parseScenario);
         if (f.getOps().stream().noneMatch(LoadForm.OpForm::isEnabled)) {
             throw new IllegalArgumentException("«" + name + "»: нет включённых операций");
         }
-        load.completeWithScriptFunctions(script.getId(), f);
-        requireFunctionsExist(script, f, name);
+        load.completeWithScriptFunctions(sc.latest(), f);
+        requireFunctionsExist(resolvedScript, sc.latest(), f, name);
         try {
             // полная проверка как при запуске и планировании (в том числе что функции операций есть в скрипте):
             // ошибку видно при импорте, а не в назначенный час
-            var built = load.build(script.getId(), f);
+            var built = load.build(resolvedScript, sc.latest(), f, false);
             int effGens = f.getGeneratorCount() != null && f.getGeneratorCount() >= 1
                     ? f.getGeneratorCount()
-                    : Math.max(1, script.getGeneratorCount());
-            RunPlan plan = planner.plan(script.getId(), effGens, built);
+                    : Math.max(1, resolvedScript.getGeneratorCount());
+            RunPlan plan = planner.plan(resolvedScript, sc.latest(), sc.baseActiveOps(), effGens, built);
             if (!plan.ok()) {
                 throw new IllegalArgumentException(String.join("; ", plan.errors()));
             }
         } catch (IllegalArgumentException | IllegalStateException e) {
             throw new IllegalArgumentException("«" + name + "»: " + e.getMessage());
         }
-        return new Ready(script, name, folder, LoadJson.toJson(f));
+        LoadProfileStore.Profile existing = sc.existingByName().get(name);
+        LoadForm toPersist = existing != null
+                ? load.withPreservedInactiveProfileOps(sc.latest(), existing, f)
+                : f;
+        return new Ready(resolvedScript, name, folder, LoadJson.toJson(toPersist));
     }
 
     /**
      * Функции операций должны быть в последней версии скрипта. Без этой проверки, если не нашлась ни одна функция, сервер писал бы общее
      * «Не описана нагрузка»; здесь называем ненайденные функции и перечисляем доступные.
      */
-    private void requireFunctionsExist(Script script, LoadForm f, String profile) {
-        var version = scripts.latest(script.getId()).orElse(null);
+    private void requireFunctionsExist(Script script, ru.k6lab.server.script.ScriptVersion version, LoadForm f, String profile) {
         if (version == null) {
             return;
         }

@@ -56,6 +56,7 @@ type Run struct {
 	ctx    context.Context
 	cancel context.CancelFunc
 
+	eventMu       sync.Mutex // сериализует переходы состояния run и запись lifecycle-событий в журнал (порядок локов: eventMu -> mu)
 	mu            sync.Mutex
 	work          string
 	state         string
@@ -81,7 +82,24 @@ type Run struct {
 	segmented     bool
 	lastScaleVus  int
 	pausedVus     int
+	hasPausedVus  bool
 	softPaused    bool
+}
+
+func (r *Run) runCtx() context.Context {
+	if r.ctx != nil {
+		return r.ctx
+	}
+	return context.Background()
+}
+
+func (r *Run) scrubSecretsAndCmdLocked() {
+	r.prep = Prepare{}
+	r.env = nil
+	r.masker = nil
+	r.notes = nil
+	r.work = ""
+	r.cmd = nil
 }
 
 func matchesOrphanK6Cmdline(cmdline []byte, runDir string) bool {
@@ -219,11 +237,16 @@ func (m *RunManager) emitFinal(r *Run, factory func(seq int64) any) {
 		return factory(seq)
 	})
 	if assigned > 0 {
-		r.mu.Lock()
-		if assigned > r.finalSeq {
-			r.finalSeq = assigned
+		m.mu.Lock()
+		j := m.journal
+		m.mu.Unlock()
+		if j == nil || j.LastSeq() >= assigned {
+			r.mu.Lock()
+			if assigned > r.finalSeq {
+				r.finalSeq = assigned
+			}
+			r.mu.Unlock()
 		}
-		r.mu.Unlock()
 	}
 }
 
@@ -252,7 +275,7 @@ func (m *RunManager) AgentRuns() []AgentRun {
 			state = stPrepared // в Java-протоколе AgentRunState нет промежуточного STARTING
 		}
 		ar := AgentRun{RunID: r.id, State: state, ExitCode: r.exitCode}
-		if r.cmd != nil && r.cmd.Process != nil {
+		if r.state != stExited && r.cmd != nil && r.cmd.Process != nil {
 			p := int64(r.cmd.Process.Pid)
 			ar.Pid = &p
 		}
@@ -373,9 +396,12 @@ func (m *RunManager) HandleCommand(typ string, raw []byte) CmdAck {
 			}
 			m.mu.Lock()
 			j := m.journal
+			retryDelay := m.cleanupRetryDelay
 			m.mu.Unlock()
 			if !m.hasUnackedEvents(r, j) {
 				m.remove(r)
+			} else {
+				m.scheduleCleanupAfter(r, retryDelay, false)
 			}
 		}
 		return ackOK(c.CmdID)
@@ -397,6 +423,7 @@ func (m *RunManager) HandleCommand(typ string, raw []byte) CmdAck {
 		case "PAUSE", "RESUME", "SCALE_VUS":
 			var api *K6Api
 			if api, err = r.apiClient(); err == nil {
+				rctx := r.runCtx()
 				switch typ {
 				case "PAUSE":
 					r.mu.Lock()
@@ -406,43 +433,52 @@ func (m *RunManager) HandleCommand(typ string, raw []byte) CmdAck {
 					r.mu.Unlock()
 					if seg {
 						if !alreadySoftPaused {
-							if st, serr := api.Status(); serr == nil && st.Vus > 0 {
+							if st, serr := api.StatusContext(rctx); serr == nil {
 								pauseVus = int(st.Vus)
 							}
 						}
-						err = api.ScaleVus(0)
+						err = api.ScaleVusContext(rctx, 0)
 						if err == nil {
 							r.mu.Lock()
 							if !r.softPaused {
 								r.pausedVus = pauseVus
+								r.hasPausedVus = true
 								r.softPaused = true
 							}
 							r.mu.Unlock()
 						}
 					} else {
-						err = api.Pause(true)
+						err = api.PauseContext(rctx, true)
 					}
 				case "RESUME":
 					r.mu.Lock()
 					seg := r.segmented
-					restore := r.pausedVus
-					if restore <= 0 {
-						restore = r.lastScaleVus
+					softPaused := r.softPaused
+					restore := r.lastScaleVus
+					if r.hasPausedVus {
+						restore = r.pausedVus
 					}
 					r.mu.Unlock()
 					if seg {
-						err = api.ScaleVus(restore)
+						if !softPaused {
+							return ackOK(c.CmdID)
+						}
+						err = api.ScaleVusContext(rctx, restore)
 						if err == nil {
 							r.mu.Lock()
 							r.softPaused = false
+							r.pausedVus = 0
+							r.hasPausedVus = false
 							r.lastScaleVus = restore
 							r.mu.Unlock()
 						}
 					} else {
-						err = api.Pause(false)
+						err = api.PauseContext(rctx, false)
 						if err == nil {
 							r.mu.Lock()
 							r.softPaused = false
+							r.pausedVus = 0
+							r.hasPausedVus = false
 							r.mu.Unlock()
 						}
 					}
@@ -450,16 +486,18 @@ func (m *RunManager) HandleCommand(typ string, raw []byte) CmdAck {
 					r.mu.Lock()
 					if r.softPaused {
 						r.pausedVus = c.Vus
+						r.hasPausedVus = true
 						r.lastScaleVus = c.Vus
 						r.mu.Unlock()
 						break
 					}
 					r.mu.Unlock()
-					err = api.ScaleVus(c.Vus)
+					err = api.ScaleVusContext(rctx, c.Vus)
 					if err == nil {
 						r.mu.Lock()
 						if r.softPaused {
 							r.pausedVus = c.Vus
+							r.hasPausedVus = true
 						}
 						r.lastScaleVus = c.Vus
 						r.mu.Unlock()
@@ -486,31 +524,38 @@ func (m *RunManager) HandleCommand(typ string, raw []byte) CmdAck {
 		if liveSrv == nil {
 			return ackErr(c.CmdID, "run "+c.RunID+" запущен без живого управления операциями")
 		}
-		if err := liveSrv.Update(c.PlanJSON); err != nil {
+		plan := strings.TrimSpace(c.PlanJSON)
+		if plan == "" || !json.Valid([]byte(plan)) {
+			return ackErr(c.CmdID, "некорректный JSON плана операций")
+		}
+		api, err := r.apiClient()
+		if err != nil {
 			return ackErr(c.CmdID, err.Error())
 		}
 		if c.Vus != nil {
-			api, err := r.apiClient()
-			if err != nil {
-				return ackErr(c.CmdID, err.Error())
-			}
 			r.mu.Lock()
-			if r.softPaused {
+			isSoftPaused := r.softPaused
+			if isSoftPaused {
 				r.pausedVus = *c.Vus
+				r.hasPausedVus = true
+				r.lastScaleVus = *c.Vus
+			}
+			r.mu.Unlock()
+			if !isSoftPaused {
+				if err := api.ScaleVusContext(r.runCtx(), *c.Vus); err != nil {
+					return ackErr(c.CmdID, err.Error())
+				}
+				r.mu.Lock()
+				if r.softPaused {
+					r.pausedVus = *c.Vus
+					r.hasPausedVus = true
+				}
 				r.lastScaleVus = *c.Vus
 				r.mu.Unlock()
-				return ackOK(c.CmdID)
 			}
-			r.mu.Unlock()
-			if err := api.ScaleVus(*c.Vus); err != nil {
-				return ackErr(c.CmdID, err.Error())
-			}
-			r.mu.Lock()
-			if r.softPaused {
-				r.pausedVus = *c.Vus
-			}
-			r.lastScaleVus = *c.Vus
-			r.mu.Unlock()
+		}
+		if err := liveSrv.Update(plan); err != nil {
+			return ackErr(c.CmdID, err.Error())
 		}
 		return ackOK(c.CmdID)
 	}
@@ -561,9 +606,11 @@ func (m *RunManager) prepare(p Prepare) CmdAck {
 }
 
 func (m *RunManager) expirePrepared(r *Run) {
+	r.eventMu.Lock()
 	r.mu.Lock()
 	if r.state != stPrepared || r.startTimer != nil || r.cancelled {
 		r.mu.Unlock()
+		r.eventMu.Unlock()
 		return
 	}
 	r.cancelled = true
@@ -572,7 +619,9 @@ func (m *RunManager) expirePrepared(r *Run) {
 		r.cancel()
 	}
 	r.state = stExited
+	r.scrubSecretsAndCmdLocked()
 	r.mu.Unlock()
+	r.eventMu.Unlock()
 	logf("run %s: превышен TTL ожидания START в состоянии PREPARED (%v), очистка временных файлов", r.id, m.preparedTTL)
 	m.remove(r)
 	_ = os.RemoveAll(r.dir)
@@ -615,6 +664,7 @@ func (m *RunManager) cancelPrepare(c RunCmd) CmdAck {
 	if r == nil {
 		return ackOK(c.CmdID)
 	}
+	r.eventMu.Lock()
 	r.mu.Lock()
 	st := r.state
 	if st == stRunning || st == stStopping {
@@ -623,6 +673,7 @@ func (m *RunManager) cancelPrepare(c RunCmd) CmdAck {
 		r.aborted = true
 		r.stopTimersLocked()
 		r.mu.Unlock()
+		r.eventMu.Unlock()
 		r.killQuietly()
 		return ackOK(c.CmdID)
 	}
@@ -631,6 +682,7 @@ func (m *RunManager) cancelPrepare(c RunCmd) CmdAck {
 		r.cancelled = true
 		r.stopTimersLocked()
 		r.mu.Unlock()
+		r.eventMu.Unlock()
 		return ackOK(c.CmdID)
 	}
 	r.cancelled = true
@@ -641,10 +693,13 @@ func (m *RunManager) cancelPrepare(c RunCmd) CmdAck {
 	if st == stPreparing {
 		// doPrepare сам удалит r и r.dir после выхода из prepareSteps — избегаем гонки RemoveAll с записью файлов
 		r.mu.Unlock()
+		r.eventMu.Unlock()
 		return ackOK(c.CmdID)
 	}
 	r.state = stExited
+	r.scrubSecretsAndCmdLocked()
 	r.mu.Unlock()
+	r.eventMu.Unlock()
 	m.remove(r)
 	_ = os.RemoveAll(r.dir)
 	return ackOK(c.CmdID)
@@ -654,19 +709,26 @@ func (m *RunManager) cancelPrepare(c RunCmd) CmdAck {
 
 func (m *RunManager) doPrepare(r *Run) {
 	defer m.wg.Done()
+	r.mu.Lock()
 	p := r.prep
-	err := m.prepareSteps(r)
+	r.mu.Unlock()
+
+	err := m.prepareSteps(r, p)
 	if err == nil {
 		m.mu.Lock()
 		ttl := m.preparedTTL
 		shuttingDown := m.shuttingDown
 		m.mu.Unlock()
+
+		r.eventMu.Lock()
 		r.mu.Lock()
-		if r.cancelled || shuttingDown {
-			alreadyExited := r.stopRequested || r.aborted
+		if r.cancelled || shuttingDown || r.state != stPreparing {
+			alreadyExited := r.state == stExited || r.stopRequested || r.aborted
 			r.state = stExited
 			r.stopTimersLocked()
+			r.scrubSecretsAndCmdLocked()
 			r.mu.Unlock()
+			r.eventMu.Unlock()
 			_ = os.RemoveAll(r.dir)
 			if !alreadyExited {
 				m.remove(r)
@@ -678,31 +740,37 @@ func (m *RunManager) doPrepare(r *Run) {
 			r.prepTimer = time.AfterFunc(ttl, func() { m.expirePrepared(r) })
 		}
 		r.mu.Unlock()
-		m.emit(func(seq int64) any { return Prepared{Type: "PREPARED", Seq: seq, Ts: nowMs(), RunID: p.RunID} })
-		logf("run %s подготовлен", p.RunID)
+		m.emit(func(seq int64) any { return Prepared{Type: "PREPARED", Seq: seq, Ts: nowMs(), RunID: r.id} })
+		r.eventMu.Unlock()
+		logf("run %s подготовлен", r.id)
 		return
 	}
-	logf("PREPARE run %s не удался: %v", p.RunID, err)
+	logf("PREPARE run %s не удался: %v", r.id, err)
+	_ = os.RemoveAll(r.dir)
+	r.eventMu.Lock()
 	r.mu.Lock()
 	cancelled := r.cancelled
-	alreadyExited := r.stopRequested || r.aborted
+	alreadyExited := r.state == stExited || r.stopRequested || r.aborted
 	r.state = stExited
 	r.stopTimersLocked()
+	r.scrubSecretsAndCmdLocked()
 	r.mu.Unlock()
-	_ = os.RemoveAll(r.dir)
-	if !cancelled {
+	if !cancelled && !alreadyExited {
 		reason := err.Error()
 		m.emitFinal(r, func(seq int64) any {
-			return PrepareFailed{Type: "PREPARE_FAILED", Seq: seq, Ts: nowMs(), RunID: p.RunID, Reason: reason}
+			return PrepareFailed{Type: "PREPARE_FAILED", Seq: seq, Ts: nowMs(), RunID: r.id, Reason: reason}
 		})
+		r.eventMu.Unlock()
 		m.scheduleCleanup(r)
-	} else if !alreadyExited {
-		m.remove(r)
+	} else {
+		r.eventMu.Unlock()
+		if !alreadyExited {
+			m.remove(r)
+		}
 	}
 }
 
-func (m *RunManager) prepareSteps(r *Run) error {
-	p := r.prep
+func (m *RunManager) prepareSteps(r *Run, p Prepare) error {
 	if err := os.MkdirAll(r.dir, 0o755); err != nil {
 		return err
 	}
@@ -715,7 +783,7 @@ func (m *RunManager) prepareSteps(r *Run) error {
 		return fmt.Errorf("sha256 архива не совпадает (получен %s, ожидался %s)", sum, p.ArtifactSha256)
 	}
 	work := filepath.Join(r.dir, "work")
-	if err := extractZip(archive, work); err != nil {
+	if err := extractZip(r.ctx, archive, work); err != nil {
 		return err
 	}
 	_ = os.Remove(archive)
@@ -763,7 +831,7 @@ func (m *RunManager) prepareSteps(r *Run) error {
 			if st, e := os.Stat(file); e != nil || st.IsDir() {
 				return fmt.Errorf("Файл данных %s не найден в архиве", rule.Path)
 			}
-			total, from, to, e := splitData(file, segStart, segEnd, rule.HasHeader)
+			total, from, to, e := splitData(r.ctx, file, segStart, segEnd, rule.HasHeader)
 			if e != nil {
 				return e
 			}
@@ -894,10 +962,9 @@ func (m *RunManager) launch(r *Run) {
 	}
 	r.startTimer = nil
 	r.state = stStarting
-	work, env, masker, notes := r.work, r.env, r.masker, r.notes
+	p, work, env, masker, notes := r.prep, r.work, r.env, r.masker, r.notes
 	r.mu.Unlock()
 
-	p := r.prep
 	summary := filepath.Join(r.dir, "summary.json")
 	var outR, outW, errR, errW *os.File
 	var err error
@@ -1032,6 +1099,8 @@ func (m *RunManager) launch(r *Run) {
 		_ = os.WriteFile(filepath.Join(r.dir, "k6.pid"), []byte(strconv.FormatInt(pid, 10)+"\n"), 0o644)
 		pollStop := make(chan struct{})
 		pollDone := make(chan struct{})
+
+		r.eventMu.Lock()
 		r.mu.Lock()
 		r.cmd = cmd
 		r.pollStop = pollStop
@@ -1046,13 +1115,17 @@ func (m *RunManager) launch(r *Run) {
 		r.mu.Unlock()
 
 		m.emit(func(seq int64) any {
-			return Status{Type: "STATUS", Seq: seq, Ts: nowMs(), RunID: p.RunID, State: stRunning, Pid: &pid}
+			return Status{Type: "STATUS", Seq: seq, Ts: nowMs(), RunID: r.id, State: stRunning, Pid: &pid}
 		})
+		if stopSoft {
+			m.emit(func(seq int64) any {
+				return Status{Type: "STATUS", Seq: seq, Ts: nowMs(), RunID: r.id, State: stStopping, Pid: &pid}
+			})
+		}
+		r.eventMu.Unlock()
+
 		if cancelledMeanwhile {
 			if stopSoft {
-				m.emit(func(seq int64) any {
-					return Status{Type: "STATUS", Seq: seq, Ts: nowMs(), RunID: p.RunID, State: stStopping, Pid: &pid}
-				})
 				if ierr := interruptProcessGroup(cmd); ierr != nil {
 					_ = killProcessGroup(cmd)
 				} else {
@@ -1062,7 +1135,7 @@ func (m *RunManager) launch(r *Run) {
 				_ = killProcessGroup(cmd) // ABORT или CANCEL_PREPARE успел прийти во время старта k6
 			}
 		}
-		logf("run %s: k6 запущен, pid %d", p.RunID, pid)
+		logf("run %s: k6 запущен, pid %d", r.id, pid)
 		var pipeWg sync.WaitGroup
 		pipeWg.Add(2)
 		go pump(&pipeWg, logs, outR, "stdout")
@@ -1079,11 +1152,13 @@ failed:
 			_ = f.Close()
 		}
 	}
-	logf("Не удалось запустить k6 для run %s: %v", p.RunID, err)
+	logf("Не удалось запустить k6 для run %s: %v", r.id, err)
 	code := 127
 	r.mu.Lock()
 	r.stopTimersLocked()
-	r.state, r.exitCode = stExited, &code
+	if r.cancel != nil {
+		r.cancel()
+	}
 	logs := r.logs
 	r.logs = nil
 	proxy := r.proxy
@@ -1091,6 +1166,7 @@ failed:
 	liveSrv := r.liveSrv
 	r.liveSrv = nil
 	r.mu.Unlock()
+	m.releasePort(r)
 	if liveSrv != nil {
 		liveSrv.Close()
 	}
@@ -1101,29 +1177,32 @@ failed:
 		logs.Add("agent", fmt.Sprintf("Не удалось запустить k6: %v", err))
 		logs.Close()
 	}
-	m.emitFinal(r, func(seq int64) any { return Exit{Type: "EXIT", Seq: seq, Ts: nowMs(), RunID: p.RunID, Code: 127} })
+	_ = os.RemoveAll(r.dir)
+	r.eventMu.Lock()
+	r.mu.Lock()
+	alreadyExited := r.state == stExited
+	r.state, r.exitCode = stExited, &code
+	r.scrubSecretsAndCmdLocked()
+	r.mu.Unlock()
+	if !alreadyExited {
+		m.emitFinal(r, func(seq int64) any { return Exit{Type: "EXIT", Seq: seq, Ts: nowMs(), RunID: r.id, Code: 127} })
+	}
+	r.eventMu.Unlock()
 	m.scheduleCleanup(r)
 }
 
 func (m *RunManager) finishCancelledBeforeStart(r *Run) {
 	r.mu.Lock()
 	r.stopTimersLocked()
-	r.state = stExited
+	if r.cancel != nil {
+		r.cancel()
+	}
 	logs := r.logs
 	r.logs = nil
 	proxy := r.proxy
 	r.proxy = nil
 	liveSrv := r.liveSrv
 	r.liveSrv = nil
-	aborted := r.aborted
-	stopReq := r.stopRequested
-	if aborted {
-		code := 137
-		r.exitCode = &code
-	} else if stopReq {
-		code := 0
-		r.exitCode = &code
-	}
 	r.mu.Unlock()
 	m.releasePort(r)
 	if liveSrv != nil {
@@ -1136,18 +1215,40 @@ func (m *RunManager) finishCancelledBeforeStart(r *Run) {
 		logs.Close()
 	}
 	_ = os.RemoveAll(r.dir)
+
+	r.eventMu.Lock()
+	r.mu.Lock()
+	alreadyExited := r.state == stExited
+	r.state = stExited
+	aborted := r.aborted
+	stopReq := r.stopRequested
 	if aborted {
+		code := 137
+		r.exitCode = &code
+	} else if stopReq {
+		code := 0
+		r.exitCode = &code
+	}
+	r.scrubSecretsAndCmdLocked()
+	r.mu.Unlock()
+
+	if !alreadyExited && aborted {
 		m.emitFinal(r, func(seq int64) any {
 			return Exit{Type: "EXIT", Seq: seq, Ts: nowMs(), RunID: r.id, Code: 137, Signal: strp("SIGKILL")}
 		})
+		r.eventMu.Unlock()
 		m.scheduleCleanup(r)
-	} else if stopReq {
+	} else if !alreadyExited && stopReq {
 		m.emitFinal(r, func(seq int64) any {
 			return Exit{Type: "EXIT", Seq: seq, Ts: nowMs(), RunID: r.id, Code: 0, Signal: strp("CANCELLED")}
 		})
+		r.eventMu.Unlock()
 		m.scheduleCleanup(r)
 	} else {
-		m.remove(r)
+		r.eventMu.Unlock()
+		if !alreadyExited {
+			m.remove(r)
+		}
 	}
 }
 
@@ -1237,6 +1338,16 @@ func truncateUTF8(b []byte) string {
 
 func (m *RunManager) poll(r *Run, stop <-chan struct{}, done chan<- struct{}) {
 	defer close(done)
+	pollCtx, cancelPoll := context.WithCancel(r.runCtx())
+	defer cancelPoll()
+	go func() {
+		select {
+		case <-stop:
+			cancelPoll()
+		case <-pollCtx.Done():
+		}
+	}()
+
 	t := time.NewTicker(2 * time.Second)
 	defer t.Stop()
 	var lastIt, lastDr int64
@@ -1251,20 +1362,34 @@ func (m *RunManager) poll(r *Run, stop <-chan struct{}, done chan<- struct{}) {
 			if err != nil {
 				continue
 			}
-			s, err := api.Status()
+			s, err := api.StatusContext(pollCtx)
 			if err != nil {
+				if pollCtx.Err() != nil {
+					return
+				}
 				continue // API ещё не поднялось или k6 завершается - пропускаем такт
 			}
-			if v, cerr := api.Counter("iterations"); cerr == nil && v >= lastIt {
+			if v, cerr := api.CounterContext(pollCtx, "iterations"); cerr == nil && v >= lastIt {
 				lastIt = v
+			} else if pollCtx.Err() != nil {
+				return
 			}
-			if v, cerr := api.Counter("dropped_iterations"); cerr == nil && v >= lastDr {
+			if v, cerr := api.CounterContext(pollCtx, "dropped_iterations"); cerr == nil && v >= lastDr {
 				lastDr = v
+			} else if pollCtx.Err() != nil {
+				return
 			}
 			it, dr := lastIt, lastDr
+
+			r.eventMu.Lock()
 			r.mu.Lock()
+			curState := r.state
 			softPaused := r.softPaused
 			r.mu.Unlock()
+			if curState != stRunning && curState != stStopping {
+				r.eventMu.Unlock()
+				return
+			}
 			paused := s.Paused || softPaused
 			text := "running"
 			if !s.Running {
@@ -1276,7 +1401,10 @@ func (m *RunManager) poll(r *Run, stop <-chan struct{}, done chan<- struct{}) {
 				return K6Status{Type: "K6_STATUS", Seq: seq, Ts: nowMs(), RunID: r.id, Vus: s.Vus, VusMax: s.VusMax, Iterations: it,
 					DroppedIterations: dr, Status: text, Paused: paused, Running: s.Running}
 			})
+			r.eventMu.Unlock()
 		case <-stop:
+			return
+		case <-pollCtx.Done():
 			return
 		}
 	}
@@ -1327,6 +1455,9 @@ func (m *RunManager) awaitExit(r *Run, cmd *exec.Cmd, wg *sync.WaitGroup, outR, 
 
 	r.mu.Lock()
 	r.stopTimersLocked()
+	if r.cancel != nil {
+		r.cancel()
+	}
 	if r.pollStop != nil {
 		close(r.pollStop)
 		r.pollStop = nil
@@ -1335,10 +1466,8 @@ func (m *RunManager) awaitExit(r *Run, cmd *exec.Cmd, wg *sync.WaitGroup, outR, 
 	r.proxy = nil
 	liveSrv := r.liveSrv
 	r.liveSrv = nil
-	r.exitCode = &code
 	logs := r.logs
 	r.logs = nil
-	aborted, stopReq := r.aborted, r.stopRequested
 	r.mu.Unlock()
 
 	// Дожидаемся завершения горутины poll до отправки SUMMARY и EXIT, чтобы K6_STATUS не прилетел после EXIT
@@ -1362,12 +1491,28 @@ func (m *RunManager) awaitExit(r *Run, cmd *exec.Cmd, wg *sync.WaitGroup, outR, 
 		}
 	}
 	// summary (--summary-export): кумулятивные перцентили, только справочно (ограничено <= 16 МБ)
+	var validSummary json.RawMessage
 	if b, serr := readSummaryBounded(summaryFile, maxSummaryBytes); serr == nil && json.Valid(b) {
-		m.emit(func(seq int64) any {
-			return Summary{Type: "SUMMARY", Seq: seq, Ts: nowMs(), RunID: r.id, Summary: json.RawMessage(b)}
-		})
+		validSummary = json.RawMessage(b)
 	} else if serr != nil && !errors.Is(serr, os.ErrNotExist) {
 		logf("run %s: summary.json пропущен: %v", r.id, serr)
+	}
+	if r.dir != "" {
+		_ = os.RemoveAll(r.dir)
+	}
+
+	r.eventMu.Lock()
+	r.mu.Lock()
+	aborted, stopReq := r.aborted, r.stopRequested
+	r.state = stExited
+	r.exitCode = &code
+	r.scrubSecretsAndCmdLocked()
+	r.mu.Unlock()
+
+	if len(validSummary) > 0 {
+		m.emit(func(seq int64) any {
+			return Summary{Type: "SUMMARY", Seq: seq, Ts: nowMs(), RunID: r.id, Summary: validSummary}
+		})
 	}
 	var signal *string
 	if aborted {
@@ -1375,10 +1520,11 @@ func (m *RunManager) awaitExit(r *Run, cmd *exec.Cmd, wg *sync.WaitGroup, outR, 
 	} else if sig > 0 && !stopReq {
 		signal = strp(fmt.Sprintf("SIG%d", sig))
 	}
-	r.setState(stExited)
 	m.emitFinal(r, func(seq int64) any {
 		return Exit{Type: "EXIT", Seq: seq, Ts: nowMs(), RunID: r.id, Code: code, Signal: signal}
 	})
+	r.eventMu.Unlock()
+
 	logf("run %s: k6 завершился с кодом %d", r.id, code)
 	m.scheduleCleanup(r)
 }
@@ -1467,10 +1613,11 @@ func (m *RunManager) armStopEscalation(r *Run, cmd *exec.Cmd) {
 
 // stop - graceful: SIGINT группе процессов (k6 корректно завершает итерации и пушит метрики) с эскалацией через 60 с в SIGKILL.
 func (m *RunManager) stop(r *Run) error {
+	r.eventMu.Lock()
 	r.mu.Lock()
 	cmd := r.cmd
-	alive := cmd != nil && cmd.Process != nil && r.state != stExited
 	state := r.state
+	alive := cmd != nil && cmd.Process != nil && state != stExited
 	if !alive {
 		if state == stPreparing || state == stPrepared {
 			// остановка до старта: отменяем подготовку/таймер; сервер ждёт EXIT каждого генератора
@@ -1483,6 +1630,9 @@ func (m *RunManager) stop(r *Run) error {
 			code := 0
 			r.state = stExited
 			r.exitCode = &code
+			if state == stPrepared {
+				r.scrubSecretsAndCmdLocked()
+			}
 			r.mu.Unlock()
 			if state == stPrepared {
 				_ = os.RemoveAll(r.dir)
@@ -1490,6 +1640,7 @@ func (m *RunManager) stop(r *Run) error {
 			m.emitFinal(r, func(seq int64) any {
 				return Exit{Type: "EXIT", Seq: seq, Ts: nowMs(), RunID: r.id, Code: 0, Signal: strp("CANCELLED")}
 			})
+			r.eventMu.Unlock()
 			m.scheduleCleanup(r)
 			return nil
 		}
@@ -1499,15 +1650,20 @@ func (m *RunManager) stop(r *Run) error {
 			r.stopTimersLocked()
 		}
 		r.mu.Unlock()
+		r.eventMu.Unlock()
 		return nil
 	}
+	alreadyStopping := state == stStopping
 	r.stopRequested = true
 	r.state = stStopping
 	r.mu.Unlock()
-	pid := int64(cmd.Process.Pid)
-	m.emit(func(seq int64) any {
-		return Status{Type: "STATUS", Seq: seq, Ts: nowMs(), RunID: r.id, State: stStopping, Pid: &pid}
-	})
+	if !alreadyStopping {
+		pid := int64(cmd.Process.Pid)
+		m.emit(func(seq int64) any {
+			return Status{Type: "STATUS", Seq: seq, Ts: nowMs(), RunID: r.id, State: stStopping, Pid: &pid}
+		})
+	}
+	r.eventMu.Unlock()
 	if err := interruptProcessGroup(cmd); err != nil {
 		return killProcessGroup(cmd)
 	}
@@ -1517,10 +1673,11 @@ func (m *RunManager) stop(r *Run) error {
 
 // abort - принудительная остановка (SIGKILL всей группе процессов) в любом состоянии, включая PREPARING/PREPARED/STARTING.
 func (m *RunManager) abort(r *Run) {
+	r.eventMu.Lock()
 	r.mu.Lock()
 	cmd := r.cmd
-	alive := cmd != nil && cmd.Process != nil && r.state != stExited
 	state := r.state
+	alive := cmd != nil && cmd.Process != nil && state != stExited
 	if !alive {
 		if state == stPreparing || state == stPrepared {
 			r.cancelled = true
@@ -1532,6 +1689,9 @@ func (m *RunManager) abort(r *Run) {
 			code := 137
 			r.state = stExited
 			r.exitCode = &code
+			if state == stPrepared {
+				r.scrubSecretsAndCmdLocked()
+			}
 			r.mu.Unlock()
 			if state == stPrepared {
 				_ = os.RemoveAll(r.dir)
@@ -1539,6 +1699,7 @@ func (m *RunManager) abort(r *Run) {
 			m.emitFinal(r, func(seq int64) any {
 				return Exit{Type: "EXIT", Seq: seq, Ts: nowMs(), RunID: r.id, Code: 137, Signal: strp("SIGKILL")}
 			})
+			r.eventMu.Unlock()
 			m.scheduleCleanup(r)
 			return
 		}
@@ -1548,6 +1709,7 @@ func (m *RunManager) abort(r *Run) {
 			r.stopTimersLocked()
 		}
 		r.mu.Unlock()
+		r.eventMu.Unlock()
 		return
 	}
 	r.aborted = true
@@ -1556,7 +1718,8 @@ func (m *RunManager) abort(r *Run) {
 		r.stopTimer = nil
 	}
 	r.mu.Unlock()
-	r.killQuietly()
+	r.eventMu.Unlock()
+	_ = killProcessGroup(cmd)
 }
 
 func (r *Run) killQuietly() {
@@ -1570,9 +1733,21 @@ func (r *Run) killQuietly() {
 
 var secretRef = regexp.MustCompile(`\$\{secret:([A-Za-z0-9_.-]+)\}`)
 
+func isEffectiveSegment(segRaw string) bool {
+	seg := strings.TrimSpace(segRaw)
+	if seg == "" {
+		return false
+	}
+	segStart, segEnd, err := parseSegment(seg)
+	if err != nil {
+		return false
+	}
+	return !(segStart.isZero() && segEnd.isOne())
+}
+
 func buildArgs(p Prepare, config, summary string, apiPort int) []string {
 	a := []string{"run", "--quiet", "--no-color", "--config", config}
-	if seg := strings.TrimSpace(p.ExecutionSegment); seg != "" && seg != "0:1" {
+	if seg := strings.TrimSpace(p.ExecutionSegment); isEffectiveSegment(seg) {
 		a = append(a, "--execution-segment", seg)
 		if s := strings.TrimSpace(p.ExecutionSegmentSequence); s != "" {
 			a = append(a, "--execution-segment-sequence", s)
@@ -1651,12 +1826,14 @@ func resolveSecrets(env, secrets map[string]string) (map[string]string, error) {
 // ------------------------------------------------------------------ утилиты
 
 const (
-	k6ApiPortMin = 16565
-	k6ApiPortMax = 26565
+	k6ReservedPortMin = 6565
+	k6ReservedPortMax = 6800
+	k6ApiPortMin      = 16565
+	k6ApiPortMax      = 26565
 )
 
-// reservePort выбирает свободный порт на loopback из безопасного диапазона 16565..26565 (вне системных и эфемерных портов ОС)
-// и резервирует его под m.mu до завершения запуска, исключая TOCTOU-коллизию.
+// reservePort выбирает свободный порт на loopback (сначала preferred >= 1024, затем зарезервированный ядром диапазон 6565..6800,
+// затем 16565..26565 и резервный :0) и резервирует его под m.mu до завершения запуска, исключая TOCTOU-коллизию.
 func (m *RunManager) reservePort(preferred int) (int, error) {
 	m.mu.Lock()
 	defer m.mu.Unlock()
@@ -1672,20 +1849,41 @@ func (m *RunManager) reservePort(preferred int) (int, error) {
 		m.usedPorts[port] = true
 		return true
 	}
-	if preferred >= k6ApiPortMin && preferred <= k6ApiPortMax {
+	if preferred >= 1024 && preferred <= 65535 {
 		if tryBind(preferred) {
 			return preferred, nil
 		}
 	}
-	span := k6ApiPortMax - k6ApiPortMin + 1
-	start := rand.Intn(span)
-	for i := 0; i < span; i++ {
-		port := k6ApiPortMin + (start+i)%span
-		if tryBind(port) {
+	scanRange := func(minPort, maxPort int) (int, bool) {
+		span := maxPort - minPort + 1
+		start := rand.Intn(span)
+		for i := 0; i < span; i++ {
+			port := minPort + (start+i)%span
+			if tryBind(port) {
+				return port, true
+			}
+		}
+		return 0, false
+	}
+	if port, ok := scanRange(k6ReservedPortMin, k6ReservedPortMax); ok {
+		return port, nil
+	}
+	if port, ok := scanRange(k6ApiPortMin, k6ApiPortMax); ok {
+		return port, nil
+	}
+	for attempt := 0; attempt < 8; attempt++ {
+		l, err := net.Listen("tcp", "127.0.0.1:0")
+		if err != nil {
+			return 0, fmt.Errorf("Не нашёлся свободный порт для REST API k6: %w", err)
+		}
+		port := l.Addr().(*net.TCPAddr).Port
+		_ = l.Close()
+		if !m.usedPorts[port] {
+			m.usedPorts[port] = true
 			return port, nil
 		}
 	}
-	return 0, fmt.Errorf("Не нашёлся свободный порт для REST API k6 в диапазоне %d..%d", k6ApiPortMin, k6ApiPortMax)
+	return 0, fmt.Errorf("Не нашёлся свободный порт для REST API k6")
 }
 
 var drivePrefixRe = regexp.MustCompile(`^[A-Za-z]:`)
@@ -1695,8 +1893,38 @@ const (
 	maxZipBytes   = int64(2) << 30
 )
 
-// extractZip - безопасная распаковка: без абсолютных путей и .., с лимитами числа файлов и размера.
-func extractZip(archive, dest string) error {
+type ctxChunkReader struct {
+	ctx   context.Context
+	r     io.Reader
+	since int
+}
+
+func (cr *ctxChunkReader) Read(p []byte) (int, error) {
+	if cr.since >= cancelCheckChunkBytes {
+		cr.since = 0
+		if err := cr.ctx.Err(); err != nil {
+			return 0, err
+		}
+	}
+	n, err := cr.r.Read(p)
+	cr.since += n
+	if err == nil && cr.since >= cancelCheckChunkBytes {
+		cr.since = 0
+		if cerr := cr.ctx.Err(); cerr != nil {
+			return n, cerr
+		}
+	}
+	return n, err
+}
+
+// extractZip - безопасная распаковка: без абсолютных путей и .., с лимитами числа файлов, размера и проверкой отмены контекста.
+func extractZip(ctx context.Context, archive, dest string) error {
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	if err := ctx.Err(); err != nil {
+		return err
+	}
 	zr, err := zip.OpenReader(archive)
 	if err != nil {
 		return fmt.Errorf("архив скрипта не читается: %w", err)
@@ -1714,6 +1942,9 @@ func extractZip(archive, dest string) error {
 	}
 	var total int64
 	for _, e := range zr.File {
+		if err := ctx.Err(); err != nil {
+			return err
+		}
 		name := strings.ReplaceAll(e.Name, "\\", "/")
 		for strings.HasPrefix(name, "./") {
 			name = name[2:]
@@ -1749,7 +1980,7 @@ func extractZip(archive, dest string) error {
 			rc.Close()
 			return err
 		}
-		n, copyErr := io.Copy(out, io.LimitReader(rc, maxZipBytes-total+1))
+		n, copyErr := io.Copy(out, &ctxChunkReader{ctx: ctx, r: io.LimitReader(rc, maxZipBytes-total+1)})
 		closeErr := out.Close()
 		_ = rc.Close()
 		if copyErr != nil {
@@ -1763,7 +1994,7 @@ func extractZip(archive, dest string) error {
 			return fmt.Errorf("Архив слишком большой после распаковки")
 		}
 	}
-	return nil
+	return ctx.Err()
 }
 
 func nowMs() int64 { return time.Now().UnixMilli() }

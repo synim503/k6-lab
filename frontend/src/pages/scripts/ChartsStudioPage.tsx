@@ -392,7 +392,13 @@ function ChartsStudioPageInner() {
       setEnabled(tEn);
       setQueries(tQs);
       setChartVarRows(tVars);
-      setBaselineJson(makeSnapshot(tName, tUnit, tEn, tQs, tVars));
+      if (tpl.id == null) {
+        const emptySnap = makeSnapshot('', '', true, [mkChartQuery()], []);
+        const loadedSnap = makeSnapshot(tName, tUnit, tEn, tQs, tVars);
+        setBaselineJson(loadedSnap !== emptySnap ? emptySnap : '__UNSAVED_COPIED_DRAFT__');
+      } else {
+        setBaselineJson(makeSnapshot(tName, tUnit, tEn, tQs, tVars));
+      }
 
       if (shouldAutoPreview && data?.prometheusConfigured && tQs.some((q: any) => q.promql.trim())) {
         setTimeout(() => {
@@ -403,19 +409,24 @@ function ChartsStudioPageInner() {
     [data?.prometheusConfigured, triggerPreview]
   );
 
+  const hydratedScriptIdRef = useRef<string | null>(null);
+
   useEffect(() => {
     if (!data) return;
+    const scriptKey = String(id ?? '');
+    if (data.script?.id != null && String(data.script.id) !== scriptKey) return;
     setTemplates(data.templates || []);
     setVariables(data.variables || []);
-    if (data.runs?.length > 0 && previewSrc === 'live:15') {
-      setPreviewSrc(`run:${data.runs[0].id}`);
+    if (hydratedScriptIdRef.current !== scriptKey) {
+      hydratedScriptIdRef.current = scriptKey;
+      setPreviewSrc(data.runs?.length > 0 ? `run:${data.runs[0].id}` : 'live:15');
+      if (data.templates?.length > 0) {
+        loadIntoEditor(data.templates[0], false);
+      } else {
+        loadIntoEditor(null, false);
+      }
     }
-    if (data.templates?.length > 0 && selectedId == null && !name) {
-      loadIntoEditor(data.templates[0], false);
-    } else if (data.templates?.length === 0 && selectedId == null && !name) {
-      loadIntoEditor(null, false);
-    }
-  }, [data]);
+  }, [data, id, loadIntoEditor]);
 
   const handleSaveChart = async (e?: React.FormEvent) => {
     if (e) e.preventDefault();
@@ -1867,7 +1878,9 @@ function ChartsStudioPageInner() {
                       variant="ghost"
                       size="xs"
                       title="Загрузить в конструктор как черновик без сохранения"
-                      onClick={() => {
+                      onClick={async () => {
+                        const ok = await confirmDiscardIfDirty(isDirty, confirm);
+                        if (!ok) return;
                         loadIntoEditor({ ...t, id: null }, false);
                         setCopyOpen(false);
                         toast.info(`График «${t.name}» открыт в конструкторе как черновик`);

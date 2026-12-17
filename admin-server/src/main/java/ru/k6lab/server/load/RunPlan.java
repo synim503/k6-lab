@@ -29,6 +29,10 @@ public record RunPlan(Script script, ScriptVersion version, List<LoadOperation> 
         return errors.isEmpty() && config != null;
     }
 
+    public JsonNode finalConfig() {
+        return config;
+    }
+
     public int totalSec() {
         int bySteps = steps == null ? 0 : steps.stream().mapToInt(StepPlan::totalSec).sum();
         int byConfig = config == null ? 0

@@ -22,13 +22,14 @@ public final class ScriptOptionsStripper {
     public static final Set<String> SANDBOX_BLOCKING_KEYS = Set.copyOf(ScriptAnalyzer.BLOCKING_OPTIONS);
 
     private static final Pattern OPTIONS_DECL = Pattern.compile(
-            "\\bexport\\s+(?:const|let|var)\\s+options\\s*(?::[^=;{]+)?=\\s*\\{");
+            "\\bexport\\s+(const|let|var)\\s+options\\s*(?::[^=;{]+)?=\\s*\\{");
     private static final Pattern EXPORT_LIST = Pattern.compile("\\bexport\\s*\\{([^}]*)\\}");
+    private static final Pattern AFTER_EXPORT_FROM = Pattern.compile("^\\s*from\\b");
     private static final Pattern AS_SPLIT = Pattern.compile("\\s+as\\s+");
     private static final Pattern IDENT = Pattern.compile("^[A-Za-z_$][\\w$]*$");
     private static final Pattern KEY = Pattern.compile("^\\s*(?:(['\"])(.*?)\\1|([A-Za-z_$][\\w$]*))\\s*(?::|,|$)", Pattern.DOTALL);
 
-    record OptionsDecl(int declStart, int openBrace, int closeBrace, boolean directExport, String localName) {
+    record OptionsDecl(int declStart, int openBrace, int closeBrace, boolean directExport, String keyword, String localName) {
     }
 
     private ScriptOptionsStripper() {
@@ -50,88 +51,134 @@ public final class ScriptOptionsStripper {
             return new Result(src == null ? "" : src, List.of());
         }
         String masked = mask(src);
-        List<OptionsDecl> decls = findOptionsDeclarations(masked);
-        if (decls.isEmpty()) {
+        List<OptionsDecl> rawDecls = findOptionsDeclarations(masked);
+        if (rawDecls.isEmpty()) {
             return new Result(src, List.of());
         }
-        OptionsDecl decl = decls.get(0);
-        int open = decl.openBrace();
-        int close = decl.closeBrace();
-        if (close < 0) {
-            return new Result(src, List.of());
+        List<OptionsDecl> decls = deduplicateAndSort(rawDecls);
+        String updated = src;
+        List<List<String>> removedPerDecl = new ArrayList<>(decls.size());
+        for (int i = 0; i < decls.size(); i++) {
+            removedPerDecl.add(List.of());
         }
-        // свойства верхнего уровня: границы по запятым вне вложенных скобок
-        List<int[]> parts = new ArrayList<>();
-        int depth = 0;
-        int from = open + 1;
-        for (int i = open + 1; i < close; i++) {
-            char c = masked.charAt(i);
-            if (c == '{' || c == '[' || c == '(') {
-                depth++;
-            } else if (c == '}' || c == ']' || c == ')') {
-                depth--;
-            } else if (c == ',' && depth == 0) {
-                parts.add(new int[]{from, i});
-                from = i + 1;
+        // Обрабатываем декларации с конца исходника к началу, чтобы сдвиги длины не ломали индексы предыдущих деклараций
+        for (int idx = decls.size() - 1; idx >= 0; idx--) {
+            OptionsDecl decl = decls.get(idx);
+            int open = decl.openBrace();
+            int close = decl.closeBrace();
+            if (close < 0) {
+                continue;
             }
-        }
-        parts.add(new int[]{from, close});
+            // свойства верхнего уровня: границы по запятым вне вложенных скобок
+            List<int[]> parts = new ArrayList<>();
+            int depth = 0;
+            int from = open + 1;
+            for (int i = open + 1; i < close; i++) {
+                char c = masked.charAt(i);
+                if (c == '{' || c == '[' || c == '(') {
+                    depth++;
+                } else if (c == '}' || c == ']' || c == ')') {
+                    depth--;
+                } else if (c == ',' && depth == 0) {
+                    parts.add(new int[]{from, i});
+                    from = i + 1;
+                }
+            }
+            parts.add(new int[]{from, close});
 
-        List<String> removed = new ArrayList<>();
-        List<String> kept = new ArrayList<>();
-        for (int[] p : parts) {
-            String seg = src.substring(p[0], p[1]);
-            if (masked.substring(p[0], p[1]).isBlank()) {
-                continue; // хвостовая запятая или пустота
+            List<String> removed = new ArrayList<>();
+            List<String> kept = new ArrayList<>();
+            for (int[] p : parts) {
+                String seg = src.substring(p[0], p[1]);
+                if (masked.substring(p[0], p[1]).isBlank()) {
+                    continue; // хвостовая запятая или пустота
+                }
+                // ключ ищем после возможных комментариев перед свойством
+                Matcher k = KEY.matcher(stripLeadingNoise(src, masked, p));
+                String key = null;
+                if (k.find()) {
+                    key = k.group(2) != null ? k.group(2) : k.group(3);
+                }
+                if (key != null && keysToStrip.contains(key)) {
+                    removed.add(key);
+                } else {
+                    kept.add(seg);
+                }
             }
-            // ключ ищем после возможных комментариев перед свойством
-            Matcher k = KEY.matcher(stripLeadingNoise(src, masked, p));
-            String key = null;
-            if (k.find()) {
-                key = k.group(2) != null ? k.group(2) : k.group(3);
+            if (removed.isEmpty()) {
+                continue;
             }
-            if (key != null && keysToStrip.contains(key)) {
-                removed.add(key);
+            int stmtEnd = close + 1;
+            while (stmtEnd < src.length() && (src.charAt(stmtEnd) == ' ' || src.charAt(stmtEnd) == '\t')) {
+                stmtEnd++;
+            }
+            if (stmtEnd < src.length() && src.charAt(stmtEnd) == ';') {
+                stmtEnd++;
+            }
+            String replacement;
+            if (kept.isEmpty()) {
+                // сохраняем биндинг options (без дублирования export при отдельном export { options }) и блочный комментарий
+                String binding = (decl.directExport() ? "export " : "") + decl.keyword() + " " + decl.localName();
+                replacement = binding + " = {}; /* options (сценарии, пороги, теги) заданы в админке и подставляются при запуске */";
             } else {
-                kept.add(seg);
+                replacement = src.substring(decl.declStart(), open + 1) + String.join(",", kept)
+                        + (kept.get(kept.size() - 1).endsWith("\n") ? "" : "\n") + "}"
+                        + src.substring(close + 1, stmtEnd);
             }
+            updated = updated.substring(0, decl.declStart()) + replacement + updated.substring(stmtEnd);
+            removedPerDecl.set(idx, removed);
         }
-        if (removed.isEmpty()) {
+        List<String> allRemoved = new ArrayList<>();
+        for (List<String> r : removedPerDecl) {
+            allRemoved.addAll(r);
+        }
+        if (allRemoved.isEmpty()) {
             return new Result(src, List.of());
         }
-        int stmtEnd = close + 1;
-        while (stmtEnd < src.length() && (src.charAt(stmtEnd) == ' ' || src.charAt(stmtEnd) == '\t')) {
-            stmtEnd++;
+        return new Result(updated, List.copyOf(allRemoved));
+    }
+
+    private static List<OptionsDecl> deduplicateAndSort(List<OptionsDecl> raw) {
+        List<OptionsDecl> sorted = new ArrayList<>(raw);
+        sorted.sort(java.util.Comparator.comparingInt(OptionsDecl::declStart));
+        List<OptionsDecl> out = new ArrayList<>(sorted.size());
+        int lastEnd = -1;
+        for (OptionsDecl d : sorted) {
+            if (d.closeBrace() <= d.openBrace() || d.declStart() <= lastEnd) {
+                continue;
+            }
+            out.add(d);
+            lastEnd = d.closeBrace();
         }
-        if (stmtEnd < src.length() && src.charAt(stmtEnd) == ';') {
-            stmtEnd++;
-        }
-        String replacement;
-        if (kept.isEmpty()) {
-            // сохраняем биндинг options (без дублирования export при отдельном export { options }) и блочный комментарий
-            String binding = decl.directExport() ? "export const options" : "const " + decl.localName();
-            replacement = binding + " = {}; /* options (сценарии, пороги, теги) заданы в админке и подставляются при запуске */";
-        } else {
-            replacement = src.substring(decl.declStart(), open + 1) + String.join(",", kept)
-                    + (kept.get(kept.size() - 1).endsWith("\n") ? "" : "\n") + "}"
-                    + src.substring(close + 1, stmtEnd);
-        }
-        return new Result(src.substring(0, decl.declStart()) + replacement + src.substring(stmtEnd), List.copyOf(removed));
+        return out;
     }
 
     static List<OptionsDecl> findOptionsDeclarations(String masked) {
+        int[] topScope = topLevelMask(masked);
         List<OptionsDecl> out = new ArrayList<>();
+        Set<String> exportedLocalNames = new java.util.LinkedHashSet<>();
         Matcher direct = OPTIONS_DECL.matcher(masked);
         while (direct.find()) {
+            if (topScope[direct.start()] != 0) {
+                continue;
+            }
             int open = direct.end() - 1;
             int close = matching(masked, open);
             if (close > open) {
-                out.add(new OptionsDecl(direct.start(), open, close, true, "options"));
+                out.add(new OptionsDecl(direct.start(), open, close, true, direct.group(1), "options"));
+                exportedLocalNames.add("options");
             }
         }
         // Поддержка паттерна `const options = { ... }; export { options }` и `const opts = { ... }; export { opts as options }`
         Matcher list = EXPORT_LIST.matcher(masked);
         while (list.find()) {
+            if (topScope[list.start()] != 0) {
+                continue;
+            }
+            // Игнорируем реэкспорты вида `export { options } from './shared.js'`
+            if (AFTER_EXPORT_FROM.matcher(masked.subSequence(list.end(), masked.length())).find()) {
+                continue;
+            }
             for (String rawPart : list.group(1).split(",")) {
                 String p = rawPart.trim();
                 if (p.isEmpty()) {
@@ -140,25 +187,52 @@ public final class ScriptOptionsStripper {
                 String[] tokens = AS_SPLIT.split(p, 2);
                 String local = tokens[0].trim();
                 String exported = tokens.length == 2 ? tokens[1].trim() : local;
-                if (!"options".equals(exported) || !IDENT.matcher(local).matches()) {
+                if ("options".equals(exported) && IDENT.matcher(local).matches()) {
+                    exportedLocalNames.add(local);
+                }
+            }
+        }
+        for (String local : exportedLocalNames) {
+            Pattern localDecl = Pattern.compile("\\b(const|let|var)\\s+" + Pattern.quote(local) + "\\s*(?::[^=;{]+)?=\\s*\\{");
+            Matcher lm = localDecl.matcher(masked);
+            while (lm.find()) {
+                if (topScope[lm.start()] != 0) {
                     continue;
                 }
-                Pattern localDecl = Pattern.compile("\\b(?:const|let|var)\\s+" + Pattern.quote(local) + "\\s*(?::[^=;{]+)?=\\s*\\{");
-                Matcher lm = localDecl.matcher(masked);
-                while (lm.find()) {
-                    int open = lm.end() - 1;
-                    boolean alreadyDirect = out.stream().anyMatch(d -> d.openBrace() == open);
-                    if (alreadyDirect) {
-                        continue;
-                    }
-                    int close = matching(masked, open);
-                    if (close > open) {
-                        out.add(new OptionsDecl(lm.start(), open, close, false, local));
-                    }
+                int open = lm.end() - 1;
+                boolean alreadyAdded = out.stream().anyMatch(d -> d.openBrace() == open);
+                if (alreadyAdded) {
+                    continue;
+                }
+                int close = matching(masked, open);
+                if (close > open) {
+                    out.add(new OptionsDecl(lm.start(), open, close, false, lm.group(1), local));
                 }
             }
         }
         return out;
+    }
+
+    /** Возвращает массив суммарной глубины скобок `{}` и `()` в каждой позиции masked (0 = уровень модуля). */
+    private static int[] topLevelMask(String masked) {
+        int[] depths = new int[masked.length() + 1];
+        int braces = 0;
+        int parens = 0;
+        for (int i = 0; i < masked.length(); i++) {
+            depths[i] = braces + parens;
+            char c = masked.charAt(i);
+            if (c == '{') {
+                braces++;
+            } else if (c == '}' && braces > 0) {
+                braces--;
+            } else if (c == '(') {
+                parens++;
+            } else if (c == ')' && parens > 0) {
+                parens--;
+            }
+        }
+        depths[masked.length()] = braces + parens;
+        return depths;
     }
 
     /** Текст сегмента без ведущих комментариев (они в masked уже пробелы) - по исходнику, но с ключом на том же месте. */

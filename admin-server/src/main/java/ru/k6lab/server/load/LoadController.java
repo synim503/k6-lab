@@ -142,6 +142,7 @@ public class LoadController {
                                  @RequestParam(required = false) Integer count,
                                  @RequestParam(defaultValue = "5") int gapMinutes,
                                  @RequestParam(defaultValue = "false") boolean shift,
+                                 @RequestParam(required = false) Integer repeatCount,
                                  java.security.Principal user, RedirectAttributes ra) {
         String by = user == null ? "system" : user.getName();
         java.time.Instant firstAt = null;
@@ -173,7 +174,8 @@ public class LoadController {
             var specs = done.stream()
                     .map(x -> new ru.k6lab.server.schedule.ScheduledRunService.SequentialSpec(x.scriptId(), x.profileId()))
                     .toList();
-            var ids = scheduledRuns.scheduleSequential(specs, firstAt, count, Math.max(5, gapMinutes) * 60, shift, by);
+            int reps = repeatCount == null ? 1 : repeatCount;
+            var ids = scheduledRuns.scheduleSequential(specs, firstAt, count, Math.max(5, gapMinutes) * 60, shift, reps, by);
             ra.addFlashAttribute("info", baseMsg + ". Запланировано последовательно: " + ids.size() + " (пауза " + Math.max(5, gapMinutes) + " мин).");
             return "redirect:/schedule";
         } catch (IllegalArgumentException | IllegalStateException e) {

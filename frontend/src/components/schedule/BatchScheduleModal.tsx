@@ -465,11 +465,41 @@ export function BatchScheduleModal({
     const pauseMs = Math.max(5, gapMinutes || 5) * 60_000;
 
     let activeEndMs = minLeadMs;
+    const inFlightRuns: any[] = [];
+    const queuedRuns: any[] = [];
     for (const r of activeRuns) {
-      const started = r.startedAt ? new Date(r.startedAt).getTime() : nowMs;
-      const totalSec = Number(r.totalDurationSec || r.durationSec || 600);
+      if (!r) continue;
+      if (String(r.status || '').toUpperCase() === 'QUEUED') {
+        queuedRuns.push(r);
+      } else {
+        inFlightRuns.push(r);
+      }
+    }
+
+    for (const r of inFlightRuns) {
+      const rawStart = r.startedAt || r.plannedStartAt;
+      const parsedStart = rawStart ? new Date(rawStart).getTime() : NaN;
+      const started = Number.isFinite(parsedStart) ? parsedStart : nowMs;
+      const rawDur = Number(r.totalSec ?? r.totalDurationSec ?? r.durationSec ?? 600);
+      const totalSec = Number.isFinite(rawDur) && rawDur > 0 ? rawDur : 600;
       const estEnd = Math.max(nowMs + 30_000, started + totalSec * 1000) + 300_000;
       if (estEnd > activeEndMs) activeEndMs = estEnd;
+    }
+
+    if (queuedRuns.length > 0) {
+      queuedRuns.sort((a, b) => {
+        const ta = a?.queuedAt ? new Date(a.queuedAt).getTime() : NaN;
+        const tb = b?.queuedAt ? new Date(b.queuedAt).getTime() : NaN;
+        if (Number.isFinite(ta) && Number.isFinite(tb) && ta !== tb) return ta - tb;
+        return (Number(a?.id) || 0) - (Number(b?.id) || 0);
+      });
+      for (const r of queuedRuns) {
+        const plannedMs = r.plannedStartAt ? new Date(r.plannedStartAt).getTime() : NaN;
+        const qStart = Number.isFinite(plannedMs) && plannedMs > activeEndMs ? plannedMs : activeEndMs;
+        const rawDur = Number(r.totalSec ?? r.totalDurationSec ?? r.durationSec ?? 600);
+        const totalSec = Number.isFinite(rawDur) && rawDur > 0 ? rawDur : 600;
+        activeEndMs = Math.max(nowMs + 30_000, qStart + totalSec * 1000) + 300_000;
+      }
     }
 
     let queueTailMs = activeEndMs;

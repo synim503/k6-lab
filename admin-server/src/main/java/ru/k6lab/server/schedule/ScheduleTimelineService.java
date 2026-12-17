@@ -48,7 +48,7 @@ public class ScheduleTimelineService {
 
         Snapshot(List<GenSlot> generators, List<SlotBar> bars) {
             this.generators = generators;
-            this.bars = bars;
+            this.bars = new ArrayList<>(bars);
         }
 
         void book(long scheduleId, List<Long> genIds, Instant runAt, int durationSec) {
@@ -65,6 +65,11 @@ public class ScheduleTimelineService {
                     bars.add(new SlotBar(from, to, gid, scheduleId, 1));
                 }
             }
+        }
+
+        void reschedule(long scheduleId, List<Long> genIds, int count, Instant newRunAt, int durationSec) {
+            bars.removeIf(b -> b.scheduleId() != null && b.scheduleId() == scheduleId);
+            book(scheduleId, genIds, count, newRunAt, durationSec);
         }
     }
 
@@ -210,8 +215,9 @@ public class ScheduleTimelineService {
         Map<String, Integer> durations = new HashMap<>();
         for (ScheduledRunStore.Item it : store.active()) {
             int n = !it.generatorIds().isEmpty() ? it.generatorIds().size() : it.generatorCount() == null ? 1 : it.generatorCount();
-            int sec = durations.computeIfAbsent(it.scriptId() + ":" + it.profileId() + ":" + n,
+            int baseSec = durations.computeIfAbsent(it.scriptId() + ":" + it.profileId() + ":" + n,
                     k -> durationSec(it.scriptId(), it.profileId(), n));
+            int sec = hasLiveControl(it) ? Math.max(60, baseSec) : baseSec;
             long from = it.runAt().toEpochMilli();
             long runEnd = from + Math.max(15L, sec) * 1000L;
             long busyTo = from + (sec + TAIL_SEC) * 1000L;
@@ -292,8 +298,9 @@ public class ScheduleTimelineService {
         Map<String, Integer> durations = new HashMap<>();
         for (ScheduledRunStore.Item it : store.active()) {
             int n = !it.generatorIds().isEmpty() ? it.generatorIds().size() : it.generatorCount() == null ? 1 : it.generatorCount();
-            int sec = durations.computeIfAbsent(it.scriptId() + ":" + it.profileId() + ":" + n,
+            int baseSec = durations.computeIfAbsent(it.scriptId() + ":" + it.profileId() + ":" + n,
                     k -> durationSec(it.scriptId(), it.profileId(), n));
+            int sec = hasLiveControl(it) ? Math.max(60, baseSec) : baseSec;
             long from = it.runAt().toEpochMilli();
             long to = from + (sec + TAIL_SEC) * 1000L;
             if (it.generatorIds().isEmpty()) {
@@ -388,9 +395,15 @@ public class ScheduleTimelineService {
         return snap;
     }
 
+    private static boolean hasLiveControl(ScheduledRunStore.Item it) {
+        return it != null && it.liveControl() != null && !it.liveControl().isEmpty()
+                && !Boolean.FALSE.equals(it.liveControl().get("enabled"));
+    }
+
     int durationSecFor(ScheduledRunStore.Item it) {
         int n = !it.generatorIds().isEmpty() ? it.generatorIds().size() : it.generatorCount() == null ? 1 : it.generatorCount();
-        return durationSec(it.scriptId(), it.profileId(), Math.max(1, n));
+        int sec = durationSec(it.scriptId(), it.profileId(), Math.max(1, n));
+        return hasLiveControl(it) ? Math.max(60, sec) : sec;
     }
 
     /**
@@ -581,7 +594,11 @@ public class ScheduleTimelineService {
      * Свои полосы записи не учитываются. null - раньше назначенного времени освободиться нечему.
      */
     public Instant earliestStart(ScheduledRunStore.Item it, Instant notBefore) {
-        return earliestStart(it, notBefore, true);
+        return earliestStart(snapshot(), it, notBefore, true);
+    }
+
+    Instant earliestStart(Snapshot snap, ScheduledRunStore.Item it, Instant notBefore) {
+        return earliestStart(snap, it, notBefore, true);
     }
 
     /**
@@ -589,16 +606,15 @@ public class ScheduleTimelineService {
      * (для просроченных записей после снятия паузы). Если генераторы не назначены - notBefore.
      */
     public Instant earliestFreeStart(ScheduledRunStore.Item it, Instant notBefore) {
-        Instant t = earliestStart(it, notBefore, false);
+        Instant t = earliestStart(snapshot(), it, notBefore, false);
         return t == null ? notBefore : t;
     }
 
-    private Instant earliestStart(ScheduledRunStore.Item it, Instant notBefore, boolean onlyBeforeRunAt) {
-        Snapshot snap = snapshot();
+    private Instant earliestStart(Snapshot snap, ScheduledRunStore.Item it, Instant notBefore, boolean onlyBeforeRunAt) {
         long minMs = notBefore.toEpochMilli();
         if (it.generatorIds().isEmpty()) {
+            int dur = durationSecFor(it);
             int n = it.generatorCount() == null ? 1 : Math.max(1, it.generatorCount());
-            int dur = durationSec(it.scriptId(), it.profileId(), n);
             List<Snapshot.SlotBar> otherBars = snap.bars.stream()
                     .filter(b -> !(b.scheduleId() != null && b.scheduleId() == it.id()))
                     .toList();
@@ -620,7 +636,7 @@ public class ScheduleTimelineService {
             }
             return null;
         }
-        int dur = durationSec(it.scriptId(), it.profileId(), it.generatorIds().size());
+        int dur = durationSecFor(it);
         Map<Long, Snapshot.GenSlot> genById = new HashMap<>();
         for (Snapshot.GenSlot g : snap.generators) {
             genById.put(g.id(), g);

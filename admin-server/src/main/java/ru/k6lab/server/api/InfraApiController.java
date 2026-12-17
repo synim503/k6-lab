@@ -31,6 +31,7 @@ import ru.k6lab.server.tuning.TuningProfileStore;
 
 import java.security.Principal;
 import java.util.ArrayList;
+import java.util.Comparator;
 import java.util.HashMap;
 import java.util.LinkedHashMap;
 import java.util.List;
@@ -393,32 +394,44 @@ public class InfraApiController {
         return out;
     }
 
+    private List<Long> allGeneratorIds() {
+        return generatorRepo.findAll().stream()
+                .sorted(Comparator.comparing(Generator::getName))
+                .map(Generator::getId)
+                .toList();
+    }
+
     @PostMapping("/tuning/profile")
     @PreAuthorize("hasRole('ADMIN')")
-    public Map<String, Object> startProfiling(@RequestBody TuningActionPayload req, Principal user) {
-        int sec = req.seconds() != null ? req.seconds() : 30;
-        List<String> msgs = tuningService.startProfiling(req.generatorIds(), sec, user != null ? user.getName() : "admin");
+    public Map<String, Object> startProfiling(@RequestBody(required = false) TuningActionPayload req, Principal user) {
+        int sec = (req != null && req.seconds() != null) ? req.seconds() : 30;
+        List<Long> ids = (req != null && req.generatorIds() != null) ? req.generatorIds() : allGeneratorIds();
+        List<String> msgs = tuningService.startProfiling(ids, sec, user != null ? user.getName() : "admin");
         return Map.of("ok", true, "messages", msgs);
     }
 
     @PostMapping("/tuning/apply")
     @PreAuthorize("hasRole('ADMIN')")
-    public Map<String, Object> applyTuning(@RequestBody TuningActionPayload req, Principal user) {
-        List<String> msgs = tuningService.apply(req.generatorIds(), user != null ? user.getName() : "admin");
+    public Map<String, Object> applyTuning(@RequestBody(required = false) TuningActionPayload req, Principal user) {
+        List<String> msgs = tuningService.apply(req != null ? req.generatorIds() : null, user != null ? user.getName() : "admin");
         return Map.of("ok", true, "messages", msgs);
     }
 
     @PostMapping("/tuning/rollout")
     @PreAuthorize("hasRole('ADMIN')")
-    public Map<String, Object> rolloutTuning(@RequestBody TuningActionPayload req, Principal user) {
-        List<String> msgs = tuningService.rollout(req.sourceId(), req.generatorIds(), user != null ? user.getName() : "admin");
+    public Map<String, Object> rolloutTuning(@RequestBody(required = false) TuningActionPayload req, Principal user) {
+        if (req == null || req.sourceId() == null) {
+            throw new IllegalArgumentException("Выберите эталонный генератор (sourceId)");
+        }
+        List<Long> ids = req.generatorIds() != null ? req.generatorIds() : allGeneratorIds();
+        List<String> msgs = tuningService.rollout(req.sourceId(), ids, user != null ? user.getName() : "admin");
         return Map.of("ok", true, "messages", msgs);
     }
 
     @PostMapping("/tuning/rollback")
     @PreAuthorize("hasRole('ADMIN')")
-    public Map<String, Object> rollbackTuning(@RequestBody TuningActionPayload req, Principal user) {
-        List<String> msgs = tuningService.rollback(req.generatorIds(), user != null ? user.getName() : "admin");
+    public Map<String, Object> rollbackTuning(@RequestBody(required = false) TuningActionPayload req, Principal user) {
+        List<String> msgs = tuningService.rollback(req != null ? req.generatorIds() : null, user != null ? user.getName() : "admin");
         return Map.of("ok", true, "messages", msgs);
     }
 
@@ -506,8 +519,11 @@ public class InfraApiController {
 
     @PostMapping("/tuning/profiles/{id}/apply")
     @PreAuthorize("hasRole('ADMIN')")
-    public Map<String, Object> applyOptProfile(@PathVariable long id, @RequestBody TuningActionPayload req, Principal user) {
-        List<String> msgs = tuningService.applyProfile(id, req.generatorIds(), user != null ? user.getName() : "admin");
+    public Map<String, Object> applyOptProfile(@PathVariable long id,
+                                               @RequestBody(required = false) TuningActionPayload req,
+                                               Principal user) {
+        List<Long> ids = (req != null && req.generatorIds() != null) ? req.generatorIds() : allGeneratorIds();
+        List<String> msgs = tuningService.applyProfile(id, ids, user != null ? user.getName() : "admin");
         return Map.of("ok", true, "messages", msgs);
     }
 

@@ -22,6 +22,7 @@ import java.util.List;
 @Getter
 @Setter
 @Entity
+@org.hibernate.annotations.DynamicUpdate
 @Table(name = "run_generator")
 public class RunGenerator {
 

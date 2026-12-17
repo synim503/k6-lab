@@ -2,7 +2,7 @@ import React from 'react';
 import { Link, useParams } from 'react-router-dom';
 import { useMutation, useQuery, useQueryClient } from '@tanstack/react-query';
 import { toast } from 'sonner';
-import { ArrowLeft, CheckCircle2, Circle, Loader2, ShieldAlert, XCircle } from 'lucide-react';
+import { ArrowLeft, CheckCircle2, Circle, Loader2, RefreshCw, ShieldAlert, XCircle } from 'lucide-react';
 import { apiFetch } from '@/lib/api';
 import { deployOpLabel, deployStatusMeta, fmtDateTime } from '@/lib/utils';
 import { useAuth } from '@/context/AuthContext';
@@ -38,10 +38,10 @@ export function DeploymentDetailPage() {
   const qc = useQueryClient();
   const { isAdmin } = useAuth();
 
-  const { data, isLoading } = useQuery<DeploymentDetail>({
+  const { data, isLoading, error, refetch, isFetching } = useQuery<DeploymentDetail>({
     queryKey: ['deployment', id],
     queryFn: () => apiFetch(`/api/v1/deployments/${id}`),
-    refetchInterval: (q) => (q.state.data?.final ? false : 2000),
+    refetchInterval: (q) => (q.state.status === 'error' || q.state.data?.final ? false : 2000),
     enabled: !!id,
   });
 
@@ -53,6 +53,29 @@ export function DeploymentDetailPage() {
     },
     onError: (e: Error) => toast.error(e.message),
   });
+
+  if (error) {
+    return (
+      <Card className="p-6 max-w-xl mx-auto mt-6 space-y-4">
+        <div className="space-y-1">
+          <div className="text-base font-semibold text-rose-700">Не удалось загрузить операцию</div>
+          <div className="text-xs text-slate-600">{(error as Error)?.message || String(error)}</div>
+        </div>
+        <div className="flex flex-wrap items-center gap-2">
+          <Button size="sm" loading={isFetching} onClick={() => void refetch()}>
+            <RefreshCw className="h-3.5 w-3.5" />
+            Повторить
+          </Button>
+          <Link to="/deployments">
+            <Button variant="outline" size="sm">
+              <ArrowLeft className="h-3.5 w-3.5" />
+              К списку операций
+            </Button>
+          </Link>
+        </div>
+      </Card>
+    );
+  }
 
   if (isLoading || !data) return <Spinner label="Загрузка операции…" />;
 

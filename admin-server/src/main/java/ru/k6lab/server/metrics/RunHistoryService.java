@@ -7,8 +7,10 @@ import com.fasterxml.jackson.databind.node.ObjectNode;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 import org.springframework.stereotype.Service;
+import ru.k6lab.core.analysis.StepAnalysis;
 import ru.k6lab.core.k6config.ScenarioPlan;
 import ru.k6lab.core.prom.PromQueries;
+import ru.k6lab.server.load.LoadCriteria;
 import ru.k6lab.server.run.Run;
 import ru.k6lab.server.run.RunService;
 import ru.k6lab.server.run.RunSnapshot;
@@ -23,6 +25,7 @@ import java.util.Collections;
 import java.util.HashMap;
 import java.util.LinkedHashMap;
 import java.util.List;
+import java.util.Locale;
 import java.util.Map;
 import java.util.TreeSet;
 
@@ -63,6 +66,14 @@ public class RunHistoryService {
                 @Override
                 protected boolean removeEldestEntry(Map.Entry<Long, CachedHistory> eldest) {
                     return size() > CACHE_RUNS;
+                }
+            }
+    );
+    private final Map<String, List<String>> completeCache = Collections.synchronizedMap(
+            new LinkedHashMap<>(CACHE_RUNS * 2, 0.75f, true) {
+                @Override
+                protected boolean removeEldestEntry(Map.Entry<String, List<String>> eldest) {
+                    return size() > CACHE_RUNS * 2;
                 }
             }
     );
@@ -134,26 +145,46 @@ public class RunHistoryService {
             // rebuild() уже возвращает финализированный и закэшированный список (включая rowsAll и customChecks)
             return rebuild(run);
         }
-        if (run.getPlannedStartAt() == null || !settings.prometheus().configured()) {
-            return finalizeHistory(run, memory);
-        }
-        long first = tsOf(memory.get(0));
-        long gapMs = first - run.getPlannedStartAt().toEpochMilli();
-        if (first <= 0 || gapMs <= Math.max(60, 4L * settings.pushIntervalSec()) * 1000) {
-            return finalizeHistory(run, memory);
-        }
-        List<String> restored = rebuild(run);
-        List<String> out = new ArrayList<>();
-        for (String s : restored) {
-            if (tsOf(s) < first) {
-                out.add(s);
+        boolean terminal = run != null && run.getId() != null && run.getStatus() != null && run.getStatus().isTerminal();
+        SettingsService.Prometheus p = settings.prometheus();
+        String completeKey = null;
+        if (terminal) {
+            completeKey = run.getId() + ":" + memory.size() + ":" + cacheSignature(run, p);
+            List<String> cached = completeCache.get(completeKey);
+            if (cached != null) {
+                return cached;
             }
         }
-        if (out.isEmpty()) {
-            return finalizeHistory(run, memory);
+        List<String> finalized;
+        if (run == null || run.getPlannedStartAt() == null || !p.configured()) {
+            finalized = finalizeHistory(run, memory);
+        } else {
+            long first = tsOf(memory.get(0));
+            long gapMs = first - run.getPlannedStartAt().toEpochMilli();
+            if (first <= 0 || gapMs <= Math.max(60, 4L * settings.pushIntervalSec()) * 1000) {
+                finalized = finalizeHistory(run, memory);
+            } else {
+                List<String> restored = rebuild(run);
+                List<String> out = new ArrayList<>();
+                for (String s : restored) {
+                    if (tsOf(s) < first) {
+                        out.add(s);
+                    }
+                }
+                if (out.isEmpty()) {
+                    finalized = finalizeHistory(run, memory);
+                } else {
+                    out.addAll(memory);
+                    finalized = finalizeHistory(run, out);
+                }
+            }
         }
-        out.addAll(memory);
-        return finalizeHistory(run, out);
+        if (terminal && completeKey != null && !finalized.isEmpty()) {
+            List<String> immutable = List.copyOf(finalized);
+            completeCache.put(completeKey, immutable);
+            return immutable;
+        }
+        return finalized;
     }
 
     /**
@@ -229,11 +260,20 @@ public class RunHistoryService {
             return points;
         }
         try {
-            ObjectNode last = (ObjectNode) MAPPER.readTree(points.get(points.size() - 1));
+            String lastRaw = points.get(points.size() - 1);
             RunSnapshot snap = runService.snapshot(run);
+            boolean hasCustomChecks = monitor.hasEffectiveCustomChecks(run, snap);
             SettingsService.Prometheus p = settings.prometheus();
+            boolean needsRowsAll = p.configured()
+                    && run.getId() != null
+                    && !lastRaw.contains("\"rowsAll\"")
+                    && !lastRaw.contains("\"phase\":\"init\"");
+            if (!hasCustomChecks && !lastRaw.contains("\"customChecks\"") && !needsRowsAll) {
+                return points;
+            }
+            ObjectNode last = (ObjectNode) MAPPER.readTree(lastRaw);
             if (!p.configured()) {
-                if (!monitor.hasEffectiveCustomChecks(run, snap) && last.has("customChecks")) {
+                if (!hasCustomChecks && last.has("customChecks")) {
                     last.remove("customChecks");
                     List<String> copy = new ArrayList<>(points);
                     copy.set(copy.size() - 1, last.toString());
@@ -261,7 +301,7 @@ public class RunHistoryService {
                     }
                 }
             }
-            if (start != null && end != null && end.isAfter(start)) {
+            if (hasCustomChecks && start != null && end != null && end.isAfter(start)) {
                 RunStep lastActiveStep = null;
                 Instant activeWindowStart = start;
                 Instant evalEnd = end;
@@ -284,14 +324,14 @@ public class RunHistoryService {
                         evalEnd = lastData;
                     }
                 }
-                long stopWin = Math.max(15L, ru.k6lab.server.load.LoadCriteria.stop(snap.stopCriteria()).windowSec());
+                long stopWin = Math.max(15L, LoadCriteria.stop(snap.stopCriteria()).windowSec());
                 long activeSpan = Math.max(15L, evalEnd.getEpochSecond() - activeWindowStart.getEpochSecond());
                 long totalSpan = Math.max(15L, evalEnd.getEpochSecond() - start.getEpochSecond());
                 long winSec = Math.max(15L, Math.min(stopWin, Math.min(activeSpan, totalSpan)));
                 boolean warm = monitor.inWarmup(snap, start, lastActiveStep, evalEnd);
                 monitor.evaluateAndPutCustomChecks(last, run, snap, evalEnd.minusSeconds(winSec), evalEnd, winSec, warm, p);
                 modified = true;
-            } else if (!monitor.hasEffectiveCustomChecks(run, snap) && last.has("customChecks")) {
+            } else if (!hasCustomChecks && last.has("customChecks")) {
                 last.remove("customChecks");
                 modified = true;
             }
@@ -407,6 +447,7 @@ public class RunHistoryService {
         JsonNode cfg = run.getK6Config();
         long t0 = start.getEpochSecond();
         boolean reanchored = run.getInitSec() != null;
+        StepAnalysis.SuccessCriteria criteria = LoadCriteria.success(snap.successCriteria());
 
         List<String> out = new ArrayList<>();
         for (long t : times) {
@@ -425,6 +466,8 @@ public class RunHistoryService {
             int stepNo = cur != null ? cur.getStepNo() : (steps.isEmpty() ? 1 : steps.get(steps.size() - 1).getStepNo());
             Instant curHold = (cur != null && cur.getHoldStartAt() != null) ? cur.getHoldStartAt() : holdStart;
             boolean inHold = curHold != null && !ptInstant.isBefore(curHold);
+            long intoHold = inHold ? (t - curHold.getEpochSecond()) : 0L;
+            boolean settledHold = inHold && (steps.isEmpty() || intoHold >= monitor.minWindowSec());
             boolean warm = monitor.inWarmup(snap, start, cur, ptInstant);
             String phase = warm ? "warmup" : (inHold ? "hold" : "ramp");
             ObjectNode m = MAPPER.createObjectNode();
@@ -441,6 +484,11 @@ public class RunHistoryService {
                 ObjectNode r = rows.addObject();
                 r.put("op", o.name());
                 Double planned = cfg == null ? null : ScenarioPlan.ratePerSec(cfg.path("scenarios").path(o.name()), elapsed);
+                Double plannedBefore = (cfg == null || planned == null)
+                        ? null
+                        : ScenarioPlan.ratePerSec(cfg.path("scenarios").path(o.name()), Math.max(0.0, elapsed - window));
+                boolean steady = planned == null
+                        || (plannedBefore != null && Math.abs(planned - plannedBefore) <= 0.01 * Math.max(planned, plannedBefore));
                 double target;
                 if (cur != null && cur.getOpRates() != null && cur.getOpRates().containsKey(o.name())) {
                     Double explicit = cur.getOpRates().get(o.name());
@@ -453,19 +501,57 @@ public class RunHistoryService {
                     target = o.ratePerSec();
                 }
                 r.put("target", target);
-                Double actual = rateAt.getOrDefault(o.name(), Map.of()).get(t);
+                Double actualRaw = rateAt.getOrDefault(o.name(), Map.of()).get(t);
                 // в первые секунды окно захватывает время до старта: интенсивность делим на реально прошедшее время (с учётом pushInterval до reanchor)
                 double effectiveElapsed = reanchored ? Math.min(window, elapsed + push) : elapsed;
-                RunMonitor.putD(r, "actual", actual == null ? null : effectiveElapsed < window ? actual * window / effectiveElapsed : actual);
-                RunMonitor.putD(r, "pct", pctAt.get(o.name()).get(t));
+                Double actual = actualRaw == null ? null : (effectiveElapsed < window ? actualRaw * window / effectiveElapsed : actualRaw);
+                RunMonitor.putD(r, "actual", actual);
+                Double pctVal = pctAt.get(o.name()).get(t);
+                RunMonitor.putD(r, "pct", pctVal);
                 RunMonitor.putD(r, "iterPct", iterAt.get(o.name()).get(t));
                 r.put("pctN", o.slaPercentile());
                 r.put("sla", o.slaThresholdMs());
-                RunMonitor.putD(r, "err", errAt.get(o.name()).get(t));
+                Double errVal = errAt.get(o.name()).get(t);
+                RunMonitor.putD(r, "err", errVal);
                 r.put("maxErr", o.maxErrorPct());
-                RunMonitor.putD(r, "dropped", droppedAt.getOrDefault(o.name(), Map.of()).get(t));
-                r.put("violation", false);
-                r.putArray("reasons");
+                Double droppedVal = droppedAt.getOrDefault(o.name(), Map.of()).get(t);
+                RunMonitor.putD(r, "dropped", droppedVal);
+                Double droppedPerSec = droppedVal == null ? null : round2(droppedVal / (double) window);
+                RunMonitor.putD(r, "droppedPerSec", droppedPerSec);
+
+                List<String> reasons = new ArrayList<>();
+                if (!warm) {
+                    if (pctVal != null && pctVal > o.slaThresholdMs()) {
+                        reasons.add("p" + o.slaPercentile() + " > SLA");
+                    }
+                    if (errVal != null && errVal > o.maxErrorPct()) {
+                        reasons.add("ошибки > порога");
+                    }
+                    if (actual != null && target > 0 && settledHold && steady && actual < target * criteria.minRatePct() / 100.0) {
+                        reasons.add(String.format(Locale.ROOT, "интенсивность < %.0f%% цели", criteria.minRatePct()));
+                    }
+                    if (droppedVal != null && droppedVal > 0) {
+                        double rawDropPerSec = droppedVal / (double) window;
+                        double allowedDropRate = target > 0 && criteria.maxDropped() > 0
+                                ? criteria.maxDropped() / Math.max(1.0, (double) window)
+                                : Math.max(0.0, criteria.maxDropped());
+                        boolean absExceeded = droppedVal > criteria.maxDropped() && rawDropPerSec > allowedDropRate;
+                        boolean pctExceeded;
+                        if (criteria.maxDroppedPct() > 0) {
+                            double denomRate = target > 0 ? target : (actual != null ? actual + rawDropPerSec : rawDropPerSec);
+                            double dropPct = denomRate > 0 ? (rawDropPerSec / denomRate) * 100.0 : 0.0;
+                            pctExceeded = dropPct > criteria.maxDroppedPct();
+                        } else {
+                            pctExceeded = true;
+                        }
+                        if (absExceeded && pctExceeded) {
+                            reasons.add("дроп операций");
+                        }
+                    }
+                }
+                r.put("violation", !reasons.isEmpty());
+                ArrayNode rs = r.putArray("reasons");
+                reasons.forEach(rs::add);
             }
             out.add(m.toString());
         }
@@ -496,6 +582,10 @@ public class RunHistoryService {
         } catch (IOException | RuntimeException e) {
             log.debug("Показатели за весь тест run {}: {}", run.getId(), e.toString());
         }
+    }
+
+    private static double round2(double v) {
+        return Math.round(v * 100.0) / 100.0;
     }
 
     private static void collect(TreeSet<Long> times, Map<String, List<PrometheusClient.Point>> byScenario) {

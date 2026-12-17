@@ -113,6 +113,34 @@ public class ScriptService {
         }
     }
 
+    /** Восстанавливает описание и базовые метаданные скрипта (число генераторов, прогрев) из резервной копии Git. */
+    @org.springframework.transaction.annotation.Transactional
+    public void updateRestoredMetadata(Long scriptId, String description, Integer generatorCount, Integer warmupSec) {
+        Script script = get(scriptId);
+        boolean changed = false;
+        if (description != null) {
+            String cleanDesc = blankToNull(description);
+            if (!java.util.Objects.equals(script.getDescription(), cleanDesc)) {
+                script.setDescription(cleanDesc);
+                changed = true;
+            }
+        }
+        if (generatorCount != null && generatorCount >= 1 && generatorCount <= 200
+                && script.getGeneratorCount() != generatorCount) {
+            script.setGeneratorCount(generatorCount);
+            changed = true;
+        }
+        if (warmupSec != null && warmupSec >= 0 && warmupSec <= 86_400
+                && script.getWarmupSec() != warmupSec) {
+            script.setWarmupSec(warmupSec);
+            changed = true;
+        }
+        if (changed) {
+            script.setUpdatedAt(java.time.Instant.now());
+            scripts.save(script);
+        }
+    }
+
     public ScriptVersion version(Long scriptId, Long versionId) {
         ScriptVersion v = versions.findById(versionId).orElseThrow(() -> new IllegalArgumentException("Версия не найдена"));
         if (!v.getScriptId().equals(scriptId)) {

@@ -348,6 +348,8 @@ public class RunService {
             com.fasterxml.jackson.databind.node.ObjectNode liveScEnv = liveCfg.withObject("scenarios")
                     .withObject(ru.k6lab.core.k6config.LiveControlPlan.SCENARIO)
                     .withObject("env");
+            Set<String> reservedLiveEnv = Set.of("K6LAB_LIVE_PLAN", "K6LAB_LIVE_PACING_MS", "PACING_MS",
+                    ru.k6lab.core.k6config.K6ConfigGenerator.WARMUP_END_ENV);
             if (prevConfig != null && prevConfig.isObject()) {
                 Set<String> reservedTop = Set.of("systemTags", "summaryTrendStats", "scenarios", "thresholds",
                         "stages", "vus", "duration", "iterations", "maxDuration");
@@ -358,8 +360,10 @@ public class RunService {
                 });
                 if (prevConfig.path("env").isObject()) {
                     prevConfig.path("env").fields().forEachRemaining(e -> {
-                        if (!liveScEnv.has(e.getKey())) {
-                            liveScEnv.put(e.getKey(), e.getValue().asText(""));
+                        String k = e.getKey();
+                        String val = e.getValue().asText("");
+                        if (!reservedLiveEnv.contains(k) && !val.contains("${secret:") && !liveScEnv.has(k)) {
+                            liveScEnv.put(k, val);
                         }
                     });
                 }
@@ -369,10 +373,9 @@ public class RunService {
                         if (scEnvNode.isObject()) {
                             scEnvNode.fields().forEachRemaining(e -> {
                                 String k = e.getKey();
-                                if (!"PACING_MS".equals(k)
-                                        && !ru.k6lab.core.k6config.K6ConfigGenerator.WARMUP_END_ENV.equals(k)
-                                        && !liveScEnv.has(k)) {
-                                    liveScEnv.put(k, e.getValue().asText(""));
+                                String val = e.getValue().asText("");
+                                if (!reservedLiveEnv.contains(k) && !val.contains("${secret:") && !liveScEnv.has(k)) {
+                                    liveScEnv.put(k, val);
                                 }
                             });
                         }
@@ -384,8 +387,12 @@ public class RunService {
                     : (built != null ? built.env() : script.getEnv());
             if (effectiveEnv != null) {
                 effectiveEnv.forEach((k, v) -> {
-                    if (k != null && v != null && !v.contains("${secret:") && !liveScEnv.has(k)) {
-                        liveScEnv.put(k, v);
+                    if (k != null && v != null && !reservedLiveEnv.contains(k)) {
+                        if (v.contains("${secret:")) {
+                            liveScEnv.remove(k);
+                        } else {
+                            liveScEnv.put(k, v);
+                        }
                     }
                 });
             }
@@ -536,14 +543,20 @@ public class RunService {
                             cb.isFalse(root.get("degraded")),
                             cb.isNull(root.get("stopReason"))
                     ));
-                    case "ISSUES" -> preds.add(cb.or(
-                            cb.equal(root.get("status"), RunStatus.FAILED),
-                            cb.isTrue(root.get("thresholdsFailed")),
-                            cb.isTrue(root.get("degraded"))
+                    case "ISSUES" -> preds.add(cb.and(
+                            root.get("status").in(RunStatus.FINISHED, RunStatus.FAILED, RunStatus.ABORTED),
+                            cb.or(
+                                    cb.equal(root.get("status"), RunStatus.FAILED),
+                                    cb.isTrue(root.get("thresholdsFailed")),
+                                    cb.isTrue(root.get("degraded"))
+                            )
                     ));
-                    case "STOPPED" -> preds.add(cb.or(
-                            cb.equal(root.get("status"), RunStatus.ABORTED),
-                            cb.isNotNull(root.get("stopReason"))
+                    case "STOPPED" -> preds.add(cb.and(
+                            root.get("status").in(RunStatus.FINISHED, RunStatus.FAILED, RunStatus.ABORTED),
+                            cb.or(
+                                    cb.equal(root.get("status"), RunStatus.ABORTED),
+                                    cb.isNotNull(root.get("stopReason"))
+                            )
                     ));
                     default -> {
                     }
@@ -748,6 +761,10 @@ public class RunService {
             change.accept(g);
             return runGenerators.save(g);
         });
+    }
+
+    public void updateGeneratorCounters(Long id, long vus, long iterations, long dropped) {
+        tx.executeWithoutResult(st -> runGenerators.updateCounters(id, vus, iterations, dropped));
     }
 
     public boolean consumeArtifact(Long runGeneratorId, Instant now) {

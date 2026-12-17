@@ -6,6 +6,7 @@ import { useTheme } from '@/context/ThemeContext';
 import { RouteErrorBoundary } from '@/components/ui/RouteErrorBoundary';
 import { Button, Input, Modal, openModalStack } from '@/components/ui/primitives';
 import { apiFetch } from '@/lib/api';
+import { requestGuardedNavigate } from '@/hooks/useUnsavedChangesGuard';
 import { cn, formatUrlHost } from '@/lib/utils';
 import {
   Activity,
@@ -52,14 +53,14 @@ const PRIMARY_NAV: NavEntry[] = [
   { to: '/runs', label: 'Запуски', icon: <PlayCircle className="h-4 w-4" /> },
   { to: '/schedule', label: 'Расписание', icon: <CalendarClock className="h-4 w-4" /> },
   { to: '/generators', label: 'Генераторы', icon: <Server className="h-4 w-4" /> },
-  { to: '/deployments', label: 'Операции', icon: <Wrench className="h-4 w-4" /> },
+  { to: '/deployments', label: 'Операции', icon: <Wrench className="h-4 w-4" />, editOnly: true },
   { to: '/sandbox', label: 'Отладка', icon: <Bug className="h-4 w-4" />, editOnly: true },
 ];
 
 const MORE_NAV: NavEntry[] = [
   { to: '/mcp', label: 'MCP и API-токены', icon: <Bot className="h-4 w-4" />, group: 'Интеграции' },
   { to: '/git-repos', label: 'Git-репозитории', icon: <GitBranch className="h-4 w-4" />, group: 'Интеграции' },
-  { to: '/secrets', label: 'Секреты', icon: <KeyRound className="h-4 w-4" />, group: 'Интеграции' },
+  { to: '/secrets', label: 'Секреты', icon: <KeyRound className="h-4 w-4" />, editOnly: true, group: 'Интеграции' },
   { to: '/tuning', label: 'Тюнинг ОС', icon: <Sliders className="h-4 w-4" />, adminOnly: true, group: 'Инфраструктура' },
   { to: '/distributions', label: 'Дистрибутивы', icon: <Box className="h-4 w-4" />, adminOnly: true, group: 'Инфраструктура' },
   { to: '/ssh-credentials', label: 'SSH-учётки', icon: <Terminal className="h-4 w-4" />, adminOnly: true, group: 'Инфраструктура' },
@@ -102,6 +103,7 @@ export function AppLayout() {
   useEffect(() => {
     setMoreOpen(false);
     setMobileOpen(false);
+    setCmdkOpen(false);
   }, [location.pathname, location.search]);
 
   useEffect(() => {
@@ -484,8 +486,10 @@ export function AppLayout() {
                 onChange={(e) => setCmdkQuery(e.target.value)}
                 onKeyDown={(e) => {
                   if (e.key === 'Enter' && filteredCmd[0]) {
-                    navigate(filteredCmd[0].to);
+                    e.preventDefault();
+                    const targetTo = filteredCmd[0].to;
                     setCmdkOpen(false);
+                    void requestGuardedNavigate(targetTo, navigate);
                   }
                 }}
                 placeholder="Быстрый переход: скрипты, расписание, настройки…"
@@ -494,19 +498,25 @@ export function AppLayout() {
             </div>
             <div className="max-h-72 overflow-y-auto p-1.5">
               {filteredCmd.map((item) => (
-                <button
+                <Link
                   key={item.to}
-                  type="button"
-                  onClick={() => {
-                    navigate(item.to);
+                  to={item.to}
+                  data-guarded-manual="true"
+                  onClick={(e) => {
+                    if (e.button !== 0 || e.metaKey || e.ctrlKey || e.shiftKey || e.altKey) {
+                      setCmdkOpen(false);
+                      return;
+                    }
+                    e.preventDefault();
                     setCmdkOpen(false);
+                    void requestGuardedNavigate(item.to, navigate);
                   }}
                   className="flex w-full items-center gap-3 rounded-lg px-3 py-2 text-left text-sm text-slate-700 dark:text-slate-200 hover:bg-indigo-50 hover:text-indigo-700 dark:hover:bg-indigo-500/20 dark:hover:text-indigo-300 cursor-pointer"
                 >
                   <span className="text-slate-400">{item.icon}</span>
                   <span className="font-medium">{item.label}</span>
                   {item.group && <span className="ml-auto text-xs text-slate-400">{item.group}</span>}
-                </button>
+                </Link>
               ))}
               {filteredCmd.length === 0 && (
                 <div className="py-6 text-center text-xs text-slate-400">Ничего не найдено</div>

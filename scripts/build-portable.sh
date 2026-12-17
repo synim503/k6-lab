@@ -55,11 +55,25 @@ if command -v java >/dev/null 2>&1; then
   JV="$(java -version 2>&1 | sed -n '1s/.*version "\([0-9]*\).*/\1/p')"
   if [ -n "$JV" ] && [ "$JV" -lt 17 ]; then echo "✖ Java $JV: нужна 17 или новее"; fail=1; else echo "  Java $JV"; fi
 fi
+is_real_binary() {
+  [ -f "$1" ] && [ "$(wc -c < "$1")" -ge 1000000 ]
+}
+
 if [ "$DOWNLOAD" -eq 0 ]; then
   for f in "$K6_DIR/k6-linux-amd64" "$K6_DIR/k6-linux-arm64"; do
     if [ ! -f "$f" ]; then echo "✖ нет $f (запустите ./build.sh --download на машине с интернетом или положите бинарь)"; fail=1; fi
     # файл-заглушка Git LFS вместо бинаря: репозиторий склонирован без git lfs
-    if [ -f "$f" ] && [ "$(wc -c < "$f")" -lt 1000000 ]; then echo "✖ $f - заглушка Git LFS. Выполните: git lfs install && git lfs pull"; fail=1; fi
+    if [ -f "$f" ] && ! is_real_binary "$f"; then echo "✖ $f - заглушка Git LFS (< 1 МБ). Выполните: git lfs install && git lfs pull"; fail=1; fi
+  done
+  for f in "$XK6_DIR/xk6-linux-amd64" "$XK6_DIR/xk6-linux-arm64"; do
+    if [ -f "$f" ] && ! is_real_binary "$f"; then
+      echo "⚠ $f - заглушка Git LFS (< 1 МБ), расширенная сборка xk6 будет пропущена (выполните: git lfs pull)"
+    fi
+  done
+  for f in "vendor/jre/temurin-jre17-linux-amd64.tar.gz" "vendor/jre/temurin-jre17-linux-arm64.tar.gz"; do
+    if [ -f "$f" ] && ! is_real_binary "$f"; then
+      echo "⚠ $f - заглушка Git LFS (< 1 МБ), полная Linux-сборка с JRE для этой архитектуры будет пропущена (выполните: git lfs pull)"
+    fi
   done
 fi
 if [ "$fail" -ne 0 ]; then exit 1; fi
@@ -99,7 +113,7 @@ fi
 # Maven: если в репозитории лежит vendor/maven (Git LFS) - собираем встроенным Maven и локальным репозиторием зависимостей, ничего
 # не скачивая. Иначе (нет vendor/maven, клонировали без LFS, или --online) - ./mvnw (нужен интернет или кеш ~/.m2).
 VM_ZIP="vendor/maven/apache-maven-3.9.11-bin.zip"; VM_REPO="vendor/maven/m2-repo.tar.gz"
-if [ "$ONLINE" -eq 0 ] && [ -f "$VM_REPO" ] && [ "$(wc -c < "$VM_REPO")" -gt 1000000 ] && [ -f "$VM_ZIP" ]; then
+if [ "$ONLINE" -eq 0 ] && is_real_binary "$VM_REPO" && is_real_binary "$VM_ZIP"; then
   echo "== Maven из vendor/maven (без интернета)"
   if [ ! -f .tools/apache-maven-3.9.11/bin/mvn ]; then mkdir -p .tools && (cd .tools && jar xf "../$VM_ZIP"); fi
   if [ ! -f .m2-vendor/.ready ]; then
@@ -160,9 +174,11 @@ done
 echo "== k6 и k6 с расширениями (из $K6_DIR и $XK6_DIR)"
 for arch in amd64 arm64; do
   cp "$K6_DIR/k6-linux-$arch" "$DIST/k6/linux-$arch/k6"
-  if [ -f "$XK6_DIR/xk6-linux-$arch" ]; then
+  if is_real_binary "$XK6_DIR/xk6-linux-$arch"; then
     mkdir -p "$DIST/xk6/full/linux-$arch"
     cp "$XK6_DIR/xk6-linux-$arch" "$DIST/xk6/full/linux-$arch/k6"
+  elif [ -f "$XK6_DIR/xk6-linux-$arch" ]; then
+    echo "  (пропуск $XK6_DIR/xk6-linux-$arch: заглушка Git LFS < 1 МБ)"
   else
     echo "  (нет $XK6_DIR/xk6-linux-$arch - сборка без расширений для $arch)"
   fi
@@ -179,7 +195,11 @@ if [ -d examples ]; then
 fi
 chmod +x "$OUT/"*.sh
 echo "== manifest.json и архив"
-(cd agent-go && GOFLAGS=-mod=vendor go run ./tools/pack "../portable" "$K6_NUM" "$AGENT_VERSION" "../vendor/jre")
+if is_real_binary "vendor/jre/temurin-jre17-linux-amd64.tar.gz" || is_real_binary "vendor/jre/temurin-jre17-linux-arm64.tar.gz"; then
+  (cd agent-go && GOFLAGS=-mod=vendor go run ./tools/pack "../portable" "$K6_NUM" "$AGENT_VERSION" "../vendor/jre")
+else
+  (cd agent-go && GOFLAGS=-mod=vendor go run ./tools/pack "../portable" "$K6_NUM" "$AGENT_VERSION")
+fi
 echo
 echo "Готово:"
 echo "  portable/k6-lab-linux-amd64-slim.tar.gz - облегчённая сборка для Linux x86_64 БЕЗ JRE (когда Java 17+ уже стоит на сервере)"

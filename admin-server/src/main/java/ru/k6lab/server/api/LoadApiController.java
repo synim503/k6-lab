@@ -53,6 +53,26 @@ import java.util.TreeSet;
 public class LoadApiController {
 
     private static final ObjectMapper MAPPER = new ObjectMapper();
+    static final int MAX_IMPORT_BYTES = 10 * 1024 * 1024;
+
+    static String readBoundedImportJson(String json, MultipartFile file) throws IOException {
+        if (file != null && !file.isEmpty()) {
+            if (file.getSize() > MAX_IMPORT_BYTES) {
+                throw new IllegalArgumentException("Размер JSON для импорта не должен превышать 10 МБ");
+            }
+            try (var in = file.getInputStream()) {
+                byte[] bytes = in.readNBytes(MAX_IMPORT_BYTES + 1);
+                if (bytes.length > MAX_IMPORT_BYTES) {
+                    throw new IllegalArgumentException("Размер JSON для импорта не должен превышать 10 МБ");
+                }
+                return new String(bytes, StandardCharsets.UTF_8);
+            }
+        }
+        if (json != null && json.length() > MAX_IMPORT_BYTES) {
+            throw new IllegalArgumentException("Размер JSON для импорта не должен превышать 10 МБ");
+        }
+        return json;
+    }
 
     private final ScriptService scripts;
     private final GitRepoService gitRepos;
@@ -266,9 +286,13 @@ public class LoadApiController {
                                               @RequestParam(defaultValue = "false") boolean scheduleSequential,
                                               @RequestParam(required = false) String runAt,
                                               @RequestParam(required = false) Integer count,
+                                              @RequestParam(required = false) Integer repeatCount,
                                               @RequestParam(defaultValue = "5") int gapMinutes,
                                               @RequestParam(defaultValue = "false") boolean shift,
                                               Principal user) throws IOException {
+        if (repeatCount != null && (repeatCount < 1 || repeatCount > 50)) {
+            throw new IllegalArgumentException("Количество повторов каждого профиля: от 1 до 50");
+        }
         String by = user != null ? user.getName() : "system";
         Instant firstAt = null;
         if (scheduleSequential && runAt != null && !runAt.isBlank()) {
@@ -278,16 +302,21 @@ public class LoadApiController {
                 throw new IllegalArgumentException("Некорректная дата и время старта: " + runAt.trim());
             }
         }
-        String body = file != null && !file.isEmpty() ? new String(file.getBytes(), StandardCharsets.UTF_8) : json;
+        String body = readBoundedImportJson(json, file);
         var done = profileImport.importProfiles(id, body, by);
         long upd = done.stream().filter(ProfileImportService.Imported::updated).count();
         String msg = "Импортировано профилей: " + done.size() + (upd > 0 ? " (обновлено: " + upd + ")" : "");
         int scheduledCount = 0;
         if (scheduleSequential && !done.isEmpty()) {
-            var specs = done.stream()
-                    .map(x -> new ScheduledRunService.SequentialSpec(x.scriptId(), x.profileId()))
-                    .toList();
-            var ids = scheduledRuns.scheduleSequential(specs, firstAt, count, Math.max(5, gapMinutes) * 60, shift, by);
+            int repeats = repeatCount != null ? repeatCount : 1;
+            List<ScheduledRunService.SequentialSpec> expandedSpecs = new ArrayList<>(done.size() * repeats);
+            for (var x : done) {
+                var spec = new ScheduledRunService.SequentialSpec(x.scriptId(), x.profileId());
+                for (int r = 0; r < repeats; r++) {
+                    expandedSpecs.add(spec);
+                }
+            }
+            var ids = scheduledRuns.scheduleSequential(expandedSpecs, firstAt, count, Math.max(5, gapMinutes) * 60, shift, by);
             scheduledCount = ids.size();
             msg += ". Запланировано последовательно: " + scheduledCount;
         }

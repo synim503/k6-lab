@@ -11,6 +11,7 @@ import org.slf4j.LoggerFactory;
 import org.springframework.beans.factory.annotation.Autowired;
 import org.springframework.lang.Nullable;
 import org.springframework.security.access.AccessDeniedException;
+import org.springframework.security.authentication.AnonymousAuthenticationToken;
 import org.springframework.security.core.Authentication;
 import org.springframework.security.core.GrantedAuthority;
 import org.springframework.security.core.context.SecurityContextHolder;
@@ -36,6 +37,7 @@ import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Locale;
 import java.util.Map;
+import java.util.Objects;
 import java.util.Set;
 import java.util.UUID;
 import java.util.concurrent.ConcurrentHashMap;
@@ -103,8 +105,11 @@ public class SandboxService {
     }
 
     private static final class Session {
+        final String id;
         final Path dir;
         final SecretMasker masker;
+        final String ownerUsername;
+        final boolean adminSession;
         final List<Line> lines = new ArrayList<>();
         long totalChars;
         boolean truncatedNoticeAdded;
@@ -116,9 +121,12 @@ public class SandboxService {
         volatile long finished;
         final java.util.concurrent.CompletableFuture<Void> doneFuture = new java.util.concurrent.CompletableFuture<>();
 
-        Session(Path dir, SecretMasker masker) {
+        Session(String id, Path dir, SecretMasker masker, @Nullable String ownerUsername, boolean adminSession) {
+            this.id = id;
             this.dir = dir;
             this.masker = masker != null ? masker : new SecretMasker();
+            this.ownerUsername = ownerUsername;
+            this.adminSession = adminSession;
         }
     }
 
@@ -227,14 +235,18 @@ public class SandboxService {
     // ------------------------------------------------------------------ запуск
 
     public String start(RunRequest req) throws IOException {
-        return startDetailed(req, isCurrentCallerAdmin()).id();
+        return startDetailed(req).id();
     }
 
     public StartResult startDetailed(RunRequest req) throws IOException {
-        return startDetailed(req, isCurrentCallerAdmin());
+        return startDetailed(req, currentCallerUsername(), isCurrentCallerAdmin());
     }
 
     public StartResult startDetailed(RunRequest req, boolean callerIsAdmin) throws IOException {
+        return startDetailed(req, currentCallerUsername(), callerIsAdmin);
+    }
+
+    public StartResult startDetailed(RunRequest req, @Nullable String ownerUsername, boolean callerIsAdmin) throws IOException {
         cleanup();
         boolean slotAcquired;
         try {
@@ -328,8 +340,8 @@ public class SandboxService {
                     pb.environment().put(k, v);
                 }
             });
-            s = new Session(dir, masker);
-            id = UUID.randomUUID().toString().substring(0, 12);
+            id = UUID.randomUUID().toString();
+            s = new Session(id, dir, masker, ownerUsername, callerIsAdmin);
             sessions.put(id, s);
             Path finalDir = dir;
             add(s, "INFO", "$ k6 run " + String.join(" ", cmd.subList(2, cmd.size()).stream()
@@ -364,9 +376,19 @@ public class SandboxService {
         }
     }
 
+    @Nullable
+    private static String currentCallerUsername() {
+        Authentication auth = SecurityContextHolder.getContext().getAuthentication();
+        if (auth == null || !auth.isAuthenticated() || auth instanceof AnonymousAuthenticationToken) {
+            return null;
+        }
+        String name = auth.getName();
+        return (name == null || name.isBlank()) ? null : name;
+    }
+
     private static boolean isCurrentCallerAdmin() {
         Authentication auth = SecurityContextHolder.getContext().getAuthentication();
-        if (auth == null || !auth.isAuthenticated() || auth.getAuthorities() == null) {
+        if (auth == null || !auth.isAuthenticated() || auth instanceof AnonymousAuthenticationToken || auth.getAuthorities() == null) {
             return false;
         }
         for (GrantedAuthority ga : auth.getAuthorities()) {
@@ -375,6 +397,16 @@ public class SandboxService {
             }
         }
         return false;
+    }
+
+    private static void verifySessionAccess(Session s, @Nullable String callerUsername, boolean callerIsAdmin) {
+        if (callerIsAdmin) {
+            return;
+        }
+        if (!s.adminSession && Objects.equals(s.ownerUsername, callerUsername)) {
+            return;
+        }
+        throw new AccessDeniedException("Нет доступа к чужому отладочному запуску песочницы");
     }
 
     private static boolean isForbiddenSandboxEnvKey(String key) {
@@ -457,6 +489,12 @@ public class SandboxService {
             blocked.add("127.0.0.1");
             blocked.add("localhost");
             blocked.add("*.localhost");
+            blocked.add("::1");
+            blocked.add("0.0.0.0");
+            blocked.add("ip6-localhost");
+            blocked.add("ip6-loopback");
+            blocked.add("fd00:ec2::254");
+            blocked.add("metadata.goog");
         }
         root.putObject("scenarios").set("debug", sc);
         return root.toString();
@@ -587,10 +625,15 @@ public class SandboxService {
     }
 
     public Chunk read(String id, int from) {
+        return read(id, from, currentCallerUsername(), isCurrentCallerAdmin());
+    }
+
+    public Chunk read(String id, int from, @Nullable String callerUsername, boolean callerIsAdmin) {
         Session s = sessions.get(id);
         if (s == null) {
             throw new IllegalArgumentException("Отладочный запуск не найден (возможно, истёк срок хранения)");
         }
+        verifySessionAccess(s, callerUsername, callerIsAdmin);
         List<Line> part;
         int next;
         synchronized (s.lines) {
@@ -602,8 +645,16 @@ public class SandboxService {
     }
 
     public void stop(String id) {
+        stop(id, currentCallerUsername(), isCurrentCallerAdmin());
+    }
+
+    public void stop(String id, @Nullable String callerUsername, boolean callerIsAdmin) {
         Session s = sessions.get(id);
-        if (s != null && s.process != null && s.process.isAlive()) {
+        if (s == null) {
+            return;
+        }
+        verifySessionAccess(s, callerUsername, callerIsAdmin);
+        if (s.process != null && s.process.isAlive()) {
             s.note = "Остановлено пользователем";
             killTree(s.process, false);
             // Эскалация в SIGKILL через 5 с, если скрипт завис и не реагирует на SIGTERM

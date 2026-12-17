@@ -38,9 +38,49 @@ const (
 	rwBodyReadTimeout    = 15 * time.Second
 	maxRWCompressedBytes = 64 << 20
 	maxRWDecodedBytes    = 128 << 20
+	maxPooledRWBufBytes  = 16 << 20
 	maxRawPrevSeries     = 250_000
 	evictWarnMinInterval = time.Minute
 )
+
+var rwReadBufPool = sync.Pool{
+	New: func() any {
+		return bytes.NewBuffer(make([]byte, 0, 64*1024))
+	},
+}
+
+func putRWReadBuf(b *bytes.Buffer) {
+	if b == nil || b.Cap() > maxPooledRWBufBytes {
+		return
+	}
+	b.Reset()
+	rwReadBufPool.Put(b)
+}
+
+var rwByteSlicePool = sync.Pool{
+	New: func() any {
+		b := make([]byte, 0, 256*1024)
+		return &b
+	},
+}
+
+func getPooledBytes(minLen int) *[]byte {
+	bp := rwByteSlicePool.Get().(*[]byte)
+	if cap(*bp) < minLen {
+		*bp = make([]byte, minLen)
+	} else {
+		*bp = (*bp)[:minLen]
+	}
+	return bp
+}
+
+func putPooledBytes(bp *[]byte) {
+	if bp == nil || cap(*bp) > maxPooledRWBufBytes {
+		return
+	}
+	*bp = (*bp)[:0]
+	rwByteSlicePool.Put(bp)
+}
 
 var leBounds = func() []float64 {
 	out := make([]float64, 0, numLeBounds)
@@ -126,7 +166,10 @@ func allowed(name string, patterns []string) bool {
 // isInternalSeries: служебные запросы обёртки k6-lab (например, опрос локального плана весов) не должны попадать в Prometheus.
 func isInternalSeries(labels []Label) bool {
 	for _, l := range labels {
-		if l.Name == "k6lab_internal" && l.Value == "1" {
+		if l.Name == "k6lab_internal" && (l.Value == "1" || strings.EqualFold(l.Value, "true")) {
+			return true
+		}
+		if l.Name == "name" && l.Value == "k6lab_live_ctrl" {
 			return true
 		}
 	}
@@ -542,8 +585,14 @@ func (p *RWProxy) handle(w http.ResponseWriter, r *http.Request) {
 
 	_ = http.NewResponseController(w).SetReadDeadline(time.Now().Add(rwBodyReadTimeout))
 
-	raw, err := io.ReadAll(io.LimitReader(r.Body, maxRWCompressedBytes+1))
+	rawBuf := rwReadBufPool.Get().(*bytes.Buffer)
+	rawBuf.Reset()
+	if cl := r.ContentLength; cl > 0 && cl <= maxPooledRWBufBytes && int(cl)+bytes.MinRead > rawBuf.Cap() {
+		rawBuf.Grow(int(cl) + bytes.MinRead)
+	}
+	_, err := rawBuf.ReadFrom(io.LimitReader(r.Body, maxRWCompressedBytes+1))
 	if err != nil {
+		putRWReadBuf(rawBuf)
 		if isTimeoutError(err) || errors.Is(r.Context().Err(), context.DeadlineExceeded) {
 			p.Failed.Add(1)
 			http.Error(w, "read timeout: "+err.Error(), http.StatusServiceUnavailable)
@@ -552,13 +601,16 @@ func (p *RWProxy) handle(w http.ResponseWriter, r *http.Request) {
 		http.Error(w, err.Error(), http.StatusBadRequest)
 		return
 	}
+	raw := rawBuf.Bytes()
 	if len(raw) > maxRWCompressedBytes {
+		putRWReadBuf(rawBuf)
 		http.Error(w, "request body too large", http.StatusRequestEntityTooLarge)
 		return
 	}
 
 	dLen, err := snappy.DecodedLen(raw)
 	if err != nil || dLen < 0 || dLen > maxRWDecodedBytes {
+		putRWReadBuf(rawBuf)
 		if err == nil && dLen > maxRWDecodedBytes {
 			http.Error(w, "snappy decoded payload too large", http.StatusRequestEntityTooLarge)
 		} else {
@@ -570,13 +622,18 @@ func (p *RWProxy) handle(w http.ResponseWriter, r *http.Request) {
 		}
 		return
 	}
-	body, err := snappy.Decode(nil, raw)
-	raw = nil
+	decBufPtr := getPooledBytes(dLen)
+	body, err := snappy.Decode(*decBufPtr, raw)
+	*decBufPtr = body
+	putRWReadBuf(rawBuf)
+	rawBuf, raw = nil, nil
 	if err != nil {
+		putPooledBytes(decBufPtr)
 		http.Error(w, "snappy: "+err.Error(), http.StatusBadRequest)
 		return
 	}
 	if len(body) > maxRWDecodedBytes {
+		putPooledBytes(decBufPtr)
 		http.Error(w, "snappy decoded payload too large", http.StatusRequestEntityTooLarge)
 		return
 	}
@@ -586,7 +643,8 @@ func (p *RWProxy) handle(w http.ResponseWriter, r *http.Request) {
 	p.mu.Unlock()
 
 	series, err := parseWriteRequestOpts(body, !classicHint)
-	body = nil
+	putPooledBytes(decBufPtr)
+	decBufPtr, body = nil, nil
 	if err != nil {
 		http.Error(w, err.Error(), http.StatusBadRequest)
 		return
@@ -621,11 +679,14 @@ func (p *RWProxy) handle(w http.ResponseWriter, r *http.Request) {
 		w.WriteHeader(http.StatusNoContent)
 		return
 	}
-	payload := encodeSnappyWriteRequest(out)
-	raw, body, series, out = nil, nil, nil, nil
+	encBufPtr := getPooledBytes(0)
+	payload := encodeSnappyWriteRequestTo(*encBufPtr, out)
+	*encBufPtr = payload
+	out = nil
 
 	req, err := http.NewRequestWithContext(r.Context(), http.MethodPost, p.upstream, bytes.NewReader(payload))
 	if err != nil {
+		putPooledBytes(encBufPtr)
 		p.Failed.Add(1)
 		http.Error(w, "upstream request: "+err.Error(), http.StatusInternalServerError)
 		return
@@ -639,12 +700,14 @@ func (p *RWProxy) handle(w http.ResponseWriter, r *http.Request) {
 	resp, err := p.client.Do(req)
 	if err != nil {
 		// Сетевая ошибка / таймаут: p.rawPrev и p.aggState НЕ изменялись, поэтому ретрай k6 не потеряет гистограммы.
+		// Буфер encBufPtr намеренно не возвращаем в пул, если транспорт ещё мог читать req.Body при отмене контекста.
 		p.Failed.Add(1)
 		http.Error(w, "upstream: "+err.Error(), http.StatusBadGateway)
 		return
 	}
 	defer resp.Body.Close()
 	msg, _ := io.ReadAll(io.LimitReader(resp.Body, 2048))
+	putPooledBytes(encBufPtr)
 	if shouldCommitUpstreamStatus(resp.StatusCode) && stageTx != nil {
 		p.commitClassicStage(stageTx)
 		p.Converted.Add(int64(stageTx.converted))
@@ -757,7 +820,11 @@ func (p *RWProxy) stageClassicAggregated(in []TimeSeries) (out []TimeSeries, tx 
 			continue
 		}
 		name := ""
-		rawBase := make([]Label, 0, len(ts.Labels))
+		var rawScratch [16]Label
+		rawBase := rawScratch[:0]
+		if len(ts.Labels) > len(rawScratch) {
+			rawBase = make([]Label, 0, len(ts.Labels))
+		}
 		for _, l := range ts.Labels {
 			if l.Name == "__name__" {
 				name = l.Value
@@ -775,6 +842,15 @@ func (p *RWProxy) stageClassicAggregated(in []TimeSeries) (out []TimeSeries, tx 
 			sort.Slice(rawBase, func(i, j int) bool { return rawBase[i].Name < rawBase[j].Name })
 		}
 		if !strings.HasPrefix(name, "k6_") {
+			const samplesPerHist = numLeBounds + 3
+			need := len(out) + len(ts.Histograms)*samplesPerHist
+			if cap(out) < need {
+				grown := make([]TimeSeries, len(out), need)
+				copy(grown, out)
+				out = grown
+			}
+			histSlab := make([]Sample, len(ts.Histograms)*samplesPerHist)
+			slabIdx := 0
 			bucketName := name + "_bucket"
 			countName := name + "_count"
 			sumName := name + "_sum"
@@ -787,19 +863,31 @@ func (p *RWProxy) stageClassicAggregated(in []TimeSeries) (out []TimeSeries, tx 
 				fillBucketsToClassic(h, &curPer)
 				for i := range curPer {
 					lbl := buildSortedLabels2(rawBase, nameBucketLbl, Label{"le", leLabels[i]})
-					out = append(out, TimeSeries{Labels: lbl, Samples: []Sample{{curPer[i], t}}})
+					histSlab[slabIdx] = Sample{Value: curPer[i], Ts: t}
+					out = append(out, TimeSeries{Labels: lbl, Samples: histSlab[slabIdx : slabIdx+1 : slabIdx+1]})
+					slabIdx++
 				}
 				inf := buildSortedLabels2(rawBase, nameBucketLbl, Label{"le", "+Inf"})
-				out = append(out, TimeSeries{Labels: inf, Samples: []Sample{{h.Count, t}}})
-				out = append(out, TimeSeries{Labels: buildSortedLabels1(rawBase, Label{"__name__", countName}), Samples: []Sample{{h.Count, t}}})
-				out = append(out, TimeSeries{Labels: buildSortedLabels1(rawBase, Label{"__name__", sumName}), Samples: []Sample{{h.Sum, t}}})
+				histSlab[slabIdx] = Sample{Value: h.Count, Ts: t}
+				out = append(out, TimeSeries{Labels: inf, Samples: histSlab[slabIdx : slabIdx+1 : slabIdx+1]})
+				slabIdx++
+				histSlab[slabIdx] = Sample{Value: h.Count, Ts: t}
+				out = append(out, TimeSeries{Labels: buildSortedLabels1(rawBase, Label{"__name__", countName}), Samples: histSlab[slabIdx : slabIdx+1 : slabIdx+1]})
+				slabIdx++
+				histSlab[slabIdx] = Sample{Value: h.Sum, Ts: t}
+				out = append(out, TimeSeries{Labels: buildSortedLabels1(rawBase, Label{"__name__", sumName}), Samples: histSlab[slabIdx : slabIdx+1 : slabIdx+1]})
+				slabIdx++
 				tx.converted++
 			}
 			continue
 		}
 
 		rawKey := sortedLabelsKey(name, rawBase)
-		var aggBase []Label
+		var aggScratch [16]Label
+		aggBase := aggScratch[:0]
+		if len(rawBase) > len(aggScratch) {
+			aggBase = make([]Label, 0, len(rawBase))
+		}
 		for _, l := range rawBase {
 			if p.keepHistLabelLocked(l.Name) {
 				aggBase = append(aggBase, l)
@@ -876,15 +964,20 @@ func (p *RWProxy) stageClassicAggregated(in []TimeSeries) (out []TimeSeries, tx 
 		}
 	}
 
+	const samplesPerClassicHist = numLeBounds + 3
+	var sampleSlab []Sample
 	if len(touchedKeys) > 0 {
-		need := len(out) + len(touchedKeys)*(numLeBounds+3)
+		totalSamples := len(touchedKeys) * samplesPerClassicHist
+		need := len(out) + totalSamples
 		if cap(out) < need {
 			grown := make([]TimeSeries, len(out), need)
 			copy(grown, out)
 			out = grown
 		}
+		sampleSlab = make([]Sample, totalSamples)
 	}
 
+	slabPos := 0
 	for _, aggKey := range touchedKeys {
 		agg := tx.aggUpdates[aggKey]
 		t := touchedMaxTs[aggKey]
@@ -900,12 +993,20 @@ func (p *RWProxy) stageClassicAggregated(in []TimeSeries) (out []TimeSeries, tx 
 		cum := 0.0
 		for i, v := range agg.per {
 			cum += v
-			out = append(out, TimeSeries{Labels: lbls.buckets[i], Samples: []Sample{{cum, t}}})
+			sampleSlab[slabPos] = Sample{Value: cum, Ts: t}
+			out = append(out, TimeSeries{Labels: lbls.buckets[i], Samples: sampleSlab[slabPos : slabPos+1 : slabPos+1]})
+			slabPos++
 		}
 		infCount := math.Max(agg.count, cum)
-		out = append(out, TimeSeries{Labels: lbls.inf, Samples: []Sample{{infCount, t}}})
-		out = append(out, TimeSeries{Labels: lbls.count, Samples: []Sample{{infCount, t}}})
-		out = append(out, TimeSeries{Labels: lbls.sum, Samples: []Sample{{agg.sum, t}}})
+		sampleSlab[slabPos] = Sample{Value: infCount, Ts: t}
+		out = append(out, TimeSeries{Labels: lbls.inf, Samples: sampleSlab[slabPos : slabPos+1 : slabPos+1]})
+		slabPos++
+		sampleSlab[slabPos] = Sample{Value: infCount, Ts: t}
+		out = append(out, TimeSeries{Labels: lbls.count, Samples: sampleSlab[slabPos : slabPos+1 : slabPos+1]})
+		slabPos++
+		sampleSlab[slabPos] = Sample{Value: agg.sum, Ts: t}
+		out = append(out, TimeSeries{Labels: lbls.sum, Samples: sampleSlab[slabPos : slabPos+1 : slabPos+1]})
+		slabPos++
 	}
 	return out, tx
 }

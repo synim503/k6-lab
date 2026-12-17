@@ -58,7 +58,10 @@ public class RunStartController {
     private void fill(Long id, Model model) {
         List<Generator> all = generators.findAll().stream().sorted(Comparator.comparing(Generator::getName)).toList();
         var script = scripts.get(id);
-        RunPlan plan = planner.plan(id, script.getGeneratorCount());
+        var latest = scripts.latest(id).orElse(null);
+        List<ru.k6lab.server.load.LoadOperation> baseActiveOps = load.activeOf(latest, load.operations(id)).stream()
+                .filter(ru.k6lab.server.load.LoadOperation::isEnabled).toList();
+        RunPlan plan = planner.plan(script, latest, baseActiveOps, script.getGeneratorCount(), null);
         Map<Long, Integer> usedSlots = runs.activeAndQueuedSlotsByGenerator();
         model.addAttribute("script", script);
         model.addAttribute("defaultCount", script.getGeneratorCount());
@@ -84,23 +87,30 @@ public class RunStartController {
         try {
             java.util.Map<String, java.util.List<String>> opsByProfile = new java.util.LinkedHashMap<>();
             opsByProfile.put("", plan.operations().stream().map(o -> o.getName()).toList());
-            load.profileOperationNames(id).forEach((pid, names) -> opsByProfile.put(String.valueOf(pid), names));
             java.util.Map<String, String> envByProfile = new java.util.LinkedHashMap<>();
             envByProfile.put("", env.toString());
-            load.profileEnvText(id).forEach((pid, t) -> envByProfile.put(String.valueOf(pid), t));
             java.util.Map<String, Object> detailsByProfile = new java.util.LinkedHashMap<>();
             detailsByProfile.put("", summaryOf("Нагрузка скрипта", plan, script.getEnv().size()));
             for (var p : profilesList) {
+                String pidKey = String.valueOf(p.id());
                 try {
-                    var built = load.fromProfile(id, p.id());
-                    RunPlan pp = planner.plan(id, script.getGeneratorCount(), built);
-                    detailsByProfile.put(String.valueOf(p.id()), summaryOf("Профиль «" + p.name() + "»", pp, built.env().size()));
+                    Integer profGen = ru.k6lab.server.load.LoadService.profileGeneratorCount(p);
+                    int effGen = profGen != null ? profGen : script.getGeneratorCount();
+                    var built = load.fromProfile(script, latest, p);
+                    RunPlan pp = planner.plan(script, latest, baseActiveOps, effGen, built);
+                    opsByProfile.put(pidKey, pp.operations().stream().map(ru.k6lab.server.load.LoadOperation::getName).toList());
+                    StringBuilder pEnv = new StringBuilder();
+                    built.env().forEach((k, v) -> pEnv.append(k).append('=').append(v).append('\n'));
+                    envByProfile.put(pidKey, pEnv.toString());
+                    detailsByProfile.put(pidKey, summaryOf("Профиль «" + p.name() + "»", pp, built.env().size()));
                     errorsByProfileId.put(p.id(), pp.errors());
                     if (firstValidProfileId == null && pp.ok()) {
                         firstValidProfileId = p.id();
                     }
                 } catch (IllegalArgumentException | IllegalStateException e) {
                     List<String> errs = List.of(e.getMessage() == null ? "Профиль повреждён" : e.getMessage());
+                    opsByProfile.put(pidKey, List.of());
+                    envByProfile.put(pidKey, "");
                     errorsByProfileId.put(p.id(), errs);
                     java.util.Map<String, Object> bad = new java.util.LinkedHashMap<>();
                     bad.put("title", "Профиль «" + p.name() + "»");
@@ -108,7 +118,7 @@ public class RunStartController {
                     bad.put("envCount", 0);
                     bad.put("errors", errs);
                     bad.put("ops", List.of());
-                    detailsByProfile.put(String.valueOf(p.id()), bad);
+                    detailsByProfile.put(pidKey, bad);
                 }
             }
             model.addAttribute("profileOpsJson", JSON.writeValueAsString(opsByProfile));

@@ -67,8 +67,10 @@ public class TlsApiController {
     }
 
     @GetMapping("/status")
-    public Map<String, Object> status(HttpServletRequest req) {
-        return tls.statusDto(effectiveHostHeader(req));
+    public Map<String, Object> status(HttpServletRequest req, Authentication auth) {
+        boolean isAdmin = auth != null && auth.isAuthenticated() && auth.getAuthorities().stream()
+                .anyMatch(a -> "ROLE_ADMIN".equals(a.getAuthority()));
+        return tls.statusDto(effectiveHostHeader(req), isAdmin);
     }
 
     /**

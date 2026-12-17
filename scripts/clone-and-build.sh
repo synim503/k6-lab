@@ -95,7 +95,7 @@ if [ "$JAR_ONLY" -eq 1 ]; then
     git lfs pull --include="vendor/maven/*"
     VM_ZIP="vendor/maven/apache-maven-3.9.11-bin.zip"
     VM_REPO="vendor/maven/m2-repo.tar.gz"
-    if [ -f "$VM_REPO" ] && [ "$(wc -c < "$VM_REPO")" -gt 1000000 ] && [ -f "$VM_ZIP" ]; then
+    if [ -f "$VM_REPO" ] && [ "$(wc -c < "$VM_REPO")" -ge 1000000 ] && [ -f "$VM_ZIP" ] && [ "$(wc -c < "$VM_ZIP")" -ge 1000000 ]; then
       echo "   Использую офлайн Maven из vendor/maven"
       if [ ! -f .tools/apache-maven-3.9.11/bin/mvn ]; then mkdir -p .tools && (cd .tools && jar xf "../$VM_ZIP"); fi
       if [ ! -f .m2-vendor/.ready ]; then
@@ -127,7 +127,7 @@ fi
 
 need git-lfs "установите git-lfs (apt install git-lfs / dnf install git-lfs)"
 echo "== [2/3] Загрузка бинарей из Git LFS и сборка портативного архива"
-LFS_INCLUDE="vendor/k6/*,vendor/xk6/*,vendor/jre/temurin-jre17-linux-amd64.tar.gz"
+LFS_INCLUDE="vendor/k6/*,vendor/xk6/*,vendor/jre/*"
 if [ "$ONLINE" -eq 0 ]; then
   LFS_INCLUDE="$LFS_INCLUDE,vendor/maven/*"
 fi

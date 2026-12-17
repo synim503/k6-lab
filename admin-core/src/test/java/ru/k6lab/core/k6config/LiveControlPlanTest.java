@@ -76,7 +76,36 @@ class LiveControlPlanTest {
                 .contains("cur = PLAN.map(() => 0);")
                 .contains("d.v !== ctrlVer")
                 .contains("while (PLAN.length === 0)")
+                .contains("k6lab_internal: 'true'")
+                .contains("pollIntervalMs()")
+                .contains("500 + (vu % 500)")
                 .doesNotContain("return undefined;");
         assertThat(LiveControlPlan.entrypointSource("tests/pvv.js")).contains("from '../tests/pvv.js'");
+    }
+
+    @Test
+    void validatesFromK6ConfigJsonAndClampsShortDurationToSixtySeconds() throws Exception {
+        var mapper = new com.fasterxml.jackson.databind.ObjectMapper();
+        JsonNode okCfg = mapper.readTree("""
+                {"scenarios": {
+                  "pay": {"executor": "constant-arrival-rate", "exec": "payFn", "rate": 20, "timeUnit": "1s", "duration": "15s"},
+                  "ramp": {"executor": "ramping-arrival-rate", "startRate": 0, "timeUnit": "1s",
+                           "stages": [{"duration": "10s", "target": 30}]}
+                }}""");
+        LiveControlPlan plan = LiveControlPlan.of(okCfg, 2, 50, 200);
+        assertThat(plan.totalRatePerSec()).isEqualTo(50.0);
+        assertThat(plan.durationSec()).isEqualTo(60);
+
+        assertThatThrownBy(() -> LiveControlPlan.of(okCfg, 2, 250, 200))
+                .hasMessageContaining("Стартовый уровень");
+        assertThatThrownBy(() -> LiveControlPlan.of(okCfg, 2, 100, 1500))
+                .hasMessageContaining("Потолок");
+
+        JsonNode vuOnlyCfg = mapper.readTree("""
+                {"scenarios": {
+                  "soak": {"executor": "constant-vus", "vus": 10, "duration": "2m"}
+                }}""");
+        assertThatThrownBy(() -> LiveControlPlan.of(vuOnlyCfg, 1, 100, 200))
+                .hasMessageContaining("хотя бы одна операция");
     }
 }

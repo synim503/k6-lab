@@ -23,10 +23,23 @@ for arch in amd64 arm64; do
 done
 
 if command -v go >/dev/null 2>&1 && [ -f "$REPO_ROOT/agent-go/go.mod" ]; then
+  AGENT_VERSION="dev"
+  if [ -f "$REPO_ROOT/pom.xml" ]; then
+    POM_VER="$(awk '/<artifactId>k6-lab<\/artifactId>/{f=1} f && /<version>/{gsub(/.*<version>|<\/version>.*/,""); print; exit}' "$REPO_ROOT/pom.xml")"
+    [ -n "$POM_VER" ] && AGENT_VERSION="$POM_VER"
+  fi
+  GIT_ID="local"
+  if command -v git >/dev/null 2>&1 && [ -d "$REPO_ROOT/.git" ]; then
+    GIT_ID="$(git -C "$REPO_ROOT" rev-parse --short HEAD 2>/dev/null || echo local)"
+    if [ -n "$(git -C "$REPO_ROOT" status --porcelain 2>/dev/null || true)" ]; then
+      GIT_ID="${GIT_ID}-$(date +%Y%m%d%H%M)"
+    fi
+  fi
+  AGENT_VERSION="${AGENT_VERSION}+${GIT_ID}"
   for arch in amd64 arm64; do
-    echo "k6-agent (Go) linux-$arch"
+    echo "k6-agent (Go, $AGENT_VERSION) linux-$arch"
     (cd "$REPO_ROOT/agent-go" && GOFLAGS=-mod=vendor GOOS=linux GOARCH="$arch" CGO_ENABLED=0 \
-      go build -trimpath -ldflags "-s -w" -o "$OUT_ABS/k6-agent-linux-${arch}" .)
+      go build -trimpath -ldflags "-s -w -X main.version=$AGENT_VERSION" -o "$OUT_ABS/k6-agent-linux-${arch}" .)
   done
 fi
 

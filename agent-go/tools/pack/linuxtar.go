@@ -8,10 +8,39 @@ import (
 	"fmt"
 	"io"
 	"os"
+	"path"
 	"path/filepath"
 	"strings"
 	"time"
 )
+
+func sanitizeJreRelPath(entryName string) (string, bool, error) {
+	s := strings.ReplaceAll(entryName, "\\", "/")
+	for strings.HasPrefix(s, "./") {
+		s = s[2:]
+	}
+	if strings.HasPrefix(s, "/") {
+		return "", false, fmt.Errorf("абсолютный путь в архиве JRE: %s", entryName)
+	}
+	for _, seg := range strings.Split(s, "/") {
+		if seg == ".." {
+			return "", false, fmt.Errorf("недопустимый путь в архиве JRE: %s", entryName)
+		}
+	}
+	i := strings.IndexByte(s, '/')
+	if i < 0 {
+		return "", true, nil
+	}
+	tail := strings.Trim(s[i+1:], "/")
+	if tail == "" || tail == "." {
+		return "", true, nil
+	}
+	relPath := path.Clean(tail)
+	if relPath == "." || relPath == ".." || strings.HasPrefix(relPath, "../") || strings.HasPrefix(relPath, "/") {
+		return "", false, fmt.Errorf("недопустимый путь в архиве JRE: %s", entryName)
+	}
+	return relPath, false, nil
+}
 
 func writeTarFile(tw *tar.Writer, p, name string, info os.FileInfo, mode int64) error {
 	if strings.HasSuffix(name, ".sh") {
@@ -56,7 +85,11 @@ func writeTarFile(tw *tar.Writer, p, name string, info os.FileInfo, mode int64) 
 
 // buildLinuxSlimTar собирает облегчённый готовый tar.gz для Linux БЕЗ встроенной JRE и БЕЗ чужих архитектур:
 // подходит для серверов, где Java 17+ уже установлена; при этом k6-lab-admin.jar, Go-агент и k6 уже полностью собраны.
-func buildLinuxSlimTar(root, arch string, archItems []item, out string) (retErr error) {
+func buildLinuxSlimTar(root, arch string, archItems []item, out string) error {
+	return buildLinuxSlimTarFiltered(root, arch, archItems, out, nil)
+}
+
+func buildLinuxSlimTarFiltered(root, arch string, archItems []item, out string, skipRel map[string]bool) (retErr error) {
 	f, err := os.Create(out)
 	if err != nil {
 		return err
@@ -83,6 +116,9 @@ func buildLinuxSlimTar(root, arch string, archItems []item, out string) (retErr 
 		}
 		rel, _ := filepath.Rel(root, p)
 		name := filepath.ToSlash(rel)
+		if skipRel[name] {
+			return nil
+		}
 		// Пропускаем Windows-скрипты (.bat), чужую архитектуру, JRE и общий manifest.json (ниже запишем отфильтрованный)
 		if strings.HasSuffix(name, ".bat") ||
 			strings.Contains(name, otherArch) ||
@@ -130,7 +166,11 @@ func buildLinuxSlimTar(root, arch string, archItems []item, out string) (retErr 
 }
 
 // buildLinuxTar собирает tar.gz для Linux с встроенной JRE: админка запускается без установленной Java (start.sh берёт jre/bin/java).
-func buildLinuxTar(root, jreTgz, out string) (retErr error) {
+func buildLinuxTar(root, jreTgz, out string) error {
+	return buildLinuxTarFiltered(root, jreTgz, out, nil)
+}
+
+func buildLinuxTarFiltered(root, jreTgz, out string, skipRel map[string]bool) (retErr error) {
 	f, err := os.Create(out)
 	if err != nil {
 		return err
@@ -153,7 +193,7 @@ func buildLinuxTar(root, jreTgz, out string) (retErr error) {
 		}
 		rel, _ := filepath.Rel(root, p)
 		name := filepath.ToSlash(rel)
-		if strings.HasSuffix(name, ".bat") {
+		if skipRel[name] || strings.HasSuffix(name, ".bat") {
 			return nil
 		}
 		mode := int64(0o644)
@@ -185,23 +225,45 @@ func buildLinuxTar(root, jreTgz, out string) (retErr error) {
 		if err != nil {
 			return err
 		}
-		cleanName := strings.TrimPrefix(h.Name, "./")
-		i := strings.Index(cleanName, "/")
-		if i < 0 {
+		if h.Typeflag == tar.TypeXGlobalHeader || h.Typeflag == tar.TypeXHeader {
 			continue
 		}
-		h.Name = "k6-lab/jre/" + cleanName[i+1:]
-		if h.Typeflag == tar.TypeSymlink || h.Typeflag == tar.TypeLink {
-			if h.Typeflag == tar.TypeLink {
-				cleanLink := strings.TrimPrefix(h.Linkname, "./")
-				if j := strings.Index(cleanLink, "/"); j >= 0 {
-					h.Linkname = "k6-lab/jre/" + cleanLink[j+1:]
-				}
+		relPath, skip, serr := sanitizeJreRelPath(h.Name)
+		if serr != nil {
+			return serr
+		}
+		if skip {
+			continue
+		}
+		if h.Typeflag == tar.TypeDir {
+			h.Name = "k6-lab/jre/" + relPath + "/"
+		} else {
+			h.Name = "k6-lab/jre/" + relPath
+		}
+		switch h.Typeflag {
+		case tar.TypeLink:
+			linkRel, skipLink, lerr := sanitizeJreRelPath(h.Linkname)
+			if lerr != nil || skipLink {
+				return fmt.Errorf("недопустимая жёсткая ссылка в архиве JRE: %s", h.Linkname)
+			}
+			h.Linkname = "k6-lab/jre/" + linkRel
+		case tar.TypeSymlink:
+			rawLink := strings.ReplaceAll(h.Linkname, "\\", "/")
+			if strings.HasPrefix(rawLink, "/") {
+				return fmt.Errorf("абсолютная символьная ссылка в архиве JRE: %s", h.Linkname)
+			}
+			resolved := path.Clean(path.Join(path.Dir(relPath), rawLink))
+			if resolved == ".." || strings.HasPrefix(resolved, "../") || strings.HasPrefix(resolved, "/") {
+				return fmt.Errorf("символьная ссылка выходит за пределы JRE: %s -> %s", h.Name, h.Linkname)
 			}
 		}
-		if h.Name == "k6-lab/jre/" {
-			continue
-		}
+		h.Uid = 0
+		h.Gid = 0
+		h.Uname = ""
+		h.Gname = ""
+		h.Format = tar.FormatUnknown
+		h.PAXRecords = nil
+		h.Xattrs = nil
 		if err := tw.WriteHeader(h); err != nil {
 			return err
 		}

@@ -20,10 +20,11 @@ import { PromqlEditor } from '@/components/ui/PromqlEditor';
 import { promSourceName, usePromSources } from '@/components/ui/PromSourceSelect';
 import { BatchScheduleModal } from '@/components/schedule/BatchScheduleModal';
 import { ScheduleTimeline } from '@/components/schedule/ScheduleTimeline';
+import { HostKeyConfirmModal } from '@/components/shared/HostKeyConfirmModal';
 import { useConfirm } from '@/components/ui/ConfirmContext';
 import { useAuth } from '@/context/AuthContext';
 import { fmtDateTime, fmtShortDate, groupProfilesByFolder } from '@/lib/utils';
-import type { ScriptScheduleDto, ScriptScheduleProfileDto } from '@/types/domain';
+import type { HostKeyPromptState, ScriptScheduleDto, ScriptScheduleProfileDto } from '@/types/domain';
 import {
   AlertTriangle,
   ArrowDown,
@@ -106,14 +107,18 @@ export function SchedulePage() {
   const [impProfOpen, setImpProfOpen] = useState(false);
   const [impProfJson, setImpProfJson] = useState('');
   const [impProfSeq, setImpProfSeq] = useState(false);
+  const [impProfRepeat, setImpProfRepeat] = useState('');
   const [impProfGap, setImpProfGap] = useState(5);
 
   // Guard modal
   const [guardModal, setGuardModal] = useState<any | null>(null);
+  const guardModalRef = useRef<any | null>(null);
+  guardModalRef.current = guardModal;
   const { sources: promSources } = usePromSources();
   const [promTestRes, setPromTestRes] = useState<any | null>(null);
   const [sshTestRes, setSshTestRes] = useState<any | null>(null);
   const [testingGuard, setTestingGuard] = useState(false);
+  const [hostKeyPrompt, setHostKeyPrompt] = useState<HostKeyPromptState | null>(null);
 
   const { data, isLoading } = useQuery({
     queryKey: ['schedule'],
@@ -265,6 +270,76 @@ export function SchedulePage() {
     return tl;
   }, [data?.timeline]);
 
+  const runGuardPromqlTest = useCallback(async () => {
+    const gm = guardModalRef.current;
+    if (!gm || !gm.promql?.trim()) return;
+    setPromTestRes(null);
+    setTestingGuard(true);
+    try {
+      const thrVal = Number.isFinite(Number(gm.threshold)) ? Number(gm.threshold) : 0;
+      const r = await apiFetch('/api/v1/schedule/guards/test-promql', {
+        method: 'POST',
+        body: {
+          promql: gm.promql,
+          cmp: gm.cmp,
+          threshold: thrVal,
+          unit: gm.unit || '',
+          sourceId: gm.promSourceId ? Number(gm.promSourceId) : null,
+        },
+      });
+      setPromTestRes(r);
+    } catch (err: any) {
+      if (err?.data && typeof err.data === 'object') {
+        setPromTestRes(err.data);
+      }
+      toast.error(err?.message || 'Ошибка проверки PromQL');
+    } finally {
+      setTestingGuard(false);
+    }
+  }, []);
+
+  const runGuardSshTest = useCallback(async () => {
+    const gm = guardModalRef.current;
+    if (!gm) return;
+    setSshTestRes(null);
+    setTestingGuard(true);
+    try {
+      const r = await apiFetch('/api/v1/schedule/guards/test-ssh', {
+        method: 'POST',
+        body: {
+          sshHost: gm.sshHost,
+          sshPort: Number(gm.sshPort || 22),
+          sshCredentialId: gm.sshCredentialId ? Number(gm.sshCredentialId) : null,
+          useSudo: !!gm.useSudo,
+          script: gm.script,
+          timeoutSec: Number(gm.timeoutSec || 60),
+        },
+      });
+      setSshTestRes(r);
+    } catch (err: any) {
+      const errData = err?.data && typeof err.data === 'object' ? err.data : null;
+      if (errData) {
+        setSshTestRes(errData);
+        const hk = errData.hostKey || errData.hostKeys?.[0];
+        if (hk && hk.host && hk.fingerprint) {
+          setHostKeyPrompt({
+            ...hk,
+            host: String(hk.host),
+            port: Number(hk.port || gm.sshPort || 22),
+            keyType: hk.keyType ?? null,
+            fingerprint: String(hk.fingerprint),
+            mismatch: Boolean(hk.mismatch),
+            expectedFingerprint: hk.expectedFingerprint ?? null,
+          });
+          return;
+        }
+      }
+      toast.error(err?.message || 'Ошибка проверки SSH');
+    } finally {
+      setTestingGuard(false);
+    }
+  }, []);
+
   const handleDropReorder = (targetId: number) => {
     if (!dragScheduleId || dragScheduleId === targetId) {
       setDragScheduleId(null);
@@ -352,17 +427,19 @@ export function SchedulePage() {
             ) : (
               <span className="w-3.5" />
             )}
-            <input
-              type="checkbox"
-              checked={selectedIds.has(it.id)}
-              onChange={(e) => {
-                const next = new Set(selectedIds);
-                if (e.target.checked) next.add(it.id);
-                else next.delete(it.id);
-                setSelectedIds(next);
-              }}
-              className="rounded border-slate-300 accent-indigo-600 cursor-pointer"
-            />
+            {canEdit && (
+              <input
+                type="checkbox"
+                checked={selectedIds.has(it.id)}
+                onChange={(e) => {
+                  const next = new Set(selectedIds);
+                  if (e.target.checked) next.add(it.id);
+                  else next.delete(it.id);
+                  setSelectedIds(next);
+                }}
+                className="rounded border-slate-300 accent-indigo-600 cursor-pointer"
+              />
+            )}
             {qPos != null ? (
               <span className="inline-flex h-5 min-w-[26px] items-center justify-center rounded-full bg-indigo-600 px-1.5 font-mono text-[11px] font-bold text-white shadow-2xs">
                 #{qPos}
@@ -392,28 +469,39 @@ export function SchedulePage() {
                 {fmtCountdown(it.runAt)}
               </span>
               <span className="text-slate-300">·</span>
-              <button
-                type="button"
-                onClick={() =>
-                  actionMut.mutate({
-                    url: `/api/v1/schedule/${it.id}/shift`,
-                    body: { shiftForward: !it.shiftForward },
-                  })
-                }
-                title={
-                  it.shiftForward
-                    ? 'Автосдвиг включён: если генераторы освободятся раньше, тест сдвинется вперёд'
-                    : 'Время закреплено (нажмите, чтобы разрешить автосдвиг вперёд)'
-                }
-                className={`inline-flex items-center gap-1 rounded px-1.5 py-0.5 transition-colors cursor-pointer ${
-                  it.shiftForward
-                    ? 'bg-indigo-50 text-indigo-700 font-medium hover:bg-indigo-100'
-                    : 'bg-slate-100 text-slate-600 hover:bg-slate-200'
-                }`}
-              >
-                {it.shiftForward ? <FastForward className="h-3 w-3" /> : <Pin className="h-3 w-3" />}
-                {it.shiftForward ? 'автосдвиг' : 'закреплён'}
-              </button>
+              {canEdit ? (
+                <button
+                  type="button"
+                  onClick={() =>
+                    actionMut.mutate({
+                      url: `/api/v1/schedule/${it.id}/shift`,
+                      body: { shiftForward: !it.shiftForward },
+                    })
+                  }
+                  title={
+                    it.shiftForward
+                      ? 'Автосдвиг включён: если генераторы освободятся раньше, тест сдвинется вперёд'
+                      : 'Время закреплено (нажмите, чтобы разрешить автосдвиг вперёд)'
+                  }
+                  className={`inline-flex items-center gap-1 rounded px-1.5 py-0.5 transition-colors cursor-pointer ${
+                    it.shiftForward
+                      ? 'bg-indigo-50 text-indigo-700 font-medium hover:bg-indigo-100'
+                      : 'bg-slate-100 text-slate-600 hover:bg-slate-200'
+                  }`}
+                >
+                  {it.shiftForward ? <FastForward className="h-3 w-3" /> : <Pin className="h-3 w-3" />}
+                  {it.shiftForward ? 'автосдвиг' : 'закреплён'}
+                </button>
+              ) : (
+                <span
+                  className={`inline-flex items-center gap-1 rounded px-1.5 py-0.5 ${
+                    it.shiftForward ? 'bg-indigo-50 text-indigo-700 font-medium' : 'bg-slate-100 text-slate-600'
+                  }`}
+                >
+                  {it.shiftForward ? <FastForward className="h-3 w-3" /> : <Pin className="h-3 w-3" />}
+                  {it.shiftForward ? 'автосдвиг' : 'закреплён'}
+                </span>
+              )}
             </div>
           ) : (
             it.finishedAt && (
@@ -1002,19 +1090,21 @@ export function SchedulePage() {
                   <tr>
                     <th className="w-28 px-3.5 py-2.5 text-left font-semibold">
                       <div className="flex items-center gap-1.5 pl-5">
-                        <input
-                          type="checkbox"
-                          checked={visibleItems.length > 0 && visibleItems.every((i: any) => selectedIds.has(i.id))}
-                          onChange={(e) => {
-                            const next = new Set(selectedIds);
-                            visibleItems.forEach((i: any) => {
-                              if (e.target.checked) next.add(i.id);
-                              else next.delete(i.id);
-                            });
-                            setSelectedIds(next);
-                          }}
-                          className="rounded border-slate-300 accent-indigo-600 cursor-pointer"
-                        />
+                        {canEdit && (
+                          <input
+                            type="checkbox"
+                            checked={visibleItems.length > 0 && visibleItems.every((i: any) => selectedIds.has(i.id))}
+                            onChange={(e) => {
+                              const next = new Set(selectedIds);
+                              visibleItems.forEach((i: any) => {
+                                if (e.target.checked) next.add(i.id);
+                                else next.delete(i.id);
+                              });
+                              setSelectedIds(next);
+                            }}
+                            className="rounded border-slate-300 accent-indigo-600 cursor-pointer"
+                          />
+                        )}
                         <span>№</span>
                       </div>
                     </th>
@@ -1385,11 +1475,15 @@ export function SchedulePage() {
               const fd = new FormData();
               fd.append('json', impProfJson);
               fd.append('scheduleSequential', String(impProfSeq));
+              if (impProfSeq && String(impProfRepeat).trim() && Number(impProfRepeat) > 0) {
+                fd.append('repeatCount', String(impProfRepeat).trim());
+              }
               fd.append('gapMinutes', String(impProfGap));
               const res = await apiUpload('/api/v1/schedule/import-profiles', fd);
               toast.success(res.message);
               setImpProfOpen(false);
               setImpProfJson('');
+              setImpProfRepeat('');
               qc.invalidateQueries({ queryKey: ['script-load'] });
               qc.invalidateQueries({ queryKey: ['script'] });
               qc.invalidateQueries({ queryKey: ['scripts'] });
@@ -1414,15 +1508,27 @@ export function SchedulePage() {
             label={<span className="text-xs">Сразу поставить импортированные профили последовательно в расписание</span>}
           />
           {impProfSeq && (
-            <div>
-              <label className="block font-medium text-slate-700 mb-1">Пауза между прогонами (мин)</label>
-              <Input
-                type="number"
-                min={5}
-                value={impProfGap}
-                onChange={(e) => setImpProfGap(Number(e.target.value) || 5)}
-                className="w-32"
-              />
+            <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
+              <div>
+                <label className="block font-medium text-slate-700 mb-1">Сколько раз повторить каждый профиль</label>
+                <Input
+                  type="number"
+                  min={1}
+                  max={50}
+                  value={impProfRepeat}
+                  onChange={(e) => setImpProfRepeat(e.target.value)}
+                  placeholder="По 1 разу каждый"
+                />
+              </div>
+              <div>
+                <label className="block font-medium text-slate-700 mb-1">Пауза между прогонами (мин)</label>
+                <Input
+                  type="number"
+                  min={5}
+                  value={impProfGap}
+                  onChange={(e) => setImpProfGap(Number(e.target.value) || 5)}
+                />
+              </div>
             </div>
           )}
           <div className="flex justify-end gap-2">
@@ -1496,29 +1602,7 @@ export function SchedulePage() {
                 <button
                   type="button"
                   disabled={testingGuard || !guardModal.promql?.trim()}
-                  onClick={async () => {
-                    setTestingGuard(true);
-                    try {
-                      const thrVal = Number.isFinite(Number(guardModal.threshold))
-                        ? Number(guardModal.threshold)
-                        : 0;
-                      const r = await apiFetch('/api/v1/schedule/guards/test-promql', {
-                        method: 'POST',
-                        body: {
-                          promql: guardModal.promql,
-                          cmp: guardModal.cmp,
-                          threshold: thrVal,
-                          unit: guardModal.unit || '',
-                          sourceId: guardModal.promSourceId ? Number(guardModal.promSourceId) : null,
-                        },
-                      });
-                      setPromTestRes(r);
-                    } catch (err: any) {
-                      toast.error(err.message);
-                    } finally {
-                      setTestingGuard(false);
-                    }
-                  }}
+                  onClick={() => void runGuardPromqlTest()}
                   className="text-indigo-600 hover:underline disabled:opacity-40 cursor-pointer"
                 >
                   Проверить с порогом Guard
@@ -1539,8 +1623,18 @@ export function SchedulePage() {
                 placeholder='100 * (1 - node_filesystem_avail_bytes{mountpoint="/"} / node_filesystem_size_bytes{mountpoint="/"})'
               />
               {promTestRes && (
-                <div className="mt-1.5 rounded-lg border border-slate-200 bg-slate-50 p-2 text-[11px]">
-                  {promTestRes.ok ? promTestRes.message : <span className="text-rose-600">{promTestRes.error}</span>}
+                <div
+                  className={`mt-1.5 rounded-lg border p-2 text-[11px] ${
+                    promTestRes.ok
+                      ? 'border-slate-200 bg-slate-50 text-slate-800'
+                      : 'border-rose-200 bg-rose-50 text-rose-700'
+                  }`}
+                >
+                  {promTestRes.ok ? (
+                    promTestRes.message
+                  ) : (
+                    <span>{promTestRes.error || promTestRes.message || 'Ошибка проверки PromQL'}</span>
+                  )}
                 </div>
               )}
             </div>
@@ -1641,27 +1735,7 @@ export function SchedulePage() {
                 <button
                   type="button"
                   disabled={testingGuard}
-                  onClick={async () => {
-                    setTestingGuard(true);
-                    try {
-                      const r = await apiFetch('/api/v1/schedule/guards/test-ssh', {
-                        method: 'POST',
-                        body: {
-                          sshHost: guardModal.sshHost,
-                          sshPort: Number(guardModal.sshPort || 22),
-                          sshCredentialId: guardModal.sshCredentialId ? Number(guardModal.sshCredentialId) : null,
-                          useSudo: !!guardModal.useSudo,
-                          script: guardModal.script,
-                          timeoutSec: Number(guardModal.timeoutSec || 60),
-                        },
-                      });
-                      setSshTestRes(r);
-                    } catch (err: any) {
-                      toast.error(err.message);
-                    } finally {
-                      setTestingGuard(false);
-                    }
-                  }}
+                  onClick={() => void runGuardSshTest()}
                   className="text-indigo-600 hover:underline cursor-pointer"
                 >
                   Тест SSH
@@ -1675,9 +1749,25 @@ export function SchedulePage() {
                 className="font-mono text-xs"
               />
               {sshTestRes && (
-                <pre className="mt-1.5 rounded bg-slate-900 text-slate-100 p-2 text-[11px] max-h-32 overflow-auto">
-                  {sshTestRes.stdout || sshTestRes.stderr || sshTestRes.message || sshTestRes.error}
-                </pre>
+                <div className="mt-1.5 space-y-1.5">
+                  {(sshTestRes.error || sshTestRes.message) && (
+                    <div
+                      className={`rounded-lg border px-2.5 py-1.5 text-[11px] ${
+                        sshTestRes.ok
+                          ? 'border-emerald-200 bg-emerald-50 text-emerald-800'
+                          : 'border-rose-200 bg-rose-50 text-rose-700'
+                      }`}
+                    >
+                      {sshTestRes.ok ? sshTestRes.message : sshTestRes.error || sshTestRes.message}
+                      {sshTestRes.exitCode != null && ` (код выхода: ${sshTestRes.exitCode})`}
+                    </div>
+                  )}
+                  {(sshTestRes.stdout || sshTestRes.stderr) && (
+                    <pre className="rounded bg-slate-900 text-slate-100 p-2 text-[11px] max-h-36 overflow-auto whitespace-pre-wrap">
+                      {[sshTestRes.stdout, sshTestRes.stderr].filter(Boolean).join('\n')}
+                    </pre>
+                  )}
+                </div>
               )}
             </div>
 
@@ -1731,6 +1821,16 @@ export function SchedulePage() {
           </form>
         )}
       </Modal>
+
+      <HostKeyConfirmModal
+        prompt={hostKeyPrompt}
+        onClose={() => setHostKeyPrompt(null)}
+        onUpdatePrompt={(next) => setHostKeyPrompt(next)}
+        onConfirmed={() => {
+          toast.success('SSH-ключ хоста подтверждён — повторяем проверку SSH…');
+          void runGuardSshTest();
+        }}
+      />
 
       {/* Пакетное добавление профилей в планировщик */}
       <BatchScheduleModal

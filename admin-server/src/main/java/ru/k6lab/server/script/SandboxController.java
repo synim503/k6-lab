@@ -1,6 +1,7 @@
 package ru.k6lab.server.script;
 
 import org.springframework.http.ResponseEntity;
+import org.springframework.security.access.AccessDeniedException;
 import org.springframework.security.access.prepost.PreAuthorize;
 import org.springframework.stereotype.Controller;
 import org.springframework.ui.Model;
@@ -50,6 +51,8 @@ public class SandboxController {
     public ResponseEntity<Map<String, Object>> run(@RequestBody SandboxService.RunRequest req) {
         try {
             return ResponseEntity.ok(Map.of("id", sandbox.start(req)));
+        } catch (AccessDeniedException e) {
+            return ResponseEntity.status(403).body(Map.of("error", String.valueOf(e.getMessage())));
         } catch (IllegalArgumentException | IllegalStateException | IOException e) {
             return ResponseEntity.badRequest().body(Map.of("error", String.valueOf(e.getMessage())));
         }
@@ -60,6 +63,8 @@ public class SandboxController {
     public ResponseEntity<?> log(@PathVariable String sid, @RequestParam(defaultValue = "0") int from) {
         try {
             return ResponseEntity.ok(sandbox.read(sid, from));
+        } catch (AccessDeniedException e) {
+            return ResponseEntity.status(403).body(Map.of("error", e.getMessage()));
         } catch (IllegalArgumentException e) {
             return ResponseEntity.status(404).body(Map.of("error", e.getMessage()));
         }
@@ -83,9 +88,13 @@ public class SandboxController {
 
     @PostMapping("/{sid}/stop")
     @ResponseBody
-    public Map<String, Object> stop(@PathVariable String sid) {
-        sandbox.stop(sid);
-        return Map.of("ok", true);
+    public ResponseEntity<Map<String, Object>> stop(@PathVariable String sid) {
+        try {
+            sandbox.stop(sid);
+            return ResponseEntity.ok(Map.of("ok", true));
+        } catch (AccessDeniedException e) {
+            return ResponseEntity.status(403).body(Map.of("ok", false, "error", e.getMessage()));
+        }
     }
 
     /** Лимит на загрузку существующего скрипта в отладчик: файлы целиком уходят в браузер. */

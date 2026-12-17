@@ -1794,6 +1794,16 @@ function RunDetailPageInner() {
   const [comment, setComment] = useState('');
   const [savedReportSnap, setSavedReportSnap] = useState('');
   const [reportSettingsOpen, setReportSettingsOpen] = useState(false);
+  const [draftTitle, setDraftTitle] = useState('');
+  const [draftSections, setDraftSections] = useState<Record<string, boolean>>({
+    summary: true,
+    config: true,
+    env: true,
+    steps: true,
+    charts: true,
+    generators: true,
+  });
+  const [savingReportSettings, setSavingReportSettings] = useState(false);
   const [reportPreviewOpen, setReportPreviewOpen] = useState(false);
   const [dashboardImportOpen, setDashboardImportOpen] = useState(false);
   const [resultsSubTab, setResultsSubTab] = useState<'summary' | 'charts' | 'generators'>('summary');
@@ -1811,7 +1821,13 @@ function RunDetailPageInner() {
   const [logSearch, setLogSearch] = useState('');
   const [logPaused, setLogPaused] = useState(false);
   const [logWrap, setLogWrap] = useState(true);
-  const [clearedAtKey, setClearedAtKey] = useState<{ key: string; occ: number } | null>(null);
+  const [clearedAtKey, setClearedAtKey] = useState<{ key: string; occ: number; afterId: number } | null>(null);
+  const [visibleLogLimit, setVisibleLogLimit] = useState<number>(400);
+  const logsAccRef = useRef<{ scopeKey: string; lastId: number; lines: any[] }>({
+    scopeKey: `${id ?? ''}:`,
+    lastId: 0,
+    lines: [],
+  });
   const logBoxRef = useRef<HTMLPreElement>(null);
 
   // Live VU control & Markdown export state
@@ -1832,8 +1848,18 @@ function RunDetailPageInner() {
   chartTimeRangeRef.current = chartTimeRange;
 
   useEffect(() => {
+    logsAccRef.current = { scopeKey: `${id ?? ''}:${logGenFilter}`, lastId: 0, lines: [] };
     setClearedAtKey(null);
+    setVisibleLogLimit(400);
   }, [id, logGenFilter]);
+
+  useEffect(() => {
+    setVisibleLogLimit(400);
+  }, [logLevel, logSearch]);
+
+  useEffect(() => {
+    setLightboxIdx(null);
+  }, [chartCatFilter, id]);
 
   useEffect(() => {
     metricsAccRef.current = { runId: id || '', lastTs: 0, points: [] };
@@ -1939,9 +1965,23 @@ function RunDetailPageInner() {
     enabled: resultsEnabled,
   });
 
+  const allReportCharts: any[] = useMemo(() => resData?.charts || [], [resData?.charts]);
+  const excludedSet = useMemo(() => new Set(repExcludedCharts), [repExcludedCharts]);
+  const filteredReportCharts = useMemo(
+    () =>
+      chartCatFilter === 'all'
+        ? allReportCharts
+        : allReportCharts.filter((c) => (c.category || 'custom') === chartCatFilter),
+    [allReportCharts, chartCatFilter]
+  );
+  const includedChartsCount = useMemo(
+    () => allReportCharts.filter((c) => !excludedSet.has(c.title)).length,
+    [allReportCharts, excludedSet]
+  );
+
   useEffect(() => {
     if (lightboxIdx == null) return;
-    const list: any[] = resData?.charts || [];
+    const list = filteredReportCharts;
     if (list.length === 0) return;
     const onKey = (e: KeyboardEvent) => {
       if (e.key === 'Escape') setLightboxIdx(null);
@@ -1951,7 +1991,7 @@ function RunDetailPageInner() {
     };
     window.addEventListener('keydown', onKey);
     return () => window.removeEventListener('keydown', onKey);
-  }, [lightboxIdx, resData?.charts]);
+  }, [lightboxIdx, filteredReportCharts]);
 
   const makeReportSnap = (
     conc: string,
@@ -2193,13 +2233,67 @@ function RunDetailPageInner() {
     }
   }, [id, metricsPoints]);
 
-  // Логи запуска: опрашиваем только при открытой вкладке «Логи» (для завершённых — однократная загрузка при открытии)
-  const { data: logsData } = useQuery({
+  // Логи запуска: инкрементальный tail через afterId на открытой вкладке «Логи» (с лимитом удержания в памяти)
+  const { data: logsData } = useQuery<{ lines: any[] }>({
     queryKey: ['run-logs', id, logGenFilter],
-    queryFn: () =>
-      apiFetch(
-        `/api/v1/runs/${id}/logs?limit=800${logGenFilter ? `&generatorId=${encodeURIComponent(logGenFilter)}` : ''}`
-      ),
+    structuralSharing: false,
+    queryFn: async () => {
+      if (!id) return { lines: [] };
+      const scopeKey = `${id}:${logGenFilter}`;
+      if (
+        logsAccRef.current.scopeKey !== scopeKey ||
+        (logsAccRef.current.lastId === 0 && logsAccRef.current.lines.length === 0)
+      ) {
+        const cached = qc.getQueryData<{ lines?: any[] }>(['run-logs', id, logGenFilter]);
+        const cachedLines = Array.isArray(cached?.lines) ? cached.lines : [];
+        let cachedMaxId = 0;
+        for (const item of cachedLines) {
+          const lid = Number(item?.id) || 0;
+          if (lid > cachedMaxId) cachedMaxId = lid;
+        }
+        logsAccRef.current = { scopeKey, lastId: cachedMaxId, lines: cachedLines };
+      }
+      const afterId = logsAccRef.current.lastId;
+      const qs = new URLSearchParams();
+      qs.set('limit', '800');
+      if (logGenFilter) qs.set('generatorId', logGenFilter);
+      if (afterId > 0) qs.set('afterId', String(afterId));
+      const res = await apiFetch<{ lines?: any[] }>(`/api/v1/runs/${id}/logs?${qs.toString()}`);
+      const incoming = Array.isArray(res?.lines) ? res.lines : [];
+      if (incoming.length === 0) {
+        return { lines: logsAccRef.current.lines };
+      }
+      let maxId = afterId;
+      let merged: any[];
+      if (afterId > 0) {
+        const appended: any[] = [];
+        for (const item of incoming) {
+          if (!item) continue;
+          const lid = Number(item.id) || 0;
+          if (lid > maxId) {
+            appended.push(item);
+            maxId = lid;
+          } else if (lid === 0) {
+            appended.push(item);
+          }
+        }
+        if (appended.length === 0) {
+          return { lines: logsAccRef.current.lines };
+        }
+        merged = logsAccRef.current.lines.concat(appended);
+      } else {
+        merged = incoming.slice();
+        for (const item of merged) {
+          const lid = Number(item?.id) || 0;
+          if (lid > maxId) maxId = lid;
+        }
+      }
+      if (merged.length > 5000) {
+        merged = merged.slice(merged.length - 5000);
+      }
+      logsAccRef.current = { scopeKey, lastId: maxId, lines: merged };
+      return { lines: merged };
+    },
     enabled: Boolean(id) && tab === 'logs',
     refetchInterval: detail?.run?.live && !logPaused && tab === 'logs' ? 3000 : false,
     refetchIntervalInBackground: false,
@@ -2370,11 +2464,29 @@ function RunDetailPageInner() {
     onError: (err: any) => toast.error(err.message),
   });
 
+  const readSavedConcAndComm = (): { conc: string; comm: string } => {
+    if (savedReportSnap) {
+      try {
+        const parsed = JSON.parse(savedReportSnap);
+        if (parsed && typeof parsed === 'object') {
+          return {
+            conc: typeof parsed.conc === 'string' ? parsed.conc : conclusion,
+            comm: typeof parsed.comm === 'string' ? parsed.comm : comment,
+          };
+        }
+      } catch {
+        // ignore parse errors
+      }
+    }
+    return { conc: conclusion, comm: comment };
+  };
+
   const saveReportConfigQuick = async (
     nextSecs: Record<string, boolean>,
     nextExcl: string[],
     nextStartOff = repStartOffsetSec,
-    nextEndOff = repEndOffsetSec
+    nextEndOff = repEndOffsetSec,
+    nextCustomTitle = repCustomTitle
   ) => {
     if (!resData?.terminal && !isRunTerminal && nextEndOff < 0) {
       return;
@@ -2384,7 +2496,7 @@ function RunDetailPageInner() {
       await apiFetch(`/api/v1/runs/${id}/report-config`, {
         method: 'POST',
         body: {
-          customTitle: repCustomTitle.trim(),
+          customTitle: nextCustomTitle.trim(),
           sections: nextSecs,
           excludedCharts: nextExcl,
           timeAxis: repTimeAxis,
@@ -2395,11 +2507,12 @@ function RunDetailPageInner() {
           endOffsetSec: safeEndOff,
         },
       });
+      const { conc: savedConc, comm: savedComm } = readSavedConcAndComm();
       setSavedReportSnap(
         makeReportSnap(
-          conclusion,
-          comment,
-          repCustomTitle,
+          savedConc,
+          savedComm,
+          nextCustomTitle,
           nextSecs,
           nextExcl,
           repTimeAxis,
@@ -2482,11 +2595,70 @@ function RunDetailPageInner() {
     commitReportWindowOffsets(nextS, nextE);
   };
 
-  const handleToggleReportSection = (secKey: string) => {
-    const next = { ...repSections, [secKey]: repSections[secKey] === false };
-    setRepSections(next);
-    if (canEdit && resData?.terminal) {
-      saveReportConfigQuick(next, repExcludedCharts);
+  const openReportSettingsModal = () => {
+    setDraftTitle(repCustomTitle);
+    setDraftSections({ ...repSections });
+    setReportSettingsOpen(true);
+  };
+
+  const handleSaveReportSettings = async () => {
+    if (!resData?.terminal && !isRunTerminal && repEndOffsetSec < 0) {
+      toast.error(
+        'Пока тест выполняется, отрицательный сдвиг конца окна является временным предпросмотром и не сохраняется в настройки отчёта'
+      );
+      return;
+    }
+    const nextTitle = draftTitle.trim();
+    const nextSections = {
+      summary: draftSections.summary !== false,
+      config: draftSections.config !== false,
+      env: draftSections.env !== false,
+      steps: draftSections.steps !== false,
+      charts: draftSections.charts !== false,
+      generators: draftSections.generators !== false,
+    };
+    const safeEndOff = !resData?.terminal && !isRunTerminal && repEndOffsetSec < 0 ? 0 : repEndOffsetSec;
+    setSavingReportSettings(true);
+    try {
+      await apiFetch(`/api/v1/runs/${id}/report-config`, {
+        method: 'POST',
+        body: {
+          customTitle: nextTitle,
+          sections: nextSections,
+          excludedCharts: repExcludedCharts,
+          timeAxis: repTimeAxis,
+          warmup: repWarmup,
+          sortBy: repSortBy,
+          sortDir: repSortDir,
+          startOffsetSec: repStartOffsetSec,
+          endOffsetSec: safeEndOff,
+        },
+      });
+      setRepCustomTitle(nextTitle);
+      setRepSections(nextSections);
+      const { conc: savedConc, comm: savedComm } = readSavedConcAndComm();
+      setSavedReportSnap(
+        makeReportSnap(
+          savedConc,
+          savedComm,
+          nextTitle,
+          nextSections,
+          repExcludedCharts,
+          repTimeAxis,
+          repWarmup,
+          repSortBy,
+          repSortDir,
+          repStartOffsetSec,
+          safeEndOff
+        )
+      );
+      qc.invalidateQueries({ queryKey: ['run', id] });
+      toast.success('Настройки экспорта отчёта сохранены');
+      setReportSettingsOpen(false);
+    } catch (err: any) {
+      toast.error(err?.message || 'Не удалось сохранить настройки экспорта отчёта');
+    } finally {
+      setSavingReportSettings(false);
     }
   };
 
@@ -2518,10 +2690,38 @@ function RunDetailPageInner() {
       return;
     }
     try {
-      const res = await fetch(url, { credentials: 'same-origin' });
+      const res = await fetch(url, {
+        credentials: 'same-origin',
+        headers: { 'X-Requested-With': 'XMLHttpRequest' },
+      });
+      const ct = (res.headers.get('content-type') || '').toLowerCase();
+      const cleanPath = url.split('?')[0].toLowerCase();
+      const isBinaryDoc = cleanPath.endsWith('.pdf') || cleanPath.endsWith('.docx');
+
+      if (res.status === 401 || (res.redirected && res.url.includes('/login'))) {
+        window.dispatchEvent(new CustomEvent('k6:unauthorized'));
+        toast.error('Сессия истекла, выполните вход повторно');
+        return;
+      }
+
+      if (isBinaryDoc && ct.includes('text/html')) {
+        const text = await res.text().catch(() => '');
+        if (res.ok || /\/login\b|name=["']username["']|name=["']password["']/i.test(text)) {
+          window.dispatchEvent(new CustomEvent('k6:unauthorized'));
+          toast.error('Сессия истекла, выполните вход повторно');
+          return;
+        }
+        const plain = text
+          .replace(/<style[\s\S]*?<\/style>/gi, ' ')
+          .replace(/<[^>]+>/g, ' ')
+          .replace(/\s+/g, ' ')
+          .trim();
+        toast.error(plain ? plain.slice(0, 280) : `Ошибка формирования отчёта (HTTP ${res.status})`);
+        return;
+      }
+
       if (!res.ok) {
         let errMsg = `Ошибка формирования отчёта (HTTP ${res.status})`;
-        const ct = res.headers.get('content-type') || '';
         const text = await res.text();
         if (ct.includes('application/json')) {
           try {
@@ -3174,6 +3374,9 @@ function RunDetailPageInner() {
   const rawLogLines: any[] = logsData?.lines || [];
   const allLogLines = useMemo<any[]>(() => {
     if (!clearedAtKey) return rawLogLines;
+    if (clearedAtKey.afterId > 0) {
+      return rawLogLines.filter((l) => (Number(l?.id) || 0) > clearedAtKey.afterId);
+    }
     let seen = 0;
     let lastMatchingIdx = -1;
     for (let i = 0; i < rawLogLines.length; i++) {
@@ -3188,7 +3391,6 @@ function RunDetailPageInner() {
     if (lastMatchingIdx >= 0) {
       return rawLogLines.slice(lastMatchingIdx + 1);
     }
-    // Если строка-маркер уже вытеснилась из хвоста на 800 строк — значит все 800 строк пришли после очистки
     return rawLogLines;
   }, [rawLogLines, clearedAtKey]);
   const logCounts = useMemo(() => {
@@ -3209,18 +3411,10 @@ function RunDetailPageInner() {
     });
   }, [allLogLines, logLevel, logSearch]);
 
-  const allReportCharts: any[] = useMemo(() => resData?.charts || [], [resData?.charts]);
-  const excludedSet = useMemo(() => new Set(repExcludedCharts), [repExcludedCharts]);
-  const filteredReportCharts = useMemo(
-    () =>
-      chartCatFilter === 'all'
-        ? allReportCharts
-        : allReportCharts.filter((c) => (c.category || 'custom') === chartCatFilter),
-    [allReportCharts, chartCatFilter]
-  );
-  const includedChartsCount = useMemo(
-    () => allReportCharts.filter((c) => !excludedSet.has(c.title)).length,
-    [allReportCharts, excludedSet]
+  const hiddenEarlierLogsCount = Math.max(0, filteredLogs.length - visibleLogLimit);
+  const visibleLogs = useMemo(
+    () => (hiddenEarlierLogsCount > 0 ? filteredLogs.slice(hiddenEarlierLogsCount) : filteredLogs),
+    [filteredLogs, hiddenEarlierLogsCount]
   );
 
   if (isLoading || !detail) return <Spinner label="Загрузка запуска…" />;
@@ -4582,7 +4776,7 @@ function RunDetailPageInner() {
                           </div>
 
                           {canEdit && (
-                            <Button variant="outline" size="sm" onClick={() => setReportSettingsOpen(true)}>
+                            <Button variant="outline" size="sm" onClick={openReportSettingsModal}>
                               <SlidersHorizontal className="h-3.5 w-3.5" />
                               Настройки
                               {isCustomReportSetup && (
@@ -5845,7 +6039,6 @@ function RunDetailPageInner() {
                           ) : (
                             <div className="grid grid-cols-1 xl:grid-cols-2 gap-4">
                               {filteredReportCharts.map((ch: any, idx: number) => {
-                                const globalIdx = allReportCharts.indexOf(ch);
                                 const isIncluded = !excludedSet.has(ch.title);
                                 const catMeta =
                                   ch.category === 'k6'
@@ -5902,7 +6095,7 @@ function RunDetailPageInner() {
                                         </button>
                                         <button
                                           type="button"
-                                          onClick={() => setLightboxIdx(globalIdx >= 0 ? globalIdx : 0)}
+                                          onClick={() => setLightboxIdx(idx)}
                                           title="Развернуть"
                                           className="inline-flex items-center justify-center h-6 w-6 rounded-md border border-slate-200 bg-slate-50 text-slate-600 hover:text-indigo-600 cursor-pointer"
                                         >
@@ -5914,7 +6107,7 @@ function RunDetailPageInner() {
                                       <img
                                         src={ch.dataUri}
                                         alt={ch.title}
-                                        onClick={() => setLightboxIdx(globalIdx >= 0 ? globalIdx : 0)}
+                                        onClick={() => setLightboxIdx(idx)}
                                         className="w-full h-auto rounded-lg cursor-zoom-in hover:ring-2 hover:ring-indigo-300 transition-shadow"
                                       />
                                     </CardBody>
@@ -6081,12 +6274,15 @@ function RunDetailPageInner() {
                     setClearedAtKey(null);
                     return;
                   }
-                  const lastSig = logLineSignature(list[list.length - 1]);
+                  const lastItem = list[list.length - 1];
+                  const lastId = Number(lastItem?.id) || 0;
+                  const lastSig = logLineSignature(lastItem);
                   let occ = 0;
                   for (const item of list) {
                     if (logLineSignature(item) === lastSig) occ++;
                   }
-                  setClearedAtKey({ key: lastSig, occ });
+                  setClearedAtKey({ key: lastSig, occ, afterId: lastId });
+                  setVisibleLogLimit(400);
                 }}
                 title="Очистить буфер на экране (новые строки продолжат поступать)"
               >
@@ -6110,25 +6306,56 @@ function RunDetailPageInner() {
             {filteredLogs.length === 0 ? (
               <span className="text-slate-500">Логи пусты</span>
             ) : (
-              filteredLogs.map((l: any, idx: number) => {
-                const lv = normalizeLogLevel(l);
-                return (
-                  <div
-                    key={idx}
-                    className={
-                      lv === 'ERROR'
-                        ? 'text-rose-400'
-                        : lv === 'WARN'
-                          ? 'text-amber-300'
-                          : lv === 'DEBUG'
-                            ? 'text-slate-400'
-                            : 'text-slate-200'
-                    }
-                  >
-                    {l.line}
+              <>
+                {hiddenEarlierLogsCount > 0 && (
+                  <div className="mb-2 flex flex-wrap items-center justify-between gap-2 rounded-lg border border-slate-800 bg-slate-900/90 px-3 py-1.5 text-[11px] text-slate-300 font-sans whitespace-normal">
+                    <span>
+                      Скрыто более ранних строк: <b className="text-white">{hiddenEarlierLogsCount}</b> (показаны
+                      последние {visibleLogs.length} из {filteredLogs.length})
+                    </span>
+                    <button
+                      type="button"
+                      onClick={() => {
+                        const el = logBoxRef.current;
+                        const prevHeight = el?.scrollHeight ?? 0;
+                        const prevTop = el?.scrollTop ?? 0;
+                        if (detail?.run?.live && !logPaused) {
+                          setLogPaused(true);
+                        }
+                        setVisibleLogLimit((prev) => prev + 400);
+                        requestAnimationFrame(() => {
+                          if (el) {
+                            el.scrollTop = prevTop + Math.max(0, el.scrollHeight - prevHeight);
+                          }
+                        });
+                      }}
+                      className="rounded-md border border-slate-700 bg-slate-800 px-2.5 py-1 text-[11px] font-medium text-indigo-300 hover:bg-slate-700 hover:text-indigo-200 cursor-pointer"
+                    >
+                      Показать более ранние строки (+{Math.min(400, hiddenEarlierLogsCount)})
+                    </button>
                   </div>
-                );
-              })
+                )}
+                {visibleLogs.map((l: any, idx: number) => {
+                  const lv = normalizeLogLevel(l);
+                  return (
+                    <div
+                      key={l.id != null ? `id-${l.id}` : `idx-${hiddenEarlierLogsCount + idx}`}
+                      style={{ contentVisibility: 'auto' }}
+                      className={
+                        lv === 'ERROR'
+                          ? 'text-rose-400'
+                          : lv === 'WARN'
+                            ? 'text-amber-300'
+                            : lv === 'DEBUG'
+                              ? 'text-slate-400'
+                              : 'text-slate-200'
+                      }
+                    >
+                      {l.line}
+                    </div>
+                  );
+                })}
+              </>
             )}
           </pre>
         </Card>
@@ -6310,7 +6537,7 @@ function RunDetailPageInner() {
       )}
 
       {/* Полноэкранный просмотр графика отчёта (Lightbox) */}
-      {lightboxIdx != null && allReportCharts[lightboxIdx] && (
+      {lightboxIdx != null && filteredReportCharts[lightboxIdx] && (
         <div
           className="fixed inset-0 z-50 bg-slate-950/90 backdrop-blur-xs flex flex-col items-center justify-center p-4"
           onClick={(e) => {
@@ -6320,19 +6547,19 @@ function RunDetailPageInner() {
           <div className="w-full max-w-[96vw] flex items-center justify-between gap-3 text-white mb-3">
             <div className="flex items-center gap-2 min-w-0">
               <span className="text-xs font-mono text-slate-400">
-                {lightboxIdx + 1} / {allReportCharts.length}
+                {lightboxIdx + 1} / {filteredReportCharts.length}
               </span>
-              <span className="font-semibold text-sm truncate">{allReportCharts[lightboxIdx].title}</span>
+              <span className="font-semibold text-sm truncate">{filteredReportCharts[lightboxIdx].title}</span>
             </div>
             <div className="flex items-center gap-2 shrink-0">
-              {allReportCharts.length > 1 && (
+              {filteredReportCharts.length > 1 && (
                 <>
                   <Button
                     variant="outline"
                     size="xs"
                     className="bg-slate-900/80 border-slate-700 text-slate-200 hover:bg-slate-800"
                     onClick={() =>
-                      setLightboxIdx((lightboxIdx - 1 + allReportCharts.length) % allReportCharts.length)
+                      setLightboxIdx((lightboxIdx - 1 + filteredReportCharts.length) % filteredReportCharts.length)
                     }
                   >
                     <ChevronLeft className="h-3.5 w-3.5" />
@@ -6342,7 +6569,7 @@ function RunDetailPageInner() {
                     variant="outline"
                     size="xs"
                     className="bg-slate-900/80 border-slate-700 text-slate-200 hover:bg-slate-800"
-                    onClick={() => setLightboxIdx((lightboxIdx + 1) % allReportCharts.length)}
+                    onClick={() => setLightboxIdx((lightboxIdx + 1) % filteredReportCharts.length)}
                   >
                     След.
                     <ChevronRight className="h-3.5 w-3.5" />
@@ -6354,7 +6581,10 @@ function RunDetailPageInner() {
                 size="xs"
                 className="bg-slate-900/80 border-slate-700 text-slate-200 hover:bg-slate-800"
                 onClick={() =>
-                  downloadDataUriPng(allReportCharts[lightboxIdx].dataUri, allReportCharts[lightboxIdx].title)
+                  downloadDataUriPng(
+                    filteredReportCharts[lightboxIdx].dataUri,
+                    filteredReportCharts[lightboxIdx].title
+                  )
                 }
               >
                 <Download className="h-3.5 w-3.5" />
@@ -6371,8 +6601,8 @@ function RunDetailPageInner() {
             </div>
           </div>
           <img
-            src={allReportCharts[lightboxIdx].dataUri}
-            alt={allReportCharts[lightboxIdx].title}
+            src={filteredReportCharts[lightboxIdx].dataUri}
+            alt={filteredReportCharts[lightboxIdx].title}
             onClick={() => setLightboxIdx(null)}
             className="max-w-[96vw] max-h-[86vh] rounded-xl shadow-2xl cursor-zoom-out"
           />
@@ -6396,17 +6626,14 @@ function RunDetailPageInner() {
             </Button>
             <Button
               size="sm"
-              loading={saveConclusionMut.isPending}
-              disabled={!resData?.terminal && repEndOffsetSec < 0}
+              loading={savingReportSettings}
+              disabled={!resData?.terminal && !isRunTerminal && repEndOffsetSec < 0}
               title={
-                !resData?.terminal && repEndOffsetSec < 0
+                !resData?.terminal && !isRunTerminal && repEndOffsetSec < 0
                   ? 'Временное окно предпросмотра с отрицательным сдвигом конца нельзя сохранить до завершения теста'
                   : undefined
               }
-              onClick={async () => {
-                await saveConclusionMut.mutateAsync(false);
-                setReportSettingsOpen(false);
-              }}
+              onClick={() => void handleSaveReportSettings()}
             >
               <Check className="h-3.5 w-3.5" />
               Сохранить настройки
@@ -6421,13 +6648,13 @@ function RunDetailPageInner() {
             </label>
             <div className="flex items-center gap-2">
               <Input
-                value={repCustomTitle}
-                onChange={(e) => setRepCustomTitle(e.target.value)}
+                value={draftTitle}
+                onChange={(e) => setDraftTitle(e.target.value)}
                 placeholder={resData?.defaultTitle || run.scriptName}
                 className="h-8 text-xs"
               />
-              {repCustomTitle.trim() && (
-                <Button variant="ghost" size="xs" onClick={() => setRepCustomTitle('')}>
+              {draftTitle.trim() && (
+                <Button variant="ghost" size="xs" onClick={() => setDraftTitle('')}>
                   <RotateCcw className="h-3.5 w-3.5" />
                   Сбросить
                 </Button>
@@ -6477,7 +6704,7 @@ function RunDetailPageInner() {
                   ['generators', 'Генераторы нагрузки'],
                 ] as const
               ).map(([sKey, sLabel]) => {
-                const active = repSections[sKey] !== false;
+                const active = draftSections[sKey] !== false;
                 return (
                   <label
                     key={sKey}
@@ -6490,7 +6717,12 @@ function RunDetailPageInner() {
                     <input
                       type="checkbox"
                       checked={active}
-                      onChange={() => handleToggleReportSection(sKey)}
+                      onChange={() =>
+                        setDraftSections((prev) => ({
+                          ...prev,
+                          [sKey]: prev[sKey] === false,
+                        }))
+                      }
                     />
                     <span>{sLabel}</span>
                   </label>

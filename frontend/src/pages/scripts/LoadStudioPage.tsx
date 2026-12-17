@@ -41,6 +41,7 @@ import { useAuth } from '@/context/AuthContext';
 import { confirmDiscardIfDirty, useUnsavedChangesGuard } from '@/hooks/useUnsavedChangesGuard';
 import { MonacoEditor } from '@/components/ui/MonacoEditor';
 import { PromqlEditor } from '@/components/ui/PromqlEditor';
+import { normalizeSourceId } from '@/components/ui/PromSourceSelect';
 import { BatchScheduleModal, type BatchInitialSelection } from '@/components/schedule/BatchScheduleModal';
 import {
   BasePushModal,
@@ -698,6 +699,7 @@ interface LoadOperationCardProps {
   op: any;
   idx: number;
   stageKey: string;
+  canEdit: boolean;
   collapsed: boolean;
   advOpen: boolean;
   warmupOn: boolean;
@@ -706,8 +708,8 @@ interface LoadOperationCardProps {
   hasCopiedScenario: boolean;
   canPushSlaToProfiles: boolean;
   canRemove: boolean;
-  onToggleCollapse: (idx: number) => void;
-  onToggleAdv: (idx: number) => void;
+  onToggleCollapse: (uid: string) => void;
+  onToggleAdv: (uid: string) => void;
   onUpdateOp: (idx: number, patch: any) => void;
   onUpdateScenario: (idx: number, patch: any) => void;
   onUpdateScenarioKvRows: (idx: number, kvField: 'env' | 'tags', nextRows: { k: string; v: string }[]) => void;
@@ -723,6 +725,7 @@ const LoadOperationCard = React.memo(function LoadOperationCard({
   op,
   idx,
   stageKey,
+  canEdit,
   collapsed,
   advOpen,
   warmupDur,
@@ -742,6 +745,7 @@ const LoadOperationCard = React.memo(function LoadOperationCard({
   onRemoveOp,
   onOpenPushSla,
 }: LoadOperationCardProps) {
+  const opUid = String(op._uid || idx);
   const ex = op.executor || 'ramping-arrival-rate';
   const sc = op.scenario || {};
   const isRamping = isRampingExecutor(ex);
@@ -767,12 +771,12 @@ const LoadOperationCard = React.memo(function LoadOperationCard({
       <div className="flex flex-wrap items-center gap-2 bg-slate-50/80 px-3.5 py-2.5 border-b border-slate-100">
         <button
           type="button"
-          onClick={() => onToggleCollapse(idx)}
+          onClick={() => onToggleCollapse(opUid)}
           className="rounded p-1 text-slate-500 hover:bg-slate-200/60 cursor-pointer"
         >
           {collapsed ? <ChevronRight className="h-4 w-4" /> : <ChevronDown className="h-4 w-4" />}
         </button>
-        <Switch checked={!!op.enabled} onChange={(v) => onUpdateOp(idx, { enabled: v })} />
+        <Switch checked={!!op.enabled} disabled={!canEdit} onChange={(v) => onUpdateOp(idx, { enabled: v })} />
         <span
           className="h-2.5 w-2.5 rounded-full shrink-0"
           style={{ backgroundColor: COLORS[idx % COLORS.length] }}
@@ -782,6 +786,7 @@ const LoadOperationCard = React.memo(function LoadOperationCard({
         </code>
         <Input
           value={op.name || ''}
+          disabled={!canEdit}
           onChange={(e) => onUpdateOp(idx, { name: e.target.value })}
           placeholder="Название сценария"
           className="h-8 w-44 text-xs font-medium bg-white"
@@ -789,6 +794,7 @@ const LoadOperationCard = React.memo(function LoadOperationCard({
         {!collapsed ? (
           <Select
             value={ex}
+            disabled={!canEdit}
             onChange={(e) => onSwitchExecutor(idx, e.target.value)}
             className="h-8 text-xs w-72 bg-white"
           >
@@ -801,7 +807,7 @@ const LoadOperationCard = React.memo(function LoadOperationCard({
         ) : (
           summary && (
             <div
-              onClick={() => onToggleCollapse(idx)}
+              onClick={() => onToggleCollapse(opUid)}
               className="flex flex-wrap items-center gap-1.5 text-[11px] cursor-pointer"
             >
               <Badge variant="neutral">{summary.shortExec}</Badge>
@@ -821,44 +827,47 @@ const LoadOperationCard = React.memo(function LoadOperationCard({
           )
         )}
 
-        <div className="ml-auto flex items-center gap-1">
-          <Button
-            variant="ghost"
-            size="xs"
-            title="Скопировать настройки сценария в буфер"
-            onClick={() => onCopyScenario(idx)}
-          >
-            <ClipboardCopy className="h-3.5 w-3.5" />
-          </Button>
-          {hasCopiedScenario && (
+        {canEdit && (
+          <div className="ml-auto flex items-center gap-1">
             <Button
               variant="ghost"
               size="xs"
-              title="Вставить скопированный сценарий"
-              onClick={() => onPasteScenario(idx)}
+              title="Скопировать настройки сценария в буфер"
+              onClick={() => onCopyScenario(idx)}
             >
-              <ClipboardPaste className="h-3.5 w-3.5 text-indigo-600" />
+              <ClipboardCopy className="h-3.5 w-3.5" />
             </Button>
-          )}
-          <Button
-            variant="ghost"
-            size="xs"
-            title="Добавить ещё один сценарий для этой функции"
-            onClick={() => onDuplicateOp(idx)}
-          >
-            <Copy className="h-3.5 w-3.5" />
-            Дублировать
-          </Button>
-          {canRemove && (
-            <Button variant="ghost" size="icon" onClick={() => onRemoveOp(idx)}>
-              <Trash2 className="h-3.5 w-3.5 text-rose-500" />
+            {hasCopiedScenario && (
+              <Button
+                variant="ghost"
+                size="xs"
+                title="Вставить скопированный сценарий"
+                onClick={() => onPasteScenario(idx)}
+              >
+                <ClipboardPaste className="h-3.5 w-3.5 text-indigo-600" />
+              </Button>
+            )}
+            <Button
+              variant="ghost"
+              size="xs"
+              title="Добавить ещё один сценарий для этой функции"
+              onClick={() => onDuplicateOp(idx)}
+            >
+              <Copy className="h-3.5 w-3.5" />
+              Дублировать
             </Button>
-          )}
-        </div>
+            {canRemove && (
+              <Button variant="ghost" size="icon" onClick={() => onRemoveOp(idx)}>
+                <Trash2 className="h-3.5 w-3.5 text-rose-500" />
+              </Button>
+            )}
+          </div>
+        )}
       </div>
 
       {!collapsed && (
         <CardBody className="space-y-3 text-xs">
+          <fieldset disabled={!canEdit} className="contents">
           <div className="grid grid-cols-2 sm:grid-cols-3 lg:grid-cols-6 gap-2.5">
             {ex === 'constant-arrival-rate' && (
               <>
@@ -1031,11 +1040,14 @@ const LoadOperationCard = React.memo(function LoadOperationCard({
             />
           )}
 
+          </fieldset>
+
           <div className="flex flex-wrap items-center gap-3 pt-2 border-t border-slate-100">
             <span className="text-slate-500 font-medium">SLA операции:</span>
             <div className="flex items-center gap-1.5">
               <Select
                 value={String(op.slaPercentile || 95)}
+                disabled={!canEdit}
                 onChange={(e) => onUpdateOp(idx, { slaPercentile: Number(e.target.value) })}
                 className="h-7 w-20 text-xs"
               >
@@ -1047,6 +1059,7 @@ const LoadOperationCard = React.memo(function LoadOperationCard({
               <FormulaInput
                 value={op.slaThresholdMs ?? 1000}
                 min={1}
+                disabled={!canEdit}
                 onChange={(v) => onUpdateOp(idx, { slaThresholdMs: v })}
                 className="w-24"
               />
@@ -1057,6 +1070,7 @@ const LoadOperationCard = React.memo(function LoadOperationCard({
               <FormulaInput
                 value={op.maxErrorPct ?? 1}
                 min={0}
+                disabled={!canEdit}
                 onChange={(v) => onUpdateOp(idx, { maxErrorPct: v })}
                 className="w-20"
               />
@@ -1064,6 +1078,7 @@ const LoadOperationCard = React.memo(function LoadOperationCard({
             </div>
             <Select
               value={op.failureSource || 'HTTP'}
+              disabled={!canEdit}
               onChange={(e) => onUpdateOp(idx, { failureSource: e.target.value })}
               className="h-7 w-40 text-xs"
             >
@@ -1084,7 +1099,7 @@ const LoadOperationCard = React.memo(function LoadOperationCard({
 
             <button
               type="button"
-              onClick={() => onToggleAdv(idx)}
+              onClick={() => onToggleAdv(opUid)}
               className="ml-auto inline-flex items-center gap-1 rounded-lg border border-slate-200 bg-slate-50 px-2.5 py-1 text-[11px] font-medium text-slate-600 hover:bg-slate-100 cursor-pointer"
             >
               <Settings2 className="h-3.5 w-3.5 text-slate-500" />
@@ -1094,7 +1109,7 @@ const LoadOperationCard = React.memo(function LoadOperationCard({
           </div>
 
           {advOpen && (
-            <div className="rounded-xl border border-slate-200 bg-slate-50/60 p-3 space-y-3">
+            <fieldset disabled={!canEdit} className="rounded-xl border border-slate-200 bg-slate-50/60 p-3 space-y-3">
               <div className="grid grid-cols-1 sm:grid-cols-3 gap-2.5">
                 <div>
                   <label className="block text-[11px] text-slate-500 mb-0.5">
@@ -1102,6 +1117,7 @@ const LoadOperationCard = React.memo(function LoadOperationCard({
                   </label>
                   <Input
                     value={sc.startTime ?? ''}
+                    disabled={!canEdit}
                     onChange={(e) => onUpdateScenario(idx, { startTime: e.target.value })}
                     placeholder="0s (сразу)"
                     className="h-7 text-xs font-mono bg-white"
@@ -1113,6 +1129,7 @@ const LoadOperationCard = React.memo(function LoadOperationCard({
                   </label>
                   <Input
                     value={sc.gracefulStop ?? ''}
+                    disabled={!canEdit}
                     onChange={(e) => onUpdateScenario(idx, { gracefulStop: e.target.value })}
                     placeholder="30s"
                     className="h-7 text-xs font-mono bg-white"
@@ -1125,6 +1142,7 @@ const LoadOperationCard = React.memo(function LoadOperationCard({
                     </label>
                     <Input
                       value={sc.gracefulRampDown ?? ''}
+                      disabled={!canEdit}
                       onChange={(e) => onUpdateScenario(idx, { gracefulRampDown: e.target.value })}
                       placeholder="30s"
                       className="h-7 text-xs font-mono bg-white"
@@ -1144,20 +1162,23 @@ const LoadOperationCard = React.memo(function LoadOperationCard({
                             ? 'Локальные переменные сценария (env)'
                             : 'Теги метрик сценария (tags)'}
                         </span>
-                        <button
-                          type="button"
-                          onClick={() => {
-                            onUpdateScenarioKvRows(idx, kvField, [...rows, { k: '', v: '' }]);
-                          }}
-                          className="text-[11px] font-medium text-indigo-600 hover:underline cursor-pointer"
-                        >
-                          + Добавить
-                        </button>
+                        {canEdit && (
+                          <button
+                            type="button"
+                            onClick={() => {
+                              onUpdateScenarioKvRows(idx, kvField, [...rows, { k: '', v: '' }]);
+                            }}
+                            className="text-[11px] font-medium text-indigo-600 hover:underline cursor-pointer"
+                          >
+                            + Добавить
+                          </button>
+                        )}
                       </div>
                       {rows.map((row, pIdx) => (
                         <div key={pIdx} className="flex items-center gap-1.5">
                           <Input
                             value={row.k}
+                            disabled={!canEdit}
                             onChange={(e) => {
                               const nextRows = rows.map((r, rIdx) =>
                                 rIdx === pIdx ? { ...r, k: e.target.value } : r
@@ -1169,6 +1190,7 @@ const LoadOperationCard = React.memo(function LoadOperationCard({
                           />
                           <Input
                             value={row.v}
+                            disabled={!canEdit}
                             onChange={(e) => {
                               const nextRows = rows.map((r, rIdx) =>
                                 rIdx === pIdx ? { ...r, v: e.target.value } : r
@@ -1178,23 +1200,25 @@ const LoadOperationCard = React.memo(function LoadOperationCard({
                             placeholder="значение"
                             className="h-7 flex-1 font-mono text-xs bg-white"
                           />
-                          <button
-                            type="button"
-                            onClick={() => {
-                              const nextRows = rows.filter((_, rIdx) => rIdx !== pIdx);
-                              onUpdateScenarioKvRows(idx, kvField, nextRows);
-                            }}
-                            className="text-slate-400 hover:text-rose-600 cursor-pointer"
-                          >
-                            <X className="h-3.5 w-3.5" />
-                          </button>
+                          {canEdit && (
+                            <button
+                              type="button"
+                              onClick={() => {
+                                const nextRows = rows.filter((_, rIdx) => rIdx !== pIdx);
+                                onUpdateScenarioKvRows(idx, kvField, nextRows);
+                              }}
+                              className="text-slate-400 hover:text-rose-600 cursor-pointer"
+                            >
+                              <X className="h-3.5 w-3.5" />
+                            </button>
+                          )}
                         </div>
                       ))}
                     </div>
                   );
                 })}
               </div>
-            </div>
+            </fieldset>
           )}
         </CardBody>
       )}
@@ -1275,8 +1299,8 @@ function LoadStudioPageInner() {
   });
 
   // UI controls
-  const [collapsedOps, setCollapsedOps] = useState<Record<number, boolean>>({});
-  const [advScenarioOpen, setAdvScenarioOpen] = useState<Record<number, boolean>>({});
+  const [collapsedOps, setCollapsedOps] = useState<Record<string, boolean>>({});
+  const [advScenarioOpen, setAdvScenarioOpen] = useState<Record<string, boolean>>({});
   const [opSearch, setOpSearch] = useState('');
   const [onlyEnabled, setOnlyEnabled] = useState(false);
   const [chartStacked, setChartStacked] = useState(true);
@@ -1386,10 +1410,11 @@ function LoadStudioPageInner() {
     setReqInfo(null);
     dirtyRef.current = false;
     setDirty(false);
+    setAdvScenarioOpen({});
     if (nextOps.length > 4) {
-      const col: Record<number, boolean> = {};
-      nextOps.forEach((_: any, idx: number) => {
-        col[idx] = true;
+      const col: Record<string, boolean> = {};
+      nextOps.forEach((o: any) => {
+        col[o._uid] = true;
       });
       setCollapsedOps(col);
     } else {
@@ -1948,12 +1973,12 @@ function LoadStudioPageInner() {
     setDirty(true);
   }, []);
 
-  const toggleCollapseOp = useCallback((idx: number) => {
-    setCollapsedOps((p) => ({ ...p, [idx]: !p[idx] }));
+  const toggleCollapseOp = useCallback((uid: string) => {
+    setCollapsedOps((p) => ({ ...p, [uid]: !p[uid] }));
   }, []);
 
-  const toggleAdvScenarioOp = useCallback((idx: number) => {
-    setAdvScenarioOpen((p) => ({ ...p, [idx]: !p[idx] }));
+  const toggleAdvScenarioOp = useCallback((uid: string) => {
+    setAdvScenarioOpen((p) => ({ ...p, [uid]: !p[uid] }));
   }, []);
 
   const copyOpScenario = useCallback((idx: number) => {
@@ -2023,7 +2048,22 @@ function LoadStudioPageInner() {
   }, []);
 
   const removeOp = useCallback((idx: number) => {
+    const removedUid = opsRef.current[idx]?._uid;
     setOps((prev) => prev.filter((_, i) => i !== idx));
+    if (removedUid) {
+      setCollapsedOps((prev) => {
+        if (!(removedUid in prev)) return prev;
+        const next = { ...prev };
+        delete next[removedUid];
+        return next;
+      });
+      setAdvScenarioOpen((prev) => {
+        if (!(removedUid in prev)) return prev;
+        const next = { ...prev };
+        delete next[removedUid];
+        return next;
+      });
+    }
     setDirty(true);
   }, []);
 
@@ -2153,13 +2193,13 @@ function LoadStudioPageInner() {
       ? `порог из SLA: ≤ ${enabledOpsErrorLimits[0]}%`
       : `пороги из SLA: ${Math.min(...enabledOpsErrorLimits)}–${Math.max(...enabledOpsErrorLimits)}%`;
 
-  const anyExpandedOp = ops.some((o, idx) => o.enabled && !collapsedOps[idx]);
+  const anyExpandedOp = ops.some((o) => o.enabled && !collapsedOps[o._uid]);
 
   const toggleCollapseAllOps = () => {
     if (anyExpandedOp) {
-      const next: Record<number, boolean> = {};
-      ops.forEach((_, idx) => {
-        next[idx] = true;
+      const next: Record<string, boolean> = {};
+      ops.forEach((o) => {
+        next[o._uid] = true;
       });
       setCollapsedOps(next);
     } else {
@@ -2234,10 +2274,12 @@ function LoadStudioPageInner() {
       <ScriptHead
         script={script}
         rightActions={
-          <Button variant="success" size="sm" loading={saving} onClick={handleLaunchClick}>
-            <Play className="h-3.5 w-3.5 fill-current" />
-            {loadedProfileName ? 'Запустить профиль' : 'Запустить'}
-          </Button>
+          canEdit ? (
+            <Button variant="success" size="sm" loading={saving} onClick={handleLaunchClick}>
+              <Play className="h-3.5 w-3.5 fill-current" />
+              {loadedProfileName ? 'Запустить профиль' : 'Запустить'}
+            </Button>
+          ) : undefined
         }
       />
 
@@ -2281,53 +2323,51 @@ function LoadStudioPageInner() {
               <ChevronDown className="h-3.5 w-3.5 text-slate-400" />
             </button>
 
-            <div className="flex flex-wrap items-center gap-1.5">
-              <Input
-                value={profileName}
-                onChange={(e) => {
-                  setProfileName(e.target.value);
-                  setDirty(true);
-                }}
-                placeholder="Название профиля…"
-                className="h-8 text-xs w-48"
-              />
-              <Input
-                list="load-profile-folders-datalist"
-                value={profileFolder}
-                onChange={(e) => {
-                  setProfileFolder(e.target.value);
-                  setDirty(true);
-                }}
-                placeholder="Папка (необяз.)"
-                title="Папка профиля (можно выбрать существующую или ввести новую)"
-                className="h-8 text-xs w-40"
-              />
-              <datalist id="load-profile-folders-datalist">
-                {folderNames.map((fn) => (
-                  <option key={fn} value={fn} />
-                ))}
-              </datalist>
-              {canEdit && (
-                <>
-                  <Button variant="outline" size="sm" loading={saving} onClick={() => void handleSaveProfile(false)}>
-                    <Save className="h-3.5 w-3.5 text-emerald-600" />
-                    Сохранить профиль
+            {canEdit && (
+              <div className="flex flex-wrap items-center gap-1.5">
+                <Input
+                  value={profileName}
+                  onChange={(e) => {
+                    setProfileName(e.target.value);
+                    setDirty(true);
+                  }}
+                  placeholder="Название профиля…"
+                  className="h-8 text-xs w-48"
+                />
+                <Input
+                  list="load-profile-folders-datalist"
+                  value={profileFolder}
+                  onChange={(e) => {
+                    setProfileFolder(e.target.value);
+                    setDirty(true);
+                  }}
+                  placeholder="Папка (необяз.)"
+                  title="Папка профиля (можно выбрать существующую или ввести новую)"
+                  className="h-8 text-xs w-40"
+                />
+                <datalist id="load-profile-folders-datalist">
+                  {folderNames.map((fn) => (
+                    <option key={fn} value={fn} />
+                  ))}
+                </datalist>
+                <Button variant="outline" size="sm" loading={saving} onClick={() => void handleSaveProfile(false)}>
+                  <Save className="h-3.5 w-3.5 text-emerald-600" />
+                  Сохранить профиль
+                </Button>
+                {loadedProfileId != null && (
+                  <Button
+                    variant="outline"
+                    size="sm"
+                    loading={saving}
+                    onClick={() => void handleSaveProfile(true)}
+                    title="Создать новый профиль с текущими настройками, не перезаписывая открытый профиль"
+                  >
+                    <Plus className="h-3.5 w-3.5 text-indigo-600" />
+                    Сохранить как новый
                   </Button>
-                  {loadedProfileId != null && (
-                    <Button
-                      variant="outline"
-                      size="sm"
-                      loading={saving}
-                      onClick={() => void handleSaveProfile(true)}
-                      title="Создать новый профиль с текущими настройками, не перезаписывая открытый профиль"
-                    >
-                      <Plus className="h-3.5 w-3.5 text-indigo-600" />
-                      Сохранить как новый
-                    </Button>
-                  )}
-                </>
-              )}
-            </div>
+                )}
+              </div>
+            )}
           </div>
 
           <div className="flex flex-wrap items-center gap-2">
@@ -2337,13 +2377,15 @@ function LoadStudioPageInner() {
                 value={generatorCount}
                 integer
                 min={1}
+                disabled={!canEdit}
                 onChange={(v) => {
+                  if (!canEdit) return;
                   setGeneratorCount(Math.max(1, Math.min(200, v)));
                   setDirty(true);
                 }}
                 className="w-20"
               />
-              {loadedProfileId == null && profiles.length > 0 && (
+              {canEdit && loadedProfileId == null && profiles.length > 0 && (
                 <button
                   type="button"
                   title="Отправить число генераторов во все или выбранные профили"
@@ -2356,8 +2398,8 @@ function LoadStudioPageInner() {
               )}
             </div>
             <Button variant="outline" size="sm" onClick={() => setImportModalOpen(true)}>
-              <ArrowDownUp className="h-3.5 w-3.5" />
-              Импорт / экспорт
+              {canEdit ? <ArrowDownUp className="h-3.5 w-3.5" /> : <Download className="h-3.5 w-3.5" />}
+              {canEdit ? 'Импорт / экспорт' : 'Экспорт JSON'}
             </Button>
           </div>
         </div>
@@ -2380,7 +2422,7 @@ function LoadStudioPageInner() {
               {nav.label}
             </a>
           ))}
-          {dirty && (
+          {canEdit && dirty && (
             <span className="ml-auto inline-flex items-center gap-1 rounded-full bg-amber-100 px-2.5 py-0.5 text-[11px] font-semibold text-amber-800">
               ● Есть несохранённые правки (Ctrl+S)
             </span>
@@ -2389,7 +2431,7 @@ function LoadStudioPageInner() {
       </Card>
 
       {/* Быстрая адресная отправка разделов базового профиля во все или выбранные профили */}
-      {loadedProfileId == null && profiles.length > 0 && (
+      {canEdit && loadedProfileId == null && profiles.length > 0 && (
         <Card className="p-3 bg-indigo-50/40 dark:bg-indigo-500/10 border-indigo-200/70 dark:border-indigo-500/30">
           <div className="flex flex-wrap items-center justify-between gap-2 text-xs">
             <div className="flex flex-wrap items-center gap-2">
@@ -2524,6 +2566,7 @@ function LoadStudioPageInner() {
             <div className="flex items-center justify-between gap-2">
               <Switch
                 checked={warmupOn}
+                disabled={!canEdit}
                 onChange={toggleGlobalWarmup}
                 label={
                   <span className="inline-flex items-center gap-1 font-semibold text-xs">
@@ -2535,12 +2578,12 @@ function LoadStudioPageInner() {
               <div className="flex items-center gap-1.5">
                 <Input
                   value={warmupDur}
-                  disabled={!warmupOn}
+                  disabled={!warmupOn || !canEdit}
                   onChange={(e) => changeGlobalWarmupDur(e.target.value)}
                   placeholder="2m"
                   className="h-7 w-20 text-xs font-mono"
                 />
-                {loadedProfileId == null && profiles.length > 0 && (
+                {canEdit && loadedProfileId == null && profiles.length > 0 && (
                   <button
                     type="button"
                     title="Отправить настройку общего прогрева во все или выбранные профили"
@@ -2553,31 +2596,33 @@ function LoadStudioPageInner() {
                 )}
               </div>
             </div>
-            <div className="flex items-center gap-1.5">
-              {['30s', '1m', '2m', '5m'].map((p) => (
-                <button
-                  key={p}
-                  type="button"
-                  onClick={() => {
-                    if (!warmupOn) {
-                      setWarmupDur(p);
-                      setWarmupOn(true);
-                      setOps((prev) => prev.map((o) => applyWarmupTransitionToOp(o, true, p)));
-                      setDirty(true);
-                    } else {
-                      changeGlobalWarmupDur(p);
-                    }
-                  }}
-                  className={`rounded-md border px-2 py-0.5 text-[11px] font-mono cursor-pointer ${
-                    warmupOn && warmupDur === p
-                      ? 'border-amber-400 bg-amber-100 text-amber-900 font-semibold'
-                      : 'border-slate-200 bg-slate-50 text-slate-700 hover:bg-amber-50 hover:border-amber-300'
-                  }`}
-                >
-                  {p}
-                </button>
-              ))}
-            </div>
+            {canEdit && (
+              <div className="flex items-center gap-1.5">
+                {['30s', '1m', '2m', '5m'].map((p) => (
+                  <button
+                    key={p}
+                    type="button"
+                    onClick={() => {
+                      if (!warmupOn) {
+                        setWarmupDur(p);
+                        setWarmupOn(true);
+                        setOps((prev) => prev.map((o) => applyWarmupTransitionToOp(o, true, p)));
+                        setDirty(true);
+                      } else {
+                        changeGlobalWarmupDur(p);
+                      }
+                    }}
+                    className={`rounded-md border px-2 py-0.5 text-[11px] font-mono cursor-pointer ${
+                      warmupOn && warmupDur === p
+                        ? 'border-amber-400 bg-amber-100 text-amber-900 font-semibold'
+                        : 'border-slate-200 bg-slate-50 text-slate-700 hover:bg-amber-50 hover:border-amber-300'
+                    }`}
+                  >
+                    {p}
+                  </button>
+                ))}
+              </div>
+            )}
             <p className="text-[11px] text-slate-500 leading-snug">
               Плавно выводит нагрузку с 0 до интенсивности 1-й ступени за указанную длительность. Ошибки и время ответа на прогреве не портят итоги и SLA ступеней.
             </p>
@@ -2590,7 +2635,7 @@ function LoadStudioPageInner() {
         <div className="flex flex-wrap items-center justify-between gap-2">
           <h2 className="text-base font-bold text-slate-900">Операции и сценарии ({ops.length})</h2>
           <div className="flex flex-wrap items-center gap-2">
-            {loadedProfileId == null && profiles.length > 0 && (
+            {canEdit && loadedProfileId == null && profiles.length > 0 && (
               <Button variant="secondary" size="xs" onClick={() => openPushFor('sla')}>
                 <Send className="h-3.5 w-3.5 text-indigo-600 dark:text-indigo-400" />
                 Отправить SLA в профили ({profiles.length})
@@ -2652,16 +2697,17 @@ function LoadStudioPageInner() {
               <LoadOperationCard
                 key={opIdentity}
                 stageKey={opIdentity}
+                canEdit={canEdit}
                 op={op}
                 idx={idx}
-                collapsed={!!collapsedOps[idx]}
-                advOpen={!!advScenarioOpen[idx]}
+                collapsed={!!collapsedOps[op._uid]}
+                advOpen={!!advScenarioOpen[op._uid]}
                 warmupOn={warmupOn}
                 warmupDur={warmupDur}
                 generatorCount={generatorCount}
                 hasCopiedScenario={!!copiedScenario}
-                canPushSlaToProfiles={loadedProfileId == null && profiles.length > 0}
-                canRemove={(execFnCounts[String(op.execFn || '')] || 0) > 1}
+                canPushSlaToProfiles={canEdit && loadedProfileId == null && profiles.length > 0}
+                canRemove={canEdit && (execFnCounts[String(op.execFn || '')] || 0) > 1}
                 onToggleCollapse={toggleCollapseOp}
                 onToggleAdv={toggleAdvScenarioOp}
                 onUpdateOp={updateOp}
@@ -2717,35 +2763,37 @@ function LoadStudioPageInner() {
             </div>
           </div>
 
-          <div className="flex flex-wrap items-center gap-2">
-            {loadedProfileId == null && profiles.length > 0 && (
-              <Button variant="secondary" size="xs" onClick={() => openPushFor('env')}>
-                <Send className="h-3.5 w-3.5 text-indigo-600 dark:text-indigo-400" />
-                Отправить в профили ({profiles.length})
-              </Button>
-            )}
-            <Link to="/secrets" className="text-xs text-indigo-600 hover:underline inline-flex items-center gap-1">
-              <KeyRound className="h-3.5 w-3.5" />
-              Хранилище секретов
-              <ExternalLink className="h-3 w-3" />
-            </Link>
-            {envMode === 'table' && (
-              <Button
-                variant="outline"
-                size="xs"
-                onClick={() => {
-                  setEnvRows((prev) => [...prev, { k: '', v: '' }]);
-                  setDirty(true);
-                }}
-              >
-                <Plus className="h-3.5 w-3.5" />
-                Переменная
-              </Button>
-            )}
-          </div>
+          {canEdit && (
+            <div className="flex flex-wrap items-center gap-2">
+              {loadedProfileId == null && profiles.length > 0 && (
+                <Button variant="secondary" size="xs" onClick={() => openPushFor('env')}>
+                  <Send className="h-3.5 w-3.5 text-indigo-600 dark:text-indigo-400" />
+                  Отправить в профили ({profiles.length})
+                </Button>
+              )}
+              <Link to="/secrets" className="text-xs text-indigo-600 hover:underline inline-flex items-center gap-1">
+                <KeyRound className="h-3.5 w-3.5" />
+                Хранилище секретов
+                <ExternalLink className="h-3 w-3" />
+              </Link>
+              {envMode === 'table' && (
+                <Button
+                  variant="outline"
+                  size="xs"
+                  onClick={() => {
+                    setEnvRows((prev) => [...prev, { k: '', v: '' }]);
+                    setDirty(true);
+                  }}
+                >
+                  <Plus className="h-3.5 w-3.5" />
+                  Переменная
+                </Button>
+              )}
+            </div>
+          )}
         </CardHeader>
         <CardBody className="space-y-2.5">
-          {secretNames.length > 0 && (
+          {canEdit && secretNames.length > 0 && (
             <div className="flex flex-wrap items-center gap-1.5 text-xs">
               <span className="text-slate-500">
                 Секреты (клик подставит в выбранное поле или добавит строку):
@@ -2770,6 +2818,7 @@ function LoadStudioPageInner() {
                 <div key={rIdx} className="flex items-center gap-2">
                   <Input
                     value={row.k}
+                    disabled={!canEdit}
                     onFocus={() => setFocusedEnvRowIdx(rIdx)}
                     onChange={(e) => {
                       setEnvRows((prev) => prev.map((it, i) => (i === rIdx ? { ...it, k: e.target.value } : it)));
@@ -2780,6 +2829,7 @@ function LoadStudioPageInner() {
                   />
                   <Input
                     value={row.v}
+                    disabled={!canEdit}
                     onFocus={() => setFocusedEnvRowIdx(rIdx)}
                     onChange={(e) => {
                       setEnvRows((prev) => prev.map((it, i) => (i === rIdx ? { ...it, v: e.target.value } : it)));
@@ -2788,25 +2838,28 @@ function LoadStudioPageInner() {
                     placeholder="https://... или ${secret:NAME}"
                     className="h-8 flex-1 font-mono text-xs"
                   />
-                  <Button
-                    variant="ghost"
-                    size="icon"
-                    onClick={() => {
-                      setEnvRows((prev) => {
-                        const next = prev.filter((_, i) => i !== rIdx);
-                        return next.length > 0 ? next : [{ k: '', v: '' }];
-                      });
-                      setDirty(true);
-                    }}
-                  >
-                    <X className="h-4 w-4 text-slate-400 hover:text-rose-600" />
-                  </Button>
+                  {canEdit && (
+                    <Button
+                      variant="ghost"
+                      size="icon"
+                      onClick={() => {
+                        setEnvRows((prev) => {
+                          const next = prev.filter((_, i) => i !== rIdx);
+                          return next.length > 0 ? next : [{ k: '', v: '' }];
+                        });
+                        setDirty(true);
+                      }}
+                    >
+                      <X className="h-4 w-4 text-slate-400 hover:text-rose-600" />
+                    </Button>
+                  )}
                 </div>
               ))}
             </div>
           ) : (
             <Textarea
               rows={6}
+              disabled={!canEdit}
               value={envRawText}
               onChange={(e) => {
                 setEnvRawText(e.target.value);
@@ -2834,7 +2887,7 @@ function LoadStudioPageInner() {
             </div>
           </div>
           <div className="flex flex-wrap items-center gap-2">
-            {loadedProfileId == null && profiles.length > 0 && (
+            {canEdit && loadedProfileId == null && profiles.length > 0 && (
               <Button variant="secondary" size="xs" onClick={() => openPushFor('stop')}>
                 <Send className="h-3.5 w-3.5 text-indigo-600 dark:text-indigo-400" />
                 Отправить в профили ({profiles.length})
@@ -2847,6 +2900,7 @@ function LoadStudioPageInner() {
         </CardHeader>
 
         <CardBody className="space-y-5 text-xs">
+          <fieldset disabled={!canEdit} className="contents">
           {/* Общие параметры срабатывания ВСЕГО автостопа (включая +1 контрольную ступень) */}
           <div className="flex flex-wrap items-center justify-between gap-4 rounded-xl border border-indigo-200/80 bg-indigo-50/45 px-4 py-3">
             <div className="space-y-0.5 min-w-[240px] flex-1">
@@ -2996,9 +3050,9 @@ function LoadStudioPageInner() {
               <div className="flex items-center justify-between gap-2 pt-0.5">
                 <span className="text-slate-600 font-medium">Множитель к SLA:</span>
                 <FormulaInput
-                  disabled={!stop.percentileEnabled}
+                  disabled={!stop.percentileEnabled || !canEdit}
                   value={stop.slaMultiplier ?? 1.5}
-                  min={0.1}
+                  min={1}
                   onChange={(v) => {
                     setStop({ ...stop, slaMultiplier: v });
                     setDirty(true);
@@ -3049,6 +3103,7 @@ function LoadStudioPageInner() {
                   Инфраструктурные и прикладные метрики Prometheus
                 </div>
               </div>
+              {canEdit && (
               <div className="flex flex-wrap items-center gap-1.5">
                 {scriptCharts.some((c: any) => Array.isArray(c.queries) && c.queries.some((q: any) => q?.promql?.trim())) && (
                   <Select
@@ -3089,6 +3144,7 @@ function LoadStudioPageInner() {
                           {
                             name: ruleName,
                             promql: expandedPromql,
+                            sourceId: normalizeSourceId(targetQuery.sourceId),
                             cmp: 'LTE',
                             threshold: 80,
                             unit: ch.unit || '%',
@@ -3163,6 +3219,7 @@ function LoadStudioPageInner() {
                   Своё правило PromQL
                 </Button>
               </div>
+              )}
             </div>
 
             {(!stop.customChecks || stop.customChecks.length === 0) ? (
@@ -3310,21 +3367,23 @@ function LoadStudioPageInner() {
                           </label>
                         </div>
 
-                        <Button
-                          variant="ghost"
-                          size="icon"
-                          className="ml-auto shrink-0"
-                          title="Удалить правило"
-                          onClick={() => {
-                            setStop({
-                              ...stop,
-                              customChecks: stop.customChecks.filter((_: any, i: number) => i !== cIdx),
-                            });
-                            setDirty(true);
-                          }}
-                        >
-                          <X className="h-4 w-4 text-rose-500" />
-                        </Button>
+                        {canEdit && (
+                          <Button
+                            variant="ghost"
+                            size="icon"
+                            className="ml-auto shrink-0"
+                            title="Удалить правило"
+                            onClick={() => {
+                              setStop({
+                                ...stop,
+                                customChecks: stop.customChecks.filter((_: any, i: number) => i !== cIdx),
+                              });
+                              setDirty(true);
+                            }}
+                          >
+                            <X className="h-4 w-4 text-rose-500" />
+                          </Button>
+                        )}
                       </div>
 
                       {neitherActive && (
@@ -3335,6 +3394,7 @@ function LoadStudioPageInner() {
 
                       <PromqlEditor
                         rows={2}
+                        disabled={!canEdit}
                         value={cc.promql || ''}
                         onChange={(val) => {
                           const next = [...stop.customChecks];
@@ -3344,17 +3404,21 @@ function LoadStudioPageInner() {
                         }}
                         scriptId={id}
                         sourceId={cc.sourceId ?? null}
-                        onSourceChange={(sid) => {
-                          const next = [...stop.customChecks];
-                          next[cIdx] = { ...next[cIdx], sourceId: sid };
-                          setStop({ ...stop, customChecks: next });
-                          setDirty(true);
-                        }}
+                        onSourceChange={
+                          canEdit
+                            ? (sid) => {
+                                const next = [...stop.customChecks];
+                                next[cIdx] = { ...next[cIdx], sourceId: sid };
+                                setStop({ ...stop, customChecks: next });
+                                setDirty(true);
+                              }
+                            : undefined
+                        }
                         variables={Object.keys(chartVarsMap)}
                         varValues={chartVarsMap}
                         allowMacros={true}
                         showToolbar={true}
-                        showTestButton={true}
+                        showTestButton={canEdit}
                         placeholder="100 - (avg by (instance) (rate(node_cpu_seconds_total{mode='idle'}[{range}])) * 100)"
                       />
                     </div>
@@ -3363,6 +3427,7 @@ function LoadStudioPageInner() {
               </div>
             )}
           </div>
+          </fieldset>
         </CardBody>
       </Card>
 
@@ -3371,7 +3436,7 @@ function LoadStudioPageInner() {
         <Card id="sec-data" className="scroll-mt-4">
           <CardHeader>
             <span className="font-semibold text-sm">Тестовые данные ({dataFiles.length})</span>
-            {loadedProfileId == null && profiles.length > 0 && (
+            {canEdit && loadedProfileId == null && profiles.length > 0 && (
               <Button variant="secondary" size="xs" onClick={() => openPushFor('data')}>
                 <Send className="h-3.5 w-3.5 text-indigo-600 dark:text-indigo-400" />
                 Отправить в профили ({profiles.length})
@@ -3379,6 +3444,7 @@ function LoadStudioPageInner() {
             )}
           </CardHeader>
           <CardBody className="p-0">
+            <fieldset disabled={!canEdit} className="contents">
             <table className="w-full text-xs">
               <thead className="bg-slate-50 text-slate-500 border-b border-slate-100">
                 <tr>
@@ -3435,6 +3501,7 @@ function LoadStudioPageInner() {
                 ))}
               </tbody>
             </table>
+            </fieldset>
           </CardBody>
         </Card>
       )}
@@ -3532,27 +3599,29 @@ function LoadStudioPageInner() {
                 )}
               </div>
 
-              <Button
-                variant="outline"
-                size="xs"
-                loading={reqLoading}
-                onClick={async () => {
-                  setReqLoading(true);
-                  try {
-                    const res = await apiFetch(
-                      `/api/v1/scripts/${id}/load/requirements${loadedProfileId ? `?profile=${loadedProfileId}` : ''}`,
-                      { method: 'POST' }
-                    );
-                    setReqInfo(res);
-                  } catch (err: any) {
-                    toast.error(err.message);
-                  } finally {
-                    setReqLoading(false);
-                  }
-                }}
-              >
-                Рассчитать (k6 inspect --execution-requirements)
-              </Button>
+              {canEdit && (
+                <Button
+                  variant="outline"
+                  size="xs"
+                  loading={reqLoading}
+                  onClick={async () => {
+                    setReqLoading(true);
+                    try {
+                      const res = await apiFetch(
+                        `/api/v1/scripts/${id}/load/requirements${loadedProfileId ? `?profile=${loadedProfileId}` : ''}`,
+                        { method: 'POST' }
+                      );
+                      setReqInfo(res);
+                    } catch (err: any) {
+                      toast.error(err.message);
+                    } finally {
+                      setReqLoading(false);
+                    }
+                  }}
+                >
+                  Рассчитать (k6 inspect --execution-requirements)
+                </Button>
+              )}
             </div>
 
             {reqInfo && (
@@ -3633,17 +3702,19 @@ function LoadStudioPageInner() {
           <div className="lg:col-span-3 space-y-2 border-b lg:border-b-0 lg:border-r border-slate-200 pb-3 lg:pb-0 lg:pr-3">
             <div className="flex items-center justify-between">
               <span className="text-[11px] font-bold uppercase tracking-wider text-slate-500">Папки</span>
-              <button
-                type="button"
-                onClick={() => {
-                  setCreatingFolder(true);
-                  setNewFolderInput('');
-                }}
-                className="inline-flex items-center gap-1 rounded-md px-1.5 py-0.5 text-[11px] font-semibold text-indigo-600 hover:bg-indigo-50 cursor-pointer"
-              >
-                <FolderPlus className="h-3.5 w-3.5" />
-                Создать
-              </button>
+              {canEdit && (
+                <button
+                  type="button"
+                  onClick={() => {
+                    setCreatingFolder(true);
+                    setNewFolderInput('');
+                  }}
+                  className="inline-flex items-center gap-1 rounded-md px-1.5 py-0.5 text-[11px] font-semibold text-indigo-600 hover:bg-indigo-50 cursor-pointer"
+                >
+                  <FolderPlus className="h-3.5 w-3.5" />
+                  Создать
+                </button>
+              )}
             </div>
 
             {creatingFolder && (
@@ -3734,39 +3805,43 @@ function LoadStudioPageInner() {
                       <span className="truncate">{fn}</span>
                     </button>
                     <div className="flex items-center gap-1 shrink-0">
-                      <button
-                        type="button"
-                        title={`Запланировать все профили папки «${fn}»`}
-                        onClick={(ev) => {
-                          ev.stopPropagation();
-                          const sid = Number(id);
-                          const inFolder = sortProfilesSmart<any>(
-                            profiles.filter((p: any) => (p.folder || '').trim() === fn)
-                          );
-                          setBatchInitialItems(
-                            inFolder.map((p: any) => ({ scriptId: sid, profileId: Number(p.id), repeatCount: 1 }))
-                          );
-                          setBatchSchedOpen(true);
-                        }}
-                        className={`opacity-0 group-hover:opacity-100 rounded p-0.5 cursor-pointer ${
-                          isSel ? 'hover:bg-indigo-500 text-white' : 'hover:bg-slate-200 text-indigo-600'
-                        }`}
-                      >
-                        <CalendarPlus className="h-3 w-3" />
-                      </button>
-                      <button
-                        type="button"
-                        title="Переименовать или расформировать папку"
-                        onClick={(ev) => {
-                          ev.stopPropagation();
-                          setRenameFolderModal({ oldFolder: fn, newFolder: fn });
-                        }}
-                        className={`opacity-0 group-hover:opacity-100 rounded p-0.5 cursor-pointer ${
-                          isSel ? 'hover:bg-indigo-500 text-white' : 'hover:bg-slate-200 text-slate-500'
-                        }`}
-                      >
-                        <Pencil className="h-3 w-3" />
-                      </button>
+                      {canEdit && (
+                        <>
+                          <button
+                            type="button"
+                            title={`Запланировать все профили папки «${fn}»`}
+                            onClick={(ev) => {
+                              ev.stopPropagation();
+                              const sid = Number(id);
+                              const inFolder = sortProfilesSmart<any>(
+                                profiles.filter((p: any) => (p.folder || '').trim() === fn)
+                              );
+                              setBatchInitialItems(
+                                inFolder.map((p: any) => ({ scriptId: sid, profileId: Number(p.id), repeatCount: 1 }))
+                              );
+                              setBatchSchedOpen(true);
+                            }}
+                            className={`opacity-0 group-hover:opacity-100 rounded p-0.5 cursor-pointer ${
+                              isSel ? 'hover:bg-indigo-500 text-white' : 'hover:bg-slate-200 text-indigo-600'
+                            }`}
+                          >
+                            <CalendarPlus className="h-3 w-3" />
+                          </button>
+                          <button
+                            type="button"
+                            title="Переименовать или расформировать папку"
+                            onClick={(ev) => {
+                              ev.stopPropagation();
+                              setRenameFolderModal({ oldFolder: fn, newFolder: fn });
+                            }}
+                            className={`opacity-0 group-hover:opacity-100 rounded p-0.5 cursor-pointer ${
+                              isSel ? 'hover:bg-indigo-500 text-white' : 'hover:bg-slate-200 text-slate-500'
+                            }`}
+                          >
+                            <Pencil className="h-3 w-3" />
+                          </button>
+                        </>
+                      )}
                       <span className="text-[11px] opacity-80 min-w-[14px] text-right">{folderCounts[fn] || 0}</span>
                     </div>
                   </div>
@@ -3788,22 +3863,24 @@ function LoadStudioPageInner() {
                     className="pl-9 h-8 text-xs"
                   />
                 </div>
-                <label className="inline-flex items-center gap-1.5 text-xs text-slate-600 cursor-pointer select-none">
-                  <input
-                    type="checkbox"
-                    checked={filteredProfiles.length > 0 && filteredProfiles.every((p: any) => selectedProfIds.has(p.id))}
-                    onChange={(e) => {
-                      const next = new Set(selectedProfIds);
-                      filteredProfiles.forEach((p: any) => {
-                        if (e.target.checked) next.add(p.id);
-                        else next.delete(p.id);
-                      });
-                      setSelectedProfIds(next);
-                    }}
-                  />
-                  Все видимые ({filteredProfiles.length})
-                </label>
-                {selectedProfIds.size === 0 && filteredProfiles.length > 0 && (
+                {canEdit && (
+                  <label className="inline-flex items-center gap-1.5 text-xs text-slate-600 cursor-pointer select-none">
+                    <input
+                      type="checkbox"
+                      checked={filteredProfiles.length > 0 && filteredProfiles.every((p: any) => selectedProfIds.has(p.id))}
+                      onChange={(e) => {
+                        const next = new Set(selectedProfIds);
+                        filteredProfiles.forEach((p: any) => {
+                          if (e.target.checked) next.add(p.id);
+                          else next.delete(p.id);
+                        });
+                        setSelectedProfIds(next);
+                      }}
+                    />
+                    Все видимые ({filteredProfiles.length})
+                  </label>
+                )}
+                {canEdit && selectedProfIds.size === 0 && filteredProfiles.length > 0 && (
                   <Button
                     variant="secondary"
                     size="xs"
@@ -3824,7 +3901,7 @@ function LoadStudioPageInner() {
                   </Button>
                 )}
 
-                {selectedProfIds.size > 0 && (
+                {canEdit && selectedProfIds.size > 0 && (
                   <div className="flex flex-wrap items-center gap-1.5 w-full rounded-xl border border-indigo-200 bg-indigo-50/60 px-3 py-2">
                     <span className="text-xs font-semibold text-indigo-950 mr-1">
                       Выбрано: {selectedProfIds.size}
@@ -3958,31 +4035,33 @@ function LoadStudioPageInner() {
                     >
                       <div className="flex items-start justify-between gap-2">
                         <div className="flex items-center gap-2 min-w-0">
-                          <input
-                            type="checkbox"
-                            checked={isChecked}
-                            onChange={() => {}}
-                            onClick={(ev) => {
-                              ev.stopPropagation();
-                              const next = new Set(selectedProfIds);
-                              const targetChecked = !isChecked;
-                              if (ev.shiftKey && lastClickedProfId != null) {
-                                const i1 = filteredProfiles.findIndex((x: any) => x.id === lastClickedProfId);
-                                const i2 = filteredProfiles.findIndex((x: any) => x.id === p.id);
-                                if (i1 >= 0 && i2 >= 0) {
-                                  for (let k = Math.min(i1, i2); k <= Math.max(i1, i2); k++) {
-                                    if (targetChecked) next.add(filteredProfiles[k].id);
-                                    else next.delete(filteredProfiles[k].id);
+                          {canEdit && (
+                            <input
+                              type="checkbox"
+                              checked={isChecked}
+                              onChange={() => {}}
+                              onClick={(ev) => {
+                                ev.stopPropagation();
+                                const next = new Set(selectedProfIds);
+                                const targetChecked = !isChecked;
+                                if (ev.shiftKey && lastClickedProfId != null) {
+                                  const i1 = filteredProfiles.findIndex((x: any) => x.id === lastClickedProfId);
+                                  const i2 = filteredProfiles.findIndex((x: any) => x.id === p.id);
+                                  if (i1 >= 0 && i2 >= 0) {
+                                    for (let k = Math.min(i1, i2); k <= Math.max(i1, i2); k++) {
+                                      if (targetChecked) next.add(filteredProfiles[k].id);
+                                      else next.delete(filteredProfiles[k].id);
+                                    }
                                   }
+                                } else {
+                                  if (targetChecked) next.add(p.id);
+                                  else next.delete(p.id);
                                 }
-                              } else {
-                                if (targetChecked) next.add(p.id);
-                                else next.delete(p.id);
-                              }
-                              setLastClickedProfId(p.id);
-                              setSelectedProfIds(next);
-                            }}
-                          />
+                                setLastClickedProfId(p.id);
+                                setSelectedProfIds(next);
+                              }}
+                            />
+                          )}
                           <div className="min-w-0">
                             {p.folder && activeFolderFilter === '__all__' && (
                               <div className="flex items-center gap-1 text-[10px] font-medium text-amber-700">
@@ -4036,7 +4115,7 @@ function LoadStudioPageInner() {
                           size="xs"
                           onClick={async () => {
                             if (!isCur) {
-                              const ok = await confirmDiscardIfDirty(dirty, confirm);
+                              const ok = await confirmDiscardIfDirty(canEdit && dirty, confirm);
                               if (!ok) return;
                             }
                             setSearchParams({ profile: String(p.id) });
@@ -4046,59 +4125,63 @@ function LoadStudioPageInner() {
                           <FolderOpen className="h-3.5 w-3.5" />
                           Открыть
                         </Button>
-                        <Link to={`/scripts/${script.id}/run?profile=${p.id}`}>
-                          <Button variant="outline" size="xs" title="Запустить">
-                            <Play className="h-3.5 w-3.5 text-emerald-600 fill-emerald-600" />
-                          </Button>
-                        </Link>
-                        <Link to={`/scripts/${script.id}/run?profile=${p.id}#schedule`}>
-                          <Button variant="outline" size="xs" title="Запланировать">
-                            <CalendarPlus className="h-3.5 w-3.5 text-indigo-600" />
-                          </Button>
-                        </Link>
-                        <Button
-                          variant="ghost"
-                          size="icon"
-                          title="Дублировать"
-                          onClick={async () => {
-                            const res = await apiFetch(`/api/v1/scripts/${id}/load/profile/${p.id}/duplicate`, {
-                              method: 'POST',
-                            });
-                            qc.invalidateQueries({ queryKey: ['script-load', id] });
-                            invalidateScheduleCatalogCaches();
-                            toast.success(`Создана копия «${res.profileName}»`);
-                          }}
-                        >
-                          <Copy className="h-3.5 w-3.5" />
-                        </Button>
-                        <Button
-                          variant="ghost"
-                          size="icon"
-                          title="Переименовать / сменить папку"
-                          onClick={() => setRenameModal({ id: p.id, name: p.name, folder: p.folder || '' })}
-                        >
-                          <Pencil className="h-3.5 w-3.5" />
-                        </Button>
-                        <Button
-                          variant="ghost"
-                          size="icon"
-                          className="ml-auto"
-                          title="Удалить"
-                          onClick={async () => {
-                            const ok = await confirm({
-                              title: 'Удалить профиль?',
-                              message: `Профиль «${p.name}» будет удалён безвозвратно.`,
-                            });
-                            if (!ok) return;
-                            await apiFetch(`/api/v1/scripts/${id}/load/profile/${p.id}/delete`, { method: 'POST' });
-                            if (loadedProfileId === p.id) setSearchParams({});
-                            qc.invalidateQueries({ queryKey: ['script-load', id] });
-                            invalidateScheduleCatalogCaches();
-                            toast.success('Профиль удалён');
-                          }}
-                        >
-                          <Trash2 className="h-3.5 w-3.5 text-rose-500" />
-                        </Button>
+                        {canEdit && (
+                          <>
+                            <Link to={`/scripts/${script.id}/run?profile=${p.id}`}>
+                              <Button variant="outline" size="xs" title="Запустить">
+                                <Play className="h-3.5 w-3.5 text-emerald-600 fill-emerald-600" />
+                              </Button>
+                            </Link>
+                            <Link to={`/scripts/${script.id}/run?profile=${p.id}#schedule`}>
+                              <Button variant="outline" size="xs" title="Запланировать">
+                                <CalendarPlus className="h-3.5 w-3.5 text-indigo-600" />
+                              </Button>
+                            </Link>
+                            <Button
+                              variant="ghost"
+                              size="icon"
+                              title="Дублировать"
+                              onClick={async () => {
+                                const res = await apiFetch(`/api/v1/scripts/${id}/load/profile/${p.id}/duplicate`, {
+                                  method: 'POST',
+                                });
+                                qc.invalidateQueries({ queryKey: ['script-load', id] });
+                                invalidateScheduleCatalogCaches();
+                                toast.success(`Создана копия «${res.profileName}»`);
+                              }}
+                            >
+                              <Copy className="h-3.5 w-3.5" />
+                            </Button>
+                            <Button
+                              variant="ghost"
+                              size="icon"
+                              title="Переименовать / сменить папку"
+                              onClick={() => setRenameModal({ id: p.id, name: p.name, folder: p.folder || '' })}
+                            >
+                              <Pencil className="h-3.5 w-3.5" />
+                            </Button>
+                            <Button
+                              variant="ghost"
+                              size="icon"
+                              className="ml-auto"
+                              title="Удалить"
+                              onClick={async () => {
+                                const ok = await confirm({
+                                  title: 'Удалить профиль?',
+                                  message: `Профиль «${p.name}» будет удалён безвозвратно.`,
+                                });
+                                if (!ok) return;
+                                await apiFetch(`/api/v1/scripts/${id}/load/profile/${p.id}/delete`, { method: 'POST' });
+                                if (loadedProfileId === p.id) setSearchParams({});
+                                qc.invalidateQueries({ queryKey: ['script-load', id] });
+                                invalidateScheduleCatalogCaches();
+                                toast.success('Профиль удалён');
+                              }}
+                            >
+                              <Trash2 className="h-3.5 w-3.5 text-rose-500" />
+                            </Button>
+                          </>
+                        )}
                       </div>
                     </div>
                   );
@@ -4220,13 +4303,14 @@ function LoadStudioPageInner() {
       <Modal
         open={importModalOpen}
         onClose={() => setImportModalOpen(false)}
-        title="Импорт и экспорт профилей (JSON)"
+        title={canEdit ? 'Импорт и экспорт профилей (JSON)' : 'Экспорт профилей (JSON)'}
         maxWidth="max-w-2xl"
       >
         <form
           className="space-y-3 text-xs"
           onSubmit={async (e) => {
             e.preventDefault();
+            if (!canEdit) return;
             setImporting(true);
             try {
               const fd = new FormData();
@@ -4238,8 +4322,8 @@ function LoadStudioPageInner() {
                   const dt = new Date(importRunAt);
                   if (!Number.isNaN(dt.getTime())) fd.append('runAt', dt.toISOString());
                 }
-                if (importCount.trim() && Number(importCount) > 0) {
-                  fd.append('count', String(Math.round(Number(importCount))));
+                if (String(importCount).trim() && Number(importCount) > 0) {
+                  fd.append('repeatCount', String(importCount).trim());
                 }
                 fd.append('gapMinutes', String(Math.max(5, importGap)));
                 fd.append('shift', String(importShift));
@@ -4277,128 +4361,134 @@ function LoadStudioPageInner() {
             </div>
           </div>
 
-          <div
-            onDragOver={(e) => {
-              e.preventDefault();
-              setImportDragOver(true);
-            }}
-            onDragLeave={() => setImportDragOver(false)}
-            onDrop={(e) => {
-              e.preventDefault();
-              setImportDragOver(false);
-              const f = e.dataTransfer.files?.[0];
-              if (f) setImportFile(f);
-            }}
-            className={`rounded-xl border-2 border-dashed p-3 text-center transition-colors ${
-              importDragOver
-                ? 'border-indigo-500 bg-indigo-50/60'
-                : 'border-slate-300 bg-slate-50/40 hover:border-indigo-300'
-            }`}
-          >
-            <label className="cursor-pointer flex flex-col items-center gap-1">
-              <Upload className="h-5 w-5 text-indigo-600" />
-              <span className="font-medium text-slate-700">
-                {importFile
-                  ? `Выбран файл: ${importFile.name} (${Math.round(importFile.size / 1024)} КБ)`
-                  : 'Перетащите JSON-файл профилей сюда или нажмите для выбора'}
-              </span>
-              <input
-                type="file"
-                accept=".json,application/json"
-                onChange={(e) => setImportFile(e.target.files?.[0] || null)}
-                className="hidden"
-              />
-            </label>
-          </div>
-
-          <div>
-            <div className="flex items-center justify-between mb-1">
-              <label className="font-medium text-slate-700">Или вставьте JSON-текст</label>
-              <button
-                type="button"
-                onClick={() => setImportJson(EXAMPLE_IMPORT_JSON)}
-                className="text-indigo-600 hover:underline cursor-pointer"
+          {canEdit && (
+            <>
+              <div
+                onDragOver={(e) => {
+                  e.preventDefault();
+                  setImportDragOver(true);
+                }}
+                onDragLeave={() => setImportDragOver(false)}
+                onDrop={(e) => {
+                  e.preventDefault();
+                  setImportDragOver(false);
+                  const f = e.dataTransfer.files?.[0];
+                  if (f) setImportFile(f);
+                }}
+                className={`rounded-xl border-2 border-dashed p-3 text-center transition-colors ${
+                  importDragOver
+                    ? 'border-indigo-500 bg-indigo-50/60'
+                    : 'border-slate-300 bg-slate-50/40 hover:border-indigo-300'
+                }`}
               >
-                Вставить полный пример
-              </button>
-            </div>
-            <Textarea
-              rows={7}
-              value={importJson}
-              onChange={(e) => setImportJson(e.target.value)}
-              placeholder='{"profiles": [...]}'
-              className="font-mono text-xs"
-            />
-          </div>
-
-          <div className="rounded-xl border border-slate-200 p-3 space-y-2.5 bg-slate-50/60">
-            <Switch
-              checked={importSeq}
-              onChange={setImportSeq}
-              label={
-                <span className="text-xs font-medium">
-                  Сразу поставить импортированные профили последовательно в расписание
-                </span>
-              }
-            />
-            {importSeq && (
-              <div className="grid grid-cols-1 sm:grid-cols-3 gap-2.5 pt-1">
-                <div>
-                  <label className="block text-[11px] text-slate-600 mb-0.5">Старт 1-го прогона</label>
-                  <Input
-                    type="datetime-local"
-                    value={importRunAt}
-                    onChange={(e) => setImportRunAt(e.target.value)}
-                    className="h-7 text-xs bg-white"
+                <label className="cursor-pointer flex flex-col items-center gap-1">
+                  <Upload className="h-5 w-5 text-indigo-600" />
+                  <span className="font-medium text-slate-700">
+                    {importFile
+                      ? `Выбран файл: ${importFile.name} (${Math.round(importFile.size / 1024)} КБ)`
+                      : 'Перетащите JSON-файл профилей сюда или нажмите для выбора'}
+                  </span>
+                  <input
+                    type="file"
+                    accept=".json,application/json"
+                    onChange={(e) => setImportFile(e.target.files?.[0] || null)}
+                    className="hidden"
                   />
-                  <span className="text-[10px] text-slate-400">Пусто — ближайшее окно</span>
-                </div>
-                <div>
-                  <label className="block text-[11px] text-slate-600 mb-0.5">Сколько раз повторить</label>
-                  <Input
-                    type="number"
-                    min={1}
-                    max={50}
-                    value={importCount}
-                    onChange={(e) => setImportCount(e.target.value)}
-                    placeholder="По 1 разу каждый"
-                    className="h-7 text-xs bg-white"
-                  />
-                </div>
-                <div>
-                  <label className="block text-[11px] text-slate-600 mb-0.5">Пауза между прогонами, мин</label>
-                  <Input
-                    type="number"
-                    min={5}
-                    max={120}
-                    value={importGap}
-                    onChange={(e) => setImportGap(Number(e.target.value))}
-                    className="h-7 text-xs bg-white"
-                  />
-                </div>
-                <div className="sm:col-span-3">
-                  <Switch
-                    checked={importShift}
-                    onChange={setImportShift}
-                    label={
-                      <span className="text-xs text-slate-700">
-                        Раздвинуть чужие слоты в расписании при пересечении
-                      </span>
-                    }
-                  />
-                </div>
+                </label>
               </div>
-            )}
-          </div>
+
+              <div>
+                <div className="flex items-center justify-between mb-1">
+                  <label className="font-medium text-slate-700">Или вставьте JSON-текст</label>
+                  <button
+                    type="button"
+                    onClick={() => setImportJson(EXAMPLE_IMPORT_JSON)}
+                    className="text-indigo-600 hover:underline cursor-pointer"
+                  >
+                    Вставить полный пример
+                  </button>
+                </div>
+                <Textarea
+                  rows={7}
+                  value={importJson}
+                  onChange={(e) => setImportJson(e.target.value)}
+                  placeholder='{"profiles": [...]}'
+                  className="font-mono text-xs"
+                />
+              </div>
+
+              <div className="rounded-xl border border-slate-200 p-3 space-y-2.5 bg-slate-50/60">
+                <Switch
+                  checked={importSeq}
+                  onChange={setImportSeq}
+                  label={
+                    <span className="text-xs font-medium">
+                      Сразу поставить импортированные профили последовательно в расписание
+                    </span>
+                  }
+                />
+                {importSeq && (
+                  <div className="grid grid-cols-1 sm:grid-cols-3 gap-2.5 pt-1">
+                    <div>
+                      <label className="block text-[11px] text-slate-600 mb-0.5">Старт 1-го прогона</label>
+                      <Input
+                        type="datetime-local"
+                        value={importRunAt}
+                        onChange={(e) => setImportRunAt(e.target.value)}
+                        className="h-7 text-xs bg-white"
+                      />
+                      <span className="text-[10px] text-slate-400">Пусто — ближайшее окно</span>
+                    </div>
+                    <div>
+                      <label className="block text-[11px] text-slate-600 mb-0.5">Сколько раз повторить</label>
+                      <Input
+                        type="number"
+                        min={1}
+                        max={50}
+                        value={importCount}
+                        onChange={(e) => setImportCount(e.target.value)}
+                        placeholder="По 1 разу каждый"
+                        className="h-7 text-xs bg-white"
+                      />
+                    </div>
+                    <div>
+                      <label className="block text-[11px] text-slate-600 mb-0.5">Пауза между прогонами, мин</label>
+                      <Input
+                        type="number"
+                        min={5}
+                        max={120}
+                        value={importGap}
+                        onChange={(e) => setImportGap(Number(e.target.value))}
+                        className="h-7 text-xs bg-white"
+                      />
+                    </div>
+                    <div className="sm:col-span-3">
+                      <Switch
+                        checked={importShift}
+                        onChange={setImportShift}
+                        label={
+                          <span className="text-xs text-slate-700">
+                            Раздвинуть чужие слоты в расписании при пересечении
+                          </span>
+                        }
+                      />
+                    </div>
+                  </div>
+                )}
+              </div>
+            </>
+          )}
 
           <div className="flex justify-end gap-2 pt-2">
             <Button variant="outline" size="sm" onClick={() => setImportModalOpen(false)}>
-              Отмена
+              {canEdit ? 'Отмена' : 'Закрыть'}
             </Button>
-            <Button type="submit" size="sm" loading={importing}>
-              <Check className="h-3.5 w-3.5" />
-              Импортировать
-            </Button>
+            {canEdit && (
+              <Button type="submit" size="sm" loading={importing}>
+                <Check className="h-3.5 w-3.5" />
+                Импортировать
+              </Button>
+            )}
           </div>
         </form>
       </Modal>

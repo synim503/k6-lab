@@ -63,7 +63,7 @@ need() {
 }
 
 is_real_binary() {
-  [ -f "$1" ] && [ "$(wc -c < "$1")" -gt 1000000 ]
+  [ -f "$1" ] && [ "$(wc -c < "$1")" -ge 1000000 ]
 }
 
 need javac "установите JDK 17+ (нужен компилятор javac)"
@@ -263,6 +263,8 @@ for arch in "${ARCHES[@]}"; do
   if is_real_binary "$XK6_DIR/xk6-linux-$arch"; then
     mkdir -p "$DIST/xk6/full/linux-$arch"
     cp "$XK6_DIR/xk6-linux-$arch" "$DIST/xk6/full/linux-$arch/k6"
+  elif [ -f "$XK6_DIR/xk6-linux-$arch" ]; then
+    echo "  ⚠ $XK6_DIR/xk6-linux-$arch - заглушка Git LFS (< 1 МБ), пропускаю"
   fi
 done
 
@@ -276,7 +278,13 @@ chmod +x "$OUT/"*.sh 2>/dev/null || true
 
 K6_NUM="${K6_VERSION#v}"
 echo "== Упаковка архива"
-if is_real_binary "$JRE_DIR/temurin-jre17-linux-amd64.tar.gz"; then
+for jre_arch in amd64 arm64; do
+  jre_cand="$JRE_DIR/temurin-jre17-linux-$jre_arch.tar.gz"
+  if [ -f "$jre_cand" ] && ! is_real_binary "$jre_cand"; then
+    echo "  ⚠ $jre_cand - заглушка Git LFS (< 1 МБ), полная сборка с JRE для $jre_arch будет пропущена"
+  fi
+done
+if is_real_binary "$JRE_DIR/temurin-jre17-linux-amd64.tar.gz" || is_real_binary "$JRE_DIR/temurin-jre17-linux-arm64.tar.gz"; then
   JRE_ABS="$(cd "$JRE_DIR" && (pwd -W 2>/dev/null || pwd))"
   (cd agent-go && GOFLAGS=-mod=vendor go run ./tools/pack "../portable" "$K6_NUM" "$AGENT_VERSION" "$JRE_ABS")
 else

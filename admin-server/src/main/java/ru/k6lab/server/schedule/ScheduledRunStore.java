@@ -116,15 +116,31 @@ public class ScheduledRunStore {
         return jdbc.query("select * from scheduled_run where id = ?", rows, id).stream().findFirst();
     }
 
-    /** Все активные записи расписания (PENDING и STARTING) по времени запуска — без ограничения limit. */
+    /** Все активные записи расписания (сначала STARTING, затем PENDING по времени запуска) — без ограничения limit. */
     public List<Item> active() {
-        return jdbc.query("select * from scheduled_run where status in ('PENDING', 'STARTING') order by run_at asc", rows);
+        return jdbc.query("select * from scheduled_run where status in ('STARTING', 'PENDING') "
+                + "order by (status = 'STARTING') desc, run_at asc, id asc", rows);
     }
 
-    /** Последние записи: сначала ожидающие по времени запуска, затем остальные от новых к старым. */
+    /** Последние завершённые, упавшие и отменённые записи истории расписания. */
+    public List<Item> recentHistory(int limit) {
+        return jdbc.query("select * from scheduled_run where status in ('STARTED', 'FAILED', 'CANCELLED') "
+                + "order by finished_at desc nulls last, id desc limit ?", rows, Math.max(1, limit));
+    }
+
+    /** Все активные записи без обрезки (STARTING, затем PENDING по run_at) плюс последние historyLimit записей истории. */
+    public List<Item> recentCombined(int historyLimit) {
+        List<Item> activeItems = active();
+        List<Item> historyItems = recentHistory(historyLimit);
+        List<Item> out = new java.util.ArrayList<>(activeItems.size() + historyItems.size());
+        out.addAll(activeItems);
+        out.addAll(historyItems);
+        return out;
+    }
+
+    /** Последние записи: вся активная очередь без обрезки (STARTING + PENDING), затем не более limit записей истории. */
     public List<Item> recent(int limit) {
-        return jdbc.query("select * from scheduled_run order by (status = 'PENDING') desc, "
-                + "case when status = 'PENDING' then run_at end asc, run_at desc limit ?", rows, limit);
+        return recentCombined(limit);
     }
 
     public List<Item> pendingOfScript(long scriptId) {

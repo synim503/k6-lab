@@ -64,7 +64,7 @@ interface GeneratorDetailDto {
   activeRuns: number;
   maxConcurrentRuns: number;
   lastHeartbeatAt?: string | null;
-  installMode: string;
+  installMode?: string | null;
   installDir?: string | null;
   supervisor?: string | null;
   osName?: string | null;
@@ -102,7 +102,7 @@ function GeneratorDetailPageInner() {
   const { id } = useParams<{ id: string }>();
   const navigate = useNavigate();
   const qc = useQueryClient();
-  const { isAdmin } = useAuth();
+  const { isAdmin, canEdit } = useAuth();
   const confirm = useConfirm();
 
   const [maxRuns, setMaxRuns] = useState('1');
@@ -111,10 +111,10 @@ function GeneratorDetailPageInner() {
   const [logOpen, setLogOpen] = useState(false);
   const [logLines, setLogLines] = useState(200);
 
-  const { data, isLoading } = useQuery<GeneratorDetailResponse>({
+  const { data, isLoading, error, refetch, isFetching } = useQuery<GeneratorDetailResponse>({
     queryKey: ['generator', id],
     queryFn: () => apiFetch(`/api/v1/generators/${id}`),
-    refetchInterval: 5000,
+    refetchInterval: (q) => (q.state.status === 'error' ? false : 5000),
     enabled: !!id,
   });
 
@@ -212,6 +212,29 @@ function GeneratorDetailPageInner() {
     onError: (e: Error) => toast.error(e.message),
   });
 
+  if (error) {
+    return (
+      <Card className="p-6 max-w-xl mx-auto mt-6 space-y-4">
+        <div className="space-y-1">
+          <div className="text-base font-semibold text-rose-700">Не удалось загрузить генератор</div>
+          <div className="text-xs text-slate-600">{(error as Error)?.message || String(error)}</div>
+        </div>
+        <div className="flex flex-wrap items-center gap-2">
+          <Button size="sm" loading={isFetching} onClick={() => void refetch()}>
+            <RefreshCw className="h-3.5 w-3.5" />
+            Повторить
+          </Button>
+          <Link to="/generators">
+            <Button variant="outline" size="sm">
+              <ArrowLeft className="h-3.5 w-3.5" />
+              К списку генераторов
+            </Button>
+          </Link>
+        </div>
+      </Card>
+    );
+  }
+
   if (isLoading || !data) return <Spinner label="Загрузка генератора…" />;
 
   const g = data.generator;
@@ -267,12 +290,13 @@ function GeneratorDetailPageInner() {
               {g.hasDrift && <Badge variant="warning">Доступно обновление</Badge>}
             </div>
             <div className="text-xs text-slate-500 font-mono mt-0.5">
-              {g.host}:{g.sshPort} · {g.osName || 'Linux'} ({g.arch || 'amd64'}) · режим {g.installMode}
+              {g.host}:{g.sshPort} · {g.osName || 'Linux'} ({g.arch || 'amd64'})
+              {g.installMode ? ` · режим ${g.installMode}` : ''}
             </div>
           </div>
         </div>
 
-        {isAdmin && (
+        {canEdit && isAdmin && (
           <div className="flex flex-wrap items-center gap-2">
             <Button
               variant="outline"
@@ -380,7 +404,9 @@ function GeneratorDetailPageInner() {
           <div className="text-xl font-bold text-slate-900 mt-1">
             {g.diskFreeGb != null ? `${g.diskFreeGb.toFixed(1)} ГБ` : '—'}
           </div>
-          <div className="text-[11px] text-slate-400 mt-0.5 truncate">{g.installDir || '/opt/k6-agent'}</div>
+          <div className="text-[11px] text-slate-400 mt-0.5 truncate">
+            {g.installDir || (canEdit ? '/opt/k6-agent' : '—')}
+          </div>
         </Card>
 
         <Card className="p-3.5">
@@ -401,7 +427,7 @@ function GeneratorDetailPageInner() {
 
       <div className="grid grid-cols-1 lg:grid-cols-2 gap-5">
         {/* Настройки и режим обслуживания */}
-        <Card>
+        <Card className={!canEdit ? 'lg:col-span-2' : undefined}>
           <CardHeader>
             <div className="font-semibold text-sm text-slate-900">Параметры генератора</div>
           </CardHeader>
@@ -470,115 +496,119 @@ function GeneratorDetailPageInner() {
         </Card>
 
         {/* Обновление версий */}
-        <Card>
-          <CardHeader>
-            <div className="font-semibold text-sm text-slate-900">Обновление агента и k6</div>
-          </CardHeader>
-          <CardBody className="space-y-4">
-            <p className="text-xs text-slate-500">
-              Выберите конкретные версии дистрибутивов или оставьте значения по умолчанию для архитектуры{' '}
-              <code className="font-mono text-slate-700">{g.arch || 'amd64'}</code>.
-            </p>
-            <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
-              <div>
-                <label className="block text-xs font-medium text-slate-700 mb-1">Версия агента</label>
-                <Select
-                  value={agentArtifactId}
-                  onChange={(e) => setAgentArtifactId(e.target.value)}
-                  disabled={!isAdmin}
-                >
-                  <option value="">По умолчанию ({g.defaultAgent || 'актуальная'})</option>
-                  {data.agents.map((a) => (
-                    <option key={a.id} value={a.id}>
-                      {a.version} ({a.arch}) {a.isDefault ? '★' : ''}
-                    </option>
-                  ))}
-                </Select>
+        {canEdit && (
+          <Card>
+            <CardHeader>
+              <div className="font-semibold text-sm text-slate-900">Обновление агента и k6</div>
+            </CardHeader>
+            <CardBody className="space-y-4">
+              <p className="text-xs text-slate-500">
+                Выберите конкретные версии дистрибутивов или оставьте значения по умолчанию для архитектуры{' '}
+                <code className="font-mono text-slate-700">{g.arch || 'amd64'}</code>.
+              </p>
+              <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
+                <div>
+                  <label className="block text-xs font-medium text-slate-700 mb-1">Версия агента</label>
+                  <Select
+                    value={agentArtifactId}
+                    onChange={(e) => setAgentArtifactId(e.target.value)}
+                    disabled={!isAdmin}
+                  >
+                    <option value="">По умолчанию ({g.defaultAgent || 'актуальная'})</option>
+                    {data.agents.map((a) => (
+                      <option key={a.id} value={a.id}>
+                        {a.version} ({a.arch}) {a.isDefault ? '★' : ''}
+                      </option>
+                    ))}
+                  </Select>
+                </div>
+                <div>
+                  <label className="block text-xs font-medium text-slate-700 mb-1">Версия k6</label>
+                  <Select
+                    value={k6ArtifactId}
+                    onChange={(e) => setK6ArtifactId(e.target.value)}
+                    disabled={!isAdmin}
+                  >
+                    <option value="">По умолчанию ({g.defaultK6 || 'полная xk6'})</option>
+                    {data.k6s.map((k) => (
+                      <option key={k.id} value={k.id}>
+                        {k.version}
+                        {k.label ? ` · ${k.label}` : k.kind === 'K6' ? ' · базовый' : ''} ({k.arch}){' '}
+                        {k.isDefault ? '★ по умолч.' : ''}
+                      </option>
+                    ))}
+                  </Select>
+                </div>
               </div>
-              <div>
-                <label className="block text-xs font-medium text-slate-700 mb-1">Версия k6</label>
-                <Select
-                  value={k6ArtifactId}
-                  onChange={(e) => setK6ArtifactId(e.target.value)}
-                  disabled={!isAdmin}
-                >
-                  <option value="">По умолчанию ({g.defaultK6 || 'полная xk6'})</option>
-                  {data.k6s.map((k) => (
-                    <option key={k.id} value={k.id}>
-                      {k.version}
-                      {k.label ? ` · ${k.label}` : k.kind === 'K6' ? ' · базовый' : ''} ({k.arch}){' '}
-                      {k.isDefault ? '★ по умолч.' : ''}
-                    </option>
-                  ))}
-                </Select>
-              </div>
-            </div>
-            {isAdmin && (
-              <div className="flex justify-end">
-                <Button
-                  size="sm"
-                  loading={updateMut.isPending}
-                  disabled={g.busy}
-                  onClick={() => updateMut.mutate()}
-                >
-                  <RefreshCw className="h-3.5 w-3.5" />
-                  Запустить обновление
-                </Button>
-              </div>
-            )}
-          </CardBody>
-        </Card>
+              {isAdmin && (
+                <div className="flex justify-end">
+                  <Button
+                    size="sm"
+                    loading={updateMut.isPending}
+                    disabled={g.busy}
+                    onClick={() => updateMut.mutate()}
+                  >
+                    <RefreshCw className="h-3.5 w-3.5" />
+                    Запустить обновление
+                  </Button>
+                </div>
+              )}
+            </CardBody>
+          </Card>
+        )}
       </div>
 
       {/* История операций */}
-      <Card>
-        <CardHeader>
-          <div className="font-semibold text-sm text-slate-900">Последние операции SSH</div>
-        </CardHeader>
-        <div className="overflow-x-auto">
-          <table className="w-full text-sm">
-            <thead className="bg-slate-50 border-b border-slate-200 text-xs text-slate-500">
-              <tr>
-                <th className="px-4 py-2 text-left font-medium">ID</th>
-                <th className="px-3 py-2 text-left font-medium">Операция</th>
-                <th className="px-3 py-2 text-left font-medium">Статус</th>
-                <th className="px-3 py-2 text-left font-medium">Инициатор</th>
-                <th className="px-3 py-2 text-left font-medium">Начало</th>
-                <th className="px-4 py-2 text-left font-medium">Детали</th>
-              </tr>
-            </thead>
-            <tbody className="divide-y divide-slate-100">
-              {data.history.length === 0 ? (
+      {canEdit && (
+        <Card>
+          <CardHeader>
+            <div className="font-semibold text-sm text-slate-900">Последние операции SSH</div>
+          </CardHeader>
+          <div className="overflow-x-auto">
+            <table className="w-full text-sm">
+              <thead className="bg-slate-50 border-b border-slate-200 text-xs text-slate-500">
                 <tr>
-                  <td colSpan={6} className="px-4 py-6 text-center text-xs text-slate-400">
-                    Операций пока нет
-                  </td>
+                  <th className="px-4 py-2 text-left font-medium">ID</th>
+                  <th className="px-3 py-2 text-left font-medium">Операция</th>
+                  <th className="px-3 py-2 text-left font-medium">Статус</th>
+                  <th className="px-3 py-2 text-left font-medium">Инициатор</th>
+                  <th className="px-3 py-2 text-left font-medium">Начало</th>
+                  <th className="px-4 py-2 text-left font-medium">Детали</th>
                 </tr>
-              ) : (
-                data.history.map((d) => {
-                  const dst = deployStatusMeta(d.status);
-                  return (
-                    <tr key={d.id} className="hover:bg-slate-50/70">
-                      <td className="px-4 py-2.5 font-mono text-xs">
-                        <Link to={`/deployments/${d.id}`} className="text-indigo-600 hover:underline">
-                          #{d.id}
-                        </Link>
-                      </td>
-                      <td className="px-3 py-2.5 text-xs font-medium text-slate-800">{deployOpLabel(d.operation)}</td>
-                      <td className="px-3 py-2.5">
-                        <Badge variant={dst.variant}>{dst.label}</Badge>
-                      </td>
-                      <td className="px-3 py-2.5 text-xs text-slate-600">{d.startedBy || '—'}</td>
-                      <td className="px-3 py-2.5 text-xs text-slate-500">{fmtDateTime(d.startedAt)}</td>
-                      <td className="px-4 py-2.5 text-xs text-rose-600 truncate max-w-xs">{d.error || ''}</td>
-                    </tr>
-                  );
-                })
-              )}
-            </tbody>
-          </table>
-        </div>
-      </Card>
+              </thead>
+              <tbody className="divide-y divide-slate-100">
+                {data.history.length === 0 ? (
+                  <tr>
+                    <td colSpan={6} className="px-4 py-6 text-center text-xs text-slate-400">
+                      Операций пока нет
+                    </td>
+                  </tr>
+                ) : (
+                  data.history.map((d) => {
+                    const dst = deployStatusMeta(d.status);
+                    return (
+                      <tr key={d.id} className="hover:bg-slate-50/70">
+                        <td className="px-4 py-2.5 font-mono text-xs">
+                          <Link to={`/deployments/${d.id}`} className="text-indigo-600 hover:underline">
+                            #{d.id}
+                          </Link>
+                        </td>
+                        <td className="px-3 py-2.5 text-xs font-medium text-slate-800">{deployOpLabel(d.operation)}</td>
+                        <td className="px-3 py-2.5">
+                          <Badge variant={dst.variant}>{dst.label}</Badge>
+                        </td>
+                        <td className="px-3 py-2.5 text-xs text-slate-600">{d.startedBy || '—'}</td>
+                        <td className="px-3 py-2.5 text-xs text-slate-500">{fmtDateTime(d.startedAt)}</td>
+                        <td className="px-4 py-2.5 text-xs text-rose-600 truncate max-w-xs">{d.error || ''}</td>
+                      </tr>
+                    );
+                  })
+                )}
+              </tbody>
+            </table>
+          </div>
+        </Card>
+      )}
 
       {/* Модальное окно просмотра лога агента */}
       <Modal

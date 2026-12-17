@@ -24,6 +24,7 @@ import java.util.Map;
 @Getter
 @Setter
 @Entity
+@org.hibernate.annotations.DynamicUpdate
 @Table(name = "run")
 public class Run extends Auditable {
 

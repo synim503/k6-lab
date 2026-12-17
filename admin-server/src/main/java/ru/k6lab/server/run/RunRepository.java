@@ -64,10 +64,16 @@ public interface RunRepository extends JpaRepository<Run, Long>, JpaSpecificatio
                         ru.k6lab.core.runstate.RunStatus.STOPPING) then 1 else 0 end), 0) as activeCount,
                    coalesce(sum(case when r.status = ru.k6lab.core.runstate.RunStatus.FINISHED
                         and r.thresholdsFailed = false and r.degraded = false and r.stopReason is null then 1 else 0 end), 0) as okCount,
-                   coalesce(sum(case when r.status = ru.k6lab.core.runstate.RunStatus.FAILED
-                        or r.thresholdsFailed = true or r.degraded = true then 1 else 0 end), 0) as issuesCount,
-                   coalesce(sum(case when r.status = ru.k6lab.core.runstate.RunStatus.ABORTED
-                        or r.stopReason is not null then 1 else 0 end), 0) as stoppedCount
+                   coalesce(sum(case when r.status in (ru.k6lab.core.runstate.RunStatus.FINISHED,
+                        ru.k6lab.core.runstate.RunStatus.FAILED,
+                        ru.k6lab.core.runstate.RunStatus.ABORTED)
+                        and (r.status = ru.k6lab.core.runstate.RunStatus.FAILED
+                             or r.thresholdsFailed = true or r.degraded = true) then 1 else 0 end), 0) as issuesCount,
+                   coalesce(sum(case when r.status in (ru.k6lab.core.runstate.RunStatus.FINISHED,
+                        ru.k6lab.core.runstate.RunStatus.FAILED,
+                        ru.k6lab.core.runstate.RunStatus.ABORTED)
+                        and (r.status = ru.k6lab.core.runstate.RunStatus.ABORTED
+                             or r.stopReason is not null) then 1 else 0 end), 0) as stoppedCount
             from Run r
             where (:scriptId is null or r.scriptId = :scriptId)
             """)

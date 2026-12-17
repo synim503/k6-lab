@@ -424,10 +424,11 @@ public class PrometheusClient {
         if (helper) {
             return queryByScenario(p, PromQueries.percentileMs(n, true, percentile, runId, rangeSec), at);
         }
+        List<String> allOps = cleanScenarios(scenarios);
         if (!highCardHttpHistRuns.contains(runId)) {
             try {
+                Map<String, Double> httpOnly = queryByScenario(p, PromQueries.httpPercentileMs(n, percentile, runId, null, rangeSec), at);
                 if (iterFallback != null) {
-                    Map<String, Double> httpOnly = queryByScenario(p, PromQueries.httpPercentileMs(n, percentile, runId, null, rangeSec), at);
                     Set<String> knownHttp = resolveKnownHttpScenarios(p, n, runId, httpOnly.keySet(), iterFallback.keySet(), at);
                     Map<String, Double> merged = new LinkedHashMap<>(httpOnly);
                     for (Map.Entry<String, Double> fb : iterFallback.entrySet()) {
@@ -438,19 +439,42 @@ public class PrometheusClient {
                     }
                     return merged;
                 }
-                return queryByScenario(p, PromQueries.percentileMs(n, false, percentile, runId, rangeSec), at);
+                Set<String> known = getOrCreateKnownHttpSet(runId);
+                for (String sc : httpOnly.keySet()) {
+                    if (sc != null && !sc.isBlank()) {
+                        known.add(sc);
+                    }
+                }
+                boolean needIterFallback = allOps.isEmpty()
+                        ? httpOnly.isEmpty()
+                        : allOps.stream().anyMatch(sc -> !httpOnly.containsKey(sc));
+                if (!needIterFallback) {
+                    return httpOnly;
+                }
+                Map<String, Double> iterOnly = queryByScenario(p, PromQueries.iterationPercentileMs(n, percentile, runId, rangeSec), at);
+                if (iterOnly.isEmpty()) {
+                    return httpOnly;
+                }
+                Set<String> knownHttp = resolveKnownHttpScenarios(p, n, runId, httpOnly.keySet(), iterOnly.keySet(), at);
+                Map<String, Double> merged = new LinkedHashMap<>(httpOnly);
+                for (Map.Entry<String, Double> fb : iterOnly.entrySet()) {
+                    String sc = fb.getKey();
+                    if (!merged.containsKey(sc) && !knownHttp.contains(sc)) {
+                        merged.put(sc, fb.getValue());
+                    }
+                }
+                return merged;
             } catch (IOException e) {
                 if (!isSeriesLimitError(e)) {
                     throw e;
                 }
                 markBounded(highCardHttpHistRuns, runId, 512);
+                if (allOps.size() == 1) {
+                    markBounded(highCardHttpHistScenarios, runId + ":" + allOps.get(0), 2048);
+                }
                 log.warn("Run {}: гистограмма {} превысила лимит числа серий Prometheus/VictoriaMetrics ({}) — переключение на пакетный запрос / iteration_duration",
                         runId, n.httpReqDuration(), e.getMessage());
             }
-        }
-        List<String> allOps = cleanScenarios(scenarios);
-        if (allOps.size() == 1) {
-            markBounded(highCardHttpHistScenarios, runId + ":" + allOps.get(0), 2048);
         }
         Map<String, Double> baseIter = iterFallback != null
                 ? iterFallback
@@ -515,31 +539,50 @@ public class PrometheusClient {
         if (helper) {
             return rangeByScenario(p, PromQueries.percentileMs(n, true, percentile, runId, windowSec), start, end, stepSec);
         }
+        List<String> allOps = cleanScenarios(scenarios);
         if (!highCardHttpHistRuns.contains(runId)) {
             try {
+                Map<String, List<Point>> httpOnly = rangeByScenario(
+                        p, PromQueries.httpPercentileMs(n, percentile, runId, null, windowSec), start, end, stepSec);
+                List<String> nonEmptyHttp = httpOnly.entrySet().stream()
+                        .filter(e -> e.getValue() != null && !e.getValue().isEmpty())
+                        .map(Map.Entry::getKey)
+                        .toList();
                 if (iterFallback != null) {
-                    Map<String, List<Point>> httpOnly = rangeByScenario(
-                            p, PromQueries.httpPercentileMs(n, percentile, runId, null, windowSec), start, end, stepSec);
-                    List<String> nonEmptyHttp = httpOnly.entrySet().stream()
-                            .filter(e -> e.getValue() != null && !e.getValue().isEmpty())
-                            .map(Map.Entry::getKey)
-                            .toList();
                     Set<String> knownHttp = resolveKnownHttpScenarios(p, n, runId, nonEmptyHttp, iterFallback.keySet(), end);
                     return mergeRangeSeriesWithFallback(iterFallback, httpOnly, knownHttp, runId);
                 }
-                return rangeByScenario(p, PromQueries.percentileMs(n, false, percentile, runId, windowSec), start, end, stepSec);
+                Set<String> nonEmptyHttpSet = new LinkedHashSet<>(nonEmptyHttp);
+                Set<String> known = getOrCreateKnownHttpSet(runId);
+                for (String sc : nonEmptyHttpSet) {
+                    if (sc != null && !sc.isBlank()) {
+                        known.add(sc);
+                    }
+                }
+                boolean needIterFallback = allOps.isEmpty()
+                        ? nonEmptyHttpSet.isEmpty()
+                        : !nonEmptyHttpSet.containsAll(allOps);
+                if (!needIterFallback) {
+                    return httpOnly;
+                }
+                Map<String, List<Point>> iterOnly = rangeByScenario(
+                        p, PromQueries.iterationPercentileMs(n, percentile, runId, windowSec), start, end, stepSec);
+                if (iterOnly.isEmpty()) {
+                    return httpOnly;
+                }
+                Set<String> knownHttp = resolveKnownHttpScenarios(p, n, runId, nonEmptyHttp, iterOnly.keySet(), end);
+                return mergeRangeSeriesWithFallback(iterOnly, httpOnly, knownHttp, runId);
             } catch (IOException e) {
                 if (!isSeriesLimitError(e)) {
                     throw e;
                 }
                 markBounded(highCardHttpHistRuns, runId, 512);
+                if (allOps.size() == 1) {
+                    markBounded(highCardHttpHistScenarios, runId + ":" + allOps.get(0), 2048);
+                }
                 log.warn("Run {}: range-запрос {} превысил лимит серий Prometheus/VictoriaMetrics ({}) — переключение на пакетный запрос / iteration_duration",
                         runId, n.httpReqDuration(), e.getMessage());
             }
-        }
-        List<String> allOps = cleanScenarios(scenarios);
-        if (allOps.size() == 1) {
-            markBounded(highCardHttpHistScenarios, runId + ":" + allOps.get(0), 2048);
         }
         Map<String, List<Point>> baseIter = iterFallback != null
                 ? iterFallback
@@ -609,6 +652,7 @@ public class PrometheusClient {
     /** Процент ошибок HTTP по операциям (instant query) с пакетным обходом лимита серий на http_req_duration_count и fallback на k6_http_req_failed_rate. */
     public Map<String, Double> queryHttpErrorPctByScenario(SettingsService.Prometheus p, PromQueries.Names n, long runId,
                                                            long rangeSec, Collection<String> scenarios, Instant at) throws IOException {
+        List<String> allOps = cleanScenarios(scenarios);
         if (!highCardHttpCountRuns.contains(runId)) {
             try {
                 return queryByScenario(p, PromQueries.errorPct(n, PromQueries.FailureSource.HTTP, runId, rangeSec), at);
@@ -617,15 +661,14 @@ public class PrometheusClient {
                     throw e;
                 }
                 markBounded(highCardHttpCountRuns, runId, 512);
+                if (allOps.size() == 1) {
+                    markBounded(highCardHttpCountScenarios, runId + ":" + allOps.get(0), 2048);
+                }
                 log.warn("Run {}: счётчик ошибок {} превысил лимит серий Prometheus/VictoriaMetrics ({}) — переключение на пакетный запрос по scenario",
                         runId, n.httpReqDuration(), e.getMessage());
             }
         }
         Map<String, Double> out = new LinkedHashMap<>();
-        List<String> allOps = cleanScenarios(scenarios);
-        if (allOps.size() == 1) {
-            markBounded(highCardHttpCountScenarios, runId + ":" + allOps.get(0), 2048);
-        }
         List<String> ops = allOps.stream()
                 .filter(sc -> !highCardHttpCountScenarios.contains(runId + ":" + sc))
                 .toList();
@@ -681,6 +724,7 @@ public class PrometheusClient {
     public Map<String, List<Point>> rangeHttpErrorPctByScenario(SettingsService.Prometheus p, PromQueries.Names n, long runId,
                                                                 long windowSec, Collection<String> scenarios,
                                                                 Instant start, Instant end, int stepSec) throws IOException {
+        List<String> allOps = cleanScenarios(scenarios);
         if (!highCardHttpCountRuns.contains(runId)) {
             try {
                 return rangeByScenario(p, PromQueries.errorPct(n, PromQueries.FailureSource.HTTP, runId, windowSec), start, end, stepSec);
@@ -689,15 +733,14 @@ public class PrometheusClient {
                     throw e;
                 }
                 markBounded(highCardHttpCountRuns, runId, 512);
+                if (allOps.size() == 1) {
+                    markBounded(highCardHttpCountScenarios, runId + ":" + allOps.get(0), 2048);
+                }
                 log.warn("Run {}: range-счётчик ошибок {} превысил лимит серий Prometheus/VictoriaMetrics ({}) — переключение на пакетный запрос по scenario",
                         runId, n.httpReqDuration(), e.getMessage());
             }
         }
         Map<String, List<Point>> out = new LinkedHashMap<>();
-        List<String> allOps = cleanScenarios(scenarios);
-        if (allOps.size() == 1) {
-            markBounded(highCardHttpCountScenarios, runId + ":" + allOps.get(0), 2048);
-        }
         List<String> ops = allOps.stream()
                 .filter(sc -> !highCardHttpCountScenarios.contains(runId + ":" + sc))
                 .toList();

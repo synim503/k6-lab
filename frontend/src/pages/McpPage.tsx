@@ -7,6 +7,7 @@ import { useAuth } from '@/context/AuthContext';
 import { useConfirm } from '@/components/ui/ConfirmContext';
 import { Badge, Button, Card, CardBody, CardHeader, Input, Spinner } from '@/components/ui/primitives';
 import {
+  ArrowLeft,
   Bot,
   Check,
   Copy,
@@ -16,6 +17,7 @@ import {
   Lock,
   Play,
   Plus,
+  RefreshCw,
   Search,
   Settings,
   ShieldAlert,
@@ -140,7 +142,7 @@ export function McpPage() {
     error?: boolean;
   } | null>(null);
 
-  const { data, isLoading } = useQuery<McpInfoResponse>({
+  const { data, isLoading, error, refetch, isFetching } = useQuery<McpInfoResponse>({
     queryKey: ['mcp-info', showAllUsersTokens],
     queryFn: () => apiFetch<McpInfoResponse>(`/api/v1/mcp/info?allTokens=${showAllUsersTokens}`),
   });
@@ -304,6 +306,31 @@ export function McpPage() {
     }
     return counts;
   }, [data?.tools]);
+
+  if (error) {
+    return (
+      <Card className="p-6 max-w-xl mx-auto mt-6 space-y-4">
+        <div className="space-y-1">
+          <div className="text-base font-semibold text-rose-700">
+            Не удалось загрузить параметры MCP и API-токенов
+          </div>
+          <div className="text-xs text-slate-600">{(error as Error)?.message || String(error)}</div>
+        </div>
+        <div className="flex flex-wrap items-center gap-2">
+          <Button size="sm" loading={isFetching} onClick={() => void refetch()}>
+            <RefreshCw className="h-3.5 w-3.5" />
+            Повторить
+          </Button>
+          <Link to="/">
+            <Button variant="outline" size="sm">
+              <ArrowLeft className="h-3.5 w-3.5" />
+              На главную
+            </Button>
+          </Link>
+        </div>
+      </Card>
+    );
+  }
 
   if (isLoading || !data) {
     return <Spinner label="Загрузка параметров встроенного MCP-сервера…" />;

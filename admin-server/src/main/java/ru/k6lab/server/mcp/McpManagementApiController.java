@@ -68,7 +68,7 @@ public class McpManagementApiController {
         }
 
         String origin = buildOrigin(req);
-        Map<String, Object> tlsInfo = tls.statusDto(TlsApiController.effectiveHostHeader(req));
+        Map<String, Object> tlsInfo = tls.statusDto(TlsApiController.effectiveHostHeader(req), isAdmin);
         Map<String, Object> out = new LinkedHashMap<>();
         out.put("serverName", "k6-lab");
         out.put("version", protocol.serverVersion());

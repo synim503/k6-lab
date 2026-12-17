@@ -223,6 +223,16 @@ func (j *Journal) loadMeta() {
 	}
 	if st, err := os.Stat(j.file); err == nil {
 		j.size = st.Size()
+		if j.size > 0 {
+			if f, oerr := os.OpenFile(j.file, os.O_RDWR, 0o644); oerr == nil {
+				newSize, altered := healJournalTailLocked(f, j.size)
+				j.size = newSize
+				if altered {
+					j.compactGen++
+				}
+				_ = f.Close()
+			}
+		}
 	}
 	// Восстанавливаем lastSeq из максимального seq в journal.jsonl (так как Append не делает fsync на journal.meta);
 	// если journal.jsonl пуст после усечения/компакции, используется значение из journal.meta.
@@ -311,15 +321,15 @@ func (j *Journal) saveMetaThrottledLocked() {
 
 // healJournalTailLocked проверяет завершающий '\n' в непустом journal.jsonl: если хвост оборван после ENOSPC/SIGKILL,
 // усекает неполный фрагмент до последнего '\n' (либо дописывает '\n', если последняя строка — валидная запись JSON),
-// исключая склейку следующей записи с повреждённым хвостом.
-func healJournalTailLocked(f *os.File, size int64) int64 {
+// исключая склейку следующей записи с повреждённым хвостом. Возвращает обновлённый размер и флаг модификации файла.
+func healJournalTailLocked(f *os.File, size int64) (int64, bool) {
 	if size <= 0 {
-		return 0
+		return 0, false
 	}
 	var last [1]byte
 	if _, err := f.ReadAt(last[:], size-1); err == nil && last[0] == '\n' {
 		_, _ = f.Seek(size, io.SeekStart)
-		return size
+		return size, false
 	}
 	const scanChunk = 8192
 	var buf [scanChunk]byte
@@ -352,16 +362,18 @@ func healJournalTailLocked(f *os.File, size int64) int64 {
 				if _, werr := f.WriteAt([]byte{'\n'}, size); werr == nil {
 					size++
 					_, _ = f.Seek(size, io.SeekStart)
-					return size
+					return size, true
 				}
 			}
 		}
 	}
+	altered := false
 	if err := f.Truncate(lineStart); err == nil {
+		altered = size != lineStart
 		size = lineStart
 	}
 	_, _ = f.Seek(size, io.SeekStart)
-	return size
+	return size, altered
 }
 
 func (j *Journal) ensureOutLocked() (*os.File, error) {
@@ -378,7 +390,11 @@ func (j *Journal) ensureOutLocked() (*os.File, error) {
 		j.size = st.Size()
 	}
 	if j.size > 0 {
-		j.size = healJournalTailLocked(f, j.size)
+		newSize, altered := healJournalTailLocked(f, j.size)
+		j.size = newSize
+		if altered {
+			j.compactGen++
+		}
 	}
 	j.out = f
 	return f, nil
@@ -421,11 +437,10 @@ func (j *Journal) Append(factory func(seq int64) any) []byte {
 		return nil
 	}
 
-	j.lastSeq = candSeq
 	f, err := j.ensureOutLocked()
 	if err != nil {
 		logf("Не удалось записать событие в журнал: %v", err)
-		return raw
+		return nil
 	}
 	prevSize := j.size
 	line := make([]byte, len(raw)+1)
@@ -437,9 +452,11 @@ func (j *Journal) Append(factory func(seq int64) any) []byte {
 			j.closeOutLocked()
 			_ = os.Truncate(j.file, prevSize)
 		}
+		j.compactGen++
 		j.closeOutLocked()
-		return raw
+		return nil
 	}
+	j.lastSeq = candSeq
 	sz := int64(len(line))
 	j.size += sz
 	var dropSz int64
@@ -755,20 +772,28 @@ func (j *Journal) compact() {
 
 	if written == 0 {
 		_ = os.Remove(tmp)
-		_ = os.Truncate(j.file, 0)
+		if !j.saveMeta(true) {
+			return
+		}
+		if err := os.Truncate(j.file, 0); err != nil {
+			logf("Не удалось усечь пустой журнал после сжатия: %v", err)
+			return
+		}
 		j.size = 0
 		j.droppableBytes = 0
 		j.spans = j.spans[:0]
-	} else {
-		if err := os.Rename(tmp, j.file); err != nil {
-			_ = os.Remove(tmp)
-			logf("Не удалось переименовать сжатый журнал: %v", err)
-			return
-		}
-		j.size = written
-		j.droppableBytes = newDroppableBytes
-		j.spans = newSpans
+		j.ackedBytes = 0
+		j.lastCompactAck = j.acked
+		return
 	}
+	if err := os.Rename(tmp, j.file); err != nil {
+		_ = os.Remove(tmp)
+		logf("Не удалось переименовать сжатый журнал: %v", err)
+		return
+	}
+	j.size = written
+	j.droppableBytes = newDroppableBytes
+	j.spans = newSpans
 	j.ackedBytes = 0
 	j.lastCompactAck = j.acked
 	j.saveMeta(true)

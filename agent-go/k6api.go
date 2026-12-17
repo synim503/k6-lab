@@ -1,6 +1,7 @@
 package main
 
 import (
+	"context"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -62,8 +63,14 @@ func isK6DialError(err error) bool {
 	return errors.Is(err, syscall.ECONNREFUSED)
 }
 
-func (a *K6Api) doWithStartupRetry(makeReq func() (*http.Request, error)) (*http.Response, error) {
-	req, err := makeReq()
+func (a *K6Api) doWithStartupRetry(ctx context.Context, makeReq func(context.Context) (*http.Request, error)) (*http.Response, error) {
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
+	req, err := makeReq(ctx)
 	if err != nil {
 		return nil, err
 	}
@@ -72,7 +79,7 @@ func (a *K6Api) doWithStartupRetry(makeReq func() (*http.Request, error)) (*http
 		a.ready.Store(true)
 		return resp, nil
 	}
-	if a.ready.Load() || !isK6DialError(err) {
+	if a.ready.Load() || !isK6DialError(err) || ctx.Err() != nil {
 		return nil, err
 	}
 	dl := a.deadlineNs.Load()
@@ -84,9 +91,23 @@ func (a *K6Api) doWithStartupRetry(makeReq func() (*http.Request, error)) (*http
 			dl = a.deadlineNs.Load()
 		}
 	}
+	var timer *time.Timer
 	for time.Now().UnixNano() < dl {
-		time.Sleep(k6StartupRetryStep)
-		req, rerr := makeReq()
+		if timer == nil {
+			timer = time.NewTimer(k6StartupRetryStep)
+			defer timer.Stop()
+		} else {
+			timer.Reset(k6StartupRetryStep)
+		}
+		select {
+		case <-ctx.Done():
+			return nil, ctx.Err()
+		case <-timer.C:
+		}
+		if time.Now().UnixNano() >= dl {
+			break
+		}
+		req, rerr := makeReq(ctx)
 		if rerr != nil {
 			return nil, rerr
 		}
@@ -95,16 +116,16 @@ func (a *K6Api) doWithStartupRetry(makeReq func() (*http.Request, error)) (*http
 			a.ready.Store(true)
 			return resp, nil
 		}
-		if !isK6DialError(err) {
+		if !isK6DialError(err) || ctx.Err() != nil {
 			return nil, err
 		}
 	}
 	return nil, err
 }
 
-func (a *K6Api) get(path string, out any) error {
-	r, err := a.doWithStartupRetry(func() (*http.Request, error) {
-		return http.NewRequest(http.MethodGet, a.base+path, nil)
+func (a *K6Api) get(ctx context.Context, path string, out any) error {
+	r, err := a.doWithStartupRetry(ctx, func(reqCtx context.Context) (*http.Request, error) {
+		return http.NewRequestWithContext(reqCtx, http.MethodGet, a.base+path, nil)
 	})
 	if err != nil {
 		return err
@@ -120,6 +141,10 @@ func (a *K6Api) get(path string, out any) error {
 }
 
 func (a *K6Api) Status() (K6State, error) {
+	return a.StatusContext(context.Background())
+}
+
+func (a *K6Api) StatusContext(ctx context.Context) (K6State, error) {
 	var v struct {
 		Data struct {
 			Attributes struct {
@@ -130,7 +155,7 @@ func (a *K6Api) Status() (K6State, error) {
 			} `json:"attributes"`
 		} `json:"data"`
 	}
-	if err := a.get("/v1/status", &v); err != nil {
+	if err := a.get(ctx, "/v1/status", &v); err != nil {
 		return K6State{}, err
 	}
 	t := v.Data.Attributes
@@ -139,6 +164,10 @@ func (a *K6Api) Status() (K6State, error) {
 
 // Counter - накопительное значение счётчика (count); возвращает ошибку при недоступности метрики/API.
 func (a *K6Api) Counter(metric string) (int64, error) {
+	return a.CounterContext(context.Background(), metric)
+}
+
+func (a *K6Api) CounterContext(ctx context.Context, metric string) (int64, error) {
 	var v struct {
 		Data struct {
 			Attributes struct {
@@ -148,15 +177,15 @@ func (a *K6Api) Counter(metric string) (int64, error) {
 			} `json:"attributes"`
 		} `json:"data"`
 	}
-	if err := a.get("/v1/metrics/"+metric, &v); err != nil {
+	if err := a.get(ctx, "/v1/metrics/"+metric, &v); err != nil {
 		return 0, err
 	}
 	return int64(v.Data.Attributes.Sample.Count), nil
 }
 
-func (a *K6Api) patch(body string) error {
-	r, err := a.doWithStartupRetry(func() (*http.Request, error) {
-		req, err := http.NewRequest(http.MethodPatch, a.base+"/v1/status", strings.NewReader(body))
+func (a *K6Api) patch(ctx context.Context, body string) error {
+	r, err := a.doWithStartupRetry(ctx, func(reqCtx context.Context) (*http.Request, error) {
+		req, err := http.NewRequestWithContext(reqCtx, http.MethodPatch, a.base+"/v1/status", strings.NewReader(body))
 		if err != nil {
 			return nil, err
 		}
@@ -176,9 +205,17 @@ func (a *K6Api) patch(body string) error {
 }
 
 func (a *K6Api) Pause(paused bool) error {
-	return a.patch(fmt.Sprintf(`{"data":{"type":"status","id":"default","attributes":{"paused":%t}}}`, paused))
+	return a.PauseContext(context.Background(), paused)
+}
+
+func (a *K6Api) PauseContext(ctx context.Context, paused bool) error {
+	return a.patch(ctx, fmt.Sprintf(`{"data":{"type":"status","id":"default","attributes":{"paused":%t}}}`, paused))
 }
 
 func (a *K6Api) ScaleVus(vus int) error {
-	return a.patch(fmt.Sprintf(`{"data":{"type":"status","id":"default","attributes":{"vus":%d}}}`, vus))
+	return a.ScaleVusContext(context.Background(), vus)
+}
+
+func (a *K6Api) ScaleVusContext(ctx context.Context, vus int) error {
+	return a.patch(ctx, fmt.Sprintf(`{"data":{"type":"status","id":"default","attributes":{"vus":%d}}}`, vus))
 }

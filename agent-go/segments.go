@@ -2,6 +2,7 @@ package main
 
 import (
 	"bufio"
+	"context"
 	"fmt"
 	"io"
 	"math"
@@ -9,6 +10,8 @@ import (
 	"os"
 	"strings"
 )
+
+const cancelCheckChunkBytes = 1 << 20
 
 // Рациональные границы execution segment (дроби 1/3, десятичные 0.5 и проценты 25% без ошибок округления double) и нарезка данных SPLIT.
 
@@ -175,7 +178,13 @@ func parseSegment(seg string) (Fraction, Fraction, error) {
 }
 
 // countRows считает число строк в файле через bufio.Reader.ReadSlice('\n') без аллокаций на строку и без OOM на длинных строках.
-func countRows(path string, header bool) (int64, error) {
+func countRows(ctx context.Context, path string, header bool) (int64, error) {
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	if err := ctx.Err(); err != nil {
+		return 0, err
+	}
 	f, err := os.Open(path)
 	if err != nil {
 		return 0, err
@@ -183,9 +192,17 @@ func countRows(path string, header bool) (int64, error) {
 	defer f.Close()
 	r := bufio.NewReaderSize(f, 1<<16)
 	var lines int64
+	var bytesSinceCheck int64
 	inLine := false
 	for {
 		frag, rerr := r.ReadSlice('\n')
+		bytesSinceCheck += int64(len(frag))
+		if bytesSinceCheck >= cancelCheckChunkBytes {
+			bytesSinceCheck = 0
+			if cerr := ctx.Err(); cerr != nil {
+				return 0, cerr
+			}
+		}
 		if rerr == bufio.ErrBufferFull {
 			inLine = true
 			continue
@@ -201,6 +218,9 @@ func countRows(path string, header bool) (int64, error) {
 			return 0, rerr
 		}
 	}
+	if err := ctx.Err(); err != nil {
+		return 0, err
+	}
 	if header {
 		if lines < 1 {
 			return 0, nil
@@ -212,12 +232,21 @@ func countRows(path string, header bool) (int64, error) {
 
 // splitData перезаписывает файл: заголовок (если есть) + строки данных своего сегмента [floor(start*N), floor(end*N)).
 // Использует ReadSlice('\n'): 0 аллокаций на строку и постоянное потребление памяти даже на многомегабайтной строке без '\n'.
-func splitData(path string, start, end Fraction, header bool) (total, from, to int64, err error) {
-	total, err = countRows(path, header)
+func splitData(ctx context.Context, path string, start, end Fraction, header bool) (total, from, to int64, err error) {
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	if err = ctx.Err(); err != nil {
+		return
+	}
+	total, err = countRows(ctx, path, header)
 	if err != nil {
 		return
 	}
 	from, to = start.floorTimes(total), end.floorTimes(total)
+	if err = ctx.Err(); err != nil {
+		return
+	}
 	in, err := os.Open(path)
 	if err != nil {
 		return
@@ -231,10 +260,20 @@ func splitData(path string, start, end Fraction, header bool) (total, from, to i
 	w := bufio.NewWriterSize(out, 1<<16)
 	r := bufio.NewReaderSize(in, 1<<16)
 	var idx int64
+	var bytesSinceCheck int64
 	first := true
 	inLine := false
 	for {
 		frag, rerr := r.ReadSlice('\n')
+		bytesSinceCheck += int64(len(frag))
+		if bytesSinceCheck >= cancelCheckChunkBytes {
+			bytesSinceCheck = 0
+			if cerr := ctx.Err(); cerr != nil {
+				_ = out.Close()
+				_ = os.Remove(tmp)
+				return total, from, to, cerr
+			}
+		}
 		if len(frag) > 0 {
 			keep := (first && header) || (!(first && header) && idx >= from && idx < to)
 			if keep {
@@ -266,6 +305,11 @@ func splitData(path string, start, end Fraction, header bool) (total, from, to i
 			}
 			break
 		}
+	}
+	if cerr := ctx.Err(); cerr != nil {
+		_ = out.Close()
+		_ = os.Remove(tmp)
+		return total, from, to, cerr
 	}
 	if err = w.Flush(); err != nil {
 		_ = out.Close()

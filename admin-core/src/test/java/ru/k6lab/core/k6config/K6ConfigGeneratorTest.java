@@ -611,4 +611,48 @@ class K6ConfigGeneratorTest {
         double est = IterationEstimator.totalFromConfig(cfg, null, List.of(new StepPlan(1, 100, 0, 60, "base")));
         assertThat(est).isGreaterThan(18_000.0);
     }
+
+    @Test
+    void warmupPreservesImplicitZeroStartRampRaisesMaxVusAndSupportsDeclarativeConstantExtend() {
+        // 1. startRate и startVUs не заданы явно (неявный 0 в k6): после прогрева возвращаемся к 0 перед стадиями пользователя,
+        //    а maxVUs < warmup.target автоматически поднимается до target
+        var rarNoStart = custom("rarNoStart", "work", "ramping-arrival-rate", Map.of(
+                "timeUnit", "1s", "preAllocatedVUs", 5, "maxVUs", 12,
+                "stages", List.of(Map.of("duration", "2m", "target", 100)),
+                "warmup", warm("30s", 25)));
+        var rvNoStart = custom("rvNoStart", "work", "ramping-vus", Map.of(
+                "stages", List.of(Map.of("duration", "2m", "target", 40)),
+                "warmup", warm("20s", 15)));
+        // 2. constant-* с extend=true расширяет duration на длительность прогрева (для согласованности со смешанными ramping-* сценариями)
+        var carExtend = custom("carExtend", "work", "constant-arrival-rate", Map.of(
+                "rate", 20, "timeUnit", "1s", "duration", "2m", "preAllocatedVUs", 5, "maxVUs", 20,
+                "warmup", Map.of("duration", "30s", "extend", true)));
+
+        var cfg = K6ConfigGenerator.generate(new ConfigInput(List.of(rarNoStart, rvNoStart, carExtend), steps(100), 30, 30, 1, 1.5, 3, true));
+        JsonNode sc = cfg.config().path("scenarios");
+
+        JsonNode rar = sc.path("rarNoStart");
+        assertThat(rar.path("startRate").asLong()).isEqualTo(25L);
+        assertThat(rar.path("maxVUs").asLong()).isEqualTo(25L);
+        assertThat(rar.path("stages")).hasSize(3);
+        assertThat(rar.path("stages").get(0).path("duration").asText()).isEqualTo("29s");
+        assertThat(rar.path("stages").get(0).path("target").asLong()).isEqualTo(25L);
+        assertThat(rar.path("stages").get(1).path("duration").asText()).isEqualTo("1s");
+        assertThat(rar.path("stages").get(1).path("target").asLong()).isZero();
+        assertThat(rar.path("stages").get(2).path("duration").asText()).isEqualTo("2m");
+        assertThat(rar.path("stages").get(2).path("target").asLong()).isEqualTo(100L);
+
+        JsonNode rv = sc.path("rvNoStart");
+        assertThat(rv.path("startVUs").asLong()).isEqualTo(15L);
+        assertThat(rv.path("stages")).hasSize(3);
+        assertThat(rv.path("stages").get(0).path("duration").asText()).isEqualTo("19s");
+        assertThat(rv.path("stages").get(1).path("duration").asText()).isEqualTo("1s");
+        assertThat(rv.path("stages").get(1).path("target").asLong()).isZero();
+        assertThat(rv.path("stages").get(2).path("target").asLong()).isEqualTo(40L);
+
+        JsonNode car = sc.path("carExtend");
+        assertThat(car.path("duration").asText()).isEqualTo("150s");
+        assertThat(car.path("env").path(K6ConfigGenerator.WARMUP_END_ENV).asText()).isEqualTo("30000");
+        assertThat(ConfigDuration.of(cfg.config()).totalSec()).isEqualTo(150L);
+    }
 }

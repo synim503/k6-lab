@@ -71,6 +71,7 @@ public class ScheduleController {
                                  @RequestParam(required = false) Integer count,
                                  @RequestParam(defaultValue = "5") int gapMinutes,
                                  @RequestParam(defaultValue = "false") boolean shift,
+                                 @RequestParam(required = false) Integer repeatCount,
                                  Principal user, RedirectAttributes ra) {
         String by = user == null ? "system" : user.getName();
         Instant firstAt = null;
@@ -101,7 +102,8 @@ public class ScheduleController {
             var specs = done.stream()
                     .map(x -> new ScheduledRunService.SequentialSpec(x.scriptId(), x.profileId()))
                     .toList();
-            var ids = service.scheduleSequential(specs, firstAt, count, Math.max(5, gapMinutes) * 60, shift, by);
+            int reps = repeatCount == null ? 1 : repeatCount;
+            var ids = service.scheduleSequential(specs, firstAt, count, Math.max(5, gapMinutes) * 60, shift, reps, by);
             ra.addFlashAttribute("info", baseMsg + ". Запланировано последовательно: " + ids.size() + " (пауза " + Math.max(5, gapMinutes) + " мин).");
         } catch (IllegalArgumentException | IllegalStateException e) {
             ra.addFlashAttribute("error", baseMsg + ", но последовательный запуск не запланирован: " + e.getMessage());
@@ -173,7 +175,11 @@ public class ScheduleController {
     public String list(Model model, org.springframework.security.core.Authentication auth) {
         boolean isAdmin = auth != null && auth.getAuthorities().stream()
                 .anyMatch(a -> "ROLE_ADMIN".equals(a.getAuthority()));
-        var items = service.recent();
+        var activeItems = service.active();
+        var historyItems = service.recentHistory(100);
+        List<ScheduledRunStore.Item> items = new ArrayList<>(activeItems.size() + historyItems.size());
+        items.addAll(activeItems);
+        items.addAll(historyItems);
         var active = runs.activeRuns();
         var gens = generators.findAll().stream()
                 .sorted(java.util.Comparator.comparing(ru.k6lab.server.generator.Generator::getName)).toList();
@@ -306,7 +312,10 @@ public class ScheduleController {
     @org.springframework.web.bind.annotation.ResponseBody
     public Map<String, Object> scriptMeta(@PathVariable Long scriptId) {
         var s = scripts.get(scriptId);
-        var plan = planner.plan(scriptId, s.getGeneratorCount());
+        var latest = scripts.latest(scriptId).orElse(null);
+        List<ru.k6lab.server.load.LoadOperation> baseActiveOps = load.activeOf(latest, load.operations(scriptId)).stream()
+                .filter(ru.k6lab.server.load.LoadOperation::isEnabled).toList();
+        var plan = planner.plan(s, latest, baseActiveOps, s.getGeneratorCount(), null);
         int baseDur = plan.config() != null ? (int) ru.k6lab.core.k6config.ConfigDuration.of(plan.config()).totalSec()
                 : (plan.steps() == null ? 0 : plan.steps().stream().mapToInt(ru.k6lab.core.profile.StepPlan::totalSec).sum());
         StringBuilder env = new StringBuilder();
@@ -317,12 +326,15 @@ public class ScheduleController {
             pm.put("id", p.id());
             pm.put("name", p.name());
             try {
-                var built = load.fromProfile(scriptId, p.id());
-                var pp = planner.plan(scriptId, s.getGeneratorCount(), built);
+                Integer profGens = ru.k6lab.server.load.LoadService.profileGeneratorCount(p);
+                int effGen = profGens != null ? profGens : s.getGeneratorCount();
+                var built = load.fromProfile(s, latest, p);
+                var pp = planner.plan(s, latest, baseActiveOps, effGen, built);
                 int pdur = pp.config() != null ? (int) ru.k6lab.core.k6config.ConfigDuration.of(pp.config()).totalSec()
                         : (pp.steps() == null ? 0 : pp.steps().stream().mapToInt(ru.k6lab.core.profile.StepPlan::totalSec).sum());
                 pm.put("ops", pp.operations().stream().map(ru.k6lab.server.load.LoadOperation::getName).toList());
                 pm.put("durationSec", pdur);
+                pm.put("generatorCount", effGen);
                 pm.put("errors", pp.errors());
                 StringBuilder penv = new StringBuilder();
                 built.env().forEach((k, v) -> penv.append(k).append('=').append(v).append('\n'));

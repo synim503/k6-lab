@@ -346,9 +346,14 @@ public final class K6ConfigGenerator {
             throw new IllegalArgumentException("Операция «" + op.name() + "»: интенсивность прогрева должна быть больше 0 ("
                     + (op.executor().contains("arrival") ? "итераций за интервал" : "VU") + ")");
         }
-        // У сценариев с фиксированной длительностью (constant-*) или ramping-* без собственного warmup.target прогрев не добавляет
+        Object extVal = m.get("extend");
+        if (extVal != null && !(extVal instanceof Boolean)) {
+            throw new IllegalArgumentException("Операция «" + op.name() + "»: поле warmup.extend должно быть boolean");
+        }
+        boolean extend = Boolean.TRUE.equals(extVal);
+        // У сценариев с фиксированной длительностью (constant-*) без extend=true или ramping-* без собственного warmup.target прогрев не добавляет
         // стадий, а отрезается от начала самого сценария: если прогрев >= длительности сценария, на основную фазу не останется времени
-        if (!ramping(op.executor()) && op.scenario().get("duration") != null) {
+        if (!ramping(op.executor()) && !extend && op.scenario().get("duration") != null) {
             double durSec = ConfigDuration.seconds(op.scenario().get("duration"), 0);
             if (durSec > 0 && sec >= durSec) {
                 throw new IllegalArgumentException("Операция «" + op.name() + "»: длительность прогрева (" + Math.round(sec)
@@ -413,7 +418,17 @@ public final class K6ConfigGenerator {
      * сценария (если оно задано) и его собственные стадии. Исполнитель остаётся прежним.
      */
     private static void applyWarmup(OperationSpec op, ObjectNode sc, Map<?, ?> warm, int gens) {
-        if (warm.get("stages") != null || !ramping(op.executor()) || !(warm.get("target") instanceof Number num)) {
+        if (!ramping(op.executor())) {
+            if (Boolean.TRUE.equals(warm.get("extend")) && sc.has("duration")) {
+                double baseDur = ConfigDuration.seconds(sc.get("duration"), 0);
+                long warmSec = Math.round(warmupDurationSec(warm.get("duration")));
+                if (baseDur > 0 && warmSec > 0) {
+                    sc.put("duration", Math.round(baseDur + warmSec) + "s");
+                }
+            }
+            return;
+        }
+        if (warm.get("stages") != null || !(warm.get("target") instanceof Number num)) {
             return; // прогрев - первые стадии самого сценария либо только отрезок времени: стадии не меняются
         }
         long sec = Math.round(warmupDurationSec(warm.get("duration")));
@@ -422,18 +437,23 @@ public final class K6ConfigGenerator {
         // k6 анмаршалит startVUs/startRate и stages[].target как int64 — всегда пишем целое число
         long target = vu ? Math.max(gens, Math.max(1L, Math.round(wt))) : Math.max(1L, Math.round(wt));
         String startField = vu ? "startVUs" : "startRate";
-        boolean hasTransition = sc.has(startField) && sec > 1;
+        long origStart = sc.path(startField).asLong(0);
+        boolean needReturn = origStart != target;
+        boolean hasTransition = needReturn && sec > 1;
         long warmHoldSec = hasTransition ? sec - 1 : sec;
         ArrayNode stages = MAPPER.createArrayNode();
         stages.addObject().put("duration", warmHoldSec + "s").put("target", target);
         if (hasTransition) {
-            stages.addObject().put("duration", "1s").set("target", sc.get(startField).deepCopy());
-        } else if (sc.has(startField)) {
-            stages.addObject().put("duration", "0s").set("target", sc.get(startField).deepCopy());
+            stages.addObject().put("duration", "1s").put("target", origStart);
+        } else if (needReturn) {
+            stages.addObject().put("duration", "0s").put("target", origStart);
         }
         sc.path("stages").forEach(stages::add);
         if (!vu && !sc.has("timeUnit")) {
             sc.put("timeUnit", "1s");
+        }
+        if (sc.path("maxVUs").isNumber() && sc.get("maxVUs").asLong() < target) {
+            sc.put("maxVUs", target);
         }
         sc.set("stages", stages);
         sc.put(startField, target);
@@ -557,7 +577,8 @@ public final class K6ConfigGenerator {
         if (warm != null) {
             applyWarmup(op, sc, warm, gens);
         }
-        long vus = Math.max(number(params.get("vus")), Math.max(number(params.get("preAllocatedVUs")), number(params.get("maxVUs"))));
+        long maxVusVal = Math.max(number(params.get("maxVUs")), sc.path("maxVUs").asLong(0));
+        long vus = Math.max(number(params.get("vus")), Math.max(number(params.get("preAllocatedVUs")), maxVusVal));
         long pre = Math.max(number(params.get("vus")), number(params.get("preAllocatedVUs")));
         if ("ramping-vus".equals(op.executor())) {
             long peakStageVu = sc.path("startVUs").asLong(0);

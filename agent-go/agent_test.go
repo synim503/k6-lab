@@ -2,6 +2,7 @@ package main
 
 import (
 	"archive/zip"
+	"context"
 	"encoding/json"
 	"os"
 	"path/filepath"
@@ -118,7 +119,7 @@ func TestSplitDataIsDisjointAndKeepsHeader(t *testing.T) {
 		_ = os.WriteFile(f, []byte(sb.String()), 0o644)
 		a, _ := parseFraction(s[0])
 		b, _ := parseFraction(s[1])
-		total, _, _, err := splitData(f, a, b, true)
+		total, _, _, err := splitData(context.Background(), f, a, b, true)
 		if err != nil || total != 20 {
 			t.Fatalf("%v total=%d", err, total)
 		}
@@ -200,13 +201,13 @@ func TestExtractZipRejectsPathTraversal(t *testing.T) {
 		_ = f.Close()
 		return p
 	}
-	if err := extractZip(mk("../evil.txt"), filepath.Join(dir, "out1")); err == nil {
+	if err := extractZip(context.Background(), mk("../evil.txt"), filepath.Join(dir, "out1")); err == nil {
 		t.Fatal("ожидался отказ для ../")
 	}
-	if err := extractZip(mk("/abs.txt"), filepath.Join(dir, "out2")); err == nil {
+	if err := extractZip(context.Background(), mk("/abs.txt"), filepath.Join(dir, "out2")); err == nil {
 		t.Fatal("ожидался отказ для абсолютного пути")
 	}
-	if err := extractZip(mk("ok/main.js"), filepath.Join(dir, "out3")); err != nil {
+	if err := extractZip(context.Background(), mk("ok/main.js"), filepath.Join(dir, "out3")); err != nil {
 		t.Fatal(err)
 	}
 	if _, err := os.Stat(filepath.Join(dir, "out3", "ok", "main.js")); err != nil {

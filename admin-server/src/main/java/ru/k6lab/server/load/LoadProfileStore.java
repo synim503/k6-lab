@@ -247,6 +247,7 @@ public class LoadProfileStore {
     }
 
     /** Переименовывает профиль нагрузки (с проверкой уникальности имени в пределах скрипта). */
+    @org.springframework.transaction.annotation.Transactional
     public Profile rename(long scriptId, long id, String newName, String user) {
         String n = newName == null ? "" : newName.strip();
         if (n.isEmpty() || n.length() > 120) {
@@ -270,6 +271,7 @@ public class LoadProfileStore {
     }
 
     /** Создаёт копию профиля нагрузки с уникальным именем в той же папке. */
+    @org.springframework.transaction.annotation.Transactional
     public Profile duplicate(long scriptId, long id, String user) {
         Profile src = find(scriptId, id).orElseThrow(() -> new IllegalArgumentException("Профиль не найден"));
         java.util.Set<String> names = new java.util.HashSet<>();

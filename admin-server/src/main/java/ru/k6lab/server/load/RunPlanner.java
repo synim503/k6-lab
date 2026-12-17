@@ -159,7 +159,9 @@ public class RunPlanner {
                         if (!singleWithRamp.isEmpty()) {
                             steps = singleWithRamp;
                         } else {
-                            int ramp = (int) Math.min(warmEnd, Math.max(0, spanSec - 1));
+                            int minStartSec = minScenarioStartSec(finalConfig);
+                            int preHoldSec = Math.max(warmEnd, minStartSec);
+                            int ramp = (int) Math.min(preHoldSec, Math.max(0, spanSec - 1));
                             double pct = built != null ? singleLevelPct(finalConfig, nominalRates, nominalVus) : 100.0;
                             String lbl = pct == Math.rint(pct)
                                     ? String.format(Locale.ROOT, "%.0f%%", pct)
@@ -268,6 +270,20 @@ public class RunPlanner {
             }
         }
         return out;
+    }
+
+    private static int minScenarioStartSec(JsonNode finalConfig) {
+        JsonNode scenarios = finalConfig == null ? null : finalConfig.path("scenarios");
+        if (scenarios == null || !scenarios.isObject() || scenarios.isEmpty()) {
+            return 0;
+        }
+        double minStart = Double.POSITIVE_INFINITY;
+        for (var it = scenarios.fields(); it.hasNext(); ) {
+            JsonNode sc = it.next().getValue();
+            double st = Math.max(0, ru.k6lab.core.k6config.ConfigDuration.seconds(sc.path("startTime"), 0));
+            minStart = Math.min(minStart, st);
+        }
+        return Double.isFinite(minStart) && minStart > 0 ? (int) Math.round(minStart) : 0;
     }
 
     private static double singleLevelPct(JsonNode finalConfig,

@@ -229,12 +229,18 @@ public class RunApiController {
         }
         List<K6Flag> flags = K6Flag.parse(flagIds);
 
+        List<Long> explicitIds = req.generatorIds() == null
+                ? List.of()
+                : req.generatorIds().stream().filter(java.util.Objects::nonNull).distinct().sorted().toList();
         List<Long> chosen;
-        boolean poolMode = req.generatorIds() == null || req.generatorIds().isEmpty();
+        boolean poolMode = explicitIds.isEmpty();
         if (!poolMode) {
-            chosen = req.generatorIds().stream().sorted().toList();
+            chosen = explicitIds;
         } else {
-            int n = req.count() == null ? scripts.get(id).getGeneratorCount() : req.count();
+            Integer profCount = req.count() == null && req.profileId() != null
+                    ? LoadService.profileGeneratorCount(profileStore.find(id, req.profileId()).orElse(null))
+                    : null;
+            int n = req.count() != null ? req.count() : (profCount != null ? profCount : scripts.get(id).getGeneratorCount());
             if (n < 1) {
                 throw new IllegalArgumentException("Число генераторов должно быть не меньше 1");
             }
@@ -435,6 +441,9 @@ public class RunApiController {
             cm.put("agg", cc.normalizedAgg());
             cm.put("aggTitle", cc.aggTitle());
             cm.put("aggShort", cc.aggShortTitle());
+            if (cc.sourceId() != null) {
+                cm.put("sourceId", cc.sourceId());
+            }
             return cm;
         }).toList());
         out.put("generators", rv.generators().stream().map(gv -> {

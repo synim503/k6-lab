@@ -53,11 +53,11 @@ public class AgentMessageService {
     }
 
     private void onHello(AgentSession session, Messages.Hello hello) {
-        long lastSeq = state.onHello(session.generatorId(), hello, session.tokenKind());
-        session.lastSeq(lastSeq);
-        session.lastAckedToAgent(lastSeq);
-        session.lastHello(hello);
-        session.helloReceived(true);
+        java.util.OptionalLong seqOpt = state.onHello(session, hello);
+        if (seqOpt.isEmpty()) {
+            return;
+        }
+        long lastSeq = seqOpt.getAsLong();
         session.send(new Messages.Ack(lastSeq, System.currentTimeMillis()));
         session.send(new Messages.Ping("hello-" + System.nanoTime(), System.currentTimeMillis()));
         log.info("Агент {} подключён (agent {}, k6 {}), продолжаем с seq {}", session.generatorName(),

@@ -37,6 +37,7 @@ import ru.k6lab.server.mcp.McpSchema.PromptSpec;
 import ru.k6lab.server.mcp.McpSchema.ToolSpec;
 import ru.k6lab.server.metrics.PrometheusClient;
 import ru.k6lab.server.metrics.PrometheusSources;
+import ru.k6lab.server.result.ChartTemplateController;
 import ru.k6lab.server.result.ChartTemplateStore;
 import ru.k6lab.server.result.ChartVariableStore;
 import ru.k6lab.server.result.CustomChartService;
@@ -843,18 +844,24 @@ public class McpToolService {
                     }
                     List<K6Flag> flags = K6Flag.parse(flagIds);
 
+                    List<Long> explicitIds = genIds == null
+                            ? List.of()
+                            : genIds.stream().filter(java.util.Objects::nonNull).distinct().sorted().toList();
+                    boolean poolMode = explicitIds.isEmpty();
                     List<Long> chosen;
-                    if (!genIds.isEmpty()) {
-                        chosen = genIds.stream().distinct().sorted().toList();
+                    if (!poolMode) {
+                        chosen = explicitIds;
                     } else {
-                        int n = count != null ? count : (profileId != null && load.profileGeneratorCount(scriptId, profileId) != null
-                                ? load.profileGeneratorCount(scriptId, profileId)
-                                : scripts.get(scriptId).getGeneratorCount());
+                        Integer profCount = count == null && profileId != null
+                                ? LoadService.profileGeneratorCount(profileStore.find(scriptId, profileId).orElse(null))
+                                : null;
+                        int n = count != null ? count : (profCount != null ? profCount : scripts.get(scriptId).getGeneratorCount());
                         if (n < 1) {
                             throw new IllegalArgumentException("Число генераторов должно быть не меньше 1");
                         }
+                        Map<Long, Integer> usedSlots = runs.activeAndQueuedSlotsByGenerator();
                         List<Long> free = generatorRepo.findAll().stream()
-                                .filter(Generator::isAvailableForRuns)
+                                .filter(g -> runs.isGeneratorFreeNow(g, usedSlots))
                                 .sorted(Comparator.comparing(Generator::getName))
                                 .map(Generator::getId)
                                 .toList();
@@ -872,7 +879,7 @@ public class McpToolService {
                         String pName = load.fromProfile(scriptId, profileId).profileName();
                         ov = new RunService.Overrides(null, Map.of(), null, null, profileId, pName);
                     }
-                    Run run = runs.create(new RunService.CreateRequest(scriptId, sel, Run.FailurePolicy.CONTINUE, 120, flags, ov, live));
+                    Run run = runs.create(new RunService.CreateRequest(scriptId, sel, Run.FailurePolicy.CONTINUE, 120, flags, ov, live, poolMode));
                     audit.record("mcp.run.start", "run", run.getId(), Map.of("scriptId", scriptId, "generators", chosen));
                     return Map.of(
                             "ok", true,
@@ -1919,6 +1926,7 @@ public class McpToolService {
             }
         }
 
+        boolean isAdmin = ctx.role() == Role.ADMIN;
         SandboxService.StartResult started = sandbox.startDetailed(new SandboxService.RunRequest(
                 new ArrayList<>(mergedFiles.values()),
                 entrypoint,
@@ -1928,16 +1936,16 @@ public class McpToolService {
                 maxDurationSec,
                 env,
                 flags
-        ), ctx.role() == Role.ADMIN);
+        ), ctx.username(), isAdmin);
         String sessionId = started.id();
 
         sandbox.awaitDone(sessionId, waitSec, java.util.concurrent.TimeUnit.SECONDS);
-        SandboxService.Chunk latest = sandbox.read(sessionId, 0);
+        SandboxService.Chunk latest = sandbox.read(sessionId, 0, ctx.username(), isAdmin);
         boolean timedOutWaiting = false;
         if (!latest.done()) {
             timedOutWaiting = true;
             sandbox.stopByWaitTimeout(sessionId, waitSec, 5_000L);
-            latest = sandbox.read(sessionId, 0);
+            latest = sandbox.read(sessionId, 0, ctx.username(), isAdmin);
         }
 
         List<String> formattedLines = formatSandboxOutput(latest.lines(), maxOutputLines);
@@ -2526,10 +2534,7 @@ public class McpToolService {
         long scriptId = reqLong(args, "scriptId");
         scripts.get(scriptId);
 
-        Map<String, String> scriptVars = optStrMap(args, "scriptVariables");
-        for (var e : scriptVars.entrySet()) {
-            chartVariables.save(scriptId, e.getKey(), e.getValue());
-        }
+        Map<String, String> scriptVars = ChartTemplateController.cleanChartVars(optStrMap(args, "scriptVariables"));
 
         Long chartId = optLong(args, "chartId");
         boolean del = optBool(args, "delete", false);
@@ -2537,17 +2542,23 @@ public class McpToolService {
             if (chartId == null) {
                 throw new IllegalArgumentException("Для удаления графика укажите chartId");
             }
+            for (var e : scriptVars.entrySet()) {
+                chartVariables.save(scriptId, e.getKey(), e.getValue());
+            }
             boolean removed = chartTemplates.delete(scriptId, chartId);
             audit.record("mcp.chart.delete", "chart_template", chartId, Map.of("scriptId", scriptId));
             return Map.of("ok", removed, "deletedChartId", chartId, "chartVariables", chartVariables.map(scriptId));
         }
 
-        String name = optStr(args, "name");
+        String rawName = optStr(args, "name");
         JsonNode qArr = args != null ? args.get("queries") : null;
-        if (name == null && (qArr == null || qArr.isNull()) && !scriptVars.isEmpty()) {
+        if (rawName == null && (qArr == null || qArr.isNull()) && !scriptVars.isEmpty()) {
+            for (var e : scriptVars.entrySet()) {
+                chartVariables.save(scriptId, e.getKey(), e.getValue());
+            }
             return Map.of("ok", true, "scriptId", scriptId, "chartVariables", chartVariables.map(scriptId));
         }
-        if (name == null) {
+        if (rawName == null) {
             throw new IllegalArgumentException("Укажите название графика name");
         }
         if (qArr == null || !qArr.isArray() || qArr.isEmpty()) {
@@ -2556,15 +2567,28 @@ public class McpToolService {
 
         List<ChartTemplateStore.Query> queries = new ArrayList<>();
         for (JsonNode qn : qArr) {
-            String expr = reqStr(qn, "promql");
-            String legend = optStr(qn, "legend");
-            Long srcId = optLong(qn, "sourceId");
-            queries.add(new ChartTemplateStore.Query(expr, legend != null ? legend : "", srcId != null && srcId > 0 ? srcId : null));
+            String expr = reqStr(qn, "promql").strip();
+            if (!expr.isEmpty()) {
+                String legend = optStr(qn, "legend");
+                Long srcId = optLong(qn, "sourceId");
+                queries.add(new ChartTemplateStore.Query(expr, legend != null ? legend.strip() : "", srcId != null && srcId > 0 ? srcId : null));
+            }
         }
-        String unit = optStr(args, "unit");
+        String name = rawName.strip();
+        String rawUnit = optStr(args, "unit");
+        String unit = rawUnit == null || rawUnit.isBlank() ? null : rawUnit.strip();
+        String err = ChartTemplateController.validateChart(name, unit, queries);
+        if (err != null) {
+            throw new IllegalArgumentException(err);
+        }
         boolean enabled = optBool(args, "enabled", true);
-        Map<String, String> localVars = optStrMap(args, "chartVariables");
+        Map<String, String> localVars = (args != null && args.has("chartVariables") && !args.get("chartVariables").isNull())
+                ? ChartTemplateController.cleanChartVars(optStrMap(args, "chartVariables"))
+                : null;
 
+        for (var e : scriptVars.entrySet()) {
+            chartVariables.save(scriptId, e.getKey(), e.getValue());
+        }
         ChartTemplateStore.Template saved = chartTemplates.save(
                 scriptId, chartId, name, queries, unit, enabled, localVars, ctx.username()
         );

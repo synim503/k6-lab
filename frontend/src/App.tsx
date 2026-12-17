@@ -295,13 +295,34 @@ function AuthenticatedRoutes() {
           {/* Интеграции */}
           <Route path="mcp" element={<McpPage />} />
           <Route path="git-repos" element={<GitReposPage />} />
-          <Route path="secrets" element={<SecretsPage />} />
+          <Route
+            path="secrets"
+            element={
+              <CanEditRoute>
+                <SecretsPage />
+              </CanEditRoute>
+            }
+          />
 
           {/* Генераторы и операции */}
           <Route path="generators" element={<GeneratorsListPage />} />
           <Route path="generators/:id" element={<GeneratorDetailPage />} />
-          <Route path="deployments" element={<DeploymentsPage />} />
-          <Route path="deployments/:id" element={<DeploymentDetailPage />} />
+          <Route
+            path="deployments"
+            element={
+              <CanEditRoute>
+                <DeploymentsPage />
+              </CanEditRoute>
+            }
+          />
+          <Route
+            path="deployments/:id"
+            element={
+              <CanEditRoute>
+                <DeploymentDetailPage />
+              </CanEditRoute>
+            }
+          />
 
           {/* Отладчик (доступен инженерам НТ USER и администраторам ADMIN) */}
           <Route

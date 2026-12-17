@@ -719,13 +719,15 @@ export function DashboardPage() {
                   <div className="text-xs text-slate-500">нагрузка, версии, запуск</div>
                 </Card>
               </Link>
-              <Link to="/deployments" className="group block">
-                <Card className="p-3.5 h-full transition-all group-hover:border-indigo-300 group-hover:shadow-sm">
-                  <Wrench className="h-5 w-5 text-indigo-600" />
-                  <div className="font-semibold text-sm text-slate-900 mt-1.5">Операции</div>
-                  <div className="text-xs text-slate-500">установка агентов</div>
-                </Card>
-              </Link>
+              {canEdit && (
+                <Link to="/deployments" className="group block">
+                  <Card className="p-3.5 h-full transition-all group-hover:border-indigo-300 group-hover:shadow-sm">
+                    <Wrench className="h-5 w-5 text-indigo-600" />
+                    <div className="font-semibold text-sm text-slate-900 mt-1.5">Операции</div>
+                    <div className="text-xs text-slate-500">установка агентов</div>
+                  </Card>
+                </Link>
+              )}
               {canEdit && (
                 <Link to="/sandbox" className="group block">
                   <Card className="p-3.5 h-full transition-all group-hover:border-indigo-300 group-hover:shadow-sm">

@@ -141,6 +141,7 @@ public class TlsCertificateService {
 
     private record CachedTlsSnapshot(
             TlsMaterial material,
+            Instant signingCaNotAfter,
             String rootCaPem,
             String serverChainPem,
             List<String> certDns,
@@ -302,14 +303,22 @@ public class TlsCertificateService {
                     if (!loadedChain.isEmpty()) {
                         X509Certificate signingCa = loadedChain.get(0);
                         verifyKeyMatchesCert(loadedKey, signingCa);
-                        // Пользовательский CA (CUSTOM_CA) не перевыпускаем автоматически, пока пользователь сам не заменит его
-                        boolean expiredAutoCa = mode == TlsMode.AUTO_CA
-                                && signingCa.getNotAfter().toInstant().isBefore(Instant.now().plus(AUTO_RENEW_BEFORE_DAYS, ChronoUnit.DAYS));
-                        if (expiredAutoCa) {
-                            log.info("Локальный авто-CA истекает {}, перевыпускаем Root CA", signingCa.getNotAfter());
+                        Instant now = Instant.now();
+                        if (mode == TlsMode.CUSTOM_CA && signingCa.getNotAfter().toInstant().isBefore(now)) {
+                            log.warn("Пользовательский CA ({}) истёк {}, автоматически переключаемся на AUTO_CA",
+                                    signingCa.getSubjectX500Principal().getName(), signingCa.getNotAfter().toInstant());
+                            mode = TlsMode.AUTO_CA;
+                            saveMode(dir, TlsMode.AUTO_CA);
                         } else {
-                            caChain = loadedChain;
-                            caKey = loadedKey;
+                            // Пользовательский CA (CUSTOM_CA) не перевыпускаем автоматически, пока он действителен и пользователь сам не заменит его
+                            boolean expiredAutoCa = mode == TlsMode.AUTO_CA
+                                    && signingCa.getNotAfter().toInstant().isBefore(now.plus(AUTO_RENEW_BEFORE_DAYS, ChronoUnit.DAYS));
+                            if (expiredAutoCa) {
+                                log.info("Локальный авто-CA истекает {}, перевыпускаем Root CA", signingCa.getNotAfter());
+                            } else {
+                                caChain = loadedChain;
+                                caKey = loadedKey;
+                            }
                         }
                     }
                 } catch (Exception e) {
@@ -346,13 +355,18 @@ public class TlsCertificateService {
                     if (!existingSrvChain.isEmpty()) {
                         srvCert = existingSrvChain.get(0);
                         srvKey = parsePemPrivateKey(Files.readString(srvKeyPath, StandardCharsets.UTF_8), null);
-                        Instant renewThreshold = Instant.now().plus(AUTO_RENEW_BEFORE_DAYS, ChronoUnit.DAYS);
-                        if (srvCert.getNotAfter().toInstant().isBefore(renewThreshold)) {
+                        Instant now = Instant.now();
+                        Instant srvNotAfter = srvCert.getNotAfter().toInstant();
+                        Instant renewThreshold = now.plus(AUTO_RENEW_BEFORE_DAYS, ChronoUnit.DAYS);
+                        boolean caCanExtendLeaf = mode == TlsMode.AUTO_CA
+                                || signingCa.getNotAfter().toInstant().isAfter(srvNotAfter.plus(1, ChronoUnit.HOURS));
+                        if (srvNotAfter.isBefore(now) || (srvNotAfter.isBefore(renewThreshold) && caCanExtendLeaf)) {
                             log.info("Серверный TLS-сертификат истекает {}, автоматически продлеваем от активного CA ({})",
                                     srvCert.getNotAfter(), mode);
                             srvCert = null;
                             srvKey = null;
                         } else {
+                            verifyKeyMatchesCert(srvKey, srvCert);
                             srvCert.verify(signingCa.getPublicKey());
                         }
                     }
@@ -671,6 +685,19 @@ public class TlsCertificateService {
             } catch (IOException e) {
                 caPem = toPemEncoded("CERTIFICATE", getEncodedSafe(mat.rootCaCert()));
             }
+            Instant signingCaNotAfter = mat.rootCaCert().getNotAfter().toInstant();
+            if (mat.mode() == TlsMode.CUSTOM_CA) {
+                try {
+                    List<X509Certificate> parsedCa = parsePemCertificatesFromString(caPem);
+                    if (!parsedCa.isEmpty()) {
+                        Instant firstCaNotAfter = parsedCa.get(0).getNotAfter().toInstant();
+                        if (firstCaNotAfter.isBefore(signingCaNotAfter)) {
+                            signingCaNotAfter = firstCaNotAfter;
+                        }
+                    }
+                } catch (Exception ignored) {
+                }
+            }
             String srvPem;
             try {
                 srvPem = Files.readString(mat.serverCertPath(), StandardCharsets.UTF_8);
@@ -686,6 +713,7 @@ public class TlsCertificateService {
             extractCertSans(mat.serverCert(), dns, ips);
             CachedTlsSnapshot loaded = new CachedTlsSnapshot(
                     mat,
+                    signingCaNotAfter,
                     caPem,
                     srvPem,
                     List.copyOf(dns),
@@ -705,11 +733,29 @@ public class TlsCertificateService {
         if (snap == null || nowMs - snap.loadedAtMs() >= SNAPSHOT_TTL_MS) {
             return false;
         }
-        if (!snap.material().tlsDir().equals(tlsDir())) {
+        TlsMaterial mat = snap.material();
+        if (!mat.tlsDir().equals(tlsDir())) {
             return false;
         }
-        Instant renewThreshold = Instant.ofEpochMilli(nowMs).plus(AUTO_RENEW_BEFORE_DAYS, ChronoUnit.DAYS);
-        return !snap.material().serverCert().getNotAfter().toInstant().isBefore(renewThreshold);
+        Instant now = Instant.ofEpochMilli(nowMs);
+        Instant srvNotAfter = mat.serverCert().getNotAfter().toInstant();
+        if (srvNotAfter.isBefore(now)) {
+            return false;
+        }
+        if (mat.mode() == TlsMode.CUSTOM_SERVER_CERT) {
+            return true;
+        }
+        Instant renewThreshold = now.plus(AUTO_RENEW_BEFORE_DAYS, ChronoUnit.DAYS);
+        if (!srvNotAfter.isBefore(renewThreshold)) {
+            return true;
+        }
+        if (mat.mode() == TlsMode.AUTO_CA) {
+            return false;
+        }
+        Instant caNotAfter = snap.signingCaNotAfter() != null
+                ? snap.signingCaNotAfter()
+                : mat.rootCaCert().getNotAfter().toInstant();
+        return !caNotAfter.isAfter(srvNotAfter.plus(1, ChronoUnit.HOURS));
     }
 
     public String rootCaPem() {
@@ -721,6 +767,10 @@ public class TlsCertificateService {
     }
 
     public Map<String, Object> statusDto(String requestHostHeader) {
+        return statusDto(requestHostHeader, true);
+    }
+
+    public Map<String, Object> statusDto(String requestHostHeader, boolean includeAdminDetails) {
         CachedTlsSnapshot snap = getOrLoadSnapshot();
         TlsMaterial mat = snap.material();
         Path dir = mat.tlsDir();
@@ -753,9 +803,9 @@ public class TlsCertificateService {
         out.put("httpsMcpSseUrl", httpsOrigin + "/mcp/sse");
         out.put("rootCaDownloadUrl", "/api/v1/tls/root-ca.crt");
         out.put("serverCertDownloadUrl", "/api/v1/tls/server.crt");
-        out.put("tlsDir", dir.toString());
-        out.put("rootCaFile", mat.rootCaCertPath().toString());
-        out.put("serverCertFile", mat.serverCertPath().toString());
+        out.put("tlsDir", includeAdminDetails ? dir.toString() : null);
+        out.put("rootCaFile", includeAdminDetails ? mat.rootCaCertPath().toString() : null);
+        out.put("serverCertFile", includeAdminDetails ? mat.serverCertPath().toString() : null);
 
         out.put("subject", mat.serverCert().getSubjectX500Principal().getName());
         out.put("issuer", mat.serverCert().getIssuerX500Principal().getName());
@@ -774,7 +824,7 @@ public class TlsCertificateService {
         out.put("dnsSans", certDns);
         out.put("ipSans", certIps);
         out.put("extraSans", savedExtra);
-        out.put("autoDetectedSans", currentAuto.autoDetected());
+        out.put("autoDetectedSans", includeAdminDetails ? currentAuto.autoDetected() : List.of());
 
         String reqHostClean = stripPortFromHostHeader(requestHostHeader);
         boolean sanMatchesHost = reqHostClean == null || reqHostClean.isBlank() || doesSanMatchHost(reqHostClean, certDns, certIps);

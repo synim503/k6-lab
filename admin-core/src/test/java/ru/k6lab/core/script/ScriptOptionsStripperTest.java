@@ -123,4 +123,56 @@ class ScriptOptionsStripperTest {
         assertThat(r2.removed()).containsExactly("vus", "duration");
         assertThat(r2.source()).contains("const options = {};").doesNotContain("export const options = {};").contains("export { options };");
     }
+
+    @Test
+    void ignoresReexportsAndFunctionLocalOptionsAndStripsMultipleTopLevelDeclarationsInReverseOrder() {
+        // 1. export { options } from './shared.js' — это реэкспорт из другого модуля, локальная переменная options внутри функции не трогается
+        String reexport = """
+                import http from 'k6/http';
+                export { options } from './shared-options.js';
+                export default function () {
+                  const options = { tags: { endpoint: 'pay' }, timeout: '5s' };
+                  http.get('http://localhost/pay', options);
+                }
+                """;
+        var rReexport = ScriptOptionsStripper.strip(reexport);
+        assertThat(rReexport.changed()).isFalse();
+        assertThat(rReexport.source()).isEqualTo(reexport);
+
+        // 2. Локальная const options = { tags: ... } в функции перед верхнеуровневой const options = { vus: 10 }; export { options }
+        String localPlusTop = """
+                function makeReqParams() {
+                  const options = { tags: { name: 'inner' }, headers: { 'X-Test': '1' } };
+                  return options;
+                }
+                const options = {
+                  vus: 10,
+                  duration: '30s',
+                  insecureSkipTLSVerify: true,
+                };
+                export { options };
+                export default function () {}
+                """;
+        var rLocal = ScriptOptionsStripper.strip(localPlusTop);
+        assertThat(rLocal.removed()).containsExactly("vus", "duration");
+        assertThat(rLocal.source())
+                .contains("const options = { tags: { name: 'inner' }, headers: { 'X-Test': '1' } };")
+                .contains("insecureSkipTLSVerify: true")
+                .doesNotContain("vus: 10")
+                .doesNotContain("duration: '30s'");
+
+        // 3. Несколько валидных верхнеуровневых деклараций options обрабатываются в обратном порядке смещений без поломки индексов
+        String multiTop = """
+                var options = { vus: 5, userAgent: 'k6-a' };
+                export var options = { duration: '2m', batch: 10 };
+                export default function () {}
+                """;
+        var rMulti = ScriptOptionsStripper.strip(multiTop);
+        assertThat(rMulti.removed()).containsExactly("vus", "duration");
+        assertThat(rMulti.source())
+                .contains("userAgent: 'k6-a'")
+                .contains("batch: 10")
+                .doesNotContain("vus: 5")
+                .doesNotContain("duration: '2m'");
+    }
 }

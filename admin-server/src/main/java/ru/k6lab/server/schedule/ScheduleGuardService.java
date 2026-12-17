@@ -280,9 +280,19 @@ public class ScheduleGuardService {
 
     // ------------------------------------------------------------------ жизненный цикл планировщика
 
-    /** После завершения любого прогона асинхронно проверяет правила с runWhen = AFTER_RUN или BOTH. */
+    /** После завершения любого фактически стартовавшего прогона асинхронно проверяет правила с runWhen = AFTER_RUN или BOTH. */
     @EventListener
     public void onRunFinished(RunOrchestrator.RunFinished ev) {
+        final Long resolvedScriptId;
+        if (runs != null) {
+            Run finishedRun = runs.findById(ev.runId()).orElse(null);
+            if (finishedRun == null || finishedRun.getStartedAt() == null) {
+                return;
+            }
+            resolvedScriptId = finishedRun.getScriptId();
+        } else {
+            resolvedScriptId = null;
+        }
         List<ScheduleGuardStore.Guard> list = store.enabled().stream()
                 .filter(g -> g.runWhen().onAfterRun())
                 .toList();
@@ -290,10 +300,13 @@ public class ScheduleGuardService {
             return;
         }
         afterRunExecutor.submit(() -> {
-            Long scriptId = runs != null ? runs.findById(ev.runId()).map(Run::getScriptId).orElse(null) : null;
             for (ScheduleGuardStore.Guard g : list) {
                 try {
-                    checkAndRun(g.id(), true, false, false, "after_run#" + ev.runId(), scriptId, ev.runId());
+                    ScheduleGuardStore.Guard fresh = store.find(g.id()).orElse(null);
+                    if (fresh == null || !fresh.enabled() || !fresh.runWhen().onAfterRun()) {
+                        continue;
+                    }
+                    checkAndRun(fresh.id(), true, false, false, "after_run#" + ev.runId(), resolvedScriptId, ev.runId());
                 } catch (RuntimeException e) {
                     log.warn("Автопроверка #{} («{}») после run #{} завершилась ошибкой: {}", g.id(), g.name(), ev.runId(), e.toString());
                 }

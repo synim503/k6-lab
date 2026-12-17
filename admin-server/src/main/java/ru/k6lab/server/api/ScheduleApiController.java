@@ -1,5 +1,6 @@
 package ru.k6lab.server.api;
 
+import org.springframework.beans.factory.annotation.Autowired;
 import org.springframework.security.access.prepost.PreAuthorize;
 import org.springframework.security.core.Authentication;
 import org.springframework.web.bind.annotation.GetMapping;
@@ -17,6 +18,8 @@ import ru.k6lab.server.load.LoadService;
 import ru.k6lab.server.load.ProfileImportService;
 import ru.k6lab.server.load.RunPlan;
 import ru.k6lab.server.load.RunPlanner;
+import ru.k6lab.server.run.RunService;
+import ru.k6lab.server.run.RunViewService;
 import ru.k6lab.server.schedule.ScheduleGuardService;
 import ru.k6lab.server.schedule.ScheduleGuardStore;
 import ru.k6lab.server.schedule.ScheduleImportService;
@@ -29,9 +32,9 @@ import ru.k6lab.server.script.ScriptVersion;
 import ru.k6lab.server.ssh.SshCredentialService;
 
 import java.io.IOException;
-import java.nio.charset.StandardCharsets;
 import java.security.Principal;
 import java.time.Instant;
+import java.util.ArrayList;
 import java.util.Comparator;
 import java.util.HashMap;
 import java.util.LinkedHashMap;
@@ -55,7 +58,8 @@ public class ScheduleApiController {
     private final RunPlanner planner;
     private final GeneratorRepository generators;
     private final SshCredentialService sshCreds;
-    private final ru.k6lab.server.run.RunService runService;
+    private final RunService runService;
+    private final RunViewService runViews;
 
     private record CachedProfileMeta(long profileUpdatedMs, long versionId, int durationSec,
                                      Integer generatorCount, boolean valid, int opsCount) {
@@ -72,7 +76,18 @@ public class ScheduleApiController {
                                  ScheduleGuardService guards, ScriptService scripts,
                                  LoadProfileStore profiles, LoadService load, RunPlanner planner,
                                  GeneratorRepository generators, SshCredentialService sshCreds,
-                                 ru.k6lab.server.run.RunService runService) {
+                                 RunService runService) {
+        this(schedule, timeline, scheduleImport, profileImport, guards, scripts, profiles, load, planner,
+                generators, sshCreds, runService, null);
+    }
+
+    @Autowired
+    public ScheduleApiController(ScheduledRunService schedule, ScheduleTimelineService timeline,
+                                 ScheduleImportService scheduleImport, ProfileImportService profileImport,
+                                 ScheduleGuardService guards, ScriptService scripts,
+                                 LoadProfileStore profiles, LoadService load, RunPlanner planner,
+                                 GeneratorRepository generators, SshCredentialService sshCreds,
+                                 RunService runService, RunViewService runViews) {
         this.schedule = schedule;
         this.timeline = timeline;
         this.scheduleImport = scheduleImport;
@@ -85,6 +100,7 @@ public class ScheduleApiController {
         this.generators = generators;
         this.sshCreds = sshCreds;
         this.runService = runService;
+        this.runViews = runViews;
     }
 
     public record IdsReq(List<Long> ids, String position) {
@@ -164,7 +180,10 @@ public class ScheduleApiController {
         Map<String, Object> out = new LinkedHashMap<>();
         out.put("paused", schedule.paused());
         out.put("pauseReason", schedule.pauseReason());
-        out.put("activeRuns", runService.activeRuns().stream().map(DashboardApiController::toRunSummaryDto).toList());
+        List<Map<String, Object>> activeRunDtos = runViews != null
+                ? runViews.views(runService.activeAndQueuedRuns()).stream().map(DashboardApiController::toRunViewDto).toList()
+                : runService.activeAndQueuedRuns().stream().map(DashboardApiController::toRunSummaryDto).toList();
+        out.put("activeRuns", activeRunDtos);
         out.put("items", items);
         out.put("timeline", timeline.overview());
         out.put("guards", guards.list().stream().map(g -> toGuardDto(g, isAdmin)).toList());
@@ -285,7 +304,7 @@ public class ScheduleApiController {
                                               @RequestParam(required = false) MultipartFile file,
                                               @RequestParam(required = false) Integer gapMinutes,
                                               Principal user) throws IOException {
-        String body = file != null && !file.isEmpty() ? new String(file.getBytes(), StandardCharsets.UTF_8) : json;
+        String body = LoadApiController.readBoundedImportJson(json, file);
         var created = scheduleImport.importTests(body, gapMinutes, user != null ? user.getName() : "system");
         return Map.of("ok", true, "count", created.size(), "message", "Запланировано запусков: " + created.size());
     }
@@ -309,9 +328,13 @@ public class ScheduleApiController {
                                               @RequestParam(defaultValue = "false") boolean scheduleSequential,
                                               @RequestParam(required = false) String runAt,
                                               @RequestParam(required = false) Integer count,
+                                              @RequestParam(required = false) Integer repeatCount,
                                               @RequestParam(defaultValue = "5") int gapMinutes,
                                               @RequestParam(defaultValue = "true") boolean shift,
                                               Principal user) throws IOException {
+        if (repeatCount != null && (repeatCount < 1 || repeatCount > 50)) {
+            throw new IllegalArgumentException("Количество повторов каждого профиля: от 1 до 50");
+        }
         String by = user != null ? user.getName() : "system";
         Instant firstAt = null;
         if (scheduleSequential && runAt != null && !runAt.isBlank()) {
@@ -321,16 +344,21 @@ public class ScheduleApiController {
                 throw new IllegalArgumentException("Некорректная дата и время старта: " + runAt);
             }
         }
-        String body = file != null && !file.isEmpty() ? new String(file.getBytes(), StandardCharsets.UTF_8) : json;
+        String body = LoadApiController.readBoundedImportJson(json, file);
         var done = profileImport.importProfiles(null, body, by);
         long upd = done.stream().filter(ProfileImportService.Imported::updated).count();
         String msg = "Импортировано профилей: " + done.size() + (upd > 0 ? " (обновлено: " + upd + ")" : "");
         int scheduledCount = 0;
         if (scheduleSequential && !done.isEmpty()) {
-            var specs = done.stream()
-                    .map(x -> new ScheduledRunService.SequentialSpec(x.scriptId(), x.profileId()))
-                    .toList();
-            var ids = schedule.scheduleSequential(specs, firstAt, count, Math.max(5, gapMinutes) * 60, shift, by);
+            int repeats = repeatCount != null ? repeatCount : 1;
+            List<ScheduledRunService.SequentialSpec> expandedSpecs = new ArrayList<>(done.size() * repeats);
+            for (var x : done) {
+                var spec = new ScheduledRunService.SequentialSpec(x.scriptId(), x.profileId());
+                for (int r = 0; r < repeats; r++) {
+                    expandedSpecs.add(spec);
+                }
+            }
+            var ids = schedule.scheduleSequential(expandedSpecs, firstAt, count, Math.max(5, gapMinutes) * 60, shift, by);
             scheduledCount = ids.size();
             msg += ". Запланировано последовательно: " + scheduledCount;
         }

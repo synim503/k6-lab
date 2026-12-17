@@ -96,6 +96,46 @@ public final class LiveControlPlan {
         return new LiveControlPlan(List.copyOf(active), total, pacing, vus100, maxPct, maxVus, durationSec);
     }
 
+    /**
+     * Строит и валидирует план живого управления по итоговому JSON-конфигу k6 (для проверки на этапе планирования).
+     */
+    public static LiveControlPlan of(com.fasterxml.jackson.databind.JsonNode config, int generatorCount, double startPct, double maxPct) {
+        List<Op> ops = new ArrayList<>();
+        if (config != null && config.path("scenarios").isObject()) {
+            config.path("scenarios").fields().forEachRemaining(entry -> {
+                String name = entry.getKey();
+                com.fasterxml.jackson.databind.JsonNode sc = entry.getValue();
+                String executor = sc.path("executor").asText("");
+                String execFn = sc.hasNonNull("exec") ? sc.get("exec").asText() : "default";
+                double rate = 0;
+                if ("constant-arrival-rate".equals(executor)) {
+                    double unit = ConfigDuration.seconds(sc.path("timeUnit"), 1.0);
+                    if (unit > 0) {
+                        rate = sc.path("rate").asDouble(0) / unit;
+                    }
+                } else if ("ramping-arrival-rate".equals(executor)) {
+                    double unit = ConfigDuration.seconds(sc.path("timeUnit"), 1.0);
+                    if (unit > 0) {
+                        double peak = sc.path("startRate").asDouble(0);
+                        for (com.fasterxml.jackson.databind.JsonNode st : sc.path("stages")) {
+                            peak = Math.max(peak, st.path("target").asDouble(0));
+                        }
+                        rate = peak / unit;
+                    }
+                }
+                if (Double.isFinite(rate) && rate > 0) {
+                    ops.add(new Op(name, execFn, rate, 0.3));
+                }
+            });
+        }
+        int durationSec = (int) Math.max(60, ConfigDuration.of(config).totalSec());
+        LiveControlPlan plan = of(ops, maxPct, durationSec, generatorCount);
+        if (!Double.isFinite(startPct) || startPct < 1 || startPct > plan.maxPct()) {
+            throw new IllegalArgumentException("Стартовый уровень живого прогона: от 1 до " + (int) plan.maxPct() + " %");
+        }
+        return plan;
+    }
+
     /** Число VU (на весь кластер) для уровня в процентах, в пределах [0, maxVus]. */
     public int vusFor(double levelPct) {
         if (!Double.isFinite(levelPct) || levelPct <= 0) {
@@ -190,7 +230,12 @@ public final class LiveControlPlan {
                 "export * from '" + q + "';",
                 "",
                 "let PLAN = null, PACING = 1000, TOTAL = 0, cur = null, warmed = false;",
-                "let ctrlUrl = '', ctrlVer = 1, lastSync = 0, lastIterEnd = 0;",
+                "let ctrlUrl = '', ctrlVer = 1, lastSync = 0, syncIntervalMs = 1000, lastIterEnd = 0;",
+                "",
+                "function pollIntervalMs() {",
+                "  const vu = typeof __VU === 'number' && __VU > 0 ? __VU : 0;",
+                "  return vu > 200 ? Math.min(3000, 500 + (vu % 1000) + Math.floor(vu / 2)) : 500 + (vu % 500);",
+                "}",
                 "",
                 "function fnOf(o) { return o.fn === 'default' ? __m.default : __m[o.fn]; }",
                 "",
@@ -225,20 +270,19 @@ public final class LiveControlPlan {
                 "  if (PLAN.length === 0) console.error('k6-lab: в плане живого прогона нет доступных функций операций');",
                 "  PACING = Math.max(1, Number(__ENV.K6LAB_LIVE_PACING_MS) || 1000);",
                 "  ctrlUrl = (__ENV.K6LAB_LIVE_CTRL_URL || '').trim();",
+                "  syncIntervalMs = pollIntervalMs();",
                 "  lastSync = Date.now();",
                 "}",
                 "",
                 "function syncPlan(force) {",
                 "  if (!ctrlUrl) return;",
                 "  const now = Date.now();",
-                "  if (!force && now - lastSync < 1500) return;",
+                "  if (!force && now - lastSync < syncIntervalMs) return;",
                 "  lastSync = now;",
                 "  exec.vu.metrics.tags.scenario = '" + SCENARIO + "';",
                 "  try {",
-                "    const r = __http.get(ctrlUrl + '?v=' + ctrlVer, {",
-                "      tags: { k6lab_internal: '1', name: 'k6lab_live_ctrl' },",
-                "      timeout: '1s',",
-                "    });",
+                "    const planUrl = ctrlUrl + '?v=' + ctrlVer;",
+                "    const r = __http.get(planUrl, { timeout: '1s', tags: { k6lab_internal: 'true', name: 'k6lab_live_ctrl' } });",
                 "    if (r && r.status === 200 && r.body) {",
                 "      const d = JSON.parse(r.body);",
                 "      if (d && typeof d.v === 'number' && d.v !== ctrlVer) {",

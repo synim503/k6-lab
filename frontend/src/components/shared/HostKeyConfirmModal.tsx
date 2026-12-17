@@ -50,7 +50,11 @@ export function HostKeyConfirmModal({
       title={
         <span className="flex items-center gap-2">
           <ShieldAlert className="h-4 w-4 text-amber-500" />
-          {prompt?.mismatch ? 'Ключ SSH-хоста изменился' : 'Подтвердите SSH-ключ Git-сервера'}
+          {prompt?.mismatch
+            ? 'Ключ SSH-хоста изменился'
+            : prompt?.repoId != null
+              ? 'Подтвердите SSH-ключ Git-сервера'
+              : 'Подтвердите SSH-ключ хоста'}
         </span>
       }
       footer={
@@ -76,7 +80,9 @@ export function HostKeyConfirmModal({
           <p className="text-slate-600 dark:text-slate-400">
             {prompt.mismatch
               ? 'Сервер предъявил новый SSH-ключ, отличный от ранее сохранённого в known_hosts.'
-              : 'Первое подключение к Git-серверу по SSH. Проверьте отпечаток ключа и добавьте хост в доверенные:'}
+              : prompt.repoId != null
+                ? 'Первое подключение к Git-серверу по SSH. Проверьте отпечаток ключа и добавьте хост в доверенные:'
+                : 'Первое подключение к SSH-хосту. Проверьте отпечаток ключа и добавьте хост в доверенные:'}
           </p>
           <div>
             Хост:{' '}

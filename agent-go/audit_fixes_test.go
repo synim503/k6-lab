@@ -493,7 +493,7 @@ func TestK6VersionCachedByModTimeAndSize(t *testing.T) {
 	defer conn.Close()
 
 	for i := 0; i < 5; i++ {
-		v := conn.k6Version()
+		v := conn.k6Version(context.Background())
 		if v == nil || *v != "1.7.1" {
 			t.Fatalf("ожидалась версия 1.7.1, получено %v", v)
 		}
@@ -516,7 +516,7 @@ func TestK6VersionCachedByModTimeAndSize(t *testing.T) {
 	if err := os.WriteFile(k6Bin, []byte(updated), 0o755); err != nil {
 		t.Fatal(err)
 	}
-	v2 := conn.k6Version()
+	v2 := conn.k6Version(context.Background())
 	if v2 == nil || *v2 != "1.8.0-ext" {
 		t.Fatalf("после изменения размера бинаря кэш должен обновиться до 1.8.0-ext, получено %v", v2)
 	}
@@ -635,7 +635,7 @@ func TestSplitDataAndCountRowsHugeLineZeroOOM(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	rows, err := countRows(path, true)
+	rows, err := countRows(context.Background(), path, true)
 	if err != nil || rows != 3 {
 		t.Fatalf("countRows на длинных строках: got %d, err=%v", rows, err)
 	}
@@ -643,7 +643,7 @@ func TestSplitDataAndCountRowsHugeLineZeroOOM(t *testing.T) {
 	// Берём средний сегмент [1/3, 2/3) -> должна остаться только hugeRow2
 	s, _ := parseFraction("1/3")
 	e, _ := parseFraction("2/3")
-	total, from, to, err := splitData(path, s, e, true)
+	total, from, to, err := splitData(context.Background(), path, s, e, true)
 	if err != nil || total != 3 || from != 1 || to != 2 {
 		t.Fatalf("splitData: total=%d from=%d to=%d err=%v", total, from, to, err)
 	}

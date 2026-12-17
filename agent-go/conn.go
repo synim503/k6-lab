@@ -138,11 +138,25 @@ func (c *Conn) enqueueAck(upTo int64) {
 	}
 }
 
+func (c *Conn) flushPendingAck() {
+	if c.journal == nil {
+		return
+	}
+	if target := c.ackTarget.Load(); target > 0 {
+		c.journal.Ack(target)
+	}
+}
+
 func (c *Conn) startCommandWorker() {
 	go func() {
 		defer close(c.cmdDone)
 		for {
 			c.cmdQMu.Lock()
+			if c.cmdClosed {
+				c.cmdQueue = nil
+				c.cmdQMu.Unlock()
+				return
+			}
 			if len(c.cmdQueue) > 0 {
 				item := c.cmdQueue[0]
 				c.cmdQueue[0] = queuedCmd{}
@@ -154,11 +168,7 @@ func (c *Conn) startCommandWorker() {
 				c.handleCommand(item.typ, item.data)
 				continue
 			}
-			closed := c.cmdClosed
 			c.cmdQMu.Unlock()
-			if closed {
-				return
-			}
 			select {
 			case <-c.cmdWake:
 			case <-c.cmdStop:
@@ -188,6 +198,7 @@ func (c *Conn) Close() {
 	c.closeOnce.Do(func() {
 		c.cmdQMu.Lock()
 		c.cmdClosed = true
+		c.cmdQueue = nil
 		c.cmdQMu.Unlock()
 		c.workerOnce.Do(func() {
 			close(c.cmdDone)
@@ -330,7 +341,10 @@ func (c *Conn) session(ctx context.Context) {
 		return nil
 	})
 
-	ackedSeq, err := c.sendHelloLocked(ws)
+	sessCtx, cancelSess := context.WithCancel(ctx)
+	defer cancelSess()
+
+	ackedSeq, err := c.sendHelloLocked(sessCtx, ws)
 	if err != nil {
 		logf("Ошибка отправки HELLO: %v", err)
 		return
@@ -364,30 +378,41 @@ func (c *Conn) session(ctx context.Context) {
 	}()
 
 	stopHB := make(chan struct{})
+	hbDone := make(chan struct{})
 	defer func() {
 		close(stopHB)
+		cancelSess()
 		c.clearWS(ws)
 		_ = ws.Close()
+		<-hbDone
 		<-readDone
 	}()
 
 	go func() { // heartbeat + WebSocket Ping
+		defer close(hbDone)
 		t := time.NewTicker(c.cfg.HeartbeatInterval)
 		defer t.Stop()
 		for {
 			select {
 			case <-t.C:
+				snap := c.metrics.Snapshot(c.k6Version(sessCtx), version, c.runs.ActiveRunIDs())
+				if sessCtx.Err() != nil {
+					return
+				}
+				hbBytes, merr := json.Marshal(snap)
 				c.wsMu.Lock()
 				if c.wsActive == ws {
 					_ = ws.WriteControl(websocket.PingMessage, nil, time.Now().Add(5*time.Second))
+					if merr == nil {
+						_ = c.writeLocked(ws, hbBytes)
+					}
 				}
 				c.wsMu.Unlock()
-				c.SendTransient(c.metrics.Snapshot(c.k6Version(), version, c.runs.ActiveRunIDs()))
 			case <-stopHB:
 				return
 			case <-readDone:
 				return
-			case <-ctx.Done():
+			case <-sessCtx.Done():
 				c.clearWS(ws)
 				_ = ws.Close()
 				return
@@ -395,7 +420,7 @@ func (c *Conn) session(ctx context.Context) {
 		}
 	}()
 
-	if err := c.streamReplayAndActivate(ctx, ws, ackedSeq, readDone); err != nil {
+	if err := c.streamReplayAndActivate(sessCtx, ws, ackedSeq, readDone); err != nil {
 		if !errors.Is(err, errSessionClosed) && ctx.Err() == nil {
 			logf("Ошибка потокового реплея журнала: %v", err)
 		}
@@ -408,9 +433,9 @@ func (c *Conn) session(ctx context.Context) {
 	}
 }
 
-func (c *Conn) sendHelloLocked(ws *websocket.Conn) (int64, error) {
-	// k6Version() вызываем вне emitMu, а срез seq/runs снимаем атомарно под emitMu
-	k6Ver := c.k6Version()
+func (c *Conn) sendHelloLocked(ctx context.Context, ws *websocket.Conn) (int64, error) {
+	// k6Version(ctx) вызываем вне emitMu, а срез seq/runs снимаем атомарно под emitMu
+	k6Ver := c.k6Version(ctx)
 	c.emitMu.Lock()
 	defer c.emitMu.Unlock()
 	var ackedSeq, lastSeq int64
@@ -579,6 +604,9 @@ func (c *Conn) handleCommand(typ string, data []byte) {
 		}
 		c.recMu.Unlock()
 	}
+	if typ == "CLEANUP" {
+		c.flushPendingAck()
+	}
 	ack := c.runs.HandleCommand(typ, data)
 	if ack.Ok && cmdID != "" {
 		c.recMu.Lock()
@@ -600,10 +628,16 @@ var k6VersionRe = regexp.MustCompile(`(?:^|\S*[/\\])(?:x?k6\S*)\s+v?(\S+)`)
 
 // k6Version - версия установленного k6, кэшируется по (ModTime, Size) бинарного файла c.cfg.K6Path,
 // чтобы не форкать тяжёлый xk6 каждые 60 с во время нагрузочного теста.
-func (c *Conn) k6Version() *string {
+func (c *Conn) k6Version(ctx context.Context) *string {
+	if ctx == nil {
+		ctx = context.Background()
+	}
 	c.k6mu.Lock()
 	defer c.k6mu.Unlock()
 
+	if ctx.Err() != nil {
+		return c.k6ver
+	}
 	binPath := strings.TrimSpace(c.cfg.K6Path)
 	if binPath == "" {
 		c.k6haveStat = false
@@ -638,10 +672,13 @@ func (c *Conn) k6Version() *string {
 		return c.k6ver
 	}
 
-	c.k6checked = time.Now()
-	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	execCtx, cancel := context.WithTimeout(ctx, 5*time.Second)
 	defer cancel()
-	out, err := exec.CommandContext(ctx, resolvedPath, "version").CombinedOutput()
+	out, err := exec.CommandContext(execCtx, resolvedPath, "version").CombinedOutput()
+	if err != nil && ctx.Err() != nil {
+		return c.k6ver
+	}
+	c.k6checked = time.Now()
 	if err != nil && len(out) == 0 {
 		c.k6haveStat = false
 		c.k6path = resolvedPath

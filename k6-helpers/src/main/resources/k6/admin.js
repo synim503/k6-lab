@@ -42,13 +42,27 @@ function pacingMs() {
     return isNaN(v) || v < 0 ? 0 : v;
 }
 
-const warmEndMs = (function () {
-    const v = parseInt(__ENV.K6LAB_WARMUP_END_MS, 10);
-    return isNaN(v) || v <= 0 ? 0 : v;
-})();
+let cachedWarmRaw;
+let cachedWarmEndMs = 0;
+
+function warmEndMs() {
+    const raw = __ENV.K6LAB_WARMUP_END_MS;
+    if (raw === cachedWarmRaw) {
+        return cachedWarmEndMs;
+    }
+    cachedWarmRaw = raw;
+    if (raw === undefined || raw === '') {
+        cachedWarmEndMs = 0;
+        return 0;
+    }
+    const v = parseInt(raw, 10);
+    cachedWarmEndMs = isNaN(v) || v <= 0 ? 0 : v;
+    return cachedWarmEndMs;
+}
 
 function phase() {
-    return warmEndMs > 0 && exec.instance.currentTestRunDuration < warmEndMs ? 'warmup' : 'main';
+    const endMs = warmEndMs();
+    return endMs > 0 && exec.instance.currentTestRunDuration < endMs ? 'warmup' : 'main';
 }
 
 function recordOpMetrics(started, checksBefore, failed) {

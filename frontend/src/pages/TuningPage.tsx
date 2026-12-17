@@ -100,6 +100,14 @@ interface HostProfileDto {
   findings?: TuningFinding[] | null;
 }
 
+interface HostTuningChangeDto {
+  key: string;
+  previous?: string;
+  requested?: string;
+  applied?: string;
+  ok?: boolean;
+}
+
 interface HostTuningDto {
   id: number;
   generatorId: number;
@@ -108,8 +116,43 @@ interface HostTuningDto {
   appliedBy: string;
   rolledBackAt?: string | null;
   status: string;
-  changes?: Record<string, any> | null;
+  changes?: HostTuningChangeDto[] | Record<string, any> | null;
   error?: string | null;
+}
+
+function normalizeTuningChanges(changes: HostTuningDto['changes']): HostTuningChangeDto[] {
+  if (!changes) return [];
+  if (Array.isArray(changes)) {
+    return changes
+      .filter((c): c is HostTuningChangeDto => Boolean(c && typeof c === 'object' && typeof c.key === 'string' && c.key))
+      .map((c) => ({
+        key: c.key,
+        previous: c.previous != null ? String(c.previous) : undefined,
+        requested: c.requested != null ? String(c.requested) : undefined,
+        applied: c.applied != null ? String(c.applied) : undefined,
+        ok: typeof c.ok === 'boolean' ? c.ok : undefined,
+      }));
+  }
+  if (typeof changes === 'object') {
+    return Object.entries(changes).map(([k, val]) => {
+      if (val && typeof val === 'object') {
+        const prev = val.previous ?? val.before;
+        const app = val.applied ?? val.after;
+        return {
+          key: k,
+          previous: prev != null ? String(prev) : undefined,
+          requested: val.requested != null ? String(val.requested) : undefined,
+          applied: app != null ? String(app) : undefined,
+          ok: typeof val.ok === 'boolean' ? val.ok : undefined,
+        };
+      }
+      return {
+        key: k,
+        applied: val != null ? String(val) : undefined,
+      };
+    });
+  }
+  return [];
 }
 
 interface TuningRow {
@@ -204,9 +247,59 @@ export function TuningPage() {
     }
   }, [profiledRows, refHostId]);
 
+  const filteredRows = useMemo(() => {
+    const q = hostSearch.trim().toLowerCase();
+    if (!q) return rows;
+    return rows.filter((r) => `${r.name} ${r.host}`.toLowerCase().includes(q));
+  }, [rows, hostSearch]);
+
+  const targetIds = useMemo(
+    () => (selectedIds.length > 0 ? selectedIds : (hostSearch.trim() ? filteredRows : rows).map((r) => r.id)),
+    [selectedIds, hostSearch, filteredRows, rows]
+  );
+
+  const showProfileMessages = (res: { messages?: string[] }, requestedCount: number, fallback: string) => {
+    const msgs = res.messages || [];
+    if (msgs.length > 0) {
+      const joined = msgs.join(' · ');
+      if (requestedCount > 0 && msgs.length >= requestedCount) {
+        toast.error(joined);
+      } else {
+        toast.warning(joined);
+      }
+    } else {
+      toast.success(fallback);
+    }
+    qc.invalidateQueries({ queryKey: ['tuning'] });
+  };
+
   const showMessages = (res: { messages?: string[] }, fallback: string) => {
-    if (res.messages && res.messages.length > 0) {
-      toast.success(res.messages.join(' · '));
+    const msgs = res.messages || [];
+    if (msgs.length > 0) {
+      const joined = msgs.join(' · ');
+      const errorRe = /(ошибка|не применилось|нет профиля|занят|не задана)/i;
+      const warnRe = /(частично|нечего откатывать|рекомендаций по настройкам нет)/i;
+      let errCount = 0;
+      let warnCount = 0;
+      for (const m of msgs) {
+        if (errorRe.test(m)) {
+          errCount += 1;
+        } else if (warnRe.test(m)) {
+          warnCount += 1;
+        } else {
+          const partialMatch = m.match(/применено параметров:\s*(\d+)\s*из\s*(\d+)/i);
+          if (partialMatch && Number(partialMatch[1]) < Number(partialMatch[2])) {
+            warnCount += 1;
+          }
+        }
+      }
+      if (errCount === msgs.length) {
+        toast.error(joined);
+      } else if (errCount > 0 || warnCount > 0) {
+        toast.warning(joined);
+      } else {
+        toast.success(joined);
+      }
     } else {
       toast.success(fallback);
     }
@@ -214,12 +307,15 @@ export function TuningPage() {
   };
 
   const profileMut = useMutation({
-    mutationFn: (ids: number[] | null) =>
+    mutationFn: (ids: number[]) =>
       apiFetch<{ messages: string[] }>('/api/v1/tuning/profile', {
         method: 'POST',
-        body: { generatorIds: ids && ids.length > 0 ? ids : null, seconds: Math.max(5, Number(seconds) || 30) },
+        body: {
+          generatorIds: ids,
+          seconds: Math.max(10, Math.min(300, Number(seconds) || 30)),
+        },
       }),
-    onSuccess: (res) => showMessages(res, 'Профилирование запущено'),
+    onSuccess: (res, ids) => showProfileMessages(res, ids.length, 'Профилирование запущено'),
     onError: (e: Error) => toast.error(e.message),
   });
 
@@ -234,10 +330,10 @@ export function TuningPage() {
   });
 
   const rolloutMut = useMutation({
-    mutationFn: ({ sourceId, ids }: { sourceId: number; ids: number[] | null }) =>
+    mutationFn: ({ sourceId, ids }: { sourceId: number; ids: number[] }) =>
       apiFetch<{ messages: string[] }>('/api/v1/tuning/rollout', {
         method: 'POST',
-        body: { sourceId, generatorIds: ids && ids.length > 0 ? ids : null },
+        body: { sourceId, generatorIds: ids },
       }),
     onSuccess: (res) => showMessages(res, 'Настройки эталона раскатаны'),
     onError: (e: Error) => toast.error(e.message),
@@ -284,10 +380,10 @@ export function TuningPage() {
   });
 
   const applyOptMut = useMutation({
-    mutationFn: ({ id, ids }: { id: number; ids: number[] | null }) =>
+    mutationFn: ({ id, ids }: { id: number; ids: number[] }) =>
       apiFetch<{ messages: string[] }>(`/api/v1/tuning/profiles/${id}/apply`, {
         method: 'POST',
-        body: { generatorIds: ids && ids.length > 0 ? ids : null },
+        body: { generatorIds: ids },
       }),
     onSuccess: (res) => showMessages(res, 'Профиль оптимизации применён'),
     onError: (e: Error) => toast.error(e.message),
@@ -339,12 +435,6 @@ export function TuningPage() {
   };
 
   if (isLoading && !data) return <Spinner label="Загрузка тюнинга хостов…" />;
-
-  const filteredRows = rows.filter((r) => {
-    const q = hostSearch.trim().toLowerCase();
-    if (!q) return true;
-    return `${r.name} ${r.host}`.toLowerCase().includes(q);
-  });
 
   const allSelected =
     filteredRows.length > 0 && filteredRows.every((r) => selectedIds.includes(r.id));
@@ -432,13 +522,16 @@ export function TuningPage() {
               )}
               <Button
                 size="xs"
-                disabled={!refHostId}
+                disabled={!refHostId || targetIds.length === 0}
                 loading={rolloutMut.isPending}
                 onClick={async () => {
+                  if (targetIds.length === 0) return;
                   const targetLabel =
                     selectedIds.length > 0
                       ? `выбранных хостах (${selectedIds.length})`
-                      : `всех хостах кластера (${rows.length})`;
+                      : hostSearch.trim()
+                        ? `найденных хостах (${targetIds.length})`
+                        : `всех хостах кластера (${targetIds.length})`;
                   const ok = await confirm({
                     title: 'Раскатать эталонные настройки sysctl?',
                     message: `Параметры ядра Linux с хоста «${refRow?.name || refHostId}» будут применены на ${targetLabel}.`,
@@ -448,7 +541,7 @@ export function TuningPage() {
                   if (ok) {
                     rolloutMut.mutate({
                       sourceId: Number(refHostId),
-                      ids: selectedIds.length > 0 ? selectedIds : null,
+                      ids: targetIds,
                     });
                   }
                 }}
@@ -456,7 +549,9 @@ export function TuningPage() {
                 <Share2 className="h-3.5 w-3.5" />
                 {selectedIds.length > 0
                   ? `Раскатать на выбранные (${selectedIds.length})`
-                  : `Раскатать на все хосты (${rows.length})`}
+                  : hostSearch.trim()
+                    ? `Раскатать на найденные (${targetIds.length})`
+                    : `Раскатать на все хосты (${targetIds.length})`}
               </Button>
             </div>
           </CardHeader>
@@ -502,7 +597,7 @@ export function TuningPage() {
             <div className="flex items-center gap-1.5 ml-2">
               <Input
                 type="number"
-                min={5}
+                min={10}
                 max={300}
                 value={seconds}
                 onChange={(e) => setSeconds(e.target.value)}
@@ -511,11 +606,18 @@ export function TuningPage() {
               <span className="text-xs text-slate-500">сек</span>
               <Button
                 size="sm"
+                disabled={targetIds.length === 0}
                 loading={profileMut.isPending}
-                onClick={() => profileMut.mutate(selectedIds.length > 0 ? selectedIds : null)}
+                onClick={() => {
+                  if (targetIds.length > 0) profileMut.mutate(targetIds);
+                }}
               >
                 <Activity className="h-3.5 w-3.5" />
-                {selectedIds.length > 0 ? `Профилировать (${selectedIds.length})` : 'Профилировать все'}
+                {selectedIds.length > 0
+                  ? `Профилировать (${selectedIds.length})`
+                  : hostSearch.trim()
+                    ? `Профилировать найденные (${targetIds.length})`
+                    : 'Профилировать все'}
               </Button>
             </div>
             <Button
@@ -738,12 +840,16 @@ export function TuningPage() {
                         <Button
                           variant="secondary"
                           size="xs"
+                          disabled={targetIds.length === 0}
                           loading={applyOptMut.isPending && applyOptMut.variables?.id === op.id}
                           onClick={async () => {
+                            if (targetIds.length === 0) return;
                             const targetLabel =
                               selectedIds.length > 0
                                 ? `выбранные хосты (${selectedIds.length})`
-                                : `все хосты кластера (${rows.length})`;
+                                : hostSearch.trim()
+                                  ? `найденные хосты (${targetIds.length})`
+                                  : `все хосты кластера (${targetIds.length})`;
                             const ok = await confirm({
                               title: 'Раскатать профиль оптимизации?',
                               message: `Профиль «${op.name}» (${keys.length} парам. sysctl) будет применён на ${targetLabel}.`,
@@ -753,7 +859,7 @@ export function TuningPage() {
                             if (ok) {
                               applyOptMut.mutate({
                                 id: op.id,
-                                ids: selectedIds.length > 0 ? selectedIds : null,
+                                ids: targetIds,
                               });
                             }
                           }}
@@ -761,7 +867,9 @@ export function TuningPage() {
                           <Play className="h-3 w-3" />
                           {selectedIds.length > 0
                             ? `Раскатать (${selectedIds.length})`
-                            : 'Раскатать на все'}
+                            : hostSearch.trim()
+                              ? `Раскатать (${targetIds.length})`
+                              : 'Раскатать на все'}
                         </Button>
                         <Button
                           variant="ghost"
@@ -807,7 +915,7 @@ export function TuningPage() {
               </thead>
               <tbody className="divide-y divide-slate-100">
                 {data!.history.map((h) => {
-                  const chEntries = Object.entries(h.changes || {});
+                  const chList = normalizeTuningChanges(h.changes);
                   return (
                     <tr key={h.id} className="text-xs align-top">
                       <td className="px-4 py-2 text-slate-500 whitespace-nowrap">{fmtDateTime(h.appliedAt)}</td>
@@ -822,17 +930,19 @@ export function TuningPage() {
                         </Badge>
                       </td>
                       <td className="px-3 py-2 font-mono text-[11px] text-slate-600 max-w-md">
-                        {chEntries.length > 0 ? (
+                        {chList.length > 0 ? (
                           <div className="flex flex-wrap gap-x-3 gap-y-0.5">
-                            {chEntries.slice(0, 6).map(([k, val]: [string, any]) => (
-                              <span key={k}>
-                                <b>{k}</b>:{' '}
-                                {val && typeof val === 'object' && ('before' in val || 'previous' in val)
-                                  ? `${val.before ?? val.previous ?? '?'} → ${val.after ?? val.applied ?? '?'}`
-                                  : String(val)}
-                              </span>
-                            ))}
-                            {chEntries.length > 6 && <span>+{chEntries.length - 6} ещё</span>}
+                            {chList.slice(0, 6).map((c) => {
+                              const prevVal = c.previous != null && c.previous !== '' ? c.previous : '?';
+                              const rawNext = c.applied != null && c.applied !== '' ? c.applied : c.requested;
+                              const nextVal = rawNext != null && rawNext !== '' ? rawNext : '?';
+                              return (
+                                <span key={c.key} className={c.ok === false ? 'text-rose-600' : undefined}>
+                                  <b>{c.key}</b>: {prevVal} → {nextVal}
+                                </span>
+                              );
+                            })}
+                            {chList.length > 6 && <span>+{chList.length - 6} ещё</span>}
                           </div>
                         ) : (
                           '—'
@@ -988,16 +1098,43 @@ export function TuningPage() {
                 </details>
               )}
 
-            {inspectRow.tuning?.changes && (
-              <div>
-                <div className="font-semibold uppercase tracking-wide text-slate-500 mb-1.5">
-                  Применённый тюнинг (с исходными значениями для отката)
+            {inspectRow.tuning?.changes && (() => {
+              const inspectChanges = normalizeTuningChanges(inspectRow.tuning.changes);
+              return (
+                <div>
+                  <div className="font-semibold uppercase tracking-wide text-slate-500 mb-1.5">
+                    Применённый тюнинг (с исходными значениями для отката)
+                  </div>
+                  {inspectChanges.length > 0 ? (
+                    <div className="rounded-xl border border-slate-200 divide-y divide-slate-100 overflow-hidden">
+                      {inspectChanges.map((c) => {
+                        const prevVal = c.previous != null && c.previous !== '' ? c.previous : '?';
+                        const rawNext = c.applied != null && c.applied !== '' ? c.applied : c.requested;
+                        const nextVal = rawNext != null && rawNext !== '' ? rawNext : '?';
+                        return (
+                          <div
+                            key={c.key}
+                            className={`px-3 py-1.5 flex flex-wrap items-center justify-between gap-2 font-mono text-[11px] ${
+                              c.ok === false ? 'bg-rose-50/70 text-rose-700' : 'bg-white text-slate-700'
+                            }`}
+                          >
+                            <b>{c.key}</b>
+                            <span>
+                              {prevVal} → <b>{nextVal}</b>
+                              {c.ok === false && c.requested ? ` (запрошено: ${c.requested})` : ''}
+                            </span>
+                          </div>
+                        );
+                      })}
+                    </div>
+                  ) : (
+                    <pre className="rounded-xl bg-slate-950 text-slate-100 p-3 font-mono text-xs overflow-x-auto">
+                      {JSON.stringify(inspectRow.tuning.changes, null, 2)}
+                    </pre>
+                  )}
                 </div>
-                <pre className="rounded-xl bg-slate-950 text-slate-100 p-3 font-mono text-xs overflow-x-auto">
-                  {JSON.stringify(inspectRow.tuning.changes, null, 2)}
-                </pre>
-              </div>
-            )}
+              );
+            })()}
           </div>
         )}
       </Modal>

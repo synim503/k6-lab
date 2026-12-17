@@ -49,43 +49,49 @@ public class GeneratorStateService {
         return tx != null ? tx.execute(st -> action.get()) : action.get();
     }
 
+    private <T> T inTxWithRetry(Supplier<T> action) {
+        for (int attempt = 0; ; attempt++) {
+            try {
+                return inTx(action);
+            } catch (org.springframework.dao.OptimisticLockingFailureException
+                     | jakarta.persistence.OptimisticLockException e) {
+                if (attempt >= 3) {
+                    throw e;
+                }
+            }
+        }
+    }
+
+    /**
+     * Обрабатывает рукопожатие конкретной сессии агента; возвращает пустой результат, если сессия уже вытеснена более новым подключением.
+     */
+    public java.util.OptionalLong onHello(AgentSession session, Messages.Hello hello) {
+        long generatorId = session.generatorId();
+        AgentSessionRegistry reg = registryProvider != null ? registryProvider.getIfAvailable() : null;
+        if (reg != null && reg.get(generatorId).orElse(null) != session) {
+            return java.util.OptionalLong.empty();
+        }
+        synchronized (lockFor(generatorId)) {
+            if (reg != null && reg.get(generatorId).orElse(null) != session) {
+                return java.util.OptionalLong.empty();
+            }
+            long lastSeq = persistHelloInTx(generatorId, hello, session.tokenKind());
+            if (reg != null && reg.get(generatorId).orElse(null) != session) {
+                return java.util.OptionalLong.empty();
+            }
+            // Мутируем именно эту проверенную сессию после коммита под тем же монитором генератора
+            session.lastSeq(lastSeq);
+            session.lastAckedToAgent(lastSeq);
+            session.lastHello(hello);
+            session.helloReceived(true);
+            return java.util.OptionalLong.of(lastSeq);
+        }
+    }
+
     /** Возвращает seq, с которого сервер продолжает принимать события агента. */
     public long onHello(Long generatorId, Messages.Hello hello, AgentSession.TokenKind kind) {
         synchronized (lockFor(generatorId)) {
-            long lastSeq = inTx(() -> {
-                Generator g = generators.findById(generatorId).orElseThrow();
-                String incomingJournal = hello.journalId() != null && !hello.journalId().isBlank()
-                        ? hello.journalId().trim() : null;
-                long resolvedSeq;
-                if (incomingJournal != null) {
-                    if (g.getJournalId() != null && !g.getJournalId().isBlank()
-                            && !g.getJournalId().equals(incomingJournal)) {
-                        // Переустановка агента / пересоздание локального журнала: начинаем приём событий с нуля
-                        resolvedSeq = 0L;
-                    } else {
-                        resolvedSeq = Math.min(g.getLastSeq(), hello.lastSeq());
-                    }
-                    g.setJournalId(incomingJournal);
-                } else {
-                    // Совместимость со старыми агентами без journalId
-                    resolvedSeq = Math.min(g.getLastSeq(), hello.lastSeq());
-                }
-                g.setLastSeq(resolvedSeq);
-                if (g.getStatus() != Generator.Status.REMOVING) {
-                    g.setStatus(Generator.Status.ONLINE);
-                }
-                g.setAgentVersion(hello.agentVersion());
-                g.setK6Version(hello.k6Version());
-                g.setLastHelloAt(Instant.now());
-                g.setLastHeartbeatAt(Instant.now());
-                if (kind == AgentSession.TokenKind.PERMANENT) {
-                    g.setOneTimeTokenHash(null);
-                    g.setOneTimeExpires(null);
-                }
-                generators.saveAndFlush(g);
-                return resolvedSeq;
-            });
-            // Ставим helloReceived(true) строго после коммита транзакции под тем же монитором генератора
+            long lastSeq = persistHelloInTx(generatorId, hello, kind);
             AgentSessionRegistry reg = registryProvider != null ? registryProvider.getIfAvailable() : null;
             if (reg != null) {
                 reg.get(generatorId).ifPresent(s -> {
@@ -97,6 +103,42 @@ public class GeneratorStateService {
             }
             return lastSeq;
         }
+    }
+
+    private long persistHelloInTx(Long generatorId, Messages.Hello hello, AgentSession.TokenKind kind) {
+        return inTxWithRetry(() -> {
+            Generator g = generators.findById(generatorId).orElseThrow();
+            String incomingJournal = hello.journalId() != null && !hello.journalId().isBlank()
+                    ? hello.journalId().trim() : null;
+            long resolvedSeq;
+            if (incomingJournal != null) {
+                if (g.getJournalId() != null && !g.getJournalId().isBlank()
+                        && !g.getJournalId().equals(incomingJournal)) {
+                    // Переустановка агента / пересоздание локального журнала: начинаем приём событий с нуля
+                    resolvedSeq = 0L;
+                } else {
+                    resolvedSeq = Math.min(g.getLastSeq(), hello.lastSeq());
+                }
+                g.setJournalId(incomingJournal);
+            } else {
+                // Совместимость со старыми агентами без journalId
+                resolvedSeq = Math.min(g.getLastSeq(), hello.lastSeq());
+            }
+            g.setLastSeq(resolvedSeq);
+            if (g.getStatus() != Generator.Status.REMOVING) {
+                g.setStatus(Generator.Status.ONLINE);
+            }
+            g.setAgentVersion(hello.agentVersion());
+            g.setK6Version(hello.k6Version());
+            g.setLastHelloAt(Instant.now());
+            g.setLastHeartbeatAt(Instant.now());
+            if (kind == AgentSession.TokenKind.PERMANENT) {
+                g.setOneTimeTokenHash(null);
+                g.setOneTimeExpires(null);
+            }
+            generators.saveAndFlush(g);
+            return resolvedSeq;
+        });
     }
 
     @Transactional
@@ -116,7 +158,7 @@ public class GeneratorStateService {
 
     public void markOffline(Long generatorId) {
         synchronized (lockFor(generatorId)) {
-            inTx(() -> {
+            inTxWithRetry(() -> {
                 generators.findById(generatorId).ifPresent(g -> {
                     if (g.getStatus() == Generator.Status.ONLINE) {
                         g.setStatus(Generator.Status.OFFLINE);
@@ -134,16 +176,18 @@ public class GeneratorStateService {
             if (isConnected.test(generatorId)) {
                 return false;
             }
-            inTx(() -> {
+            return Boolean.TRUE.equals(inTxWithRetry(() -> {
+                if (isConnected.test(generatorId)) {
+                    return false;
+                }
                 generators.findById(generatorId).ifPresent(g -> {
                     if (g.getStatus() == Generator.Status.ONLINE) {
                         g.setStatus(Generator.Status.OFFLINE);
                         generators.saveAndFlush(g);
                     }
                 });
-                return null;
-            });
-            return true;
+                return true;
+            }));
         }
     }
 
@@ -157,7 +201,7 @@ public class GeneratorStateService {
                 if (hasSession.test(id)) {
                     continue;
                 }
-                Generator updated = inTx(() -> generators.findById(id).map(fresh -> {
+                Generator updated = inTxWithRetry(() -> generators.findById(id).map(fresh -> {
                     if (fresh.getStatus() == Generator.Status.ONLINE
                             && !hasSession.test(id)
                             && (fresh.getLastHeartbeatAt() == null || fresh.getLastHeartbeatAt().isBefore(threshold))) {

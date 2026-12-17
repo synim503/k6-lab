@@ -44,4 +44,9 @@ public interface RunGeneratorRepository extends JpaRepository<RunGenerator, Long
     @Modifying
     @Query("update RunGenerator rg set rg.artifactConsumedAt = :now where rg.id = :id and rg.artifactConsumedAt is null")
     int consumeArtifactIfUnused(@Param("id") Long id, @Param("now") Instant now);
+
+    @Modifying
+    @org.springframework.transaction.annotation.Transactional
+    @Query("update RunGenerator rg set rg.lastVus = :vus, rg.lastIterations = :iter, rg.lastDropped = :drop where rg.id = :id")
+    int updateCounters(@Param("id") Long id, @Param("vus") Long vus, @Param("iter") Long iter, @Param("drop") Long drop);
 }

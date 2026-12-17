@@ -111,7 +111,27 @@ func parseWriteRequest(b []byte) ([]TimeSeries, error) {
 
 // parseWriteRequestOpts разбирает несжатое тело remote write; при copyRawHist=false пропускает аллокацию h.Raw (для classic-режима).
 func parseWriteRequestOpts(b []byte, copyRawHist bool) ([]TimeSeries, error) {
+	var nSeries int
+	{
+		sc := pbReader{b: b}
+		for !sc.eof() {
+			key, err := sc.varint()
+			if err != nil {
+				return nil, err
+			}
+			field, wire := key>>3, key&7
+			if field == 1 && wire == 2 {
+				nSeries++
+			}
+			if err := sc.skip(wire); err != nil {
+				return nil, err
+			}
+		}
+	}
 	var out []TimeSeries
+	if nSeries > 0 {
+		out = make([]TimeSeries, 0, nSeries)
+	}
 	r := &pbReader{b: b}
 	for !r.eof() {
 		key, err := r.varint()
@@ -144,6 +164,39 @@ func parseTimeSeries(b []byte) (TimeSeries, error) {
 
 func parseTimeSeriesOpts(b []byte, copyRawHist bool) (TimeSeries, error) {
 	var ts TimeSeries
+	var nLabels, nSamples, nHists int
+	{
+		sc := pbReader{b: b}
+		for !sc.eof() {
+			key, err := sc.varint()
+			if err != nil {
+				return ts, err
+			}
+			field, wire := key>>3, key&7
+			if wire == 2 {
+				switch field {
+				case 1:
+					nLabels++
+				case 2:
+					nSamples++
+				case 4:
+					nHists++
+				}
+			}
+			if err := sc.skip(wire); err != nil {
+				return ts, err
+			}
+		}
+	}
+	if nLabels > 0 {
+		ts.Labels = make([]Label, 0, nLabels)
+	}
+	if nSamples > 0 {
+		ts.Samples = make([]Sample, 0, nSamples)
+	}
+	if nHists > 0 {
+		ts.Histograms = make([]NativeHistogram, 0, nHists)
+	}
 	r := &pbReader{b: b}
 	for !r.eof() {
 		key, err := r.varint()
@@ -394,7 +447,8 @@ func parseHistogram(b []byte) (NativeHistogram, error) {
 	}
 	if len(posFloat) > 0 {
 		h.PosCounts = posFloat
-	} else {
+	} else if len(posDeltas) > 0 {
+		h.PosCounts = make([]float64, 0, len(posDeltas))
 		var cur int64
 		for _, d := range posDeltas {
 			cur += d
@@ -570,8 +624,20 @@ func encodeWriteRequest(series []TimeSeries) []byte {
 }
 
 func encodeSnappyWriteRequest(series []TimeSeries) []byte {
+	return encodeSnappyWriteRequestTo(nil, series)
+}
+
+func encodeSnappyWriteRequestTo(dst []byte, series []TimeSeries) []byte {
 	sc := encScratchPool.Get().(*encScratch)
 	defer releaseEncScratch(sc)
 	encodeWriteRequestInto(sc, series)
-	return snappy.Encode(nil, sc.out.b)
+	maxLen := snappy.MaxEncodedLen(len(sc.out.b))
+	if maxLen > 0 {
+		if cap(dst) < maxLen {
+			dst = make([]byte, maxLen)
+		} else {
+			dst = dst[:maxLen]
+		}
+	}
+	return snappy.Encode(dst, sc.out.b)
 }

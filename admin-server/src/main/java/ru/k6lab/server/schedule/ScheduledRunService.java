@@ -6,6 +6,7 @@ import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 import org.springframework.scheduling.annotation.Scheduled;
 import org.springframework.stereotype.Service;
+import ru.k6lab.core.k6config.LiveControlPlan;
 import ru.k6lab.server.audit.AuditService;
 import ru.k6lab.server.generator.Generator;
 import ru.k6lab.server.generator.GeneratorRepository;
@@ -74,6 +75,7 @@ public class ScheduledRunService {
     private final Object schedulerLock = new Object();
 
     /** Отдельный пул для выполнения долгих SSH/PromQL автопроверок ScheduleGuard вне однопоточного tick(). */
+    private static final String GUARD_IN_FLIGHT_MSG = "Запуск уже проходит предпусковые автопроверки";
     private final Set<Long> guardInFlight = ConcurrentHashMap.newKeySet();
     private final ExecutorService guardDispatchPool = createGuardDispatchPool();
 
@@ -204,7 +206,7 @@ public class ScheduledRunService {
             if (!plan.ok()) {
                 throw new IllegalArgumentException("Скрипт нельзя запустить: " + String.join("; ", plan.errors()));
             }
-            Map<String, Object> cleanLive = normalizeLiveControl(liveControl, n, plan.config());
+            Map<String, Object> cleanLive = normalizeLiveControl(liveControl, n, plan.finalConfig());
             List<String> cleanFlags = normalizeK6Flags(k6Flags);
             Set<String> ops = new HashSet<>();
             plan.operations().forEach(o -> ops.add(o.getName()));
@@ -227,7 +229,11 @@ public class ScheduledRunService {
                 secrets.requireExist(SecretService.referencedNames(cleanEnv));
             }
             int dur = plan.totalSec() > 0 ? plan.totalSec() : ScheduleTimelineService.FALLBACK_SEC;
+            if (cleanLive != null) {
+                dur = Math.max(60, dur);
+            }
             ScheduleTimelineService.Snapshot snap = timeline.snapshot();
+            applyInFlightGuardsToSnapshot(snap, Instant.now());
             if (runAt == null) {
                 // время не выбрано: самое раннее, когда нужные генераторы свободны на весь запуск
                 runAt = timeline.earliestSlot(snap, ids, n, dur, Instant.now().plus(MIN_LEAD).plusSeconds(30));
@@ -325,6 +331,11 @@ public class ScheduledRunService {
      */
     public List<Long> scheduleSequential(List<SequentialSpec> items, Instant firstRunAt, Integer countOverride,
                                          int gapSec, boolean shiftForward, String user) {
+        return scheduleSequential(items, firstRunAt, countOverride, gapSec, shiftForward, 1, user);
+    }
+
+    public List<Long> scheduleSequential(List<SequentialSpec> items, Instant firstRunAt, Integer countOverride,
+                                         int gapSec, boolean shiftForward, int repeatCount, String user) {
         synchronized (schedulerLock) {
             if (items == null || items.isEmpty()) {
                 throw new IllegalArgumentException("Список тестов для планирования пуст");
@@ -335,18 +346,46 @@ public class ScheduledRunService {
             if (countOverride != null && countOverride < 1) {
                 throw new IllegalArgumentException("Число генераторов должно быть не меньше 1");
             }
+            int reps = Math.max(1, Math.min(50, repeatCount));
+            List<SequentialSpec> expanded;
+            if (reps == 1) {
+                expanded = items;
+            } else {
+                expanded = new ArrayList<>(items.size() * reps);
+                for (SequentialSpec s : items) {
+                    if (s != null) {
+                        for (int r = 0; r < reps; r++) {
+                            expanded.add(s);
+                        }
+                    }
+                }
+            }
+            if (expanded.isEmpty()) {
+                throw new IllegalArgumentException("Список тестов для планирования пуст");
+            }
             int pauseSec = Math.max(ScheduleTimelineService.TAIL_SEC, Math.min(24 * 3600, gapSec));
-            Instant cursor = firstRunAt != null ? firstRunAt : Instant.now().plus(MIN_LEAD).plusSeconds(30);
+            Instant now = Instant.now();
+            Instant cursor = firstRunAt != null ? firstRunAt : now.plus(MIN_LEAD).plusSeconds(30);
             ScheduleTimelineService.Snapshot snap = timeline.snapshot();
+            applyInFlightGuardsToSnapshot(snap, now);
             Map<String, RunPlan> planCache = new java.util.HashMap<>();
             Map<String, LoadService.BuiltLoad> builtCache = new java.util.HashMap<>();
+            Map<String, Integer> profGenCache = new java.util.HashMap<>();
             Map<Long, ru.k6lab.server.script.Script> scriptCache = new java.util.HashMap<>();
             List<Long> created = new ArrayList<>();
             List<Long> prevBooked = List.of();
             try {
-                for (SequentialSpec spec : items) {
+                for (SequentialSpec spec : expanded) {
                     var script = scriptCache.computeIfAbsent(spec.scriptId(), scripts::get);
-                    int n = countOverride != null ? countOverride : Math.max(1, script.getGeneratorCount());
+                    int n;
+                    if (countOverride != null) {
+                        n = countOverride;
+                    } else {
+                        Integer profGens = spec.profileId() == null ? null
+                                : profGenCache.computeIfAbsent(script.getId() + ":" + spec.profileId(),
+                                k -> load.profileGeneratorCount(script.getId(), spec.profileId()));
+                        n = (profGens != null && profGens >= 1) ? profGens : Math.max(1, script.getGeneratorCount());
+                    }
                     List<Long> targetIds = !prevBooked.isEmpty() && n <= prevBooked.size() ? prevBooked.subList(0, n) : List.of();
                     boolean itemShift = shiftForward && (created.isEmpty() || !targetIds.isEmpty());
                     BatchCreated res = scheduleInBatch(snap, planCache, builtCache, script, null, cursor, targetIds, false, n,
@@ -447,13 +486,14 @@ public class ScheduledRunService {
 
             if (effectiveMode == BatchMode.FRONT) {
                 existingPendingToReflow = store.active().stream()
-                        .filter(ScheduledRunStore.Item::pending)
+                        .filter(it -> it.pending() && !guardInFlight.contains(it.id()))
                         .toList();
-                snap = timeline.snapshotRunningWithCooldown();
+                snap = snapshotRunningWithInFlightGuards();
                 cursor = minStart;
             } else {
                 existingPendingToReflow = List.of();
                 snap = timeline.snapshot();
+                applyInFlightGuardsToSnapshot(snap, Instant.now());
                 if (effectiveMode == BatchMode.AT_TIME) {
                     cursor = firstRunAt;
                 } else if (effectiveMode == BatchMode.BACK) {
@@ -609,8 +649,16 @@ public class ScheduledRunService {
         return ok;
     }
 
+    public List<ScheduledRunStore.Item> active() {
+        return store.active();
+    }
+
+    public List<ScheduledRunStore.Item> recentHistory(int limit) {
+        return store.recentHistory(limit);
+    }
+
     public List<ScheduledRunStore.Item> recent() {
-        return store.recent(100);
+        return store.recentCombined(100);
     }
 
     public List<ScheduledRunStore.Item> pendingOf(long scriptId) {
@@ -710,13 +758,16 @@ public class ScheduledRunService {
      */
     public EnqueueResult movePending(long scheduleId, QueuePosition position, String user) {
         synchronized (schedulerLock) {
+            if (guardInFlight.contains(scheduleId)) {
+                throw new IllegalStateException(GUARD_IN_FLIGHT_MSG);
+            }
             ScheduledRunStore.Item target = store.find(scheduleId)
                     .orElseThrow(() -> new IllegalArgumentException("Запись расписания #" + scheduleId + " не найдена"));
             if (!target.pending()) {
                 throw new IllegalArgumentException("Запись #" + scheduleId + " уже не ожидает в очереди");
             }
             List<ScheduledRunStore.Item> pending = new ArrayList<>(store.active().stream()
-                    .filter(ScheduledRunStore.Item::pending)
+                    .filter(it -> it.pending() && !guardInFlight.contains(it.id()))
                     .toList());
             pending.removeIf(i -> i.id() == scheduleId);
             if (position == QueuePosition.FRONT) {
@@ -773,7 +824,7 @@ public class ScheduledRunService {
             if (!plan.ok()) {
                 throw new IllegalArgumentException("Скрипт нельзя запустить: " + String.join("; ", plan.errors()));
             }
-            Map<String, Object> cleanLive = normalizeLiveControl(liveControl, n, plan.config());
+            Map<String, Object> cleanLive = normalizeLiveControl(liveControl, n, plan.finalConfig());
             List<String> cleanFlags = normalizeK6Flags(k6Flags);
             Set<String> ops = new HashSet<>();
             plan.operations().forEach(o -> ops.add(o.getName()));
@@ -796,12 +847,17 @@ public class ScheduledRunService {
                 secrets.requireExist(SecretService.referencedNames(cleanEnv));
             }
             int dur = plan.totalSec() > 0 ? plan.totalSec() : ScheduleTimelineService.FALLBACK_SEC;
+            if (cleanLive != null) {
+                dur = Math.max(60, dur);
+            }
             String title = built == null || built.profileName() == null || built.profileName().isBlank()
                     ? script.getName() : script.getName() + " · " + built.profileName();
 
             if (position == QueuePosition.BACK) {
+                Instant now = Instant.now();
                 ScheduleTimelineService.Snapshot snap = timeline.snapshot();
-                Instant notBefore = Instant.now().plus(MIN_LEAD).plusSeconds(30);
+                applyInFlightGuardsToSnapshot(snap, now);
+                Instant notBefore = now.plus(MIN_LEAD).plusSeconds(30);
                 List<ScheduledRunStore.Item> pending = store.active().stream()
                         .filter(ScheduledRunStore.Item::pending)
                         .toList();
@@ -810,7 +866,8 @@ public class ScheduledRunService {
                             && java.util.Collections.disjoint(validGenIds, it.generatorIds())) {
                         continue;
                     }
-                    Instant itemEnd = it.runAt().plusSeconds((long) timeline.durationSecFor(it) + ScheduleTimelineService.TAIL_SEC);
+                    Instant effRunAt = guardInFlight.contains(it.id()) && now.isAfter(it.runAt()) ? now : it.runAt();
+                    Instant itemEnd = effRunAt.plusSeconds((long) timeline.durationSecFor(it) + ScheduleTimelineService.TAIL_SEC);
                     if (itemEnd.isAfter(notBefore)) {
                         notBefore = itemEnd;
                     }
@@ -834,9 +891,9 @@ public class ScheduledRunService {
 
             // QueuePosition.FRONT: ставим первым сразу после текущего идущего теста и сдвигаем пересекающиеся ожидающие записи следом
             List<ScheduledRunStore.Item> existingPending = store.active().stream()
-                    .filter(ScheduledRunStore.Item::pending)
+                    .filter(it -> it.pending() && !guardInFlight.contains(it.id()))
                     .toList();
-            ScheduleTimelineService.Snapshot snap = timeline.snapshotRunningWithCooldown();
+            ScheduleTimelineService.Snapshot snap = snapshotRunningWithInFlightGuards();
             Instant earliest = Instant.now().plus(MIN_LEAD).plusSeconds(30);
             Instant firstSlot = timeline.earliestSlot(snap, validGenIds, n, dur, earliest);
             List<Long> storedIds;
@@ -875,13 +932,16 @@ public class ScheduledRunService {
      */
     public EnqueueResult stepPending(long scheduleId, int delta, String user) {
         synchronized (schedulerLock) {
+            if (guardInFlight.contains(scheduleId)) {
+                throw new IllegalStateException(GUARD_IN_FLIGHT_MSG);
+            }
             ScheduledRunStore.Item target = store.find(scheduleId)
                     .orElseThrow(() -> new IllegalArgumentException("Запись расписания #" + scheduleId + " не найдена"));
             if (!target.pending()) {
                 throw new IllegalArgumentException("Запись #" + scheduleId + " уже не ожидает в очереди");
             }
             List<ScheduledRunStore.Item> pending = new ArrayList<>(store.active().stream()
-                    .filter(ScheduledRunStore.Item::pending)
+                    .filter(it -> it.pending() && !guardInFlight.contains(it.id()))
                     .toList());
             int idx = -1;
             for (int i = 0; i < pending.size(); i++) {
@@ -915,8 +975,15 @@ public class ScheduledRunService {
      */
     public int reorderPending(List<Long> orderedIds, String user) {
         synchronized (schedulerLock) {
+            if (orderedIds != null) {
+                for (Long id : orderedIds) {
+                    if (id != null && guardInFlight.contains(id)) {
+                        throw new IllegalStateException(GUARD_IN_FLIGHT_MSG);
+                    }
+                }
+            }
             List<ScheduledRunStore.Item> current = store.active().stream()
-                    .filter(ScheduledRunStore.Item::pending)
+                    .filter(it -> it.pending() && !guardInFlight.contains(it.id()))
                     .toList();
             if (current.size() <= 1 || orderedIds == null || orderedIds.isEmpty()) {
                 return 0;
@@ -948,6 +1015,9 @@ public class ScheduledRunService {
      */
     public ResumeResult startNow(long scheduleId, String user) {
         synchronized (schedulerLock) {
+            if (guardInFlight.contains(scheduleId)) {
+                throw new IllegalStateException(GUARD_IN_FLIGHT_MSG);
+            }
             ScheduledRunStore.Item target = store.find(scheduleId)
                     .orElseThrow(() -> new IllegalArgumentException("Запись расписания #" + scheduleId + " не найдена"));
             if (!target.pending()) {
@@ -959,43 +1029,64 @@ public class ScheduledRunService {
             runs.blockReason().ifPresent(reason -> {
                 throw new IllegalStateException(reason);
             });
-            ScheduleGuardService.BeforeStartResult guardRes = guards.runBeforeStartGuards(target.id());
+            if (!guardInFlight.add(scheduleId)) {
+                throw new IllegalStateException(GUARD_IN_FLIGHT_MSG);
+            }
+        }
+        try {
+            ScheduleGuardService.BeforeStartResult guardRes = guards.runBeforeStartGuards(scheduleId);
             if (guardRes.blocked()) {
                 throw new IllegalStateException("Запуск остановлен автопроверкой: " + guardRes.reason());
             }
-            Instant now = Instant.now();
-            store.reschedule(target.id(), now);
-            if (!store.claim(target.id())) {
-                throw new IllegalStateException("Запись #" + scheduleId + " уже захвачена другим потоком");
-            }
-            ScheduledRunStore.Item fresh = store.find(target.id()).orElse(target);
-            startOne(fresh, true, null);
-            ScheduledRunStore.Item after = store.find(target.id()).orElse(fresh);
-            if (after.status() != ScheduledRunStore.Status.STARTED || after.runId() == null) {
-                throw new IllegalStateException(after.error() != null ? after.error() : "Не удалось запустить тест");
-            }
-            int targetDur = timeline.durationSecFor(target);
-            Instant afterTarget = now.plusSeconds((long) targetDur + ScheduleTimelineService.TAIL_SEC);
-            List<ScheduledRunStore.Item> remaining = store.active().stream()
-                    .filter(ScheduledRunStore.Item::pending)
-                    .toList();
-            ScheduleTimelineService.Snapshot snap = timeline.snapshotRunningWithCooldown();
-            Instant floor = Instant.now().plus(MIN_LEAD).plusSeconds(30);
-            Map<Long, Instant> endByGen = new HashMap<>();
-            Instant poolBarrier = floor;
-            if (!target.generatorIds().isEmpty()) {
-                for (Long gid : target.generatorIds()) {
-                    endByGen.put(gid, afterTarget);
+            synchronized (schedulerLock) {
+                ScheduledRunStore.Item fresh = store.find(scheduleId)
+                        .orElseThrow(() -> new IllegalArgumentException("Запись расписания #" + scheduleId + " не найдена"));
+                if (!fresh.pending()) {
+                    throw new IllegalArgumentException("Запись #" + scheduleId + " уже не ожидает в очереди");
                 }
-            } else {
-                poolBarrier = afterTarget;
+                if (!canStartNow(fresh)) {
+                    throw new IllegalStateException("Нужные генераторы сейчас заняты активным запуском или недоступны — дождитесь окончания текущего теста или поставьте запись в начало очереди");
+                }
+                runs.blockReason().ifPresent(reason -> {
+                    throw new IllegalStateException(reason);
+                });
+                Instant now = Instant.now();
+                store.reschedule(fresh.id(), now);
+                if (!store.claim(fresh.id())) {
+                    throw new IllegalStateException("Запись #" + scheduleId + " уже захвачена другим потоком");
+                }
+                guardInFlight.remove(scheduleId);
+                ScheduledRunStore.Item claimed = store.find(fresh.id()).orElse(fresh);
+                startOne(claimed, true, null);
+                ScheduledRunStore.Item after = store.find(fresh.id()).orElse(claimed);
+                if (after.status() != ScheduledRunStore.Status.STARTED || after.runId() == null) {
+                    throw new IllegalStateException(after.error() != null ? after.error() : "Не удалось запустить тест");
+                }
+                int targetDur = timeline.durationSecFor(fresh);
+                Instant afterTarget = now.plusSeconds((long) targetDur + ScheduleTimelineService.TAIL_SEC);
+                List<ScheduledRunStore.Item> remaining = store.active().stream()
+                        .filter(it -> it.pending() && !guardInFlight.contains(it.id()))
+                        .toList();
+                ScheduleTimelineService.Snapshot snap = snapshotRunningWithInFlightGuards();
+                Instant floor = Instant.now().plus(MIN_LEAD).plusSeconds(30);
+                Map<Long, Instant> endByGen = new HashMap<>();
+                Instant poolBarrier = floor;
+                if (!fresh.generatorIds().isEmpty()) {
+                    for (Long gid : fresh.generatorIds()) {
+                        endByGen.put(gid, afterTarget);
+                    }
+                } else {
+                    poolBarrier = afterTarget;
+                }
+                int moved = reflowItemsInSnapshot(snap, remaining, floor, endByGen, poolBarrier, false);
+                String title = fresh.profileName() == null || fresh.profileName().isBlank()
+                        ? fresh.scriptName() : fresh.scriptName() + " · " + fresh.profileName();
+                audit.record("run.schedule_start_now", "scheduled_run", scheduleId,
+                        Map.of("runId", after.runId(), "moved", moved, "by", String.valueOf(user)));
+                return new ResumeResult(scheduleId, after.runId(), title, moved);
             }
-            int moved = reflowItemsInSnapshot(snap, remaining, floor, endByGen, poolBarrier, false);
-            String title = target.profileName() == null || target.profileName().isBlank()
-                    ? target.scriptName() : target.scriptName() + " · " + target.profileName();
-            audit.record("run.schedule_start_now", "scheduled_run", scheduleId,
-                    Map.of("runId", after.runId(), "moved", moved, "by", String.valueOf(user)));
-            return new ResumeResult(scheduleId, after.runId(), title, moved);
+        } finally {
+            guardInFlight.remove(scheduleId);
         }
     }
 
@@ -1028,25 +1119,231 @@ public class ScheduledRunService {
         }
     }
 
+    private record PreparedRequeue(ru.k6lab.server.script.Script script, Long profileId, LoadService.BuiltLoad built,
+                                   List<Long> validGenIds, int n, int dur,
+                                   Map<String, String> cleanEnv, Map<String, Double> pct,
+                                   Map<String, Object> cleanLive, List<String> cleanFlags) {
+    }
+
     /** Массовая повторная постановка списка записей расписания в начало (после текущего) или в конец очереди с сохранением их взаимного порядка. */
     public int requeueMany(List<Long> ids, QueuePosition position, String user) {
         if (ids == null || ids.isEmpty()) {
             return 0;
         }
         synchronized (schedulerLock) {
-            List<Long> ordered = new ArrayList<>(ids);
-            if (position == QueuePosition.FRONT) {
-                // чтобы при поочерёдной вставке в начало взаимный порядок выбранных записей сохранился, идём с конца списка
-                java.util.Collections.reverse(ordered);
-            }
-            int count = 0;
-            for (Long id : ordered) {
-                if (id != null && store.find(id).isPresent()) {
-                    requeueScheduleItem(id, position, user);
-                    count++;
+            List<ScheduledRunStore.Item> sources = new ArrayList<>(ids.size());
+            for (Long id : ids) {
+                if (id != null) {
+                    store.find(id).ifPresent(sources::add);
                 }
             }
-            return count;
+            if (sources.isEmpty()) {
+                return 0;
+            }
+
+            Set<Long> existingGenIds = new HashSet<>();
+            for (Generator g : generators.findAll()) {
+                if (g.getId() != null) {
+                    existingGenIds.add(g.getId());
+                }
+            }
+            Map<Long, ru.k6lab.server.script.Script> scriptCache = new HashMap<>();
+            Map<String, LoadService.BuiltLoad> builtCache = new HashMap<>();
+            Map<String, RunPlan> planCache = new HashMap<>();
+            List<PreparedRequeue> prepared = new ArrayList<>(sources.size());
+
+            for (ScheduledRunStore.Item src : sources) {
+                if (src.profileId() == null && src.profileName() != null && !src.profileName().isBlank()) {
+                    throw new IllegalArgumentException("Профиль нагрузки не найден: «" + src.profileName() + "» (был удалён)");
+                }
+                List<Long> reqGenIds = src.generatorCount() != null ? List.of() : src.generatorIds();
+                List<Long> validGenIds = new ArrayList<>();
+                if (reqGenIds != null) {
+                    for (Long gid : reqGenIds) {
+                        if (gid == null) {
+                            continue;
+                        }
+                        if (!existingGenIds.contains(gid)) {
+                            throw new IllegalArgumentException("Генератор #" + gid + " не найден");
+                        }
+                        if (!validGenIds.contains(gid)) {
+                            validGenIds.add(gid);
+                        }
+                    }
+                    validGenIds.sort(Comparator.naturalOrder());
+                }
+                var script = scriptCache.computeIfAbsent(src.scriptId(), scripts::get);
+                String builtKey = src.scriptId() + ":" + src.profileId();
+                LoadService.BuiltLoad built = src.profileId() == null ? null
+                        : builtCache.computeIfAbsent(builtKey, k -> load.fromProfile(src.scriptId(), src.profileId()));
+                int n = !validGenIds.isEmpty() ? validGenIds.size()
+                        : (src.generatorCount() != null && src.generatorCount() >= 1 ? src.generatorCount() : Math.max(1, script.getGeneratorCount()));
+                String planKey = builtKey + ":" + n;
+                RunPlan plan = planCache.computeIfAbsent(planKey, k -> planner.plan(src.scriptId(), n, built));
+                if (!plan.ok()) {
+                    throw new IllegalArgumentException("Скрипт нельзя запустить: " + String.join("; ", plan.errors()));
+                }
+                Map<String, Object> cleanLive = normalizeLiveControl(src.liveControl(), n, plan.finalConfig());
+                List<String> cleanFlags = normalizeK6Flags(src.k6Flags());
+                Set<String> ops = new HashSet<>();
+                plan.operations().forEach(o -> ops.add(o.getName()));
+                Map<String, Double> pct = new LinkedHashMap<>();
+                if (src.intensity() != null) {
+                    src.intensity().forEach((op, v) -> {
+                        if (!ops.contains(op)) {
+                            throw new IllegalArgumentException("Операции «" + op + "» нет в нагрузке скрипта");
+                        }
+                        if (v == null || !Double.isFinite(v) || v < MIN_PCT || v > MAX_PCT) {
+                            throw new IllegalArgumentException("Интенсивность операции «" + op + "»: от " + (int) MIN_PCT + " до " + (int) MAX_PCT + " %");
+                        }
+                        if (Math.abs(v - 100) > 1e-9) {
+                            pct.put(op, v);
+                        }
+                    });
+                }
+                Map<String, String> cleanEnv = src.env() == null ? null : cleanEnv(src.env());
+                if (cleanEnv != null) {
+                    secrets.requireExist(SecretService.referencedNames(cleanEnv));
+                }
+                int dur = plan.totalSec() > 0 ? plan.totalSec() : ScheduleTimelineService.FALLBACK_SEC;
+                if (cleanLive != null) {
+                    dur = Math.max(60, dur);
+                }
+                prepared.add(new PreparedRequeue(script, src.profileId(), built, validGenIds, n, dur, cleanEnv, pct, cleanLive, cleanFlags));
+            }
+
+            QueuePosition pos = position == null ? QueuePosition.BACK : position;
+            Instant now = Instant.now();
+            Instant earliest = now.plus(MIN_LEAD).plusSeconds(30);
+
+            if (pos == QueuePosition.BACK) {
+                ScheduleTimelineService.Snapshot snap = timeline.snapshot();
+                applyInFlightGuardsToSnapshot(snap, now);
+                Instant maxAllEnd = earliest;
+                Instant maxPoolEnd = earliest;
+                Map<Long, Instant> maxEndByGen = new HashMap<>();
+                for (ScheduledRunStore.Item it : store.active()) {
+                    if (!it.pending()) {
+                        continue;
+                    }
+                    Instant effRunAt = guardInFlight.contains(it.id()) && now.isAfter(it.runAt()) ? now : it.runAt();
+                    Instant itemEnd = effRunAt.plusSeconds((long) timeline.durationSecFor(it) + ScheduleTimelineService.TAIL_SEC);
+                    if (itemEnd.isAfter(maxAllEnd)) {
+                        maxAllEnd = itemEnd;
+                    }
+                    if (it.generatorIds().isEmpty()) {
+                        if (itemEnd.isAfter(maxPoolEnd)) {
+                            maxPoolEnd = itemEnd;
+                        }
+                    } else {
+                        for (Long gid : it.generatorIds()) {
+                            maxEndByGen.merge(gid, itemEnd, (a, b) -> b.isAfter(a) ? b : a);
+                        }
+                    }
+                }
+                for (PreparedRequeue p : prepared) {
+                    Instant notBefore;
+                    if (p.validGenIds().isEmpty()) {
+                        notBefore = maxAllEnd;
+                    } else {
+                        notBefore = maxPoolEnd;
+                        for (Long gid : p.validGenIds()) {
+                            Instant gEnd = maxEndByGen.get(gid);
+                            if (gEnd != null && gEnd.isAfter(notBefore)) {
+                                notBefore = gEnd;
+                            }
+                        }
+                    }
+                    Instant slot = timeline.earliestSlot(snap, p.validGenIds(), p.n(), p.dur(), notBefore);
+                    List<Long> storedIds;
+                    Integer storedCount;
+                    if (!p.validGenIds().isEmpty()) {
+                        storedIds = p.validGenIds();
+                        storedCount = null;
+                    } else {
+                        storedIds = timeline.pickFree(snap, slot, p.dur(), p.n());
+                        storedCount = p.n();
+                    }
+                    long id = store.create(p.script().getId(), p.script().getName(), slot, user, storedIds, storedCount,
+                            p.cleanEnv(), p.pct(), p.profileId(), p.built() == null ? null : p.built().profileName(),
+                            true, p.cleanLive(), p.cleanFlags());
+                    snap.book(id, storedIds, p.n(), slot, p.dur());
+                    Instant itemEnd = slot.plusSeconds((long) p.dur() + ScheduleTimelineService.TAIL_SEC);
+                    if (itemEnd.isAfter(maxAllEnd)) {
+                        maxAllEnd = itemEnd;
+                    }
+                    if (storedIds.isEmpty()) {
+                        if (itemEnd.isAfter(maxPoolEnd)) {
+                            maxPoolEnd = itemEnd;
+                        }
+                    } else {
+                        for (Long gid : storedIds) {
+                            maxEndByGen.merge(gid, itemEnd, (a, b) -> b.isAfter(a) ? b : a);
+                        }
+                    }
+                    audit.record("run.schedule", "script", p.script().getId(),
+                            Map.of("scheduleId", id, "runAt", slot.toString(), "position", "BACK"));
+                }
+                return prepared.size();
+            }
+
+            List<ScheduledRunStore.Item> existingPending = store.active().stream()
+                    .filter(it -> it.pending() && !guardInFlight.contains(it.id()))
+                    .toList();
+            ScheduleTimelineService.Snapshot snap = snapshotRunningWithInFlightGuards();
+            Map<Long, Instant> endByGen = new HashMap<>();
+            Instant poolBarrier = earliest;
+            Instant lastAssignedSlot = null;
+            List<long[]> createdIdsAndScripts = new ArrayList<>(prepared.size());
+            List<Instant> createdSlots = new ArrayList<>(prepared.size());
+
+            for (PreparedRequeue p : prepared) {
+                Instant notBefore = poolBarrier;
+                if (!p.validGenIds().isEmpty()) {
+                    for (Long gid : p.validGenIds()) {
+                        Instant gEnd = endByGen.get(gid);
+                        if (gEnd != null && gEnd.isAfter(notBefore)) {
+                            notBefore = gEnd;
+                        }
+                    }
+                }
+                if (lastAssignedSlot != null && !notBefore.isAfter(lastAssignedSlot)) {
+                    notBefore = lastAssignedSlot.plusMillis(1);
+                }
+                Instant slot = timeline.earliestSlot(snap, p.validGenIds(), p.n(), p.dur(), notBefore);
+                List<Long> storedIds;
+                Integer storedCount;
+                if (!p.validGenIds().isEmpty()) {
+                    storedIds = p.validGenIds();
+                    storedCount = null;
+                } else {
+                    storedIds = timeline.pickFree(snap, slot, p.dur(), p.n());
+                    storedCount = p.n();
+                }
+                long newId = store.create(p.script().getId(), p.script().getName(), slot, user, storedIds, storedCount,
+                        p.cleanEnv(), p.pct(), p.profileId(), p.built() == null ? null : p.built().profileName(),
+                        true, p.cleanLive(), p.cleanFlags());
+                snap.book(newId, storedIds, p.n(), slot, p.dur());
+                Instant itemEnd = slot.plusSeconds((long) p.dur() + ScheduleTimelineService.TAIL_SEC);
+                if (!storedIds.isEmpty()) {
+                    for (Long gid : storedIds) {
+                        endByGen.merge(gid, itemEnd, (a, b) -> b.isAfter(a) ? b : a);
+                    }
+                } else if (itemEnd.isAfter(poolBarrier)) {
+                    poolBarrier = itemEnd;
+                }
+                lastAssignedSlot = slot;
+                createdIdsAndScripts.add(new long[]{newId, p.script().getId()});
+                createdSlots.add(slot);
+            }
+
+            int shifted = reflowItemsInSnapshot(snap, existingPending, earliest, endByGen, poolBarrier, true);
+            for (int i = 0; i < createdIdsAndScripts.size(); i++) {
+                long[] pair = createdIdsAndScripts.get(i);
+                audit.record("run.schedule", "script", pair[1],
+                        Map.of("scheduleId", pair[0], "runAt", createdSlots.get(i).toString(), "position", "FRONT", "shifted", shifted));
+            }
+            return prepared.size();
         }
     }
 
@@ -1087,7 +1384,7 @@ public class ScheduledRunService {
     }
 
     private int reflowPendingOrder(List<ScheduledRunStore.Item> orderedPending, Instant minPrevEnd) {
-        ScheduleTimelineService.Snapshot snap = timeline.snapshotRunningWithCooldown();
+        ScheduleTimelineService.Snapshot snap = snapshotRunningWithInFlightGuards();
         Instant floor = Instant.now().plus(MIN_LEAD).plusSeconds(30);
         Instant baseFloor = minPrevEnd != null && minPrevEnd.isAfter(floor) ? minPrevEnd : floor;
         return reflowItemsInSnapshot(snap, orderedPending, baseFloor, new HashMap<>(), baseFloor, false);
@@ -1194,6 +1491,7 @@ public class ScheduledRunService {
      *   выстраивается от ближайшего свободного слота после окончания текущего запуска.
      */
     public ResumeResult resume(String user) {
+        Long guardCandidateId = null;
         synchronized (schedulerLock) {
             if (!paused()) {
                 return new ResumeResult(null, null, null, 0);
@@ -1209,82 +1507,160 @@ public class ScheduledRunService {
             }
 
             ScheduledRunStore.Item first = pending.get(0);
-            Long startedScheduleId = null;
-            Long startedRunId = null;
-            String startedName = null;
-            int moved = 0;
-
-            boolean startedFirst = false;
-            boolean claimedFirst = false;
-            Instant now = Instant.now();
+            if (guardInFlight.contains(first.id())) {
+                throw new IllegalStateException(GUARD_IN_FLIGHT_MSG);
+            }
             if (canStartNow(first) && runs.blockReason().isEmpty()) {
-                ScheduleGuardService.BeforeStartResult guardRes = guards.runBeforeStartGuards(first.id());
+                if (!guardInFlight.add(first.id())) {
+                    throw new IllegalStateException(GUARD_IN_FLIGHT_MSG);
+                }
+                guardCandidateId = first.id();
+            } else {
+                Instant now = Instant.now();
+                ScheduleTimelineService.Snapshot snap = snapshotRunningWithInFlightGuards();
+                Instant floor = now.plus(MIN_LEAD).plusSeconds(30);
+                List<ScheduledRunStore.Item> remaining = pending.stream()
+                        .filter(it -> !guardInFlight.contains(it.id()))
+                        .toList();
+                int moved = reflowItemsInSnapshot(snap, remaining, floor, new HashMap<>(), floor, false);
+                settings.delete(PAUSED_KEY);
+                settings.delete(PAUSE_REASON_KEY);
+                audit.record("schedule.resume", "schedule", 0L, Map.of("by", String.valueOf(user), "moved", moved));
+                return new ResumeResult(null, null, null, moved);
+            }
+        }
+
+        try {
+            ScheduleGuardService.BeforeStartResult guardRes = guards.runBeforeStartGuards(guardCandidateId);
+            synchronized (schedulerLock) {
+                if (!paused()) {
+                    return new ResumeResult(null, null, null, 0);
+                }
                 if (guardRes.blocked()) {
                     settings.set(PAUSE_REASON_KEY, guardRes.reason());
                     throw new IllegalStateException("Не удалось снять с паузы — автопроверка заблокировала старт: " + guardRes.reason());
                 }
-                now = Instant.now();
-                if (canStartNow(first) && runs.blockReason().isEmpty()) {
-                    store.reschedule(first.id(), now);
-                    if (store.claim(first.id())) {
+                guardInFlight.remove(guardCandidateId);
+
+                Long startedScheduleId = null;
+                Long startedRunId = null;
+                String startedName = null;
+                boolean startedFirst = false;
+                boolean claimedFirst = false;
+                Instant now = Instant.now();
+
+                ScheduledRunStore.Item freshFirst = store.find(guardCandidateId).orElse(null);
+                if (freshFirst != null && freshFirst.pending() && canStartNow(freshFirst) && runs.blockReason().isEmpty()) {
+                    store.reschedule(freshFirst.id(), now);
+                    if (store.claim(freshFirst.id())) {
                         claimedFirst = true;
-                        ScheduledRunStore.Item fresh = store.find(first.id()).orElse(first);
-                        startOne(fresh, true, null);
-                        ScheduledRunStore.Item after = store.find(first.id()).orElse(fresh);
+                        ScheduledRunStore.Item claimed = store.find(freshFirst.id()).orElse(freshFirst);
+                        startOne(claimed, true, null);
+                        ScheduledRunStore.Item after = store.find(freshFirst.id()).orElse(claimed);
                         if (after.status() == ScheduledRunStore.Status.STARTED) {
                             startedFirst = true;
-                            startedScheduleId = first.id();
+                            startedScheduleId = freshFirst.id();
                             startedRunId = after.runId();
-                            startedName = first.profileName() == null || first.profileName().isBlank()
-                                    ? first.scriptName() : first.scriptName() + " · " + first.profileName();
+                            startedName = freshFirst.profileName() == null || freshFirst.profileName().isBlank()
+                                    ? freshFirst.scriptName() : freshFirst.scriptName() + " · " + freshFirst.profileName();
                         }
                     }
                 }
-            }
 
-            ScheduleTimelineService.Snapshot snap = timeline.snapshotRunningOnly();
-            Instant floor = now.plus(MIN_LEAD).plusSeconds(30);
-            Map<Long, Instant> endByGen = new HashMap<>();
-            Instant poolBarrier = floor;
-            List<ScheduledRunStore.Item> remaining;
-            if (startedFirst) {
-                int firstDur = timeline.durationSecFor(first);
-                Instant afterFirst = now.plusSeconds((long) firstDur + ScheduleTimelineService.TAIL_SEC);
-                if (!first.generatorIds().isEmpty()) {
-                    for (Long gid : first.generatorIds()) {
-                        endByGen.put(gid, afterFirst);
+                long candId = guardCandidateId;
+                boolean excludeCandidate = claimedFirst;
+                List<ScheduledRunStore.Item> remaining = store.active().stream()
+                        .filter(it -> it.pending() && !guardInFlight.contains(it.id()))
+                        .filter(it -> !excludeCandidate || it.id() != candId)
+                        .toList();
+                ScheduleTimelineService.Snapshot snap = snapshotRunningWithInFlightGuards();
+                Instant floor = now.plus(MIN_LEAD).plusSeconds(30);
+                Map<Long, Instant> endByGen = new HashMap<>();
+                Instant poolBarrier = floor;
+                if (startedFirst && freshFirst != null) {
+                    int firstDur = timeline.durationSecFor(freshFirst);
+                    Instant afterFirst = now.plusSeconds((long) firstDur + ScheduleTimelineService.TAIL_SEC);
+                    if (!freshFirst.generatorIds().isEmpty()) {
+                        for (Long gid : freshFirst.generatorIds()) {
+                            endByGen.put(gid, afterFirst);
+                        }
+                    } else {
+                        poolBarrier = afterFirst;
                     }
-                } else {
-                    poolBarrier = afterFirst;
                 }
-                remaining = pending.subList(1, pending.size());
-            } else if (claimedFirst) {
-                // первая запись была захвачена, но старт не удался (FAILED) — не переносим и не бронируем её повторно
-                remaining = pending.subList(1, pending.size());
-            } else {
-                remaining = pending;
-            }
-            moved = reflowItemsInSnapshot(snap, remaining, floor, endByGen, poolBarrier, false);
+                int moved = reflowItemsInSnapshot(snap, remaining, floor, endByGen, poolBarrier, false);
 
-            // снимаем паузу после перекладки очереди, чтобы фоновый tick() не успел пометить просроченные записи как FAILED
-            settings.delete(PAUSED_KEY);
-            settings.delete(PAUSE_REASON_KEY);
-            Map<String, Object> details = new LinkedHashMap<>();
-            details.put("by", String.valueOf(user));
-            details.put("moved", moved);
-            if (startedRunId != null) {
-                details.put("startedRunId", startedRunId);
-                details.put("startedScheduleId", startedScheduleId);
+                // снимаем паузу после перекладки очереди, чтобы фоновый tick() не успел пометить просроченные записи как FAILED
+                settings.delete(PAUSED_KEY);
+                settings.delete(PAUSE_REASON_KEY);
+                Map<String, Object> details = new LinkedHashMap<>();
+                details.put("by", String.valueOf(user));
+                details.put("moved", moved);
+                if (startedRunId != null) {
+                    details.put("startedRunId", startedRunId);
+                    details.put("startedScheduleId", startedScheduleId);
+                }
+                audit.record("schedule.resume", "schedule", 0L, details);
+                return new ResumeResult(startedScheduleId, startedRunId, startedName, moved);
             }
-            audit.record("schedule.resume", "schedule", 0L, details);
-            return new ResumeResult(startedScheduleId, startedRunId, startedName, moved);
+        } finally {
+            guardInFlight.remove(guardCandidateId);
+        }
+    }
+
+    private ScheduleTimelineService.Snapshot snapshotRunningWithInFlightGuards() {
+        ScheduleTimelineService.Snapshot snap = timeline.snapshotRunningWithCooldown();
+        applyInFlightGuardsToSnapshot(snap, Instant.now());
+        return snap;
+    }
+
+    private void applyInFlightGuardsToSnapshot(ScheduleTimelineService.Snapshot snap, Instant now) {
+        if (guardInFlight.isEmpty()) {
+            return;
+        }
+        for (Long id : guardInFlight) {
+            if (id == null) {
+                continue;
+            }
+            ScheduledRunStore.Item it = store.find(id).orElse(null);
+            if (it == null || (!it.pending() && it.status() != ScheduledRunStore.Status.STARTING)) {
+                continue;
+            }
+            Instant effectiveStart = it.runAt().isAfter(now) ? it.runAt() : now;
+            int n = !it.generatorIds().isEmpty() ? it.generatorIds().size()
+                    : (it.generatorCount() == null ? 1 : Math.max(1, it.generatorCount()));
+            int dur = timeline.durationSecFor(it);
+            snap.reschedule(it.id(), it.generatorIds(), n, effectiveStart, dur);
         }
     }
 
     /** Проверяет, свободны ли нужные генераторы прямо сейчас (с учётом живого WS агента, активных и QUEUED запусков, но без остывания завершившихся). */
     private boolean canStartNow(ScheduledRunStore.Item item) {
         List<Generator> all = generators.findAll();
-        Map<Long, Integer> activeByGen = activeSlotsByGenerator(null);
+        Map<Long, Integer> extraReserved = new HashMap<>();
+        int extraPoolReserved = 0;
+        if (!guardInFlight.isEmpty()) {
+            for (Long inFlightId : guardInFlight) {
+                if (inFlightId == null || inFlightId == item.id()) {
+                    continue;
+                }
+                ScheduledRunStore.Item other = store.find(inFlightId).orElse(null);
+                if (other == null || !other.pending()) {
+                    continue;
+                }
+                if (other.generatorCount() == null && !other.generatorIds().isEmpty()) {
+                    for (Long gid : other.generatorIds()) {
+                        extraReserved.merge(gid, 1, Integer::sum);
+                    }
+                } else {
+                    int cnt = other.generatorCount() == null
+                            ? Math.max(1, other.generatorIds().size())
+                            : Math.max(1, other.generatorCount());
+                    extraPoolReserved += cnt;
+                }
+            }
+        }
+        Map<Long, Integer> activeByGen = activeSlotsByGenerator(extraReserved);
         java.util.function.Predicate<Generator> freeNow = g -> runs.isGeneratorFreeNow(g, activeByGen);
         if (item.generatorCount() == null && !item.generatorIds().isEmpty()) {
             for (Long id : item.generatorIds()) {
@@ -1293,11 +1669,19 @@ public class ScheduledRunService {
                     return false;
                 }
             }
+            if (extraPoolReserved > 0) {
+                long freeOutside = all.stream()
+                        .filter(g -> !item.generatorIds().contains(g.getId()) && freeNow.test(g))
+                        .count();
+                if (freeOutside < extraPoolReserved) {
+                    return false;
+                }
+            }
             return true;
         }
         int n = item.generatorCount() == null ? Math.max(1, item.generatorIds().size()) : Math.max(1, item.generatorCount());
         long free = all.stream().filter(freeNow).count();
-        return free >= n;
+        return free - extraPoolReserved >= n;
     }
 
     private Map<Long, Integer> activeSlotsByGenerator(Map<Long, Integer> extraReserved) {
@@ -1342,15 +1726,12 @@ public class ScheduledRunService {
                     if (store.claim(item.id())) {
                         startOne(item, true, null);
                     }
-                } else {
+                } else if (guardInFlight.add(item.id())) {
                     asyncGuardCandidates.add(item);
                 }
             }
         }
         for (ScheduledRunStore.Item item : asyncGuardCandidates) {
-            if (!guardInFlight.add(item.id())) {
-                continue;
-            }
             try {
                 guardDispatchPool.execute(() -> runGuardedScheduleStart(item));
             } catch (RejectedExecutionException e) {
@@ -1381,7 +1762,9 @@ public class ScheduledRunService {
                     return;
                 }
                 ScheduledRunStore.Item fresh = store.find(candidate.id()).orElse(null);
-                if (fresh != null && fresh.pending() && !fresh.runAt().isAfter(Instant.now()) && store.claim(fresh.id())) {
+                if (fresh != null && fresh.pending() && !fresh.runAt().isAfter(Instant.now())
+                        && canStartNow(fresh) && runs.blockReason().isEmpty() && store.claim(fresh.id())) {
+                    guardInFlight.remove(fresh.id());
                     startOne(fresh, true, null);
                 }
             }
@@ -1401,13 +1784,38 @@ public class ScheduledRunService {
      */
     void shiftQueue() {
         try {
-            for (ScheduledRunStore.Item item : store.pendingShifting()) {
-                Instant from = Instant.now().plus(MIN_LEAD).plusSeconds(30);
-                if (!item.runAt().isAfter(from.plus(MIN_SHIFT))) {
+            List<ScheduledRunStore.Item> candidates = store.pendingShifting();
+            if (candidates.isEmpty()) {
+                return;
+            }
+            Instant now = Instant.now();
+            Instant from = now.plus(MIN_LEAD).plusSeconds(30);
+            Instant minEligibleRunAt = from.plus(MIN_SHIFT);
+            boolean anyEligible = false;
+            for (ScheduledRunStore.Item item : candidates) {
+                if (!guardInFlight.contains(item.id()) && item.runAt().isAfter(minEligibleRunAt)) {
+                    anyEligible = true;
+                    break;
+                }
+            }
+            if (!anyEligible) {
+                return;
+            }
+            ScheduleTimelineService.Snapshot snap = timeline.snapshot();
+            applyInFlightGuardsToSnapshot(snap, now);
+            for (ScheduledRunStore.Item item : candidates) {
+                if (guardInFlight.contains(item.id())) {
                     continue;
                 }
-                Instant t = timeline.earliestStart(item, from);
+                if (!item.runAt().isAfter(minEligibleRunAt)) {
+                    continue;
+                }
+                Instant t = timeline.earliestStart(snap, item, from);
                 if (t != null && Duration.between(t, item.runAt()).compareTo(MIN_SHIFT) >= 0 && store.reschedule(item.id(), t)) {
+                    int n = !item.generatorIds().isEmpty() ? item.generatorIds().size()
+                            : (item.generatorCount() == null ? 1 : Math.max(1, item.generatorCount()));
+                    int dur = timeline.durationSecFor(item);
+                    snap.reschedule(item.id(), item.generatorIds(), n, t, dur);
                     log.info("Расписание #{}: сдвиг с {} на {} (генераторы освободились раньше)", item.id(), item.runAt(), t);
                     audit.record("run.schedule_shift", "scheduled_run", item.id(), Map.of("from", item.runAt().toString(), "to", t.toString()));
                 }
@@ -1521,6 +1929,9 @@ public class ScheduledRunService {
         }
         if (!Double.isFinite(startPct) || startPct < MIN_PCT || startPct > maxPct) {
             throw new IllegalArgumentException("Стартовый уровень живого прогона: от " + (int) MIN_PCT + " до " + (int) maxPct + " %");
+        }
+        if (planConfig != null) {
+            LiveControlPlan.of(planConfig, generatorCount, startPct, maxPct);
         }
         Map<String, Object> out = new LinkedHashMap<>();
         out.put("startPct", startPct);

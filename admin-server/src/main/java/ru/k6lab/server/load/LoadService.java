@@ -34,9 +34,17 @@ public class LoadService {
     private final SecretService secrets;
     private final AuditService audit;
     private final LoadProfileStore profiles;
+    private final org.springframework.transaction.support.TransactionTemplate requiresNewTx;
 
     public LoadService(ScriptService scripts, ScriptRepository scriptRepo, LoadOperationRepository operations,
                        ScriptDataFileRepository dataFiles, SecretService secrets, AuditService audit, LoadProfileStore profiles) {
+        this(scripts, scriptRepo, operations, dataFiles, secrets, audit, profiles, null);
+    }
+
+    @org.springframework.beans.factory.annotation.Autowired
+    public LoadService(ScriptService scripts, ScriptRepository scriptRepo, LoadOperationRepository operations,
+                       ScriptDataFileRepository dataFiles, SecretService secrets, AuditService audit, LoadProfileStore profiles,
+                       org.springframework.transaction.PlatformTransactionManager txm) {
         this.profiles = profiles;
         this.scripts = scripts;
         this.scriptRepo = scriptRepo;
@@ -44,6 +52,13 @@ public class LoadService {
         this.dataFiles = dataFiles;
         this.secrets = secrets;
         this.audit = audit;
+        if (txm != null) {
+            var tpl = new org.springframework.transaction.support.TransactionTemplate(txm);
+            tpl.setPropagationBehavior(org.springframework.transaction.TransactionDefinition.PROPAGATION_REQUIRES_NEW);
+            this.requiresNewTx = tpl;
+        } else {
+            this.requiresNewTx = null;
+        }
     }
 
     @Transactional(readOnly = true)
@@ -229,20 +244,32 @@ public class LoadService {
     /** Функции последней версии скрипта, которых в форме ещё нет, добавляются выключенными строками (их можно включить и описать). */
     @Transactional(readOnly = true)
     public void completeWithScriptFunctions(Long scriptId, LoadForm f) {
+        completeWithScriptFunctions(scripts.latest(scriptId).orElse(null), f);
+    }
+
+    public void completeWithScriptFunctions(ScriptVersion latest, LoadForm f) {
+        if (f == null) {
+            return;
+        }
+        if (f.getOps() == null) {
+            f.setOps(new ArrayList<>());
+        }
         Set<String> have = new HashSet<>();
         f.getOps().forEach(o -> {
             if (o != null && o.getExecFn() != null) {
                 have.add(o.getExecFn().trim());
             }
         });
-        scripts.latest(scriptId).ifPresent(v -> v.operationNames().stream().filter(n -> !have.contains(n)).forEach(n -> {
-            LoadForm.OpForm of = new LoadForm.OpForm();
-            of.setName(n);
-            of.setExecFn(n);
-            of.setExecutor("constant-arrival-rate");
-            of.setEnabled(false);
-            f.getOps().add(of);
-        }));
+        if (latest != null) {
+            latest.operationNames().stream().filter(n -> !have.contains(n)).forEach(n -> {
+                LoadForm.OpForm of = new LoadForm.OpForm();
+                of.setName(n);
+                of.setExecFn(n);
+                of.setExecutor("constant-arrival-rate");
+                of.setEnabled(false);
+                f.getOps().add(of);
+            });
+        }
     }
 
     /**
@@ -275,8 +302,9 @@ public class LoadService {
         if (latest.isEmpty() || profileName == null || profileName.isBlank()) {
             return activeForm;
         }
+        String exactName = profileName.strip();
         var existingOpt = profiles.list(scriptId).stream()
-                .filter(p -> p.name().equalsIgnoreCase(profileName.strip()))
+                .filter(p -> p.name().equals(exactName))
                 .findFirst();
         if (existingOpt.isEmpty()) {
             return activeForm;
@@ -284,7 +312,7 @@ public class LoadService {
         return withPreservedInactiveProfileOps(latest.get(), existingOpt.get(), activeForm);
     }
 
-    private LoadForm withPreservedInactiveProfileOps(ScriptVersion latest, LoadProfileStore.Profile existing, LoadForm activeForm) {
+    LoadForm withPreservedInactiveProfileOps(ScriptVersion latest, LoadProfileStore.Profile existing, LoadForm activeForm) {
         if (latest == null || existing == null) {
             return activeForm;
         }
@@ -708,6 +736,34 @@ public class LoadService {
             return;
         }
         String dur = warmDur == null ? "" : warmDur.strip();
+        double parsedWarmSec = dur.isEmpty() ? 0 : ru.k6lab.core.k6config.ConfigDuration.parse(dur, 0);
+        boolean hasExtendingRamping = false;
+        if (!dur.isEmpty()) {
+            for (LoadForm.OpForm o : ops) {
+                if (o == null || o.blank() || !o.isEnabled()) {
+                    continue;
+                }
+                Map<String, Object> sc = o.parseScenario();
+                String ex = o.getExecutor() == null ? "" : o.getExecutor().strip();
+                if (OperationSpec.isProfile(ex, sc) || !ex.startsWith("ramping-")) {
+                    continue;
+                }
+                if (sc.get("warmup") instanceof Map<?, ?> wm) {
+                    if (wm.get("stages") != null || wm.get("target") != null) {
+                        hasExtendingRamping = true;
+                        break;
+                    }
+                    double stagesDur = sumStagesDurationSec(sc.get("stages"));
+                    if (stagesDur > 0 && parsedWarmSec >= stagesDur) {
+                        hasExtendingRamping = true;
+                        break;
+                    }
+                } else {
+                    hasExtendingRamping = true;
+                    break;
+                }
+            }
+        }
         for (LoadForm.OpForm o : ops) {
             if (o == null || o.blank() || !o.isEnabled()) {
                 continue;
@@ -751,8 +807,7 @@ public class LoadService {
                         nextWarm.put("target", wm.get("target"));
                     } else {
                         double stagesDur = sumStagesDurationSec(sc.get("stages"));
-                        double warmSec = ru.k6lab.core.k6config.ConfigDuration.parse(dur, 0);
-                        if (stagesDur > 0 && warmSec >= stagesDur) {
+                        if (stagesDur > 0 && parsedWarmSec >= stagesDur) {
                             nextWarm.put("target", defaultWarmTarget(ex, sc.get("stages")));
                         }
                     }
@@ -764,7 +819,15 @@ public class LoadService {
                     sc.put("warmup", nextWarm);
                 }
             } else if ("constant-arrival-rate".equals(ex) || "constant-vus".equals(ex)) {
-                sc.put("warmup", Map.of("duration", dur));
+                boolean wasExtended = sc.get("warmup") instanceof Map<?, ?> prevWm && Boolean.TRUE.equals(prevWm.get("extend"));
+                if (hasExtendingRamping || wasExtended) {
+                    Map<String, Object> nextWarm = new java.util.LinkedHashMap<>();
+                    nextWarm.put("duration", dur);
+                    nextWarm.put("extend", true);
+                    sc.put("warmup", nextWarm);
+                } else {
+                    sc.put("warmup", Map.of("duration", dur));
+                }
             }
             o.setScenario(sc);
         }
@@ -824,12 +887,10 @@ public class LoadService {
     }
 
     /** Прописывает базовые параметры скрипта напрямую во все сохранённые профили скрипта (в режиме слияния по умолчанию). */
-    @Transactional
     public int syncBaseToAllProfiles(Long scriptId, String user) {
         return syncBaseToAllProfilesDetailed(scriptId, user).updated();
     }
 
-    @Transactional
     public SyncResult syncBaseToAllProfilesDetailed(Long scriptId, String user) {
         Script script = scripts.get(scriptId);
         LoadForm f = toForm(scriptId);
@@ -851,12 +912,10 @@ public class LoadService {
      * Адресная рассылка выбранных разделов базового профиля во все или выбранные профили
      * с поддержкой режимов {@link SyncMode#MERGE} («добавить с перезаписью существующих») и {@link SyncMode#REPLACE} («заменить полностью»).
      */
-    @Transactional
     public int syncBaseToProfiles(Long scriptId, LoadForm submittedBaseForm, BaseSyncOptions opts, String user) {
         return syncBaseToProfilesDetailed(scriptId, submittedBaseForm, opts, user).updated();
     }
 
-    @Transactional
     public SyncResult syncBaseToProfilesDetailed(Long scriptId, LoadForm submittedBaseForm, BaseSyncOptions opts, String user) {
         if (opts == null || !opts.hasAnySection()) {
             throw new IllegalArgumentException("Выберите хотя бы один раздел для отправки в профили");
@@ -902,9 +961,14 @@ public class LoadService {
                 applySelectedSectionsToProfile(script, sourceOps, warmDur, baseDataRows, pf, opts, mode);
                 // Валидируем профиль целиком перед записью в БД, чтобы не испортить профиль несовместимым прогревом/параметрами
                 build(script, latest, pf, false);
-                profiles.updateById(scriptId, p.id(), p.name(), p.folder(), LoadJson.toJson(pf), who);
+                String updatedJson = LoadJson.toJson(pf);
+                if (requiresNewTx != null) {
+                    requiresNewTx.executeWithoutResult(st -> profiles.updateById(scriptId, p.id(), p.name(), p.folder(), updatedJson, who));
+                } else {
+                    profiles.updateById(scriptId, p.id(), p.name(), p.folder(), updatedJson, who);
+                }
                 updated++;
-            } catch (IllegalArgumentException | IllegalStateException e) {
+            } catch (RuntimeException e) {
                 String errMsg = "«" + p.name() + "»: " + e.getMessage();
                 syncErrors.add(errMsg);
                 org.slf4j.LoggerFactory.getLogger(LoadService.class)
@@ -1284,7 +1348,7 @@ public class LoadService {
     /** Сохранённое число генераторов профиля (null, если в профиле не задано или профиль повреждён). */
     @Transactional(readOnly = true)
     public Integer profileGeneratorCount(Long scriptId, Long profileId) {
-        if (profileId == null) {
+        if (scriptId == null || profileId == null) {
             return null;
         }
         return profiles.find(scriptId, profileId).map(LoadService::profileGeneratorCount).orElse(null);

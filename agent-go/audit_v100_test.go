@@ -783,8 +783,11 @@ func TestSegmentedSoftPauseLivePlanK6ApiStartupRetryAndHelpers(t *testing.T) {
 	}
 
 	port, err := runs.reservePort(0)
-	if err != nil || port < k6ApiPortMin || port > k6ApiPortMax {
-		t.Fatalf("reservePort(0) вернул порт %d вне диапазона [%d..%d]: err=%v", port, k6ApiPortMin, k6ApiPortMax, err)
+	inReserved := port >= k6ReservedPortMin && port <= k6ReservedPortMax
+	inFallback := port >= k6ApiPortMin && port <= k6ApiPortMax
+	if err != nil || (!inReserved && !inFallback) {
+		t.Fatalf("reservePort(0) вернул порт %d вне диапазонов [%d..%d] / [%d..%d]: err=%v",
+			port, k6ReservedPortMin, k6ReservedPortMax, k6ApiPortMin, k6ApiPortMax, err)
 	}
 
 	cmdline := []byte("/opt/k6-agent/bin/k6\x00run\x00--config\x00/opt/k6-agent/runs/run-99/config.json\x00main.js\x00")

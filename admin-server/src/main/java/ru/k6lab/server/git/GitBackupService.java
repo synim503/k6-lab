@@ -6,11 +6,12 @@ import com.fasterxml.jackson.databind.ObjectMapper;
 import com.fasterxml.jackson.databind.SerializationFeature;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
+import org.springframework.beans.factory.annotation.Autowired;
+import org.springframework.jdbc.core.JdbcTemplate;
 import org.springframework.scheduling.annotation.Scheduled;
 import org.springframework.stereotype.Service;
 import ru.k6lab.core.util.ZipUtil;
 import ru.k6lab.server.audit.AuditService;
-import ru.k6lab.server.common.Hashes;
 import ru.k6lab.server.load.LoadForm;
 import ru.k6lab.server.load.LoadJson;
 import ru.k6lab.server.load.LoadProfileStore;
@@ -28,6 +29,7 @@ import java.io.IOException;
 import java.nio.charset.StandardCharsets;
 import java.time.Instant;
 import java.util.ArrayList;
+import java.util.Arrays;
 import java.util.HashSet;
 import java.util.LinkedHashMap;
 import java.util.LinkedHashSet;
@@ -116,12 +118,22 @@ public class GitBackupService {
     private final ChartVariableStore chartVariables;
     private final StorageHealth storageHealth;
     private final AuditService audit;
+    private final JdbcTemplate jdbc;
     private final ReentrantLock syncLock = new ReentrantLock();
+    private volatile String lastAutoSyncFingerprint;
 
     public GitBackupService(SettingsService settings, GitRepoService gitRepos, GitClient git,
                             ScriptService scripts, LoadService load, LoadProfileStore profiles,
                             ChartTemplateStore chartTemplates, ChartVariableStore chartVariables,
                             StorageHealth storageHealth, AuditService audit) {
+        this(settings, gitRepos, git, scripts, load, profiles, chartTemplates, chartVariables, storageHealth, audit, null);
+    }
+
+    @Autowired
+    public GitBackupService(SettingsService settings, GitRepoService gitRepos, GitClient git,
+                            ScriptService scripts, LoadService load, LoadProfileStore profiles,
+                            ChartTemplateStore chartTemplates, ChartVariableStore chartVariables,
+                            StorageHealth storageHealth, AuditService audit, JdbcTemplate jdbc) {
         this.settings = settings;
         this.gitRepos = gitRepos;
         this.git = git;
@@ -132,6 +144,7 @@ public class GitBackupService {
         this.chartVariables = chartVariables;
         this.storageHealth = storageHealth;
         this.audit = audit;
+        this.jdbc = jdbc;
     }
 
     public BackupConfig getConfig() {
@@ -176,6 +189,7 @@ public class GitBackupService {
                 prev.lastScriptCount()
         );
         persistConfig(next);
+        lastAutoSyncFingerprint = null;
         audit.record("git_backup.config", "setting", SETTING_KEY,
                 Map.of("repoId", String.valueOf(repoId), "branch", next.branch(), "autoSync", next.autoSync()));
         return next;
@@ -200,11 +214,71 @@ public class GitBackupService {
             return;
         }
         try {
-            backupAllInternal(cfg.repoId(), cfg.branch(), cfg.subdir(), cfg.pruneDeleted(), "auto-backup", true);
+            BackupConfig latestCfg = getConfig();
+            if (!latestCfg.autoSync() || latestCfg.repoId() == null) {
+                return;
+            }
+            String fp = computeAutoSyncFingerprint(latestCfg);
+            if (fp != null
+                    && fp.equals(lastAutoSyncFingerprint)
+                    && latestCfg.lastCommit() != null
+                    && !"ERROR".equals(latestCfg.lastStatus())) {
+                return;
+            }
+            backupAllInternal(latestCfg.repoId(), latestCfg.branch(), latestCfg.subdir(), latestCfg.pruneDeleted(), "auto-backup", true);
+            lastAutoSyncFingerprint = computeAutoSyncFingerprint(getConfig());
         } catch (Exception e) {
+            lastAutoSyncFingerprint = null;
             log.warn("Фоновый Git-бэкап не выполнен: {}", e.getMessage());
         } finally {
             syncLock.unlock();
+        }
+    }
+
+    private String computeAutoSyncFingerprint(BackupConfig cfg) {
+        if (jdbc == null || cfg == null || cfg.repoId() == null) {
+            return null;
+        }
+        try {
+            GitRepo repo = gitRepos.get(cfg.repoId());
+            String basePrefix = effectivePrefix(repo, cfg.subdir());
+            String dbFp = jdbc.queryForObject("""
+                    select concat_ws('|',
+                        (select count(*) || ':' || coalesce(max(id), 0) || ':' || coalesce(max(updated_at)::text, '') || ':' || coalesce(sum(lock_version), 0)
+                                || ':' || md5(coalesce(string_agg(id || ':' || name || ':' || coalesce(description, '') || ':' || generator_count
+                                || ':' || warmup_sec || ':' || warmup_pct || ':' || level_pct || ':' || hold_sec
+                                || ':' || coalesce(git_branch, '') || ':' || coalesce(git_entrypoint, '')
+                                || ':' || k6_overrides::text || ':' || env::text || ':' || stop_criteria::text || ':' || success_criteria::text, '|' order by id), ''))
+                         from script),
+                        (select count(*) || ':' || coalesce(max(id), 0)
+                                || ':' || md5(coalesce(string_agg(id || ':' || script_id || ':' || number || ':' || sha256 || ':' || entrypoint, '|' order by id), ''))
+                         from script_version),
+                        (select count(*) || ':' || coalesce(max(id), 0)
+                                || ':' || md5(coalesce(string_agg(id || ':' || script_id || ':' || position || ':' || name || ':' || exec_fn
+                                || ':' || rate_per_sec || ':' || expected_duration_sec || ':' || sla_percentile || ':' || sla_threshold_ms
+                                || ':' || max_error_pct || ':' || failure_source || ':' || enabled || ':' || executor || ':' || scenario::text, '|' order by id), ''))
+                         from load_operation),
+                        (select count(*) || ':' || coalesce(max(id), 0)
+                                || ':' || md5(coalesce(string_agg(id || ':' || script_id || ':' || path || ':' || mode || ':' || has_header || ':' || consumed, '|' order by id), ''))
+                         from script_data_file),
+                        (select count(*) || ':' || coalesce(max(id), 0) || ':' || coalesce(max(updated_at)::text, '')
+                                || ':' || md5(coalesce(string_agg(id || ':' || script_id || ':' || name || ':' || coalesce(folder, '') || ':' || md5(data), '|' order by id), ''))
+                         from load_profile),
+                        (select count(*) || ':' || coalesce(max(id), 0)
+                                || ':' || md5(coalesce(string_agg(id || ':' || script_id || ':' || name || ':' || coalesce(unit, '')
+                                || ':' || position || ':' || enabled || ':' || coalesce(queries, promql, '') || ':' || coalesce(variables, ''), '|' order by id), ''))
+                         from chart_template),
+                        (select count(*) || ':' || coalesce(max(id), 0)
+                                || ':' || md5(coalesce(string_agg(id || ':' || script_id || ':' || name || ':' || coalesce(value, ''), '|' order by id), ''))
+                         from chart_variable)
+                    )
+                    """, String.class);
+            if (dbFp == null) {
+                return null;
+            }
+            return repo.getId() + "|" + repo.getUrl() + "|" + cfg.branch() + "|" + basePrefix + "|" + cfg.pruneDeleted() + "|" + dbFp;
+        } catch (RuntimeException e) {
+            return null;
         }
     }
 
@@ -223,7 +297,9 @@ public class GitBackupService {
 
         syncLock.lock();
         try {
-            return backupAllInternal(repoId, branch, subdir, prune, actor, false);
+            SyncOutcome out = backupAllInternal(repoId, branch, subdir, prune, actor, false);
+            lastAutoSyncFingerprint = computeAutoSyncFingerprint(getConfig());
+            return out;
         } finally {
             syncLock.unlock();
         }
@@ -307,6 +383,7 @@ public class GitBackupService {
             if (pendingBindEntrypoint != null) {
                 scripts.bindGit(script.getId(), repo.getId(), branch, pendingBindEntrypoint);
             }
+            lastAutoSyncFingerprint = null;
             String nowIso = Instant.now().toString();
             String msg = pr.changed()
                     ? "Скрипт «" + script.getName() + "» отправлен в " + repo.getName() + ":" + branch + " (" + pr.commit().substring(0, 8) + ")"
@@ -344,13 +421,13 @@ public class GitBackupService {
         for (Script s : allScripts) {
             String slug = slugs.get(s.getId());
             int before = files.size();
-            Optional<ScriptVersion> lv = exportOneScript(s, slug, basePrefix, files);
-            if (files.size() > before && lv.isPresent()) {
+            Optional<ExportedScriptInfo> exported = exportOneScript(s, slug, basePrefix, files);
+            if (files.size() > before && exported.isPresent()) {
                 exportedCount++;
-                int profCnt = profiles.list(s.getId()).size();
-                int chartCnt = chartTemplates.list(s.getId()).size();
-                readmeRows.add("| " + escMd(s.getName()) + " | `scripts/" + slug + "` | v" + lv.get().getNumber()
-                        + " | `" + lv.get().getEntrypoint() + "` | " + profCnt + " | " + chartCnt + " |");
+                ExportedScriptInfo info = exported.get();
+                ScriptVersion lv = info.version();
+                readmeRows.add("| " + escMd(s.getName()) + " | `scripts/" + slug + "` | v" + lv.getNumber()
+                        + " | `" + lv.getEntrypoint() + "` | " + info.profileCount() + " | " + info.chartCount() + " |");
                 if (!pruneDeleted) {
                     // Заменяем каталог конкретного скрипта целиком, чтобы удалённые внутри скрипта файлы/профили не оставались
                     deletePrefixes.add(joinPath(basePrefix, "scripts/" + slug));
@@ -416,7 +493,10 @@ public class GitBackupService {
         }
     }
 
-    private Optional<ScriptVersion> exportOneScript(Script s, String slug, String basePrefix, Map<String, byte[]> out) throws IOException {
+    private record ExportedScriptInfo(ScriptVersion version, int profileCount, int chartCount) {
+    }
+
+    private Optional<ExportedScriptInfo> exportOneScript(Script s, String slug, String basePrefix, Map<String, byte[]> out) throws IOException {
         Optional<ScriptVersion> lvOpt = scripts.latest(s.getId());
         if (lvOpt.isEmpty() || !scripts.hasFiles(lvOpt.get())) {
             return Optional.empty();
@@ -495,7 +575,31 @@ public class GitBackupService {
         if (!vars.isEmpty()) {
             out.put(joinPath(root, "charts/variables.json"), jsonBytes(vars));
         }
-        return Optional.of(lv);
+        return Optional.of(new ExportedScriptInfo(lv, profList.size(), tpls.size()));
+    }
+
+    private boolean unpackedFilesDiffer(Map<String, byte[]> remoteSrcFiles, ScriptVersion localVersion) {
+        try {
+            Map<String, byte[]> localFiles = ZipUtil.readAll(new ByteArrayInputStream(scripts.zipBytes(localVersion)));
+            Map<String, byte[]> cleanRemote = new LinkedHashMap<>();
+            for (var e : remoteSrcFiles.entrySet()) {
+                String safe = ZipUtil.safePath(e.getKey());
+                if (safe != null && !safe.isEmpty() && !safe.startsWith("__admin/")) {
+                    cleanRemote.put(safe, e.getValue());
+                }
+            }
+            if (cleanRemote.size() != localFiles.size() || !cleanRemote.keySet().equals(localFiles.keySet())) {
+                return true;
+            }
+            for (var e : cleanRemote.entrySet()) {
+                if (!Arrays.equals(e.getValue(), localFiles.get(e.getKey()))) {
+                    return true;
+                }
+            }
+            return false;
+        } catch (IOException e) {
+            return true;
+        }
     }
 
     /** Скачивает ветку бэкапа и возвращает список найденных в Git скриптов со сверкой против локальной базы. */
@@ -510,54 +614,53 @@ public class GitBackupService {
                 ? GitClient.normalizeBranchName(overrideBranch) : cfg.branch();
         String basePrefix = effectivePrefix(repo, overrideSubdir != null ? overrideSubdir : cfg.subdir());
 
-        gitRepos.refresh(repo.getId());
-        String scriptsRoot = joinPath(basePrefix, "scripts");
-        Map<String, byte[]> allFiles = git.readBranchFiles(repo.getId(), branch, scriptsRoot);
-        if (allFiles.isEmpty()) {
-            return List.of();
-        }
+        syncLock.lock();
+        try {
+            gitRepos.refresh(repo.getId());
+            String scriptsRoot = joinPath(basePrefix, "scripts");
+            Map<String, byte[]> allFiles = git.readBranchFiles(repo.getId(), branch, scriptsRoot);
+            if (allFiles.isEmpty()) {
+                return List.of();
+            }
 
-        Map<String, Script> localByName = new LinkedHashMap<>();
-        for (Script s : scripts.list()) {
-            localByName.put(s.getName().toLowerCase(Locale.ROOT), s);
-        }
+            Map<String, Script> localByName = new LinkedHashMap<>();
+            for (Script s : scripts.list()) {
+                localByName.put(s.getName().toLowerCase(Locale.ROOT), s);
+            }
 
-        Map<String, ParsedRemoteBundle> bundles = parseBundles(scriptsRoot, allFiles);
-        List<RemoteScriptEntry> out = new ArrayList<>();
-        for (var b : bundles.values()) {
-            Script existing = localByName.get(b.name.toLowerCase(Locale.ROOT));
-            boolean missingFiles = false;
-            boolean codeDiffers = true;
-            if (existing != null) {
-                Optional<ScriptVersion> lv = scripts.latest(existing.getId());
-                if (lv.isEmpty() || !scripts.hasFiles(lv.get())) {
-                    missingFiles = true;
-                } else {
-                    try {
-                        byte[] remoteZip = ZipUtil.write(b.srcFiles);
-                        String remoteSha = Hashes.sha256(remoteZip);
-                        codeDiffers = !remoteSha.equalsIgnoreCase(lv.get().getSha256());
-                    } catch (IOException ignored) {
-                        codeDiffers = true;
+            Map<String, ParsedRemoteBundle> bundles = parseBundles(scriptsRoot, allFiles);
+            List<RemoteScriptEntry> out = new ArrayList<>();
+            for (var b : bundles.values()) {
+                Script existing = localByName.get(b.name.toLowerCase(Locale.ROOT));
+                boolean missingFiles = false;
+                boolean codeDiffers = true;
+                if (existing != null) {
+                    Optional<ScriptVersion> lv = scripts.latest(existing.getId());
+                    if (lv.isEmpty() || !scripts.hasFiles(lv.get())) {
+                        missingFiles = true;
+                    } else {
+                        codeDiffers = unpackedFilesDiffer(b.srcFiles, lv.get());
                     }
                 }
+                out.add(new RemoteScriptEntry(
+                        b.slug,
+                        b.name,
+                        b.description,
+                        b.entrypoint,
+                        b.versionNumber,
+                        b.srcFiles.size(),
+                        b.profileJsons.size(),
+                        b.chartTemplatesCount,
+                        existing != null,
+                        existing != null ? existing.getId() : null,
+                        missingFiles,
+                        codeDiffers
+                ));
             }
-            out.add(new RemoteScriptEntry(
-                    b.slug,
-                    b.name,
-                    b.description,
-                    b.entrypoint,
-                    b.versionNumber,
-                    b.srcFiles.size(),
-                    b.profileJsons.size(),
-                    b.chartTemplatesCount,
-                    existing != null,
-                    existing != null ? existing.getId() : null,
-                    missingFiles,
-                    codeDiffers
-            ));
+            return out;
+        } finally {
+            syncLock.unlock();
         }
-        return out;
     }
 
     /** Восстанавливает выбранные скрипты (исходники, базовую нагрузку, профили с папками, графики отчёта) из Git-бэкапа. */
@@ -573,172 +676,188 @@ public class GitBackupService {
                 ? GitClient.normalizeBranchName(overrideBranch) : cfg.branch();
         String basePrefix = effectivePrefix(repo, overrideSubdir != null ? overrideSubdir : cfg.subdir());
 
-        gitRepos.refresh(repo.getId());
-        String scriptsRoot = joinPath(basePrefix, "scripts");
-        Map<String, byte[]> allFiles = git.readBranchFiles(repo.getId(), branch, scriptsRoot);
-        Map<String, ParsedRemoteBundle> bundles = parseBundles(scriptsRoot, allFiles);
-        if (bundles.isEmpty()) {
-            throw new IllegalArgumentException("В ветке «" + branch + "» не найдено резервных копий скриптов k6-lab");
-        }
-
-        Set<String> filter = selectedSlugs == null || selectedSlugs.isEmpty()
-                ? null : new LinkedHashSet<>(selectedSlugs);
-
-        Map<String, Script> localByName = new LinkedHashMap<>();
-        for (Script s : scripts.list()) {
-            localByName.put(s.getName().toLowerCase(Locale.ROOT), s);
-        }
-
-        int created = 0;
-        int updated = 0;
-        int skipped = 0;
-        int profRestored = 0;
-        int chartsRestored = 0;
-        List<String> details = new ArrayList<>();
-        String user = actor == null || actor.isBlank() ? "admin" : actor;
-
-        for (var b : bundles.values()) {
-            if (filter != null && !filter.contains(b.slug)) {
-                continue;
-            }
-            if (b.srcFiles.isEmpty()) {
-                skipped++;
-                details.add("Пропущен «" + b.name + "»: нет файлов в src/");
-                continue;
+        syncLock.lock();
+        try {
+            gitRepos.refresh(repo.getId());
+            String scriptsRoot = joinPath(basePrefix, "scripts");
+            Map<String, byte[]> allFiles = git.readBranchFiles(repo.getId(), branch, scriptsRoot);
+            Map<String, ParsedRemoteBundle> bundles = parseBundles(scriptsRoot, allFiles);
+            if (bundles.isEmpty()) {
+                throw new IllegalArgumentException("В ветке «" + branch + "» не найдено резервных копий скриптов k6-lab");
             }
 
-            Script existing = localByName.get(b.name.toLowerCase(Locale.ROOT));
-            Long targetScriptId;
-            if (existing == null) {
-                ScriptVersion sv = scripts.createFromFiles(
-                        b.name,
-                        b.description,
-                        b.srcFiles,
-                        b.entrypoint,
-                        "Восстановлено из Git-бэкапа (" + repo.getName() + ":" + branch + ")"
-                );
-                targetScriptId = sv.getScriptId();
-                created++;
-                details.add("Создан скрипт «" + b.name + "» (v1)");
-            } else {
-                Optional<ScriptVersion> lv = scripts.latest(existing.getId());
-                boolean missingLocalFiles = lv.isEmpty() || !scripts.hasFiles(lv.get());
-                if (!overwriteExisting && !missingLocalFiles) {
-                    skipped++;
-                    details.add("Пропущен существующий «" + b.name + "»");
+            Set<String> filter = selectedSlugs == null || selectedSlugs.isEmpty()
+                    ? null : new LinkedHashSet<>(selectedSlugs);
+
+            Map<String, Script> localByName = new LinkedHashMap<>();
+            for (Script s : scripts.list()) {
+                localByName.put(s.getName().toLowerCase(Locale.ROOT), s);
+            }
+
+            int created = 0;
+            int updated = 0;
+            int skipped = 0;
+            int profRestored = 0;
+            int chartsRestored = 0;
+            List<String> details = new ArrayList<>();
+            String user = actor == null || actor.isBlank() ? "admin" : actor;
+
+            for (var b : bundles.values()) {
+                if (filter != null && !filter.contains(b.slug)) {
                     continue;
                 }
-                targetScriptId = existing.getId();
-                boolean needNewVersion = missingLocalFiles;
-                if (!needNewVersion && lv.isPresent()) {
-                    String remoteSha = Hashes.sha256(ZipUtil.write(b.srcFiles));
-                    needNewVersion = !remoteSha.equalsIgnoreCase(lv.get().getSha256());
+                if (b.srcFiles.isEmpty()) {
+                    skipped++;
+                    details.add("Пропущен «" + b.name + "»: нет файлов в src/");
+                    continue;
                 }
-                if (needNewVersion) {
-                    ScriptVersion sv = scripts.addVersionFromFiles(
-                            targetScriptId,
+
+                Script existing = localByName.get(b.name.toLowerCase(Locale.ROOT));
+                Long targetScriptId;
+                if (existing == null) {
+                    ScriptVersion sv = scripts.createFromFiles(
+                            b.name,
+                            b.description,
                             b.srcFiles,
                             b.entrypoint,
-                            "Синхронизировано из Git-бэкапа (" + repo.getName() + ":" + branch + ")"
+                            "Восстановлено из Git-бэкапа (" + repo.getName() + ":" + branch + ")"
                     );
-                    details.add("Обновлён код «" + b.name + "» → v" + sv.getNumber());
+                    targetScriptId = sv.getScriptId();
+                    created++;
+                    details.add("Создан скрипт «" + b.name + "» (v1)");
                 } else {
-                    details.add("Обновлены профили/настройки «" + b.name + "»");
-                }
-                updated++;
-            }
-
-            // Сначала восстанавливаем профили нагрузки (чтобы пустая базовая нагрузка тоже была допустима)
-            for (byte[] profRaw : b.profileJsons) {
-                try {
-                    JsonNode pn = MAPPER.readTree(profRaw);
-                    String pName = pn.path("name").asText("").strip();
-                    String pFolder = pn.path("folder").asText("");
-                    JsonNode cfgNode = pn.get("config");
-                    String cfgStr = cfgNode != null && cfgNode.isObject()
-                            ? MAPPER.writeValueAsString(cfgNode)
-                            : pn.path("configRaw").asText("");
-                    if (!pName.isEmpty() && !cfgStr.isBlank()) {
-                        LoadJson.fromJson(cfgStr); // валидация
-                        profiles.save(targetScriptId, pName, pFolder, cfgStr, user);
-                        profRestored++;
+                    Optional<ScriptVersion> lv = scripts.latest(existing.getId());
+                    boolean missingLocalFiles = lv.isEmpty() || !scripts.hasFiles(lv.get());
+                    if (!overwriteExisting && !missingLocalFiles) {
+                        skipped++;
+                        details.add("Пропущен существующий «" + b.name + "»");
+                        continue;
                     }
-                } catch (Exception e) {
-                    log.warn("Профиль скрипта «{}» не восстановлен: {}", b.name, e.getMessage());
+                    targetScriptId = existing.getId();
+                    boolean needNewVersion = missingLocalFiles;
+                    if (!needNewVersion && lv.isPresent()) {
+                        needNewVersion = unpackedFilesDiffer(b.srcFiles, lv.get());
+                    }
+                    if (needNewVersion) {
+                        ScriptVersion sv = scripts.addVersionFromFiles(
+                                targetScriptId,
+                                b.srcFiles,
+                                b.entrypoint,
+                                "Синхронизировано из Git-бэкапа (" + repo.getName() + ":" + branch + ")"
+                        );
+                        details.add("Обновлён код «" + b.name + "» → v" + sv.getNumber());
+                    } else {
+                        details.add("Обновлены профили/настройки «" + b.name + "»");
+                    }
+                    updated++;
                 }
-            }
 
-            // Базовая нагрузка и ручные правки k6Overrides
-            if (b.baseLoadJson != null) {
-                try {
-                    LoadForm form = LoadJson.fromJson(new String(b.baseLoadJson, StandardCharsets.UTF_8));
-                    load.save(targetScriptId, form);
-                } catch (Exception e) {
-                    log.debug("Базовая нагрузка «{}» пропущена при восстановлении: {}", b.name, e.getMessage());
-                }
-            }
-            if (b.k6Overrides != null && !b.k6Overrides.isEmpty()) {
-                try {
-                    load.saveK6Overrides(targetScriptId, b.k6Overrides);
-                } catch (Exception ignored) {
-                }
-            }
-
-            // Переменные и шаблоны графиков отчёта
-            if (b.chartVariablesJson != null) {
-                try {
-                    Map<String, String> vars = MAPPER.readValue(b.chartVariablesJson, new TypeReference<>() {});
-                    vars.forEach((k, v) -> {
-                        if (k != null && !k.isBlank()) {
-                            chartVariables.save(targetScriptId, k.strip(), v != null ? v : "");
+                // Сначала восстанавливаем профили нагрузки (чтобы пустая базовая нагрузка тоже была допустима)
+                for (byte[] profRaw : b.profileJsons) {
+                    try {
+                        JsonNode pn = MAPPER.readTree(profRaw);
+                        String pName = pn.path("name").asText("").strip();
+                        String pFolder = pn.path("folder").asText("");
+                        JsonNode cfgNode = pn.get("config");
+                        String cfgStr = cfgNode != null && cfgNode.isObject()
+                                ? MAPPER.writeValueAsString(cfgNode)
+                                : pn.path("configRaw").asText("");
+                        if (!pName.isEmpty() && !cfgStr.isBlank()) {
+                            LoadJson.fromJson(cfgStr); // валидация
+                            profiles.save(targetScriptId, pName, pFolder, cfgStr, user);
+                            profRestored++;
                         }
-                    });
-                } catch (Exception ignored) {
+                    } catch (Exception e) {
+                        log.warn("Профиль скрипта «{}» не восстановлен: {}", b.name, e.getMessage());
+                    }
                 }
-            }
-            if (b.chartTemplatesJson != null) {
-                try {
-                    JsonNode arr = MAPPER.readTree(b.chartTemplatesJson);
-                    if (arr != null && arr.isArray()) {
-                        for (JsonNode tn : arr) {
-                            String tName = tn.path("name").asText("").strip();
-                            if (tName.isEmpty()) continue;
-                            String unit = tn.path("unit").asText("");
-                            boolean enabled = tn.path("enabled").asBoolean(true);
-                            List<ChartTemplateStore.Query> qs = new ArrayList<>();
-                            for (JsonNode qn : tn.path("queries")) {
-                                String pq = qn.path("promql").asText("").strip();
-                                if (!pq.isEmpty()) {
-                                    qs.add(new ChartTemplateStore.Query(pq, qn.path("legend").asText(""), qn.path("sourceId").asLong(0) > 0 ? qn.path("sourceId").asLong() : null));
+
+                // Базовая нагрузка и ручные правки k6Overrides
+                if (b.baseLoadJson != null) {
+                    try {
+                        LoadForm form = LoadJson.fromJson(new String(b.baseLoadJson, StandardCharsets.UTF_8));
+                        load.save(targetScriptId, form);
+                    } catch (Exception e) {
+                        log.debug("Базовая нагрузка «{}» пропущена при восстановлении: {}", b.name, e.getMessage());
+                    }
+                }
+                if (b.k6Overrides != null && !b.k6Overrides.isEmpty()) {
+                    try {
+                        load.saveK6Overrides(targetScriptId, b.k6Overrides);
+                    } catch (Exception ignored) {
+                    }
+                }
+
+                // Восстанавливаем метаданные из k6lab-script.json (description, generatorCount, warmupSec) для созданных и перезаписанных скриптов
+                scripts.updateRestoredMetadata(
+                        targetScriptId,
+                        b.hasDescription ? b.description : null,
+                        b.generatorCount,
+                        b.warmupSec
+                );
+
+                // Переменные и шаблоны графиков отчёта
+                if (b.chartVariablesJson != null) {
+                    try {
+                        Map<String, String> vars = MAPPER.readValue(b.chartVariablesJson, new TypeReference<>() {});
+                        vars.forEach((k, v) -> {
+                            if (k != null && !k.isBlank()) {
+                                chartVariables.save(targetScriptId, k.strip(), v != null ? v : "");
+                            }
+                        });
+                    } catch (Exception ignored) {
+                    }
+                }
+                if (b.chartTemplatesJson != null) {
+                    try {
+                        JsonNode arr = MAPPER.readTree(b.chartTemplatesJson);
+                        if (arr != null && arr.isArray()) {
+                            for (JsonNode tn : arr) {
+                                String tName = tn.path("name").asText("").strip();
+                                if (tName.isEmpty()) continue;
+                                String unit = tn.path("unit").asText("");
+                                boolean enabled = tn.path("enabled").asBoolean(true);
+                                List<ChartTemplateStore.Query> qs = new ArrayList<>();
+                                for (JsonNode qn : tn.path("queries")) {
+                                    String pq = qn.path("promql").asText("").strip();
+                                    if (!pq.isEmpty()) {
+                                        qs.add(new ChartTemplateStore.Query(pq, qn.path("legend").asText(""), qn.path("sourceId").asLong(0) > 0 ? qn.path("sourceId").asLong() : null));
+                                    }
                                 }
+                                if (qs.isEmpty()) continue;
+                                Map<String, String> tv = new LinkedHashMap<>();
+                                if (tn.has("variables") && tn.get("variables").isObject()) {
+                                    tn.get("variables").fields().forEachRemaining(ev -> tv.put(ev.getKey(), ev.getValue().asText("")));
+                                }
+                                chartTemplates.save(targetScriptId, null, tName, qs, unit.isEmpty() ? null : unit, enabled, tv, user);
+                                chartsRestored++;
                             }
-                            if (qs.isEmpty()) continue;
-                            Map<String, String> tv = new LinkedHashMap<>();
-                            if (tn.has("variables") && tn.get("variables").isObject()) {
-                                tn.get("variables").fields().forEachRemaining(ev -> tv.put(ev.getKey(), ev.getValue().asText("")));
-                            }
-                            chartTemplates.save(targetScriptId, null, tName, qs, unit.isEmpty() ? null : unit, enabled, tv, user);
-                            chartsRestored++;
                         }
+                    } catch (Exception e) {
+                        log.warn("Графики скрипта «{}» не восстановлены: {}", b.name, e.getMessage());
                     }
-                } catch (Exception e) {
-                    log.warn("Графики скрипта «{}» не восстановлены: {}", b.name, e.getMessage());
                 }
             }
-        }
 
-        storageHealth.invalidate();
-        audit.record("git_backup.restore", "git_repo", repoId,
-                Map.of("branch", branch, "created", created, "updated", updated, "profiles", profRestored));
-        return new RestoreOutcome(created, updated, skipped, profRestored, chartsRestored, details);
+            lastAutoSyncFingerprint = null;
+            storageHealth.invalidate();
+            audit.record("git_backup.restore", "git_repo", repoId,
+                    Map.of("branch", branch, "created", created, "updated", updated, "profiles", profRestored));
+            return new RestoreOutcome(created, updated, skipped, profRestored, chartsRestored, details);
+        } finally {
+            syncLock.unlock();
+        }
     }
 
     private static final class ParsedRemoteBundle {
         final String slug;
         String name;
         String description = "";
+        boolean hasDescription = false;
         String entrypoint = null;
         int versionNumber = 1;
+        Integer generatorCount = null;
+        Integer warmupSec = null;
         Map<String, Object> k6Overrides = Map.of();
         final Map<String, byte[]> srcFiles = new LinkedHashMap<>();
         byte[] baseLoadJson;
@@ -771,10 +890,19 @@ public class GitBackupService {
                     JsonNode meta = MAPPER.readTree(e.getValue());
                     String n = meta.path("name").asText("").strip();
                     if (!n.isEmpty()) b.name = n;
-                    b.description = meta.path("description").asText("");
+                    if (meta.has("description")) {
+                        b.description = meta.path("description").asText("");
+                        b.hasDescription = true;
+                    }
                     String ep = meta.path("entrypoint").asText("").strip();
                     if (!ep.isEmpty()) b.entrypoint = ep;
                     b.versionNumber = meta.path("versionNumber").asInt(1);
+                    if (meta.hasNonNull("generatorCount") && meta.get("generatorCount").canConvertToInt()) {
+                        b.generatorCount = meta.get("generatorCount").asInt();
+                    }
+                    if (meta.hasNonNull("warmupSec") && meta.get("warmupSec").canConvertToInt()) {
+                        b.warmupSec = meta.get("warmupSec").asInt();
+                    }
                     if (meta.has("k6Overrides") && meta.get("k6Overrides").isObject()) {
                         b.k6Overrides = MAPPER.convertValue(meta.get("k6Overrides"), new TypeReference<>() {});
                     }

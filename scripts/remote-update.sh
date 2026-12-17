@@ -111,9 +111,53 @@ if [ "$MY_UID" -ne 0 ]; then
   fi
 fi
 
+read_unit_user() {
+  local ufile="$1"
+  [ -f "$ufile" ] || return 0
+  awk '
+    {
+      sub(/\r$/, "")
+      line = $0
+      sub(/^[[:space:]]+/, "", line)
+      if (line ~ /^[#;]/) next
+      if (line ~ /^User[[:space:]]*=/) {
+        sub(/^User[[:space:]]*=[[:space:]]*/, "", line)
+        sub(/[[:space:]]+$/, "", line)
+        gsub(/^["'\'']|["'\'']$/, "", line)
+        if (line != "") val = line
+      }
+    }
+    END { if (val != "") printf "%s", val }
+  ' "$ufile" 2>/dev/null || true
+}
+
+stat_owner() {
+  local target="$1"
+  [ -e "$target" ] || return 0
+  local u
+  u="$(stat -c %U "$target" 2>/dev/null || true)"
+  if [ -z "$u" ] || [ "$u" = "UNKNOWN" ]; then
+    u="$(stat -c %u "$target" 2>/dev/null || true)"
+  fi
+  [ -n "$u" ] && printf '%s' "$u" || true
+}
+
+SVC_USER=""
+if [ -f "/etc/systemd/system/$SERVICE.service" ]; then
+  SVC_USER="$(read_unit_user "/etc/systemd/system/$SERVICE.service")"
+fi
+if [ -z "$SVC_USER" ] && [ -d "$DIR/data" ]; then
+  SVC_USER="$(stat_owner "$DIR/data")"
+fi
+if [ -z "$SVC_USER" ] && [ -d "$DIR" ]; then
+  SVC_USER="$(stat_owner "$DIR")"
+fi
+
 OWNER="$MY_USER"
-if [ -d "$DIR" ]; then
-  _existing_owner="$(stat -c %U "$DIR" 2>/dev/null || true)"
+if [ -n "$SVC_USER" ]; then
+  OWNER="$SVC_USER"
+elif [ -d "$DIR" ]; then
+  _existing_owner="$(stat_owner "$DIR")"
   [ -n "$_existing_owner" ] && OWNER="$_existing_owner"
 fi
 
@@ -272,16 +316,27 @@ stop_app
 
 if [ -d "$DIR" ]; then
   echo "== Перенос настроек и данных"
-  [ -d "$DIR/config" ] && $SUDO cp -a "$DIR/config" "$NEW/config"
-  [ -d "$DIR/data" ] && $SUDO cp -a "$DIR/data" "$NEW/data"
-  [ -d "$DIR/logs" ] && $SUDO cp -a "$DIR/logs" "$NEW/logs"
+  $SUDO mkdir -p "$NEW/run"
   if [ -n "$SUDO" ] || [ "$MY_UID" -eq 0 ]; then
     $SUDO chown -R --reference="$DIR" "$NEW"
   fi
-elif [ -n "$SUDO" ] && [ -n "$OWNER" ] && [ "$OWNER" != "root" ]; then
-  # Первичная установка через sudo: передаём права на каталог целевому пользователю сервиса
+  [ -d "$DIR/config" ] && $SUDO cp -a "$DIR/config" "$NEW/config"
+  [ -d "$DIR/data" ] && $SUDO cp -a "$DIR/data" "$NEW/data"
+  [ -d "$DIR/logs" ] && $SUDO cp -a "$DIR/logs" "$NEW/logs"
   $SUDO mkdir -p "$NEW/config" "$NEW/data" "$NEW/logs" "$NEW/run"
-  $SUDO chown -R "$OWNER" "$NEW"
+  if { [ -n "$SUDO" ] || [ "$MY_UID" -eq 0 ]; } && [ -n "$SVC_USER" ]; then
+    $SUDO chown -R "$SVC_USER" "$NEW/config" "$NEW/data" "$NEW/logs" "$NEW/run"
+  fi
+else
+  $SUDO mkdir -p "$NEW/config" "$NEW/data" "$NEW/logs" "$NEW/run"
+  if [ -n "$SUDO" ] || [ "$MY_UID" -eq 0 ]; then
+    if [ -n "$SVC_USER" ]; then
+      $SUDO chown -R "$SVC_USER" "$NEW/config" "$NEW/data" "$NEW/logs" "$NEW/run"
+    elif [ -n "$OWNER" ] && [ "$OWNER" != "root" ]; then
+      # Первичная установка через sudo: передаём права на каталог целевому пользователю сервиса
+      $SUDO chown -R "$OWNER" "$NEW"
+    fi
+  fi
 fi
 
 echo "== Замена и запуск"
