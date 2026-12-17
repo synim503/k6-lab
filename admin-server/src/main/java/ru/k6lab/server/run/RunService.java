@@ -179,12 +179,15 @@ public class RunService {
     private final ScriptService scripts;
     private final List<RunGate> gates;
     private final AuditService audit;
+    private final ru.k6lab.server.settings.SettingsService settings;
     private final TransactionTemplate tx;
 
+    @org.springframework.beans.factory.annotation.Autowired
     public RunService(RunRepository runs, RunGeneratorRepository runGenerators, RunStepRepository runSteps,
                       GeneratorRepository generators, RunPlanner planner, LoadService load, ScriptService scripts,
                       List<RunGate> gates,
-                      AuditService audit, PlatformTransactionManager txm) {
+                      AuditService audit, PlatformTransactionManager txm,
+                      ru.k6lab.server.settings.SettingsService settings) {
         this.runs = runs;
         this.runGenerators = runGenerators;
         this.runSteps = runSteps;
@@ -194,6 +197,7 @@ public class RunService {
         this.scripts = scripts;
         this.gates = gates;
         this.audit = audit;
+        this.settings = settings;
         this.tx = new TransactionTemplate(txm);
     }
 
@@ -302,7 +306,62 @@ public class RunService {
             if (!Double.isFinite(startPct) || startPct < 1 || startPct > live.maxPct()) {
                 throw new IllegalArgumentException("Стартовый уровень живого прогона: от 1 до " + (int) live.maxPct() + " %");
             }
-            effectiveConfig = live.config(startPct);
+            JsonNode prevConfig = effectiveConfig;
+            com.fasterxml.jackson.databind.node.ObjectNode liveCfg = live.config(startPct);
+            if (settings != null && !settings.urlNameTag()) {
+                com.fasterxml.jackson.databind.node.ArrayNode sysTags = liveCfg.withArray("systemTags");
+                for (int i = sysTags.size() - 1; i >= 0; i--) {
+                    if ("name".equals(sysTags.get(i).asText())) {
+                        sysTags.remove(i);
+                    }
+                }
+            }
+            // Сохраняем глобальный env (и не-нагрузочные опции конфига) в сценарии k6lab_live
+            com.fasterxml.jackson.databind.node.ObjectNode liveScEnv = liveCfg.withObject("scenarios")
+                    .withObject(ru.k6lab.core.k6config.LiveControlPlan.SCENARIO)
+                    .withObject("env");
+            if (prevConfig != null && prevConfig.isObject()) {
+                Set<String> reservedTop = Set.of("systemTags", "summaryTrendStats", "scenarios", "thresholds",
+                        "stages", "vus", "duration", "iterations", "maxDuration");
+                prevConfig.fields().forEachRemaining(e -> {
+                    if (!reservedTop.contains(e.getKey())) {
+                        liveCfg.set(e.getKey(), e.getValue().deepCopy());
+                    }
+                });
+                if (prevConfig.path("env").isObject()) {
+                    prevConfig.path("env").fields().forEachRemaining(e -> {
+                        if (!liveScEnv.has(e.getKey())) {
+                            liveScEnv.put(e.getKey(), e.getValue().asText(""));
+                        }
+                    });
+                }
+                if (prevConfig.path("scenarios").isObject()) {
+                    prevConfig.path("scenarios").fields().forEachRemaining(scEntry -> {
+                        JsonNode scEnvNode = scEntry.getValue().path("env");
+                        if (scEnvNode.isObject()) {
+                            scEnvNode.fields().forEachRemaining(e -> {
+                                String k = e.getKey();
+                                if (!"PACING_MS".equals(k)
+                                        && !ru.k6lab.core.k6config.K6ConfigGenerator.WARMUP_END_ENV.equals(k)
+                                        && !liveScEnv.has(k)) {
+                                    liveScEnv.put(k, e.getValue().asText(""));
+                                }
+                            });
+                        }
+                    });
+                }
+            }
+            Map<String, String> effectiveEnv = ov != null && ov.env() != null
+                    ? ov.env()
+                    : (built != null ? built.env() : script.getEnv());
+            if (effectiveEnv != null) {
+                effectiveEnv.forEach((k, v) -> {
+                    if (k != null && v != null && !v.contains("${secret:") && !liveScEnv.has(k)) {
+                        liveScEnv.put(k, v);
+                    }
+                });
+            }
+            effectiveConfig = liveCfg;
             Map<String, Object> lc = new LinkedHashMap<>();
             lc.put("startPct", startPct);
             lc.put("maxPct", live.maxPct());
@@ -551,6 +610,18 @@ public class RunService {
 
     public List<RunStep> stepsOf(Long runId) {
         return runSteps.findByRunIdOrderByStepNoAsc(runId);
+    }
+
+    /** Пакетная загрузка ступеней для набора запусков одним SQL-запросом (без N+1 на дашборде и в списках). */
+    public Map<Long, List<RunStep>> stepsByRunIds(java.util.Collection<Long> runIds) {
+        if (runIds == null || runIds.isEmpty()) {
+            return Map.of();
+        }
+        Map<Long, List<RunStep>> out = new java.util.HashMap<>();
+        for (RunStep rs : runSteps.findByRunIdInOrderByRunIdAscStepNoAsc(runIds)) {
+            out.computeIfAbsent(rs.getRunId(), k -> new ArrayList<>()).add(rs);
+        }
+        return out;
     }
 
     public RunSnapshot snapshot(Run run) {

@@ -11,6 +11,8 @@ import ru.k6lab.server.metrics.PrometheusClient;
 import ru.k6lab.server.run.Run;
 import ru.k6lab.server.run.RunEventBroadcaster;
 import ru.k6lab.server.run.RunSnapshot;
+import ru.k6lab.server.run.RunStep;
+import ru.k6lab.server.run.RunStepRepository;
 import ru.k6lab.server.settings.SettingsService;
 
 import java.io.IOException;
@@ -29,8 +31,8 @@ public class RunSeriesService {
 
     private static final Logger log = LoggerFactory.getLogger(RunSeriesService.class);
     private static final ObjectMapper MAPPER = new ObjectMapper();
-    /** Не больше стольких точек на ряд: график читаем, запрос лёгкий. */
-    static final int MAX_POINTS = 150;
+    /** Не больше стольких точек на ряд: без «слепых зон» даже на 24-часовых прогонах. */
+    static final int MAX_POINTS = 500;
 
     /** Точка ряда: минуты от начала теста и значение. */
     public record Pt(double min, double v) {
@@ -54,19 +56,42 @@ public class RunSeriesService {
     private final SettingsService settings;
     private final MetricNamesService names;
     private final RunEventBroadcaster broadcaster;
+    private final RunStepRepository runSteps;
 
     public RunSeriesService(PrometheusClient prom, SettingsService settings, MetricNamesService names, RunEventBroadcaster broadcaster) {
+        this(prom, settings, names, broadcaster, null);
+    }
+
+    @org.springframework.beans.factory.annotation.Autowired
+    public RunSeriesService(PrometheusClient prom, SettingsService settings, MetricNamesService names,
+                            RunEventBroadcaster broadcaster, RunStepRepository runSteps) {
         this.prom = prom;
         this.settings = settings;
         this.names = names;
         this.broadcaster = broadcaster;
+        this.runSteps = runSteps;
     }
 
     public List<OpSeries> series(Run run, RunSnapshot snap) {
-        return series(run, snap, null, null);
+        return series(run, snap, null, null, null);
     }
 
     public List<OpSeries> series(Run run, RunSnapshot snap, Instant windowStart, Instant windowEnd) {
+        return series(run, snap, windowStart, windowEnd, null);
+    }
+
+    List<OpSeries> series(Run run, RunSnapshot snap, Instant windowStart, Instant windowEnd,
+                          java.util.function.Predicate<String> titleFilter) {
+        if (titleFilter != null) {
+            boolean wantRate = titleFilter.test("Интенсивность: факт и план");
+            boolean wantErr = titleFilter.test("Ошибки");
+            boolean wantAnyPct = snap != null && snap.operations() != null
+                    && snap.operations().stream().filter(RunSnapshot.OpInfo::enabled)
+                    .anyMatch(o -> titleFilter.test("Время ответа: " + o.name()));
+            if (!wantRate && !wantErr && !wantAnyPct) {
+                return List.of();
+            }
+        }
         Instant baseStart = run.getPlannedStartAt() != null ? run.getPlannedStartAt() : run.getStartedAt();
         if (baseStart == null) {
             return List.of();
@@ -77,17 +102,20 @@ public class RunSeriesService {
         if (!qEnd.isAfter(qStart)) {
             qEnd = qStart.plusSeconds(15);
         }
+        boolean isLive = run.getRequest() != null && run.getRequest().containsKey("liveControl");
+        List<RunStep> liveSteps = (isLive && runSteps != null && run.getId() != null)
+                ? runSteps.findByRunIdOrderByStepNoAsc(run.getId()) : List.of();
         List<OpSeries> out = List.of();
         SettingsService.Prometheus p = settings.prometheus();
         if (p.configured()) {
             try {
-                out = fromPrometheus(run.getId(), snap, p, baseStart, qStart, qEnd);
+                out = fromPrometheus(run.getId(), snap, p, baseStart, baseEnd, qStart, qEnd, liveSteps);
             } catch (IOException | RuntimeException e) {
                 log.debug("Run {}: графики отчёта из Prometheus не получены: {}", run.getId(), e.toString());
             }
         }
         if (out.stream().noneMatch(OpSeries::hasData)) {
-            out = fromHistory(run.getId(), snap, baseStart);
+            out = fromHistory(run.getId(), snap, baseStart, baseEnd, liveSteps);
         }
         if (out.stream().noneMatch(OpSeries::hasData)) {
             return List.of();
@@ -181,14 +209,15 @@ public class RunSeriesService {
     // ------------------------------------------------------------------ Prometheus
 
     private List<OpSeries> fromPrometheus(long runId, RunSnapshot snap, SettingsService.Prometheus p,
-                                          Instant baseStart, Instant qStart, Instant qEnd)
+                                          Instant baseStart, Instant baseEnd, Instant qStart, Instant qEnd,
+                                          List<RunStep> liveSteps)
             throws IOException {
         PromQueries.Names n = names.names();
         long totalSec = Math.max(1, qEnd.getEpochSecond() - qStart.getEpochSecond());
         int push = settings.pushIntervalSec();
-        // окно: несколько интервалов отправки, чтобы в нём были сэмплы; шаг - так, чтобы точек было не больше MAX_POINTS
-        long window = Math.max(15, 3L * push);
+        // шаг - не больше MAX_POINTS точек; окно не меньше шага, чтобы соседние точки покрывали 100% времени теста без слепых зон
         int step = (int) Math.max(push, (long) Math.ceil(totalSec / (double) MAX_POINTS));
+        long window = Math.max(Math.max(15L, 3L * push), step);
         boolean helper = snap.usesHelper();
         List<String> opNames = snap.operations().stream().filter(RunSnapshot.OpInfo::enabled).map(RunSnapshot.OpInfo::name).toList();
         Map<Integer, Map<String, List<PrometheusClient.Point>>> pct = new HashMap<>();
@@ -222,7 +251,8 @@ public class RunSeriesService {
                 }
                 actual.add(new Pt(elapsed / 60.0, elapsed < window ? pt.value() * window / elapsed : pt.value()));
             }
-            out.add(new OpSeries(o.name(), o.slaPercentile(), o.slaThresholdMs(), o.maxErrorPct(), actual, planOf(snap, o),
+            out.add(new OpSeries(o.name(), o.slaPercentile(), o.slaThresholdMs(), o.maxErrorPct(), actual,
+                    planOf(snap, o, liveSteps, baseStart, baseEnd),
                     toPts(withWarmup(pct.getOrDefault(o.slaPercentile(), Map.of()), o.name()), t0),
                     toPts(withWarmup(errSrc, o.name()), t0), warmupMin(snap)));
         }
@@ -251,14 +281,58 @@ public class RunSeriesService {
         return out;
     }
 
-    /** План интенсивности: линейный разгон с нуля до цели и удержание (по первой ступени snapshot). */
+    /** План интенсивности: линейный разгон с нуля до цели и удержание (либо кусочно-постоянная линия по фактическим ступеням живого управления). */
     static List<Pt> planOf(RunSnapshot snap, RunSnapshot.OpInfo o) {
+        return planOf(snap, o, null, null, null);
+    }
+
+    static List<Pt> planOf(RunSnapshot snap, RunSnapshot.OpInfo o, List<RunStep> liveSteps, Instant baseStart, Instant baseEnd) {
+        if (liveSteps != null && !liveSteps.isEmpty() && baseStart != null) {
+            List<Pt> livePlan = new ArrayList<>(liveSteps.size() * 2);
+            for (int i = 0; i < liveSteps.size(); i++) {
+                RunStep s = liveSteps.get(i);
+                Instant sStart = s.getHoldStartAt() != null ? s.getHoldStartAt() : s.getRampStartAt();
+                if (sStart == null) {
+                    continue;
+                }
+                if (baseEnd != null && sStart.isAfter(baseEnd)) {
+                    break;
+                }
+                Instant sEnd = s.getHoldEndAt();
+                if (i + 1 < liveSteps.size()) {
+                    RunStep next = liveSteps.get(i + 1);
+                    Instant nextStart = next.getHoldStartAt() != null ? next.getHoldStartAt() : next.getRampStartAt();
+                    if (nextStart != null && (sEnd == null || sEnd.isAfter(nextStart))) {
+                        sEnd = nextStart;
+                    }
+                }
+                if (baseEnd != null && (sEnd == null || sEnd.isAfter(baseEnd))) {
+                    sEnd = baseEnd;
+                }
+                if (sEnd == null || sEnd.isBefore(sStart)) {
+                    sEnd = sStart;
+                }
+                double target;
+                if (s.getOpRates() != null && s.getOpRates().containsKey(o.name())) {
+                    Double r = s.getOpRates().get(o.name());
+                    target = (r != null && Double.isFinite(r)) ? Math.max(0.0, r) : 0.0;
+                } else {
+                    target = o.ratePerSec() * s.getLevelPct() / 100.0;
+                }
+                double min0 = Math.max(0.0, (sStart.toEpochMilli() - baseStart.toEpochMilli()) / 60_000.0);
+                double min1 = Math.max(min0, (sEnd.toEpochMilli() - baseStart.toEpochMilli()) / 60_000.0);
+                livePlan.add(new Pt(min0, target));
+                livePlan.add(new Pt(min1, target));
+            }
+            if (!livePlan.isEmpty()) {
+                return livePlan;
+            }
+        }
         if (snap == null || snap.steps() == null || snap.steps().isEmpty()) {
             return List.of();
         }
         List<Pt> plan = new ArrayList<>();
         double t = 0;
-        double prev = 0;
         plan.add(new Pt(0, 0));
         for (RunSnapshot.StepInfo s : snap.steps()) {
             double target = o.ratePerSec() * s.levelPct() / 100.0;
@@ -277,14 +351,13 @@ public class RunSeriesService {
             }
             t += s.holdSec();
             plan.add(new Pt(t / 60.0, target));
-            prev = target;
         }
         return plan;
     }
 
     // ------------------------------------------------------------------ точки, накопленные во время теста
 
-    private List<OpSeries> fromHistory(long runId, RunSnapshot snap, Instant start) {
+    private List<OpSeries> fromHistory(long runId, RunSnapshot snap, Instant start, Instant baseEnd, List<RunStep> liveSteps) {
         List<String> raw = broadcaster.metricsHistory(runId);
         if (raw.isEmpty()) {
             return List.of();
@@ -332,7 +405,8 @@ public class RunSeriesService {
         for (RunSnapshot.OpInfo o : snap.operations()) {
             if (o != null && o.enabled()) {
                 out.add(new OpSeries(o.name(), o.slaPercentile(), o.slaThresholdMs(), o.maxErrorPct(),
-                        actual.getOrDefault(o.name(), List.of()), planOf(snap, o), pct.getOrDefault(o.name(), List.of()),
+                        actual.getOrDefault(o.name(), List.of()), planOf(snap, o, liveSteps, start, baseEnd),
+                        pct.getOrDefault(o.name(), List.of()),
                         err.getOrDefault(o.name(), List.of()), warmupMin(snap)));
             }
         }

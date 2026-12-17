@@ -139,7 +139,14 @@ export function SettingsPage() {
     queryKey: ['settings'],
     queryFn: () => apiFetch('/api/v1/settings'),
     refetchInterval: (query) => (query.state.data?.diagnostics?.running ? 1500 : false),
+    refetchIntervalInBackground: false,
   });
+
+  const invalidateSettingsDependents = () => {
+    qc.invalidateQueries({ queryKey: ['settings'] });
+    qc.invalidateQueries({ queryKey: ['script-charts'] });
+    qc.invalidateQueries({ queryKey: ['script-load'] });
+  };
 
   const applyServerStateToForms = (d: SettingsResponse) => {
     setRwUrl(d.prometheus.rwUrl);
@@ -204,7 +211,7 @@ export function SettingsPage() {
     onSuccess: () => {
       toast.success('Параметры Prometheus сохранены');
       setPromSecret('');
-      qc.invalidateQueries({ queryKey: ['settings'] });
+      invalidateSettingsDependents();
     },
     onError: (e: Error) => toast.error(e.message),
   });
@@ -262,7 +269,7 @@ export function SettingsPage() {
       }),
     onSuccess: () => {
       toast.success('Оформление графиков отчёта сохранено');
-      qc.invalidateQueries({ queryKey: ['settings'] });
+      invalidateSettingsDependents();
     },
     onError: (e: Error) => toast.error(e.message),
   });
@@ -274,6 +281,8 @@ export function SettingsPage() {
       const fresh = await apiFetch<SettingsResponse>('/api/v1/settings');
       qc.setQueryData(['settings'], fresh);
       applyServerStateToForms(fresh);
+      qc.invalidateQueries({ queryKey: ['script-charts'] });
+      qc.invalidateQueries({ queryKey: ['script-load'] });
     },
     onError: (e: Error) => toast.error(e.message),
   });
@@ -293,7 +302,7 @@ export function SettingsPage() {
       }),
     onSuccess: () => {
       toast.success('Лимиты и фильтрация метрик сохранены');
-      qc.invalidateQueries({ queryKey: ['settings'] });
+      invalidateSettingsDependents();
     },
     onError: (e: Error) => toast.error(e.message),
   });
@@ -306,12 +315,12 @@ export function SettingsPage() {
       }),
     onSuccess: () => {
       toast.success('Словарь названий метрик сохранён');
-      qc.invalidateQueries({ queryKey: ['settings'] });
+      invalidateSettingsDependents();
     },
     onError: (e: Error) => toast.error(e.message),
   });
 
-  const previewUrl = useMemo(() => {
+  const rawPreviewUrl = useMemo(() => {
     const sp = new URLSearchParams({
       theme,
       width: String(width),
@@ -341,6 +350,20 @@ export function SettingsPage() {
     skipWarmup,
     seriesCount,
   ]);
+
+  const [previewUrl, setPreviewUrl] = useState(rawPreviewUrl);
+  const previewSyncedOnceRef = useRef(false);
+  useEffect(() => {
+    if (!previewSyncedOnceRef.current && data) {
+      previewSyncedOnceRef.current = true;
+      setPreviewUrl(rawPreviewUrl);
+      return;
+    }
+    const timer = window.setTimeout(() => {
+      setPreviewUrl(rawPreviewUrl);
+    }, 350);
+    return () => window.clearTimeout(timer);
+  }, [rawPreviewUrl, data]);
 
   if (isLoading && !data) return <Spinner label="Загрузка системных настроек…" />;
 

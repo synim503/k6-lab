@@ -128,6 +128,18 @@ public class ScriptService {
         return versions.findFirstByScriptIdOrderByNumberDesc(scriptId);
     }
 
+    /** Последние версии для набора скриптов одним SQL-запросом (без N+1). */
+    public Map<Long, ScriptVersion> latestByScriptIds(java.util.Collection<Long> scriptIds) {
+        if (scriptIds == null || scriptIds.isEmpty()) {
+            return Map.of();
+        }
+        Map<Long, ScriptVersion> out = new java.util.HashMap<>();
+        for (ScriptVersion v : versions.findLatestByScriptIds(scriptIds)) {
+            out.put(v.getScriptId(), v);
+        }
+        return out;
+    }
+
     /** Файл версии на месте в хранилище (после переустановки без переноса data/storage его может не быть). */
     public boolean hasFiles(ScriptVersion v) {
         return storage.exists(v.getStorageKey());
@@ -258,7 +270,7 @@ public class ScriptService {
                     "правка " + path, base.getId(),
                     base.getGitRepoId(), base.getGitRef(), base.getGitBranch(), base.getCommitHash(), new ArrayList<>());
         }
-        PreparedVersion prep = prepareVersion(files, base.getEntrypoint(), new ArrayList<>());
+        PreparedVersion prep = prepareVersion(files, base.getEntrypoint(), new ArrayList<>(), previousManualOps(scriptId, base.getId()));
         var stored = storage.store("scripts", s.getName() + ".zip", new ByteArrayInputStream(prep.zip()));
         final String[] oldKeyToDelete = new String[1];
         try {
@@ -475,7 +487,33 @@ public class ScriptService {
                                    boolean usesHelper, List<String> warnings, List<FileEntry> files) {
     }
 
+    private List<OpEntry> previousManualOps(Long scriptId, Long baseVersionId) {
+        Optional<ScriptVersion> prevOpt = Optional.empty();
+        if (baseVersionId != null) {
+            prevOpt = versions.findById(baseVersionId).filter(v -> scriptId != null && scriptId.equals(v.getScriptId()));
+        }
+        if (prevOpt.isEmpty() && scriptId != null) {
+            prevOpt = versions.findFirstByScriptIdOrderByNumberDesc(scriptId);
+        }
+        if (prevOpt.isEmpty() || prevOpt.get().getOperations() == null) {
+            return List.of();
+        }
+        List<OpEntry> manual = new ArrayList<>();
+        for (OpEntry op : prevOpt.get().getOperations()) {
+            if (op != null && op.name() != null && !op.name().isBlank()
+                    && ScriptAnalyzer.Operation.MANUAL.equalsIgnoreCase(op.origin())) {
+                manual.add(new OpEntry(op.name(), ScriptAnalyzer.Operation.MANUAL));
+            }
+        }
+        return manual;
+    }
+
     private PreparedVersion prepareVersion(Map<String, byte[]> rawFiles, String entrypoint, List<String> notes) throws IOException {
+        return prepareVersion(rawFiles, entrypoint, notes, List.of());
+    }
+
+    private PreparedVersion prepareVersion(Map<String, byte[]> rawFiles, String entrypoint, List<String> notes,
+                                           List<OpEntry> inheritedManualOps) throws IOException {
         Map<String, byte[]> files = new LinkedHashMap<>();
         rawFiles.forEach((path, bytes) -> files.put(path, stripUtf8BomIfTextCodeOrJson(path, bytes)));
         // __admin/ принадлежит админке и подкладывается при подготовке запуска; пользовательскую копию не храним
@@ -510,7 +548,7 @@ public class ScriptService {
         }
         List<String> warnings = new ArrayList<>(notes);
         warnings.addAll(analysis.warnings());
-        if (mergedOps.isEmpty()) {
+        if (mergedOps.isEmpty() && (inheritedManualOps == null || inheritedManualOps.isEmpty())) {
             warnings.add("Экспортируемые функции-операции не найдены (список определяется эвристикой): добавьте операции вручную на странице версии.");
         }
 
@@ -563,6 +601,17 @@ public class ScriptService {
 
         List<OpEntry> ops = new ArrayList<>(mergedOps.stream()
                 .map(o -> new OpEntry(o.name(), o.origin())).toList());
+        if (inheritedManualOps != null && !inheritedManualOps.isEmpty()) {
+            Set<String> existingNames = new HashSet<>();
+            for (OpEntry o : ops) {
+                existingNames.add(o.name());
+            }
+            for (OpEntry manual : inheritedManualOps) {
+                if (manual != null && manual.name() != null && existingNames.add(manual.name())) {
+                    ops.add(new OpEntry(manual.name(), ScriptAnalyzer.Operation.MANUAL));
+                }
+            }
+        }
         return new PreparedVersion(zip, sha, entrypoint, inspect, ops, valid, invalidReason, usesHelper, warnings, fileList);
     }
 
@@ -654,7 +703,7 @@ public class ScriptService {
     private ScriptVersion finalizeVersion(Script script, Map<String, byte[]> rawFiles, String entrypoint, Source source,
                                           String comment, Long parentVersionId, Long gitRepoId, String gitRef,
                                           String gitBranch, String commit, List<String> notes) throws IOException {
-        PreparedVersion prep = prepareVersion(rawFiles, entrypoint, notes);
+        PreparedVersion prep = prepareVersion(rawFiles, entrypoint, notes, previousManualOps(script.getId(), parentVersionId));
         var stored = storage.store("scripts", script.getName() + ".zip", new ByteArrayInputStream(prep.zip()));
         try {
             return persistNewVersion(script, prep, stored.key(), source, comment, parentVersionId,

@@ -272,6 +272,9 @@ export function MonacoEditor({
   const onSaveRef = useRef(onSaveShortcut);
   const onRunRef = useRef(onRunShortcut);
   const themeRef = useRef(monacoTheme);
+  const latestValueRef = useRef(value);
+  const latestLanguageRef = useRef(language);
+  const latestReadOnlyRef = useRef(readOnly);
   const [fallback, setFallback] = useState(false);
   const [ready, setReady] = useState(false);
 
@@ -279,6 +282,9 @@ export function MonacoEditor({
   onSaveRef.current = onSaveShortcut;
   onRunRef.current = onRunShortcut;
   themeRef.current = monacoTheme;
+  latestValueRef.current = value;
+  latestLanguageRef.current = language;
+  latestReadOnlyRef.current = readOnly;
 
   useEffect(() => {
     let cancelled = false;
@@ -286,9 +292,9 @@ export function MonacoEditor({
       .then((monaco) => {
         if (cancelled || !containerRef.current) return;
         const ed = monaco.editor.create(containerRef.current, {
-          value,
-          language,
-          readOnly,
+          value: latestValueRef.current,
+          language: latestLanguageRef.current,
+          readOnly: latestReadOnlyRef.current,
           automaticLayout: true,
           minimap: { enabled: false },
           theme: themeRef.current,
@@ -316,8 +322,12 @@ export function MonacoEditor({
     return () => {
       cancelled = true;
       if (editorRef.current) {
+        const model = editorRef.current.getModel?.();
         try {
           editorRef.current.dispose();
+        } catch {}
+        try {
+          model?.dispose();
         } catch {}
         editorRef.current = null;
       }

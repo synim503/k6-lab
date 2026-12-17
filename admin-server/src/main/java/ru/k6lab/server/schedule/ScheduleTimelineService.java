@@ -562,11 +562,33 @@ public class ScheduleTimelineService {
     }
 
     private Instant earliestStart(ScheduledRunStore.Item it, Instant notBefore, boolean onlyBeforeRunAt) {
+        Snapshot snap = snapshot();
+        long minMs = notBefore.toEpochMilli();
         if (it.generatorIds().isEmpty()) {
+            int n = it.generatorCount() == null ? 1 : Math.max(1, it.generatorCount());
+            int dur = durationSec(it.scriptId(), it.profileId(), n);
+            List<Snapshot.SlotBar> otherBars = snap.bars.stream()
+                    .filter(b -> !(b.scheduleId() != null && b.scheduleId() == it.id()))
+                    .toList();
+            Snapshot filtered = new Snapshot(snap.generators, otherBars);
+            TreeSet<Long> candidates = new TreeSet<>();
+            candidates.add(minMs);
+            for (Snapshot.SlotBar b : otherBars) {
+                if (b.toMs() > minMs) {
+                    candidates.add(b.toMs());
+                }
+            }
+            for (long t : candidates) {
+                if (onlyBeforeRunAt && t >= it.runAt().toEpochMilli()) {
+                    return null;
+                }
+                if (findFree(filtered, t, dur, n) != null) {
+                    return Instant.ofEpochMilli(t);
+                }
+            }
             return null;
         }
         long span = (durationSec(it.scriptId(), it.profileId(), it.generatorIds().size()) + TAIL_SEC) * 1000L;
-        Snapshot snap = snapshot();
         Map<Long, Integer> slots = new HashMap<>();
         for (Snapshot.GenSlot g : snap.generators) {
             slots.put(g.id(), g.slots());
@@ -576,7 +598,6 @@ public class ScheduleTimelineService {
                         && !(b.scheduleId() != null && b.scheduleId() == it.id()))
                 .toList();
         TreeSet<Long> candidates = new TreeSet<>();
-        long minMs = notBefore.toEpochMilli();
         candidates.add(minMs);
         for (Snapshot.SlotBar b : bars) {
             if (b.toMs() > minMs) {

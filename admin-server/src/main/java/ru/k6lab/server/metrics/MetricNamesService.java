@@ -31,10 +31,12 @@ public class MetricNamesService {
         }
         try {
             JsonNode n = MAPPER.readTree(json);
-            return new PromQueries.Names(text(n, "opDuration", d.opDuration()), text(n, "iterationDuration", d.iterationDuration()),
+            String iterDur = text(n, "iterationDuration", d.iterationDuration());
+            String httpDur = text(n, "httpReqDuration", PromQueries.Names.defaultHttpReqDuration(iterDur));
+            return new PromQueries.Names(text(n, "opDuration", d.opDuration()), iterDur,
                     text(n, "iterations", d.iterations()), text(n, "dropped", d.dropped()), text(n, "opCount", d.opCount()),
                     text(n, "opErrors", d.opErrors()), text(n, "httpReqFailed", d.httpReqFailed()), text(n, "checks", d.checks()),
-                    text(n, "vus", d.vus()));
+                    text(n, "vus", d.vus()), httpDur);
         } catch (JsonProcessingException e) {
             return d;
         }
@@ -45,6 +47,7 @@ public class MetricNamesService {
         var o = MAPPER.createObjectNode();
         o.put("opDuration", n.opDuration());
         o.put("iterationDuration", n.iterationDuration());
+        o.put("httpReqDuration", n.httpReqDuration());
         o.put("iterations", n.iterations());
         o.put("dropped", n.dropped());
         o.put("opCount", n.opCount());

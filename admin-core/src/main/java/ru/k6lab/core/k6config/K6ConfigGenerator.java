@@ -358,10 +358,14 @@ public final class K6ConfigGenerator {
         // k6 анмаршалит startVUs/startRate и stages[].target как int64 — всегда пишем целое число
         long target = vu ? Math.max(gens, Math.max(1L, Math.round(wt))) : Math.max(1L, Math.round(wt));
         String startField = vu ? "startVUs" : "startRate";
+        boolean hasTransition = sc.has(startField) && sec > 1;
+        long warmHoldSec = hasTransition ? sec - 1 : sec;
         ArrayNode stages = MAPPER.createArrayNode();
-        stages.addObject().put("duration", sec + "s").put("target", target);
-        if (sc.has(startField)) {
+        stages.addObject().put("duration", warmHoldSec + "s").put("target", target);
+        if (hasTransition) {
             stages.addObject().put("duration", "1s").set("target", sc.get(startField).deepCopy());
+        } else if (sc.has(startField)) {
+            stages.addObject().put("duration", "0s").set("target", sc.get(startField).deepCopy());
         }
         sc.path("stages").forEach(stages::add);
         if (!vu && !sc.has("timeUnit")) {
@@ -383,7 +387,13 @@ public final class K6ConfigGenerator {
         Map<?, ?> warm = warmOf(op);
         params.remove("warmup"); // не поле k6: становится первой стадией сценария
         for (Map.Entry<String, Object> e : params.entrySet()) {
-            sc.set(e.getKey(), MAPPER.valueToTree(e.getValue()));
+            String k = e.getKey();
+            Object val = e.getValue();
+            if (("startTime".equals(k) || "gracefulStop".equals(k)) && val != null) {
+                sc.put(k, formatTimingValue(val));
+            } else {
+                sc.set(k, MAPPER.valueToTree(val));
+            }
         }
         int gens = Math.max(1, in.generatorCount());
         // preAllocatedVUs и maxVUs задаются на ОДИН генератор: k6 делит VU между генераторами по сегментам, поэтому в общий конфиг
@@ -500,12 +510,17 @@ public final class K6ConfigGenerator {
                     "Ожидаемая длительность операции (%.2f с) не меньше pacing (%.2f с): заданная интенсивность достигнута не будет",
                     op.expectedDurationSec(), pacingSec)));
         }
+        int gens = Math.max(1, in.generatorCount());
         long[] vus = new long[steps.size()];
         double[] rates = new double[steps.size()];
         long peakVus = 0;
         for (int i = 0; i < vus.length; i++) {
             double lvl = op.levelFor(steps.get(i).levelPct());
-            vus[i] = ceil(baseVus * lvl / 100.0);
+            long stepVus = ceil(baseVus * lvl / 100.0);
+            if (stepVus > 0 && stepVus < gens) {
+                stepVus = gens;
+            }
+            vus[i] = stepVus;
             rates[i] = vus[i] / pacingSec;
             peakVus = Math.max(peakVus, vus[i]);
         }
@@ -530,10 +545,23 @@ public final class K6ConfigGenerator {
     /** Применяет startTime/gracefulStop из параметров сценария (для профильных open/closed сценариев). */
     private static void applyProfileScenarioTiming(ObjectNode sc, OperationSpec op) {
         for (String k : List.of("startTime", "gracefulStop")) {
-            if (op.scenario().get(k) != null) {
-                sc.put(k, String.valueOf(op.scenario().get(k)));
+            Object v = op.scenario().get(k);
+            if (v != null) {
+                sc.put(k, formatTimingValue(v));
             }
         }
+    }
+
+    /** Числовые длительности startTime/gracefulStop в JSON-конфиге k6 требуют суффикса единиц (в JS-опциях k6 число = мс). */
+    private static String formatTimingValue(Object v) {
+        if (v instanceof Number n) {
+            return fmt(n.doubleValue()) + "ms";
+        }
+        String s = String.valueOf(v).trim();
+        if (s.matches("[0-9]*\\.?[0-9]+")) {
+            return s + "ms";
+        }
+        return s;
     }
 
     /** Для export default function поле exec не задаётся: k6 сам запускает основную функцию. */

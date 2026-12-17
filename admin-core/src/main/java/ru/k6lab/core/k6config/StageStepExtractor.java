@@ -17,28 +17,34 @@ public final class StageStepExtractor {
 
     private static final int MIN_HOLD_SEC = 10;
 
-    private record Plateau(int startSec, int endSec, double target, double targetPerSec) {
+    private record Plateau(int startSec, int endSec, double target, double normalizedLoad) {
     }
 
     private StageStepExtractor() {
     }
 
     public static List<StepPlan> extract(JsonNode config, int warmupEndSec) {
-        return extract(config, warmupEndSec, Map.of());
+        return extract(config, warmupEndSec, Map.of(), Map.of());
     }
 
     /**
-     * Извлекает ступени удержания. Если в {@code nominalRates} для выбранного сценария передана номинальная интенсивность 100%
-     * (из базового профиля скрипта), процент ступени считается от неё (например, 40% -> 60% -> 80% -> 100% -> 120%),
-     * а не принудительно принимает 1-ю ступень за 100%.
+     * Извлекает ступени удержания. Если в {@code nominalRates} для выбранного сценария передана номинальная нагрузка 100%
+     * (оп/с для ramping-arrival-rate или число VU для ramping-vus из базового профиля скрипта), процент ступени считается
+     * от неё (например, 40% -> 60% -> 80% -> 100% -> 120%), а не принудительно принимает 1-ю ступень за 100%.
      */
     public static List<StepPlan> extract(JsonNode config, int warmupEndSec, Map<String, Double> nominalRates) {
+        return extract(config, warmupEndSec, nominalRates, Map.of());
+    }
+
+    public static List<StepPlan> extract(JsonNode config, int warmupEndSec, Map<String, Double> nominalRates,
+                                         Map<String, Double> nominalVus) {
         JsonNode scenarios = config == null ? null : config.path("scenarios");
         if (scenarios == null || !scenarios.isObject()) {
             return List.of();
         }
         List<Plateau> best = List.of();
         String bestName = null;
+        boolean bestArrival = true;
         int bestSpan = 0;
         for (var it = scenarios.fields(); it.hasNext(); ) {
             var entry = it.next();
@@ -47,12 +53,14 @@ public final class StageStepExtractor {
             if (!"ramping-arrival-rate".equals(ex) && !"ramping-vus".equals(ex)) {
                 continue;
             }
-            List<Plateau> found = plateaus(sc, warmupEndSec, "ramping-arrival-rate".equals(ex));
+            boolean arrival = "ramping-arrival-rate".equals(ex);
+            List<Plateau> found = plateaus(sc, warmupEndSec, arrival);
             if (found.size() >= 2) {
                 int span = found.get(found.size() - 1).endSec();
                 if (found.size() > best.size() || (found.size() == best.size() && span > bestSpan)) {
                     best = found;
                     bestName = entry.getKey();
+                    bestArrival = arrival;
                     bestSpan = span;
                 }
             }
@@ -60,8 +68,8 @@ public final class StageStepExtractor {
         if (best.size() < 2) {
             return List.of();
         }
-        Double nominal = bestName != null && nominalRates != null ? nominalRates.get(bestName) : null;
-        boolean useNominal = nominal != null && Double.isFinite(nominal) && nominal > 0 && best.get(0).targetPerSec() > 0;
+        Double nominal = resolveNominal(bestName, bestArrival, nominalRates, nominalVus);
+        boolean useNominal = nominal != null && Double.isFinite(nominal) && nominal > 0 && best.get(0).normalizedLoad() > 0;
         double baseTarget = useNominal ? nominal : best.get(0).target();
         List<StepPlan> out = new ArrayList<>(best.size());
         int prevEnd = 0;
@@ -69,7 +77,7 @@ public final class StageStepExtractor {
             Plateau p = best.get(i);
             int ramp = Math.max(0, p.startSec() - prevEnd);
             int hold = Math.max(1, p.endSec() - p.startSec());
-            double val = useNominal ? p.targetPerSec() : p.target();
+            double val = useNominal ? p.normalizedLoad() : p.target();
             double pct = Math.round((val / baseTarget) * 1000.0) / 10.0;
             String lbl = (pct == Math.rint(pct) ? String.format(Locale.ROOT, "%.0f%%", pct) : String.format(Locale.ROOT, "%.1f%%", pct));
             out.add(new StepPlan(i + 1, pct, ramp, hold, lbl));
@@ -83,12 +91,18 @@ public final class StageStepExtractor {
      * выделяет время разгона отдельно от удержания, чтобы разгон не занижал среднюю интенсивность на полке.
      */
     public static List<StepPlan> extractSingleStepWithRamp(JsonNode config, int warmupEndSec, Map<String, Double> nominalRates) {
+        return extractSingleStepWithRamp(config, warmupEndSec, nominalRates, Map.of());
+    }
+
+    public static List<StepPlan> extractSingleStepWithRamp(JsonNode config, int warmupEndSec, Map<String, Double> nominalRates,
+                                                           Map<String, Double> nominalVus) {
         JsonNode scenarios = config == null ? null : config.path("scenarios");
         if (scenarios == null || !scenarios.isObject()) {
             return List.of();
         }
         Plateau best = null;
         String bestName = null;
+        boolean bestArrival = true;
         for (var it = scenarios.fields(); it.hasNext(); ) {
             var entry = it.next();
             JsonNode sc = entry.getValue();
@@ -96,24 +110,37 @@ public final class StageStepExtractor {
             if (!"ramping-arrival-rate".equals(ex) && !"ramping-vus".equals(ex)) {
                 continue;
             }
-            List<Plateau> found = plateaus(sc, warmupEndSec, "ramping-arrival-rate".equals(ex));
+            boolean arrival = "ramping-arrival-rate".equals(ex);
+            List<Plateau> found = plateaus(sc, warmupEndSec, arrival);
             if (found.size() == 1) {
                 Plateau p = found.get(0);
                 if (p.startSec() > 0 && (best == null || (p.endSec() - p.startSec()) > (best.endSec() - best.startSec()))) {
                     best = p;
                     bestName = entry.getKey();
+                    bestArrival = arrival;
                 }
             }
         }
         if (best == null) {
             return List.of();
         }
-        Double nominal = bestName != null && nominalRates != null ? nominalRates.get(bestName) : null;
-        double pct = (nominal != null && Double.isFinite(nominal) && nominal > 0 && best.targetPerSec() > 0)
-                ? Math.round((best.targetPerSec() / nominal) * 1000.0) / 10.0
+        Double nominal = resolveNominal(bestName, bestArrival, nominalRates, nominalVus);
+        double pct = (nominal != null && Double.isFinite(nominal) && nominal > 0 && best.normalizedLoad() > 0)
+                ? Math.round((best.normalizedLoad() / nominal) * 1000.0) / 10.0
                 : 100.0;
         String lbl = (pct == Math.rint(pct) ? String.format(Locale.ROOT, "%.0f%%", pct) : String.format(Locale.ROOT, "%.1f%%", pct));
         return List.of(new StepPlan(1, pct, best.startSec(), Math.max(1, best.endSec() - best.startSec()), lbl));
+    }
+
+    private static Double resolveNominal(String name, boolean arrival, Map<String, Double> nominalRates,
+                                         Map<String, Double> nominalVus) {
+        if (name == null) {
+            return null;
+        }
+        if (!arrival && nominalVus != null && nominalVus.containsKey(name)) {
+            return nominalVus.get(name);
+        }
+        return nominalRates != null ? nominalRates.get(name) : null;
     }
 
     private static List<Plateau> plateaus(JsonNode sc, int warmupEndSec, boolean arrival) {
@@ -134,17 +161,18 @@ public final class StageStepExtractor {
                 int s0 = (int) Math.round(Math.max(t, warm));
                 int s1 = (int) Math.round(end);
                 if (s1 - s0 >= MIN_HOLD_SEC) {
-                    double perSec = arrival ? target / unit : 0.0;
+                    // Для ramping-arrival-rate нормируем в оп/с (target / timeUnit), для ramping-vus — целевые VU (target)
+                    double normalizedLoad = arrival ? target / unit : target;
                     if (!out.isEmpty()) {
                         Plateau last = out.get(out.size() - 1);
                         if (Math.abs(last.target() - target) < 1e-9 && s0 <= last.endSec() + 1) {
-                            out.set(out.size() - 1, new Plateau(last.startSec(), Math.max(last.endSec(), s1), target, perSec));
+                            out.set(out.size() - 1, new Plateau(last.startSec(), Math.max(last.endSec(), s1), target, normalizedLoad));
                             t = end;
                             prev = target;
                             continue;
                         }
                     }
-                    out.add(new Plateau(s0, s1, target, perSec));
+                    out.add(new Plateau(s0, s1, target, normalizedLoad));
                 }
             }
             t = end;

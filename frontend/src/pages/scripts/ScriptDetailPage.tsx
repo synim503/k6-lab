@@ -1,4 +1,4 @@
-import React, { useCallback, useMemo, useState } from 'react';
+import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { Link, useNavigate, useParams } from 'react-router-dom';
 import { useMutation, useQuery, useQueryClient } from '@tanstack/react-query';
 import {
@@ -66,6 +66,15 @@ import { toast } from 'sonner';
 
 ChartJS.register(CategoryScale, LinearScale, PointElement, LineElement, Filler, Tooltip, Legend);
 
+function hasActiveScriptRuns(d: any): boolean {
+  return (
+    (d?.activeRuns?.length || 0) > 0 ||
+    (d?.runs?.items || []).some((r: any) =>
+      ['RUNNING', 'PREPARING', 'QUEUED', 'STOPPING'].includes(r.status)
+    )
+  );
+}
+
 export function ScriptDetailPage() {
   const { id } = useParams<{ id: string }>();
   const { canEdit } = useAuth();
@@ -99,6 +108,7 @@ export function ScriptDetailPage() {
   const [loadingGitRefs, setLoadingGitRefs] = useState(false);
   const [gitCommits, setGitCommits] = useState<any[] | null>(null);
   const [hostKeyPrompt, setHostKeyPrompt] = useState<HostKeyPromptState | null>(null);
+  const [requeueingById, setRequeueingById] = useState<Record<number, 'front' | 'back' | undefined>>({});
 
   const { data, isLoading } = useQuery({
     queryKey: ['script', id, page, size, statusFilter],
@@ -107,9 +117,18 @@ export function ScriptDetailPage() {
       if (statusFilter) sp.set('status', statusFilter);
       return apiFetch(`/api/v1/scripts/${id}?${sp.toString()}`);
     },
-    refetchInterval: 8000,
+    refetchInterval: (query) => (hasActiveScriptRuns(query.state.data) ? 5000 : 30_000),
     refetchIntervalInBackground: false,
   });
+
+  const isScriptActive = hasActiveScriptRuns(data);
+  const prevScriptActiveRef = useRef(false);
+  useEffect(() => {
+    if (prevScriptActiveRef.current && !isScriptActive) {
+      qc.invalidateQueries({ queryKey: ['script-trends', id] });
+    }
+    prevScriptActiveRef.current = isScriptActive;
+  }, [isScriptActive, qc, id]);
 
   const { data: trendsData, isLoading: trendsLoading } = useQuery<ScriptTrendsResponse>({
     queryKey: ['script-trends', id, trendProfile],
@@ -119,7 +138,7 @@ export function ScriptDetailPage() {
       return apiFetch(`/api/v1/scripts/${id}/trends?${sp.toString()}`);
     },
     enabled: Boolean(id),
-    refetchInterval: 15000,
+    refetchInterval: isScriptActive ? 15_000 : false,
     refetchIntervalInBackground: false,
   });
 
@@ -160,11 +179,21 @@ export function ScriptDetailPage() {
   const requeueMut = useMutation({
     mutationFn: ({ runId, position }: { runId: number; position: 'front' | 'back' }) =>
       apiFetch(`/api/v1/runs/${runId}/requeue`, { method: 'POST', body: { position } }),
+    onMutate: ({ runId, position }) => {
+      setRequeueingById((prev) => ({ ...prev, [runId]: position }));
+    },
     onSuccess: (res) => {
       toast.success(res.message || 'Прогон добавлен в очередь');
       qc.invalidateQueries({ queryKey: ['script', id] });
     },
     onError: (err: any) => toast.error(err.message),
+    onSettled: (_data, _err, vars) => {
+      setRequeueingById((prev) => {
+        const next = { ...prev };
+        delete next[vars.runId];
+        return next;
+      });
+    },
   });
 
   const deleteMut = useMutation({
@@ -933,6 +962,8 @@ export function ScriptDetailPage() {
                               <Button
                                 variant="ghost"
                                 size="xs"
+                                loading={requeueingById[r.id] === 'back'}
+                                disabled={Boolean(requeueingById[r.id])}
                                 title="Поставить такой же прогон в конец очереди"
                                 onClick={() => requeueMut.mutate({ runId: r.id, position: 'back' })}
                               >
@@ -942,6 +973,8 @@ export function ScriptDetailPage() {
                               <Button
                                 variant="ghost"
                                 size="icon"
+                                loading={requeueingById[r.id] === 'front'}
+                                disabled={Boolean(requeueingById[r.id])}
                                 title="В начало очереди (сразу после текущего)"
                                 onClick={() => requeueMut.mutate({ runId: r.id, position: 'front' })}
                               >

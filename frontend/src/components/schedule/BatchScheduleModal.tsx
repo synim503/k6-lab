@@ -108,12 +108,13 @@ export function BatchScheduleModal({
   preloadedActiveRuns,
 }: BatchScheduleModalProps) {
   // Подгружаем актуальное состояние очереди и каталог профилей с длительностями
-  const { data: fetchedSchedule } = useQuery({
+  const catalogQuery = useQuery({
     queryKey: ['schedule-catalog-for-batch'],
     queryFn: () => apiFetch<any>('/api/v1/schedule'),
     enabled: open,
     staleTime: 10_000,
   });
+  const fetchedSchedule = catalogQuery.data;
 
   const scripts: BatchCatalogScript[] = useMemo(() => {
     const fromApi = fetchedSchedule?.scripts;
@@ -157,17 +158,32 @@ export function BatchScheduleModal({
   const [dragOverIdx, setDragOverIdx] = useState<number | null>(null);
   const lastClickedProfileIdxRef = useRef<number | null>(null);
   const initializedOpenRef = useRef<boolean>(false);
+  const uiResetOpenRef = useRef<boolean>(false);
 
-  // Инициализация при открытии модального окна
+  // Инициализация при открытии модального окна (не блокирует повторную подстановку initialItems, пока каталог ещё догружается и не все профили найдены в кэше)
   useEffect(() => {
     if (!open) {
       initializedOpenRef.current = false;
+      uiResetOpenRef.current = false;
       return;
     }
     if (initializedOpenRef.current || scripts.length === 0) {
       return;
     }
-    initializedOpenRef.current = true;
+
+    if (!uiResetOpenRef.current) {
+      uiResetOpenRef.current = true;
+      setFolderFilter('__ALL__');
+      setSearch('');
+      setPlacement('BACK');
+      setGapMinutes(5);
+      setShiftForward(true);
+      setGenMode('profile');
+      setSelectedGenIds([]);
+      setScalePct(100);
+      setShowAdvanced(false);
+      lastClickedProfileIdxRef.current = null;
+    }
 
     const preferredScript =
       (defaultScriptId != null && scripts.find((s) => Number(s.id) === Number(defaultScriptId))) ||
@@ -178,22 +194,16 @@ export function BatchScheduleModal({
       setActiveScriptId(String(preferredScript.id));
       setGenCount(Math.max(1, preferredScript.generatorCount || 1));
     }
-    setFolderFilter('__ALL__');
-    setSearch('');
-    setPlacement('BACK');
-    setGapMinutes(5);
-    setShiftForward(true);
-    setGenMode('profile');
-    setSelectedGenIds([]);
-    setScalePct(100);
-    setShowAdvanced(false);
-    lastClickedProfileIdxRef.current = null;
 
+    let allInitialFound = true;
     if (initialItems && initialItems.length > 0) {
       const builtQueue: QueuedBatchEntry[] = [];
       for (const init of initialItems) {
         const sc = scripts.find((s) => Number(s.id) === Number(init.scriptId));
-        if (!sc) continue;
+        if (!sc) {
+          allInitialFound = false;
+          continue;
+        }
         if (init.profileId == null) {
           builtQueue.push({
             uid: nextUid(),
@@ -209,7 +219,10 @@ export function BatchScheduleModal({
           });
         } else {
           const pr = (sc.profiles || []).find((p) => Number(p.id) === Number(init.profileId));
-          if (!pr) continue;
+          if (!pr) {
+            allInitialFound = false;
+            continue;
+          }
           builtQueue.push({
             uid: nextUid(),
             scriptId: sc.id,
@@ -228,7 +241,14 @@ export function BatchScheduleModal({
     } else {
       setQueue([]);
     }
-  }, [open, scripts, defaultScriptId, initialItems]);
+
+    const defaultScriptFound =
+      defaultScriptId == null || scripts.some((s) => Number(s.id) === Number(defaultScriptId));
+
+    if (!catalogQuery.isFetching || (allInitialFound && defaultScriptFound)) {
+      initializedOpenRef.current = true;
+    }
+  }, [open, scripts, catalogQuery.isFetching, defaultScriptId, initialItems]);
 
   // Если пришли уточнённые длительности с сервера уже после первичной инициализации — обновим их в очереди
   useEffect(() => {

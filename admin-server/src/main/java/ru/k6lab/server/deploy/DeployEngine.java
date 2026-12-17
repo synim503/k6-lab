@@ -541,9 +541,15 @@ public class DeployEngine {
             r.tryExec(q(d + "/bin/agent-ctl.sh") + " stop", MEDIUM);
         }
         r.tryExec("crontab -l 2>/dev/null | grep -v " + q(Units.CRON_MARK) + " | crontab -", SHORT);
-        // 2. оставшиеся процессы агента и k6 из каталогов установки (шаблон [/]x не совпадает с самой командой pkill)
+        // 2. оставшиеся процессы агента и k6 из каталогов установки (сужено строго до бинарников/скриптов агента и k6)
         for (String d : dirs) {
-            String pattern = "[" + d.charAt(0) + "]" + d.substring(1) + "/";
+            String cleanDir = d.endsWith("/") && d.length() > 1 ? d.substring(0, d.length() - 1) : d;
+            if (cleanDir.length() < 2) {
+                continue;
+            }
+            String escapedTail = cleanDir.substring(1).replaceAll("([.\\\\+*?\\[^\\]$(){}|])", "\\\\$1");
+            String pattern = "[" + cleanDir.charAt(0) + "]" + escapedTail
+                    + "/(k6-agent|agent\\.jar|bin/agent-ctl\\.sh|bin/k6)([[:space:]]|$)";
             r.trySudo("pkill -TERM -f " + q(pattern) + "; sleep 2; pkill -KILL -f " + q(pattern) + "; true", SHORT);
         }
         // 3. файлы: только каталоги, где реально лежит агент (защита от удаления постороннего)

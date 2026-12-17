@@ -375,10 +375,11 @@ public class DeployService {
         if (d.getGeneratorId() == null) {
             return;
         }
-        if (d.getOperation() == Deployment.Operation.INSTALL || d.getOperation() == Deployment.Operation.REDEPLOY) {
-            store.updateGenerator(d.getGeneratorId(), g -> g.setStatus(Generator.Status.ERROR));
-        } else if (d.getOperation() == Deployment.Operation.UNINSTALL) {
-            store.updateGenerator(d.getGeneratorId(), g -> g.setStatus(Generator.Status.ERROR));
+        switch (d.getOperation()) {
+            case INSTALL, REDEPLOY, UNINSTALL, UPDATE, RESTART ->
+                    store.updateGenerator(d.getGeneratorId(), g -> g.setStatus(Generator.Status.ERROR));
+            default -> {
+            }
         }
     }
 

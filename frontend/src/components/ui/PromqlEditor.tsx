@@ -112,24 +112,31 @@ const BUILTIN_LABELS: { name: string; detail: string }[] = [
   { name: 'phase', detail: 'Фаза нагрузки (warmup)' },
 ];
 
+function isEscapedAt(str: string, idx: number): boolean {
+  let backslashes = 0;
+  for (let k = idx - 1; k >= 0 && str[k] === '\\'; k--) {
+    backslashes++;
+  }
+  return backslashes % 2 === 1;
+}
+
 function checkBrackets(expr: string): string | null {
   const stack: string[] = [];
   const pairs: Record<string, string> = { ')': '(', '}': '{', ']': '[' };
   const expectedClose: Record<string, string> = { '(': ')', '{': '}', '[': ']' };
-  let inSingle = false;
-  let inDouble = false;
+  let quote: "'" | '"' | '`' | null = null;
   for (let i = 0; i < expr.length; i++) {
     const ch = expr[i];
-    const prev = i > 0 ? expr[i - 1] : '';
-    if (ch === "'" && !inDouble && prev !== '\\') {
-      inSingle = !inSingle;
+    if (quote) {
+      if (ch === quote && (quote === '`' || !isEscapedAt(expr, i))) {
+        quote = null;
+      }
       continue;
     }
-    if (ch === '"' && !inSingle && prev !== '\\') {
-      inDouble = !inDouble;
+    if (ch === "'" || ch === '"' || ch === '`') {
+      quote = ch;
       continue;
     }
-    if (inSingle || inDouble) continue;
     if (ch === '(' || ch === '{' || ch === '[') {
       stack.push(ch);
     } else if (ch === ')' || ch === '}' || ch === ']') {
@@ -139,7 +146,7 @@ function checkBrackets(expr: string): string | null {
       }
     }
   }
-  if (inSingle || inDouble) return 'Незакрытая кавычка';
+  if (quote) return 'Незакрытая кавычка';
   if (stack.length > 0) {
     const last = stack[stack.length - 1];
     return `Не закрыта «${last}» → ожидается «${expectedClose[last]}»`;
@@ -155,11 +162,43 @@ interface CursorContext {
   metricForLabel?: string;
 }
 
+function scanPromqlPrefix(left: string): {
+  inQuote: "'" | '"' | '`' | null;
+  openStack: { ch: '(' | '{' | '['; idx: number }[];
+} {
+  let inQuote: "'" | '"' | '`' | null = null;
+  const openStack: { ch: '(' | '{' | '['; idx: number }[] = [];
+  const pairs: Record<string, '(' | '{' | '['> = { ')': '(', '}': '{', ']': '[' };
+
+  for (let i = 0; i < left.length; i++) {
+    const ch = left[i];
+    if (inQuote) {
+      if (ch === inQuote && (inQuote === '`' || !isEscapedAt(left, i))) {
+        inQuote = null;
+      }
+      continue;
+    }
+    if (ch === "'" || ch === '"' || ch === '`') {
+      inQuote = ch;
+      continue;
+    }
+    if (ch === '(' || ch === '{' || ch === '[') {
+      openStack.push({ ch, idx: i });
+    } else if (ch === ')' || ch === '}' || ch === ']') {
+      if (openStack.length > 0 && openStack[openStack.length - 1].ch === pairs[ch]) {
+        openStack.pop();
+      }
+    }
+  }
+
+  return { inQuote, openStack };
+}
+
 function analyzeCursor(text: string, pos: number, allowMacros: boolean): CursorContext {
   const left = text.slice(0, pos);
   const right = text.slice(pos);
 
-  // 1. $var
+  // 1. $var (разрешено в т.ч. внутри строковых литералов "..." и '...')
   const varMatch = left.match(/\$([A-Za-z0-9_]*)$/);
   if (varMatch) {
     const endMatch = right.match(/^[A-Za-z0-9_]*/);
@@ -172,27 +211,37 @@ function analyzeCursor(text: string, pos: number, allowMacros: boolean): CursorC
     };
   }
 
+  const { inQuote, openStack } = scanPromqlPrefix(left);
+  // Внутри строкового литерала ('...', "...", `...`) не подсказываем имена меток/метрик/функций
+  if (inQuote) {
+    return {
+      mode: 'expr',
+      word: '',
+      start: pos,
+      end: pos,
+    };
+  }
+
+  const innermost = openStack.length > 0 ? openStack[openStack.length - 1] : null;
+
   // 2. Внутри [...] (длительность окна)
-  const lastOpenBracket = left.lastIndexOf('[');
-  const lastCloseBracket = left.lastIndexOf(']');
-  if (lastOpenBracket > lastCloseBracket) {
-    const inside = left.slice(lastOpenBracket + 1);
+  if (innermost?.ch === '[') {
+    const inside = left.slice(innermost.idx + 1);
     if (!inside.includes('\n')) {
       const endMatch = right.match(/^[A-Za-z0-9_{}]*/);
       const tail = endMatch ? endMatch[0] : '';
       return {
         mode: 'range',
         word: inside.trim(),
-        start: lastOpenBracket + 1,
+        start: innermost.idx + 1,
         end: pos + tail.length,
       };
     }
   }
 
-  // 3. Внутри {...} — либо макрос {range}/{run_id}, либо имя метки
-  const lastOpenBrace = left.lastIndexOf('{');
-  const lastCloseBrace = left.lastIndexOf('}');
-  if (lastOpenBrace > lastCloseBrace) {
+  // 3. Внутри {...} — либо макрос {range}/{run_id}, либо имя метки (вне '...' и "...")
+  if (innermost?.ch === '{') {
+    const lastOpenBrace = innermost.idx;
     const insideBrace = left.slice(lastOpenBrace + 1);
     const beforeBrace = left.slice(0, lastOpenBrace);
     const metricMatch = beforeBrace.match(/([a-zA-Z_:][a-zA-Z0-9_:]*)\s*$/);
@@ -206,9 +255,8 @@ function analyzeCursor(text: string, pos: number, allowMacros: boolean): CursorC
         end: pos + closeAhead,
       };
     }
-    // Проверяем, что мы не внутри кавычек значения метки label="value"
-    const quotesCount = (insideBrace.match(/"/g) || []).length;
-    if (quotesCount % 2 === 0) {
+    // Если курсор сразу после оператора сравнения (=, !=, =~, !~) без кавычки — не предлагаем имя метки
+    if (!/[=!~]\s*$/.test(insideBrace)) {
       const lblMatch = insideBrace.match(/([a-zA-Z_][a-zA-Z0-9_]*)?$/);
       const word = lblMatch?.[1] || '';
       const endMatch = right.match(/^[a-zA-Z0-9_]*/);
@@ -221,6 +269,12 @@ function analyzeCursor(text: string, pos: number, allowMacros: boolean): CursorC
         metricForLabel: metricMatch?.[1],
       };
     }
+    return {
+      mode: 'expr',
+      word: '',
+      start: pos,
+      end: pos,
+    };
   }
 
   // 4. Обычный идентификатор метрики или функции PromQL

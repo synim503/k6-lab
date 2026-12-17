@@ -19,6 +19,8 @@ import java.io.IOException;
 import java.time.Duration;
 import java.time.Instant;
 import java.util.ArrayList;
+import java.util.Collections;
+import java.util.Comparator;
 import java.util.HashMap;
 import java.util.List;
 import java.util.Map;
@@ -39,13 +41,18 @@ public class RunHistoryService {
     static final int MAX_POINTS = 1500;
     /** Завершённый запуск кэшируется, когда прошло достаточно времени, чтобы Prometheus принял последние сэмплы. */
     private static final Duration SETTLED = Duration.ofMinutes(3);
+    private static final long ACTIVE_REBUILD_TTL_MS = 60_000L;
     private static final int CACHE_RUNS = 20;
+
+    private record TimedHistory(List<String> points, long builtAtMs, boolean terminal) {
+    }
 
     private final PrometheusClient prom;
     private final SettingsService settings;
     private final RunMonitor monitor;
     private final RunService runService;
     private final Map<Long, List<String>> cache = new ConcurrentHashMap<>();
+    private final Map<Long, TimedHistory> activeRebuildCache = new ConcurrentHashMap<>();
 
     public RunHistoryService(PrometheusClient prom, SettingsService settings, RunMonitor monitor, RunService runService) {
         this.prom = prom;
@@ -60,23 +67,41 @@ public class RunHistoryService {
         if (!p.configured() || run.getPlannedStartAt() == null) {
             return List.of();
         }
-        boolean settled = run.getStatus().isTerminal() && run.getFinishedAt() != null
+        boolean terminal = run.getStatus() != null && run.getStatus().isTerminal();
+        boolean settled = terminal && run.getFinishedAt() != null
                 && Duration.between(run.getFinishedAt(), Instant.now()).compareTo(SETTLED) > 0;
-        if (settled && cache.containsKey(run.getId())) {
-            return cache.get(run.getId());
+        Long runId = run.getId();
+        if (settled && runId != null && cache.containsKey(runId)) {
+            return cache.get(runId);
+        }
+        long nowMs = System.currentTimeMillis();
+        if (runId != null) {
+            TimedHistory recent = activeRebuildCache.get(runId);
+            if (recent != null && recent.terminal() == terminal && (nowMs - recent.builtAtMs()) < ACTIVE_REBUILD_TTL_MS) {
+                return recent.points();
+            }
         }
         List<String> out;
         try {
             out = build(run, p);
         } catch (IOException | RuntimeException e) {
-            log.debug("История метрик run {} из Prometheus не восстановлена: {}", run.getId(), e.toString());
+            log.debug("История метрик run {} из Prometheus не восстановлена: {}", runId, e.toString());
             return List.of();
         }
-        if (settled && !out.isEmpty()) {
-            if (cache.size() >= CACHE_RUNS) {
+        if (settled && runId != null && !out.isEmpty()) {
+            activeRebuildCache.remove(runId);
+            if (cache.size() >= CACHE_RUNS && !cache.containsKey(runId)) {
                 cache.keySet().stream().min(Long::compare).ifPresent(cache::remove);
             }
-            cache.put(run.getId(), out);
+            cache.put(runId, out);
+        } else if (runId != null && !out.isEmpty()) {
+            if (activeRebuildCache.size() >= CACHE_RUNS && !activeRebuildCache.containsKey(runId)) {
+                activeRebuildCache.entrySet().stream()
+                        .min(Comparator.comparingLong(e -> e.getValue().builtAtMs()))
+                        .map(Map.Entry::getKey)
+                        .ifPresent(activeRebuildCache::remove);
+            }
+            activeRebuildCache.put(runId, new TimedHistory(List.copyOf(out), System.currentTimeMillis(), terminal));
         }
         return out;
     }
@@ -87,15 +112,15 @@ public class RunHistoryService {
      */
     public List<String> complete(Run run, List<String> memory) {
         if (memory.isEmpty()) {
-            return withLatestCustomChecks(run, rebuild(run));
+            return finalizeHistory(run, rebuild(run));
         }
         if (run.getPlannedStartAt() == null || !settings.prometheus().configured()) {
-            return withLatestCustomChecks(run, memory);
+            return finalizeHistory(run, memory);
         }
         long first = tsOf(memory.get(0));
         long gapMs = first - run.getPlannedStartAt().toEpochMilli();
         if (first <= 0 || gapMs <= Math.max(60, 4L * settings.pushIntervalSec()) * 1000) {
-            return withLatestCustomChecks(run, memory);
+            return finalizeHistory(run, memory);
         }
         List<String> restored = rebuild(run);
         List<String> out = new ArrayList<>();
@@ -105,33 +130,83 @@ public class RunHistoryService {
             }
         }
         if (out.isEmpty()) {
-            return withLatestCustomChecks(run, memory);
+            return finalizeHistory(run, memory);
         }
         out.addAll(memory);
-        return withLatestCustomChecks(run, out);
+        return finalizeHistory(run, out);
     }
 
     /**
-     * Инкрементальная выдача точек метрик после {@code afterTs} (мс эпохи) для живого опроса без O(N^2) сериализации.
+     * Инкрементальная выдача точек метрик после {@code afterTs} (мс эпохи) для живого опроса за O(K) с конца списка.
      * Если {@code afterTs == null || afterTs <= 0}, возвращает полную историю {@link #complete(Run, List)}.
      */
     public List<String> completeAfter(Run run, List<String> memory, Long afterTs) {
         if (afterTs == null || afterTs <= 0) {
             return complete(run, memory);
         }
-        if (memory != null && !memory.isEmpty() && tsOf(memory.get(0)) > 0 && tsOf(memory.get(0)) <= afterTs) {
-            List<String> delta = memory.stream().filter(s -> tsOf(s) > afterTs).toList();
-            return delta.isEmpty() ? List.of() : withLatestCustomChecks(run, delta);
+        if (memory != null && !memory.isEmpty()) {
+            long firstTs = tsOf(memory.get(0));
+            if (firstTs > 0 && firstTs <= afterTs) {
+                List<String> delta = tailAfter(memory, afterTs);
+                return delta.isEmpty() ? List.of() : finalizeHistory(run, delta);
+            }
         }
-        return complete(run, memory == null ? List.of() : memory).stream()
-                .filter(s -> tsOf(s) > afterTs)
-                .toList();
+        return tailAfter(complete(run, memory == null ? List.of() : memory), afterTs);
     }
 
-    /** Дополняет последнюю точку истории актуальными кастомными метриками Prometheus (в том числе добавленными в скрипт после завершения прогона). */
+    /**
+     * Выбирает хвост отсортированного по времени списка точек строго после {@code afterTs},
+     * сканируя с конца за O(K) и останавливаясь сразу при {@code ts <= afterTs}.
+     */
+    static List<String> tailAfter(List<String> sortedPoints, long afterTs) {
+        if (sortedPoints == null || sortedPoints.isEmpty()) {
+            return List.of();
+        }
+        List<String> rev = new ArrayList<>();
+        for (int i = sortedPoints.size() - 1; i >= 0; i--) {
+            String s = sortedPoints.get(i);
+            if (s == null || s.isBlank()) {
+                continue;
+            }
+            long ts = tsOf(s);
+            if (ts <= 0) {
+                continue;
+            }
+            if (ts <= afterTs) {
+                break;
+            }
+            rev.add(s);
+        }
+        if (rev.isEmpty()) {
+            return List.of();
+        }
+        Collections.reverse(rev);
+        return List.copyOf(rev);
+    }
+
+    /**
+     * Подклеивает сводку «Весь тест» к последней точке. Для активных прогонов НЕ вызывает синхронный пересчёт
+     * {@code withLatestCustomChecks} (кастомные метрики считает один {@link RunMonitor} с учётом lag и warmup).
+     */
+    private List<String> finalizeHistory(Run run, List<String> points) {
+        if (points == null || points.isEmpty()) {
+            return List.of();
+        }
+        Long runId = run != null ? run.getId() : null;
+        List<String> withWhole = monitor.withLatestWhole(runId, points);
+        if (run == null || run.getStatus() == null || !run.getStatus().isTerminal()) {
+            return withWhole;
+        }
+        return withLatestCustomChecks(run, withWhole);
+    }
+
+    /** Дополняет последнюю точку истории завершённого прогона актуальными кастомными метриками Prometheus (в т.ч. добавленными после завершения). */
     private List<String> withLatestCustomChecks(Run run, List<String> points) {
         if (points == null || points.isEmpty()) {
             return List.of();
+        }
+        if (run == null || run.getStatus() == null || !run.getStatus().isTerminal()) {
+            return points;
         }
         try {
             ObjectNode last = (ObjectNode) MAPPER.readTree(points.get(points.size() - 1));
@@ -146,17 +221,36 @@ public class RunHistoryService {
                 }
                 return points;
             }
+            boolean modified = false;
             Instant start = run.getPlannedStartAt() != null ? run.getPlannedStartAt() : run.getStartedAt();
             Instant end = run.getFinishedAt() != null ? run.getFinishedAt() : Instant.now();
+            if (!last.has("rowsAll") && !"init".equals(last.path("phase").asText()) && run.getId() != null) {
+                List<RunStep> steps = runService.stepsOf(run.getId());
+                if (!steps.isEmpty()) {
+                    Instant holdStart = steps.get(0).getHoldStartAt() != null ? steps.get(0).getHoldStartAt() : start;
+                    if (holdStart != null && end != null) {
+                        long whole = end.getEpochSecond() - holdStart.getEpochSecond();
+                        if (whole >= monitor.minWindowSec()) {
+                            RunStep lastStep = steps.get(steps.size() - 1);
+                            List<RunMonitor.LiveRow> rows = monitor.liveRows(snap, lastStep, lastStep.getLevelPct(),
+                                    run.getId(), whole, end, p, run.getK6Config(), run.getPlannedStartAt(), true);
+                            last.put("wholeSec", whole);
+                            RunMonitor.putRows(last.putArray("rowsAll"), rows);
+                            modified = true;
+                        }
+                    }
+                }
+            }
             if (start != null && end != null && end.isAfter(start)) {
                 long stopWin = Math.max(15L, ru.k6lab.server.load.LoadCriteria.stop(snap.stopCriteria()).windowSec());
                 long winSec = Math.max(15L, Math.min(stopWin, end.getEpochSecond() - start.getEpochSecond()));
                 monitor.evaluateAndPutCustomChecks(last, run, snap, end.minusSeconds(winSec), end, winSec, false, p);
-                List<String> copy = new ArrayList<>(points);
-                copy.set(copy.size() - 1, last.toString());
-                return copy;
+                modified = true;
             } else if (!monitor.hasEffectiveCustomChecks(run, snap) && last.has("customChecks")) {
                 last.remove("customChecks");
+                modified = true;
+            }
+            if (modified) {
                 List<String> copy = new ArrayList<>(points);
                 copy.set(copy.size() - 1, last.toString());
                 return copy;
@@ -167,7 +261,33 @@ public class RunHistoryService {
         return points;
     }
 
-    private static long tsOf(String json) {
+    static long tsOf(String json) {
+        if (json == null || json.isEmpty()) {
+            return 0;
+        }
+        int idx = json.indexOf("\"ts\":");
+        if (idx >= 0 && idx < 64) {
+            int p = idx + 5;
+            int len = json.length();
+            while (p < len && json.charAt(p) == ' ') {
+                p++;
+            }
+            long val = 0;
+            int digits = 0;
+            while (p < len) {
+                char c = json.charAt(p);
+                if (c >= '0' && c <= '9') {
+                    val = val * 10 + (c - '0');
+                    digits++;
+                    p++;
+                } else {
+                    break;
+                }
+            }
+            if (digits > 0 && (p == len || json.charAt(p) == ',' || json.charAt(p) == '}' || Character.isWhitespace(json.charAt(p)))) {
+                return val;
+            }
+        }
         try {
             return MAPPER.readTree(json).path("ts").asLong(0);
         } catch (IOException e) {
@@ -182,20 +302,21 @@ public class RunHistoryService {
         Instant end = run.getFinishedAt() != null ? run.getFinishedAt().plusSeconds(settings.pushIntervalSec()) : Instant.now();
         long totalSec = Math.max(1, end.getEpochSecond() - start.getEpochSecond());
         int push = settings.pushIntervalSec();
-        long window = Math.max(15, 3L * push);
         int step = (int) Math.max(push, (long) Math.ceil(totalSec / (double) MAX_POINTS));
+        long window = Math.max(Math.max(15L, 3L * push), step);
         long runId = run.getId();
         boolean helper = snap.usesHelper();
         List<RunSnapshot.OpInfo> ops = snap.operations().stream().filter(RunSnapshot.OpInfo::enabled).toList();
         List<String> opNames = ops.stream().map(RunSnapshot.OpInfo::name).toList();
+        List<Integer> percentiles = ops.stream().map(RunSnapshot.OpInfo::slaPercentile).distinct().toList();
 
-        Map<Integer, Map<String, List<PrometheusClient.Point>>> pct = new HashMap<>();
-        for (int q : ops.stream().map(RunSnapshot.OpInfo::slaPercentile).distinct().toList()) {
-            pct.put(q, prom.rangePercentilesByScenario(p, n, helper, q, runId, window, opNames, start, end, step));
-        }
         Map<Integer, Map<String, List<PrometheusClient.Point>>> iter = new HashMap<>();
-        for (int q : ops.stream().map(RunSnapshot.OpInfo::slaPercentile).distinct().toList()) {
+        for (int q : percentiles) {
             iter.put(q, prom.rangeByScenario(p, PromQueries.iterationPercentileMs(n, q, runId, window), start, end, step));
+        }
+        Map<Integer, Map<String, List<PrometheusClient.Point>>> pct = new HashMap<>();
+        for (int q : percentiles) {
+            pct.put(q, prom.rangePercentilesByScenario(p, n, helper, q, runId, window, opNames, start, end, step, iter.get(q)));
         }
         Map<String, List<PrometheusClient.Point>> rate = prom.rangeByScenario(p, PromQueries.ratePerSec(n, runId, window), start, end, step);
         Map<String, List<PrometheusClient.Point>> dropped = prom.rangeByScenario(p, PromQueries.dropped(n, runId, window), start, end, step);
@@ -262,7 +383,18 @@ public class RunHistoryService {
                 ObjectNode r = rows.addObject();
                 r.put("op", o.name());
                 Double planned = cfg == null ? null : ScenarioPlan.ratePerSec(cfg.path("scenarios").path(o.name()), elapsed);
-                r.put("target", planned != null ? planned : o.ratePerSec());
+                double target;
+                if (cur != null && cur.getOpRates() != null && cur.getOpRates().containsKey(o.name())) {
+                    Double explicit = cur.getOpRates().get(o.name());
+                    target = explicit != null && Double.isFinite(explicit) ? Math.max(0.0, explicit) : 0.0;
+                } else if (planned != null) {
+                    target = planned;
+                } else if (cur != null && run.getRequest() != null && run.getRequest().containsKey("liveControl")) {
+                    target = o.ratePerSec() * cur.getLevelPct() / 100.0;
+                } else {
+                    target = o.ratePerSec();
+                }
+                r.put("target", target);
                 Double actual = rateAt.getOrDefault(o.name(), Map.of()).get(t);
                 // в первые секунды окно захватывает время до старта: интенсивность делим на реально прошедшее время
                 RunMonitor.putD(r, "actual", actual == null ? null : elapsed < window ? actual * window / elapsed : actual);

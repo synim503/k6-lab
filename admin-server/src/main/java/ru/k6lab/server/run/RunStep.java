@@ -9,7 +9,11 @@ import jakarta.persistence.Table;
 import lombok.Getter;
 import lombok.Setter;
 
+import org.hibernate.annotations.JdbcTypeCode;
+import org.hibernate.type.SqlTypes;
+
 import java.time.Instant;
+import java.util.Map;
 
 /** Ступень run: номер и интервалы разгона/удержания - основа анализа результатов. */
 @Getter
@@ -45,4 +49,9 @@ public class RunStep {
     /** false, если генератор из состава отсутствовал на этой ступени. */
     @Column(nullable = false)
     private boolean reliable = true;
+
+    /** Пометодные целевые интенсивности (оп/с) для ступени живого управления (null — пропорционально levelPct). */
+    @JdbcTypeCode(SqlTypes.JSON)
+    @Column(name = "op_rates")
+    private Map<String, Double> opRates;
 }

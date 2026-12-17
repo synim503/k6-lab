@@ -100,6 +100,7 @@ public class SecurityConfig {
                                 "/api/v1/tuning/**",
                                 "/api/v1/tls/regenerate", "/api/v1/tls/custom-ca", "/api/v1/tls/custom-server", "/api/v1/tls/reset-auto").hasRole("ADMIN")
                         .requestMatchers("/api/v1/sandbox/**", "/scripts/sandbox/**").hasAnyRole("ADMIN", "USER")
+                        .requestMatchers("/secrets/**", "/api/v1/secrets/**", "/deployments/**", "/api/v1/deployments/**").hasAnyRole("ADMIN", "USER")
                         .requestMatchers(org.springframework.http.HttpMethod.POST,
                                 "/api/v1/**", "/scripts/**", "/runs/**", "/schedule/**", "/secrets/**").hasAnyRole("ADMIN", "USER")
                         .requestMatchers(org.springframework.http.HttpMethod.PUT,

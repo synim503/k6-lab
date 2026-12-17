@@ -1,6 +1,6 @@
 #!/bin/sh
 # Штатная установка или обновление портативной сборки k6-lab ОДНОЙ КОМАНДОЙ — автоматически определяет и использует sudo (либо работает полностью БЕЗ sudo).
-# Гарантированно останавливает прежние экземпляры (системный systemd, systemd --user, crontab и <каталог>.prev) перед запуском новой версии.
+# Гарантированно останавливает прежние экземпляры целевого каталога перед запуском новой версии.
 set -eu
 
 SRC_DIR="$(cd "$(dirname "$0")" && pwd)"
@@ -44,7 +44,7 @@ usage() {
 EOF
 }
 
-# Сохраняем исходные аргументы для прозрачного перезапуска через sudo с пробелами в параметрах (POSIX "$@" сохраняется до разбора? Нет, разберём копию через функцию)
+# Разбираем аргументы в функции, чтобы сохранить исходный массив "$@" без разбиения пробелов при перезапуске через sudo
 parse_args() {
   while [ $# -gt 0 ]; do
     case "$1" in
@@ -70,6 +70,11 @@ parse_args() {
 
 parse_args "$@"
 
+case "$TARGET_DIR" in
+  "~") TARGET_DIR="${HOME:-$TARGET_DIR}" ;;
+  "~/"*) [ -n "${HOME:-}" ] && TARGET_DIR="$HOME/${TARGET_DIR#\~/}" ;;
+esac
+
 [ -f "$SRC_DIR/k6-lab-admin.jar" ] || {
   echo "✖ В каталоге $SRC_DIR не найден k6-lab-admin.jar. Запускайте install.sh из распакованного архива k6-lab." >&2
   exit 1
@@ -81,18 +86,43 @@ ORIG_USER="${K6LAB_ORIG_USER:-${SUDO_USER:-$(id -un)}}"
 ORIG_UID="${K6LAB_ORIG_UID:-${SUDO_UID:-$MY_UID}}"
 ORIG_HOME="${K6LAB_ORIG_HOME:-${HOME:-}}"
 
-# Автоматическое обнаружение и повышение привилегий через sudo (если не передан --user)
+is_under_home() {
+  _p="$1"
+  [ -n "${HOME:-}" ] && [ "$HOME" != "/" ] || return 1
+  case "$_p" in
+    "$HOME"|"$HOME"/*|"~"|~/*) return 0 ;;
+    *) return 1 ;;
+  esac
+}
+
+user_has_sudo_group() {
+  id -Gn 2>/dev/null | tr ' ' '\n' | grep -Eq '^(sudo|wheel|admin)$'
+}
+
+# Определяем, устанавливается ли пакет явно внутрь $HOME (в этом случае sudo без --sudo вызывать не нужно)
+INSTALL_IN_HOME=0
+if [ -n "$TARGET_DIR" ] && is_under_home "$TARGET_DIR"; then
+  INSTALL_IN_HOME=1
+elif [ "$IN_PLACE" -eq 1 ] && is_under_home "$SRC_DIR"; then
+  INSTALL_IN_HOME=1
+elif [ -z "$TARGET_DIR" ] && { [ -f "$SRC_DIR/config/k6lab.properties" ] || [ -f "$SRC_DIR/config/env.conf" ]; } && is_under_home "$SRC_DIR"; then
+  INSTALL_IN_HOME=1
+fi
+
+NEED_ROOT_FOR_PERMS=0
+if [ -e "$SRC_DIR/run" ] && [ ! -w "$SRC_DIR/run" ]; then
+  NEED_ROOT_FOR_PERMS=1
+elif [ -n "$TARGET_DIR" ] && [ -e "$TARGET_DIR" ] && [ ! -w "$TARGET_DIR" ]; then
+  NEED_ROOT_FOR_PERMS=1
+fi
+
+# Автоматическое повышение привилегий через sudo (не вызываем sudo -v для пользователей без прав sudo или при установке в $HOME)
 if [ "$MY_UID" -ne 0 ] && [ "$FORCE_USER" -eq 0 ] && [ "${K6LAB_NO_SUDO:-0}" != "1" ] &&
    [ "${K6LAB_SUDO_TRIED:-0}" != "1" ] && command -v sudo >/dev/null 2>&1; then
-  if sudo -n true >/dev/null 2>&1; then
-    exec sudo K6LAB_SUDO_TRIED=1 K6LAB_ORIG_USER="$ORIG_USER" K6LAB_ORIG_UID="$ORIG_UID" K6LAB_ORIG_HOME="$ORIG_HOME" "$0" "$@"
-  elif [ -t 0 ] && [ -t 1 ]; then
-    if [ "$FORCE_SUDO" -eq 1 ] ||
-       [ -f /etc/systemd/system/k6-lab.service ] ||
-       { [ -e "$SRC_DIR/run" ] && [ ! -w "$SRC_DIR/run" ]; } ||
-       { [ -n "$TARGET_DIR" ] && [ -e "$TARGET_DIR" ] && [ ! -w "$TARGET_DIR" ]; } ||
-       id -Gn 2>/dev/null | tr ' ' '\n' | grep -Eq '^(sudo|wheel)$' ||
-       LC_ALL=C sudo -n true 2>&1 | grep -qi "password is required"; then
+  if [ "$FORCE_SUDO" -eq 1 ] || [ "$NEED_ROOT_FOR_PERMS" -eq 1 ] || [ "$INSTALL_IN_HOME" -eq 0 ]; then
+    if LC_ALL=C sudo -n true >/dev/null 2>&1; then
+      exec sudo K6LAB_SUDO_TRIED=1 K6LAB_ORIG_USER="$ORIG_USER" K6LAB_ORIG_UID="$ORIG_UID" K6LAB_ORIG_HOME="$ORIG_HOME" "$0" "$@"
+    elif [ -t 0 ] && [ -t 1 ] && { [ "$FORCE_SUDO" -eq 1 ] || user_has_sudo_group; }; then
       echo "== Обнаружен sudo — запрашиваем права администратора для системной установки (для режима без sudo укажите --user)..."
       if sudo -v; then
         exec sudo K6LAB_SUDO_TRIED=1 K6LAB_ORIG_USER="$ORIG_USER" K6LAB_ORIG_UID="$ORIG_UID" K6LAB_ORIG_HOME="$ORIG_HOME" "$0" "$@"
@@ -102,10 +132,10 @@ if [ "$MY_UID" -ne 0 ] && [ "$FORCE_USER" -eq 0 ] && [ "${K6LAB_NO_SUDO:-0}" != 
       else
         echo "⚠ Права sudo для $ORIG_USER недоступны — продолжаем установку в пользовательском режиме без sudo."
       fi
+    elif [ "$FORCE_SUDO" -eq 1 ]; then
+      echo "✖ Запрошен --sudo, но sudo без пароля (NOPASSWD) недоступен в неинтерактивной сессии." >&2
+      exit 1
     fi
-  elif [ "$FORCE_SUDO" -eq 1 ]; then
-    echo "✖ Запрошен --sudo, но sudo без пароля (NOPASSWD) недоступен в неинтерактивной сессии." >&2
-    exit 1
   fi
 fi
 
@@ -138,7 +168,7 @@ elif [ -z "$TARGET_DIR" ]; then
   elif [ "$IS_ROOT" -eq 1 ]; then
     _sys_wd=""
     if [ -f /etc/systemd/system/k6-lab.service ]; then
-      _sys_wd="$(sed -n 's/^WorkingDirectory=//p' /etc/systemd/system/k6-lab.service 2>/dev/null | head -n 1 | tr -d '\r')"
+      _sys_wd="$(sed -n 's/^WorkingDirectory=//p' /etc/systemd/system/k6-lab.service 2>/dev/null | head -n 1 | tr -d '\r' | sed 's/^"//; s/"$//; s/%%/%/g')"
     fi
     if [ -n "$_sys_wd" ] && [ -d "$_sys_wd" ]; then
       TARGET_DIR="$_sys_wd"
@@ -185,7 +215,6 @@ if [ "$IS_ROOT" -eq 1 ]; then
   if [ -n "$_owner_cand" ] && [ "$_owner_cand" != "root" ]; then
     EFF_SVC_USER="$_owner_cand"
   elif [ -n "$ORIG_USER" ] && [ "$ORIG_USER" != "root" ]; then
-    # Если TARGET_ABS находится в /home/other или /root, куда ORIG_USER не имеет доступа, оставим root; для /opt и /data назначаем ORIG_USER
     case "$TARGET_ABS" in
       /root/*) EFF_SVC_USER="root" ;;
       *) EFF_SVC_USER="$ORIG_USER" ;;
@@ -207,7 +236,7 @@ else
 fi
 echo "   Каталог: $TARGET_ABS"
 
-# 1. Временно убираем cron-автозапуск и останавливаем ВСЕ старые процессы k6-lab (системный systemd, systemd --user, .prev)
+# 1. Временно убираем cron-автозапуск и останавливаем старые процессы k6-lab целевого каталога
 if command -v crontab >/dev/null 2>&1; then
   if crontab -l 2>/dev/null | grep -Fq "k6-lab"; then
     (crontab -l 2>/dev/null | grep -Fv "# k6-lab-admin" | grep -Fv "/ctl.sh ensure" | grep -Fv "/ctl.sh start" || true) | crontab - 2>/dev/null || true
@@ -219,7 +248,10 @@ if command -v crontab >/dev/null 2>&1; then
   fi
 fi
 
-K6LAB_NO_SUDO=1 K6LAB_ORIG_USER="$ORIG_USER" K6LAB_ORIG_UID="$ORIG_UID" K6LAB_ORIG_HOME="$ORIG_HOME" "$SRC_DIR/ctl.sh" stop-all
+K6LAB_NO_SUDO=1 K6LAB_TARGET_DIR="$TARGET_ABS" K6LAB_ORIG_USER="$ORIG_USER" K6LAB_ORIG_UID="$ORIG_UID" K6LAB_ORIG_HOME="$ORIG_HOME" "$SRC_DIR/ctl.sh" stop-all
+if [ "$SRC_DIR" != "$TARGET_ABS" ]; then
+  K6LAB_NO_SUDO=1 K6LAB_ORIG_USER="$ORIG_USER" K6LAB_ORIG_UID="$ORIG_UID" K6LAB_ORIG_HOME="$ORIG_HOME" "$SRC_DIR/ctl.sh" stop-all >/dev/null 2>&1 || true
+fi
 
 if [ "$SRC_DIR" != "$TARGET_ABS" ]; then
   NEW_DIR="${TARGET_ABS}.new"
@@ -247,7 +279,8 @@ if [ "$SRC_DIR" != "$TARGET_ABS" ]; then
   rm -rf "$NEW_DIR/run"
   mv "$NEW_DIR" "$TARGET_ABS"
 else
-  rm -f "$TARGET_ABS/run/k6-lab.pid" "$TARGET_ABS/run/supervisor.pid" "$TARGET_ABS/run/watchdog.pid" "$TARGET_ABS/run/ctl.lock" "$TARGET_ABS/run/stopped" 2>/dev/null || true
+  # НИКОГДА не удаляем ctl.lock
+  rm -f "$TARGET_ABS/run/k6-lab.pid" "$TARGET_ABS/run/supervisor.pid" "$TARGET_ABS/run/watchdog.pid" "$TARGET_ABS/run/stopped" 2>/dev/null || true
 fi
 
 mkdir -p "$TARGET_ABS/config" "$TARGET_ABS/data" "$TARGET_ABS/logs" "$TARGET_ABS/run"
@@ -255,16 +288,18 @@ chmod +x "$TARGET_ABS"/*.sh 2>/dev/null || true
 [ -d "$TARGET_ABS/jre/bin" ] && chmod +x "$TARGET_ABS/jre/bin/"* 2>/dev/null || true
 find "$TARGET_ABS/dist" -type f \( -name "k6-agent" -o -name "k6" \) -exec chmod +x {} + 2>/dev/null || true
 
+# Записываем env.conf в двойных кавычках с C-экранированием: формат совместим ОДНОВРЕМЕННО с systemd EnvironmentFile и с POSIX sh (. env.conf)
 ENV_FILE="$TARGET_ABS/config/env.conf"
 set_env_var() {
   _k="$1"
   _v="$2"
   [ -n "$_v" ] || return 0
+  _clean_v="$(printf '%s' "$_v" | tr -d '\r\n' | sed 's/\\/\\\\/g; s/"/\\"/g; s/\$/\\$/g; s/`/\\`/g')"
   touch "$ENV_FILE"
   chmod 600 "$ENV_FILE" 2>/dev/null || true
   _tmp="$ENV_FILE.tmp"
   grep -v "^${_k}=" "$ENV_FILE" > "$_tmp" 2>/dev/null || true
-  printf "%s='%s'\n" "$_k" "$(printf '%s' "$_v" | sed "s/'/'\\\\''/g")" >> "$_tmp"
+  printf '%s="%s"\n' "$_k" "$_clean_v" >> "$_tmp"
   mv "$_tmp" "$ENV_FILE"
 }
 
@@ -277,10 +312,11 @@ set_env_var "K6LAB_SETUP_HOST" "$SETUP_HOST"
 set_env_var "K6LAB_STORAGE_DIR" "$STORAGE_DIR"
 set_env_var "JAVA_OPTS" "$JAVA_OPTS_ARG"
 
-# Назначаем владельца каталога при установке через sudo, чтобы у пользователя не возникало Permission denied на run/stopped и логах
+# Назначаем владельца каталога при установке через sudo, чтобы у пользователя не возникало Permission denied на run/ и логах
 if [ "$IS_ROOT" -eq 1 ] && [ -n "$EFF_SVC_USER" ] && [ "$EFF_SVC_USER" != "root" ]; then
   chown -R "$EFF_SVC_USER" "$TARGET_ABS" 2>/dev/null || chown -R "$EFF_SVC_USER" "$TARGET_ABS/config" "$TARGET_ABS/data" "$TARGET_ABS/logs" "$TARGET_ABS/run" 2>/dev/null || true
-  [ -d "$SRC_DIR/run" ] && chown -R "$EFF_SVC_USER" "$SRC_DIR/run" "$SRC_DIR/logs" 2>/dev/null || true
+  [ -d "$SRC_DIR/run" ] && chown -R "$EFF_SVC_USER" "$SRC_DIR/run" 2>/dev/null || true
+  [ -d "$SRC_DIR/logs" ] && chown -R "$EFF_SVC_USER" "$SRC_DIR/logs" 2>/dev/null || true
 fi
 
 if [ -f "$ENV_FILE" ]; then

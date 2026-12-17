@@ -12,7 +12,8 @@ import (
 	"time"
 )
 
-// Config - настройки агента. Источники (по возрастанию приоритета): agent.properties в home, аргументы --agent.key=value.
+// Config - настройки агента. Источники (по возрастанию приоритета): agent.properties в home, аргументы --agent.key=value
+// (за исключением --agent.token, если в agent.properties уже сохранён постоянный токен с agent.token.permanent=true).
 type Config struct {
 	Home              string
 	ServerURL         string
@@ -81,8 +82,17 @@ func loadConfig(args []string) (*Config, error) {
 		return nil, err
 	}
 	c.Home = abs
-	props := readProps(filepath.Join(c.Home, "agent.properties"))
+	fileProps := readProps(filepath.Join(c.Home, "agent.properties"))
+	hasPermToken := strings.EqualFold(fileProps["agent.token.permanent"], "true") && strings.TrimSpace(fileProps["agent.token"]) != ""
+	props := make(map[string]string, len(fileProps)+len(cli))
+	for k, v := range fileProps {
+		props[k] = v
+	}
 	for k, v := range cli {
+		if hasPermToken && (k == "agent.token" || k == "agent.token.permanent") {
+			// Одноразовый bootstrap-токен из CLI (ExecStart systemd) не должен затирать уже полученный постоянный токен при рестарте
+			continue
+		}
 		props[k] = v
 	}
 	c.ServerURL = props["agent.server-url"]
@@ -157,7 +167,8 @@ func (c *Config) CurrentToken() string {
 	return c.Token
 }
 
-// SavePermanent записывает постоянный токен в agent.properties (атомарно, права 600) и только после успеха обновляет память.
+// SavePermanent записывает постоянный токен и маркер agent.token.permanent=true в agent.properties (атомарно, права 600)
+// и только после успеха обновляет память.
 func (c *Config) SavePermanent(token string) error {
 	if strings.TrimSpace(token) == "" {
 		return fmt.Errorf("получен пустой постоянный токен")
@@ -172,7 +183,8 @@ func (c *Config) SavePermanent(token string) error {
 	}
 	path := filepath.Join(c.Home, "agent.properties")
 	var out []string
-	replaced := false
+	replacedToken := false
+	replacedPerm := false
 	fRead, err := os.Open(path)
 	if err != nil {
 		if !errors.Is(err, os.ErrNotExist) {
@@ -182,12 +194,18 @@ func (c *Config) SavePermanent(token string) error {
 		sc := bufio.NewScanner(fRead)
 		for sc.Scan() {
 			l := sc.Text()
-			if isAgentTokenLine(l) {
-				if !replaced {
+			switch {
+			case isPropKeyLine(l, "agent.token"):
+				if !replacedToken {
 					out = append(out, "agent.token="+token)
-					replaced = true
+					replacedToken = true
 				}
-			} else {
+			case isPropKeyLine(l, "agent.token.permanent"):
+				if !replacedPerm {
+					out = append(out, "agent.token.permanent=true")
+					replacedPerm = true
+				}
+			default:
 				out = append(out, l)
 			}
 		}
@@ -200,8 +218,11 @@ func (c *Config) SavePermanent(token string) error {
 			return fmt.Errorf("close %s: %w", path, closeErr)
 		}
 	}
-	if !replaced {
+	if !replacedToken {
 		out = append(out, "agent.token="+token)
+	}
+	if !replacedPerm {
+		out = append(out, "agent.token.permanent=true")
 	}
 	tmp := path + ".tmp"
 	f, err := os.OpenFile(tmp, os.O_CREATE|os.O_WRONLY|os.O_TRUNC, 0o600)
@@ -232,11 +253,11 @@ func (c *Config) SavePermanent(token string) error {
 	return nil
 }
 
-func isAgentTokenLine(line string) bool {
+func isPropKeyLine(line, key string) bool {
 	trimmed := strings.TrimSpace(line)
 	if trimmed == "" || strings.HasPrefix(trimmed, "#") || strings.HasPrefix(trimmed, "!") {
 		return false
 	}
 	i := strings.IndexAny(trimmed, "=:")
-	return i > 0 && strings.TrimSpace(trimmed[:i]) == "agent.token"
+	return i > 0 && strings.TrimSpace(trimmed[:i]) == key
 }

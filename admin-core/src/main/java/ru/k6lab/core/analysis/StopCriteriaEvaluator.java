@@ -102,6 +102,7 @@ public class StopCriteriaEvaluator {
         double winSec = actualWindowSec > 0 ? actualWindowSec : config.windowSec();
         Optional<String> stop = Optional.empty();
         java.util.Set<String> seenK6 = new java.util.HashSet<>();
+        java.util.Set<String> markedMissingK6 = new java.util.HashSet<>();
         java.util.Set<String> seenCustom = new java.util.HashSet<>();
         if (samples != null && !samples.isEmpty()) {
             for (Sample s : samples) {
@@ -116,7 +117,7 @@ public class StopCriteriaEvaluator {
                             stop = r;
                         }
                     }
-                } else {
+                } else if (markedMissingK6.add(pKey)) {
                     markMissing(pKey);
                 }
                 String eKey = s.operation() + "/e";
@@ -128,7 +129,7 @@ public class StopCriteriaEvaluator {
                             stop = r;
                         }
                     }
-                } else {
+                } else if (markedMissingK6.add(eKey)) {
                     markMissing(eKey);
                 }
                 String rKey = s.operation() + "/r";
@@ -142,7 +143,7 @@ public class StopCriteriaEvaluator {
                             stop = r;
                         }
                     }
-                } else {
+                } else if (markedMissingK6.add(rKey)) {
                     markMissing(rKey);
                 }
                 String dKey = s.operation() + "/d";
@@ -163,14 +164,14 @@ public class StopCriteriaEvaluator {
                             stop = r;
                         }
                     }
-                } else {
+                } else if (markedMissingK6.add(dKey)) {
                     markMissing(dKey);
                 }
             }
-            for (String k : List.copyOf(streaks.keySet())) {
-                if (!k.startsWith("custom/") && !seenK6.contains(k) && !missingTicks.containsKey(k)) {
-                    markMissing(k);
-                }
+        }
+        for (String k : List.copyOf(streaks.keySet())) {
+            if (!k.startsWith("custom/") && !seenK6.contains(k) && !markedMissingK6.contains(k)) {
+                markMissing(k);
             }
         }
         if (customSamples != null && !customSamples.isEmpty()) {
@@ -184,10 +185,10 @@ public class StopCriteriaEvaluator {
                     stop = r;
                 }
             }
-            for (String k : List.copyOf(streaks.keySet())) {
-                if (k.startsWith("custom/") && !seenCustom.contains(k)) {
-                    markMissing(k);
-                }
+        }
+        for (String k : List.copyOf(streaks.keySet())) {
+            if (k.startsWith("custom/") && !seenCustom.contains(k)) {
+                markMissing(k);
             }
         }
         return stop;

@@ -118,7 +118,14 @@ export function SchedulePage() {
   const { data, isLoading } = useQuery({
     queryKey: ['schedule'],
     queryFn: () => apiFetch('/api/v1/schedule'),
-    refetchInterval: 5000,
+    refetchInterval: (query) => {
+      const d = query.state.data as any;
+      const hasActive =
+        (d?.activeRuns?.length || 0) > 0 ||
+        (d?.items || []).some((i: any) => i.pending || i.status === 'STARTING');
+      return hasActive ? 5000 : 20_000;
+    },
+    refetchIntervalInBackground: false,
     placeholderData: keepPreviousData,
   });
 
@@ -1476,14 +1483,19 @@ export function SchedulePage() {
                   onClick={async () => {
                     setTestingGuard(true);
                     try {
-                      const sp = new URLSearchParams({
-                        promql: guardModal.promql,
-                        cmp: guardModal.cmp,
-                        threshold: String(guardModal.threshold),
-                        unit: guardModal.unit || '',
+                      const thrVal = Number.isFinite(Number(guardModal.threshold))
+                        ? Number(guardModal.threshold)
+                        : 0;
+                      const r = await apiFetch('/schedule/guards/test-promql', {
+                        method: 'POST',
+                        body: {
+                          promql: guardModal.promql,
+                          cmp: guardModal.cmp,
+                          threshold: thrVal,
+                          unit: guardModal.unit || '',
+                          sourceId: guardModal.promSourceId ? Number(guardModal.promSourceId) : null,
+                        },
                       });
-                      if (guardModal.promSourceId) sp.set('sourceId', String(guardModal.promSourceId));
-                      const r = await apiFetch(`/schedule/guards/test-promql?${sp.toString()}`, { method: 'POST' });
                       setPromTestRes(r);
                     } catch (err: any) {
                       toast.error(err.message);
@@ -1560,9 +1572,26 @@ export function SchedulePage() {
                         type="button"
                         onClick={() => {
                           const addr = `${g.host}:${g.sshPort || 22}`;
-                          const cur = (guardModal.sshHost || '').trim();
-                          if (!cur.includes(g.host)) {
-                            setGuardModal({ ...guardModal, sshHost: cur ? `${cur}, ${addr}` : addr });
+                          const tokens = String(guardModal.sshHost || '')
+                            .split(',')
+                            .map((s) => s.trim())
+                            .filter(Boolean);
+                          const alreadyHas = tokens.some((tok) => {
+                            if (tok === addr || tok === g.host) return true;
+                            if (tok.startsWith('[') && tok.includes(']:')) {
+                              return tok.slice(0, tok.lastIndexOf(':')).trim() === g.host;
+                            }
+                            const firstColon = tok.indexOf(':');
+                            const lastColon = tok.lastIndexOf(':');
+                            const tokHost =
+                              firstColon > 0 && firstColon === lastColon ? tok.slice(0, firstColon).trim() : tok;
+                            return tokHost === g.host;
+                          });
+                          if (!alreadyHas) {
+                            setGuardModal({
+                              ...guardModal,
+                              sshHost: tokens.length > 0 ? `${tokens.join(', ')}, ${addr}` : addr,
+                            });
                           }
                         }}
                         className="rounded border border-slate-200 bg-white px-1.5 py-0 text-[10px] text-slate-600 hover:border-indigo-300 hover:text-indigo-700 cursor-pointer"
@@ -1599,15 +1628,17 @@ export function SchedulePage() {
                   onClick={async () => {
                     setTestingGuard(true);
                     try {
-                      const sp = new URLSearchParams({
-                        sshHost: guardModal.sshHost,
-                        sshPort: String(guardModal.sshPort || 22),
-                        sshCredentialId: String(guardModal.sshCredentialId),
-                        useSudo: String(!!guardModal.useSudo),
-                        script: guardModal.script,
-                        timeoutSec: String(guardModal.timeoutSec || 60),
+                      const r = await apiFetch('/schedule/guards/test-ssh', {
+                        method: 'POST',
+                        body: {
+                          sshHost: guardModal.sshHost,
+                          sshPort: Number(guardModal.sshPort || 22),
+                          sshCredentialId: guardModal.sshCredentialId ? Number(guardModal.sshCredentialId) : null,
+                          useSudo: !!guardModal.useSudo,
+                          script: guardModal.script,
+                          timeoutSec: Number(guardModal.timeoutSec || 60),
+                        },
                       });
-                      const r = await apiFetch(`/schedule/guards/test-ssh?${sp.toString()}`, { method: 'POST' });
                       setSshTestRes(r);
                     } catch (err: any) {
                       toast.error(err.message);

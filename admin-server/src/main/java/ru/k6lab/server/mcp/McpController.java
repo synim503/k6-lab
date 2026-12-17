@@ -3,7 +3,11 @@ package ru.k6lab.server.mcp;
 import com.fasterxml.jackson.core.JsonProcessingException;
 import com.fasterxml.jackson.databind.JsonNode;
 import com.fasterxml.jackson.databind.ObjectMapper;
+import jakarta.annotation.PreDestroy;
 import jakarta.servlet.http.HttpServletRequest;
+import jakarta.servlet.http.HttpServletResponse;
+import org.slf4j.Logger;
+import org.slf4j.LoggerFactory;
 import org.springframework.http.HttpHeaders;
 import org.springframework.http.HttpStatus;
 import org.springframework.http.MediaType;
@@ -27,6 +31,12 @@ import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Locale;
 import java.util.Map;
+import java.util.concurrent.ArrayBlockingQueue;
+import java.util.concurrent.ExecutorService;
+import java.util.concurrent.RejectedExecutionException;
+import java.util.concurrent.ThreadPoolExecutor;
+import java.util.concurrent.TimeUnit;
+import java.util.concurrent.atomic.AtomicInteger;
 
 /**
  * Встроенный MCP-сервер k6-lab.
@@ -37,18 +47,37 @@ import java.util.Map;
 @RequestMapping("/mcp")
 public class McpController {
 
+    private static final Logger log = LoggerFactory.getLogger(McpController.class);
+
     public static final String HEADER_MCP_SESSION = "Mcp-Session-Id";
-    /** Бессрочный SSE-канал (поддерживается периодическим keep-alive комментарием в McpProtocolService). */
-    private static final long SSE_TIMEOUT_MS = 0L;
+    /** Таймаут SSE-канала (30 минут; поддерживается периодическим keep-alive комментарием в McpProtocolService). */
+    private static final long SSE_TIMEOUT_MS = 30 * 60_000L;
 
     private final McpProtocolService protocol;
     private final McpToolService tools;
     private final ObjectMapper mapper;
+    private final ExecutorService sseDispatchPool;
 
     public McpController(McpProtocolService protocol, McpToolService tools, ObjectMapper mapper) {
         this.protocol = protocol;
         this.tools = tools;
         this.mapper = mapper;
+        AtomicInteger threadNo = new AtomicInteger(1);
+        this.sseDispatchPool = new ThreadPoolExecutor(
+                2, 16, 60L, TimeUnit.SECONDS,
+                new ArrayBlockingQueue<>(256),
+                r -> {
+                    Thread t = new Thread(r, "mcp-sse-dispatch-" + threadNo.getAndIncrement());
+                    t.setDaemon(true);
+                    return t;
+                },
+                new ThreadPoolExecutor.AbortPolicy()
+        );
+    }
+
+    @PreDestroy
+    public void shutdown() {
+        sseDispatchPool.shutdownNow();
     }
 
     public static CallContext contextFrom(Authentication auth) {
@@ -94,7 +123,19 @@ public class McpController {
                     .body(McpProtocolService.jsonRpcError(null, -32700, "Невалидный JSON: " + e.getOriginalMessage()));
         }
 
-        McpProtocolService.DispatchResult result = protocol.dispatch(parsed, sessionId, ctx);
+        McpProtocolService.DispatchResult result;
+        try {
+            result = protocol.dispatch(parsed, sessionId, ctx);
+        } catch (AccessDeniedException e) {
+            return ResponseEntity.status(HttpStatus.FORBIDDEN)
+                    .contentType(MediaType.APPLICATION_JSON)
+                    .body(McpProtocolService.jsonRpcError(null, -32001, e.getMessage()));
+        } catch (Exception e) {
+            log.error("Ошибка обработки MCP POST запроса", e);
+            return ResponseEntity.status(HttpStatus.INTERNAL_SERVER_ERROR)
+                    .contentType(MediaType.APPLICATION_JSON)
+                    .body(McpProtocolService.jsonRpcError(null, -32603, "Внутренняя ошибка MCP-сервера"));
+        }
         HttpHeaders headers = new HttpHeaders();
         String outSession = result.assignedSessionId() != null ? result.assignedSessionId() : sessionId;
         if (outSession != null && !outSession.isBlank()) {
@@ -111,16 +152,31 @@ public class McpController {
     @GetMapping
     public Object handleStreamableGet(
             @RequestHeader(value = HttpHeaders.ACCEPT, required = false) String accept,
+            @RequestHeader(value = HEADER_MCP_SESSION, required = false) String sessionId,
+            HttpServletResponse response,
             Authentication auth
     ) throws IOException {
         CallContext ctx = contextFrom(auth);
         String acc = accept != null ? accept.toLowerCase(Locale.ROOT) : "";
-        if (acc.contains("text/event-stream") && !acc.contains("application/json")) {
+        if (acc.contains("text/event-stream")) {
             SseEmitter emitter = new SseEmitter(SSE_TIMEOUT_MS);
-            synchronized (emitter) {
-                emitter.send(SseEmitter.event().comment("k6-lab mcp stream connected"));
+            McpProtocolService.McpSession session;
+            try {
+                session = protocol.openOrAttachSseSession(sessionId, ctx.username(), emitter);
+            } catch (AccessDeniedException e) {
+                return ResponseEntity.status(HttpStatus.FORBIDDEN)
+                        .contentType(MediaType.APPLICATION_JSON)
+                        .body(Map.of("ok", false, "error", e.getMessage()));
             }
-            protocol.openSseSession(ctx.username(), emitter);
+            response.setHeader(HEADER_MCP_SESSION, session.id());
+            try {
+                synchronized (emitter) {
+                    emitter.send(SseEmitter.event().comment("k6-lab mcp stream connected"));
+                }
+            } catch (IOException e) {
+                protocol.dropSession(session.id());
+                throw e;
+            }
             return emitter;
         }
 
@@ -156,8 +212,13 @@ public class McpController {
         McpProtocolService.McpSession session = protocol.openSseSession(ctx.username(), emitter);
         String ctxPath = req.getContextPath() != null ? req.getContextPath() : "";
         String messagesEndpoint = ctxPath + "/mcp/messages?sessionId=" + session.id();
-        synchronized (emitter) {
-            emitter.send(SseEmitter.event().name("endpoint").data(messagesEndpoint));
+        try {
+            synchronized (emitter) {
+                emitter.send(SseEmitter.event().name("endpoint").data(messagesEndpoint));
+            }
+        } catch (IOException e) {
+            protocol.dropSession(session.id());
+            throw e;
         }
         return emitter;
     }
@@ -167,7 +228,7 @@ public class McpController {
             @RequestParam("sessionId") String sessionId,
             @RequestBody(required = false) String rawBody,
             Authentication auth
-    ) throws IOException {
+    ) {
         CallContext ctx = contextFrom(auth);
         var optSession = protocol.getSession(sessionId);
         if (optSession.isEmpty() || optSession.get().emitter() == null) {
@@ -182,19 +243,66 @@ public class McpController {
                     .body(Map.of("ok", false, "error", "Сессия принадлежит другому пользователю"));
         }
 
+        if (rawBody == null || rawBody.isBlank()) {
+            return ResponseEntity.badRequest()
+                    .contentType(MediaType.APPLICATION_JSON)
+                    .body(McpProtocolService.jsonRpcError(null, -32700, "Пустое тело запроса"));
+        }
         JsonNode parsed;
         try {
-            parsed = mapper.readTree(rawBody != null ? rawBody : "");
+            parsed = mapper.readTree(rawBody);
         } catch (JsonProcessingException e) {
-            protocol.sendOverSse(session.emitter(),
-                    McpProtocolService.jsonRpcError(null, -32700, "Невалидный JSON: " + e.getOriginalMessage()));
-            return ResponseEntity.accepted().build();
+            return ResponseEntity.badRequest()
+                    .contentType(MediaType.APPLICATION_JSON)
+                    .body(McpProtocolService.jsonRpcError(null, -32700, "Невалидный JSON: " + e.getOriginalMessage()));
+        }
+        if (!isValidJsonRpcEnvelope(parsed)) {
+            return ResponseEntity.badRequest()
+                    .contentType(MediaType.APPLICATION_JSON)
+                    .body(McpProtocolService.jsonRpcError(null, -32600, "Некорректный конверт JSON-RPC"));
         }
 
-        McpProtocolService.DispatchResult result = protocol.dispatch(parsed, sessionId, ctx);
-        if (!result.notificationOnly() && result.responsePayload() != null) {
-            protocol.sendOverSse(session.emitter(), result.responsePayload());
+        session.touch();
+        try {
+            sseDispatchPool.execute(() -> {
+                try {
+                    McpProtocolService.DispatchResult result = protocol.dispatch(parsed, session.id(), ctx);
+                    SseEmitter emitter = session.emitter();
+                    if (!result.notificationOnly() && result.responsePayload() != null && emitter != null) {
+                        protocol.sendOverSse(emitter, result.responsePayload());
+                    }
+                } catch (IOException ioEx) {
+                    log.warn("Ошибка отправки ответа в SSE-сессию MCP {} ({}): закрываем сессию",
+                            session.id(), ioEx.toString());
+                    protocol.dropSession(session.id());
+                } catch (Exception ex) {
+                    log.error("Ошибка асинхронной обработки MCP SSE-сообщения (sessionId={})", session.id(), ex);
+                }
+            });
+        } catch (RejectedExecutionException rex) {
+            log.warn("Пул обработки MCP SSE-сообщений переполнен (sessionId={})", session.id());
+            return ResponseEntity.status(HttpStatus.SERVICE_UNAVAILABLE)
+                    .contentType(MediaType.APPLICATION_JSON)
+                    .body(McpProtocolService.jsonRpcError(null, -32000, "Сервер MCP перегружен, повторите запрос позже"));
         }
         return ResponseEntity.accepted().build();
+    }
+
+    private static boolean isValidJsonRpcEnvelope(JsonNode node) {
+        if (node == null || node.isNull()) {
+            return false;
+        }
+        if (node.isObject()) {
+            return node.hasNonNull("method") && !node.get("method").asText("").isBlank();
+        }
+        if (node.isArray() && !node.isEmpty()) {
+            for (JsonNode item : node) {
+                if (item == null || !item.isObject() || !item.hasNonNull("method") || item.get("method").asText("").isBlank()) {
+                    return false;
+                }
+            }
+            return true;
+        }
+        return false;
     }
 }

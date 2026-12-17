@@ -50,13 +50,15 @@ public class StorageHealth {
         if (!force && now - cachedAt < CACHE_MS) {
             return cached;
         }
+        List<Script> all = scripts.list();
+        java.util.Map<Long, ScriptVersion> latestByScript = scripts.latestByScriptIds(
+                all.stream().map(Script::getId).toList());
         List<String> out = new java.util.ArrayList<>();
-        for (Script s : scripts.list()) {
-            scripts.latest(s.getId()).ifPresent(v -> {
-                if (!scripts.hasFiles(v)) {
-                    out.add(s.getName());
-                }
-            });
+        for (Script s : all) {
+            ScriptVersion v = latestByScript.get(s.getId());
+            if (v != null && !scripts.hasFiles(v)) {
+                out.add(s.getName());
+            }
         }
         cached = out;
         cachedAt = now;

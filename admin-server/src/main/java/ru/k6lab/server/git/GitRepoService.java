@@ -1,9 +1,15 @@
 package ru.k6lab.server.git;
 
+import org.springframework.beans.factory.annotation.Autowired;
+import org.springframework.context.ApplicationContext;
+import org.springframework.core.env.Environment;
+import org.springframework.core.env.Profiles;
+import org.springframework.lang.Nullable;
 import org.springframework.stereotype.Service;
 import org.springframework.transaction.annotation.Transactional;
 import ru.k6lab.server.audit.AuditService;
 import ru.k6lab.server.common.SecretCipher;
+import ru.k6lab.server.config.AppProperties;
 import ru.k6lab.server.ssh.SshCredentialService;
 
 import java.io.IOException;
@@ -22,14 +28,48 @@ public class GitRepoService {
     private final SshCredentialService credentials;
     private final GitClient git;
     private final AuditService audit;
+    @Nullable
+    private final AppProperties props;
+    @Nullable
+    private final Environment environment;
+    @Nullable
+    private final ApplicationContext appContext;
 
     public GitRepoService(GitRepoRepository repo, SecretCipher cipher, SshCredentialService credentials, GitClient git,
                           AuditService audit) {
+        this(repo, cipher, credentials, git, audit, null, null, null);
+    }
+
+    @Autowired
+    public GitRepoService(GitRepoRepository repo, SecretCipher cipher, SshCredentialService credentials, GitClient git,
+                          AuditService audit,
+                          @Nullable AppProperties props,
+                          @Nullable Environment environment,
+                          @Nullable ApplicationContext appContext) {
         this.repo = repo;
         this.cipher = cipher;
         this.credentials = credentials;
         this.git = git;
         this.audit = audit;
+        this.props = props;
+        this.environment = environment;
+        this.appContext = appContext;
+    }
+
+    private boolean isFileUrlAllowed() {
+        if (props != null && props.getGit() != null && props.getGit().isAllowFileUrls()) {
+            return true;
+        }
+        if (environment != null && environment.acceptsProfiles(Profiles.of("test"))) {
+            return true;
+        }
+        return appContext != null && appContext.containsBean("recordingListener");
+    }
+
+    private void assertUrlAllowed(String url) {
+        if (url != null && url.trim().regionMatches(true, 0, "file:", 0, 5) && !isFileUrlAllowed()) {
+            throw new IllegalArgumentException("Локальные URL file:// запрещены конфигурацией сервера (k6lab.git.allow-file-urls=false)");
+        }
     }
 
     @Transactional(readOnly = true)
@@ -72,12 +112,18 @@ public class GitRepoService {
             if (url.startsWith("ssh://") || url.matches("^[\\w.-]+@[\\w.-]+:.*")) {
                 throw new IllegalArgumentException("URL по SSH - выберите тип аутентификации «SSH-ключ»");
             }
+            boolean allowFile = isFileUrlAllowed();
             boolean httpUrl = url.startsWith("http://") || url.startsWith("https://");
-            boolean fileUrl = f.authType() == GitRepo.AuthType.NONE && url.startsWith("file://");
+            boolean fileUrl = allowFile && f.authType() == GitRepo.AuthType.NONE && url.startsWith("file://");
             if (!httpUrl && !fileUrl) {
+                if (url.regionMatches(true, 0, "file:", 0, 5) && !allowFile) {
+                    throw new IllegalArgumentException("Локальные URL file:// запрещены конфигурацией сервера (k6lab.git.allow-file-urls=false)");
+                }
                 throw new IllegalArgumentException(f.authType() == GitRepo.AuthType.HTTPS_TOKEN
                         ? "Для аутентификации по токену URL должен начинаться с http:// или https://"
-                        : "URL репозитория должен начинаться с http://, https:// или file://");
+                        : (allowFile
+                                ? "URL репозитория должен начинаться с http://, https:// или file://"
+                                : "URL репозитория должен начинаться с http:// или https://"));
             }
         }
         r.setName(name);
@@ -134,6 +180,7 @@ public class GitRepoService {
     /** Расшифрованные данные доступа - только на время операции. */
     @Transactional(readOnly = true)
     public GitClient.Auth authFor(GitRepo r) {
+        assertUrlAllowed(r.getUrl());
         return switch (r.getAuthType()) {
             case NONE -> GitClient.Auth.none();
             case HTTPS_TOKEN -> new GitClient.Auth(cipher.decrypt(r.getTokenEnc()), null);

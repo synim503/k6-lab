@@ -356,6 +356,7 @@ public class TlsCertificateService {
                 writePemAtomically(srvKeyPath, toPemPrivateKey(srvKey), true);
                 writePkcs12ChainAtomically(ksPath, pwd, srvKey, fullServerChain);
                 log.info("Выпущен серверный TLS-сертификат в режиме {} (DNS SAN: {}, IP SAN: {})", mode, sans.dnsNames(), sans.ipAddresses());
+                reloadTomcatSsl();
             } else {
                 fullServerChain.add(srvCert);
                 fullServerChain.addAll(caChain);
@@ -1503,6 +1504,9 @@ public class TlsCertificateService {
     }
 
     private static boolean isValidIpLiteral(String token) {
+        if (token == null || token.isEmpty()) {
+            return false;
+        }
         if (IPV4_LITERAL.matcher(token).matches()) {
             String[] octets = token.split("\\.");
             for (String o : octets) {
@@ -1511,7 +1515,25 @@ public class TlsCertificateService {
             }
             return true;
         }
-        return token.contains(":");
+        // IPv6 literal обязан содержать минимум два двоеточия (чтобы исключить host:port и ipv4:port)
+        int firstColon = token.indexOf(':');
+        if (firstColon < 0 || firstColon == token.lastIndexOf(':')) {
+            return false;
+        }
+        for (int i = 0; i < token.length(); i++) {
+            char c = token.charAt(i);
+            boolean hex = (c >= '0' && c <= '9') || (c >= 'a' && c <= 'f') || (c >= 'A' && c <= 'F');
+            if (!hex && c != ':' && c != '.') {
+                return false;
+            }
+        }
+        try {
+            // Форма "[ipv6]" разбирается JDK строго как числовой IPv6-литерал без обращения к DNS
+            InetAddress.getByName("[" + token + "]");
+            return true;
+        } catch (Exception e) {
+            return false;
+        }
     }
 
     private static String stripScopeId(String addr) {

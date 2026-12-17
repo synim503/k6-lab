@@ -260,6 +260,7 @@ public class GitBackupService {
             Map<String, byte[]> files = new TreeMap<>();
             String replaceScope;
             String defaultCommitMsg;
+            String pendingBindEntrypoint = null;
 
             if (codeOnly) {
                 ScriptVersion lv = scripts.latest(script.getId())
@@ -274,12 +275,12 @@ public class GitBackupService {
                 for (var entry : rawFiles.entrySet()) {
                     files.put(joinPath(basePrefix, entry.getKey()), entry.getValue());
                 }
-                replaceScope = basePrefix.isBlank() ? null : basePrefix;
+                // "" заменяет всё дерево корня репозитория (отслеживая удалённые файлы при CODE_ONLY без subdir)
+                replaceScope = basePrefix;
                 defaultCommitMsg = "feat(script): " + script.getName() + " v" + lv.getNumber();
 
                 if (bindScript == null || bindScript) {
-                    String relEntrypoint = joinPath(normSubdir, lv.getEntrypoint());
-                    scripts.bindGit(script.getId(), repo.getId(), branch, relEntrypoint);
+                    pendingBindEntrypoint = joinPath(normSubdir, lv.getEntrypoint());
                 }
             } else {
                 String slug = computeUniqueSlug(script, scripts.list());
@@ -300,6 +301,9 @@ public class GitBackupService {
                     repo.getId(), repo.getUrl(), gitRepos.authFor(repo),
                     branch, replaceScope, files, Set.of(), actor, commitMsg
             );
+            if (pendingBindEntrypoint != null) {
+                scripts.bindGit(script.getId(), repo.getId(), branch, pendingBindEntrypoint);
+            }
             String nowIso = Instant.now().toString();
             String msg = pr.changed()
                     ? "Скрипт «" + script.getName() + "» отправлен в " + repo.getName() + ":" + branch + " (" + pr.commit().substring(0, 8) + ")"

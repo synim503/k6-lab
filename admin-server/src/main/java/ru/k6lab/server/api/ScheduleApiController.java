@@ -1,6 +1,7 @@
 package ru.k6lab.server.api;
 
 import org.springframework.security.access.prepost.PreAuthorize;
+import org.springframework.security.core.Authentication;
 import org.springframework.web.bind.annotation.GetMapping;
 import org.springframework.web.bind.annotation.PathVariable;
 import org.springframework.web.bind.annotation.PostMapping;
@@ -110,8 +111,18 @@ public class ScheduleApiController {
                            Long promSourceId) {
     }
 
+    public record TestPromqlReq(String promql, String cmp, Object threshold, String unit,
+                                Long sourceId, Long promSourceId) {
+    }
+
+    public record TestSshReq(String sshHost, Integer sshPort, Long sshCredentialId,
+                             Boolean useSudo, String script, Integer timeoutSec) {
+    }
+
     @GetMapping
-    public Map<String, Object> index() {
+    public Map<String, Object> index(Authentication auth) {
+        boolean isAdmin = auth != null && auth.getAuthorities().stream()
+                .anyMatch(a -> "ROLE_ADMIN".equals(a.getAuthority()));
         List<Generator> allGens = generators.findAll().stream().sorted(Comparator.comparing(Generator::getName)).toList();
         Map<Long, String> genNames = new HashMap<>();
         allGens.forEach(g -> genNames.put(g.getId(), g.getName()));
@@ -132,6 +143,8 @@ public class ScheduleApiController {
             m.put("generatorCount", it.generatorCount());
             m.put("env", it.env());
             m.put("intensity", it.intensity());
+            m.put("liveControl", it.liveControl());
+            m.put("k6Flags", it.k6Flags());
             m.put("status", it.status().name());
             m.put("pending", it.pending());
             m.put("runId", it.runId());
@@ -142,14 +155,18 @@ public class ScheduleApiController {
             return m;
         }).toList();
 
+        List<Script> allScripts = scripts.list();
+        Map<Long, ScriptVersion> latestByScript = scripts.latestByScriptIds(
+                allScripts.stream().map(Script::getId).toList());
+
         Map<String, Object> out = new LinkedHashMap<>();
         out.put("paused", schedule.paused());
         out.put("pauseReason", schedule.pauseReason());
         out.put("activeRuns", runService.activeRuns().stream().map(DashboardApiController::toRunSummaryDto).toList());
         out.put("items", items);
         out.put("timeline", timeline.overview());
-        out.put("guards", guards.list().stream().map(ScheduleApiController::toGuardDto).toList());
-        out.put("scripts", scripts.list().stream().map(this::toScriptScheduleDto).toList());
+        out.put("guards", guards.list().stream().map(g -> toGuardDto(g, isAdmin)).toList());
+        out.put("scripts", allScripts.stream().map(s -> toScriptScheduleDto(s, latestByScript.get(s.getId()))).toList());
         out.put("generators", allGens.stream().map(g -> Map.of(
                 "id", g.getId(),
                 "name", g.getName(),
@@ -159,7 +176,7 @@ public class ScheduleApiController {
                 "busy", g.isBusy(),
                 "availableForRuns", g.isAvailableForRuns()
         )).toList());
-        out.put("sshCredentials", sshCreds.list().stream().map(c -> Map.of(
+        out.put("sshCredentials", !isAdmin ? List.of() : sshCreds.list().stream().map(c -> Map.of(
                 "id", c.getId(),
                 "name", c.getName(),
                 "username", c.getUsername()
@@ -372,9 +389,9 @@ public class ScheduleApiController {
         return out;
     }
 
-    private Map<String, Object> toScriptScheduleDto(Script s) {
+    private Map<String, Object> toScriptScheduleDto(Script s, ScriptVersion latest) {
         long sid = s.getId();
-        long versionId = scripts.latest(sid).map(ScriptVersion::getId).orElse(0L);
+        long versionId = latest != null ? latest.getId() : 0L;
         long scriptUpdMs = s.getUpdatedAt() != null ? s.getUpdatedAt().toEpochMilli() : 0L;
         int defaultGens = Math.max(1, s.getGeneratorCount());
         CachedBaseMeta baseMeta = baseMetaCache.compute(sid, (k, prev) -> {
@@ -397,10 +414,10 @@ public class ScheduleApiController {
                 if (prev != null && prev.profileUpdatedMs() == updMs && prev.versionId() == versionId) {
                     return prev;
                 }
-                Integer pgc = load.profileGeneratorCount(sid, p.id());
+                Integer pgc = LoadService.profileGeneratorCount(p);
                 int gens = pgc != null && pgc >= 1 ? pgc : defaultGens;
                 try {
-                    var built = load.fromProfile(sid, p.id());
+                    var built = load.fromProfile(sid, p);
                     RunPlan pp = planner.plan(sid, gens, built);
                     return new CachedProfileMeta(
                             updMs,
@@ -495,7 +512,124 @@ public class ScheduleApiController {
         return Map.of("ok", !out.failed(), "message", out.message() != null ? out.message() : "SSH-скрипт выполнен");
     }
 
-    private static Map<String, Object> toGuardDto(ScheduleGuardStore.Guard g) {
+    @PostMapping("/guards/test-promql")
+    @PreAuthorize("hasRole('ADMIN')")
+    public Map<String, Object> testGuardPromql(@RequestBody(required = false) TestPromqlReq body,
+                                               @RequestParam(required = false) String promql,
+                                               @RequestParam(required = false) String cmp,
+                                               @RequestParam(required = false) String threshold,
+                                               @RequestParam(required = false) String unit,
+                                               @RequestParam(required = false) Long sourceId) {
+        String effPromql = body != null && body.promql() != null ? body.promql() : (promql != null ? promql : "");
+        String effCmp = body != null && body.cmp() != null ? body.cmp() : (cmp != null ? cmp : "GT");
+        String effThrStr = body != null && body.threshold() != null ? String.valueOf(body.threshold())
+                : (threshold != null ? threshold : "0");
+        String effUnit = body != null && body.unit() != null ? body.unit() : unit;
+        Long effSource = body != null && (body.sourceId() != null || body.promSourceId() != null)
+                ? (body.sourceId() != null ? body.sourceId() : body.promSourceId())
+                : sourceId;
+
+        Map<String, Object> out = new LinkedHashMap<>();
+        double thr;
+        try {
+            thr = Double.parseDouble(effThrStr.trim().replace(',', '.'));
+        } catch (NumberFormatException e) {
+            out.put("ok", false);
+            out.put("error", "Порог срабатывания должен быть числом");
+            return out;
+        }
+        ScheduleGuardStore.Cmp c;
+        try {
+            c = ScheduleGuardStore.Cmp.parse(effCmp);
+        } catch (IllegalArgumentException e) {
+            out.put("ok", false);
+            out.put("error", e.getMessage());
+            return out;
+        }
+        var res = guards.testPromql(effPromql, c, thr, effUnit, effSource);
+        out.put("ok", res.ok());
+        out.put("triggered", res.triggered());
+        out.put("worstValue", res.worstValue());
+        out.put("formattedValue", res.formattedValue());
+        out.put("worstSeries", res.worstSeries());
+        out.put("thresholdText", res.thresholdText());
+        out.put("message", res.message());
+        out.put("error", res.error());
+        List<Map<String, Object>> rows = new java.util.ArrayList<>();
+        for (var sp : res.samples()) {
+            Map<String, Object> r = new LinkedHashMap<>();
+            r.put("series", sp.series());
+            r.put("value", sp.value());
+            r.put("formattedValue", sp.formattedValue());
+            r.put("triggered", sp.triggered());
+            rows.add(r);
+        }
+        out.put("samples", rows);
+        return out;
+    }
+
+    @PostMapping("/guards/test-ssh")
+    @PreAuthorize("hasRole('ADMIN')")
+    public Map<String, Object> testGuardSsh(@RequestBody(required = false) TestSshReq body,
+                                            @RequestParam(required = false) String sshHost,
+                                            @RequestParam(required = false) Integer sshPort,
+                                            @RequestParam(required = false) Long sshCredentialId,
+                                            @RequestParam(required = false) Boolean useSudo,
+                                            @RequestParam(required = false) String script,
+                                            @RequestParam(required = false) Integer timeoutSec,
+                                            Principal user) {
+        String effHost = body != null && body.sshHost() != null ? body.sshHost() : (sshHost != null ? sshHost : "");
+        int effPort = body != null && body.sshPort() != null ? body.sshPort() : (sshPort != null ? sshPort : 22);
+        Long effCred = body != null && body.sshCredentialId() != null ? body.sshCredentialId() : sshCredentialId;
+        boolean effSudo = body != null && body.useSudo() != null ? body.useSudo() : Boolean.TRUE.equals(useSudo);
+        String effScript = body != null && body.script() != null ? body.script() : (script != null ? script : "");
+        int effTimeout = body != null && body.timeoutSec() != null ? body.timeoutSec() : (timeoutSec != null ? timeoutSec : 120);
+
+        String by = user != null ? user.getName() : "admin";
+        var res = guards.testSsh(effHost, effPort, effCred, effSudo, effScript, effTimeout, by);
+        Map<String, Object> out = new LinkedHashMap<>();
+        out.put("ok", res.ok());
+        out.put("exitCode", res.exitCode());
+        out.put("durationMs", res.durationMs());
+        out.put("stdout", res.stdout());
+        out.put("stderr", res.stderr());
+        out.put("message", res.message());
+        out.put("error", res.error());
+        List<Map<String, Object>> hostRows = new java.util.ArrayList<>();
+        List<Map<String, Object>> unconfirmedKeys = new java.util.ArrayList<>();
+        for (var hr : res.hosts()) {
+            Map<String, Object> hm = new LinkedHashMap<>();
+            hm.put("host", hr.host());
+            hm.put("port", hr.port());
+            hm.put("label", hr.label());
+            hm.put("ok", hr.ok());
+            hm.put("exitCode", hr.exitCode());
+            hm.put("durationMs", hr.durationMs());
+            hm.put("stdout", hr.stdout());
+            hm.put("stderr", hr.stderr());
+            hm.put("error", hr.error());
+            if (hr.unconfirmedHostKey() != null) {
+                var hk = hr.unconfirmedHostKey();
+                Map<String, Object> hkm = new LinkedHashMap<>();
+                hkm.put("host", hk.host());
+                hkm.put("port", hk.port());
+                hkm.put("keyType", hk.keyType());
+                hkm.put("fingerprint", hk.fingerprint());
+                hkm.put("publicKey", hk.publicKey());
+                hm.put("hostKey", hkm);
+                unconfirmedKeys.add(hkm);
+            }
+            hostRows.add(hm);
+        }
+        out.put("hosts", hostRows);
+        out.put("hostKeys", unconfirmedKeys);
+        if (!unconfirmedKeys.isEmpty()) {
+            out.put("hostKey", unconfirmedKeys.get(0));
+        }
+        return out;
+    }
+
+    private static Map<String, Object> toGuardDto(ScheduleGuardStore.Guard g, boolean includeSecretsAndScripts) {
         Map<String, Object> m = new LinkedHashMap<>();
         m.put("id", g.id());
         m.put("name", g.name());
@@ -508,12 +642,12 @@ public class ScheduleApiController {
         m.put("unit", g.unit());
         m.put("runWhen", g.runWhen().name());
         m.put("runWhenTitle", g.runWhen().title());
-        m.put("sshHost", g.sshHost());
+        m.put("sshHost", includeSecretsAndScripts ? g.sshHost() : null);
         m.put("sshPort", g.sshPort());
         m.put("hostSummary", g.hostSummary());
-        m.put("sshCredentialId", g.sshCredentialId());
+        m.put("sshCredentialId", includeSecretsAndScripts ? g.sshCredentialId() : null);
         m.put("useSudo", g.useSudo());
-        m.put("script", g.script());
+        m.put("script", includeSecretsAndScripts ? g.script() : null);
         m.put("timeoutSec", g.timeoutSec());
         m.put("cooldownSec", g.cooldownSec());
         m.put("blockOnFail", g.blockOnFail());
@@ -522,7 +656,7 @@ public class ScheduleApiController {
         m.put("lastSeries", g.lastSeries());
         m.put("lastStatus", g.lastStatus() != null ? g.lastStatus().name() : null);
         m.put("lastStatusTitle", g.lastStatus() != null ? g.lastStatus().title() : null);
-        m.put("lastOutput", g.lastOutput());
+        m.put("lastOutput", includeSecretsAndScripts ? g.lastOutput() : null);
         return m;
     }
 }

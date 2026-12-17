@@ -120,9 +120,15 @@ public final class LiveControlPlan {
 
     /** Конфиг k6: один сценарий externally-controlled, выполняющий диспетчер операций. */
     public ObjectNode config(double startPct) {
+        return config(startPct, ConfigInput.SYSTEM_TAGS, Map.of());
+    }
+
+    /** Конфиг k6 с учётом настроек systemTags (например без name при urlNameTag=false) и глобальных переменных окружения env. */
+    public ObjectNode config(double startPct, List<String> systemTags, Map<String, String> globalEnv) {
         ObjectNode root = MAPPER.createObjectNode();
         ArrayNode sysTags = root.putArray("systemTags");
-        ConfigInput.SYSTEM_TAGS.forEach(sysTags::add);
+        List<String> effTags = systemTags != null ? systemTags : ConfigInput.SYSTEM_TAGS;
+        effTags.forEach(sysTags::add);
         ArrayNode stats = root.putArray("summaryTrendStats");
         ConfigInput.TREND_STATS.forEach(stats::add);
         ObjectNode sc = root.putObject("scenarios").putObject(SCENARIO);
@@ -132,6 +138,13 @@ public final class LiveControlPlan {
         sc.put("duration", durationSec + "s");
         sc.put("exec", EXEC_FN);
         ObjectNode env = sc.putObject("env");
+        if (globalEnv != null && !globalEnv.isEmpty()) {
+            new java.util.TreeMap<>(globalEnv).forEach((k, v) -> {
+                if (k != null && v != null) {
+                    env.put(k, v);
+                }
+            });
+        }
         env.put("K6LAB_LIVE_PLAN", planJson());
         env.put("K6LAB_LIVE_PACING_MS", String.valueOf(pacingMs));
         // pacing делает диспетчер: собственный pacing op() из admin.js отключается

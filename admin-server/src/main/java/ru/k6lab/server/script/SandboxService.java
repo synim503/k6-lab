@@ -53,6 +53,13 @@ public class SandboxService {
     private static final int MAX_SESSION_CHARS = 8 * 1024 * 1024;
     private static final int MAX_ACTIVE = 3;
     private static final long KEEP_MS = 30 * 60_000L;
+    static final Set<String> SANDBOX_BLOCKING_KEYS;
+
+    static {
+        var keys = new java.util.LinkedHashSet<>(ScriptOptionsStripper.SANDBOX_BLOCKING_KEYS);
+        keys.add("thresholds");
+        SANDBOX_BLOCKING_KEYS = java.util.Collections.unmodifiableSet(keys);
+    }
 
     /** Файл из браузера: текст либо base64 (бинарные данные, сертификаты и т.п.). */
     public record FileIn(String path, String text, String base64) {
@@ -214,7 +221,7 @@ public class SandboxService {
             String effectiveExec = req.exec() == null || req.exec().isBlank() ? "default" : req.exec().trim();
             if (isScriptPath(entry)) {
                 String entrySource = new String(files.get(entry), StandardCharsets.UTF_8);
-                var stripped = ScriptOptionsStripper.strip(entrySource, ScriptOptionsStripper.SANDBOX_BLOCKING_KEYS);
+                var stripped = ScriptOptionsStripper.strip(entrySource, SANDBOX_BLOCKING_KEYS);
                 if (stripped.changed()) {
                     entrySource = stripped.source();
                     files.put(entry, entrySource.getBytes(StandardCharsets.UTF_8));
@@ -379,9 +386,44 @@ public class SandboxService {
                 killTree(s.process, true);
             }
         }, limitSec + 15L, TimeUnit.SECONDS);
-        try (BufferedReader r = new BufferedReader(new InputStreamReader(s.process.getInputStream(), StandardCharsets.UTF_8))) {
-            String line;
-            while ((line = r.readLine()) != null) {
+        try (InputStreamReader r = new InputStreamReader(s.process.getInputStream(), StandardCharsets.UTF_8)) {
+            char[] buf = new char[8192];
+            StringBuilder lineBuf = new StringBuilder(256);
+            boolean overflowed = false;
+            boolean lastWasCr = false;
+            int n;
+            while ((n = r.read(buf)) != -1) {
+                for (int i = 0; i < n; i++) {
+                    char c = buf[i];
+                    if (lastWasCr) {
+                        lastWasCr = false;
+                        if (c == '\n') {
+                            continue;
+                        }
+                    }
+                    if (c == '\r' || c == '\n') {
+                        if (c == '\r') {
+                            lastWasCr = true;
+                        }
+                        String line = overflowed ? lineBuf + "…" : lineBuf.toString();
+                        add(s, level(line), line);
+                        if (lineBuf.capacity() > 65_536) {
+                            lineBuf = new StringBuilder(256);
+                        } else {
+                            lineBuf.setLength(0);
+                        }
+                        overflowed = false;
+                    } else if (!overflowed) {
+                        if (lineBuf.length() < MAX_LINE_CHARS) {
+                            lineBuf.append(c);
+                        } else {
+                            overflowed = true;
+                        }
+                    }
+                }
+            }
+            if (lineBuf.length() > 0 || overflowed) {
+                String line = overflowed ? lineBuf + "…" : lineBuf.toString();
                 add(s, level(line), line);
             }
             s.exitCode = s.process.waitFor();
@@ -404,6 +446,7 @@ public class SandboxService {
                 } catch (IllegalThreadStateException ignored) {
                 }
             }
+            deleteQuietly(s.dir);
             s.finished = System.currentTimeMillis();
             s.done = true;
             activeSlots.release();
@@ -563,6 +606,9 @@ public class SandboxService {
     }
 
     private static void deleteQuietly(Path dir) {
+        if (dir == null || !Files.exists(dir)) {
+            return;
+        }
         try (var walk = Files.walk(dir)) {
             walk.sorted(Comparator.reverseOrder()).forEach(p -> p.toFile().delete());
         } catch (IOException e) {

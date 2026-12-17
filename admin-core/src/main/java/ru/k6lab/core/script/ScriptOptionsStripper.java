@@ -175,19 +175,29 @@ public final class ScriptOptionsStripper {
                 i++;
                 while (i < n && s.charAt(i) != c) {
                     if (s.charAt(i) == '\\' && i + 1 < n) {
+                        char next = s.charAt(i + 1);
+                        if (next == '\r' && i + 2 < n && s.charAt(i + 2) == '\n') {
+                            out.append(maskLiterals ? " \r\n" : "\\\r\n");
+                            i += 3;
+                            continue;
+                        }
                         if (maskLiterals) {
-                            out.append("  ");
+                            out.append(next == '\n' ? " \n" : "  ");
                         } else {
-                            out.append(s.charAt(i)).append(s.charAt(i + 1));
+                            out.append('\\').append(next);
                         }
                         i += 2;
                         continue;
                     }
                     char ch = s.charAt(i);
-                    out.append(maskLiterals ? (ch == '\n' ? '\n' : ' ') : ch);
+                    if (ch == '\n' || ch == '\r') {
+                        // незакрытый строковый литерал ' или " в JS обрывается на неэкранированном переводе строки
+                        break;
+                    }
+                    out.append(maskLiterals ? ' ' : ch);
                     i++;
                 }
-                if (i < n) {
+                if (i < n && s.charAt(i) == c) {
                     out.append(c);
                     i++;
                 }
@@ -290,6 +300,10 @@ public final class ScriptOptionsStripper {
             return true;
         }
         char prev = out.charAt(lastSigIdx);
+        // после постфиксных ++ и -- символ '/' — всегда деление, а не RegExp-литерал
+        if ((prev == '+' || prev == '-') && lastSigIdx > 0 && out.charAt(lastSigIdx - 1) == prev) {
+            return false;
+        }
         if ("([{:;,=!?&|+-*%^~<>".indexOf(prev) >= 0) {
             return true;
         }

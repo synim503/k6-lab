@@ -47,6 +47,13 @@ class LiveControlPlanTest {
         assertThat(sc.path("exec").asText()).isEqualTo(LiveControlPlan.EXEC_FN);
         assertThat(sc.path("env").path("PACING_MS").asText()).isEqualTo("0");
         assertThat(sc.path("env").path("K6LAB_LIVE_PLAN").asText()).contains("\"name\":\"search\"").contains("\"w\":300.0");
+
+        List<String> noNameTags = ConfigInput.SYSTEM_TAGS.stream().filter(t -> !"name".equals(t)).toList();
+        JsonNode customCfg = p.config(80, noNameTags, java.util.Map.of("BASE_URL", "http://sut:8080", "PACING_MS", "999"));
+        assertThat(customCfg.path("systemTags").toString()).doesNotContain("\"name\"").contains("\"scenario\"");
+        JsonNode customEnv = customCfg.path("scenarios").path(LiveControlPlan.SCENARIO).path("env");
+        assertThat(customEnv.path("BASE_URL").asText()).isEqualTo("http://sut:8080");
+        assertThat(customEnv.path("PACING_MS").asText()).isEqualTo("0");
     }
 
     @Test

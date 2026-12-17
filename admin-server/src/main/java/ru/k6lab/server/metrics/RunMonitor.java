@@ -21,14 +21,22 @@ import ru.k6lab.server.run.RunStep;
 import ru.k6lab.server.load.LoadCriteria;
 import ru.k6lab.server.settings.SettingsService;
 
+import jakarta.annotation.PreDestroy;
 import java.io.IOException;
 import java.time.Instant;
 import java.util.ArrayList;
+import java.util.Collections;
 import java.util.HashMap;
+import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
 import java.util.Optional;
+import java.util.Set;
 import java.util.concurrent.ConcurrentHashMap;
+import java.util.concurrent.ExecutorService;
+import java.util.concurrent.Executors;
+import java.util.concurrent.RejectedExecutionException;
+import java.util.concurrent.atomic.AtomicInteger;
 
 /**
  * Live-метрики активных run из Prometheus (раз в 5 с, один опрос на run независимо от числа зрителей) и серверные
@@ -48,6 +56,12 @@ public class RunMonitor {
     /** Задержка метрик, если измерить её не удалось (данных ещё нет): интервал отправки k6 + приём Prometheus. */
     static final long DEFAULT_LAG_SEC = 15;
     static final long MAX_LAG_SEC = 120;
+    private static final int MONITOR_THREADS = 4;
+    private static final int MAX_LATEST_WHOLE_RUNS = 32;
+    private static final AtomicInteger MONITOR_THREAD_SEQ = new AtomicInteger(1);
+
+    record WholeSnapshot(long wholeSec, List<LiveRow> rows) {
+    }
 
     static final class State {
         StopCriteriaEvaluator evaluator;
@@ -67,6 +81,11 @@ public class RunMonitor {
 
     static boolean intervalElapsed(Instant last, Instant now, long intervalSec) {
         return last == null || now.isBefore(last) || java.time.Duration.between(last, now).getSeconds() >= intervalSec;
+    }
+
+    /** Интервал пересчёта сводных метрик «Весь тест»: от 15 с на коротких прогонах до 180 с на многочасовых. */
+    static long wholeRecalcIntervalSec(long wholeSec) {
+        return Math.max(STOP_CHECK_INTERVAL_SEC, Math.min(180L, wholeSec / 24L));
     }
 
     /** Строка live-таблицы по операции. */
@@ -91,6 +110,20 @@ public class RunMonitor {
     private final ru.k6lab.server.result.StepResultService stepResults;
     private final ru.k6lab.server.result.ChartVariableStore chartVariables;
     private final Map<Long, State> states = new ConcurrentHashMap<>();
+    private final Set<Long> inFlightRuns = ConcurrentHashMap.newKeySet();
+    private final ExecutorService monitorPool = Executors.newFixedThreadPool(MONITOR_THREADS, r -> {
+        Thread t = new Thread(r, "run-monitor-" + MONITOR_THREAD_SEQ.getAndIncrement());
+        t.setDaemon(true);
+        return t;
+    });
+    private final Map<Long, WholeSnapshot> latestWhole = Collections.synchronizedMap(
+            new LinkedHashMap<>(MAX_LATEST_WHOLE_RUNS, 0.75f, true) {
+                @Override
+                protected boolean removeEldestEntry(Map.Entry<Long, WholeSnapshot> eldest) {
+                    return size() > MAX_LATEST_WHOLE_RUNS;
+                }
+            }
+    );
 
     public RunMonitor(RunService runService, RunOrchestrator orchestrator, PrometheusClient prom, SettingsService settings,
                       MetricNamesService names, RunEventBroadcaster broadcaster, RunLogService logs,
@@ -107,6 +140,11 @@ public class RunMonitor {
         this.chartVariables = chartVariables;
     }
 
+    @PreDestroy
+    void shutdown() {
+        monitorPool.shutdownNow();
+    }
+
     @Scheduled(fixedDelay = 5000, initialDelay = 20_000)
     public void tick() {
         SettingsService.Prometheus p = settings.prometheus();
@@ -118,18 +156,30 @@ public class RunMonitor {
             if ((run.getStatus() != RunStatus.RUNNING && run.getStatus() != RunStatus.STOPPING) || run.getPlannedStartAt() == null) {
                 continue;
             }
-            MDC.put("run_id", String.valueOf(run.getId()));
+            Long runId = run.getId();
+            if (runId == null || !inFlightRuns.add(runId)) {
+                continue;
+            }
             try {
-                monitor(run, p);
-            } catch (IOException e) {
-                log.debug("Live-метрики run {}: {}", run.getId(), e.toString());
-            } catch (RuntimeException e) {
-                log.warn("Ошибка live-мониторинга run {}", run.getId(), e);
-            } finally {
-                MDC.remove("run_id");
+                monitorPool.execute(() -> {
+                    MDC.put("run_id", String.valueOf(runId));
+                    try {
+                        monitor(run, p);
+                    } catch (IOException e) {
+                        log.debug("Live-метрики run {}: {}", runId, e.toString());
+                    } catch (RuntimeException e) {
+                        log.warn("Ошибка live-мониторинга run {}", runId, e);
+                    } finally {
+                        MDC.remove("run_id");
+                        inFlightRuns.remove(runId);
+                    }
+                });
+            } catch (RejectedExecutionException e) {
+                inFlightRuns.remove(runId);
+                log.debug("Пул мониторинга остановлен/перегружен для run {}: {}", runId, e.toString());
             }
         }
-        states.keySet().removeIf(id -> !orchestrator.isActive(id));
+        states.keySet().removeIf(id -> !inFlightRuns.contains(id) && !orchestrator.isActive(id));
     }
 
     private void monitor(Run run, SettingsService.Prometheus p) throws IOException {
@@ -173,14 +223,19 @@ public class RunMonitor {
         long elapsed = Math.max(0, now.getEpochSecond() - run.getPlannedStartAt().getEpochSecond());
         boolean hold = current != null && !now.isBefore(current.getHoldStartAt());
         long intoHold = hold ? now.getEpochSecond() - current.getHoldStartAt().getEpochSecond() : 0;
-        // в окне rate/increase должно быть минимум два-три сэмпла: при редкой отправке метрик окно не может быть короче
-        long minWindow = minWindowSec();
-        long window = Math.max(minWindow, Math.min(Math.max(60, minWindow), hold ? Math.max(minWindow, intoHold) : Math.max(minWindow, elapsed)));
 
         State st = states.computeIfAbsent(run.getId(), k -> new State());
         if (st.evaluator == null) {
             st.evaluator = new StopCriteriaEvaluator(LoadCriteria.stop(snap.stopCriteria()));
         }
+        // в окне rate/increase должно быть минимум два-три сэмпла; синхронизируем окно с stopCriteria.windowSec,
+        // чтобы evaluateStop переиспользовал уже посчитанные rows без третьего вызова liveRows
+        long minWindow = minWindowSec();
+        long targetWindow = Math.max(minWindow, st.evaluator.config().windowSec());
+        long window = (hold && intoHold - SETTLE_SEC >= minWindow)
+                ? Math.max(minWindow, Math.min(targetWindow, intoHold - SETTLE_SEC))
+                : Math.max(minWindow, Math.min(targetWindow, hold ? Math.max(minWindow, intoHold) : Math.max(minWindow, elapsed)));
+
         int stepNo = current == null ? 0 : current.getStepNo();
         if (stepNo != st.lastStep) {
             boolean resetNeeded = st.lastStep <= 0 || stepNo <= 0;
@@ -197,16 +252,17 @@ public class RunMonitor {
         boolean settled = hold && intoHold - SETTLE_SEC >= window;
         List<LiveRow> rows = liveRows(snap, current, settled ? current.getLevelPct() : null, run.getId(), window, now, p,
                 run.getK6Config(), run.getPlannedStartAt(), false);
-        // те же показатели за весь тест (без прогрева): раз в 15 с, окно - от конца прогрева первой ступени (или от старта) до последних данных
+        // те же показатели за весь тест (без прогрева): интервал масштабируется с длительностью прогона clamp(whole / 24, 15, 180) с
         Instant wholeFrom = !steps.isEmpty() && !now.isBefore(steps.get(0).getHoldStartAt())
                 ? steps.get(0).getHoldStartAt() : run.getPlannedStartAt();
         long whole = Math.max(0, now.getEpochSecond() - wholeFrom.getEpochSecond());
-        if (whole >= minWindow && (st.wholeRows == null || intervalElapsed(st.lastWholeAt, wall, STOP_CHECK_INTERVAL_SEC))) {
+        if (whole >= minWindow && (st.wholeRows == null || intervalElapsed(st.lastWholeAt, wall, wholeRecalcIntervalSec(whole)))) {
             try {
                 st.wholeRows = liveRows(snap, current, hold ? current.getLevelPct() : null, run.getId(), whole, now, p,
                         run.getK6Config(), run.getPlannedStartAt(), true);
                 st.wholeSec = whole;
                 st.lastWholeAt = wall;
+                latestWhole.put(run.getId(), new WholeSnapshot(whole, List.copyOf(st.wholeRows)));
             } catch (IOException | RuntimeException e) {
                 log.debug("Run {}: показатели за весь тест: {}", run.getId(), e.toString());
             }
@@ -225,12 +281,13 @@ public class RunMonitor {
         json.put("elapsedSec", elapsed);
         json.put("windowSec", window);
         putRows(json.putArray("rows"), rows);
-        if (st.wholeRows != null) {
-            json.put("wholeSec", st.wholeSec);
-            putRows(json.putArray("rowsAll"), st.wholeRows);
-        }
+        // rowsAll храним отдельно в latestWhole и подклеиваем только к последней точке при выдаче истории,
+        // чтобы не дублировать тяжёлый массив во всех 3000 исторических точках в памяти
         long stopWindow = Math.max(15L, st.evaluator.config().windowSec());
-        long customWindow = Math.max(15L, Math.min(stopWindow, hold ? Math.max(15L, intoHold) : Math.max(15L, elapsed)));
+        long customAvail = hold
+                ? (intoHold >= SETTLE_SEC ? Math.max(15L, intoHold - SETTLE_SEC) : Math.max(15L, intoHold))
+                : Math.max(15L, elapsed);
+        long customWindow = Math.max(15L, Math.min(stopWindow, customAvail));
         List<ru.k6lab.core.analysis.StepAnalysis.CustomCheckResult> customEval =
                 evaluateAndPutCustomChecks(json, run, snap, now.minusSeconds(customWindow), now, customWindow, warm, p);
         evaluateStop(run, snap, st, steps, current, hold, intoHold, minWindow, window, rows, customEval, now, wall, p, stepNo);
@@ -239,9 +296,33 @@ public class RunMonitor {
             pending.put("triggerStep", st.pendingStopTriggerStep);
             pending.put("stopAfterStep", st.pendingStopAfterStep);
             pending.put("reason", st.pendingStopReason == null ? "" : st.pendingStopReason);
-            pending.put("remainingSec", Math.max(0L, st.pendingStopAt.getEpochSecond() - wall.getEpochSecond()));
+            pending.put("remainingSec", Math.max(0L, st.pendingStopAt.getEpochSecond() - now.getEpochSecond()));
         }
         broadcaster.publishMetrics(run.getId(), json.toString());
+    }
+
+    /** Подклеивает актуальную сводку «Весь тест» (wholeSec + rowsAll) только к последней точке списка истории. */
+    List<String> withLatestWhole(Long runId, List<String> points) {
+        if (runId == null || points == null || points.isEmpty()) {
+            return points == null ? List.of() : points;
+        }
+        WholeSnapshot ws = latestWhole.get(runId);
+        if (ws == null || ws.rows() == null) {
+            return points;
+        }
+        try {
+            ObjectNode last = (ObjectNode) MAPPER.readTree(points.get(points.size() - 1));
+            if (last.has("rowsAll") || "init".equals(last.path("phase").asText())) {
+                return points;
+            }
+            last.put("wholeSec", ws.wholeSec());
+            putRows(last.putArray("rowsAll"), ws.rows());
+            List<String> copy = new ArrayList<>(points);
+            copy.set(copy.size() - 1, last.toString());
+            return copy;
+        } catch (IOException | RuntimeException e) {
+            return points;
+        }
     }
 
     boolean hasEffectiveCustomChecks(Run run, RunSnapshot snap) {
@@ -317,7 +398,7 @@ public class RunMonitor {
             }
         }
         if (st.pendingStopAt != null) {
-            if (!st.stopDispatched && run.getStatus() == RunStatus.RUNNING && !wall.isBefore(st.pendingStopAt)) {
+            if (!st.stopDispatched && run.getStatus() == RunStatus.RUNNING && !now.isBefore(st.pendingStopAt)) {
                 String tail = st.pendingStopAfterStep > st.pendingStopTriggerStep
                         ? "ступень " + st.pendingStopTriggerStep + "; завершена контрольная ступень " + st.pendingStopAfterStep
                         : "ступень " + st.pendingStopTriggerStep + "; ступень завершена";
@@ -350,8 +431,9 @@ public class RunMonitor {
                 evalWindowSec = w;
                 List<LiveRow> evalRows = w == window ? rows : liveRows(snap, current, current.getLevelPct(), run.getId(), w, now, p, run.getK6Config(), run.getPlannedStartAt(), false);
                 for (LiveRow r : evalRows) {
+                    Double actualForRateStop = r.targetRatePerSec() > 0 ? r.actualRatePerSec() : null;
                     samples.add(new StopCriteriaEvaluator.Sample(r.operation(), r.percentileMs(), r.slaThresholdMs(), r.errorPct(),
-                            r.maxErrorPct(), r.actualRatePerSec(), r.targetRatePerSec(), r.dropped(), r.droppedPerSec()));
+                            r.maxErrorPct(), actualForRateStop, r.targetRatePerSec(), r.dropped(), r.droppedPerSec()));
                 }
             }
             List<StopCriteriaEvaluator.CustomSample> customSamples = new ArrayList<>();
@@ -386,7 +468,7 @@ public class RunMonitor {
                                 + "), после чего тест будет остановлен.");
                         return;
                     }
-                    if (current.getHoldEndAt() != null && wall.isBefore(current.getHoldEndAt())) {
+                    if (current.getHoldEndAt() != null && now.isBefore(current.getHoldEndAt())) {
                         st.pendingStopTriggerStep = stepNo;
                         st.pendingStopAfterStep = stepNo;
                         st.pendingStopReason = reason.get();
@@ -477,19 +559,23 @@ public class RunMonitor {
         PromQueries.Names n = names.names();
         boolean helper = snap.usesHelper();
         List<String> opNames = snap.operations().stream().filter(RunSnapshot.OpInfo::enabled).map(RunSnapshot.OpInfo::name).toList();
-        Map<Integer, Map<String, Double>> pct = new HashMap<>();
-        for (int q : snap.operations().stream().filter(RunSnapshot.OpInfo::enabled).map(RunSnapshot.OpInfo::slaPercentile).distinct().toList()) {
-            pct.put(q, prom.queryPercentilesByScenario(p, n, helper, q, runId, windowSec, opNames, at));
-        }
+        List<Integer> percentiles = snap.operations().stream()
+                .filter(RunSnapshot.OpInfo::enabled)
+                .map(RunSnapshot.OpInfo::slaPercentile)
+                .distinct()
+                .toList();
         Map<Integer, Map<String, Double>> iterPct = new HashMap<>();
-        for (int q : snap.operations().stream().filter(RunSnapshot.OpInfo::enabled).map(RunSnapshot.OpInfo::slaPercentile).distinct().toList()) {
+        for (int q : percentiles) {
             iterPct.put(q, byScenario(prom.query(p, PromQueries.iterationPercentileMs(n, q, runId, windowSec), at)));
+        }
+        Map<Integer, Map<String, Double>> pct = new HashMap<>();
+        for (int q : percentiles) {
+            pct.put(q, prom.queryPercentilesByScenario(p, n, helper, q, runId, windowSec, opNames, at, iterPct.get(q)));
         }
         Map<String, Double> rate = byScenario(prom.query(p, PromQueries.ratePerSec(n, runId, windowSec), at));
         // В live-режиме (average=false) дроп операций оцениваем в моменте за короткий тик minWindowSec(), а не накопительно за минуту
-        long dropWin = average ? windowSec : Math.max(1L, Math.min(windowSec, minWindowSec()));
+        long dropWin = average ? Math.max(1L, windowSec) : Math.max(1L, Math.min(windowSec, minWindowSec()));
         Map<String, Double> dropped = byScenario(prom.query(p, PromQueries.dropped(n, runId, dropWin), at));
-        Map<String, Double> droppedRate = byScenario(prom.query(p, PromQueries.droppedRatePerSec(n, runId, dropWin), at));
         Map<String, Double> errHelper = helper ? byScenario(prom.query(p, PromQueries.errorPct(n, PromQueries.FailureSource.HELPER, runId, windowSec), at)) : Map.of();
         Map<String, Double> errHttp = Map.of();
         Map<String, Double> errChecks = Map.of();
@@ -512,6 +598,9 @@ public class RunMonitor {
                 continue;
             }
             double level = levelOrNull != null ? levelOrNull : step == null ? 0 : step.getLevelPct();
+            Double explicitOpRate = (step != null && step.getOpRates() != null && step.getOpRates().containsKey(o.name()))
+                    ? step.getOpRates().get(o.name())
+                    : null;
             // у прогрева без своей интенсивности план тот же, что и у основной нагрузки (это только отрезок времени)
             // план берётся из конфига k6 (стадии сценария: у ramping-arrival-rate он растёт линейно по стадиям); без плана по оп/с - прежний расчёт
             Double planned = plan(cfg, o.name(), start, at);
@@ -519,10 +608,15 @@ public class RunMonitor {
                 double toSec = java.time.Duration.between(start, at).toMillis() / 1000.0;
                 planned = ru.k6lab.core.k6config.ScenarioPlan.averageRate(cfg.path("scenarios").path(o.name()), toSec - windowSec, toSec);
             }
-            double target = planned != null ? planned
-                    : warmNow && levelOrNull == null
-                    ? (o.warmRatePerSec() > 0 ? o.warmRatePerSec() : o.ratePerSec() * level / 100.0)
-                    : o.ratePerSec() * level / 100.0 * (levelOrNull != null ? 1 : rampFraction(step, at));
+            double target;
+            if (explicitOpRate != null && Double.isFinite(explicitOpRate)) {
+                target = Math.max(0.0, explicitOpRate);
+            } else {
+                target = planned != null ? planned
+                        : warmNow && levelOrNull == null
+                        ? (o.warmRatePerSec() > 0 ? o.warmRatePerSec() : o.ratePerSec() * level / 100.0)
+                        : o.ratePerSec() * level / 100.0 * (levelOrNull != null ? 1 : rampFraction(step, at));
+            }
             // сверка факта с целью - только при ровном плане на всём окне: на разгоне стадии факт за окно закономерно ниже цели
             Double plannedBefore = planned == null ? null : plan(cfg, o.name(), start, at.minusSeconds(windowSec));
             boolean steady = average || planned == null || (plannedBefore != null && Math.abs(planned - plannedBefore) <= 0.01 * Math.max(planned, plannedBefore));
@@ -530,7 +624,7 @@ public class RunMonitor {
             Double p95 = pct.getOrDefault(o.slaPercentile(), Map.of()).get(o.name());
             Double err = (helper ? errHelper : "CHECKS".equals(o.failureSource()) ? errChecks : errHttp).get(o.name());
             Double drop = dropped.get(o.name());
-            Double dropPerSec = droppedRate.get(o.name());
+            Double dropPerSec = drop == null ? null : drop / (double) dropWin;
             List<String> reasons = new ArrayList<>();
             if (!warm) {
                 if (p95 != null && p95 > o.slaThresholdMs()) {
@@ -542,9 +636,24 @@ public class RunMonitor {
                 if (actual != null && target > 0 && levelOrNull != null && steady && actual < target * criteria.minRatePct() / 100.0) {
                     reasons.add(String.format(java.util.Locale.ROOT, "интенсивность < %.0f%% цели", criteria.minRatePct()));
                 }
-                double allowedDropRate = target > 0 && criteria.maxDropped() > 0 ? criteria.maxDropped() / Math.max(1.0, dropWin) : criteria.maxDropped();
-                if (dropPerSec != null && dropPerSec > Math.max(0.0, allowedDropRate)) {
-                    reasons.add("дроп операций");
+                if (dropPerSec != null && dropPerSec > 0) {
+                    double allowedDropRate = target > 0 && criteria.maxDropped() > 0
+                            ? criteria.maxDropped() / Math.max(1.0, (double) dropWin)
+                            : Math.max(0.0, (double) criteria.maxDropped());
+                    boolean absExceeded = drop == null
+                            ? dropPerSec > allowedDropRate
+                            : (drop > criteria.maxDropped() && dropPerSec > allowedDropRate);
+                    boolean pctExceeded;
+                    if (criteria.maxDroppedPct() > 0) {
+                        double denomRate = target > 0 ? target : (actual != null ? actual + dropPerSec : dropPerSec);
+                        double dropPct = denomRate > 0 ? (dropPerSec / denomRate) * 100.0 : 0.0;
+                        pctExceeded = dropPct > criteria.maxDroppedPct();
+                    } else {
+                        pctExceeded = true;
+                    }
+                    if (absExceeded && pctExceeded) {
+                        reasons.add("дроп операций");
+                    }
                 }
             }
             rows.add(new LiveRow(o.name(), target, actual, p95, o.slaPercentile(), o.slaThresholdMs(), err, o.maxErrorPct(), drop,

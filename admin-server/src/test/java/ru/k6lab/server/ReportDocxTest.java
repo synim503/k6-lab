@@ -304,4 +304,23 @@ class ReportDocxTest {
         assertThat(parsed.defaultSortBy()).isEqualTo(ru.k6lab.server.result.ChartStyle.SortBy.MAX);
         assertThat(parsed.defaultSortDir()).isEqualTo(ru.k6lab.server.result.ChartStyle.SortDir.ASC);
     }
+
+    @Test
+    void pngDimensionsReadsIhdrWithoutImageDecodeAndXmlCleanerSkipsBase64Blocks() throws Exception {
+        Map<String, List<RunSeriesService.Pt>> series = new LinkedHashMap<>();
+        series.put("op", List.of(new RunSeriesService.Pt(0.5, 10), new RunSeriesService.Pt(1.0, 20)));
+        ChartRenderer.Img img = ChartRenderer.custom("Latency", "мс", series);
+        assertThat(img).isNotNull();
+        byte[] png = img.png();
+        int[] dims = ChartRenderer.pngDimensions(png);
+        var decoded = javax.imageio.ImageIO.read(new ByteArrayInputStream(png));
+        assertThat(dims[0]).isEqualTo(decoded.getWidth()).isEqualTo(img.width());
+        assertThat(dims[1]).isEqualTo(decoded.getHeight()).isEqualTo(img.height());
+
+        var cleanMethod = ru.k6lab.server.result.ReportService.class.getDeclaredMethod("cleanXmlChars", String.class);
+        cleanMethod.setAccessible(true);
+        String htmlWithAnsiAndPng = "<p>ok\u0007\u001B[31mred\u001B[0m</p><img src=\"" + img.dataUri() + "\"/>";
+        String cleaned = (String) cleanMethod.invoke(null, htmlWithAnsiAndPng);
+        assertThat(cleaned).isEqualTo("<p>okred</p><img src=\"" + img.dataUri() + "\"/>");
+    }
 }

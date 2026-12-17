@@ -92,6 +92,23 @@ public class Deployment {
     @Column(name = "finished_at")
     private Instant finishedAt;
 
+    public Deployment() {
+    }
+
+    /** Облегчённая проекция для списков и дашборда (без 2 МБ поля log, steps и params). */
+    public Deployment(Long id, Long generatorId, String targetHost, Operation operation, Status status,
+                      String error, String startedBy, Instant startedAt, Instant finishedAt) {
+        this.id = id;
+        this.generatorId = generatorId;
+        this.targetHost = targetHost;
+        this.operation = operation;
+        this.status = status;
+        this.error = error;
+        this.startedBy = startedBy;
+        this.startedAt = startedAt;
+        this.finishedAt = finishedAt;
+    }
+
     public record StepInfo(int n, String name, String status, String message, Instant startedAt, Instant finishedAt) {
     }
 }

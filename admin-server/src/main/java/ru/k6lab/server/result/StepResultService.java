@@ -205,32 +205,37 @@ public class StepResultService {
      * Если в скрипте/снимке добавлены или изменены кастомные метрики Prometheus, автоматически пересчитывает итоги.
      */
     public ResultData getOrCompute(long runId) {
+        Optional<ResultData> opt = load(runId);
+        if (opt.isEmpty()) {
+            return compute(runId);
+        }
+        ResultData d = opt.get();
         Run run = runService.get(runId);
         RunSnapshot snap = runService.snapshot(run);
         List<StepAnalysis.CustomCheck> expected = getEffectiveCustomChecks(run, snap);
-        Map<String, String> vars = varsForRun(run, snap);
-        Optional<ResultData> opt = load(runId);
-        if (opt.isPresent()) {
-            ResultData d = opt.get();
-            if (d.prometheusOk() && !needsCustomChecksRecompute(d, expected, vars)) {
-                return d;
-            }
-            ResultData rebuilt = build(run, snap);
-            boolean expiredRetention = run.getStatus().isTerminal() && !hasAnyActualRate(rebuilt) && hasAnyActualRate(d);
-            if ((!rebuilt.prometheusOk() && d.prometheusOk()) || expiredRetention) {
-                // Если Prometheus временно недоступен или данные прогона уже вышли из retention Prometheus,
-                // НИКОГДА не затираем ранее сохранённые метрики ступеней k6 в run_result.
-                if (expected.isEmpty() && d.steps() != null && d.steps().stream().anyMatch(s -> s.customChecks() != null && !s.customChecks().isEmpty())) {
-                    ResultData stripped = stripCustomChecksFromResult(d);
-                    saveResultData(runId, stripped);
-                    return stripped;
-                }
-                return d;
-            }
-            saveResultData(runId, rebuilt);
-            return rebuilt;
+        boolean hadSavedCustom = d.steps() != null
+                && d.steps().stream().anyMatch(s -> s.customChecks() != null && !s.customChecks().isEmpty());
+        if (d.prometheusOk() && expected.isEmpty() && !hadSavedCustom) {
+            return d;
         }
-        return compute(runId);
+        Map<String, String> vars = expected.isEmpty() ? Map.of() : varsForRun(run, snap);
+        if (d.prometheusOk() && !needsCustomChecksRecompute(d, expected, vars)) {
+            return d;
+        }
+        ResultData rebuilt = build(run, snap);
+        boolean expiredRetention = run.getStatus().isTerminal() && !hasAnyActualRate(rebuilt) && hasAnyActualRate(d);
+        if ((!rebuilt.prometheusOk() && d.prometheusOk()) || expiredRetention) {
+            // Если Prometheus временно недоступен или данные прогона уже вышли из retention Prometheus,
+            // НИКОГДА не затираем ранее сохранённые метрики ступеней k6 в run_result.
+            if (expected.isEmpty() && hadSavedCustom) {
+                ResultData stripped = stripCustomChecksFromResult(d);
+                saveResultData(runId, stripped);
+                return stripped;
+            }
+            return d;
+        }
+        saveResultData(runId, rebuilt);
+        return rebuilt;
     }
 
     static boolean hasAnyActualRate(ResultData data) {
@@ -645,10 +650,10 @@ public class StepResultService {
                 boolean reliable = reliable(gens, step.getHoldStartAt(), winEnd);
                 Double cpuMax = cpuMax(gens, winStart, winEnd);
                 boolean overloaded = cpuMax != null && cpuMax > criteria.maxCpuPct();
-                List<StepAnalysis.OpMetrics> metrics = opMetrics(snap, n, run, step.getLevelPct(), winSec, winEnd, p);
+                List<StepAnalysis.OpMetrics> metrics = opMetrics(snap, n, run, step, winSec, winEnd, p);
                 List<StepAnalysis.CustomCheckResult> evaluatedCustom = evaluateCustomChecks(
                         customRules, run.getId(), winStart, winEnd, winSec, vars, p, stopConsecutive, stopWindowSec);
-                StepAnalysis.StepVerdict v = StepAnalysis.analyze(step.getStepNo(), reliable, overloaded, metrics, sla, criteria, evaluatedCustom);
+                StepAnalysis.StepVerdict v = StepAnalysis.analyze(step.getStepNo(), reliable, overloaded, metrics, sla, criteria, evaluatedCustom, winSec);
                 verdicts.add(v);
                 List<ResultData.OpRow> ops = new ArrayList<>();
                 for (StepAnalysis.OpMetrics m : metrics) {
@@ -690,7 +695,16 @@ public class StepResultService {
             Map<String, Double> nominalRates = new HashMap<>();
             if (snap.operations() != null) {
                 for (RunSnapshot.OpInfo op : snap.operations()) {
-                    if (op.enabled() && op.ratePerSec() > 0) {
+                    if (!op.enabled() || op.ratePerSec() <= 0) {
+                        continue;
+                    }
+                    JsonNode scNode = run.getK6Config().path("scenarios").path(op.name());
+                    if ("ramping-vus".equals(scNode.path("executor").asText(""))) {
+                        double pacingMs = scNode.path("env").path("PACING_MS").asDouble(0);
+                        if (pacingMs > 0) {
+                            nominalRates.put(op.name(), Math.ceil(op.ratePerSec() * (pacingMs / 1000.0) - 1e-9));
+                        }
+                    } else {
                         nominalRates.put(op.name(), op.ratePerSec());
                     }
                 }
@@ -719,7 +733,7 @@ public class StepResultService {
         return saved;
     }
 
-    private List<StepAnalysis.OpMetrics> opMetrics(RunSnapshot snap, PromQueries.Names n, Run run, double stepLevel, long winSec,
+    private List<StepAnalysis.OpMetrics> opMetrics(RunSnapshot snap, PromQueries.Names n, Run run, RunStep step, long winSec,
                                                    Instant at, SettingsService.Prometheus p) throws IOException {
         long runId = run.getId();
         boolean helper = snap.usesHelper();
@@ -736,27 +750,36 @@ public class StepResultService {
         Map<String, Double> errHttp = anyHttp ? prom.queryHttpErrorPctByScenario(p, n, runId, winSec, opNames, at) : Map.of();
         Map<String, Double> errChecks = anyChecks ? byScenario(prom.query(p, PromQueries.errorPct(n, PromQueries.FailureSource.CHECKS, runId, winSec), at)) : Map.of();
 
+        double stepLevel = step != null ? step.getLevelPct() : 0.0;
+        Map<String, Double> stepOpRates = step != null ? step.getOpRates() : null;
         List<StepAnalysis.OpMetrics> out = new ArrayList<>();
         for (RunSnapshot.OpInfo o : snap.operations()) {
             if (!o.enabled()) {
                 continue;
             }
-            double level = stepLevel;
-            double target = o.ratePerSec() * level / 100.0;
-            // план по конфигу k6 (стадии сценария): средняя плановая интенсивность за то же окно, что и факт. Без этого у ramping-arrival-rate
-            // цели не было вовсе и интенсивность в итогах не сверялась
-            if (run.getK6Config() != null && run.getPlannedStartAt() != null) {
-                double toSec = Duration.between(run.getPlannedStartAt(), at).toMillis() / 1000.0;
-                Double planned = ru.k6lab.core.k6config.ScenarioPlan.averageRate(run.getK6Config().path("scenarios").path(o.name()), toSec - winSec, toSec);
-                if (planned != null) {
-                    target = planned;
+            double target;
+            boolean disabledOnStep = false;
+            if (stepOpRates != null && stepOpRates.containsKey(o.name())) {
+                Double explicitRate = stepOpRates.get(o.name());
+                target = (explicitRate != null && Double.isFinite(explicitRate)) ? Math.max(0.0, explicitRate) : 0.0;
+                disabledOnStep = target == 0.0;
+            } else {
+                target = o.ratePerSec() * stepLevel / 100.0;
+                // план по конфигу k6 (стадии сценария): средняя плановая интенсивность за то же окно, что и факт. Без этого у ramping-arrival-rate
+                // цели не было вовсе и интенсивность в итогах не сверялась
+                if (run.getK6Config() != null && run.getPlannedStartAt() != null) {
+                    double toSec = Duration.between(run.getPlannedStartAt(), at).toMillis() / 1000.0;
+                    Double planned = ru.k6lab.core.k6config.ScenarioPlan.averageRate(run.getK6Config().path("scenarios").path(o.name()), toSec - winSec, toSec);
+                    if (planned != null) {
+                        target = planned;
+                    }
                 }
             }
             Double err = helper ? errHelper.get(o.name()) : "CHECKS".equals(o.failureSource()) ? errChecks.get(o.name()) : errHttp.get(o.name());
             Double drop = dropped.get(o.name());
             // нет серии dropped = ни одной пропущенной итерации (k6 не создаёт счётчик до первого события)
             out.add(new StepAnalysis.OpMetrics(o.name(), target, rate.get(o.name()), pct.get(50).get(o.name()), pct.get(90).get(o.name()),
-                    pct.get(95).get(o.name()), pct.get(99).get(o.name()), err, drop == null ? 0.0 : drop));
+                    pct.get(95).get(o.name()), pct.get(99).get(o.name()), err, drop == null ? 0.0 : drop, disabledOnStep));
         }
         return out;
     }
@@ -790,13 +813,41 @@ public class StepResultService {
                 + ") and ts between ? and ?", Double.class, args);
     }
 
+    private Map<Long, Double> cpuMaxByGenerator(List<RunGenerator> gens, Instant from, Instant to) {
+        if (from == null || to == null || gens == null || gens.isEmpty()) {
+            return Map.of();
+        }
+        List<Long> ids = gens.stream().map(RunGenerator::getGeneratorId).filter(java.util.Objects::nonNull).distinct().toList();
+        if (ids.isEmpty()) {
+            return Map.of();
+        }
+        String placeholders = String.join(",", java.util.Collections.nCopies(ids.size(), "?"));
+        Object[] args = new Object[ids.size() + 2];
+        for (int i = 0; i < ids.size(); i++) {
+            args[i] = ids.get(i);
+        }
+        args[ids.size()] = Timestamp.from(from);
+        args[ids.size() + 1] = Timestamp.from(to);
+        Map<Long, Double> out = new HashMap<>();
+        jdbc.query("select generator_id, max(cpu) from generator_metrics where generator_id in (" + placeholders
+                + ") and ts between ? and ? group by generator_id", rs -> {
+            long gid = rs.getLong(1);
+            double val = rs.getDouble(2);
+            if (!rs.wasNull()) {
+                out.put(gid, val);
+            }
+        }, args);
+        return out;
+    }
+
     private List<ResultData.GenRow> genRows(Run run, List<RunGenerator> gens) {
         List<ResultData.GenRow> out = new ArrayList<>();
         Instant from = run.getStartedAt() != null ? run.getStartedAt() : run.getQueuedAt();
         Instant to = run.getFinishedAt() != null ? run.getFinishedAt() : Instant.now();
+        Map<Long, Double> cpuByGen = from == null ? Map.of() : cpuMaxByGenerator(gens, from, to);
         for (RunGenerator g : gens) {
             JsonNode s = g.getSummary();
-            Double cpu = g.getGeneratorId() == null || from == null ? null : cpuMax(List.of(g), from, to);
+            Double cpu = g.getGeneratorId() == null ? null : cpuByGen.get(g.getGeneratorId());
             out.add(new ResultData.GenRow(g.getGeneratorName(), g.getExitCode(), g.getStatus().name(), cpu,
                     metric(s, "iterations", "count"), metric(s, "dropped_iterations", "count"), metric(s, "http_reqs", "count"),
                     metric(s, "http_req_failed", "value")));
@@ -1132,13 +1183,16 @@ public class StepResultService {
         if (rules == null || rules.isEmpty()) {
             return List.of();
         }
-        long cleanStepRange = Math.max(15L, winSec);
-        long evalWindow = Math.max(15L, Math.min(Math.max(15L, stopWindowSec), cleanStepRange));
-        boolean canRange = winStart != null && winEnd != null && winEnd.isAfter(winStart);
+        long cleanStepRange = Math.max(1L, winSec);
         int step = (int) Math.max(CHECK_INTERVAL_SEC, Math.max(1L, winSec / 500L));
+        long baseEvalWindow = Math.max(15L, Math.min(Math.max(15L, stopWindowSec), Math.max(15L, winSec)));
+        long evalWindow = Math.max(baseEvalWindow, step);
+        boolean canRange = winStart != null && winEnd != null && winEnd.isAfter(winStart);
 
         List<StepAnalysis.CustomCheckResult> out = new ArrayList<>(rules.size());
         for (StepAnalysis.CustomCheck rule : rules) {
+            String varExpanded = CustomChartService.substituteVariables(rule.promql(), runId, vars);
+            boolean usesStepRangeOnly = usesStepRangeWithoutSlidingRange(varExpanded);
             String q = CustomChartService.expand(rule.promql(), runId, evalWindow, cleanStepRange, vars);
             String renderedName = CustomChartService.title(rule.name(), vars);
             StepAnalysis.CustomCheck effectiveRule = new StepAnalysis.CustomCheck(
@@ -1150,8 +1204,8 @@ public class StepResultService {
             boolean resultOk = true;
             String queryError = null;
             try {
-                if (canRange) {
-                    // Сканируем окно ступени по сетке 15 с и агрегируем согласно rule.normalizedAgg() (WORST / AVG / P95 / LAST)
+                if (canRange && !usesStepRangeOnly) {
+                    // Сканируем окно ступени по сетке step (evalWindow >= step без слепых дыр) и агрегируем по rule.normalizedAgg()
                     RangeEval ev = evaluateSeriesByAgg(prom.rangeSeries(ruleSource(rule, p), q, winStart, winEnd, step), effectiveRule, consecutive, step);
                     if (ev.value() != null) {
                         resultVal = ev.value();
@@ -1159,8 +1213,9 @@ public class StepResultService {
                         resultOk = !ev.violated();
                     }
                 }
-                if (resultVal == null) {
-                    // Запасной instant-запрос на конец окна, если range-запрос не вернул конечных точек
+                if (resultVal == null && winEnd != null) {
+                    // Для правил с {step_range}/$__range без {range} вычисляем ровно окно ступени одним instant-запросом на winEnd
+                    // (чтобы query_range в точке winStart не захватывал данные до начала ступени); также служит fallback при пустом range
                     List<PrometheusClient.Sample> samples = prom.query(ruleSource(rule, p), q, winEnd);
                     for (PrometheusClient.Sample s : samples) {
                         if (!Double.isFinite(s.value())) {
@@ -1187,6 +1242,18 @@ public class StepResultService {
             }
         }
         return out;
+    }
+
+    static boolean usesStepRangeWithoutSlidingRange(String s) {
+        if (s == null || s.isEmpty()) {
+            return false;
+        }
+        boolean hasStepRange = s.contains("{step_range}") || s.contains("{step_range_s}") || s.contains("{step_range_ms}");
+        if (!hasStepRange) {
+            return false;
+        }
+        boolean hasSlidingRange = s.contains("{range}") || s.contains("{range_s}") || s.contains("{range_ms}");
+        return !hasSlidingRange;
     }
 
     private ru.k6lab.server.metrics.PrometheusSources sources;

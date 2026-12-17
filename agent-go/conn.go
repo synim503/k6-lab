@@ -3,17 +3,27 @@ package main
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"net/http"
+	"os"
 	"os/exec"
 	"regexp"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/gorilla/websocket"
 )
 
 var version = "go-dev" // задаётся при сборке: -ldflags "-X main.version=..."
+
+const (
+	replayBatchItems = 64
+	replayBatchBytes = 512 * 1024
+)
+
+var errSessionClosed = errors.New("соединение закрыто во время синхронизации журнала")
 
 type queuedCmd struct {
 	typ  string
@@ -29,9 +39,10 @@ type Conn struct {
 	metrics *SystemMetrics
 	backoff *Backoff
 
-	emitMu sync.Mutex // сериализует Emit и HELLO/replay для строгого порядка seq без удержания wsMu на дисковом I/O
-	wsMu   sync.Mutex // узкая блокировка сокета ws (HEARTBEAT/PONG/CMD_ACK не ждут диска журнала)
-	ws     *websocket.Conn
+	emitMu   sync.Mutex // сериализует Emit и завершающий хвост replay для строгого порядка seq
+	wsMu     sync.Mutex // узкая блокировка сокета ws (HEARTBEAT/PONG/CMD_ACK не ждут диска журнала)
+	ws       *websocket.Conn // публикуется только ПОСЛЕ завершения потокового реплея (для Emit)
+	wsActive *websocket.Conn // публикуется сразу после отправки HELLO (для PONG/HEARTBEAT/CMD_ACK/Close)
 
 	recMu  sync.Mutex // защищает дедупликацию cmdId
 	recent []string
@@ -47,9 +58,19 @@ type Conn struct {
 	workerOnce sync.Once
 	closeOnce  sync.Once
 
-	k6mu      sync.Mutex
-	k6ver     *string
-	k6checked time.Time
+	ackTarget atomic.Int64
+	ackWake   chan struct{}
+	ackStop   chan struct{}
+	ackDone   chan struct{}
+	ackOnce   sync.Once
+
+	k6mu       sync.Mutex
+	k6ver      *string
+	k6haveStat bool
+	k6modTime  time.Time
+	k6size     int64
+	k6path     string
+	k6checked  time.Time
 }
 
 func NewConn(cfg *Config, j *Journal, runs *RunManager, metrics *SystemMetrics) *Conn {
@@ -66,6 +87,54 @@ func NewConn(cfg *Config, j *Journal, runs *RunManager, metrics *SystemMetrics) 
 		cmdWake: make(chan struct{}, 1),
 		cmdStop: make(chan struct{}),
 		cmdDone: make(chan struct{}),
+		ackWake: make(chan struct{}, 1),
+		ackStop: make(chan struct{}),
+		ackDone: make(chan struct{}),
+	}
+}
+
+func (c *Conn) startAckWorker() {
+	go func() {
+		defer close(c.ackDone)
+		var lastApplied int64
+		for {
+			target := c.ackTarget.Load()
+			if target > lastApplied {
+				if c.journal != nil {
+					c.journal.Ack(target)
+				}
+				lastApplied = target
+				continue
+			}
+			select {
+			case <-c.ackWake:
+			case <-c.ackStop:
+				if target := c.ackTarget.Load(); target > lastApplied && c.journal != nil {
+					c.journal.Ack(target)
+				}
+				return
+			}
+		}
+	}()
+}
+
+func (c *Conn) enqueueAck(upTo int64) {
+	if upTo <= 0 || c.journal == nil {
+		return
+	}
+	c.ackOnce.Do(c.startAckWorker)
+	for {
+		cur := c.ackTarget.Load()
+		if upTo <= cur {
+			return
+		}
+		if c.ackTarget.CompareAndSwap(cur, upTo) {
+			break
+		}
+	}
+	select {
+	case c.ackWake <- struct{}{}:
+	default:
 	}
 }
 
@@ -114,7 +183,7 @@ func (c *Conn) enqueueCommand(typ string, data []byte) {
 	}
 }
 
-// Close останавливает фоновый обработчик команд и дожидается завершения текущих команд.
+// Close останавливает фоновые воркеры команд и ACK, дожидаясь их завершения.
 func (c *Conn) Close() {
 	c.closeOnce.Do(func() {
 		c.cmdQMu.Lock()
@@ -125,7 +194,28 @@ func (c *Conn) Close() {
 		})
 		close(c.cmdStop)
 		<-c.cmdDone
+
+		c.ackOnce.Do(func() {
+			close(c.ackDone)
+		})
+		close(c.ackStop)
+		<-c.ackDone
 	})
+}
+
+func (c *Conn) clearWSLocked(ws *websocket.Conn) {
+	if c.ws == ws {
+		c.ws = nil
+	}
+	if c.wsActive == ws {
+		c.wsActive = nil
+	}
+}
+
+func (c *Conn) clearWS(ws *websocket.Conn) {
+	c.wsMu.Lock()
+	c.clearWSLocked(ws)
+	c.wsMu.Unlock()
 }
 
 // Emit атомарно записывает событие в журнал (назначая следующий seq) и, если соединение готово после HELLO/replay,
@@ -163,10 +253,8 @@ func (c *Conn) writeLocked(ws *websocket.Conn, raw []byte) error {
 	_ = ws.SetWriteDeadline(time.Now().Add(15 * time.Second))
 	if err := ws.WriteMessage(websocket.TextMessage, raw); err != nil {
 		debugf("Ошибка отправки: %v", err)
+		c.clearWSLocked(ws)
 		_ = ws.Close()
-		if c.ws == ws {
-			c.ws = nil
-		}
 		return err
 	}
 	return nil
@@ -175,10 +263,10 @@ func (c *Conn) writeLocked(ws *websocket.Conn, raw []byte) error {
 func (c *Conn) send(raw []byte) {
 	c.wsMu.Lock()
 	defer c.wsMu.Unlock()
-	if c.ws == nil {
+	if c.wsActive == nil {
 		return
 	}
-	_ = c.writeLocked(c.ws, raw)
+	_ = c.writeLocked(c.wsActive, raw)
 }
 
 func (c *Conn) sendJSON(v any) {
@@ -194,6 +282,7 @@ func (c *Conn) Run(ctx context.Context) {
 		return
 	}
 	c.workerOnce.Do(c.startCommandWorker)
+	c.ackOnce.Do(c.startAckWorker)
 	logf("Агент %s стартовал, сервер %s", c.cfg.AgentID, c.cfg.ServerURL)
 	for ctx.Err() == nil {
 		c.session(ctx)
@@ -228,74 +317,104 @@ func (c *Conn) session(ctx context.Context) {
 	c.backoff.Reset()
 	logf("Соединение с сервером установлено")
 	defer func() {
-		c.wsMu.Lock()
-		if c.ws == ws {
-			c.ws = nil
-		}
-		c.wsMu.Unlock()
+		c.clearWS(ws)
 		_ = ws.Close()
 	}()
 
 	readTimeout := 3 * c.cfg.HeartbeatInterval
-	if readTimeout < 90*time.Second {
-		readTimeout = 90 * time.Second
+	if readTimeout < 25*time.Second {
+		readTimeout = 25 * time.Second
 	}
 	ws.SetPongHandler(func(string) error {
 		_ = ws.SetReadDeadline(time.Now().Add(readTimeout))
 		return nil
 	})
 
-	// Отправляем HELLO и все неподтверждённые события ДО публикации c.ws и запуска heartbeat,
-	// удерживая c.emitMu: параллельный Emit не вклинится между HELLO и replay и не нарушит порядок seq.
-	if err := c.sendHelloAndReplayLocked(ws); err != nil {
-		logf("Ошибка отправки HELLO/replay: %v", err)
+	ackedSeq, err := c.sendHelloLocked(ws)
+	if err != nil {
+		logf("Ошибка отправки HELLO: %v", err)
 		return
 	}
 
-	stop := make(chan struct{})
-	defer close(stop)
-	go func() { // heartbeat
-		t := time.NewTicker(c.cfg.HeartbeatInterval)
-		defer t.Stop()
+	// Запускаем readLoop и heartbeat СРАЗУ после HELLO до начала потокового реплея журнала:
+	// входящие ACK и PING читаются параллельно с реплеем (исключая TCP full-duplex дедлок на большом журнале).
+	readDone := make(chan struct{})
+	go func() {
+		defer close(readDone)
 		for {
-			select {
-			case <-t.C:
-				c.SendTransient(c.metrics.Snapshot(c.k6Version(), version, c.runs.ActiveRunIDs()))
-			case <-stop:
+			_ = ws.SetReadDeadline(time.Now().Add(readTimeout))
+			_, data, rerr := ws.ReadMessage()
+			if rerr != nil {
+				if ce, ok := rerr.(*websocket.CloseError); ok {
+					logf("Сервер закрыл соединение: %d %s", ce.Code, ce.Text)
+				} else if ctx.Err() == nil {
+					logf("Ошибка соединения: %v", rerr)
+				}
+				c.clearWS(ws)
+				_ = ws.Close()
 				return
-			case <-ctx.Done():
+			}
+			received := time.Now().UnixMilli()
+			if c.onMessage(data, received) { // true - нужно переподключиться (например, после регистрации)
+				c.clearWS(ws)
 				_ = ws.Close()
 				return
 			}
 		}
 	}()
 
-	for {
-		_ = ws.SetReadDeadline(time.Now().Add(readTimeout))
-		_, data, err := ws.ReadMessage()
-		if err != nil {
-			if ce, ok := err.(*websocket.CloseError); ok {
-				logf("Сервер закрыл соединение: %d %s", ce.Code, ce.Text)
-			} else {
-				logf("Ошибка соединения: %v", err)
+	stopHB := make(chan struct{})
+	defer func() {
+		close(stopHB)
+		c.clearWS(ws)
+		_ = ws.Close()
+		<-readDone
+	}()
+
+	go func() { // heartbeat + WebSocket Ping
+		t := time.NewTicker(c.cfg.HeartbeatInterval)
+		defer t.Stop()
+		for {
+			select {
+			case <-t.C:
+				c.wsMu.Lock()
+				if c.wsActive == ws {
+					_ = ws.WriteControl(websocket.PingMessage, nil, time.Now().Add(5*time.Second))
+				}
+				c.wsMu.Unlock()
+				c.SendTransient(c.metrics.Snapshot(c.k6Version(), version, c.runs.ActiveRunIDs()))
+			case <-stopHB:
+				return
+			case <-readDone:
+				return
+			case <-ctx.Done():
+				c.clearWS(ws)
+				_ = ws.Close()
+				return
 			}
-			return
 		}
-		received := time.Now().UnixMilli()
-		if c.onMessage(data, received) { // true - нужно переподключиться (например, после регистрации)
-			return
+	}()
+
+	if err := c.streamReplayAndActivate(ctx, ws, ackedSeq, readDone); err != nil {
+		if !errors.Is(err, errSessionClosed) && ctx.Err() == nil {
+			logf("Ошибка потокового реплея журнала: %v", err)
 		}
+		return
+	}
+
+	select {
+	case <-readDone:
+	case <-ctx.Done():
 	}
 }
 
-func (c *Conn) sendHelloAndReplayLocked(ws *websocket.Conn) error {
-	// k6Version() может запускать подпроцесс — вызываем ДО блокировки emitMu, а seq/runs снимаем строго под emitMu
+func (c *Conn) sendHelloLocked(ws *websocket.Conn) (int64, error) {
+	// k6Version() вызываем вне emitMu, а срез seq/runs снимаем атомарно под emitMu
 	k6Ver := c.k6Version()
 	c.emitMu.Lock()
 	defer c.emitMu.Unlock()
 	ackedSeq := c.journal.AckedSeq()
 	lastSeq := c.journal.LastSeq()
-	unacked := c.journal.Unacked()
 	helloBytes, err := json.Marshal(Hello{
 		Type:            "HELLO",
 		ProtocolVersion: protocolVersion,
@@ -307,20 +426,89 @@ func (c *Conn) sendHelloAndReplayLocked(ws *websocket.Conn) error {
 		Runs:            c.runs.AgentRuns(),
 	})
 	if err != nil {
-		return err
+		return 0, err
 	}
 	c.wsMu.Lock()
 	defer c.wsMu.Unlock()
 	if err := c.writeLocked(ws, helloBytes); err != nil {
-		return err
+		return 0, err
 	}
-	for _, e := range unacked {
-		if err := c.writeLocked(ws, e); err != nil {
-			return err
+	c.wsActive = ws
+	return ackedSeq, nil
+}
+
+// streamReplayAndActivate стримит неподтверждённые записи из журнала небольшими батчами (не загружая 256 МБ в память)
+// и в финале под emitMu бесшовно переключает c.ws для живых Emit с сохранением строгого порядка seq.
+func (c *Conn) streamReplayAndActivate(ctx context.Context, ws *websocket.Conn, ackedSeq int64, readDone <-chan struct{}) error {
+	cursorSeq := ackedSeq
+	var offset int64
+	var gen uint64
+	for {
+		select {
+		case <-readDone:
+			return errSessionClosed
+		case <-ctx.Done():
+			return ctx.Err()
+		default:
 		}
+		batch, nextSeq, nextOff, curGen := c.journal.ReadBatchAfter(cursorSeq, offset, gen, replayBatchItems, replayBatchBytes)
+		offset, gen = nextOff, curGen
+		if len(batch) == 0 {
+			c.emitMu.Lock()
+			tailErr := func() error {
+				for {
+					tail, tSeq, tOff, tGen := c.journal.ReadBatchAfter(cursorSeq, offset, gen, replayBatchItems, replayBatchBytes)
+					offset, gen = tOff, tGen
+					if len(tail) == 0 {
+						c.wsMu.Lock()
+						if c.wsActive != ws {
+							c.wsMu.Unlock()
+							return errSessionClosed
+						}
+						c.ws = ws
+						c.wsMu.Unlock()
+						return nil
+					}
+					for _, raw := range tail {
+						c.wsMu.Lock()
+						if c.wsActive != ws {
+							c.wsMu.Unlock()
+							return errSessionClosed
+						}
+						werr := c.writeLocked(ws, raw)
+						c.wsMu.Unlock()
+						if werr != nil {
+							return werr
+						}
+					}
+					cursorSeq = tSeq
+				}
+			}()
+			c.emitMu.Unlock()
+			return tailErr
+		}
+
+		for _, raw := range batch {
+			select {
+			case <-readDone:
+				return errSessionClosed
+			case <-ctx.Done():
+				return ctx.Err()
+			default:
+			}
+			c.wsMu.Lock()
+			if c.wsActive != ws {
+				c.wsMu.Unlock()
+				return errSessionClosed
+			}
+			werr := c.writeLocked(ws, raw)
+			c.wsMu.Unlock()
+			if werr != nil {
+				return werr
+			}
+		}
+		cursorSeq = nextSeq
 	}
-	c.ws = ws
-	return nil
 }
 
 // onMessage возвращает true, если соединение нужно закрыть.
@@ -341,8 +529,8 @@ func (c *Conn) onMessage(data []byte, receivedAt int64) bool {
 		logf("Агент зарегистрирован на сервере, переподключаемся с постоянным токеном")
 		// Переподключение доказывает серверу, что постоянный токен сохранён и работает; только после этого сервер гасит одноразовый.
 		c.wsMu.Lock()
-		if c.ws != nil {
-			_ = c.ws.WriteControl(websocket.CloseMessage, websocket.FormatCloseMessage(websocket.CloseNormalClosure, "re-authenticate"),
+		if c.wsActive != nil {
+			_ = c.wsActive.WriteControl(websocket.CloseMessage, websocket.FormatCloseMessage(websocket.CloseNormalClosure, "re-authenticate"),
 				time.Now().Add(2*time.Second))
 		}
 		c.wsMu.Unlock()
@@ -350,7 +538,7 @@ func (c *Conn) onMessage(data []byte, receivedAt int64) bool {
 	case "ACK":
 		var a Ack
 		_ = json.Unmarshal(data, &a)
-		c.journal.Ack(a.UpToSeq)
+		c.enqueueAck(a.UpToSeq)
 	case "PING":
 		var p Ping
 		_ = json.Unmarshal(data, &p)
@@ -404,23 +592,63 @@ func (c *Conn) handleCommand(typ string, data []byte) {
 
 var k6VersionRe = regexp.MustCompile(`(?:^|\S*[/\\])(?:x?k6\S*)\s+v?(\S+)`)
 
-// k6Version - версия установленного k6 (кеш на 60 секунд); nil, если k6 не установлен.
-// Если установлен бинарь с расширениями xk6 (вывод содержит "Extensions:"), добавляет суффикс "-ext".
+// k6Version - версия установленного k6, кэшируется по (ModTime, Size) бинарного файла c.cfg.K6Path,
+// чтобы не форкать тяжёлый xk6 каждые 60 с во время нагрузочного теста.
 func (c *Conn) k6Version() *string {
 	c.k6mu.Lock()
 	defer c.k6mu.Unlock()
-	if time.Since(c.k6checked) < 60*time.Second {
+
+	binPath := strings.TrimSpace(c.cfg.K6Path)
+	if binPath == "" {
+		c.k6haveStat = false
+		c.k6ver = nil
+		return nil
+	}
+	resolvedPath := binPath
+	st, statErr := os.Stat(resolvedPath)
+	if statErr != nil && !strings.ContainsAny(binPath, `/\`) {
+		if lp, lerr := exec.LookPath(binPath); lerr == nil {
+			resolvedPath = lp
+			st, statErr = os.Stat(resolvedPath)
+		}
+	}
+	if statErr != nil {
+		if os.IsNotExist(statErr) {
+			c.k6haveStat = false
+			c.k6ver = nil
+			return nil
+		}
+		if time.Since(c.k6checked) < 60*time.Second {
+			return c.k6ver
+		}
+	} else if st.IsDir() {
+		c.k6haveStat = false
+		c.k6ver = nil
+		return nil
+	} else if c.k6haveStat && c.k6path == resolvedPath && c.k6size == st.Size() && c.k6modTime.Equal(st.ModTime()) {
+		return c.k6ver
+	} else if !c.k6haveStat && c.k6path == resolvedPath && time.Since(c.k6checked) < 10*time.Second {
+		// защита от частого форка при битом/временно заблокированном бинаре
 		return c.k6ver
 	}
+
 	c.k6checked = time.Now()
-	c.k6ver = nil
 	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 	defer cancel()
-	out, err := exec.CommandContext(ctx, c.cfg.K6Path, "version").CombinedOutput()
+	out, err := exec.CommandContext(ctx, resolvedPath, "version").CombinedOutput()
 	if err != nil && len(out) == 0 {
+		c.k6haveStat = false
+		c.k6path = resolvedPath
+		c.k6ver = nil
 		return nil
 	}
 	c.k6ver = parseK6VersionOutput(string(out))
+	if statErr == nil {
+		c.k6haveStat = true
+		c.k6path = resolvedPath
+		c.k6size = st.Size()
+		c.k6modTime = st.ModTime()
+	}
 	return c.k6ver
 }
 

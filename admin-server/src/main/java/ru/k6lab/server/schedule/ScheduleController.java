@@ -168,7 +168,9 @@ public class ScheduleController {
     }
 
     @GetMapping("/schedule")
-    public String list(Model model) {
+    public String list(Model model, org.springframework.security.core.Authentication auth) {
+        boolean isAdmin = auth != null && auth.getAuthorities().stream()
+                .anyMatch(a -> "ROLE_ADMIN".equals(a.getAuthority()));
         var items = service.recent();
         var active = runs.activeRuns();
         var gens = generators.findAll().stream()
@@ -231,8 +233,14 @@ public class ScheduleController {
         model.addAttribute("paused", service.paused());
         model.addAttribute("pauseReason", service.pauseReason());
         model.addAttribute("activeRuns", active);
-        var guards = guardService.list();
-        var creds = sshCredentials.list();
+        var rawGuards = guardService.list();
+        List<ScheduleGuardStore.Guard> guards = isAdmin ? rawGuards : rawGuards.stream().map(g -> new ScheduleGuardStore.Guard(
+                g.id(), g.name(), g.enabled(), g.promql(), g.cmp(), g.threshold(), g.unit(), g.runWhen(),
+                "", g.sshPort(), g.sshCredentialId(), g.useSudo(), "", g.timeoutSec(), g.cooldownSec(),
+                g.blockOnFail(), g.lastCheckedAt(), g.lastValue(), g.lastSeries(), g.lastTriggeredAt(),
+                g.lastStatus(), null, g.createdBy(), g.createdAt(), g.updatedAt(), g.promSourceId()
+        )).toList();
+        var creds = isAdmin ? sshCredentials.list() : List.<ru.k6lab.server.ssh.SshCredential>of();
         Map<Long, String> credNames = new LinkedHashMap<>();
         creds.forEach(c -> credNames.put(c.getId(), c.getName() + " (" + c.getUsername() + ")"));
         model.addAttribute("guards", guards);
@@ -243,25 +251,27 @@ public class ScheduleController {
         model.addAttribute("guardWhens", ScheduleGuardStore.RunWhen.values());
         try {
             List<Map<String, Object>> gJson = new ArrayList<>();
-            for (var g : guards) {
-                Map<String, Object> m = new LinkedHashMap<>();
-                m.put("id", g.id());
-                m.put("name", g.name());
-                m.put("enabled", g.enabled());
-                m.put("promql", g.promql());
-                m.put("cmp", g.cmp().name());
-                m.put("threshold", g.threshold());
-                m.put("unit", g.unit());
-                m.put("runWhen", g.runWhen().name());
-                m.put("sshHost", g.sshHost());
-                m.put("sshPort", g.sshPort());
-                m.put("sshCredentialId", g.sshCredentialId());
-                m.put("useSudo", g.useSudo());
-                m.put("script", g.script());
-                m.put("timeoutSec", g.timeoutSec());
-                m.put("cooldownSec", g.cooldownSec());
-                m.put("blockOnFail", g.blockOnFail());
-                gJson.add(m);
+            if (isAdmin) {
+                for (var g : guards) {
+                    Map<String, Object> m = new LinkedHashMap<>();
+                    m.put("id", g.id());
+                    m.put("name", g.name());
+                    m.put("enabled", g.enabled());
+                    m.put("promql", g.promql());
+                    m.put("cmp", g.cmp().name());
+                    m.put("threshold", g.threshold());
+                    m.put("unit", g.unit());
+                    m.put("runWhen", g.runWhen().name());
+                    m.put("sshHost", g.sshHost());
+                    m.put("sshPort", g.sshPort());
+                    m.put("sshCredentialId", g.sshCredentialId());
+                    m.put("useSudo", g.useSudo());
+                    m.put("script", g.script());
+                    m.put("timeoutSec", g.timeoutSec());
+                    m.put("cooldownSec", g.cooldownSec());
+                    m.put("blockOnFail", g.blockOnFail());
+                    gJson.add(m);
+                }
             }
             model.addAttribute("guardsJson", JSON_MAPPER.writeValueAsString(gJson));
         } catch (com.fasterxml.jackson.core.JsonProcessingException e) {
@@ -677,15 +687,32 @@ public class ScheduleController {
     @org.springframework.security.access.prepost.PreAuthorize("hasRole('ADMIN')")
     @PostMapping("/schedule/guards/test-promql")
     @org.springframework.web.bind.annotation.ResponseBody
-    public Map<String, Object> testGuardPromql(@RequestParam String promql,
-                                               @RequestParam(defaultValue = "GT") String cmp,
-                                               @RequestParam(defaultValue = "0") String threshold,
+    public Map<String, Object> testGuardPromql(@org.springframework.web.bind.annotation.RequestBody(required = false) Map<String, Object> body,
+                                               @RequestParam(required = false) String promql,
+                                               @RequestParam(required = false) String cmp,
+                                               @RequestParam(required = false) String threshold,
                                                @RequestParam(required = false) String unit,
                                                @RequestParam(required = false) Long sourceId) {
+        String effPromql = body != null && body.get("promql") != null ? String.valueOf(body.get("promql")) : (promql != null ? promql : "");
+        String effCmp = body != null && body.get("cmp") != null ? String.valueOf(body.get("cmp")) : (cmp != null ? cmp : "GT");
+        String effThreshold = body != null && body.get("threshold") != null ? String.valueOf(body.get("threshold")) : (threshold != null ? threshold : "0");
+        String effUnit = body != null && body.get("unit") != null ? String.valueOf(body.get("unit")) : unit;
+        Long effSourceId = sourceId;
+        if (body != null) {
+            Object rawSid = body.get("sourceId") != null ? body.get("sourceId") : body.get("promSourceId");
+            if (rawSid instanceof Number n) {
+                effSourceId = n.longValue();
+            } else if (rawSid instanceof String s && !s.isBlank()) {
+                try {
+                    effSourceId = Long.parseLong(s.trim());
+                } catch (NumberFormatException ignored) {
+                }
+            }
+        }
         Map<String, Object> out = new LinkedHashMap<>();
         double thr;
         try {
-            thr = Double.parseDouble(threshold.trim().replace(',', '.'));
+            thr = Double.parseDouble(effThreshold.trim().replace(',', '.'));
         } catch (NumberFormatException e) {
             out.put("ok", false);
             out.put("error", "Порог срабатывания должен быть числом");
@@ -693,13 +720,13 @@ public class ScheduleController {
         }
         ScheduleGuardStore.Cmp c;
         try {
-            c = ScheduleGuardStore.Cmp.parse(cmp);
+            c = ScheduleGuardStore.Cmp.parse(effCmp);
         } catch (IllegalArgumentException e) {
             out.put("ok", false);
             out.put("error", e.getMessage());
             return out;
         }
-        var res = guardService.testPromql(promql, c, thr, unit, sourceId);
+        var res = guardService.testPromql(effPromql, c, thr, effUnit, effSourceId);
         out.put("ok", res.ok());
         out.put("triggered", res.triggered());
         out.put("worstValue", res.worstValue());
@@ -724,15 +751,48 @@ public class ScheduleController {
     @org.springframework.security.access.prepost.PreAuthorize("hasRole('ADMIN')")
     @PostMapping("/schedule/guards/test-ssh")
     @org.springframework.web.bind.annotation.ResponseBody
-    public Map<String, Object> testGuardSsh(@RequestParam String sshHost,
-                                            @RequestParam(defaultValue = "22") int sshPort,
+    public Map<String, Object> testGuardSsh(@org.springframework.web.bind.annotation.RequestBody(required = false) Map<String, Object> body,
+                                            @RequestParam(required = false) String sshHost,
+                                            @RequestParam(required = false) Integer sshPort,
                                             @RequestParam(required = false) Long sshCredentialId,
-                                            @RequestParam(defaultValue = "false") boolean useSudo,
-                                            @RequestParam String script,
-                                            @RequestParam(defaultValue = "120") int timeoutSec,
+                                            @RequestParam(required = false) Boolean useSudo,
+                                            @RequestParam(required = false) String script,
+                                            @RequestParam(required = false) Integer timeoutSec,
                                             Principal user) {
+        String effHost = body != null && body.get("sshHost") != null ? String.valueOf(body.get("sshHost")) : (sshHost != null ? sshHost : "");
+        int effPort = sshPort != null ? sshPort : 22;
+        if (body != null && body.get("sshPort") instanceof Number n) {
+            effPort = n.intValue();
+        } else if (body != null && body.get("sshPort") instanceof String s && !s.isBlank()) {
+            try {
+                effPort = Integer.parseInt(s.trim());
+            } catch (NumberFormatException ignored) {
+            }
+        }
+        Long effCredId = sshCredentialId;
+        if (body != null && body.get("sshCredentialId") instanceof Number n) {
+            effCredId = n.longValue();
+        } else if (body != null && body.get("sshCredentialId") instanceof String s && !s.isBlank()) {
+            try {
+                effCredId = Long.parseLong(s.trim());
+            } catch (NumberFormatException ignored) {
+            }
+        }
+        boolean effSudo = body != null && body.get("useSudo") != null
+                ? Boolean.parseBoolean(String.valueOf(body.get("useSudo")))
+                : Boolean.TRUE.equals(useSudo);
+        String effScript = body != null && body.get("script") != null ? String.valueOf(body.get("script")) : (script != null ? script : "");
+        int effTimeout = timeoutSec != null ? timeoutSec : 120;
+        if (body != null && body.get("timeoutSec") instanceof Number n) {
+            effTimeout = n.intValue();
+        } else if (body != null && body.get("timeoutSec") instanceof String s && !s.isBlank()) {
+            try {
+                effTimeout = Integer.parseInt(s.trim());
+            } catch (NumberFormatException ignored) {
+            }
+        }
         String by = user == null ? "system" : user.getName();
-        var res = guardService.testSsh(sshHost, sshPort, sshCredentialId, useSudo, script, timeoutSec, by);
+        var res = guardService.testSsh(effHost, effPort, effCredId, effSudo, effScript, effTimeout, by);
         Map<String, Object> out = new LinkedHashMap<>();
         out.put("ok", res.ok());
         out.put("exitCode", res.exitCode());

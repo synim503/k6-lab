@@ -73,15 +73,10 @@ public class DashboardApiController {
                 .map(DashboardApiController::toGenDto)
                 .toList();
 
-        List<Run> active = new ArrayList<>(runs.activeRuns());
-        active.addAll(runs.search(null, RunStatus.QUEUED, 20));
-        List<Map<String, Object>> runningDtos = new ArrayList<>();
-        for (Run r : active) {
-            try {
-                runningDtos.add(toRunViewDto(runViews.view(r.getId())));
-            } catch (RuntimeException ignored) {
-                // run мог завершиться между запросами
-            }
+        List<Run> active = runs.activeAndQueuedRuns();
+        List<Map<String, Object>> runningDtos = new ArrayList<>(active.size());
+        for (RunViewService.RunView rv : runViews.views(active)) {
+            runningDtos.add(toRunViewDto(rv));
         }
         runningDtos.sort((a, b) -> Long.compare(((Number) b.get("id")).longValue(), ((Number) a.get("id")).longValue()));
 
@@ -109,8 +104,7 @@ public class DashboardApiController {
         out.put("problems", problems);
         out.put("hot", hot);
         out.put("drift", drift);
-        out.put("recentDeployments", deployments.findTop50ByOrderByStartedAtDesc().stream()
-                .limit(8)
+        out.put("recentDeployments", deployments.findRecentSummaries(8).stream()
                 .map(DashboardApiController::toDeploymentDto)
                 .toList());
         out.put("lastRuns", runs.search(null, null, 8).stream()

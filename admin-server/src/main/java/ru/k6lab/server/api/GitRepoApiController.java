@@ -46,13 +46,15 @@ public class GitRepoApiController {
     }
 
     @GetMapping
-    public Map<String, Object> list() {
+    public Map<String, Object> list(Authentication auth) {
+        boolean isAdmin = auth != null && auth.getAuthorities().stream()
+                .anyMatch(a -> "ROLE_ADMIN".equals(a.getAuthority()));
         List<Map<String, Object>> items = repos.list().stream().map(r -> {
             Map<String, Object> m = toRepoDto(r);
             m.put("cachedRefs", repos.cachedRefs(r.getId()));
             return m;
         }).toList();
-        List<Map<String, Object>> creds = sshCreds.list().stream()
+        List<Map<String, Object>> creds = !isAdmin ? List.of() : sshCreds.list().stream()
                 .filter(c -> c.getAuthType() == ru.k6lab.server.ssh.SshCredential.AuthType.KEY
                         && (c.getJumpHost() == null || c.getJumpHost().isBlank()))
                 .map(c -> {

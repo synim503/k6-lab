@@ -219,9 +219,21 @@ public class AgentPortConfig {
         @Override
         protected void doFilterInternal(HttpServletRequest request, HttpServletResponse response, FilterChain chain)
                 throws ServletException, IOException {
+            String rawUri = request.getRequestURI();
+            if (isUnsafeUri(rawUri)) {
+                response.setStatus(HttpServletResponse.SC_BAD_REQUEST);
+                return;
+            }
+            String normUri = normalizeSlashes(rawUri);
+            String contextPath = request.getContextPath();
+            if (contextPath != null && !contextPath.isEmpty() && !"/".equals(contextPath) && normUri.startsWith(contextPath)) {
+                normUri = normUri.substring(contextPath.length());
+                if (normUri.isEmpty()) {
+                    normUri = "/";
+                }
+            }
             boolean agentPort = request.getLocalPort() == props.getAgentPort();
-            String uri = request.getRequestURI();
-            boolean agentPath = uri != null && uri.startsWith("/agent/");
+            boolean agentPath = normUri.equals("/agent") || normUri.startsWith("/agent/");
             if (agentPort != agentPath) {
                 // не sendError: error-dispatch на /error ушёл бы в цепочку безопасности и дал редирект на /login
                 response.setStatus(HttpServletResponse.SC_NOT_FOUND);
@@ -229,13 +241,46 @@ public class AgentPortConfig {
             }
             // Запрещаем кеширование HTML-оболочки SPA (/app/index.html), чтобы после горячей смены TLS-сертификата
             // браузер всегда выполнял полноценный top-level TLS handshake, а не отдавал пустой экран из disk cache.
-            if (uri != null && (uri.equals("/app") || uri.equals("/app/") || uri.equals("/app/index.html")
-                    || (uri.startsWith("/app/") && !uri.startsWith("/app/assets/") && !uri.contains(".")))) {
+            if (normUri.equals("/app") || normUri.equals("/app/") || normUri.equals("/app/index.html")
+                    || (normUri.startsWith("/app/") && !normUri.startsWith("/app/assets/") && !normUri.contains("."))) {
                 response.setHeader("Cache-Control", "no-cache, no-store, must-revalidate");
                 response.setHeader("Pragma", "no-cache");
                 response.setDateHeader("Expires", 0L);
             }
             chain.doFilter(request, response);
+        }
+
+        private static boolean isUnsafeUri(String uri) {
+            if (uri == null || uri.isEmpty()) {
+                return true;
+            }
+            if (uri.indexOf(';') >= 0 || uri.contains("..") || uri.indexOf('\\') >= 0 || uri.indexOf('\0') >= 0) {
+                return true;
+            }
+            String lower = uri.toLowerCase(java.util.Locale.ROOT);
+            return lower.contains("%2e") || lower.contains("%2f") || lower.contains("%5c")
+                    || lower.contains("%3b") || lower.contains("%00");
+        }
+
+        private static String normalizeSlashes(String uri) {
+            if (uri.indexOf("//") < 0) {
+                return uri;
+            }
+            StringBuilder sb = new StringBuilder(uri.length());
+            boolean prevSlash = false;
+            for (int i = 0; i < uri.length(); i++) {
+                char c = uri.charAt(i);
+                if (c == '/') {
+                    if (!prevSlash) {
+                        sb.append(c);
+                        prevSlash = true;
+                    }
+                } else {
+                    sb.append(c);
+                    prevSlash = false;
+                }
+            }
+            return sb.toString();
         }
     }
 }

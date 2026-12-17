@@ -1,11 +1,15 @@
 package ru.k6lab.server.result;
 
 import com.openhtmltopdf.pdfboxout.PdfRendererBuilder;
+import jakarta.annotation.PreDestroy;
 import org.jsoup.Jsoup;
 import org.jsoup.helper.W3CDom;
+import org.slf4j.Logger;
+import org.slf4j.LoggerFactory;
 import org.springframework.stereotype.Service;
 import org.thymeleaf.context.Context;
 import org.thymeleaf.spring6.SpringTemplateEngine;
+import ru.k6lab.core.analysis.StepAnalysis;
 import ru.k6lab.server.run.Run;
 import ru.k6lab.server.run.RunService;
 import ru.k6lab.server.run.RunSnapshot;
@@ -14,12 +18,34 @@ import java.io.ByteArrayOutputStream;
 import java.io.IOException;
 import java.io.InputStream;
 import java.time.Instant;
+import java.util.ArrayList;
+import java.util.Collections;
+import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Locale;
+import java.util.Map;
+import java.util.concurrent.Callable;
+import java.util.concurrent.CompletableFuture;
+import java.util.concurrent.ExecutorService;
+import java.util.concurrent.Executors;
+import java.util.concurrent.atomic.AtomicInteger;
+import java.util.function.Predicate;
 
 /** HTML (самодостаточный) и PDF отчёт из одного Thymeleaf-шаблона reports/report. */
 @Service
 public class ReportService {
+
+    private static final Logger log = LoggerFactory.getLogger(ReportService.class);
+    private static final int CHART_RENDER_THREADS = 6;
+    private static final int MAX_TERMINAL_CHART_CACHE = 16;
+
+    private record RawChart(String category, ChartRenderer.Img img) {
+    }
+
+    private record ChartCacheKey(long runId, long fromOffset, long toOffset, boolean effAbs,
+                                 ChartStyle.SortBy effSort, ChartStyle.SortDir effDir, boolean effSkip,
+                                 String styleSig, String templatesSig) {
+    }
 
     private final SpringTemplateEngine engine;
     private final RunService runService;
@@ -27,6 +53,14 @@ public class ReportService {
     private final RunSeriesService seriesService;
     private final CustomChartService customCharts;
     private final ChartStyleService chartStyle;
+    private final ExecutorService chartPool;
+    private final Map<ChartCacheKey, List<RawChart>> terminalChartCache = Collections.synchronizedMap(
+            new LinkedHashMap<>(24, 0.75f, true) {
+                @Override
+                protected boolean removeEldestEntry(Map.Entry<ChartCacheKey, List<RawChart>> eldest) {
+                    return size() > MAX_TERMINAL_CHART_CACHE;
+                }
+            });
 
     public ReportService(SpringTemplateEngine engine, RunService runService, StepResultService results, RunSeriesService seriesService,
                          CustomChartService customCharts, ChartStyleService chartStyle) {
@@ -36,6 +70,17 @@ public class ReportService {
         this.results = results;
         this.seriesService = seriesService;
         this.customCharts = customCharts;
+        AtomicInteger threadNo = new AtomicInteger(1);
+        this.chartPool = Executors.newFixedThreadPool(CHART_RENDER_THREADS, r -> {
+            Thread t = new Thread(r, "report-charts-" + threadNo.getAndIncrement());
+            t.setDaemon(true);
+            return t;
+        });
+    }
+
+    @PreDestroy
+    void shutdown() {
+        chartPool.shutdownNow();
     }
 
     public record LabeledChart(String category, ChartRenderer.Img img, boolean included) {
@@ -189,67 +234,182 @@ public class ReportService {
             return List.of();
         }
         ReportWindow win = resolveWindow(run, fromOffsetSec, toOffsetSec);
-        ChartRenderer.TimeBase tb = absolute(run, abs) && win.baseStart() != null
+        boolean effAbs = absolute(run, abs);
+        ChartRenderer.TimeBase tb = effAbs && win.baseStart() != null
                 ? new ChartRenderer.TimeBase(win.baseStart().toEpochMilli(), win.end().toEpochMilli(), win.start().toEpochMilli())
                 : null;
         ChartStyle style = effectiveStyle(run, sortBy, sortDir);
-        boolean skip = skipWarmup(run, skipWarmup);
+        boolean effSkip = skipWarmup(run, skipWarmup);
         ReportConfig cfg = ReportConfig.fromRun(run);
-        return ChartRenderer.withTime(tb, () -> ChartRenderer.with(style, () -> buildLabeledCharts(run, snap, data, skip, cfg, win)));
+        List<StepAnalysis.CustomCheck> effectiveChecks = results.getEffectiveCustomChecks(run, snap);
+        Map<String, String> runVars = results.varsForRun(run, snap);
+        ChartCacheKey key = buildCacheKey(run, data, win, effAbs, style, effSkip, effectiveChecks, runVars);
+        if (key != null) {
+            List<RawChart> cached = terminalChartCache.get(key);
+            if (cached != null) {
+                return cached.stream()
+                        .map(c -> new LabeledChart(c.category(), c.img(), cfg.isChartIncluded(c.img().title())))
+                        .toList();
+            }
+        }
+        List<RawChart> built = buildRawChartsParallel(run, snap, data, effSkip, win, tb, style, effectiveChecks, runVars, null);
+        if (key != null && !built.isEmpty()) {
+            terminalChartCache.put(key, built);
+        }
+        return built.stream()
+                .map(c -> new LabeledChart(c.category(), c.img(), cfg.isChartIncluded(c.img().title())))
+                .toList();
     }
 
     private List<ChartRenderer.Img> charts(Run run, RunSnapshot snap, ResultData data, Boolean abs,
                                            ChartStyle.SortBy sortBy, ChartStyle.SortDir sortDir, Boolean skipWarmup,
                                            Long fromOffsetSec, Long toOffsetSec) {
         ReportConfig cfg = ReportConfig.fromRun(run);
-        if (!cfg.show("charts")) {
+        if (!cfg.show("charts") || data == null || !data.prometheusOk()) {
             return List.of();
         }
-        return allChartsForEditor(run, snap, data, abs, sortBy, sortDir, skipWarmup, fromOffsetSec, toOffsetSec).stream()
-                .filter(LabeledChart::included)
-                .map(LabeledChart::img)
+        ReportWindow win = resolveWindow(run, fromOffsetSec, toOffsetSec);
+        boolean effAbs = absolute(run, abs);
+        ChartRenderer.TimeBase tb = effAbs && win.baseStart() != null
+                ? new ChartRenderer.TimeBase(win.baseStart().toEpochMilli(), win.end().toEpochMilli(), win.start().toEpochMilli())
+                : null;
+        ChartStyle style = effectiveStyle(run, sortBy, sortDir);
+        boolean effSkip = skipWarmup(run, skipWarmup);
+        List<StepAnalysis.CustomCheck> effectiveChecks = results.getEffectiveCustomChecks(run, snap);
+        Map<String, String> runVars = results.varsForRun(run, snap);
+        ChartCacheKey key = buildCacheKey(run, data, win, effAbs, style, effSkip, effectiveChecks, runVars);
+        if (key != null) {
+            List<RawChart> cached = terminalChartCache.get(key);
+            if (cached != null) {
+                return cached.stream()
+                        .filter(c -> cfg.isChartIncluded(c.img().title()))
+                        .map(RawChart::img)
+                        .toList();
+            }
+        }
+        boolean hasExclusions = cfg.excludedCharts() != null && !cfg.excludedCharts().isEmpty();
+        // Проверяем cfg.isChartIncluded(title) ДО выполнения PromQL и рендера PNG
+        Predicate<String> titleFilter = hasExclusions ? cfg::isChartIncluded : null;
+        List<RawChart> built = buildRawChartsParallel(run, snap, data, effSkip, win, tb, style, effectiveChecks, runVars, titleFilter);
+        if (!hasExclusions && key != null && !built.isEmpty()) {
+            terminalChartCache.put(key, built);
+        }
+        return built.stream()
+                .filter(c -> cfg.isChartIncluded(c.img().title()))
+                .map(RawChart::img)
                 .toList();
     }
 
-    private List<LabeledChart> buildLabeledCharts(Run run, RunSnapshot snap, ResultData data, boolean skipWarmup,
-                                                  ReportConfig cfg, ReportWindow win) {
-        List<LabeledChart> out = new java.util.ArrayList<>();
-        boolean hasTimeCharts = false;
+    private ChartCacheKey buildCacheKey(Run run, ResultData data, ReportWindow win, boolean effAbs, ChartStyle style,
+                                        boolean effSkip, List<StepAnalysis.CustomCheck> effectiveChecks,
+                                        Map<String, String> runVars) {
+        if (run == null || run.getId() == null || run.getStatus() == null || !run.getStatus().isTerminal()) {
+            return null;
+        }
+        String styleSig = style.theme() + "|" + style.width() + "|" + style.height() + "|" + style.legend()
+                + "|" + style.stats() + "|" + style.maxLegend() + "|" + style.autoWidth();
+        String templatesSig = customCharts.templatesSignature(run, effectiveChecks, runVars)
+                + "#steps=" + (data.steps() == null ? 0 : data.steps().size());
+        return new ChartCacheKey(run.getId(), win.startOffsetSec(), win.endOffsetSec(), effAbs,
+                style.sortBy(), style.sortDir(), effSkip, styleSig, templatesSig);
+    }
+
+    private List<RawChart> buildRawChartsParallel(Run run, RunSnapshot snap, ResultData data, boolean skipWarmup,
+                                                  ReportWindow win, ChartRenderer.TimeBase tb, ChartStyle style,
+                                                  List<StepAnalysis.CustomCheck> effectiveChecks,
+                                                  Map<String, String> runVars,
+                                                  Predicate<String> titleFilter) {
         Instant wStart = win.shifted() ? win.start() : null;
         Instant wEnd = win.shifted() ? win.end() : null;
         boolean trimWarmupOnK6 = skipWarmup && win.startOffsetSec() == 0;
-        try {
-            for (var c : ChartRenderer.timeCharts(seriesService.series(run, snap, wStart, wEnd), trimWarmupOnK6)) {
-                out.add(new LabeledChart("k6", c, cfg.isChartIncluded(c.title())));
-                hasTimeCharts = true;
-            }
-        } catch (RuntimeException | LinkageError | InternalError | java.awt.AWTError e) {
-            org.slf4j.LoggerFactory.getLogger(ReportService.class).warn("Run {}: ошибка построения временных графиков: {}", run.getId(), e.toString());
-        }
-        try {
-            if (!hasTimeCharts || data.isStepTest()) {
-                for (var c : ChartRenderer.charts(data)) {
-                    out.add(new LabeledChart("steps", c, cfg.isChartIncluded(c.title())));
-                }
-            }
-        } catch (RuntimeException | LinkageError | InternalError | java.awt.AWTError e) {
-            org.slf4j.LoggerFactory.getLogger(ReportService.class).warn("Run {}: ошибка построения ступенчатых графиков: {}", run.getId(), e.toString());
-        }
         long wSec = warmupSec(snap);
-        try {
-            for (var c : customCharts.charts(run, wSec, skipWarmup, wStart, wEnd)) {
-                out.add(new LabeledChart("custom", c, cfg.isChartIncluded(c.title())));
+
+        CompletableFuture<List<ChartRenderer.Img>> k6Fut = CompletableFuture.supplyAsync(() -> {
+            try {
+                return ChartRenderer.withTime(tb, () -> ChartRenderer.with(style,
+                        () -> ChartRenderer.timeCharts(seriesService.series(run, snap, wStart, wEnd, titleFilter), trimWarmupOnK6, titleFilter)));
+            } catch (RuntimeException | LinkageError | InternalError | java.awt.AWTError e) {
+                log.warn("Run {}: ошибка построения временных графиков: {}", run.getId(), e.toString());
+                return List.of();
             }
-        } catch (RuntimeException | LinkageError | InternalError | java.awt.AWTError e) {
-            org.slf4j.LoggerFactory.getLogger(ReportService.class).warn("Run {}: ошибка построения пользовательских графиков: {}", run.getId(), e.toString());
+        }, chartPool);
+
+        CompletableFuture<List<ChartRenderer.Img>> stepsFut = data.isStepTest()
+                ? CompletableFuture.supplyAsync(() -> {
+                    try {
+                        return ChartRenderer.withTime(tb, () -> ChartRenderer.with(style,
+                                () -> ChartRenderer.charts(data, titleFilter)));
+                    } catch (RuntimeException | LinkageError | InternalError | java.awt.AWTError e) {
+                        log.warn("Run {}: ошибка построения ступенчатых графиков: {}", run.getId(), e.toString());
+                        return List.of();
+                    }
+                }, chartPool)
+                : null;
+
+        List<CompletableFuture<ChartRenderer.Img>> customFuts = new ArrayList<>();
+        try {
+            for (Callable<ChartRenderer.Img> task : customCharts.chartTasks(run, wSec, skipWarmup, wStart, wEnd, tb, style, titleFilter)) {
+                customFuts.add(CompletableFuture.supplyAsync(() -> {
+                    try {
+                        return task.call();
+                    } catch (Exception e) {
+                        log.warn("Run {}: ошибка построения пользовательского графика: {}", run.getId(), e.toString());
+                        return null;
+                    }
+                }, chartPool));
+            }
+        } catch (RuntimeException e) {
+            log.warn("Run {}: ошибка подготовки пользовательских графиков: {}", run.getId(), e.toString());
         }
+
+        List<CompletableFuture<ChartRenderer.Img>> slaFuts = new ArrayList<>();
         try {
-            for (var c : customCharts.customCheckCharts(run, results.getEffectiveCustomChecks(run, snap),
-                    results.varsForRun(run, snap), wSec, skipWarmup, wStart, wEnd)) {
-                out.add(new LabeledChart("sla", c, cfg.isChartIncluded(c.title())));
+            for (Callable<ChartRenderer.Img> task : customCharts.customCheckChartTasks(
+                    run, effectiveChecks, runVars, wSec, skipWarmup, wStart, wEnd, tb, style, titleFilter)) {
+                slaFuts.add(CompletableFuture.supplyAsync(() -> {
+                    try {
+                        return task.call();
+                    } catch (Exception e) {
+                        log.warn("Run {}: ошибка построения графика кастомной проверки: {}", run.getId(), e.toString());
+                        return null;
+                    }
+                }, chartPool));
             }
-        } catch (RuntimeException | LinkageError | InternalError | java.awt.AWTError e) {
-            org.slf4j.LoggerFactory.getLogger(ReportService.class).warn("Run {}: ошибка построения графиков кастомных проверок: {}", run.getId(), e.toString());
+        } catch (RuntimeException e) {
+            log.warn("Run {}: ошибка подготовки графиков кастомных проверок: {}", run.getId(), e.toString());
+        }
+
+        List<RawChart> out = new ArrayList<>();
+        List<ChartRenderer.Img> k6Imgs = k6Fut.join();
+        for (ChartRenderer.Img c : k6Imgs) {
+            out.add(new RawChart("k6", c));
+        }
+        if (stepsFut != null) {
+            for (ChartRenderer.Img c : stepsFut.join()) {
+                out.add(new RawChart("steps", c));
+            }
+        } else if (k6Imgs.isEmpty() && titleFilter == null) {
+            try {
+                List<ChartRenderer.Img> fallbackSteps = ChartRenderer.withTime(tb,
+                        () -> ChartRenderer.with(style, () -> ChartRenderer.charts(data, null)));
+                for (ChartRenderer.Img c : fallbackSteps) {
+                    out.add(new RawChart("steps", c));
+                }
+            } catch (RuntimeException | LinkageError | InternalError | java.awt.AWTError e) {
+                log.warn("Run {}: ошибка построения ступенчатых графиков: {}", run.getId(), e.toString());
+            }
+        }
+        for (CompletableFuture<ChartRenderer.Img> fut : customFuts) {
+            ChartRenderer.Img c = fut.join();
+            if (c != null) {
+                out.add(new RawChart("custom", c));
+            }
+        }
+        for (CompletableFuture<ChartRenderer.Img> fut : slaFuts) {
+            ChartRenderer.Img c = fut.join();
+            if (c != null) {
+                out.add(new RawChart("sla", c));
+            }
         }
         return out;
     }
@@ -435,7 +595,7 @@ public class ReportService {
                 if (!charts.isEmpty()) {
                     d.h1("Графики");
                     for (ChartRenderer.Img c : charts) {
-                        d.image(c.png(), c.title());
+                        d.image(c.png(), c.width(), c.height(), c.title());
                     }
                 }
             }
@@ -524,28 +684,98 @@ public class ReportService {
     private static final java.util.regex.Pattern ANSI_CSI =
             java.util.regex.Pattern.compile("\u001B\\[[0-9;?]*[ -/]*[@-~]");
 
+    private static final String PNG_B64_PREFIX = "data:image/png;base64,";
+
     /**
      * Удаляет управляющие ANSI-последовательности (из stderr k6) и недопустимые в XML 1.0 кодовые точки,
      * которые иначе вызывают INVALID_CHARACTER_ERR в W3CDom / PdfRendererBuilder при генерации PDF.
+     * Пропускает многомегабайтные блоки {@code data:image/png;base64,...} без посимвольного обхода и избегает копирования чистых строк.
      */
     static String cleanXmlChars(String s) {
         if (s == null || s.isEmpty()) {
             return "";
         }
-        String noAnsi = s.indexOf('\u001B') >= 0 ? ANSI_CSI.matcher(s).replaceAll("") : s;
-        StringBuilder sb = new StringBuilder(noAnsi.length());
+        if (!needsXmlCleaning(s)) {
+            return s;
+        }
+        StringBuilder sb = new StringBuilder(s.length());
+        int pos = 0;
+        while (pos < s.length()) {
+            int b64Idx = s.indexOf(PNG_B64_PREFIX, pos);
+            if (b64Idx < 0) {
+                appendCleanedSegment(sb, s.substring(pos));
+                break;
+            }
+            if (b64Idx > pos) {
+                appendCleanedSegment(sb, s.substring(pos, b64Idx));
+            }
+            int dataStart = b64Idx + PNG_B64_PREFIX.length();
+            int b64End = findBase64End(s, b64Idx, dataStart);
+            sb.append(s, b64Idx, b64End);
+            pos = b64End;
+        }
+        return sb.toString();
+    }
+
+    private static int findBase64End(String s, int prefixIdx, int dataStart) {
+        if (prefixIdx > 0) {
+            char quote = s.charAt(prefixIdx - 1);
+            if (quote == '"' || quote == '\'') {
+                int qEnd = s.indexOf(quote, dataStart);
+                if (qEnd >= dataStart) {
+                    return qEnd;
+                }
+            }
+        }
+        int i = dataStart;
+        while (i < s.length()) {
+            char ch = s.charAt(i);
+            if ((ch >= 'A' && ch <= 'Z') || (ch >= 'a' && ch <= 'z') || (ch >= '0' && ch <= '9')
+                    || ch == '+' || ch == '/' || ch == '=') {
+                i++;
+            } else {
+                break;
+            }
+        }
+        return i;
+    }
+
+    private static boolean needsXmlCleaning(String s) {
+        int pos = 0;
+        while (pos < s.length()) {
+            int b64Idx = s.indexOf(PNG_B64_PREFIX, pos);
+            int limit = b64Idx >= 0 ? b64Idx : s.length();
+            for (int i = pos; i < limit; ) {
+                int cp = s.codePointAt(i);
+                if (cp == 0x1B || !isValidXmlCodePoint(cp)) {
+                    return true;
+                }
+                i += Character.charCount(cp);
+            }
+            if (b64Idx < 0) {
+                break;
+            }
+            pos = findBase64End(s, b64Idx, b64Idx + PNG_B64_PREFIX.length());
+        }
+        return false;
+    }
+
+    private static void appendCleanedSegment(StringBuilder sb, String seg) {
+        String noAnsi = seg.indexOf('\u001B') >= 0 ? ANSI_CSI.matcher(seg).replaceAll("") : seg;
         for (int i = 0; i < noAnsi.length(); ) {
             int cp = noAnsi.codePointAt(i);
             i += Character.charCount(cp);
-            boolean validXml = cp == 0x9 || cp == 0xA || cp == 0xD
-                    || (cp >= 0x20 && cp <= 0xD7FF)
-                    || (cp >= 0xE000 && cp <= 0xFFFD)
-                    || (cp >= 0x10000 && cp <= 0x10FFFF);
-            if (validXml) {
+            if (isValidXmlCodePoint(cp)) {
                 sb.appendCodePoint(cp);
             }
         }
-        return sb.toString();
+    }
+
+    private static boolean isValidXmlCodePoint(int cp) {
+        return cp == 0x9 || cp == 0xA || cp == 0xD
+                || (cp >= 0x20 && cp <= 0xD7FF)
+                || (cp >= 0xE000 && cp <= 0xFFFD)
+                || (cp >= 0x10000 && cp <= 0x10FFFF);
     }
 
     public byte[] renderPdf(long runId) {

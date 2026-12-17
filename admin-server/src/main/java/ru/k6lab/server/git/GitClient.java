@@ -478,29 +478,45 @@ public class GitClient {
                     ObjectId commitId = inserter.insert(cb);
                     inserter.flush();
 
-                    var refUpdate = r.updateRef("refs/heads/" + cleanBranch);
-                    refUpdate.setNewObjectId(commitId);
-                    refUpdate.setForceUpdate(true);
-                    refUpdate.update();
+                    // 3. Отправляем коммит в удалённый репозиторий через временный staging-ref;
+                    // локальную ветку bare-кеша обновляем ТОЛЬКО после успешного push!
+                    String stagingRef = "refs/k6lab-push/" + java.util.UUID.randomUUID();
+                    try {
+                        var stageUpdate = r.updateRef(stagingRef);
+                        stageUpdate.setNewObjectId(commitId);
+                        stageUpdate.setForceUpdate(true);
+                        stageUpdate.update();
 
-                    // 3. Отправляем коммит в удалённый репозиторий
-                    var push = git.push()
-                            .setRemote(effectiveUrl)
-                            .setRefSpecs(new org.eclipse.jgit.transport.RefSpec(commitId.name() + ":refs/heads/" + cleanBranch))
-                            .setTimeout(TRANSPORT_TIMEOUT_SEC);
-                    sshPush = configure(push, auth, logicalHost);
-                    var pushResults = push.call();
-                    for (var pr : pushResults) {
-                        for (var rru : pr.getRemoteUpdates()) {
-                            var st = rru.getStatus();
-                            if (st != org.eclipse.jgit.transport.RemoteRefUpdate.Status.OK
-                                    && st != org.eclipse.jgit.transport.RemoteRefUpdate.Status.UP_TO_DATE) {
-                                String reason = rru.getMessage() != null ? rru.getMessage() : st.name();
-                                throw new IOException("Удалённый Git отклонил запись в ветку «" + cleanBranch + "»: " + reason);
+                        var push = git.push()
+                                .setRemote(effectiveUrl)
+                                .setRefSpecs(new org.eclipse.jgit.transport.RefSpec(stagingRef + ":refs/heads/" + cleanBranch))
+                                .setTimeout(TRANSPORT_TIMEOUT_SEC);
+                        sshPush = configure(push, auth, logicalHost);
+                        var pushResults = push.call();
+                        for (var pr : pushResults) {
+                            for (var rru : pr.getRemoteUpdates()) {
+                                var st = rru.getStatus();
+                                if (st != org.eclipse.jgit.transport.RemoteRefUpdate.Status.OK
+                                        && st != org.eclipse.jgit.transport.RemoteRefUpdate.Status.UP_TO_DATE) {
+                                    String reason = rru.getMessage() != null ? rru.getMessage() : st.name();
+                                    throw new IOException("Удалённый Git отклонил запись в ветку «" + cleanBranch + "»: " + reason);
+                                }
                             }
                         }
+
+                        var refUpdate = r.updateRef("refs/heads/" + cleanBranch);
+                        refUpdate.setNewObjectId(commitId);
+                        refUpdate.setForceUpdate(true);
+                        refUpdate.update();
+                        return new PushResult(commitId.name(), true, cleanBranch);
+                    } finally {
+                        try {
+                            var del = r.updateRef(stagingRef);
+                            del.setForceUpdate(true);
+                            del.delete();
+                        } catch (Exception ignored) {
+                        }
                     }
-                    return new PushResult(commitId.name(), true, cleanBranch);
                 } catch (org.eclipse.jgit.api.errors.GitAPIException e) {
                     if (sshPush != null && sshPush.problem().get() != null) {
                         throw sshPush.problem().get();

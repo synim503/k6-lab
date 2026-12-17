@@ -1,4 +1,4 @@
-import React, { useEffect, useMemo, useState } from 'react';
+import React, { useEffect, useMemo, useRef, useState } from 'react';
 import { Link, useLocation, useNavigate, useParams, useSearchParams } from 'react-router-dom';
 import { useQuery, useQueryClient } from '@tanstack/react-query';
 import { toast } from 'sonner';
@@ -64,8 +64,14 @@ export function ScriptRunPage() {
       apiFetch(`/api/v1/scripts/${id}/run-init${initialProf ? `?profile=${encodeURIComponent(initialProf)}` : ''}`),
   });
 
+  const hydratedScriptKeyRef = useRef<string | null>(null);
+
   useEffect(() => {
     if (!data) return;
+    const initKey = `${data.script?.id ?? id ?? ''}:${initialProf}`;
+    if (hydratedScriptKeyRef.current === initKey) return;
+    hydratedScriptKeyRef.current = initKey;
+
     const pid = data.selectedProfileId != null ? String(data.selectedProfileId) : '';
     setProfileId(pid);
     const selProf = (data.profiles || []).find((p: any) => String(p.id) === pid);
@@ -80,7 +86,7 @@ export function ScriptRunPage() {
     });
     setPctByOp(nextPct);
     setPctAllChip(100);
-  }, [data]);
+  }, [data, id, initialProf]);
 
   const switchMode = (nextMode: 'now' | 'schedule') => {
     setMode(nextMode);
@@ -164,11 +170,6 @@ export function ScriptRunPage() {
     env: {},
   };
 
-  const envCount = Object.keys(activeDetail.env || {}).length;
-  const changedOpsCount = Object.values(pctByOp).filter((v) => Number(v) !== 100).length;
-  const activeFlagsCount = selectedFlags.length + (httpDebug ? 1 : 0);
-  const loadEditUrl = `/scripts/${script.id}/load${profileId ? `?profile=${encodeURIComponent(profileId)}` : ''}`;
-
   const parseCustomEnv = () => {
     if (envMode !== 'custom') return {};
     const out: Record<string, string> = {};
@@ -180,6 +181,81 @@ export function ScriptRunPage() {
     });
     return out;
   };
+
+  const envCount =
+    mode === 'schedule' && envMode === 'custom'
+      ? Object.keys(parseCustomEnv()).length
+      : Object.keys(activeDetail.env || {}).length;
+  const changedOpsCount = Object.values(pctByOp).filter((v) => Number(v) !== 100).length;
+  const activeFlagsCount = selectedFlags.length + (httpDebug ? 1 : 0);
+  const loadEditUrl = `/scripts/${script.id}/load${profileId ? `?profile=${encodeURIComponent(profileId)}` : ''}`;
+  const effectiveLiveStartPct = Math.min(liveMaxPct, Math.max(1, Number(liveStartPct) || 1));
+
+  const renderLiveControlCard = () => (
+    <div
+      className={`rounded-xl border p-3 space-y-2.5 transition-colors ${
+        liveControl
+          ? 'border-indigo-300 bg-indigo-50/60 dark:border-indigo-500/45 dark:bg-indigo-950/25'
+          : 'border-slate-200 dark:border-[#2a3650]'
+      }`}
+    >
+      <Switch
+        checked={liveControl}
+        onChange={setLiveControl}
+        label={
+          <span className="inline-flex items-center gap-1.5 text-xs font-semibold text-slate-800 dark:text-slate-100">
+            <Sliders className="h-3.5 w-3.5 text-indigo-600 dark:text-indigo-400" />
+            Живое управление интенсивностью
+          </span>
+        }
+      />
+      <div className="text-[11px] text-slate-500 dark:text-slate-400 leading-relaxed">
+        Во время теста можно двигать уровень нагрузки в % от плана (все операции пропорционально). Каждая смена
+        уровня — новая ступень отчёта со своими итогами, SLA и автостопом. Операции выполняются одним управляемым
+        сценарием k6 с равномерным темпом; собственные ступени и исполнители профиля в этом режиме не используются.
+      </div>
+      {liveControl && (
+        <div className="flex flex-wrap items-end gap-3">
+          <div>
+            <label className="block text-[11px] font-semibold text-slate-700 dark:text-slate-200 mb-1">
+              Стартовый уровень, %
+            </label>
+            <Input
+              type="number"
+              min={1}
+              max={liveMaxPct}
+              value={liveStartPct}
+              onChange={(e) => setLiveStartPct(Math.max(1, Number(e.target.value) || 1))}
+              className="h-8 w-28 text-xs font-mono"
+            />
+          </div>
+          <div>
+            <label className="block text-[11px] font-semibold text-slate-700 dark:text-slate-200 mb-1">
+              Потолок регулировки, %
+            </label>
+            <Select
+              value={String(liveMaxPct)}
+              onChange={(e) => {
+                const nextMax = Number(e.target.value);
+                setLiveMaxPct(nextMax);
+                if (liveStartPct > nextMax) setLiveStartPct(nextMax);
+              }}
+              className="h-8 w-28 text-xs"
+            >
+              {[100, 150, 200, 300, 500, 1000].map((v) => (
+                <option key={v} value={v}>
+                  {v}%
+                </option>
+              ))}
+            </Select>
+          </div>
+          <div className="text-[11px] text-slate-500 dark:text-slate-400 max-w-sm">
+            Под потолок k6 заранее создаёт VU на генераторах: не ставьте больше, чем реально понадобится.
+          </div>
+        </div>
+      )}
+    </div>
+  );
 
   const handleRunNow = async (e: React.FormEvent) => {
     e.preventDefault();
@@ -223,11 +299,19 @@ export function ScriptRunPage() {
           generatorIds: schHosts,
           shift,
           intensityPct: pctByOp,
+          envMode,
           env: parseCustomEnv(),
+          httpDebug,
+          flags: selectedFlags,
+          liveControl,
+          liveStartPct: liveControl ? effectiveLiveStartPct : null,
+          liveMaxPct: liveControl ? liveMaxPct : null,
         },
       });
       qc.invalidateQueries({ queryKey: ['script-run-init', id] });
       qc.invalidateQueries({ queryKey: ['schedule-timeline'] });
+      qc.invalidateQueries({ queryKey: ['schedule'] });
+      qc.invalidateQueries({ queryKey: ['schedule-catalog-for-batch'] });
       toast.success(res.message || 'Запуск запланирован', {
         action: {
           label: 'Открыть расписание',
@@ -519,65 +603,7 @@ export function ScriptRunPage() {
                       </details>
 
                       {/* Живое управление интенсивностью */}
-                      <div
-                        className={`rounded-xl border p-3 space-y-2.5 transition-colors ${
-                          liveControl
-                            ? 'border-indigo-300 bg-indigo-50/60 dark:border-indigo-500/45 dark:bg-indigo-950/25'
-                            : 'border-slate-200 dark:border-[#2a3650]'
-                        }`}
-                      >
-                        <Switch
-                          checked={liveControl}
-                          onChange={setLiveControl}
-                          label={
-                            <span className="inline-flex items-center gap-1.5 text-xs font-semibold text-slate-800 dark:text-slate-100">
-                              <Sliders className="h-3.5 w-3.5 text-indigo-600 dark:text-indigo-400" />
-                              Живое управление интенсивностью
-                            </span>
-                          }
-                        />
-                        <div className="text-[11px] text-slate-500 dark:text-slate-400 leading-relaxed">
-                          Во время теста можно двигать уровень нагрузки в % от плана (все операции пропорционально). Каждая смена
-                          уровня — новая ступень отчёта со своими итогами, SLA и автостопом. Операции выполняются одним управляемым
-                          сценарием k6 с равномерным темпом; собственные ступени и исполнители профиля в этом режиме не используются.
-                        </div>
-                        {liveControl && (
-                          <div className="flex flex-wrap items-end gap-3">
-                            <div>
-                              <label className="block text-[11px] font-semibold text-slate-700 dark:text-slate-200 mb-1">
-                                Стартовый уровень, %
-                              </label>
-                              <Input
-                                type="number"
-                                min={1}
-                                max={liveMaxPct}
-                                value={liveStartPct}
-                                onChange={(e) => setLiveStartPct(Math.max(1, Number(e.target.value) || 1))}
-                                className="h-8 w-28 text-xs font-mono"
-                              />
-                            </div>
-                            <div>
-                              <label className="block text-[11px] font-semibold text-slate-700 dark:text-slate-200 mb-1">
-                                Потолок регулировки, %
-                              </label>
-                              <Select
-                                value={String(liveMaxPct)}
-                                onChange={(e) => setLiveMaxPct(Number(e.target.value))}
-                                className="h-8 w-28 text-xs"
-                              >
-                                {[100, 150, 200, 300, 500, 1000].map((v) => (
-                                  <option key={v} value={v}>
-                                    {v}%
-                                  </option>
-                                ))}
-                              </Select>
-                            </div>
-                            <div className="text-[11px] text-slate-500 dark:text-slate-400 max-w-sm">
-                              Под потолок k6 заранее создаёт VU на генераторах: не ставьте больше, чем реально понадобится.
-                            </div>
-                          </div>
-                        )}
-                      </div>
+                      {renderLiveControlCard()}
                     </>
                   )}
 
@@ -946,6 +972,9 @@ export function ScriptRunPage() {
                     </div>
                   </details>
 
+                  {/* Живое управление интенсивностью для запланированного запуска */}
+                  {renderLiveControlCard()}
+
                   <div className="pt-3 border-t border-slate-100">
                     <Button type="submit" variant="primary" loading={submitting} disabled={blocked}>
                       <CalendarPlus className="h-4 w-4" />
@@ -988,6 +1017,14 @@ export function ScriptRunPage() {
                   <strong className="text-sm text-slate-900">{envCount}</strong>
                 </div>
               </div>
+              {liveControl && (
+                <div className="mt-2.5">
+                  <Badge variant="info">
+                    <Sliders className="h-3 w-3" />
+                    Живое управление: старт {effectiveLiveStartPct}% (потолок {liveMaxPct}%)
+                  </Badge>
+                </div>
+              )}
               {hasGenCountMismatch && (
                 <div className="mt-2.5">
                   <Badge variant="warning">
@@ -1004,12 +1041,14 @@ export function ScriptRunPage() {
               ) : (
                 activeDetail.ops.map((o: any) => {
                   const opScalePct =
-                    mode === 'schedule' && pctByOp[o.name] != null && Number.isFinite(Number(pctByOp[o.name]))
+                    pctByOp[o.name] != null && Number.isFinite(Number(pctByOp[o.name])) && mode === 'schedule'
                       ? Number(pctByOp[o.name])
                       : 100;
+                  const liveScalePct = liveControl ? effectiveLiveStartPct : 100;
+                  const combinedScalePct = Math.round(((opScalePct * liveScalePct) / 100) * 100) / 100;
                   const baseRate = Number(o.ratePerSec) || 0;
                   const effectiveRate =
-                    baseRate > 0 ? Math.round(baseRate * (opScalePct / 100) * 100) / 100 : 0;
+                    baseRate > 0 ? Math.round(baseRate * (combinedScalePct / 100) * 100) / 100 : 0;
                   return (
                     <li key={o.name} className="px-4 py-2.5 flex items-center justify-between gap-2">
                       <div className="min-w-0">
@@ -1019,11 +1058,18 @@ export function ScriptRunPage() {
                       <div className="text-right shrink-0">
                         <div className="text-slate-800 flex items-center justify-end gap-1">
                           <span>
-                            {baseRate > 0 ? `${effectiveRate} оп/с` : o.executor || '—'}
+                            {baseRate > 0
+                              ? `${effectiveRate} оп/с`
+                              : liveControl
+                                ? 'управляемый темп'
+                                : o.executor || '—'}
                           </span>
-                          {baseRate > 0 && opScalePct !== 100 && (
-                            <Badge variant="warning" className="px-1.5 py-0 text-[10px]">
-                              {opScalePct}%
+                          {(combinedScalePct !== 100 || liveControl) && (
+                            <Badge
+                              variant={combinedScalePct !== 100 ? 'warning' : 'info'}
+                              className="px-1.5 py-0 text-[10px]"
+                            >
+                              {liveControl ? `live ${combinedScalePct}%` : `${combinedScalePct}%`}
                             </Badge>
                           )}
                         </div>

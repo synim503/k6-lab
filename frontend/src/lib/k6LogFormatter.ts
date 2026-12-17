@@ -47,6 +47,56 @@ export interface ParsedSandboxEntry {
   scenario: string | null;
   http: HttpDebugInfo | null;
   summaryStyle: SummaryRowStyle | null;
+  /** Лениво вычисляемый нижний регистр для быстрого поиска по логу без повторных аллокаций */
+  _searchText?: string;
+}
+
+export interface SandboxLogCounts {
+  consoleCnt: number;
+  httpCnt: number;
+  warnCnt: number;
+  errCnt: number;
+  hasSummary: boolean;
+}
+
+export interface SandboxLogParserState {
+  rawCount: number;
+  inSummary: boolean;
+  pendingSummaryBlank: ParsedSandboxEntry | null;
+  entries: ParsedSandboxEntry[];
+  counts: SandboxLogCounts;
+}
+
+export function createSandboxLogParserState(): SandboxLogParserState {
+  return {
+    rawCount: 0,
+    inSummary: false,
+    pendingSummaryBlank: null,
+    entries: [],
+    counts: {
+      consoleCnt: 0,
+      httpCnt: 0,
+      warnCnt: 0,
+      errCnt: 0,
+      hasSummary: false,
+    },
+  };
+}
+
+export function getSandboxEntrySearchText(e: ParsedSandboxEntry): string {
+  if (e._searchText === undefined) {
+    e._searchText = [
+      e.title,
+      e.body,
+      e.jsonBlock || '',
+      e.errorDetail || '',
+      e.hintDetail || '',
+      e.rawText,
+    ]
+      .join('\n')
+      .toLowerCase();
+  }
+  return e._searchText;
 }
 
 const SANDBOX_TMP_PATH_RE =
@@ -305,21 +355,46 @@ function detectSummaryStyle(line: string, alreadyInSummary: boolean): SummaryRow
 }
 
 /**
- * Превращает массив сырых строк SandboxService в аккуратно распарсенные записи
- * без дублирующихся пустых отступов вокруг итоговой сводки k6.
+ * Инкрементально парсит очередную порцию сырых строк песочницы,
+ * сохраняя контекст итоговой сводки k6 между чанками и обновляя счётчики за O(chunk.length).
  */
-export function parseSandboxLogLines(rawLines: RawSandboxLine[]): ParsedSandboxEntry[] {
-  const result: ParsedSandboxEntry[] = [];
-  let inSummary = false;
+export function appendSandboxLogLines(
+  state: SandboxLogParserState,
+  newRawLines: RawSandboxLine[]
+): SandboxLogParserState {
+  if (!newRawLines || newRawLines.length === 0) {
+    return state;
+  }
 
-  for (let idx = 0; idx < rawLines.length; idx++) {
-    const ln = rawLines[idx];
+  const added: ParsedSandboxEntry[] = [];
+  const nextCounts: SandboxLogCounts = { ...state.counts };
+
+  const pushEntry = (entry: ParsedSandboxEntry) => {
+    added.push(entry);
+    if (entry.kind === 'console') nextCounts.consoleCnt++;
+    if (entry.kind === 'http') nextCounts.httpCnt++;
+    if (entry.kind === 'summary') nextCounts.hasSummary = true;
+    if (entry.level === 'ERROR') {
+      nextCounts.errCnt++;
+      nextCounts.warnCnt++;
+    } else if (entry.level === 'WARN') {
+      nextCounts.warnCnt++;
+    }
+  };
+
+  const getLastEmitted = (): ParsedSandboxEntry | undefined =>
+    added.length > 0 ? added[added.length - 1] : state.entries[state.entries.length - 1];
+
+  for (let i = 0; i < newRawLines.length; i++) {
+    const ln = newRawLines[i];
+    const idx = state.rawCount++;
     const raw = ln.text ?? '';
     const trimmed = raw.trim();
 
     // Стартовая команда "$ k6 run ..."
     if (idx === 0 && raw.startsWith('$ k6 ')) {
-      result.push({
+      state.pendingSummaryBlank = null;
+      pushEntry({
         index: idx,
         kind: 'command',
         level: 'INFO',
@@ -345,7 +420,8 @@ export function parseSandboxLogLines(rawLines: RawSandboxLine[]): ParsedSandboxE
       raw.startsWith('Функция default не экспортирована ') ||
       raw.startsWith('… вывод обрезан ')
     ) {
-      result.push({
+      state.pendingSummaryBlank = null;
+      pushEntry({
         index: idx,
         kind: 'system',
         level: normalizeLevel(undefined, ln.level),
@@ -368,7 +444,8 @@ export function parseSandboxLogLines(rawLines: RawSandboxLine[]): ParsedSandboxE
     // Проверяем logfmt-строки k6 (logrus)
     const fields = parseLogfmtFields(raw);
     if (fields) {
-      inSummary = false;
+      state.inSummary = false;
+      state.pendingSummaryBlank = null;
       const level = normalizeLevel(fields.level, ln.level);
       const timeShort = formatTimeFromIsoOrEpoch(fields.time, ln.t);
       const source = (fields.source || '').toLowerCase();
@@ -382,7 +459,7 @@ export function parseSandboxLogLines(rawLines: RawSandboxLine[]): ParsedSandboxE
       if (source === 'http-debug') {
         const http = parseHttpDebugMessage(fields.msg ?? '');
         if (http) {
-          result.push({
+          pushEntry({
             index: idx,
             kind: 'http',
             level,
@@ -405,7 +482,7 @@ export function parseSandboxLogLines(rawLines: RawSandboxLine[]): ParsedSandboxE
 
       if (source === 'console') {
         const { lead, jsonBlock } = splitConsoleTextAndJson(rawMsg);
-        result.push({
+        pushEntry({
           index: idx,
           kind: 'console',
           level,
@@ -426,7 +503,7 @@ export function parseSandboxLogLines(rawLines: RawSandboxLine[]): ParsedSandboxE
       }
 
       if (source === 'stacktrace' || level === 'ERROR' || level === 'WARN' || errField) {
-        result.push({
+        pushEntry({
           index: idx,
           kind: 'error',
           level: level === 'INFO' && errField ? 'ERROR' : level,
@@ -447,7 +524,7 @@ export function parseSandboxLogLines(rawLines: RawSandboxLine[]): ParsedSandboxE
       }
 
       // Прочие информационные сообщения движка k6
-      result.push({
+      pushEntry({
         index: idx,
         kind: 'system',
         level,
@@ -468,18 +545,39 @@ export function parseSandboxLogLines(rawLines: RawSandboxLine[]): ParsedSandboxE
     }
 
     // Пустые строки вне сводки k6 пропускаем, а внутри сводки схлопываем максимум до одной пустой строки
-    const sumStyle = detectSummaryStyle(raw, inSummary);
+    // и откладываем до прихода следующей непустой строки сводки (чтобы не оставлять хвостовых пустых строк)
+    const sumStyle = detectSummaryStyle(raw, state.inSummary);
     if (sumStyle !== null) {
-      if (sumStyle !== 'blank') {
-        inSummary = true;
-      }
       if (sumStyle === 'blank') {
-        const prev = result[result.length - 1];
-        if (!prev || prev.kind !== 'summary' || prev.summaryStyle === 'blank') {
-          continue;
+        const prev = getLastEmitted();
+        if (prev && prev.kind === 'summary' && prev.summaryStyle !== 'blank' && !state.pendingSummaryBlank) {
+          state.pendingSummaryBlank = {
+            index: idx,
+            kind: 'summary',
+            level: 'INFO',
+            timeShort: '',
+            rawText: raw,
+            title: raw,
+            body: '',
+            jsonBlock: null,
+            errorDetail: null,
+            hintDetail: null,
+            vu: null,
+            iter: null,
+            scenario: null,
+            http: null,
+            summaryStyle: 'blank',
+          };
         }
+        continue;
       }
-      result.push({
+
+      state.inSummary = true;
+      if (state.pendingSummaryBlank) {
+        pushEntry(state.pendingSummaryBlank);
+        state.pendingSummaryBlank = null;
+      }
+      pushEntry({
         index: idx,
         kind: 'summary',
         level: sumStyle === 'check-fail' || sumStyle === 'metric-warn' ? 'WARN' : 'INFO',
@@ -503,8 +601,9 @@ export function parseSandboxLogLines(rawLines: RawSandboxLine[]): ParsedSandboxE
       continue;
     }
 
+    state.pendingSummaryBlank = null;
     const plainLevel = normalizeLevel(undefined, ln.level);
-    result.push({
+    pushEntry({
       index: idx,
       kind: plainLevel === 'ERROR' || plainLevel === 'WARN' ? 'error' : 'plain',
       level: plainLevel,
@@ -523,12 +622,22 @@ export function parseSandboxLogLines(rawLines: RawSandboxLine[]): ParsedSandboxE
     });
   }
 
-  // Убираем хвостовую пустую строку сводки
-  while (result.length > 0 && result[result.length - 1].summaryStyle === 'blank') {
-    result.pop();
+  if (added.length > 0) {
+    state.entries = state.entries.length === 0 ? added : [...state.entries, ...added];
+    state.counts = nextCounts;
   }
 
-  return result;
+  return state;
+}
+
+/**
+ * Превращает массив сырых строк SandboxService в аккуратно распарсенные записи
+ * без дублирующихся пустых отступов вокруг итоговой сводки k6.
+ */
+export function parseSandboxLogLines(rawLines: RawSandboxLine[]): ParsedSandboxEntry[] {
+  const st = createSandboxLogParserState();
+  appendSandboxLogLines(st, rawLines);
+  return st.entries;
 }
 
 /** Формирует чистый читаемый текст для копирования/скачивания в форматированном режиме. */

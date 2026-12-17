@@ -71,7 +71,6 @@ func NewLogBatcher(runID string, linesPerSecond int, m *Masker, emit func(factor
 func (b *LogBatcher) Add(stream, line string) {
 	now := time.Now()
 	b.mu.Lock()
-	defer b.mu.Unlock()
 	if now.Sub(b.windowStart) >= time.Second {
 		b.windowStart = now
 		b.used = 0
@@ -79,14 +78,25 @@ func (b *LogBatcher) Add(stream, line string) {
 	if b.used >= b.limit {
 		b.dropped++
 		b.totalDropped++
+		b.mu.Unlock()
 		return
 	}
 	b.used++
-	masked := b.masker.Mask(line)
-	if r := []rune(masked); len(r) > 8000 {
-		masked = string(r[:8000]) + "…"
+	b.mu.Unlock()
+
+	masked := line
+	if b.masker != nil {
+		masked = b.masker.Mask(line)
 	}
+	if len(masked) > 8000 {
+		if r := []rune(masked); len(r) > 8000 {
+			masked = string(r[:8000]) + "…"
+		}
+	}
+
+	b.mu.Lock()
 	b.buf = append(b.buf, LogLine{Ts: now.UnixMilli(), Stream: stream, Line: masked})
+	b.mu.Unlock()
 }
 
 func (b *LogBatcher) TotalDropped() int64 {

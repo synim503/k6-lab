@@ -1,11 +1,15 @@
 package ru.k6lab.server.generator;
 
+import org.springframework.beans.factory.ObjectProvider;
+import org.springframework.beans.factory.annotation.Autowired;
 import org.springframework.stereotype.Service;
 import org.springframework.transaction.annotation.Transactional;
 import ru.k6lab.core.protocol.Messages;
 import ru.k6lab.server.agent.AgentSession;
+import ru.k6lab.server.agent.AgentSessionRegistry;
 
 import java.time.Instant;
+import java.util.ArrayList;
 import java.util.List;
 
 /** Короткие транзакции изменения состояния генератора из потока событий агента. */
@@ -13,10 +17,17 @@ import java.util.List;
 public class GeneratorStateService {
 
     private final GeneratorRepository generators;
+    private final ObjectProvider<AgentSessionRegistry> registryProvider;
     private final java.util.concurrent.ConcurrentHashMap<Long, Object> statusLocks = new java.util.concurrent.ConcurrentHashMap<>();
 
     public GeneratorStateService(GeneratorRepository generators) {
+        this(generators, null);
+    }
+
+    @Autowired
+    public GeneratorStateService(GeneratorRepository generators, ObjectProvider<AgentSessionRegistry> registryProvider) {
         this.generators = generators;
+        this.registryProvider = registryProvider;
     }
 
     private Object lockFor(Long generatorId) {
@@ -41,6 +52,16 @@ public class GeneratorStateService {
             if (kind == AgentSession.TokenKind.PERMANENT) {
                 g.setOneTimeTokenHash(null);
                 g.setOneTimeExpires(null);
+            }
+            // ставим helloReceived(true) синхронно под тем же локом генератора, чтобы markStaleOffline не сбросил статус в OFFLINE
+            AgentSessionRegistry reg = registryProvider != null ? registryProvider.getIfAvailable() : null;
+            if (reg != null) {
+                reg.get(generatorId).ifPresent(s -> {
+                    s.lastSeq(lastSeq);
+                    s.lastAckedToAgent(lastSeq);
+                    s.lastHello(hello);
+                    s.helloReceived(true);
+                });
             }
             return lastSeq;
         }
@@ -91,9 +112,24 @@ public class GeneratorStateService {
     /** ONLINE без heartbeat дольше порога и без живой сессии -> OFFLINE. */
     @Transactional
     public List<Generator> markStaleOffline(Instant threshold, java.util.function.LongPredicate hasSession) {
-        List<Generator> stale = generators.findStaleOnline(threshold).stream()
-                .filter(g -> !hasSession.test(g.getId())).toList();
-        stale.forEach(g -> g.setStatus(Generator.Status.OFFLINE));
-        return stale;
+        List<Generator> candidates = generators.findStaleOnline(threshold);
+        List<Generator> marked = new ArrayList<>();
+        for (Generator cand : candidates) {
+            Long id = cand.getId();
+            synchronized (lockFor(id)) {
+                if (hasSession.test(id)) {
+                    continue;
+                }
+                generators.findById(id).ifPresent(fresh -> {
+                    if (fresh.getStatus() == Generator.Status.ONLINE
+                            && !hasSession.test(id)
+                            && (fresh.getLastHeartbeatAt() == null || fresh.getLastHeartbeatAt().isBefore(threshold))) {
+                        fresh.setStatus(Generator.Status.OFFLINE);
+                        marked.add(fresh);
+                    }
+                });
+            }
+        }
+        return marked;
     }
 }

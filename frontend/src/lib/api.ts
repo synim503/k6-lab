@@ -12,6 +12,7 @@ export class ApiError extends Error {
 
 let csrfToken: string | null = null;
 let csrfHeader = 'X-CSRF-TOKEN';
+let csrfInFlight: Promise<void> | null = null;
 
 export function setCsrf(token: string | null | undefined, header?: string | null) {
   if (token !== undefined) csrfToken = token;
@@ -22,16 +23,43 @@ export function getCsrf() {
   return { token: csrfToken, header: csrfHeader };
 }
 
-async function ensureCsrf() {
+async function ensureCsrf(): Promise<void> {
   if (csrfToken) return;
-  const res = await fetch('/api/v1/auth/me', {
-    credentials: 'same-origin',
-    headers: { Accept: 'application/json' },
-  });
-  if (res.ok) {
-    const json = await res.json();
-    setCsrf(json.csrfToken, json.csrfHeader);
+  if (csrfInFlight) return csrfInFlight;
+  csrfInFlight = (async () => {
+    try {
+      const res = await fetch('/api/v1/auth/me', {
+        credentials: 'same-origin',
+        headers: { Accept: 'application/json' },
+      });
+      if (res.ok) {
+        const json = await res.json();
+        setCsrf(json.csrfToken, json.csrfHeader);
+      }
+    } finally {
+      csrfInFlight = null;
+    }
+  })();
+  return csrfInFlight;
+}
+
+function isLikelyCsrfForbidden(data: unknown, hadSentCsrf: boolean): boolean {
+  if (!hadSentCsrf) return true;
+  if (data && typeof data === 'object') {
+    const obj = data as Record<string, unknown>;
+    if (obj.csrf === true) return true;
+    if (obj.csrf === false) return false;
+    const code = typeof obj.code === 'string' ? obj.code : '';
+    if (/csrf/i.test(code)) return true;
+    const msg = `${typeof obj.error === 'string' ? obj.error : ''} ${typeof obj.message === 'string' ? obj.message : ''}`;
+    if (/csrf/i.test(msg)) return true;
+    // Обычный RBAC 403 ("Недостаточно прав") не должен вызывать сброс CSRF и повтор мутации
+    return false;
   }
+  if (typeof data === 'string') {
+    return /csrf/i.test(data);
+  }
+  return false;
 }
 
 export interface ApiFetchOptions extends Omit<RequestInit, 'body'> {
@@ -67,6 +95,7 @@ export async function apiFetch<T = any>(url: string, options: ApiFetchOptions = 
         ? JSON.stringify(options.body)
         : undefined;
 
+  const hadSentCsrf = Boolean(csrfToken);
   let res = await fetch(url, {
     ...options,
     method,
@@ -75,8 +104,16 @@ export async function apiFetch<T = any>(url: string, options: ApiFetchOptions = 
     credentials: 'same-origin',
   });
 
-  // Автообновление протухшего CSRF-токена и повторный запрос 1 раз
-  if (isMutating && res.status === 403) {
+  const parseBody = async (response: Response) => {
+    const ct = response.headers.get('content-type') || '';
+    const isJson = ct.includes('application/json');
+    return isJson ? await response.json().catch(() => null) : await response.text().catch(() => '');
+  };
+
+  let data = await parseBody(res);
+
+  // Автообновление протухшего CSRF-токена и повторный запрос 1 раз (но НЕ на обычный RBAC 403)
+  if (isMutating && res.status === 403 && isLikelyCsrfForbidden(data, hadSentCsrf)) {
     csrfToken = null;
     await ensureCsrf();
     if (csrfToken) {
@@ -87,16 +124,13 @@ export async function apiFetch<T = any>(url: string, options: ApiFetchOptions = 
         body: payload,
         credentials: 'same-origin',
       });
+      data = await parseBody(res);
     }
   }
 
   if (res.status === 401 && !options.skipAuthRedirect) {
     window.dispatchEvent(new CustomEvent('k6:unauthorized'));
   }
-
-  const ct = res.headers.get('content-type') || '';
-  const isJson = ct.includes('application/json');
-  const data = isJson ? await res.json().catch(() => null) : await res.text().catch(() => '');
 
   if (!res.ok) {
     const errMsg =

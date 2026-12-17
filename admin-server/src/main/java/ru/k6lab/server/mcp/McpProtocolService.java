@@ -3,11 +3,13 @@ package ru.k6lab.server.mcp;
 import com.fasterxml.jackson.databind.JsonNode;
 import com.fasterxml.jackson.databind.ObjectMapper;
 import com.fasterxml.jackson.databind.SerializationFeature;
+import jakarta.annotation.PreDestroy;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 import org.springframework.beans.factory.ObjectProvider;
 import org.springframework.boot.info.BuildProperties;
 import org.springframework.scheduling.annotation.Scheduled;
+import org.springframework.security.access.AccessDeniedException;
 import org.springframework.stereotype.Service;
 import org.springframework.web.servlet.mvc.method.annotation.SseEmitter;
 import ru.k6lab.server.mcp.McpSchema.CallContext;
@@ -22,7 +24,14 @@ import java.util.Map;
 import java.util.Optional;
 import java.util.Set;
 import java.util.UUID;
+import java.util.concurrent.ArrayBlockingQueue;
 import java.util.concurrent.ConcurrentHashMap;
+import java.util.concurrent.ExecutorService;
+import java.util.concurrent.Future;
+import java.util.concurrent.RejectedExecutionException;
+import java.util.concurrent.ThreadPoolExecutor;
+import java.util.concurrent.TimeUnit;
+import java.util.concurrent.atomic.AtomicInteger;
 
 /**
  * Диспетчер JSON-RPC 2.0 протокола MCP (Model Context Protocol).
@@ -37,24 +46,84 @@ public class McpProtocolService {
     private static final Set<String> SUPPORTED_VERSIONS = Set.of("2025-06-18", "2025-03-26", "2024-11-05");
     private static final long SESSION_TTL_MS = 6 * 3600_000L;
 
-    public record McpSession(String id, String username, long createdAtMs, SseEmitter emitter) {
+    public static final class McpSession {
+        private final String id;
+        private final String username;
+        private final long createdAtMs;
+        private volatile long lastTouchedMs;
+        private volatile SseEmitter emitter;
+
+        public McpSession(String id, String username, long createdAtMs, SseEmitter emitter) {
+            this.id = id;
+            this.username = username;
+            this.createdAtMs = createdAtMs;
+            this.lastTouchedMs = createdAtMs;
+            this.emitter = emitter;
+        }
+
+        public String id() {
+            return id;
+        }
+
+        public String username() {
+            return username;
+        }
+
+        public long createdAtMs() {
+            return createdAtMs;
+        }
+
+        public long lastTouchedMs() {
+            return lastTouchedMs;
+        }
+
+        public SseEmitter emitter() {
+            return emitter;
+        }
+
+        public void touch() {
+            this.lastTouchedMs = System.currentTimeMillis();
+        }
+
+        void setEmitter(SseEmitter emitter) {
+            this.emitter = emitter;
+            touch();
+        }
     }
 
     public record DispatchResult(Object responsePayload, String assignedSessionId, boolean notificationOnly) {
     }
 
     private final McpToolService toolService;
-    private final ObjectMapper prettyMapper;
+    private final ObjectMapper compactMapper;
     private final String serverVersion;
     private final ConcurrentHashMap<String, McpSession> sessions = new ConcurrentHashMap<>();
+    private final ConcurrentHashMap<String, Future<?>> inFlightKeepAlives = new ConcurrentHashMap<>();
+    private final ExecutorService keepAlivePool;
 
     public McpProtocolService(McpToolService toolService,
                               ObjectMapper springMapper,
                               ObjectProvider<BuildProperties> buildProps) {
         this.toolService = toolService;
-        this.prettyMapper = springMapper.copy().disable(SerializationFeature.WRITE_DATES_AS_TIMESTAMPS);
+        this.compactMapper = springMapper.copy().disable(SerializationFeature.WRITE_DATES_AS_TIMESTAMPS);
         BuildProperties bp = buildProps.getIfAvailable();
-        this.serverVersion = bp != null && bp.getVersion() != null ? bp.getVersion() : "0.1.96";
+        this.serverVersion = bp != null && bp.getVersion() != null ? bp.getVersion() : "0.1.97";
+        AtomicInteger threadNo = new AtomicInteger(1);
+        this.keepAlivePool = new ThreadPoolExecutor(
+                1, 4, 60L, TimeUnit.SECONDS,
+                new ArrayBlockingQueue<>(256),
+                r -> {
+                    Thread t = new Thread(r, "mcp-sse-ka-" + threadNo.getAndIncrement());
+                    t.setDaemon(true);
+                    return t;
+                },
+                new ThreadPoolExecutor.AbortPolicy()
+        );
+    }
+
+    @PreDestroy
+    public void shutdown() {
+        keepAlivePool.shutdownNow();
     }
 
     public String serverVersion() {
@@ -62,13 +131,39 @@ public class McpProtocolService {
     }
 
     public McpSession openSseSession(String username, SseEmitter emitter) {
+        return openOrAttachSseSession(null, username, emitter);
+    }
+
+    public McpSession openOrAttachSseSession(String requestedSessionId, String username, SseEmitter emitter) {
         purgeExpiredSessions();
-        String sessionId = UUID.randomUUID().toString();
-        McpSession session = new McpSession(sessionId, username, System.currentTimeMillis(), emitter);
-        sessions.put(sessionId, session);
-        emitter.onCompletion(() -> sessions.remove(sessionId));
-        emitter.onTimeout(() -> sessions.remove(sessionId));
-        emitter.onError(e -> sessions.remove(sessionId));
+        String sessionId = (requestedSessionId != null && !requestedSessionId.isBlank())
+                ? requestedSessionId.strip()
+                : UUID.randomUUID().toString();
+        final SseEmitter[] previousEmitter = new SseEmitter[1];
+        McpSession session = sessions.compute(sessionId, (sid, existing) -> {
+            if (existing != null) {
+                if (!existing.username().equals(username)) {
+                    throw new AccessDeniedException("Сессия принадлежит другому пользователю");
+                }
+                previousEmitter[0] = existing.emitter();
+                existing.setEmitter(emitter);
+                return existing;
+            }
+            return new McpSession(sid, username, System.currentTimeMillis(), emitter);
+        });
+        if (previousEmitter[0] != null && previousEmitter[0] != emitter) {
+            try {
+                previousEmitter[0].complete();
+            } catch (RuntimeException ignored) {
+            }
+        }
+        Runnable cleanup = () -> {
+            sessions.computeIfPresent(sessionId, (sid, cur) -> cur.emitter() == emitter ? null : cur);
+            inFlightKeepAlives.remove(sessionId);
+        };
+        emitter.onCompletion(cleanup);
+        emitter.onTimeout(cleanup);
+        emitter.onError(e -> cleanup.run());
         return session;
     }
 
@@ -77,24 +172,43 @@ public class McpProtocolService {
         return Optional.ofNullable(sessions.get(sessionId.strip()));
     }
 
+    public void dropSession(String sessionId) {
+        if (sessionId == null || sessionId.isBlank()) return;
+        String sid = sessionId.strip();
+        McpSession removed = sessions.remove(sid);
+        Future<?> ka = inFlightKeepAlives.remove(sid);
+        if (ka != null && !ka.isDone()) {
+            ka.cancel(true);
+        }
+        if (removed != null && removed.emitter() != null) {
+            try {
+                removed.emitter().complete();
+            } catch (RuntimeException ignored) {
+            }
+        }
+    }
+
     public boolean closeSession(String sessionId, String callerUsername) {
         if (sessionId == null || sessionId.isBlank()) return false;
         McpSession s = sessions.get(sessionId.strip());
         if (s == null || !s.username().equals(callerUsername)) {
             return false;
         }
-        sessions.remove(s.id());
-        if (s.emitter() != null) {
-            try {
-                s.emitter().complete();
-            } catch (RuntimeException ignored) {
-            }
-        }
+        dropSession(s.id());
         return true;
     }
 
     public DispatchResult dispatch(JsonNode payload, String incomingSessionId, CallContext ctx) {
         purgeExpiredSessions();
+        if (incomingSessionId != null && !incomingSessionId.isBlank()) {
+            McpSession existing = sessions.get(incomingSessionId.strip());
+            if (existing != null) {
+                if (!existing.username().equals(ctx.username())) {
+                    throw new AccessDeniedException("Сессия принадлежит другому пользователю");
+                }
+                existing.touch();
+            }
+        }
         if (payload == null || payload.isNull()) {
             return new DispatchResult(jsonRpcError(null, -32700, "Пустое тело JSON-RPC запроса"), null, false);
         }
@@ -141,7 +255,7 @@ public class McpProtocolService {
         boolean hasId = req.has("id") && !req.get("id").isNull();
         Object id = hasId ? extractId(req.get("id")) : null;
         String method = req.hasNonNull("method") ? req.get("method").asText("").strip() : "";
-        JsonNode params = req.has("params") && !req.get("params").isNull() ? req.get("params") : prettyMapper.createObjectNode();
+        JsonNode params = req.has("params") && !req.get("params").isNull() ? req.get("params") : compactMapper.createObjectNode();
 
         if (method.isEmpty()) {
             return hasId
@@ -170,6 +284,8 @@ public class McpProtocolService {
                 case "prompts/get" -> new SingleResult(handlePromptsGet(id, params), null);
                 default -> new SingleResult(jsonRpcError(id, -32601, "Метод MCP не поддерживается: " + method), null);
             };
+        } catch (AccessDeniedException e) {
+            throw e;
         } catch (IllegalArgumentException e) {
             return new SingleResult(jsonRpcError(id, -32602, e.getMessage() != null ? e.getMessage() : "Некорректные параметры"), null);
         } catch (Exception e) {
@@ -185,7 +301,16 @@ public class McpProtocolService {
         String sessionId = incomingSessionId != null && !incomingSessionId.isBlank()
                 ? incomingSessionId.strip()
                 : UUID.randomUUID().toString();
-        sessions.computeIfAbsent(sessionId, sid -> new McpSession(sid, ctx.username(), System.currentTimeMillis(), null));
+        sessions.compute(sessionId, (sid, existing) -> {
+            if (existing != null) {
+                if (!existing.username().equals(ctx.username())) {
+                    throw new AccessDeniedException("Сессия принадлежит другому пользователю");
+                }
+                existing.touch();
+                return existing;
+            }
+            return new McpSession(sid, ctx.username(), System.currentTimeMillis(), null);
+        });
 
         Map<String, Object> capabilities = new LinkedHashMap<>();
         capabilities.put("tools", Map.of("listChanged", false));
@@ -238,16 +363,21 @@ public class McpProtocolService {
 
         JsonNode args = params.has("arguments") && !params.get("arguments").isNull()
                 ? params.get("arguments")
-                : prettyMapper.createObjectNode();
+                : compactMapper.createObjectNode();
 
         try {
             Object rawOut = spec.handler().execute(args, ctx);
             if (rawOut instanceof String textOut) {
                 return jsonRpcResult(id, toolCallPayload(textOut, null, false));
             }
-            String jsonText = prettyMapper.writerWithDefaultPrettyPrinter().writeValueAsString(rawOut);
+            String jsonText = compactMapper.writeValueAsString(rawOut);
             return jsonRpcResult(id, toolCallPayload(jsonText, rawOut, false));
+        } catch (IllegalArgumentException | IllegalStateException e) {
+            log.warn("Ошибка вызова MCP-инструмента {} (пользователь={}): {}", toolName, ctx.username(), e.getMessage());
+            String msg = e.getMessage() != null && !e.getMessage().isBlank() ? e.getMessage() : e.toString();
+            return jsonRpcResult(id, toolCallPayload("Ошибка выполнения " + toolName + ": " + msg, null, true));
         } catch (Exception e) {
+            log.error("Непредвиденная ошибка выполнения MCP-инструмента {} (пользователь={})", toolName, ctx.username(), e);
             String msg = e.getMessage() != null && !e.getMessage().isBlank() ? e.getMessage() : e.toString();
             return jsonRpcResult(id, toolCallPayload("Ошибка выполнения " + toolName + ": " + msg, null, true));
         }
@@ -261,13 +391,13 @@ public class McpProtocolService {
                     "Требуется роль " + spec.minRole() + " (ваша роль: " + ctx.role() + ")"
             );
         }
-        JsonNode effArgs = args != null && !args.isNull() ? args : prettyMapper.createObjectNode();
+        JsonNode effArgs = args != null && !args.isNull() ? args : compactMapper.createObjectNode();
         long t0 = System.nanoTime();
         Object result = spec.handler().execute(effArgs, ctx);
         long elapsedMs = Math.max(1L, (System.nanoTime() - t0) / 1_000_000L);
         String formatted = result instanceof String s
                 ? s
-                : prettyMapper.writerWithDefaultPrettyPrinter().writeValueAsString(result);
+                : compactMapper.writerWithDefaultPrettyPrinter().writeValueAsString(result);
 
         Map<String, Object> out = new LinkedHashMap<>();
         out.put("ok", true);
@@ -293,7 +423,7 @@ public class McpProtocolService {
                 .orElseThrow(() -> new IllegalArgumentException("Промпт не найден: " + name));
         JsonNode args = params.has("arguments") && !params.get("arguments").isNull()
                 ? params.get("arguments")
-                : prettyMapper.createObjectNode();
+                : compactMapper.createObjectNode();
         String text = spec.renderer().render(args);
 
         Map<String, Object> result = new LinkedHashMap<>();
@@ -306,7 +436,7 @@ public class McpProtocolService {
     }
 
     public void sendOverSse(SseEmitter emitter, Object payload) throws IOException {
-        String json = prettyMapper.writeValueAsString(payload);
+        String json = compactMapper.writeValueAsString(payload);
         synchronized (emitter) {
             emitter.send(SseEmitter.event().name("message").data(json));
         }
@@ -314,17 +444,33 @@ public class McpProtocolService {
 
     @Scheduled(fixedDelay = 20_000)
     public void keepAliveSseSessions() {
+        inFlightKeepAlives.keySet().removeIf(sid -> !sessions.containsKey(sid));
         for (var entry : sessions.entrySet()) {
-            SseEmitter emitter = entry.getValue().emitter();
+            String sid = entry.getKey();
+            McpSession session = entry.getValue();
+            SseEmitter emitter = session.emitter();
             if (emitter == null) {
                 continue;
             }
+            Future<?> prev = inFlightKeepAlives.get(sid);
+            if (prev != null && !prev.isDone()) {
+                log.warn("SSE-сессия MCP {} зависла при записи keep-alive — закрываем и удаляем", sid);
+                dropSession(sid);
+                continue;
+            }
             try {
-                synchronized (emitter) {
-                    emitter.send(SseEmitter.event().comment("ka"));
-                }
-            } catch (IOException | IllegalStateException ex) {
-                sessions.remove(entry.getKey());
+                Future<?> task = keepAlivePool.submit(() -> {
+                    try {
+                        synchronized (emitter) {
+                            emitter.send(SseEmitter.event().comment("ka"));
+                        }
+                    } catch (IOException | RuntimeException ex) {
+                        dropSession(sid);
+                    }
+                });
+                inFlightKeepAlives.put(sid, task);
+            } catch (RejectedExecutionException ignored) {
+                // пул занят другими keep-alive задачами — проверим зависание на следующем тике
             }
         }
     }
@@ -364,6 +510,6 @@ public class McpProtocolService {
 
     private void purgeExpiredSessions() {
         long now = System.currentTimeMillis();
-        sessions.entrySet().removeIf(e -> e.getValue().emitter() == null && now - e.getValue().createdAtMs() > SESSION_TTL_MS);
+        sessions.entrySet().removeIf(e -> e.getValue().emitter() == null && now - e.getValue().lastTouchedMs() > SESSION_TTL_MS);
     }
 }

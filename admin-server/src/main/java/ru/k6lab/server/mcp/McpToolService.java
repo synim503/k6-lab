@@ -65,6 +65,7 @@ import ru.k6lab.server.testdata.ScriptDataFile;
 import ru.k6lab.server.user.Role;
 
 import java.io.ByteArrayInputStream;
+import java.io.ByteArrayOutputStream;
 import java.io.IOException;
 import java.nio.ByteBuffer;
 import java.nio.charset.CharacterCodingException;
@@ -72,17 +73,22 @@ import java.nio.charset.CodingErrorAction;
 import java.nio.charset.StandardCharsets;
 import java.time.Instant;
 import java.util.ArrayList;
+import java.util.Arrays;
 import java.util.Base64;
 import java.util.Collection;
 import java.util.Comparator;
 import java.util.HashMap;
 import java.util.LinkedHashMap;
+import java.util.LinkedHashSet;
 import java.util.List;
 import java.util.Locale;
 import java.util.Map;
 import java.util.Optional;
 import java.util.Set;
 import java.util.regex.Pattern;
+import java.util.stream.Stream;
+import java.util.zip.ZipEntry;
+import java.util.zip.ZipInputStream;
 
 import static ru.k6lab.server.mcp.McpSchema.optBool;
 import static ru.k6lab.server.mcp.McpSchema.optDouble;
@@ -375,16 +381,20 @@ public class McpToolService {
                 this::overviewTool
         ));
 
+        List<String> runStatusEnum = Stream.concat(
+                Arrays.stream(RunStatus.values()).map(Enum::name),
+                Stream.of("STOPPED", "CANCELLED")
+        ).distinct().toList();
+
         list.add(new ToolSpec(
                 "k6lab_list_runs",
                 CAT_ANALYTICS,
                 "Список и поиск запусков",
-                "Поиск нагрузочных прогонов с фильтрацией по скрипту, статусу (RUNNING, FINISHED, FAILED, STOPPED, QUEUED), группе или текстовому запросу.",
+                "Поиск нагрузочных прогонов с фильтрацией по скрипту, статусу (QUEUED, PREPARING, RUNNING, STOPPING, FINISHED, FAILED, ABORTED), группе или текстовому запросу.",
                 Role.VIEWER, true, false, true,
                 schema()
                         .integer("scriptId", "Фильтр по ID скрипта (необязательно)", false)
-                        .strEnum("status", "Фильтр по точному статусу запуска",
-                                List.of("QUEUED", "PREPARING", "RUNNING", "STOPPING", "FINISHED", "STOPPED", "FAILED", "CANCELLED"), false)
+                        .strEnum("status", "Фильтр по точному статусу запуска", runStatusEnum, false)
                         .str("group", "Группа фильтра (active, finished, failed, baseline)", false)
                         .str("query", "Поиск по названию скрипта, профиля или ID", false)
                         .integer("page", "Номер страницы с 0 (по умолчанию 0)", false)
@@ -394,7 +404,7 @@ public class McpToolService {
                 (args, ctx) -> {
                     Long scriptId = optLong(args, "scriptId");
                     String stRaw = optStr(args, "status");
-                    RunStatus st = stRaw != null ? RunStatus.valueOf(stRaw.toUpperCase(Locale.ROOT)) : null;
+                    RunStatus st = parseMcpRunStatus(stRaw);
                     String group = optStr(args, "group");
                     String q = optStr(args, "query");
                     int page = optInt(args, "page", 0, 0, 10_000);
@@ -1389,7 +1399,7 @@ public class McpToolService {
                 "k6lab_check_prometheus_sources",
                 CAT_INFRA,
                 "Проверка источников Prometheus (ADMIN)",
-                "Проверяет подключение и отзывчивость основного и всех дополнительных источников Prometheus/VictoriaMetrics (пинг, число доступных метрик и задержка в мс без раскрытия секретов).",
+                "Проверяет подключение и отзывчивость основного и всех дополнительных источников Prometheus/VictoriaMetrics (быстрый пинг и задержка в мс без раскрытия секретов).",
                 Role.ADMIN, true, false, true,
                 schema()
                         .bool("ping", "Выполнить живую сетевую проверку каждого источника (по умолчанию true)", false)
@@ -1527,14 +1537,31 @@ public class McpToolService {
                 end = start.plusSeconds(60);
             }
             long spanSec = Math.max(15L, end.getEpochSecond() - start.getEpochSecond());
-            int autoStep = (int) Math.max(5L, Math.min(300L, spanSec / 120L));
-            int stepSec = optInt(args, "stepSec", autoStep, 1, 3600);
+            int minStep = Math.max(1, (int) Math.ceil(spanSec / 10_000.0));
+            int autoStep = Math.max(minStep, (int) Math.max(5L, Math.min(300L, spanSec / 120L)));
+            int requestedStep = optInt(args, "stepSec", autoStep, 1, 86_400);
+            int stepSec = Math.max(minStep, requestedStep);
 
-            List<PrometheusClient.Point> points = prom.rangePoints(p, expanded, start, end, stepSec);
-            List<Map<String, Object>> ptDtos = points.stream().map(pt -> Map.<String, Object>of(
-                    "ts", Instant.ofEpochMilli((long) (pt.ts() * 1000.0)).toString(),
-                    "value", pt.value()
-            )).toList();
+            List<PrometheusClient.Series> allSeries = prom.rangeSeries(p, expanded, start, end, stepSec);
+            List<Map<String, Object>> seriesDtos = new ArrayList<>();
+            int totalPoints = 0;
+            for (PrometheusClient.Series sr : allSeries.stream().limit(100).toList()) {
+                List<Map<String, Object>> ptDtos = sr.points().stream().map(pt -> Map.<String, Object>of(
+                        "ts", Instant.ofEpochMilli((long) (pt.ts() * 1000.0)).toString(),
+                        "value", pt.value()
+                )).toList();
+                totalPoints += ptDtos.size();
+                Map<String, Object> sm = new LinkedHashMap<>();
+                sm.put("labels", sr.labels());
+                sm.put("labelText", sr.labelText());
+                sm.put("pointsCount", ptDtos.size());
+                sm.put("points", ptDtos);
+                seriesDtos.add(sm);
+            }
+            @SuppressWarnings("unchecked")
+            List<Map<String, Object>> firstPts = seriesDtos.isEmpty()
+                    ? List.of()
+                    : (List<Map<String, Object>>) seriesDtos.get(0).get("points");
 
             Map<String, Object> out = new LinkedHashMap<>();
             out.put("ok", true);
@@ -1544,8 +1571,10 @@ public class McpToolService {
             out.put("start", start.toString());
             out.put("end", end.toString());
             out.put("stepSec", stepSec);
-            out.put("pointsCount", ptDtos.size());
-            out.put("points", ptDtos);
+            out.put("totalSeries", allSeries.size());
+            out.put("series", seriesDtos);
+            out.put("pointsCount", totalPoints);
+            out.put("points", firstPts);
             return out;
         }
 
@@ -1608,6 +1637,8 @@ public class McpToolService {
                 byte[] zipBytes = scripts.zipBytes(targetVer);
                 Map<String, String> sourceFiles = new LinkedHashMap<>();
                 Map<String, String> binaryFiles = new LinkedHashMap<>();
+                boolean contentTruncated = false;
+                List<String> omittedFiles = new ArrayList<>();
                 if (filePath != null) {
                     String safePath = ZipUtil.safePath(filePath);
                     if (safePath == null) {
@@ -1624,25 +1655,41 @@ public class McpToolService {
                         binaryFiles.put(safePath, Base64.getEncoder().encodeToString(raw));
                     }
                 } else if (targetVer.getFiles() != null) {
-                    long budget = 128 * 1024L;
+                    final long maxInlineBudget = 128 * 1024L;
+                    long budget = maxInlineBudget;
+                    Set<String> candidatePaths = new LinkedHashSet<>();
                     for (ScriptVersion.FileEntry fe : targetVer.getFiles()) {
                         String p = fe.path();
-                        if (p == null) continue;
-                        if (!isInlineSourceExt(p) || fe.size() > budget) continue;
-                        byte[] raw = ZipUtil.read(new ByteArrayInputStream(zipBytes), p);
-                        if (raw != null) {
-                            String text = tryDecodeUtf8(raw);
-                            if (text != null) {
-                                budget -= raw.length;
-                                sourceFiles.put(p, text);
-                                if (budget <= 0) break;
-                            }
+                        if (p != null && isInlineSourceExt(p) && fe.size() <= maxInlineBudget) {
+                            candidatePaths.add(p);
+                        }
+                    }
+                    Map<String, byte[]> extracted = readSelectedZipEntries(zipBytes, candidatePaths, maxInlineBudget * 2);
+                    for (ScriptVersion.FileEntry fe : targetVer.getFiles()) {
+                        String p = fe.path();
+                        if (p == null || !isInlineSourceExt(p)) {
+                            continue;
+                        }
+                        byte[] raw = extracted.get(p);
+                        if (raw == null || fe.size() > budget || raw.length > budget || budget <= 0) {
+                            contentTruncated = true;
+                            omittedFiles.add(p);
+                            continue;
+                        }
+                        String text = tryDecodeUtf8(raw);
+                        if (text != null) {
+                            budget -= raw.length;
+                            sourceFiles.put(p, text);
                         }
                     }
                 }
                 out.put("sourceFiles", sourceFiles);
                 if (!binaryFiles.isEmpty()) {
                     out.put("binaryFiles", binaryFiles);
+                }
+                out.put("contentTruncated", contentTruncated);
+                if (contentTruncated) {
+                    out.put("omittedFiles", omittedFiles);
                 }
             }
         }
@@ -2550,9 +2597,7 @@ public class McpToolService {
         long t0 = System.nanoTime();
         try {
             prom.ping(p);
-            int metricsCount = prom.metricNames(p).size();
             m.put("ok", true);
-            m.put("metricsCount", metricsCount);
             m.put("elapsedMs", Math.max(1L, (System.nanoTime() - t0) / 1_000_000L));
         } catch (IOException | RuntimeException e) {
             m.put("ok", false);
@@ -2560,6 +2605,57 @@ public class McpToolService {
             m.put("error", e.getMessage() != null ? e.getMessage() : e.toString());
         }
         return m;
+    }
+
+    private static RunStatus parseMcpRunStatus(String raw) {
+        if (raw == null || raw.isBlank()) {
+            return null;
+        }
+        String norm = raw.strip().toUpperCase(Locale.ROOT);
+        return switch (norm) {
+            case "STOPPED", "CANCELLED" -> RunStatus.ABORTED;
+            default -> RunStatus.valueOf(norm);
+        };
+    }
+
+    private static Map<String, byte[]> readSelectedZipEntries(byte[] zipBytes, Set<String> wantedPaths, long maxTotalBytes) throws IOException {
+        if (zipBytes == null || wantedPaths == null || wantedPaths.isEmpty()) {
+            return Map.of();
+        }
+        Map<String, byte[]> out = new LinkedHashMap<>();
+        long totalRead = 0L;
+        byte[] buf = new byte[16 * 1024];
+        try (ZipInputStream in = new ZipInputStream(new ByteArrayInputStream(zipBytes))) {
+            ZipEntry e;
+            while ((e = in.getNextEntry()) != null) {
+                if (e.isDirectory()) {
+                    continue;
+                }
+                String sp = ZipUtil.safePath(e.getName());
+                if (sp == null || !wantedPaths.contains(sp)) {
+                    continue;
+                }
+                ByteArrayOutputStream bos = new ByteArrayOutputStream();
+                boolean overflow = false;
+                int n;
+                while ((n = in.read(buf)) > 0) {
+                    if (totalRead + n > maxTotalBytes) {
+                        overflow = true;
+                        break;
+                    }
+                    totalRead += n;
+                    bos.write(buf, 0, n);
+                }
+                if (overflow) {
+                    break;
+                }
+                out.put(sp, bos.toByteArray());
+                if (out.size() == wantedPaths.size()) {
+                    break;
+                }
+            }
+        }
+        return out;
     }
 
     private Map<String, Object> scheduleItemDto(ScheduledRunStore.Item it, Map<Long, String> genNames) {

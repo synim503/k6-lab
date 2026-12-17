@@ -15,7 +15,15 @@ import java.util.List;
 public record RunPlan(Script script, ScriptVersion version, List<LoadOperation> operations, List<StepPlan> steps,
                       int gracefulStopSec, int gracefulRampDownSec, GeneratedConfig generated, JsonNode config,
                       String configJson, List<String> errors, List<String> warnings, int generatorCount,
-                      JsonNode baseConfig, List<String> overridePaths) {
+                      JsonNode baseConfig, List<String> overridePaths, boolean fromProfile) {
+
+    public RunPlan(Script script, ScriptVersion version, List<LoadOperation> operations, List<StepPlan> steps,
+                   int gracefulStopSec, int gracefulRampDownSec, GeneratedConfig generated, JsonNode config,
+                   String configJson, List<String> errors, List<String> warnings, int generatorCount,
+                   JsonNode baseConfig, List<String> overridePaths) {
+        this(script, version, operations, steps, gracefulStopSec, gracefulRampDownSec, generated, config,
+                configJson, errors, warnings, generatorCount, baseConfig, overridePaths, false);
+    }
 
     public boolean ok() {
         return errors.isEmpty() && config != null;
@@ -30,14 +38,15 @@ public record RunPlan(Script script, ScriptVersion version, List<LoadOperation> 
 
     /** Фактически настроенная длительность прогрева в секундах (0, если прогрев не задан). */
     public int warmupSec() {
-        if (operations == null || operations.isEmpty()) {
-            return 0;
-        }
-        return operations.stream()
+        int opWarm = (operations == null || operations.isEmpty()) ? 0 : operations.stream()
                 .filter(LoadOperation::isEnabled)
                 .map(LoadOperation::toSpec)
                 .mapToInt(ru.k6lab.core.k6config.K6ConfigGenerator::warmupEndSec)
                 .max()
                 .orElse(0);
+        if (opWarm > 0) {
+            return opWarm;
+        }
+        return !fromProfile && script != null && script.getWarmupSec() > 0 ? script.getWarmupSec() : 0;
     }
 }

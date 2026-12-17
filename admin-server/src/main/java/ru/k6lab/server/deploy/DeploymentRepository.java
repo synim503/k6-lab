@@ -1,5 +1,7 @@
 package ru.k6lab.server.deploy;
 
+import org.springframework.data.domain.PageRequest;
+import org.springframework.data.domain.Pageable;
 import org.springframework.data.jpa.repository.JpaRepository;
 import org.springframework.data.jpa.repository.Modifying;
 import org.springframework.data.jpa.repository.Query;
@@ -10,9 +12,33 @@ import java.util.Optional;
 
 public interface DeploymentRepository extends JpaRepository<Deployment, Long> {
 
-    List<Deployment> findTop50ByGeneratorIdOrderByStartedAtDesc(Long generatorId);
+    @Query("select new ru.k6lab.server.deploy.Deployment("
+            + "d.id, d.generatorId, d.targetHost, d.operation, d.status, "
+            + "d.error, d.startedBy, d.startedAt, d.finishedAt) "
+            + "from Deployment d where d.generatorId = :generatorId order by d.startedAt desc")
+    List<Deployment> findSummariesByGeneratorIdOrderByStartedAtDesc(@Param("generatorId") Long generatorId, Pageable pageable);
 
-    List<Deployment> findTop50ByOrderByStartedAtDesc();
+    @Query("select new ru.k6lab.server.deploy.Deployment("
+            + "d.id, d.generatorId, d.targetHost, d.operation, d.status, "
+            + "d.error, d.startedBy, d.startedAt, d.finishedAt) "
+            + "from Deployment d order by d.startedAt desc")
+    List<Deployment> findSummariesOrderByStartedAtDesc(Pageable pageable);
+
+    default List<Deployment> findRecentSummaries(int limit) {
+        return findSummariesOrderByStartedAtDesc(PageRequest.of(0, Math.max(1, limit)));
+    }
+
+    default List<Deployment> findRecentSummariesByGeneratorId(Long generatorId, int limit) {
+        return findSummariesByGeneratorIdOrderByStartedAtDesc(generatorId, PageRequest.of(0, Math.max(1, limit)));
+    }
+
+    default List<Deployment> findTop50ByGeneratorIdOrderByStartedAtDesc(Long generatorId) {
+        return findRecentSummariesByGeneratorId(generatorId, 50);
+    }
+
+    default List<Deployment> findTop50ByOrderByStartedAtDesc() {
+        return findRecentSummaries(50);
+    }
 
     Optional<Deployment> findFirstByGeneratorIdAndStatusIn(Long generatorId, List<Deployment.Status> statuses);
 

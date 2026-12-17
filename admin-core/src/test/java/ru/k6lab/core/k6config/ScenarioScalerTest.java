@@ -50,5 +50,15 @@ class ScenarioScalerTest {
         assertThat(it.path("iterations").asLong()).isEqualTo(100);
         assertThat(it.path("vus").asLong()).isEqualTo(5);
         assertThat(ScenarioScaler.scale(json("{\"executor\":\"constant-vus\",\"vus\":10}"), 1.0)).isFalse();
+
+        // maxVUs гарантированно >= vus и >= preAllocatedVUs (в т.ч. когда vus поднят до числа генераторов)
+        ObjectNode ext = json("{\"executor\":\"externally-controlled\",\"vus\":2,\"maxVUs\":4,\"duration\":\"5m\"}");
+        assertThat(ScenarioScaler.scale(ext, 1.2, 10)).isTrue();
+        assertThat(ext.path("vus").asLong()).isEqualTo(10);
+        assertThat(ext.path("maxVUs").asLong()).isGreaterThanOrEqualTo(10);
+
+        ObjectNode arr = json("{\"executor\":\"constant-arrival-rate\",\"rate\":10,\"timeUnit\":\"1s\",\"duration\":\"1m\",\"preAllocatedVUs\":50,\"maxVUs\":30}");
+        assertThat(ScenarioScaler.scale(arr, 0.5)).isTrue();
+        assertThat(arr.path("maxVUs").asLong()).isEqualTo(50);
     }
 }

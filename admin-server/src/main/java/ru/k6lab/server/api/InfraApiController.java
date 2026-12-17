@@ -98,18 +98,20 @@ public class InfraApiController {
     // ==================== Generators ====================
 
     @GetMapping("/generators")
-    public Map<String, Object> listGenerators(HttpServletRequest req) {
+    public Map<String, Object> listGenerators(HttpServletRequest req, Authentication auth) {
         List<GeneratorView> all = generatorViews.all();
         long outdated = all.stream().filter(GeneratorView::hasDrift).count();
         String defUrl = props.getPublicUrl() != null && !props.getPublicUrl().isBlank()
                 ? props.getPublicUrl()
                 : "ws://" + req.getServerName() + ":" + props.getAgentPort() + "/agent/ws";
+        boolean isAdmin = auth != null && auth.getAuthorities().stream()
+                .anyMatch(a -> "ROLE_ADMIN".equals(a.getAuthority()));
 
         Map<String, Object> out = new LinkedHashMap<>();
         out.put("items", all.stream().map(DashboardApiController::toGenDto).toList());
         out.put("outdatedCount", outdated);
         out.put("defaultServerUrl", defUrl);
-        out.put("sshCredentials", sshCreds.list().stream().map(c -> Map.of(
+        out.put("sshCredentials", !isAdmin ? List.of() : sshCreds.list().stream().map(c -> Map.of(
                 "id", c.getId(),
                 "name", c.getName(),
                 "username", c.getUsername(),
@@ -141,8 +143,7 @@ public class InfraApiController {
 
         Map<String, Object> out = new LinkedHashMap<>();
         out.put("generator", dto);
-        out.put("history", deployments.findTop50ByGeneratorIdOrderByStartedAtDesc(id).stream()
-                .limit(20)
+        out.put("history", deployments.findRecentSummariesByGeneratorId(id, 20).stream()
                 .map(DashboardApiController::toDeploymentDto)
                 .toList());
         out.put("agents", distributions.findByKindOrderByCreatedAtDesc(DistributionArtifact.Kind.AGENT).stream()
@@ -309,13 +310,15 @@ public class InfraApiController {
     // ==================== Deployments ====================
 
     @GetMapping("/deployments")
+    @PreAuthorize("hasAnyRole('ADMIN', 'USER')")
     public Map<String, Object> listDeployments() {
-        return Map.of("items", deployments.findTop50ByOrderByStartedAtDesc().stream()
+        return Map.of("items", deployments.findRecentSummaries(50).stream()
                 .map(DashboardApiController::toDeploymentDto)
                 .toList());
     }
 
     @GetMapping("/deployments/{id}")
+    @PreAuthorize("hasAnyRole('ADMIN', 'USER')")
     public Map<String, Object> deploymentDetail(@PathVariable Long id) {
         Deployment d = deployments.findById(id).orElseThrow(() -> new NoSuchElementException("Операция не найдена"));
         Map<String, Object> m = DashboardApiController.toDeploymentDto(d);

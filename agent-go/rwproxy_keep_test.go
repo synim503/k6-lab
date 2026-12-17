@@ -15,7 +15,9 @@ func TestConvertSeriesDropsHistogramsNotInKeep(t *testing.T) {
 	// обычная серия (счётчик) проходит всегда
 	in = append(in, TimeSeries{Labels: []Label{{"__name__", "k6_iterations_total"}, {"scenario", "pay"}}, Samples: []Sample{{5, 1000}}})
 
-	out, conv := convertSeries(in, map[string]bool{"k6_iteration_duration_seconds": true, "k6_http_req_duration_seconds": true})
+	keep := map[string]bool{"k6_iteration_duration_seconds": true, "k6_http_req_duration_seconds": true}
+	pKeep := newRWProxyState(keep, nil)
+	out, conv := pKeep.convertClassicAggregated(in)
 	if conv != 2 {
 		t.Fatalf("преобразованных гистограмм %d, ожидалось 2", conv)
 	}
@@ -34,8 +36,15 @@ func TestConvertSeriesDropsHistogramsNotInKeep(t *testing.T) {
 		t.Fatalf("нужные серии потеряны: %v", names)
 	}
 
+	// проверяем также NATIVE-режим
+	nativeOut := filterSeriesNative(in, keep, nil)
+	if len(nativeOut) != 3 { // 2 гистограммы из keep + 1 счётчик
+		t.Fatalf("в native-режиме ожидалось 3 серии, получено %d", len(nativeOut))
+	}
+
 	// без keep остаются все три
-	_, all := convertSeries(in, nil)
+	pAll := newRWProxyState(nil, nil)
+	_, all := pAll.convertClassicAggregated(in)
 	if all != 3 {
 		t.Fatalf("без фильтра ожидалось 3 гистограммы, получено %d", all)
 	}
@@ -55,7 +64,9 @@ func TestConvertSeriesSendsOnlyAllowedMetrics(t *testing.T) {
 		in = append(in, TimeSeries{Labels: []Label{{"__name__", name}}, Samples: []Sample{{1, 1000}}})
 	}
 	// белый список: остальное отбрасывается, в том числе гистограммы
-	out, _ := convertSeriesAllow(in, nil, []string{"k6_iteration_duration_seconds", "k6_iterations_total", "k6_vus*"})
+	allowList := []string{"k6_iteration_duration_seconds", "k6_iterations_total", "k6_vus*"}
+	pAllow := newRWProxyState(nil, allowList)
+	out, _ := pAllow.convertClassicAggregated(in)
 	names := map[string]int{}
 	for _, ts := range out {
 		for _, l := range ts.Labels {
@@ -73,7 +84,8 @@ func TestConvertSeriesSendsOnlyAllowedMetrics(t *testing.T) {
 		t.Fatalf("метрики из белого списка потеряны: %v", names)
 	}
 	// пустой список - отправляется всё
-	all, _ := convertSeriesAllow(in, nil, nil)
+	pAll := newRWProxyState(nil, nil)
+	all, _ := pAll.convertClassicAggregated(in)
 	if len(all) <= len(out) {
 		t.Fatalf("без белого списка должно уходить больше серий: %d <= %d", len(all), len(out))
 	}

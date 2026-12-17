@@ -97,7 +97,7 @@ function RequeueSplitButton({
         title="Снова добавить в конец очереди"
         className="inline-flex items-center justify-center h-7 px-2 rounded-l-md border border-indigo-300 bg-white text-indigo-600 hover:bg-indigo-50 text-xs cursor-pointer disabled:opacity-50"
       >
-        <RotateCw className="h-3.5 w-3.5" />
+        <RotateCw className={`h-3.5 w-3.5 ${pending ? 'animate-spin' : ''}`} />
       </button>
       <button
         type="button"
@@ -143,16 +143,31 @@ export function DashboardPage() {
   const navigate = useNavigate();
   const qc = useQueryClient();
   const [attnOpen, setAttnOpen] = useState(false);
+  const [requeueingIds, setRequeueingIds] = useState<Set<number>>(new Set());
 
   const { data, isLoading } = useQuery({
     queryKey: ['dashboard'],
     queryFn: () => apiFetch('/api/v1/dashboard'),
-    refetchInterval: 5000,
+    refetchInterval: (query) => {
+      const d = query.state.data as any;
+      const hasActive =
+        (d?.running?.length || 0) > 0 ||
+        (d?.generators || []).some((g: any) => Boolean(g.busy));
+      return hasActive ? 5000 : 25_000;
+    },
+    refetchIntervalInBackground: false,
   });
 
   const requeueMut = useMutation({
     mutationFn: ({ runId, position }: { runId: number; position: 'front' | 'back' }) =>
       apiFetch(`/api/v1/runs/${runId}/requeue`, { method: 'POST', body: { position } }),
+    onMutate: ({ runId }) => {
+      setRequeueingIds((prev) => {
+        const next = new Set(prev);
+        next.add(runId);
+        return next;
+      });
+    },
     onSuccess: (res: any) => {
       toast.success(res?.message || 'Прогон добавлен в очередь', {
         action: { label: 'Расписание', onClick: () => navigate('/schedule') },
@@ -161,6 +176,13 @@ export function DashboardPage() {
       qc.invalidateQueries({ queryKey: ['schedule'] });
     },
     onError: (err: Error) => toast.error(err.message),
+    onSettled: (_data, _err, vars) => {
+      setRequeueingIds((prev) => {
+        const next = new Set(prev);
+        next.delete(vars.runId);
+        return next;
+      });
+    },
   });
 
   if (isLoading || !data) {
@@ -530,7 +552,7 @@ export function DashboardPage() {
                               {canEdit && r.scriptId != null && (
                                 <RequeueSplitButton
                                   runId={r.id}
-                                  pending={requeueMut.isPending}
+                                  pending={requeueingIds.has(r.id)}
                                   onRequeue={(runId, position) => requeueMut.mutate({ runId, position })}
                                 />
                               )}

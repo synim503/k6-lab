@@ -244,23 +244,19 @@ class StepResultSustainedCheckTest {
         assertThat(p95Ev.violated()).isFalse();
         assertThat(p95Ev.value()).isEqualTo(10.0);
 
-        // Проверка макроса {step_range} (подставляет полную длину окна ступени 300s) и режима LAST
+        // Проверка макроса {step_range} (без {range}): вычисляется одним instant-запросом prom.query(..., winEnd) за окно ступени 300s,
+        // чтобы query_range в точке winStart не захватывал данные до начала ступени (H-10)
         PrometheusClient prom = org.mockito.Mockito.mock(PrometheusClient.class);
         var promCfg = new ru.k6lab.server.settings.SettingsService.Prometheus(
                 "http://prom:9090", null, ru.k6lab.server.settings.SettingsService.AuthType.NONE, null, null);
         java.time.Instant winStart = java.time.Instant.parse("2026-11-26T10:00:00Z");
         java.time.Instant winEnd = winStart.plusSeconds(300);
 
-        org.mockito.Mockito.when(prom.rangeSeries(
+        org.mockito.Mockito.when(prom.query(
                         org.mockito.ArgumentMatchers.eq(promCfg),
                         org.mockito.ArgumentMatchers.contains("[300s]"),
-                        org.mockito.ArgumentMatchers.eq(winStart),
-                        org.mockito.ArgumentMatchers.eq(winEnd),
-                        org.mockito.ArgumentMatchers.eq(15)))
-                .thenReturn(List.of(series("vlstorage",
-                        winStart.getEpochSecond(), 3.2,
-                        winStart.plusSeconds(150).getEpochSecond(), 3.8,
-                        winEnd.getEpochSecond(), 4.5)));
+                        org.mockito.ArgumentMatchers.eq(winEnd)))
+                .thenReturn(List.of(new PrometheusClient.Sample(Map.of("instance", "vlstorage"), 4.5)));
 
         StepResultService svc = new StepResultService(null, prom, null, null, null, null, null, null, null);
         List<StepAnalysis.CustomCheckResult> res = svc.evaluateCustomChecks(
@@ -269,6 +265,10 @@ class StepResultSustainedCheckTest {
         assertThat(res).hasSize(1);
         assertThat(res.get(0).ok()).isTrue();
         assertThat(res.get(0).value()).isEqualTo(4.5);
+        assertThat(res.get(0).worstSeries()).isEqualTo("vlstorage");
+        org.mockito.Mockito.verify(prom, org.mockito.Mockito.never())
+                .rangeSeries(org.mockito.ArgumentMatchers.any(), org.mockito.ArgumentMatchers.anyString(),
+                        org.mockito.ArgumentMatchers.any(), org.mockito.ArgumentMatchers.any(), org.mockito.ArgumentMatchers.anyInt());
 
         // Проверка сохранения agg через LoadCriteria и LoadForm
         var stopMap = ru.k6lab.server.load.LoadCriteria.stopToMap(
@@ -276,5 +276,56 @@ class StepResultSustainedCheckTest {
         var parsed = ru.k6lab.server.load.LoadCriteria.customChecks(stopMap);
         assertThat(parsed).extracting(StepAnalysis.CustomCheck::normalizedAgg).containsExactly("P95", "LAST");
         assertThat(ru.k6lab.server.load.LoadForm.CustomCheckForm.of(parsed.get(0)).getAgg()).isEqualTo("P95");
+    }
+
+    @Test
+    void dollarRangeUsesInstantQueryAtStepEndAnd24hStepScalesRangeEvalWindowWithoutBlindSpots() throws Exception {
+        PrometheusClient prom = org.mockito.Mockito.mock(PrometheusClient.class);
+        var promCfg = new ru.k6lab.server.settings.SettingsService.Prometheus(
+                "http://prom:9090", null, ru.k6lab.server.settings.SettingsService.AuthType.NONE, null, null);
+        java.time.Instant winStart = java.time.Instant.parse("2026-11-26T00:00:00Z");
+
+        // 1. Правило с Grafana макросом $__range без {range} также идёт одним instant-запросом в точке winEnd
+        var dollarRangeRule = new StepAnalysis.CustomCheck(
+                "Всего ошибок за ступень", "sum(increase(app_errors_total[$__range]))",
+                "LTE", 5.0, "шт", true, false, null, "LAST");
+        java.time.Instant end10m = winStart.plusSeconds(600);
+        org.mockito.Mockito.when(prom.query(
+                        org.mockito.ArgumentMatchers.eq(promCfg),
+                        org.mockito.ArgumentMatchers.contains("[600s]"),
+                        org.mockito.ArgumentMatchers.eq(end10m)))
+                .thenReturn(List.of(new PrometheusClient.Sample(Map.of("app", "payments"), 2.0)));
+
+        StepResultService svc = new StepResultService(null, prom, null, null, null, null, null, null, null);
+        List<StepAnalysis.CustomCheckResult> instantRes = svc.evaluateCustomChecks(
+                List.of(dollarRangeRule), 9L, winStart, end10m, 600, Map.of(), promCfg, 3, 60);
+        assertThat(instantRes).singleElement().satisfies(r -> {
+            assertThat(r.ok()).isTrue();
+            assertThat(r.value()).isEqualTo(2.0);
+        });
+        org.mockito.Mockito.verify(prom, org.mockito.Mockito.never())
+                .rangeSeries(org.mockito.ArgumentMatchers.any(), org.mockito.ArgumentMatchers.anyString(),
+                        org.mockito.ArgumentMatchers.any(), org.mockito.ArgumentMatchers.any(), org.mockito.ArgumentMatchers.anyInt());
+
+        // 2. На 24-часовой ступени (86400 с -> step = 86400 / 240 = 360 с > stopWindowSec = 60 с)
+        // evalWindow расширяется до step = 360s, чтобы соседние точки покрывали 100% времени ступени без слепых зон
+        var cpu24hRule = new StepAnalysis.CustomCheck(
+                "CPU 24h", "avg by (instance) (rate(node_cpu_seconds_total[{range}]))",
+                "LTE", 80.0, "%", true, true);
+        java.time.Instant end24h = winStart.plusSeconds(86_400);
+        org.mockito.Mockito.when(prom.rangeSeries(
+                        org.mockito.ArgumentMatchers.eq(promCfg),
+                        org.mockito.ArgumentMatchers.contains("[360s]"),
+                        org.mockito.ArgumentMatchers.eq(winStart),
+                        org.mockito.ArgumentMatchers.eq(end24h),
+                        org.mockito.ArgumentMatchers.eq(360)))
+                .thenReturn(List.of(series("node-01", winStart.getEpochSecond(), 45.0, end24h.getEpochSecond(), 48.0)));
+
+        List<StepAnalysis.CustomCheckResult> res24h = svc.evaluateCustomChecks(
+                List.of(cpu24hRule), 9L, winStart, end24h, 86_400, Map.of(), promCfg, 3, 60);
+        assertThat(res24h).singleElement().satisfies(r -> {
+            assertThat(r.ok()).isTrue();
+            assertThat(r.value()).isEqualTo(48.0);
+        });
     }
 }

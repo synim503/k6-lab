@@ -96,10 +96,16 @@ class RunMonitorMaxSearchAutoStopTest {
                 wallMidStep3.minusSeconds(15), wallMidStep3, null, 3);
         verify(orchestrator, never()).stop(anyLong(), anyString());
 
-        // 3. Как только ступень 3 завершилась (wall >= s3.holdEndAt) — тест останавливается до ступени 4
-        Instant wallEndStep3 = s3.getHoldEndAt();
+        // 3. Пока время данных (now) с учётом lag=15 с ещё не достигло s3.holdEndAt — преждевременной остановки нет
+        Instant wallAtHoldEnd = s3.getHoldEndAt();
+        monitor.evaluateStop(run, null, st, steps, s3, true, 285, 15, 60, failingRows(), List.of(),
+                wallAtHoldEnd.minusSeconds(15), wallAtHoldEnd, null, 3);
+        verify(orchestrator, never()).stop(anyLong(), anyString());
+
+        // Как только данные ступени 3 дошли до конца (now >= s3.holdEndAt) — тест останавливается
+        Instant wallAfterLag = s3.getHoldEndAt().plusSeconds(15);
         monitor.evaluateStop(run, null, st, steps, s4, false, 0, 15, 60, failingRows(), List.of(),
-                wallEndStep3.minusSeconds(15), wallEndStep3, null, 4);
+                s3.getHoldEndAt(), wallAfterLag, null, 4);
 
         ArgumentCaptor<String> reasonCap = ArgumentCaptor.forClass(String.class);
         verify(orchestrator, times(1)).stop(eq(42L), reasonCap.capture());
@@ -110,7 +116,7 @@ class RunMonitorMaxSearchAutoStopTest {
 
         // 4. Повторный тик не вызывает stop() второй раз
         monitor.evaluateStop(run, null, st, steps, s4, false, 0, 15, 60, failingRows(), List.of(),
-                wallEndStep3.plusSeconds(5), wallEndStep3.plusSeconds(5), null, 4);
+                s3.getHoldEndAt().plusSeconds(5), wallAfterLag.plusSeconds(5), null, 4);
         verify(orchestrator, times(1)).stop(anyLong(), anyString());
     }
 
@@ -138,8 +144,14 @@ class RunMonitorMaxSearchAutoStopTest {
         assertThat(st.pendingStopAfterStep).isEqualTo(2);
         assertThat(st.pendingStopAt).isEqualTo(s2.getHoldEndAt());
 
-        monitor.evaluateStop(run, null, st, steps, s2, true, 300, 15, 60, failingRows(), List.of(),
+        // Пока now < holdEndAt (из-за lag=15 с) — ждём прихода последних данных ступени 2
+        monitor.evaluateStop(run, null, st, steps, s2, true, 285, 15, 60, failingRows(), List.of(),
                 s2.getHoldEndAt().minusSeconds(15), s2.getHoldEndAt(), null, 2);
+        verify(orchestrator, never()).stop(anyLong(), anyString());
+
+        // Когда now достигает s2.holdEndAt — останавливаем
+        monitor.evaluateStop(run, null, st, steps, s2, true, 300, 15, 60, failingRows(), List.of(),
+                s2.getHoldEndAt(), s2.getHoldEndAt().plusSeconds(15), null, 2);
         verify(orchestrator, times(1)).stop(eq(43L), anyString());
     }
 
@@ -283,5 +295,118 @@ class RunMonitorMaxSearchAutoStopTest {
         monitor.evaluateStop(run, null, st, List.of(s1), s1, true, 35, 30, 60, List.of(), breach,
                 t0.plusSeconds(35), t0.plusSeconds(50), null, 1);
         verify(orchestrator, times(1)).stop(eq(79L), anyString());
+    }
+
+    @Test
+    void liveRowsRespectsPerOperationOpRatesDroppedPctAndAvoidsDuplicateQueries() throws Exception {
+        PrometheusClient prom = mock(PrometheusClient.class);
+        SettingsService settings = mock(SettingsService.class);
+        org.mockito.Mockito.when(settings.pushIntervalSec()).thenReturn(5);
+        MetricNamesService names = mock(MetricNamesService.class);
+        org.mockito.Mockito.when(names.names()).thenReturn(ru.k6lab.core.prom.PromQueries.Names.defaults());
+        RunOrchestrator orchestrator = mock(RunOrchestrator.class);
+        RunLogService logs = mock(RunLogService.class);
+
+        RunMonitor monitor = new RunMonitor(
+                mock(RunService.class), orchestrator, prom, settings, names,
+                mock(RunEventBroadcaster.class), logs,
+                mock(ru.k6lab.server.result.StepResultService.class),
+                mock(ru.k6lab.server.result.ChartVariableStore.class));
+
+        var promCfg = new SettingsService.Prometheus("http://prom:9090", "http://prom:9090",
+                SettingsService.AuthType.NONE, null, null);
+        Instant t0 = Instant.parse("2026-11-26T00:00:00Z");
+        Instant at = t0.plusSeconds(120);
+
+        RunStep liveStep = step(2, t0.plusSeconds(60), t0.plusSeconds(300));
+        liveStep.setOpRates(java.util.Map.of("activeOp", 40.0, "disabledOp", 0.0));
+
+        var opActive = new ru.k6lab.server.run.RunSnapshot.OpInfo(
+                "activeOp", "activeFn", 10.0, 0.1, 95, 500.0, 1.0, "HTTP", true, 0.0);
+        var opDisabled = new ru.k6lab.server.run.RunSnapshot.OpInfo(
+                "disabledOp", "disabledFn", 25.0, 0.1, 95, 500.0, 1.0, "HTTP", true, 0.0);
+        var snap = new ru.k6lab.server.run.RunSnapshot(
+                null,
+                java.util.Map.of(),
+                List.of(opActive, opDisabled),
+                List.of(),
+                0, 0, List.of(),
+                java.util.Map.of(),
+                java.util.Map.of("minRatePct", 90.0, "maxDropped", 0.0, "maxDroppedPct", 2.0),
+                false, List.of(), null, List.of(), null);
+
+        // Дроп = 6 шт за dropWin = 15 с -> 0.4 оп/с = 1.0% от target=40 оп/с (<= maxDroppedPct=2.0% -> НЕ нарушение!)
+        org.mockito.Mockito.when(prom.query(eq(promCfg), org.mockito.ArgumentMatchers.contains("k6_iteration_duration_seconds"), eq(at)))
+                .thenReturn(List.of(new PrometheusClient.Sample(java.util.Map.of("scenario", "activeOp"), 120.0)));
+        org.mockito.Mockito.when(prom.queryPercentilesByScenario(
+                        eq(promCfg), org.mockito.ArgumentMatchers.any(), eq(false), eq(95), eq(55L), eq(60L),
+                        org.mockito.ArgumentMatchers.anyCollection(), eq(at), org.mockito.ArgumentMatchers.anyMap()))
+                .thenReturn(java.util.Map.of("activeOp", 90.0));
+        org.mockito.Mockito.when(prom.query(eq(promCfg), org.mockito.ArgumentMatchers.contains("k6_iterations_total"), eq(at)))
+                .thenReturn(List.of(
+                        new PrometheusClient.Sample(java.util.Map.of("scenario", "activeOp"), 39.5),
+                        new PrometheusClient.Sample(java.util.Map.of("scenario", "disabledOp"), 0.0)));
+        org.mockito.Mockito.when(prom.query(eq(promCfg), org.mockito.ArgumentMatchers.contains("k6_dropped_iterations_total"), eq(at)))
+                .thenReturn(List.of(new PrometheusClient.Sample(java.util.Map.of("scenario", "activeOp"), 6.0)));
+        org.mockito.Mockito.when(prom.queryHttpErrorPctByScenario(
+                        eq(promCfg), org.mockito.ArgumentMatchers.any(), eq(55L), eq(60L),
+                        org.mockito.ArgumentMatchers.anyCollection(), eq(at)))
+                .thenReturn(java.util.Map.of("activeOp", 0.0));
+
+        List<RunMonitor.LiveRow> rows = monitor.liveRows(snap, liveStep, 100.0, 55L, 60L, at, promCfg, null, t0, false);
+        assertThat(rows).hasSize(2);
+        RunMonitor.LiveRow activeRow = rows.get(0);
+        RunMonitor.LiveRow disabledRow = rows.get(1);
+
+        assertThat(activeRow.targetRatePerSec()).isEqualTo(40.0);
+        assertThat(activeRow.droppedPerSec()).isCloseTo(0.4, org.assertj.core.api.Assertions.within(1e-6));
+        assertThat(activeRow.violation()).isFalse();
+
+        assertThat(disabledRow.targetRatePerSec()).isEqualTo(0.0);
+        assertThat(disabledRow.violation()).isFalse();
+
+        // Убеждаемся, что второй запрос rate(k6_dropped_iterations_total...) НЕ вызывался (считается в Java)
+        verify(prom, never()).query(eq(promCfg), org.mockito.ArgumentMatchers.contains("rate(k6_dropped_iterations_total"), eq(at));
+
+        // И выключенная операция с target=0 и actual=0 НЕ вызывает автостоп по недобору RPS
+        Run run = runningRun(55L);
+        RunMonitor.State st = new RunMonitor.State();
+        st.evaluator = new StopCriteriaEvaluator(new StopCriteriaEvaluator.Config(
+                false, 1.5, false, true, 90.0, false, 1.0, 1, 60, false));
+        monitor.evaluateStop(run, snap, st, List.of(liveStep), liveStep, true, 60, 15, 60, rows, List.of(),
+                at, at.plusSeconds(15), promCfg, 2);
+        verify(orchestrator, never()).stop(anyLong(), anyString());
+    }
+
+    @Test
+    void wholeIntervalScalesAndHistoryTailAfterRunsFromEndWithoutLiveCustomRecalc() {
+        assertThat(RunMonitor.wholeRecalcIntervalSec(60)).isEqualTo(15L);
+        assertThat(RunMonitor.wholeRecalcIntervalSec(1800)).isEqualTo(75L);
+        assertThat(RunMonitor.wholeRecalcIntervalSec(86_400)).isEqualTo(180L);
+
+        List<String> pts = List.of(
+                "{\"ts\":1000,\"rows\":[]}",
+                "{\"ts\":2000,\"rows\":[]}",
+                "{\"ts\":3000,\"rows\":[]}",
+                "{\"ts\":4000,\"rows\":[]}");
+        assertThat(RunHistoryService.tsOf(pts.get(2))).isEqualTo(3000L);
+        assertThat(RunHistoryService.tailAfter(pts, 2000L)).containsExactly(pts.get(2), pts.get(3));
+        assertThat(RunHistoryService.tailAfter(pts, 4000L)).isEmpty();
+
+        // Для активного RUNNING прогона completeAfter не вызывает синхронный пересчёт customChecks в Prometheus
+        PrometheusClient prom = mock(PrometheusClient.class);
+        SettingsService settings = mock(SettingsService.class);
+        RunService runService = mock(RunService.class);
+        var stepResults = mock(ru.k6lab.server.result.StepResultService.class);
+        RunMonitor monitor = new RunMonitor(
+                runService, mock(RunOrchestrator.class), prom, settings, mock(MetricNamesService.class),
+                mock(RunEventBroadcaster.class), mock(RunLogService.class), stepResults,
+                mock(ru.k6lab.server.result.ChartVariableStore.class));
+        RunHistoryService history = new RunHistoryService(prom, settings, monitor, runService);
+
+        Run active = runningRun(99L);
+        List<String> delta = history.completeAfter(active, pts, 3000L);
+        assertThat(delta).containsExactly(pts.get(3));
+        verify(stepResults, never()).getEffectiveCustomChecks(org.mockito.ArgumentMatchers.any(), org.mockito.ArgumentMatchers.any());
     }
 }

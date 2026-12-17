@@ -17,6 +17,10 @@ public interface StorageService {
 
     void delete(String key) throws IOException;
 
+    /** Очищает все временные файлы указанной категории хранилища. */
+    default void deleteCategory(String category) throws IOException {
+    }
+
     record StoredFile(String key, long size, String sha256) {
     }
 }

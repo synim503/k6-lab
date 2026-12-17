@@ -1,58 +1,117 @@
 #!/bin/sh
 # Регистрирует автозапуск и запускает ровно ОДИН экземпляр k6-lab (автоматически использует sudo, если он доступен, либо работает БЕЗ sudo).
 # Использование:
-#   ./install-service.sh                  # автоопределение sudo -> системный systemd; без sudo -> systemd --user / cron / watchdog
+#   ./install-service.sh                  # автоопределение sudo -> системный systemd; без sudo / в $HOME -> systemd --user / cron / watchdog
 #   ./install-service.sh --user           # принудительно пользовательский режим без sudo
-#   sudo ./install-service.sh [юзер]      # системный сервис /etc/systemd/system/k6-lab.service от указанного юзера
+#   ./install-service.sh --sudo [юзер]    # принудительно системный сервис /etc/systemd/system/k6-lab.service
 set -eu
 
 DIR="$(cd "$(dirname "$0")" && pwd)"
 FORCE_USER=0
+FORCE_SUDO=0
 NO_START=0
 RUN_USER=""
-ORIG_ARGS="$*"
 
-while [ $# -gt 0 ]; do
-  case "$1" in
-    --user) FORCE_USER=1; shift ;;
-    --no-start) NO_START=1; shift ;;
-    -h|--help)
-      echo "Использование: $0 [--user] [--no-start] [пользователь_для_systemd]"
-      exit 0
-      ;;
-    -*)
-      echo "✖ Неизвестный параметр: $1" >&2
-      exit 2
-      ;;
-    *)
-      RUN_USER="$1"
-      shift
-      ;;
-  esac
-done
+parse_args() {
+  while [ $# -gt 0 ]; do
+    case "$1" in
+      --user) FORCE_USER=1; shift ;;
+      --sudo) FORCE_SUDO=1; shift ;;
+      --no-start) NO_START=1; shift ;;
+      -h|--help)
+        echo "Использование: $0 [--user] [--sudo] [--no-start] [пользователь_для_systemd]"
+        exit 0
+        ;;
+      -*)
+        echo "✖ Неизвестный параметр: $1" >&2
+        exit 2
+        ;;
+      *)
+        RUN_USER="$1"
+        shift
+        ;;
+    esac
+  done
+}
+
+parse_args "$@"
 
 MY_UID="$(id -u)"
 ORIG_USER="${K6LAB_ORIG_USER:-${SUDO_USER:-$(id -un)}}"
 ORIG_UID="${K6LAB_ORIG_UID:-${SUDO_UID:-$MY_UID}}"
 ORIG_HOME="${K6LAB_ORIG_HOME:-${HOME:-}}"
 
-# Автоматическое повышение привилегий через sudo (если не задан --user и на сервере доступен sudo)
+is_under_home() {
+  _p="$1"
+  [ -n "${HOME:-}" ] && [ "$HOME" != "/" ] || return 1
+  case "$_p" in
+    "$HOME"|"$HOME"/*|"~"|~/*) return 0 ;;
+    *) return 1 ;;
+  esac
+}
+
+user_has_sudo_group() {
+  id -Gn 2>/dev/null | tr ' ' '\n' | grep -Eq '^(sudo|wheel|admin)$'
+}
+
+systemd_escape_wd() {
+  printf '%s' "$1" | sed 's/%/%%/g'
+}
+
+systemd_escape_envfile() {
+  printf '%s' "$1" | sed 's/\\/\\\\/g; s/%/%%/g; s/ /\\x20/g; s/	/\\x09/g; s/"/\\"/g'
+}
+
+systemd_escape_exec() {
+  _ep="$1"
+  _esc="$(printf '%s' "$_ep" | sed 's/\\/\\\\/g; s/"/\\"/g; s/%/%%/g; s/\$/$$/g')"
+  case "$_ep" in
+    *[[:space:]\"\\]*) printf '"%s"' "$_esc" ;;
+    *) printf '%s' "$_esc" ;;
+  esac
+}
+
+unit_matches_dir() {
+  _ufile="$1"
+  _udir="$2"
+  [ -f "$_ufile" ] || return 1
+  _esc_udir="$(systemd_escape_wd "$_udir")"
+  awk -v d1="WorkingDirectory=$_udir" \
+      -v d2="WorkingDirectory=$_esc_udir" \
+      -v d3="WorkingDirectory=\"$_udir\"" \
+      -v d4="WorkingDirectory=\"$_esc_udir\"" '
+    {
+      sub(/\r$/, "")
+      if ($0 == d1 || $0 == d2 || $0 == d3 || $0 == d4) { found = 1; exit }
+    }
+    END { exit(found ? 0 : 1) }
+  ' "$_ufile" 2>/dev/null
+}
+
+# Автоматическое повышение привилегий через sudo (не вызываем при установке в $HOME без --sudo и для пользователей без прав sudo)
 if [ "$MY_UID" -ne 0 ] && [ "$FORCE_USER" -eq 0 ] && [ "${K6LAB_NO_SUDO:-0}" != "1" ] &&
    [ "${K6LAB_SUDO_TRIED:-0}" != "1" ] && [ -d /run/systemd/system ] && command -v sudo >/dev/null 2>&1; then
-  if sudo -n true >/dev/null 2>&1; then
-    # shellcheck disable=SC2086
-    exec sudo K6LAB_SUDO_TRIED=1 K6LAB_ORIG_USER="$ORIG_USER" K6LAB_ORIG_UID="$ORIG_UID" K6LAB_ORIG_HOME="$ORIG_HOME" "$0" $ORIG_ARGS
-  elif [ -t 0 ] && [ -t 1 ]; then
-    if [ -f /etc/systemd/system/k6-lab.service ] || { [ -e "$DIR/run" ] && [ ! -w "$DIR/run" ]; } ||
-       id -Gn 2>/dev/null | tr ' ' '\n' | grep -Eq '^(sudo|wheel)$' ||
-       LC_ALL=C sudo -n true 2>&1 | grep -qi "password is required"; then
+  _sys_unit_here=0
+  unit_matches_dir /etc/systemd/system/k6-lab.service "$DIR" && _sys_unit_here=1
+  _unwritable_run=0
+  [ -e "$DIR/run" ] && [ ! -w "$DIR/run" ] && _unwritable_run=1
+
+  if [ "$FORCE_SUDO" -eq 1 ] || [ "$_sys_unit_here" -eq 1 ] || [ "$_unwritable_run" -eq 1 ] || ! is_under_home "$DIR"; then
+    if LC_ALL=C sudo -n true >/dev/null 2>&1; then
+      exec sudo K6LAB_SUDO_TRIED=1 K6LAB_ORIG_USER="$ORIG_USER" K6LAB_ORIG_UID="$ORIG_UID" K6LAB_ORIG_HOME="$ORIG_HOME" "$0" "$@"
+    elif [ -t 0 ] && [ -t 1 ] && { [ "$FORCE_SUDO" -eq 1 ] || user_has_sudo_group; }; then
       echo "== Обнаружен sudo — запрашиваем права администратора для регистрации системного сервиса systemd (для режима без sudo укажите --user)..."
       if sudo -v; then
-        # shellcheck disable=SC2086
-        exec sudo K6LAB_SUDO_TRIED=1 K6LAB_ORIG_USER="$ORIG_USER" K6LAB_ORIG_UID="$ORIG_UID" K6LAB_ORIG_HOME="$ORIG_HOME" "$0" $ORIG_ARGS
+        exec sudo K6LAB_SUDO_TRIED=1 K6LAB_ORIG_USER="$ORIG_USER" K6LAB_ORIG_UID="$ORIG_UID" K6LAB_ORIG_HOME="$ORIG_HOME" "$0" "$@"
+      elif [ "$FORCE_SUDO" -eq 1 ]; then
+        echo "✖ Не удалось получить права sudo." >&2
+        exit 1
       else
         echo "⚠ Права sudo недоступны — продолжаем регистрацию в пользовательском режиме без sudo."
       fi
+    elif [ "$FORCE_SUDO" -eq 1 ]; then
+      echo "✖ Запрошен --sudo, но sudo без пароля (NOPASSWD) недоступен в неинтерактивной сессии." >&2
+      exit 1
     fi
   fi
 fi
@@ -95,9 +154,9 @@ disable_user_systemd_unit_for() {
   if [ "$MY_UID" -eq 0 ] && [ -n "$_uuser" ] && [ "$_uuser" != "root" ]; then
     [ -n "$_uuid" ] || _uuid="$(id -u "$_uuser" 2>/dev/null || true)"
     if [ -n "$_uuid" ] && [ -d "/run/user/$_uuid" ] && command -v su >/dev/null 2>&1; then
-      su -s /bin/sh "$_uuser" -c "XDG_RUNTIME_DIR=/run/user/$_uuid systemctl --user disable --now k6-lab" >/dev/null 2>&1 || true
+      su -s /bin/sh "$_uuser" -c "XDG_RUNTIME_DIR=/run/user/$_uuid DBUS_SESSION_BUS_ADDRESS=unix:path=/run/user/$_uuid/bus systemctl --user disable --now k6-lab" >/dev/null 2>&1 || true
       rm -f "$_uhome/.config/systemd/user/k6-lab.service" "$_uhome/.config/systemd/user/default.target.wants/k6-lab.service" 2>/dev/null || true
-      su -s /bin/sh "$_uuser" -c "XDG_RUNTIME_DIR=/run/user/$_uuid systemctl --user daemon-reload; XDG_RUNTIME_DIR=/run/user/$_uuid systemctl --user reset-failed k6-lab" >/dev/null 2>&1 || true
+      su -s /bin/sh "$_uuser" -c "XDG_RUNTIME_DIR=/run/user/$_uuid DBUS_SESSION_BUS_ADDRESS=unix:path=/run/user/$_uuid/bus systemctl --user daemon-reload; XDG_RUNTIME_DIR=/run/user/$_uuid DBUS_SESSION_BUS_ADDRESS=unix:path=/run/user/$_uuid/bus systemctl --user reset-failed k6-lab" >/dev/null 2>&1 || true
     else
       rm -f "$_uhome/.config/systemd/user/k6-lab.service" "$_uhome/.config/systemd/user/default.target.wants/k6-lab.service" 2>/dev/null || true
     fi
@@ -108,12 +167,17 @@ install_cron_watchdog() {
   command -v crontab >/dev/null 2>&1 || return 1
   _cur="$(crontab -l 2>/dev/null || true)"
   _filtered="$(printf '%s\n' "$_cur" | grep -Fv "# k6-lab-admin" | grep -Fv "/ctl.sh ensure" | grep -Fv "/ctl.sh start" || true)"
+  _cron_ctl="$(printf '%s/ctl.sh' "$DIR" | sed 's/\\/\\\\/g; s/"/\\"/g; s/%/\\%/g')"
   {
     [ -n "$_filtered" ] && printf '%s\n' "$_filtered"
-    printf '@reboot "%s/ctl.sh" start %s\n' "$DIR" "$CRON_MARK"
-    printf '* * * * * "%s/ctl.sh" ensure %s\n' "$DIR" "$CRON_MARK"
+    printf '@reboot "%s" start %s\n' "$_cron_ctl" "$CRON_MARK"
+    printf '* * * * * "%s" ensure %s\n' "$_cron_ctl" "$CRON_MARK"
   } | crontab - 2>/dev/null
 }
+
+WD_SYSTEMD="$(systemd_escape_wd "$DIR")"
+ENV_SYSTEMD="$(systemd_escape_envfile "$DIR/config/env.conf")"
+EXEC_SYSTEMD="$(systemd_escape_exec "$DIR/start.sh")"
 
 # 1. Системный режим (от root / sudo без --user, если есть systemd)
 if [ "$MY_UID" -eq 0 ] && [ "$FORCE_USER" -eq 0 ] && [ -d /run/systemd/system ] && command -v systemctl >/dev/null 2>&1; then
@@ -128,7 +192,7 @@ if [ "$MY_UID" -eq 0 ] && [ "$FORCE_USER" -eq 0 ] && [ -d /run/systemd/system ] 
     if [ -n "$_dir_owner" ] && [ "$_dir_owner" != "root" ]; then
       RUN_USER="$_dir_owner"
     elif [ -n "$ORIG_USER" ] && [ "$ORIG_USER" != "root" ] && command -v su >/dev/null 2>&1 &&
-         su -s /bin/sh "$ORIG_USER" -c "[ -r '$DIR/k6-lab-admin.jar' ]" 2>/dev/null; then
+         su -s /bin/sh "$ORIG_USER" -c "[ -r \"\$1\" ]" sh "$DIR/k6-lab-admin.jar" 2>/dev/null; then
       RUN_USER="$ORIG_USER"
     else
       RUN_USER="${_dir_owner:-root}"
@@ -152,9 +216,9 @@ Wants=network-online.target
 [Service]
 Type=simple
 User=$RUN_USER
-WorkingDirectory=$DIR
-EnvironmentFile=-$DIR/config/env.conf
-ExecStart=$DIR/start.sh
+WorkingDirectory=$WD_SYSTEMD
+EnvironmentFile=-$ENV_SYSTEMD
+ExecStart=$EXEC_SYSTEMD
 Restart=always
 RestartSec=5
 SuccessExitStatus=143
@@ -169,7 +233,7 @@ UNIT
     echo "✔ Системный сервис k6-lab зарегистрирован (User=$RUN_USER, автозапуск включён)."
   else
     K6LAB_NO_SUDO=1 "$DIR/ctl.sh" stop-all >/dev/null 2>&1 || true
-    rm -f "$DIR/run/stopped" 2>/dev/null || true
+    rm -f "$DIR/run/stopped" "$DIR/run/fonts.conf" 2>/dev/null || true
     if [ -n "$RUN_USER" ] && [ "$RUN_USER" != "root" ]; then
       chown -R "$RUN_USER" "$DIR/run" "$DIR/logs" 2>/dev/null || true
     fi
@@ -182,6 +246,7 @@ fi
 
 # 2. Беспривилегированный режим (БЕЗ sudo / root)
 export XDG_RUNTIME_DIR="${XDG_RUNTIME_DIR:-/run/user/$MY_UID}"
+export DBUS_SESSION_BUS_ADDRESS="${DBUS_SESSION_BUS_ADDRESS:-unix:path=/run/user/$MY_UID/bus}"
 if command -v loginctl >/dev/null 2>&1; then
   loginctl enable-linger "$(id -un)" >/dev/null 2>&1 || true
 fi
@@ -205,9 +270,9 @@ After=network-online.target
 
 [Service]
 Type=simple
-WorkingDirectory=$DIR
-EnvironmentFile=-$DIR/config/env.conf
-ExecStart=$DIR/start.sh
+WorkingDirectory=$WD_SYSTEMD
+EnvironmentFile=-$ENV_SYSTEMD
+ExecStart=$EXEC_SYSTEMD
 Restart=always
 RestartSec=5
 SuccessExitStatus=143

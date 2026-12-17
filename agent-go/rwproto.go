@@ -5,6 +5,9 @@ import (
 	"errors"
 	"math"
 	"sort"
+	"sync"
+
+	"github.com/golang/snappy"
 )
 
 // Минимальный разбор и сборка Prometheus remote write (prompb.WriteRequest) без внешних зависимостей: нужны только метки,
@@ -394,17 +397,75 @@ func parseHistogram(b []byte) (NativeHistogram, error) {
 
 type pbWriter struct{ b []byte }
 
-func (w *pbWriter) varint(v uint64) { w.b = binary.AppendUvarint(w.b, v) }
+func (w *pbWriter) reset()                 { w.b = w.b[:0] }
+func (w *pbWriter) varint(v uint64)        { w.b = binary.AppendUvarint(w.b, v) }
 func (w *pbWriter) key(field, wire uint64) { w.varint(field<<3 | wire) }
 func (w *pbWriter) bytes(field uint64, p []byte) {
 	w.key(field, 2)
 	w.varint(uint64(len(p)))
 	w.b = append(w.b, p...)
 }
-func (w *pbWriter) str(field uint64, s string) { w.bytes(field, []byte(s)) }
+func (w *pbWriter) str(field uint64, s string) {
+	w.key(field, 2)
+	w.varint(uint64(len(s)))
+	w.b = append(w.b, s...)
+}
 
-func encodeHistogram(h NativeHistogram) []byte {
-	var hw pbWriter
+type encScratch struct {
+	out    pbWriter
+	ts     pbWriter
+	sub    pbWriter
+	hist   pbWriter
+	labels []Label
+}
+
+var encScratchPool = sync.Pool{
+	New: func() any {
+		return &encScratch{}
+	},
+}
+
+func releaseEncScratch(sc *encScratch) {
+	if cap(sc.out.b) > 16<<20 {
+		sc.out.b = nil
+	} else {
+		sc.out.reset()
+	}
+	if cap(sc.ts.b) > 4<<20 {
+		sc.ts.b = nil
+	} else {
+		sc.ts.reset()
+	}
+	if cap(sc.sub.b) > 1<<20 {
+		sc.sub.b = nil
+	} else {
+		sc.sub.reset()
+	}
+	if cap(sc.hist.b) > 1<<20 {
+		sc.hist.b = nil
+	} else {
+		sc.hist.reset()
+	}
+	clear(sc.labels)
+	if cap(sc.labels) > 256 {
+		sc.labels = nil
+	} else {
+		sc.labels = sc.labels[:0]
+	}
+	encScratchPool.Put(sc)
+}
+
+func isLabelsSorted(labels []Label) bool {
+	for i := 1; i < len(labels); i++ {
+		if labels[i-1].Name > labels[i].Name {
+			return false
+		}
+	}
+	return true
+}
+
+func encodeHistogramInto(hw, sub *pbWriter, h NativeHistogram) {
+	hw.reset()
 	if h.Count == math.Trunc(h.Count) && h.Count >= 0 {
 		hw.key(1, 0)
 		hw.varint(uint64(h.Count))
@@ -430,53 +491,76 @@ func encodeHistogram(h NativeHistogram) []byte {
 		}
 	}
 	for _, sp := range h.PosSpans {
-		var sw pbWriter
-		sw.key(1, 0)
-		sw.varint(uint64((int64(sp.Offset) << 1) ^ (int64(sp.Offset) >> 63)))
-		sw.key(2, 0)
-		sw.varint(uint64(sp.Length))
-		hw.bytes(11, sw.b)
+		sub.reset()
+		sub.key(1, 0)
+		sub.varint(uint64((int64(sp.Offset) << 1) ^ (int64(sp.Offset) >> 63)))
+		sub.key(2, 0)
+		sub.varint(uint64(sp.Length))
+		hw.bytes(11, sub.b)
 	}
 	if len(h.PosCounts) > 0 {
-		var cw pbWriter
+		sub.reset()
 		for _, c := range h.PosCounts {
-			cw.b = binary.LittleEndian.AppendUint64(cw.b, math.Float64bits(c))
+			sub.b = binary.LittleEndian.AppendUint64(sub.b, math.Float64bits(c))
 		}
-		hw.bytes(13, cw.b)
+		hw.bytes(13, sub.b)
 	}
 	hw.key(15, 0)
 	hw.varint(uint64(h.Ts))
+}
+
+func encodeHistogram(h NativeHistogram) []byte {
+	var hw, sub pbWriter
+	encodeHistogramInto(&hw, &sub, h)
 	return hw.b
 }
 
-func encodeWriteRequest(series []TimeSeries) []byte {
-	var out pbWriter
+func encodeWriteRequestInto(sc *encScratch, series []TimeSeries) {
+	sc.out.reset()
 	for _, ts := range series {
-		var t pbWriter
-		labels := append([]Label(nil), ts.Labels...)
-		sort.Slice(labels, func(i, j int) bool { return labels[i].Name < labels[j].Name }) // Prometheus требует отсортированные метки
+		sc.ts.reset()
+		labels := ts.Labels
+		if !isLabelsSorted(labels) {
+			sc.labels = append(sc.labels[:0], labels...)
+			sort.Slice(sc.labels, func(i, j int) bool { return sc.labels[i].Name < sc.labels[j].Name }) // Prometheus требует отсортированные метки
+			labels = sc.labels
+		}
 		for _, l := range labels {
-			var lw pbWriter
-			lw.str(1, l.Name)
-			lw.str(2, l.Value)
-			t.bytes(1, lw.b)
+			sc.sub.reset()
+			sc.sub.str(1, l.Name)
+			sc.sub.str(2, l.Value)
+			sc.ts.bytes(1, sc.sub.b)
 		}
 		for _, s := range ts.Samples {
-			var sw pbWriter
-			sw.key(1, 1)
-			sw.b = binary.LittleEndian.AppendUint64(sw.b, math.Float64bits(s.Value))
-			sw.key(2, 0)
-			sw.varint(uint64(s.Ts))
-			t.bytes(2, sw.b)
+			sc.sub.reset()
+			sc.sub.key(1, 1)
+			sc.sub.b = binary.LittleEndian.AppendUint64(sc.sub.b, math.Float64bits(s.Value))
+			sc.sub.key(2, 0)
+			sc.sub.varint(uint64(s.Ts))
+			sc.ts.bytes(2, sc.sub.b)
 		}
 		for _, h := range ts.Histograms {
 			if len(h.Raw) > 0 {
-				t.bytes(4, h.Raw)
+				sc.ts.bytes(4, h.Raw)
 			} else {
-				t.bytes(4, encodeHistogram(h))
+				encodeHistogramInto(&sc.hist, &sc.sub, h)
+				sc.ts.bytes(4, sc.hist.b)
 			}
 		}
-		out.bytes(1, t.b)
+		sc.out.bytes(1, sc.ts.b)
 	}
-	return out.b
+}
+
+func encodeWriteRequest(series []TimeSeries) []byte {
+	sc := encScratchPool.Get().(*encScratch)
+	defer releaseEncScratch(sc)
+	encodeWriteRequestInto(sc, series)
+	return append([]byte(nil), sc.out.b...)
+}
+
+func encodeSnappyWriteRequest(series []TimeSeries) []byte {
+	sc := encScratchPool.Get().(*encScratch)
+	defer releaseEncScratch(sc)
+	encodeWriteRequestInto(sc, series)
+	return snappy.Encode(nil, sc.out.b)
 }

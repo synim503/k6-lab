@@ -1,9 +1,9 @@
 import React, { useState } from 'react';
 import { Upload } from 'lucide-react';
 import { toast } from 'sonner';
-import { apiUpload } from '@/lib/api';
+import { apiFetch, apiUpload } from '@/lib/api';
 import { Button, Modal, Switch, Textarea } from '@/components/ui/primitives';
-import { PromSourceSelect } from '@/components/ui/PromSourceSelect';
+import { PromSourceSelect, normalizeSourceId } from '@/components/ui/PromSourceSelect';
 
 export interface DashboardImportResult {
   ok: boolean;
@@ -30,6 +30,100 @@ interface DashboardImportModalProps {
  * Grafana App Platform CRD (v1beta1) и Grizzly, VictoriaMetrics, Kubernetes ConfigMap / GrafanaDashboard,
  * Perses Dashboard, а также одиночная панель («Inspect → Panel JSON») — в JSON и YAML.
  */
+interface K6LabPanelMeta {
+  title: string;
+  enabled?: boolean;
+  sourceId?: number | null;
+  variables?: Record<string, string>;
+  targetSourceIds: (number | null | undefined)[];
+}
+
+interface K6LabDashboardMeta {
+  scriptVariables: Record<string, string>;
+  panels: K6LabPanelMeta[];
+}
+
+function collectRawPanelsForMeta(nodes: any[], acc: K6LabPanelMeta[]) {
+  if (!Array.isArray(nodes)) return;
+  for (const p of nodes) {
+    if (!p || typeof p !== 'object') continue;
+    if (String(p.type || '').toLowerCase() === 'row' || (Array.isArray(p.panels) && !Array.isArray(p.targets))) {
+      collectRawPanelsForMeta(p.panels, acc);
+      continue;
+    }
+    const px = p.x_k6lab && typeof p.x_k6lab === 'object' ? p.x_k6lab : null;
+    const targets = Array.isArray(p.targets) ? p.targets.filter((t: any) => t && !t.hide && !t.disabled) : [];
+    const hasTargetMeta = targets.some((t: any) => t.x_k6lab && typeof t.x_k6lab === 'object');
+    if (!px && !hasTargetMeta) continue;
+
+    const panelSourceId = px && 'sourceId' in px ? normalizeSourceId(px.sourceId) : undefined;
+    const varsObj: Record<string, string> | undefined =
+      px?.variables && typeof px.variables === 'object'
+        ? Object.fromEntries(Object.entries(px.variables).map(([k, v]) => [k, String(v ?? '')]))
+        : undefined;
+    const targetSourceIds = targets.map((t: any) => {
+      if (t.x_k6lab && typeof t.x_k6lab === 'object' && 'sourceId' in t.x_k6lab) {
+        return normalizeSourceId(t.x_k6lab.sourceId);
+      }
+      return panelSourceId;
+    });
+
+    acc.push({
+      title: String(p.title || '').trim(),
+      enabled: typeof px?.enabled === 'boolean' ? px.enabled : undefined,
+      sourceId: panelSourceId,
+      variables: varsObj,
+      targetSourceIds,
+    });
+  }
+}
+
+function extractK6LabMeta(rawInput: string): K6LabDashboardMeta | null {
+  const trimmed = rawInput.trim();
+  if (!trimmed || (trimmed[0] !== '{' && trimmed[0] !== '[')) return null;
+  try {
+    const parsed = JSON.parse(trimmed);
+    if (!parsed || typeof parsed !== 'object') return null;
+
+    const scriptVariables: Record<string, string> = {};
+    const mergeVars = (cand: any) => {
+      if (cand && typeof cand === 'object') {
+        for (const [k, v] of Object.entries(cand)) {
+          if (k) scriptVariables[k] = String(v ?? '');
+        }
+      }
+    };
+
+    const panels: K6LabPanelMeta[] = [];
+    if (Array.isArray(parsed)) {
+      collectRawPanelsForMeta(parsed, panels);
+    } else {
+      const rootMeta = parsed.x_k6lab;
+      const dash = parsed.dashboard && typeof parsed.dashboard === 'object' ? parsed.dashboard : parsed;
+      const dashMeta = dash.x_k6lab;
+      mergeVars(rootMeta?.variables || rootMeta?.scriptVariables);
+      mergeVars(dashMeta?.variables || dashMeta?.scriptVariables);
+      if (Array.isArray(dash.panels)) {
+        collectRawPanelsForMeta(dash.panels, panels);
+      } else if ( !Array.isArray(dash.rows) && (dash.x_k6lab || Array.isArray(dash.targets)) ) {
+        collectRawPanelsForMeta([dash], panels);
+      }
+      if (Array.isArray(dash.rows)) {
+        for (const r of dash.rows) {
+          if (Array.isArray(r?.panels)) collectRawPanelsForMeta(r.panels, panels);
+        }
+      }
+    }
+
+    if (panels.length === 0 && Object.keys(scriptVariables).length === 0) {
+      return null;
+    }
+    return { scriptVariables, panels };
+  } catch {
+    return null;
+  }
+}
+
 export function DashboardImportModal({ open, onClose, scriptId, onImported }: DashboardImportModalProps) {
   const [rawText, setRawText] = useState('');
   const [file, setFile] = useState<File | null>(null);
@@ -46,12 +140,115 @@ export function DashboardImportModal({ open, onClose, scriptId, onImported }: Da
     }
     setImporting(true);
     try {
+      let rawJsonForMeta = rawText.trim();
+      if (file && !rawJsonForMeta) {
+        try {
+          rawJsonForMeta = await file.text();
+        } catch {
+          rawJsonForMeta = '';
+        }
+      }
+      const k6Meta = rawJsonForMeta ? extractK6LabMeta(rawJsonForMeta) : null;
+
       const fd = new FormData();
       if (file) fd.append('file', file);
       if (rawText.trim()) fd.append('json', rawText);
       if (sourceId != null && sourceId > 0) fd.append('sourceId', String(sourceId));
       fd.append('overwrite', String(overwrite));
-      const res = await apiUpload<DashboardImportResult>(`/api/v1/scripts/${scriptId}/charts/import-grafana`, fd);
+      let res = await apiUpload<DashboardImportResult>(`/api/v1/scripts/${scriptId}/charts/import-grafana`, fd);
+
+      // Дозаписываем расширенные x_k6lab метаданные (enabled, per-query sourceId, variables), если они присутствовали в JSON
+      if (k6Meta) {
+        let latestTemplates = res.templates || [];
+        let latestVariables = res.variables || [];
+
+        const existingVarMap = new Map<string, string>();
+        for (const v of latestVariables) {
+          if (v?.name) existingVarMap.set(v.name, String(v.value ?? ''));
+        }
+        for (const [vName, vVal] of Object.entries(k6Meta.scriptVariables)) {
+          const curVal = existingVarMap.get(vName);
+          if (curVal === undefined || (overwrite && curVal !== vVal)) {
+            const vRes = await apiFetch(`/api/v1/scripts/${scriptId}/charts/variables/save`, {
+              method: 'POST',
+              body: { name: vName, value: vVal },
+            });
+            if (Array.isArray(vRes?.variables)) {
+              latestVariables = vRes.variables;
+              existingVarMap.set(vName, vVal);
+            }
+          }
+        }
+
+        const usedTemplateIds = new Set<number>();
+        for (const pm of k6Meta.panels) {
+          if (!pm.title) continue;
+          const candidates = latestTemplates.filter(
+            (t: any) =>
+              !usedTemplateIds.has(t.id) &&
+              (t.name === pm.title || (!overwrite && String(t.name || '').startsWith(`${pm.title} (`)))
+          );
+          const tpl = candidates.length > 0 ? candidates[candidates.length - 1] : null;
+          if (!tpl) continue;
+          usedTemplateIds.add(tpl.id);
+
+          const nextEnabled = pm.enabled !== undefined ? pm.enabled : tpl.enabled !== false;
+          const nextVars: Record<string, string> =
+            pm.variables !== undefined
+              ? pm.variables
+              : Object.fromEntries(
+                  Object.entries(tpl.variables || {}).map(([k, v]) => [k, String(v ?? '')])
+                );
+          const hasExplicitModalSource = sourceId != null && sourceId > 0;
+          const nextQueries = (tpl.queries || []).map((q: any, qIdx: number) => {
+            const metaSid = pm.targetSourceIds[qIdx];
+            const effectiveSid = hasExplicitModalSource
+              ? normalizeSourceId(sourceId)
+              : metaSid !== undefined
+                ? metaSid
+                : pm.sourceId !== undefined
+                  ? pm.sourceId
+                  : normalizeSourceId(q.sourceId);
+            return {
+              promql: q.promql || '',
+              legend: q.legend || '',
+              sourceId: effectiveSid,
+            };
+          });
+
+          const enabledChanged = Boolean(tpl.enabled !== false) !== nextEnabled;
+          const varsChanged =
+            pm.variables !== undefined &&
+            JSON.stringify(tpl.variables || {}) !== JSON.stringify(nextVars);
+          const sourceChanged = (tpl.queries || []).some(
+            (q: any, qIdx: number) => normalizeSourceId(q.sourceId) !== nextQueries[qIdx]?.sourceId
+          );
+
+          if (enabledChanged || varsChanged || sourceChanged) {
+            const sRes = await apiFetch(`/api/v1/scripts/${scriptId}/charts/save`, {
+              method: 'POST',
+              body: {
+                id: tpl.id,
+                name: tpl.name,
+                unit: tpl.unit || '',
+                enabled: nextEnabled,
+                queries: nextQueries,
+                variables: nextVars,
+              },
+            });
+            if (Array.isArray(sRes?.templates)) {
+              latestTemplates = sRes.templates;
+            }
+          }
+        }
+
+        res = {
+          ...res,
+          templates: latestTemplates,
+          variables: latestVariables,
+        };
+      }
+
       setRawText('');
       setFile(null);
       onClose();

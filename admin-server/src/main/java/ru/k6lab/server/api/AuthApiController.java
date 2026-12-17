@@ -27,6 +27,9 @@ import java.util.Map;
 @RequestMapping("/api/v1/auth")
 public class AuthApiController {
 
+    private static final int PRE_LOGIN_SESSION_TIMEOUT_SEC = 180;
+    private static final int AUTH_SESSION_TIMEOUT_SEC = 12 * 3600;
+
     private final GlobalModel globalModel;
     private final ru.k6lab.server.user.UserService userService;
     private final ru.k6lab.server.tls.TlsCertificateService tls;
@@ -57,10 +60,18 @@ public class AuthApiController {
                 : List.of();
         boolean isAdmin = roles.contains("ROLE_ADMIN");
 
-        // Гарантируем создание сессии/токена CSRF для последующих POST-запросов (включая /login)
-        request.getSession(true);
+        // Не создаём принудительно 12-часовую сессию для анонимных клиентов; если CsrfToken создал pre-login сессию —
+        // ограничиваем её коротким TTL (180 с), а полноценный TTL (12 ч) выставляется после успешной аутентификации.
         String tokenVal = csrfToken != null ? csrfToken.getToken() : null;
         String headerName = csrfToken != null ? csrfToken.getHeaderName() : "X-CSRF-TOKEN";
+        var session = request.getSession(false);
+        if (session != null) {
+            if (!authenticated) {
+                session.setMaxInactiveInterval(PRE_LOGIN_SESSION_TIMEOUT_SEC);
+            } else if (session.getMaxInactiveInterval() > 0 && session.getMaxInactiveInterval() <= PRE_LOGIN_SESSION_TIMEOUT_SEC) {
+                session.setMaxInactiveInterval(AUTH_SESSION_TIMEOUT_SEC);
+            }
+        }
 
         Map<String, Object> out = new LinkedHashMap<>();
         out.put("authenticated", authenticated);
@@ -110,6 +121,10 @@ public class AuthApiController {
             }
             request.login(user, pass);
             request.changeSessionId();
+            var authSession = request.getSession(false);
+            if (authSession != null) {
+                authSession.setMaxInactiveInterval(AUTH_SESSION_TIMEOUT_SEC);
+            }
             Map<String, Object> sessionData = me(request, csrfToken);
             sessionData.put("ok", true);
             return ResponseEntity.ok(sessionData);

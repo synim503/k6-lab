@@ -306,6 +306,10 @@ public class ScheduleGuardService {
      * Если сработало правило, SSH-скрипт выполняется до старта теста; если включён blockOnFail и произошла ошибка —
      * возвращает blocked=true, чтобы планировщик встал на паузу и не запустил тест.
      */
+    public boolean hasEnabledBeforeStartGuards() {
+        return store.enabled().stream().anyMatch(g -> g.runWhen().onBeforeStart());
+    }
+
     public BeforeStartResult runBeforeStartGuards(long scheduleId) {
         List<ScheduleGuardStore.Guard> list = store.enabled().stream()
                 .filter(g -> g.runWhen().onBeforeStart())

@@ -44,6 +44,8 @@ export function RunsListPage() {
   const [debouncedQuery, setDebouncedQuery] = useState('');
   const [page, setPage] = useState(0);
   const [selectedIds, setSelectedIds] = useState<number[]>([]);
+  const [stoppingRunIds, setStoppingRunIds] = useState<Set<number>>(new Set());
+  const [requeueingById, setRequeueingById] = useState<Record<number, 'front' | 'back' | undefined>>({});
 
   useEffect(() => {
     const t = setTimeout(() => {
@@ -62,27 +64,60 @@ export function RunsListPage() {
       if (debouncedQuery) sp.set('q', debouncedQuery);
       return apiFetch(`/api/v1/runs?${sp.toString()}`);
     },
-    refetchInterval: 5000,
+    refetchInterval: (query) => {
+      const d = query.state.data as any;
+      const hasActive =
+        (d?.activeRuns?.length || 0) > 0 ||
+        (d?.counts?.active || 0) > 0 ||
+        (d?.items || []).some((r: any) =>
+          ['RUNNING', 'PREPARING', 'QUEUED', 'STOPPING'].includes(r.status)
+        );
+      return hasActive ? 5000 : 30_000;
+    },
     refetchIntervalInBackground: false,
   });
 
   const requeueMut = useMutation({
     mutationFn: ({ id, position }: { id: number; position: 'front' | 'back' }) =>
       apiFetch(`/api/v1/runs/${id}/requeue`, { method: 'POST', body: { position } }),
+    onMutate: ({ id, position }) => {
+      setRequeueingById((prev) => ({ ...prev, [id]: position }));
+    },
     onSuccess: (res) => {
       toast.success(res.message || 'Прогон поставлен в очередь');
       qc.invalidateQueries({ queryKey: ['runs'] });
     },
     onError: (err: any) => toast.error(err.message),
+    onSettled: (_data, _err, vars) => {
+      setRequeueingById((prev) => {
+        const next = { ...prev };
+        delete next[vars.id];
+        return next;
+      });
+    },
   });
 
   const stopMut = useMutation({
     mutationFn: (runId: number) => apiFetch(`/api/v1/runs/${runId}/stop`, { method: 'POST' }),
+    onMutate: (runId) => {
+      setStoppingRunIds((prev) => {
+        const next = new Set(prev);
+        next.add(runId);
+        return next;
+      });
+    },
     onSuccess: () => {
       toast.info('Команда остановки отправлена');
       qc.invalidateQueries({ queryKey: ['runs'] });
     },
     onError: (err: any) => toast.error(err.message),
+    onSettled: (_data, _err, runId) => {
+      setStoppingRunIds((prev) => {
+        const next = new Set(prev);
+        next.delete(runId);
+        return next;
+      });
+    },
   });
 
   const toggleSelectRun = useCallback((runId: number) => {
@@ -230,7 +265,7 @@ export function RunsListPage() {
                         <Button
                           variant="danger"
                           size="xs"
-                          loading={stopMut.isPending}
+                          loading={stoppingRunIds.has(ar.id)}
                           onClick={() => handleStopRun(ar)}
                         >
                           <Square className="h-3 w-3 fill-current" />
@@ -531,6 +566,8 @@ export function RunsListPage() {
                               <Button
                                 variant="ghost"
                                 size="xs"
+                                loading={requeueingById[r.id] === 'back'}
+                                disabled={Boolean(requeueingById[r.id])}
                                 title="Повторить в конец очереди"
                                 onClick={() => requeueMut.mutate({ id: r.id, position: 'back' })}
                               >
@@ -540,6 +577,8 @@ export function RunsListPage() {
                               <Button
                                 variant="ghost"
                                 size="icon"
+                                loading={requeueingById[r.id] === 'front'}
+                                disabled={Boolean(requeueingById[r.id])}
                                 title="Поставить первым в очередь (сразу после текущего)"
                                 onClick={() => requeueMut.mutate({ id: r.id, position: 'front' })}
                               >

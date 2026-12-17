@@ -2,9 +2,12 @@ package ru.k6lab.server.run;
 
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
+import org.springframework.beans.factory.annotation.Autowired;
 import org.springframework.jdbc.core.JdbcTemplate;
 import org.springframework.scheduling.annotation.Scheduled;
 import org.springframework.stereotype.Service;
+import org.springframework.transaction.PlatformTransactionManager;
+import org.springframework.transaction.support.TransactionTemplate;
 import ru.k6lab.core.protocol.Messages;
 import ru.k6lab.server.settings.SettingsService;
 
@@ -12,14 +15,21 @@ import java.io.IOException;
 import java.io.OutputStream;
 import java.nio.charset.StandardCharsets;
 import java.sql.Timestamp;
+import java.time.Duration;
 import java.time.Instant;
 import java.time.LocalDate;
 import java.time.ZoneOffset;
 import java.time.format.DateTimeFormatter;
 import java.util.ArrayList;
+import java.util.Collections;
+import java.util.LinkedHashMap;
 import java.util.List;
+import java.util.Map;
 import java.util.Queue;
 import java.util.concurrent.ConcurrentLinkedQueue;
+import java.util.concurrent.atomic.AtomicInteger;
+import java.util.concurrent.atomic.AtomicLong;
+import java.util.concurrent.locks.ReentrantLock;
 import java.util.regex.Matcher;
 import java.util.regex.Pattern;
 
@@ -36,6 +46,10 @@ public class RunLogService {
     private static final DateTimeFormatter PART = DateTimeFormatter.ofPattern("yyyyMMdd");
     /** Верхняя граница буфера логов в памяти для защиты от OOM при сбое БД. */
     private static final int MAX_QUEUED = 100_000;
+    private static final int FLUSH_BATCH_SIZE = 10_000;
+    private static final int MAX_BOUNDS_CACHE = 2048;
+    private static final long ACTIVE_BOUNDS_TTL_MS = 30_000L;
+    private static final long RETENTION_CACHE_TTL_MS = 30_000L;
 
     public record Row(long id, long runId, Long generatorId, Instant ts, String level, String line) {
         public Row(long runId, Long generatorId, Instant ts, String level, String line) {
@@ -43,21 +57,70 @@ public class RunLogService {
         }
     }
 
+    private record TimeBounds(Instant from, Instant to, boolean terminal, long fetchedAtMs) {
+    }
+
     private final JdbcTemplate jdbc;
     private final SettingsService settings;
-    private final org.springframework.transaction.support.TransactionTemplate readOnlyTx;
-    private final org.springframework.transaction.support.TransactionTemplate writeTx;
+    private final RunRepository runs;
+    private final TransactionTemplate readOnlyTx;
+    private final TransactionTemplate writeTx;
     private final Queue<Row> queue = new ConcurrentLinkedQueue<>();
-    private final java.util.concurrent.atomic.AtomicInteger queueSize = new java.util.concurrent.atomic.AtomicInteger();
-    private final java.util.concurrent.atomic.AtomicLong droppedOnOverflow = new java.util.concurrent.atomic.AtomicLong();
+    private final AtomicInteger queueSize = new AtomicInteger();
+    private final AtomicLong droppedOnOverflow = new AtomicLong();
+    private final ReentrantLock flushLock = new ReentrantLock();
+    private final Map<Long, TimeBounds> boundsCache = Collections.synchronizedMap(
+            new LinkedHashMap<>(256, 0.75f, true) {
+                @Override
+                protected boolean removeEldestEntry(Map.Entry<Long, TimeBounds> eldest) {
+                    return size() > MAX_BOUNDS_CACHE;
+                }
+            }
+    );
+    private volatile int cachedRetentionDays = 30;
+    private volatile long retentionCachedAtMs = 0L;
 
+    public RunLogService(JdbcTemplate jdbc, SettingsService settings, PlatformTransactionManager txm) {
+        this(jdbc, settings, txm, null);
+    }
+
+    @Autowired
     public RunLogService(JdbcTemplate jdbc, SettingsService settings,
-                         org.springframework.transaction.PlatformTransactionManager txm) {
+                         PlatformTransactionManager txm, RunRepository runs) {
         this.jdbc = jdbc;
         this.settings = settings;
-        this.readOnlyTx = new org.springframework.transaction.support.TransactionTemplate(txm);
+        this.runs = runs;
+        this.readOnlyTx = new TransactionTemplate(txm);
         this.readOnlyTx.setReadOnly(true);
-        this.writeTx = new org.springframework.transaction.support.TransactionTemplate(txm);
+        this.writeTx = new TransactionTemplate(txm);
+    }
+
+    private int effectiveRetentionDays() {
+        long nowMs = System.currentTimeMillis();
+        if (nowMs - retentionCachedAtMs > RETENTION_CACHE_TTL_MS) {
+            try {
+                cachedRetentionDays = Math.max(1, settings.logRetentionDays());
+            } catch (RuntimeException ignored) {
+            }
+            retentionCachedAtMs = nowMs;
+        }
+        return cachedRetentionDays;
+    }
+
+    Instant clampTs(Instant ts) {
+        Instant now = Instant.now();
+        if (ts == null) {
+            return now;
+        }
+        Instant minTs = now.minus(Duration.ofDays(effectiveRetentionDays()));
+        Instant maxTs = now.plus(Duration.ofDays(1));
+        if (ts.isBefore(minTs)) {
+            return minTs;
+        }
+        if (ts.isAfter(maxTs)) {
+            return maxTs;
+        }
+        return ts;
     }
 
     private void enqueue(Row r) {
@@ -74,7 +137,7 @@ public class RunLogService {
         queueSize.incrementAndGet();
     }
 
-    /** Преобразует строки агента в записи лога (уровень определяется по k6-формату level=...). */
+    /** Преобразует строки агента в записи лога (уровень определяется по k6-формату level=... до msg=). */
     public List<Row> add(long runId, Long generatorId, List<Messages.LogLine> lines) {
         if (lines == null || lines.isEmpty()) {
             return List.of();
@@ -85,7 +148,8 @@ public class RunLogService {
                 continue;
             }
             String text = l.line() == null ? "" : l.line();
-            Row r = new Row(runId, generatorId, Instant.ofEpochMilli(l.ts()), level(text), text);
+            Instant clamped = clampTs(Instant.ofEpochMilli(l.ts()));
+            Row r = new Row(runId, generatorId, clamped, level(text), text);
             enqueue(r);
             rows.add(r);
         }
@@ -93,7 +157,7 @@ public class RunLogService {
     }
 
     public Row addSystem(long runId, String level, String line) {
-        Row r = new Row(runId, null, Instant.now(), level, line);
+        Row r = new Row(runId, null, clampTs(Instant.now()), level, line);
         enqueue(r);
         return r;
     }
@@ -103,7 +167,12 @@ public class RunLogService {
     }
 
     static String level(String line) {
-        Matcher m = LEVEL.matcher(line);
+        if (line == null || line.isEmpty()) {
+            return "INFO";
+        }
+        int msgIdx = line.indexOf(" msg=");
+        String header = msgIdx >= 0 ? line.substring(0, msgIdx) : line;
+        Matcher m = LEVEL.matcher(header);
         if (m.find()) {
             String v = m.group(1).toLowerCase();
             return switch (v) {
@@ -118,39 +187,113 @@ public class RunLogService {
 
     @jakarta.annotation.PreDestroy
     void shutdown() {
-        flush();
+        flushAll();
     }
 
     @Scheduled(fixedDelay = 1000)
     public void flush() {
-        List<Row> batch = new ArrayList<>();
-        Row r;
-        while (batch.size() < 10_000 && (r = queue.poll()) != null) {
-            queueSize.decrementAndGet();
-            batch.add(r);
-        }
-        if (batch.isEmpty()) {
-            return;
-        }
-        try {
-            jdbc.batchUpdate("insert into run_log (run_id, generator_id, ts, level, line) values (?, ?, ?, ?, ?)", batch, batch.size(),
-                    (ps, row) -> {
-                        ps.setLong(1, row.runId());
-                        if (row.generatorId() == null) {
-                            ps.setNull(2, java.sql.Types.BIGINT);
-                        } else {
-                            ps.setLong(2, row.generatorId());
-                        }
-                        ps.setTimestamp(3, Timestamp.from(row.ts()));
-                        ps.setString(4, row.level());
-                        ps.setString(5, row.line().replace("\u0000", ""));
-                    });
-        } catch (RuntimeException e) {
-            log.warn("Не удалось записать {} строк лога (вернём в буфер для повтора): {}", batch.size(), e.toString());
-            for (Row row : batch) {
-                enqueue(row);
+        for (int i = 0; i < 5 && !queue.isEmpty(); i++) {
+            if (!flushSingleBatch()) {
+                break;
             }
         }
+    }
+
+    private void flushAll() {
+        for (int i = 0; i < 15 && !queue.isEmpty(); i++) {
+            if (!flushSingleBatch()) {
+                break;
+            }
+        }
+    }
+
+    private boolean flushSingleBatch() {
+        flushLock.lock();
+        try {
+            List<Row> batch = new ArrayList<>();
+            Row r;
+            while (batch.size() < FLUSH_BATCH_SIZE && (r = queue.poll()) != null) {
+                queueSize.decrementAndGet();
+                batch.add(r);
+            }
+            if (batch.isEmpty()) {
+                return false;
+            }
+            try {
+                writeTx.executeWithoutResult(st ->
+                        jdbc.batchUpdate("insert into run_log (run_id, generator_id, ts, level, line) values (?, ?, ?, ?, ?)",
+                                batch, batch.size(),
+                                (ps, row) -> {
+                                    ps.setLong(1, row.runId());
+                                    if (row.generatorId() == null) {
+                                        ps.setNull(2, java.sql.Types.BIGINT);
+                                    } else {
+                                        ps.setLong(2, row.generatorId());
+                                    }
+                                    ps.setTimestamp(3, Timestamp.from(row.ts()));
+                                    ps.setString(4, row.level());
+                                    ps.setString(5, row.line().replace("\u0000", ""));
+                                })
+                );
+                return true;
+            } catch (RuntimeException e) {
+                log.warn("Не удалось записать {} строк лога (вернём в буфер для повтора): {}", batch.size(), e.toString());
+                for (Row row : batch) {
+                    enqueue(row);
+                }
+                return false;
+            }
+        } finally {
+            flushLock.unlock();
+        }
+    }
+
+    private TimeBounds boundsForRun(long runId) {
+        long nowMs = System.currentTimeMillis();
+        TimeBounds cached = boundsCache.get(runId);
+        if (cached != null) {
+            if (cached.terminal()) {
+                return cached;
+            }
+            if (nowMs - cached.fetchedAtMs() < ACTIVE_BOUNDS_TTL_MS) {
+                return new TimeBounds(cached.from(), Instant.ofEpochMilli(nowMs).plus(Duration.ofHours(30)), false, cached.fetchedAtMs());
+            }
+        }
+        Instant now = Instant.ofEpochMilli(nowMs);
+        if (runs != null) {
+            try {
+                var opt = runs.findTimeBoundsById(runId);
+                if (opt.isPresent()) {
+                    var p = opt.get();
+                    Instant minRef = p.getQueuedAt() != null ? p.getQueuedAt() : p.getStartedAt();
+                    if (p.getStartedAt() != null && (minRef == null || p.getStartedAt().isBefore(minRef))) {
+                        minRef = p.getStartedAt();
+                    }
+                    if (minRef == null) {
+                        minRef = now.minus(Duration.ofDays(effectiveRetentionDays()));
+                    }
+                    Instant from = minRef.minus(Duration.ofDays(1));
+                    if (p.getFinishedAt() != null) {
+                        Instant maxRef = p.getFinishedAt().isAfter(minRef) ? p.getFinishedAt() : minRef;
+                        Instant to = maxRef.plus(Duration.ofDays(1));
+                        TimeBounds tb = new TimeBounds(from, to, true, nowMs);
+                        boundsCache.put(runId, tb);
+                        return tb;
+                    }
+                    Instant to = now.plus(Duration.ofHours(30));
+                    TimeBounds tb = new TimeBounds(from, to, false, nowMs);
+                    boundsCache.put(runId, tb);
+                    return tb;
+                }
+            } catch (RuntimeException ignored) {
+            }
+        }
+        return new TimeBounds(
+                now.minus(Duration.ofDays(effectiveRetentionDays() + 1L)),
+                now.plus(Duration.ofHours(30)),
+                false,
+                nowMs
+        );
     }
 
     private static final org.springframework.jdbc.core.RowMapper<Row> ROW_MAPPER = (rs, i) -> new Row(
@@ -162,48 +305,56 @@ public class RunLogService {
     }
 
     /**
-     * Чтение логов запуска с фильтрацией по {@code generatorId} и курсором {@code afterId} прямо в SQL
-     * (без усечения после LIMIT в Java).
+     * Чтение логов запуска с фильтрацией по {@code generatorId}, курсором {@code afterId} и диапазоном {@code ts}
+     * для включения Partition Pruning PostgreSQL по дневным партициям {@code run_log}.
      */
     public List<Row> tail(long runId, int limit, Long generatorId, Long afterId) {
-        flush();
         int safeLimit = Math.max(1, Math.min(5000, limit));
+        TimeBounds bounds = boundsForRun(runId);
+        Timestamp fromTs = Timestamp.from(bounds.from());
+        Timestamp toTs = Timestamp.from(bounds.to());
         if (afterId != null && afterId > 0) {
             if (generatorId != null) {
                 return jdbc.query(
                         "select id, run_id, generator_id, ts, level, line from run_log "
-                                + "where run_id = ? and generator_id = ? and id > ? order by id asc limit ?",
-                        ROW_MAPPER, runId, generatorId, afterId, safeLimit);
+                                + "where run_id = ? and generator_id = ? and id > ? and ts >= ? and ts <= ? order by id asc limit ?",
+                        ROW_MAPPER, runId, generatorId, afterId, fromTs, toTs, safeLimit);
             }
             return jdbc.query(
                     "select id, run_id, generator_id, ts, level, line from run_log "
-                            + "where run_id = ? and id > ? order by id asc limit ?",
-                    ROW_MAPPER, runId, afterId, safeLimit);
+                            + "where run_id = ? and id > ? and ts >= ? and ts <= ? order by id asc limit ?",
+                    ROW_MAPPER, runId, afterId, fromTs, toTs, safeLimit);
         }
         List<Row> rows;
         if (generatorId != null) {
             rows = jdbc.query(
                     "select id, run_id, generator_id, ts, level, line from run_log "
-                            + "where run_id = ? and generator_id = ? order by ts desc, id desc limit ?",
-                    ROW_MAPPER, runId, generatorId, safeLimit);
+                            + "where run_id = ? and generator_id = ? and ts >= ? and ts <= ? order by id desc limit ?",
+                    ROW_MAPPER, runId, generatorId, fromTs, toTs, safeLimit);
         } else {
             rows = jdbc.query(
                     "select id, run_id, generator_id, ts, level, line from run_log "
-                            + "where run_id = ? order by ts desc, id desc limit ?",
-                    ROW_MAPPER, runId, safeLimit);
+                            + "where run_id = ? and ts >= ? and ts <= ? order by id desc limit ?",
+                    ROW_MAPPER, runId, fromTs, toTs, safeLimit);
         }
-        java.util.Collections.reverse(rows);
+        Collections.reverse(rows);
         return rows;
     }
 
-    /** Полный лог потоком (скачивание): сбрасываем буфер вне read-only транзакции, затем читаем из БД курсором. */
+    /** Полный лог потоком (скачивание): сбрасываем буфер вне read-only транзакции, затем читаем из БД курсором с Partition Pruning. */
     public void writeFull(long runId, OutputStream out) throws IOException {
-        flush();
+        flushAll();
+        TimeBounds bounds = boundsForRun(runId);
+        Timestamp fromTs = Timestamp.from(bounds.from());
+        Timestamp toTs = Timestamp.from(bounds.to());
         try {
             readOnlyTx.executeWithoutResult(st -> jdbc.query(con -> {
-                var ps = con.prepareStatement("select ts, generator_id, level, line from run_log where run_id = ? order by ts, id",
+                var ps = con.prepareStatement(
+                        "select ts, generator_id, level, line from run_log where run_id = ? and ts >= ? and ts <= ? order by ts, id",
                         java.sql.ResultSet.TYPE_FORWARD_ONLY, java.sql.ResultSet.CONCUR_READ_ONLY);
                 ps.setLong(1, runId);
+                ps.setTimestamp(2, fromTs);
+                ps.setTimestamp(3, toTs);
                 ps.setFetchSize(2000);
                 return ps;
             }, rs -> {

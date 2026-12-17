@@ -15,7 +15,13 @@ public final class StepAnalysis {
 
     /** Измеренные значения операции на участке удержания (перцентили - только из native histograms). */
     public record OpMetrics(String operation, double targetRatePerSec, Double actualRatePerSec,
-                            Double p50, Double p90, Double p95, Double p99, Double errorPct, Double dropped) {
+                            Double p50, Double p90, Double p95, Double p99, Double errorPct, Double dropped,
+                            boolean disabled) {
+
+        public OpMetrics(String operation, double targetRatePerSec, Double actualRatePerSec,
+                         Double p50, Double p90, Double p95, Double p99, Double errorPct, Double dropped) {
+            this(operation, targetRatePerSec, actualRatePerSec, p50, p90, p95, p99, errorPct, dropped, false);
+        }
 
         public Double percentile(int p) {
             return switch (p) {
@@ -210,12 +216,19 @@ public final class StepAnalysis {
 
     public static StepVerdict analyze(int stepNo, boolean reliable, boolean generatorsOverloaded,
                                       List<OpMetrics> metrics, Map<String, OpSla> sla, SuccessCriteria c) {
-        return analyze(stepNo, reliable, generatorsOverloaded, metrics, sla, c, List.of());
+        return analyze(stepNo, reliable, generatorsOverloaded, metrics, sla, c, List.of(), 60L);
     }
 
     public static StepVerdict analyze(int stepNo, boolean reliable, boolean generatorsOverloaded,
                                       List<OpMetrics> metrics, Map<String, OpSla> sla, SuccessCriteria c,
                                       List<CustomCheckResult> customChecks) {
+        return analyze(stepNo, reliable, generatorsOverloaded, metrics, sla, c, customChecks, 60L);
+    }
+
+    public static StepVerdict analyze(int stepNo, boolean reliable, boolean generatorsOverloaded,
+                                      List<OpMetrics> metrics, Map<String, OpSla> sla, SuccessCriteria c,
+                                      List<CustomCheckResult> customChecks, long winSec) {
+        long effWinSec = winSec > 0 ? winSec : 60L;
         java.util.ArrayList<OpVerdict> ops = new java.util.ArrayList<>();
         java.util.ArrayList<String> reasons = new java.util.ArrayList<>();
         for (OpMetrics m : metrics) {
@@ -227,20 +240,23 @@ public final class StepAnalysis {
             Double err = finite(m.errorPct());
             Double rate = finite(m.actualRatePerSec());
             Double dropped = finite(m.dropped());
-            boolean missing = p == null || err == null || rate == null;
-            boolean slaOk = p != null && p <= s.thresholdMs();
-            boolean errorsOk = err != null && err <= s.maxErrorPct();
+            boolean disabledZeroTarget = m.disabled()
+                    || (m.targetRatePerSec() <= 0 && (rate == null || rate <= 0.0) && p == null && (err == null || err <= 0.0));
+            boolean missing = !disabledZeroTarget && (p == null || err == null || rate == null);
+            boolean slaOk = disabledZeroTarget ? (p == null || p <= s.thresholdMs()) : (p != null && p <= s.thresholdMs());
+            boolean errorsOk = disabledZeroTarget ? (err == null || err <= s.maxErrorPct()) : (err != null && err <= s.maxErrorPct());
             Double dev = m.deviationPct();
             boolean rateOk = m.targetRatePerSec() <= 0 || (rate != null
                     && rate >= m.targetRatePerSec() * c.minRatePct() / 100.0);
             boolean droppedOk;
             if (dropped == null) {
                 droppedOk = true;
-            } else if (c.maxDroppedPct() > 0 && rate != null && (rate + dropped) > 0) {
-                // Допустимая доля дропов (например, <= 0.1% на многочасовых soak-тестах) либо абсолютный лимит maxDropped
-                double approxPct = m.targetRatePerSec() > 0
-                        ? (dropped / Math.max(1.0, m.targetRatePerSec() * 60.0)) * 100.0
-                        : 0.0;
+            } else if (c.maxDroppedPct() > 0) {
+                // Допустимая доля дропов за реальную длительность окна ступени effWinSec либо абсолютный лимит maxDropped
+                double plannedTotal = m.targetRatePerSec() > 0
+                        ? m.targetRatePerSec() * effWinSec
+                        : (rate != null ? rate * effWinSec + dropped : dropped);
+                double approxPct = plannedTotal > 0 ? (dropped / plannedTotal) * 100.0 : 0.0;
                 droppedOk = dropped <= c.maxDropped() || approxPct <= c.maxDroppedPct();
             } else {
                 droppedOk = dropped <= c.maxDropped();

@@ -1,10 +1,14 @@
 package main
 
 import (
+	"bytes"
 	"encoding/json"
 	"io"
 	"net/http"
+	"net/http/httptest"
 	"testing"
+
+	"github.com/golang/snappy"
 )
 
 func TestLivePlanServerVersioning(t *testing.T) {
@@ -63,6 +67,23 @@ func TestLivePlanServerVersioning(t *testing.T) {
 }
 
 func TestRWProxyDropsInternalSeries(t *testing.T) {
+	h := nativeFromValues([]float64{0.005, 0.01}, 3)
+	internalHist, err := parseWriteRequest(encodeNative([]Label{
+		{"__name__", "k6_http_req_duration_seconds"},
+		{"k6lab_internal", "1"},
+		{"scenario", "k6lab_live"},
+	}, h))
+	if err != nil {
+		t.Fatal(err)
+	}
+	realHist, err := parseWriteRequest(encodeNative([]Label{
+		{"__name__", "k6_http_req_duration_seconds"},
+		{"scenario", "opA"},
+	}, h))
+	if err != nil {
+		t.Fatal(err)
+	}
+
 	in := []TimeSeries{
 		{
 			Labels:  []Label{{"__name__", "k6_http_reqs_total"}, {"k6lab_internal", "1"}},
@@ -73,12 +94,55 @@ func TestRWProxyDropsInternalSeries(t *testing.T) {
 			Samples: []Sample{{5, 1000}},
 		},
 	}
-	out, _ := convertSeriesAllow(in, nil, nil)
-	if len(out) != 1 {
-		t.Fatalf("expected 1 non-internal series in convertSeriesAllow, got %d", len(out))
+	in = append(in, internalHist...)
+	in = append(in, realHist...)
+
+	p := newRWProxyState(nil, nil)
+	outClassic, conv := p.convertClassicAggregated(in)
+	if conv != 1 {
+		t.Fatalf("expected only 1 non-internal histogram converted in classic mode, got %d", conv)
 	}
+	// 1 счётчик + (len(leBounds)+3) серий для единственной боевой гистограммы
+	wantClassicLen := 1 + len(leBounds) + 3
+	if len(outClassic) != wantClassicLen {
+		t.Fatalf("expected %d series in convertClassicAggregated, got %d", wantClassicLen, len(outClassic))
+	}
+	for _, s := range outClassic {
+		if isInternalSeries(s.Labels) {
+			t.Fatalf("internal series leaked in classic mode: %+v", s.Labels)
+		}
+		for _, l := range s.Labels {
+			if l.Name == "__name__" && l.Value == "k6_http_req_duration_seconds_count" && s.Samples[0].Value != 2 {
+				t.Fatalf("internal histogram polluted aggregated count: got %v, want 2", s.Samples[0].Value)
+			}
+		}
+	}
+
 	outNative := filterSeriesNative(in, nil, nil)
-	if len(outNative) != 1 {
-		t.Fatalf("expected 1 non-internal series in filterSeriesNative, got %d", len(outNative))
+	if len(outNative) != 2 {
+		t.Fatalf("expected 2 non-internal series in filterSeriesNative, got %d", len(outNative))
+	}
+
+	// Сквозная HTTP-проверка через StartRWProxy в classic-режиме: если батч состоит только из k6lab_internal="1", в upstream ничего не уходит
+	var upstreamCalls int
+	up := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		upstreamCalls++
+		w.WriteHeader(http.StatusNoContent)
+	}))
+	defer up.Close()
+
+	proxy, err := StartRWProxy(up.URL+"/api/v1/write", nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer proxy.Close()
+
+	onlyInternal := encodeNative([]Label{{"__name__", "k6_http_req_duration_seconds"}, {"k6lab_internal", "1"}}, h)
+	resp, err := http.Post(proxy.URL, "application/x-protobuf", bytes.NewReader(snappy.Encode(nil, onlyInternal)))
+	if err != nil || resp.StatusCode != http.StatusNoContent {
+		t.Fatalf("proxy post: %v %v", resp, err)
+	}
+	if upstreamCalls != 0 || proxy.Converted.Load() != 0 {
+		t.Fatalf("internal series must not be converted or forwarded: calls=%d conv=%d", upstreamCalls, proxy.Converted.Load())
 	}
 }

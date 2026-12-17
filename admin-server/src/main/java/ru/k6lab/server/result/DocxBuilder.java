@@ -135,14 +135,45 @@ public final class DocxBuilder {
 
     /** PNG на всю ширину текста (до 24 см, высота не больше альбомной страницы A4), пропорции сохраняются. */
     public DocxBuilder image(byte[] png, String alt) throws IOException {
+        if (png == null || png.length == 0) {
+            return this;
+        }
+        int[] dims = ChartRenderer.pngDimensions(png);
+        if (dims != null) {
+            return image(png, dims[0], dims[1], alt);
+        }
         BufferedImage bi = ImageIO.read(new ByteArrayInputStream(png));
         if (bi == null) {
             return this;
         }
+        return image(png, bi.getWidth(), bi.getHeight(), alt);
+    }
+
+    /** Вставка PNG с известными габаритами без полного декодирования пикселей через ImageIO. */
+    public DocxBuilder image(byte[] png, int width, int height, String alt) throws IOException {
+        if (png == null || png.length == 0) {
+            return this;
+        }
+        int w = width;
+        int h = height;
+        if (w <= 0 || h <= 0) {
+            int[] dims = ChartRenderer.pngDimensions(png);
+            if (dims != null) {
+                w = dims[0];
+                h = dims[1];
+            } else {
+                BufferedImage bi = ImageIO.read(new ByteArrayInputStream(png));
+                if (bi == null) {
+                    return this;
+                }
+                w = bi.getWidth();
+                h = bi.getHeight();
+            }
+        }
         images.add(png);
         int n = images.size();
         long cx = 8_640_000L; // 24 см в EMU
-        long cy = cx * bi.getHeight() / bi.getWidth();
+        long cy = cx * h / w;
         long maxCy = 5_900_000L; // ~16.4 см — помещается целиком на альбомной странице A4
         if (cy > maxCy) {
             cx = cx * maxCy / cy;

@@ -20,6 +20,15 @@ public interface RunRepository extends JpaRepository<Run, Long>, JpaSpecificatio
         long getStoppedCount();
     }
 
+    interface TimeBoundsProjection {
+        java.time.Instant getQueuedAt();
+        java.time.Instant getStartedAt();
+        java.time.Instant getFinishedAt();
+    }
+
+    @Query("select r.queuedAt as queuedAt, r.startedAt as startedAt, r.finishedAt as finishedAt from Run r where r.id = :id")
+    Optional<TimeBoundsProjection> findTimeBoundsById(Long id);
+
     List<Run> findByStatusOrderByQueuedAtAsc(RunStatus status);
 
     List<Run> findByStatusIn(Collection<RunStatus> statuses);

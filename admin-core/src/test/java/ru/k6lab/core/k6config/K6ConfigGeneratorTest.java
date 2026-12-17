@@ -81,6 +81,14 @@ class K6ConfigGeneratorTest {
         assertThat(sc.path("gracefulStop").asText()).isEqualTo("5s");
         assertThat(sc.path("preAllocatedVUs").asInt()).isEqualTo(7);
         assertThat(sc.path("maxVUs").asInt()).isEqualTo(70);
+
+        // числовые startTime и gracefulStop форматируются с суффиксом "ms"
+        var numTimingOp = custom("api", "api", "ramping-arrival-rate", Map.of("startTime", 2500, "gracefulStop", 5000));
+        var numCfg = K6ConfigGenerator.generate(new ConfigInput(List.of(new OperationSpec("api", "api", Mode.OPEN, 5, 0.2, null, null, 7, 70, 95, 800, 1.0,
+                FailureSource.HTTP, Map.of(), Map.of(), true, null, "ramping-arrival-rate", numTimingOp.scenario())), steps(100), 30, 30, 1, 1.5, 3, true));
+        JsonNode numSc = numCfg.config().path("scenarios").path("api");
+        assertThat(numSc.path("startTime").asText()).isEqualTo("2500ms");
+        assertThat(numSc.path("gracefulStop").asText()).isEqualTo("5000ms");
     }
 
     @Test
@@ -124,16 +132,19 @@ class K6ConfigGeneratorTest {
         assertThat(soak.path("env").path(K6ConfigGenerator.WARMUP_END_ENV).asText()).isEqualTo("120000");
         assertThat(sc.path("car").path("executor").asText()).isEqualTo("constant-arrival-rate");
         assertThat(sc.path("car").path("env").path(K6ConfigGenerator.WARMUP_END_ENV).asText()).isEqualTo("90000");
-        // ramping-* со своей интенсивностью: первая стадия, секундный переход к прежнему началу, свои стадии; исполнитель прежний
+        // ramping-* со своей интенсивностью: первая стадия (sec-1) + 1s переход = ровно sec (без сдвига ступеней на +1s!)
         JsonNode rvStages = sc.path("rv").path("stages");
         assertThat(sc.path("rv").path("executor").asText()).isEqualTo("ramping-vus");
         assertThat(sc.path("rv").path("startVUs").asInt()).isEqualTo(10);
         assertThat(rvStages.size()).isEqualTo(3);
-        assertThat(rvStages.get(0).path("duration").asText()).isEqualTo("30s");
+        assertThat(rvStages.get(0).path("duration").asText()).isEqualTo("29s");
         assertThat(rvStages.get(0).path("target").asInt()).isEqualTo(10);
         assertThat(rvStages.get(1).path("duration").asText()).isEqualTo("1s");
         assertThat(rvStages.get(1).path("target").asInt()).isEqualTo(5);
         assertThat(rvStages.get(2).path("target").asInt()).isEqualTo(40);
+        assertThat(ConfigDuration.seconds(rvStages.get(0).path("duration"), 0)
+                + ConfigDuration.seconds(rvStages.get(1).path("duration"), 0))
+                .isEqualTo(K6ConfigGenerator.warmupEndSec(ops.get(2)));
         assertThat(sc.path("rar").path("executor").asText()).isEqualTo("ramping-arrival-rate");
         assertThat(sc.path("rar").path("stages").get(0).path("target").asInt()).isEqualTo(4);
         assertThat(sc.path("rar").path("stages").get(1).path("target").asInt()).isEqualTo(0);
@@ -411,9 +422,28 @@ class K6ConfigGeneratorTest {
     @Test
     void closedModelRoundsVusUpAndWarnsWhenOperationIsSlowerThanPacing() {
         var out = K6ConfigGenerator.generate(ConfigInput.of(List.of(closed("c", 1, 1000, 1.5)), steps(30), true));
-        // 0.3 VU -> 1 VU
+        // 0.3 VU -> 1 VU на 1 генераторе, и минимум по 1 VU на генератор при >1 генераторах
         assertThat(out.config().path("scenarios").path("c").path("stages").get(1).path("target").asLong()).isEqualTo(1);
         assertThat(out.warnings()).extracting(GeneratedConfig.Warning::code).contains("PACING_TOO_SHORT");
+
+        var multiGen = K6ConfigGenerator.generate(new ConfigInput(List.of(closed("c", 1, 1000, 0.5)), steps(0, 30), 30, 30, 4, 1.5, 3, true));
+        JsonNode mgStages = multiGen.config().path("scenarios").path("c").path("stages");
+        assertThat(mgStages.get(1).path("target").asLong()).isZero(); // на нулевой ступени остаётся 0
+        assertThat(mgStages.get(3).path("target").asLong()).isEqualTo(4); // ненулевая ступень >= числа генераторов
+
+        // StageStepExtractor учитывает номинальные VUs для ramping-vus
+        var extracted = StageStepExtractor.extract(
+                new com.fasterxml.jackson.databind.ObjectMapper().valueToTree(Map.of(
+                        "scenarios", Map.of("soak", Map.of(
+                                "executor", "ramping-vus",
+                                "startVUs", 0,
+                                "stages", List.of(
+                                        Map.of("duration", "10s", "target", 20),
+                                        Map.of("duration", "60s", "target", 20),
+                                        Map.of("duration", "10s", "target", 50),
+                                        Map.of("duration", "60s", "target", 50)))))),
+                0, Map.of("soak", 50.0));
+        assertThat(extracted).extracting(StepPlan::levelPct).containsExactly(40.0, 100.0);
     }
 
     @Test

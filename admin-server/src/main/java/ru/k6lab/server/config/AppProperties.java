@@ -32,6 +32,7 @@ public class AppProperties {
     private Path distDir = Path.of("dist");
     private Deploy deploy = new Deploy();
     private Https https = new Https();
+    private Git git = new Git();
 
     @Getter
     @Setter
@@ -51,5 +52,12 @@ public class AppProperties {
         private Path dir = Path.of("config/tls");
         /** Дополнительные DNS-имена и IP-адреса для Subject Alternative Name (через запятую). */
         private String extraSans = "";
+    }
+
+    @Getter
+    @Setter
+    public static class Git {
+        /** Разрешить ли локальные URL вида file:// для Git-репозиториев (по умолчанию выключено в целях безопасности). */
+        private boolean allowFileUrls = false;
     }
 }

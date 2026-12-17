@@ -89,7 +89,7 @@ public class DeployStore {
     @Transactional(readOnly = true)
     public boolean hasActive(Long generatorId) {
         return deployments.findFirstByGeneratorIdAndStatusIn(generatorId,
-                List.of(Deployment.Status.PENDING, Deployment.Status.RUNNING)).isPresent();
+                List.of(Deployment.Status.PENDING, Deployment.Status.RUNNING, Deployment.Status.WAITING_HOST_KEY)).isPresent();
     }
 
     @Transactional(readOnly = true)

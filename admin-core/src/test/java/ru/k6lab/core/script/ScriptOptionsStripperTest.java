@@ -75,4 +75,25 @@ class ScriptOptionsStripperTest {
                 .contains("tlsAuth")
                 .contains("export function myOp()");
     }
+
+    @Test
+    void postfixIncrementDivisionAndUnterminatedStringLineDoNotCorruptOptionsParsing() {
+        String src = """
+                let a = 10, b = 5;
+                const x = a++ / 2 + b-- / 2;
+                // даже если выше встретилась незакрытая кавычка до конца строки, разбор options ниже не ломается:
+                const broken = 'unterminated
+                export const options = {
+                  vus: 20,
+                  duration: '30s',
+                  insecureSkipTLSVerify: true,
+                };
+                export default function () { return x / 2; }
+                """;
+        var r = ScriptOptionsStripper.strip(src);
+        assertThat(r.removed()).containsExactly("vus", "duration");
+        assertThat(r.source()).contains("insecureSkipTLSVerify: true")
+                .doesNotContain("vus: 20")
+                .contains("export default function () { return x / 2; }");
+    }
 }

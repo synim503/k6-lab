@@ -24,7 +24,15 @@ public class ScheduledRunStore {
     /** env == null - переменные как в скрипте на момент запуска; intensity - проценты по операциям (только отличные от 100). */
     public record Item(long id, long scriptId, String scriptName, Instant runAt, Instant createdAt, String createdBy, List<Long> generatorIds,
                        Integer generatorCount, Map<String, String> env, Map<String, Double> intensity, Status status, Long runId,
-                       String error, Instant finishedAt, Long profileId, String profileName, boolean shiftForward) {
+                       String error, Instant finishedAt, Long profileId, String profileName, boolean shiftForward,
+                       Map<String, Object> liveControl, List<String> k6Flags) {
+
+        public Item(long id, long scriptId, String scriptName, Instant runAt, Instant createdAt, String createdBy, List<Long> generatorIds,
+                    Integer generatorCount, Map<String, String> env, Map<String, Double> intensity, Status status, Long runId,
+                    String error, Instant finishedAt, Long profileId, String profileName, boolean shiftForward) {
+            this(id, scriptId, scriptName, runAt, createdAt, createdBy, generatorIds, generatorCount, env, intensity,
+                    status, runId, error, finishedAt, profileId, profileName, shiftForward, null, List.of());
+        }
 
         public boolean pending() {
             return status == Status.PENDING;
@@ -52,7 +60,9 @@ public class ScheduledRunStore {
                     Status.valueOf(rs.getString("status")), rs.getObject("run_id") == null ? null : rs.getLong("run_id"),
                     rs.getString("error"), fin == null ? null : fin.toInstant(),
                     rs.getObject("profile_id") == null ? null : rs.getLong("profile_id"), rs.getString("profile_name"),
-                    rs.getBoolean("shift_forward"));
+                    rs.getBoolean("shift_forward"),
+                    rs.getString("live_control") == null ? null : read(rs.getString("live_control"), new TypeReference<Map<String, Object>>() { }),
+                    rs.getString("k6_flags") == null ? List.of() : read(rs.getString("k6_flags"), new TypeReference<List<String>>() { }));
         }
     };
 
@@ -74,10 +84,22 @@ public class ScheduledRunStore {
 
     public long create(long scriptId, String scriptName, Instant runAt, String user, List<Long> generatorIds, Integer generatorCount,
                        Map<String, String> env, Map<String, Double> intensity, Long profileId, String profileName, boolean shiftForward) {
+        return create(scriptId, scriptName, runAt, user, generatorIds, generatorCount, env, intensity, profileId, profileName,
+                shiftForward, null, List.of());
+    }
+
+    public long create(long scriptId, String scriptName, Instant runAt, String user, List<Long> generatorIds, Integer generatorCount,
+                       Map<String, String> env, Map<String, Double> intensity, Long profileId, String profileName, boolean shiftForward,
+                       Map<String, Object> liveControl, List<String> k6Flags) {
         return jdbc.queryForObject("insert into scheduled_run (script_id, script_name, run_at, created_by, generator_ids, generator_count, env, intensity, "
-                        + "profile_id, profile_name, shift_forward) values (?, ?, ?, ?, ?::jsonb, ?, ?::jsonb, ?::jsonb, ?, ?, ?) returning id", Long.class, scriptId, scriptName,
-                Timestamp.from(runAt), user, json(generatorIds), generatorCount, env == null ? null : json(env), json(intensity), profileId, profileName,
-                shiftForward);
+                        + "profile_id, profile_name, shift_forward, live_control, k6_flags) "
+                        + "values (?, ?, ?, ?, ?::jsonb, ?, ?::jsonb, ?::jsonb, ?, ?, ?, ?::jsonb, ?::jsonb) returning id",
+                Long.class, scriptId, scriptName,
+                Timestamp.from(runAt), user, json(generatorIds == null ? List.of() : generatorIds), generatorCount,
+                env == null ? null : json(env), json(intensity == null ? Map.of() : intensity), profileId, profileName,
+                shiftForward,
+                liveControl == null || liveControl.isEmpty() ? null : json(liveControl),
+                k6Flags == null || k6Flags.isEmpty() ? null : json(k6Flags));
     }
 
     /** Ожидающие записи, которые можно сдвигать вперёд. */

@@ -410,4 +410,66 @@ class GrafanaDashboardImportTest {
         assertThat(rSingle.panels().get(0).unit()).isEqualTo("мс");
         assertThat(rSingle.panels().get(0).queries().get(0).legend()).isEqualTo("p99");
     }
+
+    @Test
+    void handlesGrafanaRangeMacrosMultiSelectEscapingStandalonePanelHyphenVarsAndNestedExpansion() {
+        // 1. Мультивыбор экранирует regex-метасимволы литералов, а $__range / $__range_s / $__range_ms маппятся на {step_range*}
+        String dash = """
+                {
+                  "title": "Range & Escaping",
+                  "templating": {
+                    "list": [
+                      {"name": "host-ip", "type": "custom", "current": {"value": ["10.0.0.1:9100", "node(1)+a"]}}
+                    ]
+                  },
+                  "panels": [
+                    {
+                      "title": "Total Increase ${host-ip}",
+                      "type": "timeseries",
+                      "targets": [
+                        {"expr": "sum(increase(http_requests_total{instance=\\"${host-ip}\\"}[$__range])) / ($__range_s + $__range_ms / 1000)"}
+                      ]
+                    }
+                  ]
+                }
+                """;
+        var res = imp.parse(dash);
+        assertThat(res.variables()).containsEntry("host_ip", "10\\.0\\.0\\.1:9100|node\\(1\\)\\+a");
+        String rawProm = res.panels().get(0).queries().get(0).promql();
+        assertThat(rawProm).isEqualTo(
+                "sum(increase(http_requests_total{instance=\"${host_ip}\"}[{step_range}])) / ({step_range_s} + {step_range_ms} / 1000)");
+
+        String expanded = CustomChartService.expand(rawProm, 108L, 45L, 300L, res.variables());
+        assertThat(expanded).isEqualTo(
+                "sum(increase(http_requests_total{instance=~\"10\\.0\\.0\\.1:9100|node\\(1\\)\\+a\"}[300s])) / (300 + 300000 / 1000)");
+
+        // 2. Одиночная панель («Inspect -> Panel JSON») без секции templating санитизирует дефисы в ${my-var} и [[legacy-var]]
+        String standalone = """
+                {
+                  "id": 7,
+                  "type": "timeseries",
+                  "title": "Disk ${my-var}",
+                  "targets": [
+                    {"expr": "node_filesystem_avail_bytes{mount=\\"${my-var}\\",host=\\"[[legacy-var]]\\"}", "legendFormat": "${my-var}"}
+                  ]
+                }
+                """;
+        var singleRes = imp.parse(standalone);
+        assertThat(singleRes.panels()).hasSize(1);
+        assertThat(singleRes.panels().get(0).name()).isEqualTo("Disk ${my_var}");
+        assertThat(singleRes.panels().get(0).queries().get(0).promql())
+                .isEqualTo("node_filesystem_avail_bytes{mount=\"${my_var}\",host=\"${legacy_var}\"}");
+        assertThat(singleRes.panels().get(0).queries().get(0).legend()).isEqualTo("${my_var}");
+
+        // 3. Вложенные переменные (2 прохода), повышение = -> =~ и != -> !~, а также $RUN_ID / $run_id / {{run_id}} / {{range}}
+        Map<String, String> nestedVars = Map.of(
+                "target_pod", "${env_prefix}",
+                "env_prefix", "payments-[0-9]+",
+                "exclude_ns", "kube-(system|public)"
+        );
+        String multiSyntax = "sum(rate(req_total{run=\"$RUN_ID\",r2=\"$run_id\",r3=\"{{run_id}}\",pod=\"$target_pod\",ns!=\"$exclude_ns\"}[{{range}}]))";
+        String multiExpanded = CustomChartService.expand(multiSyntax, 501L, 60L, 600L, nestedVars);
+        assertThat(multiExpanded).isEqualTo(
+                "sum(rate(req_total{run=\"501\",r2=\"501\",r3=\"501\",pod=~\"payments-[0-9]+\",ns!~\"kube-(system|public)\"}[60s]))");
+    }
 }

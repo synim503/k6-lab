@@ -29,7 +29,7 @@ public class CustomChartService {
 
     private static final Logger log = LoggerFactory.getLogger(CustomChartService.class);
     private static final DateTimeFormatter TIME_FMT = DateTimeFormatter.ofPattern("HH:mm").withZone(ZoneId.systemDefault());
-    static final int MAX_POINTS = 150;
+    static final int MAX_POINTS = 500;
 
     private final ChartTemplateStore store;
     private final PrometheusClient prom;
@@ -60,7 +60,7 @@ public class CustomChartService {
         return sources != null ? sources.resolve(sourceId) : settings.prometheus();
     }
 
-    /** Подстановка в запрос: переменные скрипта ($имя, ${имя}), затем {run_id} (идентификатор запуска) и {range}/{step_range}. */
+    /** Подстановка в запрос: переменные скрипта ($имя, ${имя}), затем {run_id}/{{run_id}} и {range}/{{range}}/{step_range}. */
     public static String expandQuery(String promql, long runId, long rangeSec, Map<String, String> vars) {
         return expand(promql, runId, rangeSec, rangeSec, vars);
     }
@@ -69,19 +69,46 @@ public class CustomChartService {
         return expand(promql, runId, rangeSec, rangeSec, vars);
     }
 
+    /** Подставляет переменные ($var, ${var}, [[var]], включая RUN_ID/run_id и встроенные интервалы Grafana) до раскрытия макросов {range}/{step_range}. */
+    static String substituteVariables(String promql, long runId, Map<String, String> vars) {
+        if (promql == null || promql.isEmpty()) {
+            return "";
+        }
+        String runIdStr = String.valueOf(runId);
+        Map<String, String> effVars = new LinkedHashMap<>();
+        if (vars != null) {
+            effVars.putAll(vars);
+        }
+        effVars.put("RUN_ID", runIdStr);
+        effVars.put("run_id", runIdStr);
+        return GrafanaDashboardImport.substitute(promql, effVars);
+    }
+
     static String expand(String promql, long runId, long rangeSec, long stepRangeSec, Map<String, String> vars) {
         if (promql == null || promql.isEmpty()) {
             return "";
         }
-        long effStepSec = Math.max(1L, stepRangeSec > 0 ? stepRangeSec : rangeSec);
-        String s = GrafanaDashboardImport.substitute(promql, vars == null ? Map.of() : vars);
-        return s.replace("{run_id}", String.valueOf(runId))
+        long effRangeSec = Math.max(1L, rangeSec);
+        long effStepSec = Math.max(1L, stepRangeSec > 0 ? stepRangeSec : effRangeSec);
+        String runIdStr = String.valueOf(runId);
+        String s = substituteVariables(promql, runId, vars);
+        // Сначала заменяем двойные скобки {{...}}, затем одинарные {...}, чтобы не оставлять внешних фигурных скобок
+        return s.replace("{{run_id}}", runIdStr)
+                .replace("{{RUN_ID}}", runIdStr)
+                .replace("{{step_range_ms}}", String.valueOf(effStepSec * 1000L))
+                .replace("{{step_range_s}}", String.valueOf(effStepSec))
+                .replace("{{step_range}}", effStepSec + "s")
+                .replace("{{range_ms}}", String.valueOf(effRangeSec * 1000L))
+                .replace("{{range_s}}", String.valueOf(effRangeSec))
+                .replace("{{range}}", effRangeSec + "s")
+                .replace("{run_id}", runIdStr)
+                .replace("{RUN_ID}", runIdStr)
                 .replace("{step_range_ms}", String.valueOf(effStepSec * 1000L))
                 .replace("{step_range_s}", String.valueOf(effStepSec))
                 .replace("{step_range}", effStepSec + "s")
-                .replace("{range_ms}", String.valueOf(rangeSec * 1000L))
-                .replace("{range_s}", String.valueOf(rangeSec))
-                .replace("{range}", rangeSec + "s");
+                .replace("{range_ms}", String.valueOf(effRangeSec * 1000L))
+                .replace("{range_s}", String.valueOf(effRangeSec))
+                .replace("{range}", effRangeSec + "s");
     }
 
     /**
@@ -142,6 +169,26 @@ public class CustomChartService {
     }
 
     public List<ChartRenderer.Img> charts(Run run, long warmupSec, boolean skipWarmup, Instant windowStart, Instant windowEnd) {
+        List<java.util.concurrent.Callable<ChartRenderer.Img>> tasks = chartTasks(
+                run, warmupSec, skipWarmup, windowStart, windowEnd,
+                ChartRenderer.currentTimeBase(), ChartRenderer.currentStyle(), null);
+        List<ChartRenderer.Img> out = new ArrayList<>(tasks.size());
+        for (var task : tasks) {
+            try {
+                ChartRenderer.Img img = task.call();
+                if (img != null) {
+                    out.add(img);
+                }
+            } catch (Exception e) {
+                log.warn("Run {}: ошибка построения пользовательского графика: {}", run != null ? run.getId() : 0, e.toString());
+            }
+        }
+        return out;
+    }
+
+    List<java.util.concurrent.Callable<ChartRenderer.Img>> chartTasks(
+            Run run, long warmupSec, boolean skipWarmup, Instant windowStart, Instant windowEnd,
+            ChartRenderer.TimeBase tb, ChartStyle style, java.util.function.Predicate<String> titleFilter) {
         if (run == null || run.getScriptId() == null) {
             return List.of();
         }
@@ -152,65 +199,73 @@ public class CustomChartService {
         }
         Instant baseEnd = run.getFinishedAt() != null ? run.getFinishedAt() : Instant.now();
         boolean customStartGiven = windowStart != null && windowStart.getEpochSecond() != baseStart.getEpochSecond();
-        Instant queryStart = windowStart != null ? windowStart : baseStart;
-        Instant end = windowEnd != null ? windowEnd : baseEnd;
-        if (!end.isAfter(queryStart)) {
-            end = queryStart.plusSeconds(15);
+        Instant effQueryStart = windowStart != null ? windowStart : baseStart;
+        Instant effEnd = windowEnd != null ? windowEnd : baseEnd;
+        if (!effEnd.isAfter(effQueryStart)) {
+            effEnd = effQueryStart.plusSeconds(15);
         }
         Instant warmupEnd = baseStart.plusSeconds(Math.max(0, warmupSec));
-        if (!customStartGiven && skipWarmup && warmupSec > 0 && queryStart.isBefore(warmupEnd) && warmupEnd.isBefore(end)) {
-            queryStart = warmupEnd;
+        if (!customStartGiven && skipWarmup && warmupSec > 0 && effQueryStart.isBefore(warmupEnd) && warmupEnd.isBefore(effEnd)) {
+            effQueryStart = warmupEnd;
         }
-        double warmupMarkerMin = (warmupSec > 0 && queryStart.isBefore(warmupEnd) && warmupEnd.isBefore(end))
+        final Instant queryStart = effQueryStart;
+        final Instant end = effEnd;
+        final double warmupMarkerMin = (warmupSec > 0 && queryStart.isBefore(warmupEnd) && warmupEnd.isBefore(end))
                 ? warmupSec / 60.0 : 0;
-        long total = Math.max(1, end.getEpochSecond() - queryStart.getEpochSecond());
+        final long total = Math.max(1, end.getEpochSecond() - queryStart.getEpochSecond());
         int push = settings.pushIntervalSec();
-        int step = (int) Math.max(push, (long) Math.ceil(total / (double) MAX_POINTS));
-        long window = Math.max(15, 3L * push);
-        List<ChartRenderer.Img> out = new ArrayList<>();
+        final int step = (int) Math.max(push, (long) Math.ceil(total / (double) MAX_POINTS));
+        final long window = Math.max(Math.max(15L, 3L * push), step);
         Map<String, String> scriptVars = variables.map(run.getScriptId());
-        long t0 = baseStart.getEpochSecond();
-        long minTs = queryStart.getEpochSecond();
-        long maxTs = end.getEpochSecond();
+        final long t0 = baseStart.getEpochSecond();
+        final long minTs = queryStart.getEpochSecond();
+        final long maxTs = end.getEpochSecond();
+        List<java.util.concurrent.Callable<ChartRenderer.Img>> tasks = new ArrayList<>(templates.size());
         for (ChartTemplateStore.Template t : templates) {
             Map<String, String> vars = mergeVars(scriptVars, t.variables());
-            Map<String, List<RunSeriesService.Pt>> series = new LinkedHashMap<>();
-            // несколько запросов на одном графике: сбой одного не отменяет остальные
-            for (ChartTemplateStore.Query q : t.queries()) {
-                if (q.promql() == null || q.promql().isBlank()) {
-                    continue;
-                }
-                try {
-                    SettingsService.Prometheus p = source(q.sourceId());
-                    if (!p.queryable()) {
+            String renderedTitle = title(t.name(), vars);
+            if (titleFilter != null && !titleFilter.test(renderedTitle)) {
+                continue;
+            }
+            tasks.add(() -> {
+                Map<String, List<RunSeriesService.Pt>> series = new LinkedHashMap<>();
+                // несколько запросов на одном графике: сбой одного не отменяет остальные
+                for (ChartTemplateStore.Query q : t.queries()) {
+                    if (q.promql() == null || q.promql().isBlank()) {
                         continue;
                     }
-                    List<PrometheusClient.Series> raw = prom.rangeSeries(p, expand(q.promql(), run.getId(), window, vars), queryStart, end, step);
-                    for (PrometheusClient.Series sr : raw) {
-                        String label = seriesName(q.legend(), sr.labels(), sr.labelText(), raw.size());
-                        List<RunSeriesService.Pt> mapped = sr.points().stream()
-                                .filter(pt -> pt.ts() >= minTs && pt.ts() <= maxTs)
-                                .map(pt -> new RunSeriesService.Pt((pt.ts() - t0) / 60.0, pt.value())).toList();
-                        String key = label;
-                        for (int i = 2; series.containsKey(key); i++) {
-                            key = label + " #" + i;
+                    try {
+                        SettingsService.Prometheus p = source(q.sourceId());
+                        if (!p.queryable()) {
+                            continue;
                         }
-                        series.put(key, mapped);
+                        List<PrometheusClient.Series> raw = prom.rangeSeries(
+                                p, expand(q.promql(), run.getId(), window, total, vars), queryStart, end, step);
+                        for (PrometheusClient.Series sr : raw) {
+                            String label = seriesName(q.legend(), sr.labels(), sr.labelText(), raw.size());
+                            List<RunSeriesService.Pt> mapped = sr.points().stream()
+                                    .filter(pt -> pt.ts() >= minTs && pt.ts() <= maxTs)
+                                    .map(pt -> new RunSeriesService.Pt((pt.ts() - t0) / 60.0, pt.value())).toList();
+                            String key = label;
+                            for (int i = 2; series.containsKey(key); i++) {
+                                key = label + " #" + i;
+                            }
+                            series.put(key, mapped);
+                        }
+                    } catch (IOException | RuntimeException e) {
+                        log.warn("Run {}: запрос своего графика «{}» не выполнен: {}", run.getId(), t.name(), e.toString());
                     }
-                } catch (IOException | RuntimeException e) {
-                    log.warn("Run {}: запрос свого графика «{}» не выполнен: {}", run.getId(), t.name(), e.toString());
                 }
-            }
-            try {
-                ChartRenderer.Img img = ChartRenderer.custom(title(t.name(), vars), t.unit(), series, warmupMarkerMin);
-                if (img != null) {
-                    out.add(img);
+                try {
+                    return ChartRenderer.withTime(tb,
+                            () -> ChartRenderer.with(style, () -> ChartRenderer.custom(renderedTitle, t.unit(), series, warmupMarkerMin)));
+                } catch (Throwable e) {
+                    log.warn("Run {}: свой график «{}» не нарисован: {}", run.getId(), t.name(), ru.k6lab.server.api.ErrorRef.rootCause(e));
+                    return null;
                 }
-            } catch (Throwable e) {
-                log.warn("Run {}: свой график «{}» не нарисован: {}", run.getId(), t.name(), ru.k6lab.server.api.ErrorRef.rootCause(e));
-            }
+            });
         }
-        return out;
+        return tasks;
     }
 
     /**
@@ -224,7 +279,29 @@ public class CustomChartService {
     public List<ChartRenderer.Img> customCheckCharts(Run run, List<ru.k6lab.core.analysis.StepAnalysis.CustomCheck> checks,
                                                      Map<String, String> vars, long warmupSec, boolean skipWarmup,
                                                      Instant windowStart, Instant windowEnd) {
-        if (checks == null || checks.isEmpty()) {
+        List<java.util.concurrent.Callable<ChartRenderer.Img>> tasks = customCheckChartTasks(
+                run, checks, vars, warmupSec, skipWarmup, windowStart, windowEnd,
+                ChartRenderer.currentTimeBase(), ChartRenderer.currentStyle(), null);
+        List<ChartRenderer.Img> out = new ArrayList<>(tasks.size());
+        for (var task : tasks) {
+            try {
+                ChartRenderer.Img img = task.call();
+                if (img != null) {
+                    out.add(img);
+                }
+            } catch (Exception e) {
+                log.debug("Run {}: ошибка построения графика кастомной проверки: {}", run != null ? run.getId() : 0, e.toString());
+            }
+        }
+        return out;
+    }
+
+    List<java.util.concurrent.Callable<ChartRenderer.Img>> customCheckChartTasks(
+            Run run, List<ru.k6lab.core.analysis.StepAnalysis.CustomCheck> checks,
+            Map<String, String> vars, long warmupSec, boolean skipWarmup,
+            Instant windowStart, Instant windowEnd,
+            ChartRenderer.TimeBase tb, ChartStyle style, java.util.function.Predicate<String> titleFilter) {
+        if (run == null || checks == null || checks.isEmpty()) {
             return List.of();
         }
         Instant baseStart = run.getPlannedStartAt() != null ? run.getPlannedStartAt() : run.getStartedAt();
@@ -240,26 +317,28 @@ public class CustomChartService {
         }
         Instant baseEnd = run.getFinishedAt() != null ? run.getFinishedAt() : Instant.now();
         boolean customStartGiven = windowStart != null && windowStart.getEpochSecond() != baseStart.getEpochSecond();
-        Instant queryStart = windowStart != null ? windowStart : baseStart;
-        Instant end = windowEnd != null ? windowEnd : baseEnd;
-        if (!end.isAfter(queryStart)) {
-            end = queryStart.plusSeconds(15);
+        Instant effQueryStart = windowStart != null ? windowStart : baseStart;
+        Instant effEnd = windowEnd != null ? windowEnd : baseEnd;
+        if (!effEnd.isAfter(effQueryStart)) {
+            effEnd = effQueryStart.plusSeconds(15);
         }
         Instant warmupEnd = baseStart.plusSeconds(Math.max(0, warmupSec));
-        if (!customStartGiven && skipWarmup && warmupSec > 0 && queryStart.isBefore(warmupEnd) && warmupEnd.isBefore(end)) {
-            queryStart = warmupEnd;
+        if (!customStartGiven && skipWarmup && warmupSec > 0 && effQueryStart.isBefore(warmupEnd) && warmupEnd.isBefore(effEnd)) {
+            effQueryStart = warmupEnd;
         }
-        double warmupMarkerMin = (warmupSec > 0 && queryStart.isBefore(warmupEnd) && warmupEnd.isBefore(end))
+        final Instant queryStart = effQueryStart;
+        final Instant end = effEnd;
+        final double warmupMarkerMin = (warmupSec > 0 && queryStart.isBefore(warmupEnd) && warmupEnd.isBefore(end))
                 ? warmupSec / 60.0 : 0;
-        long total = Math.max(1, end.getEpochSecond() - queryStart.getEpochSecond());
+        final long total = Math.max(1, end.getEpochSecond() - queryStart.getEpochSecond());
         int push = settings.pushIntervalSec();
-        int step = (int) Math.max(push, (long) Math.ceil(total / (double) MAX_POINTS));
-        long window = Math.max(15, 3L * push);
-        long t0 = baseStart.getEpochSecond();
-        long minTs = queryStart.getEpochSecond();
-        long maxTs = end.getEpochSecond();
-        Map<String, String> effectiveVars = vars == null ? Map.of() : vars;
-        List<ChartRenderer.Img> out = new ArrayList<>();
+        final int step = (int) Math.max(push, (long) Math.ceil(total / (double) MAX_POINTS));
+        final long window = Math.max(Math.max(15L, 3L * push), step);
+        final long t0 = baseStart.getEpochSecond();
+        final long minTs = queryStart.getEpochSecond();
+        final long maxTs = end.getEpochSecond();
+        final Map<String, String> effectiveVars = vars == null ? Map.of() : vars;
+        List<java.util.concurrent.Callable<ChartRenderer.Img>> tasks = new ArrayList<>();
         for (ru.k6lab.core.analysis.StepAnalysis.CustomCheck cc : checks) {
             if (cc.promql() == null || cc.promql().isBlank()) {
                 continue;
@@ -268,42 +347,73 @@ public class CustomChartService {
             if (existingNames.contains(renderedTitle.strip().toLowerCase(java.util.Locale.ROOT))) {
                 continue;
             }
-            Map<String, List<RunSeriesService.Pt>> series = new LinkedHashMap<>();
-            try {
-                SettingsService.Prometheus p = source(cc.sourceId());
-                if (!p.queryable()) {
-                    continue;
+            String chartTitle = cc.observationOnly() ? renderedTitle : renderedTitle + " (SLA " + cc.formatThreshold() + ")";
+            if (titleFilter != null && !titleFilter.test(chartTitle)) {
+                continue;
+            }
+            tasks.add(() -> {
+                Map<String, List<RunSeriesService.Pt>> series = new LinkedHashMap<>();
+                try {
+                    SettingsService.Prometheus p = source(cc.sourceId());
+                    if (!p.queryable()) {
+                        return null;
+                    }
+                    List<PrometheusClient.Series> raw = prom.rangeSeries(
+                            p, expand(cc.promql(), run.getId(), window, total, effectiveVars), queryStart, end, step);
+                    for (PrometheusClient.Series sr : raw) {
+                        String label = seriesName("", sr.labels(), sr.labelText(), raw.size());
+                        if (label == null || label.isBlank()) {
+                            label = renderedTitle;
+                        }
+                        List<RunSeriesService.Pt> mapped = sr.points().stream()
+                                .filter(pt -> pt.ts() >= minTs && pt.ts() <= maxTs)
+                                .map(pt -> new RunSeriesService.Pt((pt.ts() - t0) / 60.0, pt.value())).toList();
+                        if (mapped.isEmpty()) {
+                            continue;
+                        }
+                        String key = label;
+                        for (int i = 2; series.containsKey(key); i++) {
+                            key = label + " #" + i;
+                        }
+                        series.put(key, mapped);
+                    }
+                    if (!series.isEmpty()) {
+                        return ChartRenderer.withTime(tb,
+                                () -> ChartRenderer.with(style, () -> ChartRenderer.custom(chartTitle, cc.unit() == null ? "" : cc.unit(), series, warmupMarkerMin)));
+                    }
+                } catch (IOException | RuntimeException | LinkageError | InternalError | java.awt.AWTError e) {
+                    log.debug("Run {}: график кастомной метрики «{}» не построен: {}", run.getId(), cc.name(), e.toString());
                 }
-                List<PrometheusClient.Series> raw = prom.rangeSeries(p, expand(cc.promql(), run.getId(), window, effectiveVars), queryStart, end, step);
-                for (PrometheusClient.Series sr : raw) {
-                    String label = seriesName("", sr.labels(), sr.labelText(), raw.size());
-                    if (label == null || label.isBlank()) {
-                        label = renderedTitle;
-                    }
-                    List<RunSeriesService.Pt> mapped = sr.points().stream()
-                            .filter(pt -> pt.ts() >= minTs && pt.ts() <= maxTs)
-                            .map(pt -> new RunSeriesService.Pt((pt.ts() - t0) / 60.0, pt.value())).toList();
-                    if (mapped.isEmpty()) {
-                        continue;
-                    }
-                    String key = label;
-                    for (int i = 2; series.containsKey(key); i++) {
-                        key = label + " #" + i;
-                    }
-                    series.put(key, mapped);
+                return null;
+            });
+        }
+        return tasks;
+    }
+
+    /** Отпечаток шаблонов графиков, переменных и кастомных проверок для инвалидации in-memory кэша графиков завершённого запуска. */
+    String templatesSignature(Run run, List<ru.k6lab.core.analysis.StepAnalysis.CustomCheck> checks, Map<String, String> vars) {
+        StringBuilder sb = new StringBuilder(256);
+        if (run != null && run.getScriptId() != null) {
+            for (ChartTemplateStore.Template t : store.enabled(run.getScriptId())) {
+                sb.append(t.id()).append(':').append(t.name()).append(':').append(t.unit()).append(':').append(t.variables()).append(':');
+                for (ChartTemplateStore.Query q : t.queries()) {
+                    sb.append(q.promql()).append('|').append(q.legend()).append('|').append(q.sourceId()).append(';');
                 }
-                if (!series.isEmpty()) {
-                    String chartTitle = cc.observationOnly() ? renderedTitle : renderedTitle + " (SLA " + cc.formatThreshold() + ")";
-                    ChartRenderer.Img img = ChartRenderer.custom(chartTitle, cc.unit() == null ? "" : cc.unit(), series, warmupMarkerMin);
-                    if (img != null) {
-                        out.add(img);
-                    }
-                }
-            } catch (IOException | RuntimeException | LinkageError | InternalError | java.awt.AWTError e) {
-                log.debug("Run {}: график кастомной метрики «{}» не построен: {}", run.getId(), cc.name(), e.toString());
+            }
+            sb.append("#vars=").append(variables.map(run.getScriptId()));
+        }
+        if (vars != null && !vars.isEmpty()) {
+            sb.append("#runVars=").append(vars);
+        }
+        if (checks != null && !checks.isEmpty()) {
+            sb.append("#checks=");
+            for (var c : checks) {
+                sb.append(c.name()).append('|').append(c.promql()).append('|').append(c.normalizedCmp())
+                        .append('|').append(c.threshold()).append('|').append(c.unit()).append('|').append(c.sourceId())
+                        .append('|').append(c.observationOnly()).append(';');
             }
         }
-        return out;
+        return Integer.toHexString(sb.toString().hashCode()) + ":" + sb.length();
     }
 
     /** Диагностика одного запроса при живом предпросмотре в конструкторе. */
@@ -331,7 +441,6 @@ public class CustomChartService {
         Map<String, String> vars = mergeVars(variables.map(scriptId), chartVars);
         String renderedTitle = title(name == null || name.isBlank() ? "Предпросмотр" : name.strip(), vars);
         int push = settings.pushIntervalSec();
-        long window = Math.max(15, 3L * push);
 
         Instant start;
         Instant end;
@@ -369,13 +478,14 @@ public class CustomChartService {
 
         long total = Math.max(1, end.getEpochSecond() - start.getEpochSecond());
         int step = (int) Math.max(push, (long) Math.ceil(total / (double) MAX_POINTS));
+        long window = Math.max(Math.max(15L, 3L * push), step);
 
         List<QueryDiag> diags = new ArrayList<>();
         if (queries.stream().noneMatch(q -> source(q.sourceId()).queryable())) {
             for (int i = 0; i < queries.size(); i++) {
                 ChartTemplateStore.Query q = queries.get(i);
                 String raw = q.promql() == null ? "" : q.promql().strip();
-                String exp = raw.isEmpty() ? "" : expand(raw, effectiveRunId, window, vars);
+                String exp = raw.isEmpty() ? "" : expand(raw, effectiveRunId, window, total, vars);
                 diags.add(new QueryDiag(i, raw, exp, q.legend() == null ? "" : q.legend().strip(), 0, List.of(), null));
             }
             return new PreviewResult(false, renderedTitle, null, windowLabel, 0, elapsedMs(tStartNs),
@@ -392,7 +502,7 @@ public class CustomChartService {
                 diags.add(new QueryDiag(i, "", "", leg, 0, List.of(), "Пустой запрос"));
                 continue;
             }
-            String expanded = expand(raw, effectiveRunId, window, vars);
+            String expanded = expand(raw, effectiveRunId, window, total, vars);
             try {
                 List<PrometheusClient.Series> rawSeries = prom.rangeSeries(source(q.sourceId()), expanded, start, end, step);
                 TreeSet<String> labelKeys = new TreeSet<>();

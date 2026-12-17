@@ -662,8 +662,16 @@ export function LoadStudioPage() {
   const [warmupDur, setWarmupDur] = useState('2m');
   const [saving, setSaving] = useState(false);
   const [dirty, setDirty] = useState(false);
+  const dirtyRef = useRef(false);
+  dirtyRef.current = dirty;
+  const hydratedTargetKeyRef = useRef<string>('');
 
-  useUnsavedChangesGuard(dirty);
+  useUnsavedChangesGuard(canEdit && dirty);
+
+  const invalidateScheduleCatalogCaches = useCallback(() => {
+    qc.invalidateQueries({ queryKey: ['schedule-catalog-for-batch'] });
+    qc.invalidateQueries({ queryKey: ['schedule'] });
+  }, [qc]);
 
   // Scenario clipboard (sessionStorage)
   const [copiedScenario, setCopiedScenario] = useState<{ executor: string; scenario: any } | null>(() => {
@@ -734,13 +742,18 @@ export function LoadStudioPage() {
 
   const hydrateFromServer = useCallback((st: any) => {
     const f = st.form || {};
-    const nextOps = (f.ops || []).map((o: any) => ({
-      ...o,
-      scenario:
+    const nextOps = (f.ops || []).map((o: any) => {
+      const sc =
         o.scenario && Object.keys(o.scenario).length > 0
           ? JSON.parse(JSON.stringify(o.scenario))
-          : defaultScenarioFor(o.executor || 'ramping-arrival-rate'),
-    }));
+          : defaultScenarioFor(o.executor || 'ramping-arrival-rate');
+      return {
+        ...o,
+        scenario: sc,
+        _envRows: Object.entries(sc.env || {}).map(([k, v]) => ({ k, v: String(v ?? '') })),
+        _tagsRows: Object.entries(sc.tags || {}).map(([k, v]) => ({ k, v: String(v ?? '') })),
+      };
+    });
     setOps(nextOps);
     setGeneratorCount(f.generatorCount || st.script?.generatorCount || 1);
     const entries = Object.entries(st.env || {}).map(([k, v]) => ({ k, v: String(v ?? '') }));
@@ -797,6 +810,7 @@ export function LoadStudioPage() {
 
     setEditedConfig(st.plan?.configJson || '');
     setReqInfo(null);
+    dirtyRef.current = false;
     setDirty(false);
     if (nextOps.length > 4) {
       const col: Record<number, boolean> = {};
@@ -810,8 +824,14 @@ export function LoadStudioPage() {
   }, []);
 
   useEffect(() => {
-    if (loadState) hydrateFromServer(loadState);
-  }, [loadState, hydrateFromServer]);
+    if (!loadState) return;
+    const nextTargetKey = `${id ?? ''}:${loadState.loadedProfileId ?? 'base'}`;
+    if (dirtyRef.current && hydratedTargetKeyRef.current === nextTargetKey) {
+      return;
+    }
+    hydratedTargetKeyRef.current = nextTargetKey;
+    hydrateFromServer(loadState);
+  }, [loadState, id, hydrateFromServer]);
 
   const toggleGlobalWarmup = (nextOn: boolean) => {
     setWarmupOn(nextOn);
@@ -847,7 +867,27 @@ export function LoadStudioPage() {
       if (r.k.trim()) envObj[r.k.trim()] = r.v;
     });
 
-    const preparedOps = ops.map((o) => applyWarmupTransitionToOp(o, warmupOn, warmupDur, false));
+    const preparedOps = ops.map((o) => {
+      const { _envRows, _tagsRows, ...cleanOp } = o;
+      const nextSc = { ...(cleanOp.scenario || {}) };
+      if (Array.isArray(_envRows)) {
+        const rebuiltEnv: Record<string, string> = {};
+        _envRows.forEach((r: { k: string; v: string }) => {
+          if (r.k.trim()) rebuiltEnv[r.k.trim()] = r.v;
+        });
+        if (Object.keys(rebuiltEnv).length > 0) nextSc.env = rebuiltEnv;
+        else delete nextSc.env;
+      }
+      if (Array.isArray(_tagsRows)) {
+        const rebuiltTags: Record<string, string> = {};
+        _tagsRows.forEach((r: { k: string; v: string }) => {
+          if (r.k.trim()) rebuiltTags[r.k.trim()] = r.v;
+        });
+        if (Object.keys(rebuiltTags).length > 0) nextSc.tags = rebuiltTags;
+        else delete nextSc.tags;
+      }
+      return applyWarmupTransitionToOp({ ...cleanOp, scenario: nextSc }, warmupOn, warmupDur, false);
+    });
 
     return {
       form: {
@@ -873,12 +913,14 @@ export function LoadStudioPage() {
         body: buildPayloadForm(),
       });
       toast.success(res.message || 'Нагрузка сохранена');
+      dirtyRef.current = false;
       setDirty(false);
       if (profileParam) {
         setSearchParams({});
       } else {
         qc.setQueryData(['script-load', id, profileParam], res);
       }
+      invalidateScheduleCatalogCaches();
       qc.invalidateQueries({ queryKey: ['run'] });
       qc.invalidateQueries({ queryKey: ['run-results'] });
       qc.invalidateQueries({ queryKey: ['run-metrics-history'] });
@@ -891,12 +933,36 @@ export function LoadStudioPage() {
     }
   };
 
-  const handleSaveProfile = async (): Promise<string | null> => {
+  const handleSaveProfile = async (asNew = false): Promise<string | null> => {
     if (!validateWarmupDuration()) return null;
-    const name = profileName.trim();
+    let name = profileName.trim();
     if (!name) {
       toast.error('Введите название профиля');
       return null;
+    }
+    if (asNew) {
+      const existingNames = new Set(
+        (loadState?.profiles || []).map((p: any) => String(p.name || '').trim().toLowerCase())
+      );
+      const curLoadedName = String(loadState?.loadedProfileName || '').trim();
+      if (curLoadedName && name.toLowerCase() === curLoadedName.toLowerCase()) {
+        let candidate = `${name} (копия)`;
+        let seq = 2;
+        while (existingNames.has(candidate.toLowerCase())) {
+          candidate = `${name} (копия ${seq})`;
+          seq++;
+        }
+        name = candidate;
+        setProfileName(name);
+      } else if (existingNames.has(name.toLowerCase())) {
+        const ok = await confirm({
+          title: 'Профиль с таким именем уже существует',
+          message: `Профиль «${name}» уже есть у этого скрипта. Перезаписать его текущими настройками?`,
+          confirmText: 'Перезаписать',
+          variant: 'warning',
+        });
+        if (!ok) return null;
+      }
     }
     setSaving(true);
     try {
@@ -906,15 +972,25 @@ export function LoadStudioPage() {
         body: {
           profileName: name,
           folder: profileFolder.trim(),
-          profileId: loadState?.loadedProfileId ?? null,
+          profileId: asNew ? null : (loadState?.loadedProfileId ?? null),
           ...payload,
         },
       });
-      toast.success(res.message || 'Профиль сохранён');
+      toast.success(res.message || (asNew ? 'Новый профиль создан' : 'Профиль сохранён'));
+      dirtyRef.current = false;
       setDirty(false);
       const pidStr = String(res.savedProfileId);
+      hydratedTargetKeyRef.current = `${id ?? ''}:${res.savedProfileId ?? 'base'}`;
       setSearchParams({ profile: pidStr });
       qc.setQueryData(['script-load', id, pidStr], res);
+      qc.invalidateQueries({
+        predicate: (q) =>
+          Array.isArray(q.queryKey) &&
+          q.queryKey[0] === 'script-load' &&
+          q.queryKey[1] === id &&
+          q.queryKey[2] !== pidStr,
+      });
+      invalidateScheduleCatalogCaches();
       qc.invalidateQueries({ queryKey: ['run'] });
       qc.invalidateQueries({ queryKey: ['run-results'] });
       qc.invalidateQueries({ queryKey: ['run-metrics-history'] });
@@ -1001,6 +1077,7 @@ export function LoadStudioPage() {
       setPushOpts(sections);
       setBasePushModalOpen(false);
       toast.success(res.message);
+      dirtyRef.current = false;
       setDirty(false);
       qc.setQueryData(['script-load', id, profileParam], res);
       qc.invalidateQueries({
@@ -1245,11 +1322,30 @@ export function LoadStudioPage() {
     };
   }, [ops, chartStacked, chartUnitMode, warmupOn, warmupDur, generatorCount, isDark]);
 
-  // Единый плагин зон прогрева и разметки ступеней (С1, С2, С3...)
-  const chartZonesPlugin = useMemo(
-    () => createLinearZonesAndStepsPlugin(kpiAndChart.zones, kpiAndChart.stepSpans, isDark),
-    [kpiAndChart.zones, kpiAndChart.stepSpans, isDark]
+  // Единый стабильный плагин зон прогрева и разметки ступеней (С1, С2, С3...) через ref без пересоздания canvas
+  const chartZonesDelegateRef = useRef(
+    createLinearZonesAndStepsPlugin(kpiAndChart.zones, kpiAndChart.stepSpans, isDark)
   );
+  chartZonesDelegateRef.current = createLinearZonesAndStepsPlugin(
+    kpiAndChart.zones,
+    kpiAndChart.stepSpans,
+    isDark
+  );
+
+  const chartZonesPlugin = useMemo(
+    () => ({
+      id: 'k6UnifiedLinearZonesLive',
+      beforeDatasetsDraw(chart: any, args: any, opts: any) {
+        (chartZonesDelegateRef.current.beforeDatasetsDraw as any)?.(chart, args, opts);
+      },
+      afterDatasetsDraw(chart: any, args: any, opts: any) {
+        (chartZonesDelegateRef.current.afterDatasetsDraw as any)?.(chart, args, opts);
+      },
+    }),
+    []
+  );
+
+  const loadChartData = useMemo(() => ({ datasets: kpiAndChart.datasets }), [kpiAndChart.datasets]);
 
   const loadChartOptions = useMemo(
     () =>
@@ -1260,7 +1356,7 @@ export function LoadStudioPage() {
         yTitle: kpiAndChart.effectiveMode === 'rate' ? 'Интенсивность, оп/с' : 'Виртуальные пользователи (VU)',
         stacked: chartStacked,
         showBottomLegend: true,
-        animate: true,
+        animate: false,
       }),
     [isDark, kpiAndChart.effectiveMode, chartStacked]
   );
@@ -1345,6 +1441,24 @@ export function LoadStudioPage() {
           if (nextSc[k] === undefined || nextSc[k] === '') delete nextSc[k];
         });
         return { ...item, scenario: nextSc };
+      })
+    );
+    setDirty(true);
+  };
+
+  const updateScenarioKvRows = (idx: number, kvField: 'env' | 'tags', nextRows: { k: string; v: string }[]) => {
+    setOps((prev) =>
+      prev.map((item, i) => {
+        if (i !== idx) return item;
+        const rebuilt: Record<string, string> = {};
+        nextRows.forEach((r) => {
+          if (r.k.trim()) rebuilt[r.k.trim()] = r.v;
+        });
+        const nextSc = { ...(item.scenario || {}) };
+        if (Object.keys(rebuilt).length > 0) nextSc[kvField] = rebuilt;
+        else delete nextSc[kvField];
+        const rowProp = kvField === 'env' ? '_envRows' : '_tagsRows';
+        return { ...item, scenario: nextSc, [rowProp]: nextRows };
       })
     );
     setDirty(true);
@@ -1531,10 +1645,26 @@ export function LoadStudioPage() {
                   <option key={fn} value={fn} />
                 ))}
               </datalist>
-              <Button variant="outline" size="sm" loading={saving} onClick={handleSaveProfile}>
-                <Save className="h-3.5 w-3.5 text-emerald-600" />
-                Сохранить профиль
-              </Button>
+              {canEdit && (
+                <>
+                  <Button variant="outline" size="sm" loading={saving} onClick={() => void handleSaveProfile(false)}>
+                    <Save className="h-3.5 w-3.5 text-emerald-600" />
+                    Сохранить профиль
+                  </Button>
+                  {loadedProfileId != null && (
+                    <Button
+                      variant="outline"
+                      size="sm"
+                      loading={saving}
+                      onClick={() => void handleSaveProfile(true)}
+                      title="Создать новый профиль с текущими настройками, не перезаписывая открытый профиль"
+                    >
+                      <Plus className="h-3.5 w-3.5 text-indigo-600" />
+                      Сохранить как новый
+                    </Button>
+                  )}
+                </>
+              )}
             </div>
           </div>
 
@@ -1677,8 +1807,8 @@ export function LoadStudioPage() {
               </div>
             ) : (
               <Line
-                key={`ld-chart-${isDark}-${kpiAndChart.warmupMin}-${kpiAndChart.stepSpans.map((s) => `${s.from}-${s.to}`).join(',')}-${chartStacked}-${kpiAndChart.effectiveMode}`}
-                data={{ datasets: kpiAndChart.datasets }}
+                key={`ld-chart-${isDark}`}
+                data={loadChartData}
                 plugins={[chartZonesPlugin]}
                 options={loadChartOptions}
               />
@@ -1862,12 +1992,19 @@ export function LoadStudioPage() {
             const isArrival = ex.includes('arrival');
             const summary = buildOpSummary(op, warmupDur);
 
+            const envList: { k: string; v: string }[] = Array.isArray(op._envRows)
+              ? op._envRows
+              : Object.entries(sc.env || {}).map(([k, v]) => ({ k, v: String(v ?? '') }));
+            const tagsList: { k: string; v: string }[] = Array.isArray(op._tagsRows)
+              ? op._tagsRows
+              : Object.entries(sc.tags || {}).map(([k, v]) => ({ k, v: String(v ?? '') }));
+
             const advCount =
               (sc.startTime ? 1 : 0) +
               (sc.gracefulStop ? 1 : 0) +
               (sc.gracefulRampDown ? 1 : 0) +
-              (sc.env ? Object.keys(sc.env).length : 0) +
-              (sc.tags ? Object.keys(sc.tags).length : 0);
+              envList.filter((r) => r.k.trim()).length +
+              tagsList.filter((r) => r.k.trim()).length;
 
             return (
               <Card key={idx} className={`overflow-hidden ${!op.enabled ? 'opacity-65' : ''}`}>
@@ -1952,16 +2089,28 @@ export function LoadStudioPage() {
                         size="xs"
                         title="Вставить скопированный сценарий"
                         onClick={() => {
+                          const pastedSc = JSON.parse(JSON.stringify(copiedScenario.scenario || {}));
                           const pasted = applyWarmupTransitionToOp(
                             {
                               ...op,
                               executor: copiedScenario.executor,
-                              scenario: JSON.parse(JSON.stringify(copiedScenario.scenario || {})),
+                              scenario: pastedSc,
                             },
                             warmupOn,
                             warmupDur
                           );
-                          updateOp(idx, { executor: pasted.executor, scenario: pasted.scenario });
+                          updateOp(idx, {
+                            executor: pasted.executor,
+                            scenario: pasted.scenario,
+                            _envRows: Object.entries(pasted.scenario?.env || {}).map(([k, v]) => ({
+                              k,
+                              v: String(v ?? ''),
+                            })),
+                            _tagsRows: Object.entries(pasted.scenario?.tags || {}).map(([k, v]) => ({
+                              k,
+                              v: String(v ?? ''),
+                            })),
+                          });
                           toast.success('Настройки сценария вставлены');
                         }}
                       >
@@ -2273,8 +2422,7 @@ export function LoadStudioPage() {
                         {/* Локальные env и tags сценария */}
                         <div className="grid grid-cols-1 md:grid-cols-2 gap-3 pt-1 border-t border-slate-200/70">
                           {(['env', 'tags'] as const).map((kvField) => {
-                            const obj: Record<string, string> = sc[kvField] || {};
-                            const pairs = Object.entries(obj);
+                            const rows = kvField === 'env' ? envList : tagsList;
                             return (
                               <div key={kvField} className="space-y-1.5">
                                 <div className="flex items-center justify-between">
@@ -2286,37 +2434,33 @@ export function LoadStudioPage() {
                                   <button
                                     type="button"
                                     onClick={() => {
-                                      const next = { ...obj, [`${kvField}_${pairs.length + 1}`]: '' };
-                                      updateScenario(idx, { [kvField]: next });
+                                      updateScenarioKvRows(idx, kvField, [...rows, { k: '', v: '' }]);
                                     }}
                                     className="text-[11px] font-medium text-indigo-600 hover:underline cursor-pointer"
                                   >
                                     + Добавить
                                   </button>
                                 </div>
-                                {pairs.map(([k, v], pIdx) => (
+                                {rows.map((row, pIdx) => (
                                   <div key={pIdx} className="flex items-center gap-1.5">
                                     <Input
-                                      value={k}
+                                      value={row.k}
                                       onChange={(e) => {
-                                        const nextEntries = [...pairs];
-                                        nextEntries[pIdx] = [e.target.value, v];
-                                        const rebuilt: Record<string, string> = {};
-                                        nextEntries.forEach(([nk, nv]) => {
-                                          if (nk.trim()) rebuilt[nk.trim()] = nv;
-                                        });
-                                        updateScenario(idx, {
-                                          [kvField]: Object.keys(rebuilt).length ? rebuilt : undefined,
-                                        });
+                                        const nextRows = rows.map((r, rIdx) =>
+                                          rIdx === pIdx ? { ...r, k: e.target.value } : r
+                                        );
+                                        updateScenarioKvRows(idx, kvField, nextRows);
                                       }}
                                       placeholder={kvField === 'env' ? 'KEY' : 'tag'}
                                       className="h-7 w-36 font-mono text-xs bg-white"
                                     />
                                     <Input
-                                      value={v}
+                                      value={row.v}
                                       onChange={(e) => {
-                                        const next = { ...obj, [k]: e.target.value };
-                                        updateScenario(idx, { [kvField]: next });
+                                        const nextRows = rows.map((r, rIdx) =>
+                                          rIdx === pIdx ? { ...r, v: e.target.value } : r
+                                        );
+                                        updateScenarioKvRows(idx, kvField, nextRows);
                                       }}
                                       placeholder="значение"
                                       className="h-7 flex-1 font-mono text-xs bg-white"
@@ -2324,11 +2468,8 @@ export function LoadStudioPage() {
                                     <button
                                       type="button"
                                       onClick={() => {
-                                        const next = { ...obj };
-                                        delete next[k];
-                                        updateScenario(idx, {
-                                          [kvField]: Object.keys(next).length ? next : undefined,
-                                        });
+                                        const nextRows = rows.filter((_, rIdx) => rIdx !== pIdx);
+                                        updateScenarioKvRows(idx, kvField, nextRows);
                                       }}
                                       className="text-slate-400 hover:text-rose-600 cursor-pointer"
                                     >
@@ -3255,9 +3396,19 @@ export function LoadStudioPage() {
             <div className="flex flex-wrap items-center gap-2">
               {loadedProfileId ? (
                 <>
-                  <Button variant="primary" size="sm" loading={saving} onClick={() => void handleSaveProfile()}>
+                  <Button variant="primary" size="sm" loading={saving} onClick={() => void handleSaveProfile(false)}>
                     <Save className="h-4 w-4" />
                     Сохранить профиль «{profileName || loadedProfileName}»
+                  </Button>
+                  <Button
+                    variant="outline"
+                    size="sm"
+                    loading={saving}
+                    onClick={() => void handleSaveProfile(true)}
+                    title="Создать новый профиль с текущими настройками, не перезаписывая открытый профиль"
+                  >
+                    <Plus className="h-4 w-4 text-indigo-600" />
+                    Сохранить как новый
                   </Button>
                   <Button variant="outline" size="sm" loading={saving} onClick={() => void handleSaveBase()}>
                     Записать в базовую нагрузку
@@ -3525,6 +3676,7 @@ export function LoadStudioPage() {
                         });
                         setSelectedProfIds(new Set());
                         qc.invalidateQueries({ queryKey: ['script-load', id] });
+                        invalidateScheduleCatalogCaches();
                         toast.success(
                           targetF
                             ? `Перемещено в папку «${targetF}»: ${ids.length}`
@@ -3556,6 +3708,7 @@ export function LoadStudioPage() {
                           setSearchParams({});
                         }
                         qc.invalidateQueries({ queryKey: ['script-load', id] });
+                        invalidateScheduleCatalogCaches();
                         toast.success(`Удалено профилей: ${ids.length}`);
                       }}
                     >
@@ -3724,6 +3877,7 @@ export function LoadStudioPage() {
                               method: 'POST',
                             });
                             qc.invalidateQueries({ queryKey: ['script-load', id] });
+                            invalidateScheduleCatalogCaches();
                             toast.success(`Создана копия «${res.profileName}»`);
                           }}
                         >
@@ -3751,6 +3905,7 @@ export function LoadStudioPage() {
                             await apiFetch(`/api/v1/scripts/${id}/load/profile/${p.id}/delete`, { method: 'POST' });
                             if (loadedProfileId === p.id) setSearchParams({});
                             qc.invalidateQueries({ queryKey: ['script-load', id] });
+                            invalidateScheduleCatalogCaches();
                             toast.success('Профиль удалён');
                           }}
                         >
@@ -3792,6 +3947,7 @@ export function LoadStudioPage() {
                 }
                 setRenameFolderModal(null);
                 qc.invalidateQueries({ queryKey: ['script-load', id] });
+                invalidateScheduleCatalogCaches();
                 toast.success(nf ? `Папка переименована в «${nf}»` : 'Папка расформирована (профили перенесены в корень)');
               } catch (err: any) {
                 toast.error(err.message);
@@ -3835,6 +3991,7 @@ export function LoadStudioPage() {
                 });
                 setRenameModal(null);
                 qc.invalidateQueries({ queryKey: ['script-load', id] });
+                invalidateScheduleCatalogCaches();
                 toast.success('Профиль обновлён');
               } catch (err: any) {
                 toast.error(err.message);
@@ -3905,6 +4062,7 @@ export function LoadStudioPage() {
               setImportJson('');
               setImportFile(null);
               qc.invalidateQueries({ queryKey: ['script-load', id] });
+              invalidateScheduleCatalogCaches();
               if (res.scheduledCount > 0) navigate('/schedule');
             } catch (err: any) {
               toast.error(err.message);

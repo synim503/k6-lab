@@ -14,6 +14,7 @@ import org.springframework.web.servlet.mvc.support.RedirectAttributes;
 
 @Controller
 @RequestMapping("/deployments")
+@PreAuthorize("hasAnyRole('ADMIN', 'USER')")
 public class DeploymentController {
 
     private final DeploymentRepository repo;

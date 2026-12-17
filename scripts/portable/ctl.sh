@@ -4,7 +4,8 @@
 #   ./ctl.sh start | stop | stop-all | restart | reset-tls | ensure | status | logs
 set -u
 
-DIR="$(cd "$(dirname "$0")" && pwd)"
+SCRIPT_SELF_DIR="$(cd "$(dirname "$0")" && pwd)"
+DIR="${K6LAB_TARGET_DIR:-$SCRIPT_SELF_DIR}"
 RUN_DIR="$DIR/run"
 LOG_DIR="$DIR/logs"
 PIDFILE="$RUN_DIR/k6-lab.pid"
@@ -16,32 +17,86 @@ SERVICE_NAME="k6-lab"
 MY_UID="$(id -u)"
 CMD="${1:-status}"
 
-# Автоматическое повышение привилегий через sudo (без запроса пароля, если доступно NOPASSWD/кэш sudo),
-# когда присутствует системный systemd-юнит или каталог run/ принадлежит root.
+systemd_escape_wd() {
+  printf '%s' "$1" | sed 's/%/%%/g'
+}
+
+unit_matches_dir() {
+  _ufile="$1"
+  _udir="$2"
+  [ -f "$_ufile" ] || return 1
+  _esc_udir="$(systemd_escape_wd "$_udir")"
+  awk -v d1="WorkingDirectory=$_udir" \
+      -v d2="WorkingDirectory=$_esc_udir" \
+      -v d3="WorkingDirectory=\"$_udir\"" \
+      -v d4="WorkingDirectory=\"$_esc_udir\"" '
+    {
+      sub(/\r$/, "")
+      if ($0 == d1 || $0 == d2 || $0 == d3 || $0 == d4) { found = 1; exit }
+    }
+    END { exit(found ? 0 : 1) }
+  ' "$_ufile" 2>/dev/null
+}
+
+user_has_sudo_group() {
+  id -Gn 2>/dev/null | tr ' ' '\n' | grep -Eq '^(sudo|wheel|admin)$'
+}
+
+# Автоматическое повышение привилегий через sudo, ТОЛЬКО когда системный systemd-юнит относится к текущему $DIR
+# или каталог run/ принадлежит root. Не создаёт никаких файлов на верхнем уровне.
 if [ "$MY_UID" -ne 0 ] && [ "${K6LAB_NO_SUDO:-0}" != "1" ] && [ "${K6LAB_SUDO_TRIED:-0}" != "1" ] &&
    [ "$CMD" != "watchdog-loop" ] && [ "$CMD" != "daemon-loop" ] && command -v sudo >/dev/null 2>&1; then
   _need_sudo=0
-  if [ -f "/etc/systemd/system/$SERVICE_NAME.service" ]; then
-    _need_sudo=1
+  if [ -d /run/systemd/system ] && unit_matches_dir "/etc/systemd/system/$SERVICE_NAME.service" "$DIR"; then
+    [ "$CMD" != "status" ] && _need_sudo=1
   elif [ -e "$RUN_DIR" ] && [ ! -w "$RUN_DIR" ]; then
     _need_sudo=1
   elif [ -e "$STOPFILE" ] && [ ! -w "$STOPFILE" ]; then
     _need_sudo=1
   fi
   if [ "$_need_sudo" -eq 1 ]; then
-    if sudo -n true >/dev/null 2>&1; then
-      exec sudo K6LAB_SUDO_TRIED=1 K6LAB_ORIG_USER="${K6LAB_ORIG_USER:-$(id -un)}" \
+    if LC_ALL=C sudo -n true >/dev/null 2>&1; then
+      exec sudo K6LAB_SUDO_TRIED=1 K6LAB_TARGET_DIR="$DIR" K6LAB_ORIG_USER="${K6LAB_ORIG_USER:-$(id -un)}" \
         K6LAB_ORIG_UID="${K6LAB_ORIG_UID:-$MY_UID}" K6LAB_ORIG_HOME="${K6LAB_ORIG_HOME:-${HOME:-}}" "$0" "$@"
-    elif [ -t 0 ] && [ -t 1 ] && [ "$CMD" != "ensure" ] && [ "$CMD" != "status" ]; then
+    elif [ -t 0 ] && [ -t 1 ] && [ "$CMD" != "ensure" ] && [ "$CMD" != "status" ] && user_has_sudo_group; then
       if sudo -v; then
-        exec sudo K6LAB_SUDO_TRIED=1 K6LAB_ORIG_USER="${K6LAB_ORIG_USER:-$(id -un)}" \
+        exec sudo K6LAB_SUDO_TRIED=1 K6LAB_TARGET_DIR="$DIR" K6LAB_ORIG_USER="${K6LAB_ORIG_USER:-$(id -un)}" \
           K6LAB_ORIG_UID="${K6LAB_ORIG_UID:-$MY_UID}" K6LAB_ORIG_HOME="${K6LAB_ORIG_HOME:-${HOME:-}}" "$0" "$@"
       fi
     fi
   fi
 fi
 
-( mkdir -p "$RUN_DIR" "$LOG_DIR" "$DIR/config" "$DIR/data" ) 2>/dev/null || true
+HAVE_PID_NS=0
+HAVE_TEST_EF=0
+MY_PID_NS=""
+if [ -e /proc/1/ns/pid ]; then
+  HAVE_PID_NS=1
+  if [ /proc/1/ns/pid -ef /proc/1/ns/pid ] 2>/dev/null; then
+    HAVE_TEST_EF=1
+  elif command -v readlink >/dev/null 2>&1; then
+    MY_PID_NS="$(readlink /proc/1/ns/pid 2>/dev/null || true)"
+  fi
+fi
+
+proc_same_pid_ns() {
+  _p="$1"
+  [ "$HAVE_PID_NS" -eq 1 ] || return 0
+  [ -e "/proc/$_p/ns/pid" ] || return 0
+  if [ "$HAVE_TEST_EF" -eq 1 ]; then
+    [ /proc/1/ns/pid -ef "/proc/$_p/ns/pid" ] 2>/dev/null
+    return $?
+  fi
+  if [ -n "$MY_PID_NS" ]; then
+    [ "$(readlink "/proc/$_p/ns/pid" 2>/dev/null || true)" = "$MY_PID_NS" ]
+    return $?
+  fi
+  return 0
+}
+
+ensure_runtime_dirs() {
+  ( mkdir -p "$RUN_DIR" "$LOG_DIR" "$DIR/config" "$DIR/data" ) 2>/dev/null || true
+}
 
 # Безопасная запись файла-маркера без утечки "Permission denied" в stderr и без падения POSIX sh при set -e
 safe_write_file() {
@@ -73,23 +128,34 @@ if [ "$HTTPS_ENABLED" != "false" ] && [ "$HTTPS_ENABLED" != "0" ]; then
 fi
 JAVA_OPTS_EFF="-Djava.awt.headless=true ${JAVA_OPTS:--Xmx1g}"
 FONT_PROP=""
-if [ -d "$DIR/fonts" ]; then
-  FONT_PROP="-Dsun.java2d.fontpath=$DIR/fonts"
-  if [ -z "${FONTCONFIG_FILE:-}" ] && { [ ! -f /etc/fonts/fonts.conf ] || ! command -v fc-list >/dev/null 2>&1 || [ -z "$(fc-list 2>/dev/null | head -n 1)" ]; }; then
-    (
-      mkdir -p "$RUN_DIR/fontconfig-cache" &&
-      cat > "$RUN_DIR/fonts.conf" <<EOF
+
+# Формирует fonts.conf ТОЛЬКО непосредственно перед прямым запуском JVM под целевым пользователем,
+# чтобы вызовы ctl.sh под sudo/root никогда не оставляли root:root файлы в run/ для непривилегированного systemd User=.
+prepare_fonts() {
+  FONT_PROP=""
+  if [ -d "$DIR/fonts" ]; then
+    FONT_PROP="-Dsun.java2d.fontpath=$DIR/fonts"
+    if [ -z "${FONTCONFIG_FILE:-}" ] && { [ ! -f /etc/fonts/fonts.conf ] || ! command -v fc-list >/dev/null 2>&1 || [ -z "$(fc-list 2>/dev/null | head -n 1)" ]; }; then
+      _fc_dir="$RUN_DIR"
+      if ! ( mkdir -p "$_fc_dir/fontconfig-cache" && rm -f "$_fc_dir/fonts.conf" && : > "$_fc_dir/fonts.conf" ) 2>/dev/null; then
+        _fc_dir="${TMPDIR:-/tmp}/k6-lab-fontconfig-$MY_UID"
+        mkdir -p "$_fc_dir/fontconfig-cache" 2>/dev/null || true
+      fi
+      if (
+        cat > "$_fc_dir/fonts.conf" <<EOF
 <?xml version="1.0"?>
 <!DOCTYPE fontconfig SYSTEM "fonts.dtd">
 <fontconfig>
   <dir>$DIR/fonts</dir>
-  <cachedir>$RUN_DIR/fontconfig-cache</cachedir>
+  <cachedir>$_fc_dir/fontconfig-cache</cachedir>
 </fontconfig>
 EOF
-    ) 2>/dev/null || true
-    [ -f "$RUN_DIR/fonts.conf" ] && export FONTCONFIG_FILE="$RUN_DIR/fonts.conf"
+      ) 2>/dev/null; then
+        export FONTCONFIG_FILE="$_fc_dir/fonts.conf"
+      fi
+    fi
   fi
-fi
+}
 
 resolve_java() {
   if [ -x "$DIR/jre/bin/java" ]; then
@@ -101,42 +167,49 @@ resolve_java() {
   fi
 }
 
+# Проверка наличия системного systemd-юнита для $DIR не зависит от MY_UID, чтобы исключить обход systemd через start_direct/stop_direct
 has_system_unit() {
-  [ "$MY_UID" -eq 0 ] &&
-    [ -d /run/systemd/system ] &&
+  [ -d /run/systemd/system ] &&
     command -v systemctl >/dev/null 2>&1 &&
-    [ -f "/etc/systemd/system/$SERVICE_NAME.service" ] &&
-    grep -Fq "WorkingDirectory=$DIR" "/etc/systemd/system/$SERVICE_NAME.service" 2>/dev/null
+    unit_matches_dir "/etc/systemd/system/$SERVICE_NAME.service" "$DIR"
 }
 
 has_any_system_unit() {
-  [ -d /run/systemd/system ] &&
-    command -v systemctl >/dev/null 2>&1 &&
-    [ -f "/etc/systemd/system/$SERVICE_NAME.service" ] &&
-    grep -Fq "WorkingDirectory=$DIR" "/etc/systemd/system/$SERVICE_NAME.service" 2>/dev/null
+  has_system_unit
 }
 
 has_user_unit() {
   [ "$MY_UID" -ne 0 ] &&
     command -v systemctl >/dev/null 2>&1 &&
-    [ -f "${HOME:-/nonexistent}/.config/systemd/user/$SERVICE_NAME.service" ] &&
-    grep -Fq "WorkingDirectory=$DIR" "${HOME:-/nonexistent}/.config/systemd/user/$SERVICE_NAME.service" 2>/dev/null &&
-    XDG_RUNTIME_DIR="${XDG_RUNTIME_DIR:-/run/user/$MY_UID}" systemctl --user show-environment >/dev/null 2>&1
+    unit_matches_dir "${HOME:-/nonexistent}/.config/systemd/user/$SERVICE_NAME.service" "$DIR" &&
+    XDG_RUNTIME_DIR="${XDG_RUNTIME_DIR:-/run/user/$MY_UID}" \
+    DBUS_SESSION_BUS_ADDRESS="${DBUS_SESSION_BUS_ADDRESS:-unix:path=/run/user/$MY_UID/bus}" \
+    systemctl --user show-environment >/dev/null 2>&1
 }
 
 user_systemctl() {
-  XDG_RUNTIME_DIR="${XDG_RUNTIME_DIR:-/run/user/$MY_UID}" systemctl --user "$@"
+  XDG_RUNTIME_DIR="${XDG_RUNTIME_DIR:-/run/user/$MY_UID}" \
+  DBUS_SESSION_BUS_ADDRESS="${DBUS_SESSION_BUS_ADDRESS:-unix:path=/run/user/$MY_UID/bus}" \
+  systemctl --user "$@"
 }
 
-# Останавливает пользовательский systemd --user сервис вызывавшего пользователя, когда мы запущены под sudo/root
+# Останавливает пользовательский systemd --user сервис вызывавшего пользователя (только если он принадлежит $DIR или $DIR.prev)
 stop_caller_user_unit() {
   [ "$MY_UID" -eq 0 ] || return 0
   _cu="${K6LAB_ORIG_USER:-${SUDO_USER:-}}"
   _cuid="${K6LAB_ORIG_UID:-${SUDO_UID:-}}"
+  _chome="${K6LAB_ORIG_HOME:-}"
   [ -n "$_cu" ] && [ "$_cu" != "root" ] || return 0
   [ -n "$_cuid" ] || _cuid="$(id -u "$_cu" 2>/dev/null || true)"
+  [ -n "$_chome" ] || _chome="$(awk -F: -v u="$_cu" '$1==u {print $6; exit}' /etc/passwd 2>/dev/null || true)"
+  if [ -n "$_chome" ]; then
+    _uunit="$_chome/.config/systemd/user/$SERVICE_NAME.service"
+    if ! unit_matches_dir "$_uunit" "$DIR" && ! unit_matches_dir "$_uunit" "${DIR}.prev"; then
+      return 0
+    fi
+  fi
   if [ -n "$_cuid" ] && [ -d "/run/user/$_cuid" ] && command -v su >/dev/null 2>&1; then
-    su -s /bin/sh "$_cu" -c "XDG_RUNTIME_DIR=/run/user/$_cuid systemctl --user stop $SERVICE_NAME" >/dev/null 2>&1 || true
+    su -s /bin/sh "$_cu" -c "XDG_RUNTIME_DIR=/run/user/$_cuid DBUS_SESSION_BUS_ADDRESS=unix:path=/run/user/$_cuid/bus systemctl --user stop $SERVICE_NAME" >/dev/null 2>&1 || true
   fi
 }
 
@@ -193,15 +266,17 @@ kill_with_children() {
   _sig="$1"
   _target="$2"
   [ -n "$_target" ] || return 0
+  proc_same_pid_ns "$_target" || return 0
   _tree="$(descendants_of "$_target")"
   for _ch in $_tree; do
-    kill "-$_sig" "$_ch" 2>/dev/null || true
+    proc_same_pid_ns "$_ch" && kill "-$_sig" "$_ch" 2>/dev/null || true
   done
   kill "-$_sig" "$_target" 2>/dev/null || true
 }
 
 proc_is_mine() {
   _p="$1"
+  proc_same_pid_ns "$_p" || return 1
   [ "$MY_UID" -eq 0 ] && return 0
   if [ -r "/proc/$_p/status" ]; then
     _puid="$(awk '/^Uid:/{print $2; exit}' "/proc/$_p/status" 2>/dev/null || true)"
@@ -209,6 +284,21 @@ proc_is_mine() {
     return 1
   fi
   return 0
+}
+
+proc_has_cwd() {
+  _p="$1"
+  _target_dir="$2"
+  [ -d "$_target_dir" ] && [ -e "/proc/$_p/cwd" ] || return 1
+  if [ "$HAVE_TEST_EF" -eq 1 ]; then
+    [ "/proc/$_p/cwd" -ef "$_target_dir" ] 2>/dev/null
+    return $?
+  fi
+  if command -v readlink >/dev/null 2>&1; then
+    [ "$(readlink "/proc/$_p/cwd" 2>/dev/null || true)" = "$_target_dir" ]
+    return $?
+  fi
+  return 1
 }
 
 find_pids_matching() {
@@ -235,20 +325,41 @@ find_pids_matching() {
   fi
 }
 
+find_jar_pids_for_prefix() {
+  _prefix="$1"
+  find_pids_matching "$_prefix/k6-lab-admin.jar"
+  if [ -d /proc ] && [ -d "$_prefix" ]; then
+    for _d in /proc/[0-9]*; do
+      _p="${_d#/proc/}"
+      [ "$_p" = "$$" ] && continue
+      [ "$_p" = "${PPID:-0}" ] && continue
+      proc_is_mine "$_p" || continue
+      proc_has_cwd "$_p" "$_prefix" || continue
+      _cmd="$(proc_cmdline "$_p")"
+      case "$_cmd" in
+        *"k6-lab-admin.jar"*) printf '%s\n' "$_p" ;;
+      esac
+    done
+  fi
+}
+
 is_app_running() {
   if [ -f "$PIDFILE" ]; then
     _p="$(cat "$PIDFILE" 2>/dev/null || true)"
-    if [ -n "$_p" ] && kill -0 "$_p" 2>/dev/null; then
+    if [ -n "$_p" ] && proc_same_pid_ns "$_p" && kill -0 "$_p" 2>/dev/null; then
       _cmd="$(proc_cmdline "$_p")"
       case "$_cmd" in
-        *"k6-lab-admin.jar"*) return 0 ;;
+        *"$DIR/k6-lab-admin.jar"*) return 0 ;;
+        *"k6-lab-admin.jar"*) proc_has_cwd "$_p" "$DIR" && return 0 ;;
       esac
     fi
   fi
-  _found="$(find_pids_matching "$DIR/k6-lab-admin.jar" | head -n 1)"
+  _found="$(find_jar_pids_for_prefix "$DIR" | head -n 1)"
   if [ -n "$_found" ] && kill -0 "$_found" 2>/dev/null; then
-    safe_write_file "$PIDFILE" "$_found
+    if ! has_system_unit; then
+      safe_write_file "$PIDFILE" "$_found
 "
+    fi
     return 0
   fi
   return 1
@@ -257,10 +368,10 @@ is_app_running() {
 is_watchdog_running() {
   if [ -f "$WD_PIDFILE" ]; then
     _wp="$(cat "$WD_PIDFILE" 2>/dev/null || true)"
-    if [ -n "$_wp" ] && kill -0 "$_wp" 2>/dev/null; then
+    if [ -n "$_wp" ] && proc_same_pid_ns "$_wp" && kill -0 "$_wp" 2>/dev/null; then
       _cmd="$(proc_cmdline "$_wp")"
       case "$_cmd" in
-        *"watchdog-loop"*|*"daemon-loop"*) return 0 ;;
+        *"$DIR/ctl.sh watchdog-loop"*|*"$DIR/ctl.sh daemon-loop"*) return 0 ;;
       esac
     fi
   fi
@@ -269,6 +380,7 @@ is_watchdog_running() {
 }
 
 run_watchdog_loop() {
+  ensure_runtime_dirs
   safe_write_file "$WD_PIDFILE" "$$
 "
   _child=""
@@ -282,6 +394,7 @@ run_watchdog_loop() {
         continue
       fi
       cd "$DIR" || exit 1
+      prepare_fonts
       # shellcheck disable=SC2086
       "$JAVA_BIN" ${FONT_PROP:+"$FONT_PROP"} $JAVA_OPTS_EFF -jar "$DIR/k6-lab-admin.jar" >> "$LOGFILE" 2>&1 < /dev/null &
       _child=$!
@@ -309,14 +422,22 @@ kill_tree_by_prefix() {
       [ -f "$_prefix/run/watchdog.pid" ] && cat "$_prefix/run/watchdog.pid" 2>/dev/null
       find_pids_matching "$_prefix/ctl.sh daemon-loop"
       find_pids_matching "$_prefix/ctl.sh watchdog-loop"
-    } | awk 'NF && !seen[$1]++ { print $1 }'
+    } | awk 'NF && $1 ~ /^[0-9]+$/ && !seen[$1]++ { print $1 }'
   )"
+  _valid_sups=""
   for _sp in $_sup_pids; do
-    kill_with_children TERM "$_sp"
+    proc_is_mine "$_sp" || continue
+    _scmd="$(proc_cmdline "$_sp")"
+    case "$_scmd" in
+      *"$_prefix/ctl.sh "*|*"ctl.sh daemon-loop"*|*"ctl.sh watchdog-loop"*)
+        kill_with_children TERM "$_sp"
+        _valid_sups="$_valid_sups $_sp"
+        ;;
+    esac
   done
-  if [ -n "$_sup_pids" ]; then
+  if [ -n "$_valid_sups" ]; then
     sleep 1
-    for _sp in $_sup_pids; do
+    for _sp in $_valid_sups; do
       kill_with_children KILL "$_sp"
     done
   fi
@@ -325,17 +446,24 @@ kill_tree_by_prefix() {
     {
       [ -f "$_prefix/run/k6-lab.pid" ] && cat "$_prefix/run/k6-lab.pid" 2>/dev/null
       find_pids_matching "$_prefix/start.sh"
-      find_pids_matching "$_prefix/k6-lab-admin.jar"
-    } | awk 'NF && !seen[$1]++ { print $1 }'
+      find_jar_pids_for_prefix "$_prefix"
+    } | awk 'NF && $1 ~ /^[0-9]+$/ && !seen[$1]++ { print $1 }'
   )"
   _alive=""
   for _ap in $_app_pids; do
+    proc_is_mine "$_ap" || continue
     if kill -0 "$_ap" 2>/dev/null; then
       _cmd="$(proc_cmdline "$_ap")"
       case "$_cmd" in
-        *"k6-lab"*|*"start.sh"*|*"java"*)
+        *"$_prefix/k6-lab-admin.jar"*|*"$_prefix/start.sh"*)
           kill_with_children TERM "$_ap"
           _alive="$_alive $_ap"
+          ;;
+        *"k6-lab-admin.jar"*)
+          if proc_has_cwd "$_ap" "$_prefix"; then
+            kill_with_children TERM "$_ap"
+            _alive="$_alive $_ap"
+          fi
           ;;
       esac
     fi
@@ -356,66 +484,48 @@ kill_tree_by_prefix() {
     kill_with_children KILL "$_ap"
   done
 
-  rm -f "$_prefix/run/k6-lab.pid" "$_prefix/run/supervisor.pid" "$_prefix/run/watchdog.pid" "$_prefix/run/ctl.lock" 2>/dev/null || true
+  # НИКОГДА не удаляем ctl.lock (rm -f ctl.lock разрывает flock на открытом inode)
+  rm -f "$_prefix/run/k6-lab.pid" "$_prefix/run/supervisor.pid" "$_prefix/run/watchdog.pid" 2>/dev/null || true
 }
 
+# Останавливает экземпляры k6-lab ТОЛЬКО текущего каталога $DIR / ${DIR}.prev и ТОЛЬКО в текущем PID namespace (/proc/1/ns/pid).
 stop_all_my_instances() {
-  safe_mark_stopped "$STOPFILE"
+  if ! has_system_unit; then
+    [ -d "$RUN_DIR" ] && safe_mark_stopped "$STOPFILE"
+  fi
   [ -d "${DIR}.prev/run" ] && safe_mark_stopped "${DIR}.prev/run/stopped"
 
   if [ "$MY_UID" -eq 0 ] && [ -d /run/systemd/system ] && command -v systemctl >/dev/null 2>&1; then
-    systemctl stop "$SERVICE_NAME" 2>/dev/null || true
+    if unit_matches_dir "/etc/systemd/system/$SERVICE_NAME.service" "$DIR" ||
+       unit_matches_dir "/etc/systemd/system/$SERVICE_NAME.service" "${DIR}.prev"; then
+      systemctl stop "$SERVICE_NAME" 2>/dev/null || true
+    fi
     stop_caller_user_unit
   elif [ "$MY_UID" -ne 0 ] && command -v systemctl >/dev/null 2>&1; then
-    XDG_RUNTIME_DIR="${XDG_RUNTIME_DIR:-/run/user/$MY_UID}" systemctl --user stop "$SERVICE_NAME" 2>/dev/null || true
+    _uunit="${HOME:-/nonexistent}/.config/systemd/user/$SERVICE_NAME.service"
+    if unit_matches_dir "$_uunit" "$DIR" || unit_matches_dir "$_uunit" "${DIR}.prev"; then
+      user_systemctl stop "$SERVICE_NAME" 2>/dev/null || true
+    fi
   fi
 
-  _all_sups="$(
-    {
-      find_pids_matching "ctl.sh daemon-loop"
-      find_pids_matching "ctl.sh watchdog-loop"
-    } | awk 'NF && !seen[$1]++ { print $1 }'
-  )"
-  for _p in $_all_sups; do
-    _cmd="$(proc_cmdline "$_p")"
-    _sdir="$(printf '%s\n' "$_cmd" | sed -n 's|.* \(/[^ ]*\)/ctl\.sh .*|\1|p' | head -n 1)"
-    [ -n "$_sdir" ] && [ -d "$_sdir/run" ] && safe_mark_stopped "$_sdir/run/stopped"
-    kill_with_children TERM "$_p"
-  done
-  [ -n "$_all_sups" ] && sleep 1
-  for _p in $_all_sups; do
-    kill_with_children KILL "$_p"
-  done
-
-  _all_apps="$(find_pids_matching "k6-lab-admin.jar" | awk 'NF && !seen[$1]++ { print $1 }')"
-  for _p in $_all_apps; do
-    kill_with_children TERM "$_p"
-  done
-
-  _w=0
-  while [ "$_w" -lt 15 ]; do
-    _rem="$(find_pids_matching "k6-lab-admin.jar" | head -n 1)"
-    [ -z "$_rem" ] && break
-    sleep 1
-    _w=$((_w + 1))
-  done
-
-  for _p in $(find_pids_matching "k6-lab-admin.jar"); do
-    kill_with_children KILL "$_p"
-  done
-  for _p in $(find_pids_matching "ctl.sh daemon-loop"); do
-    kill_with_children KILL "$_p"
-  done
-  for _p in $(find_pids_matching "ctl.sh watchdog-loop"); do
-    kill_with_children KILL "$_p"
-  done
-
-  rm -f "$PIDFILE" "$WD_PIDFILE" "$RUN_DIR/supervisor.pid" "$LOCKFILE" \
-        "${DIR}.prev/run/k6-lab.pid" "${DIR}.prev/run/supervisor.pid" "${DIR}.prev/run/watchdog.pid" "${DIR}.prev/run/ctl.lock" 2>/dev/null || true
+  kill_tree_by_prefix "$DIR"
+  if [ -d "${DIR}.prev" ]; then
+    kill_tree_by_prefix "${DIR}.prev"
+  fi
 }
 
 start_direct() {
+  if has_system_unit; then
+    echo "✖ Каталог $DIR зарегистрирован в системном systemd ($SERVICE_NAME.service). Запуск в обход systemd запрещён (выполните: sudo systemctl start $SERVICE_NAME)." >&2
+    exit 1
+  fi
+  if has_user_unit; then
+    echo "✖ Каталог $DIR зарегистрирован в systemd --user ($SERVICE_NAME.service). Запуск в обход systemd запрещён (выполните: systemctl --user start $SERVICE_NAME)." >&2
+    exit 1
+  fi
+
   _with_watchdog="${1:-0}"
+  ensure_runtime_dirs
   rm -f "$STOPFILE" 2>/dev/null || true
 
   if [ -d "${DIR}.prev" ]; then
@@ -434,12 +544,13 @@ start_direct() {
   if [ "$_with_watchdog" = "1" ]; then
     if ! is_watchdog_running; then
       if command -v setsid >/dev/null 2>&1; then
-        ( exec 9>&- 2>/dev/null || true; nohup setsid "$DIR/ctl.sh" watchdog-loop >/dev/null 2>&1 < /dev/null & )
+        ( exec 9>&- 2>/dev/null || true; nohup setsid "$SCRIPT_SELF_DIR/ctl.sh" watchdog-loop >/dev/null 2>&1 < /dev/null & )
       else
-        ( exec 9>&- 2>/dev/null || true; nohup "$DIR/ctl.sh" watchdog-loop >/dev/null 2>&1 < /dev/null & )
+        ( exec 9>&- 2>/dev/null || true; nohup "$SCRIPT_SELF_DIR/ctl.sh" watchdog-loop >/dev/null 2>&1 < /dev/null & )
       fi
     fi
   else
+    prepare_fonts
     if command -v setsid >/dev/null 2>&1; then
       # shellcheck disable=SC2086
       ( exec 9>&- 2>/dev/null || true; nohup setsid "$JAVA_BIN" ${FONT_PROP:+"$FONT_PROP"} $JAVA_OPTS_EFF -jar "$DIR/k6-lab-admin.jar" >> "$LOGFILE" 2>&1 < /dev/null & safe_write_file "$PIDFILE" "$!
@@ -465,6 +576,14 @@ start_direct() {
 }
 
 stop_direct() {
+  if has_system_unit; then
+    echo "✖ Каталог $DIR зарегистрирован в системном systemd ($SERVICE_NAME.service). Остановка в обход systemd запрещена (выполните: sudo systemctl stop $SERVICE_NAME)." >&2
+    exit 1
+  fi
+  if has_user_unit; then
+    echo "✖ Каталог $DIR зарегистрирован в systemd --user ($SERVICE_NAME.service). Остановка в обход systemd запрещена (выполните: systemctl --user stop $SERVICE_NAME)." >&2
+    exit 1
+  fi
   kill_tree_by_prefix "$DIR"
   if [ -d "${DIR}.prev" ]; then
     kill_tree_by_prefix "${DIR}.prev"
@@ -477,6 +596,10 @@ do_cmd() {
       rm -f "$STOPFILE" 2>/dev/null || true
       [ -d "${DIR}.prev" ] && kill_tree_by_prefix "${DIR}.prev"
       if has_system_unit; then
+        if [ "$MY_UID" -ne 0 ]; then
+          echo "✖ Каталог $DIR зарегистрирован как системный сервис systemd ($SERVICE_NAME). Выполните с правами администратора: sudo $0 start" >&2
+          exit 1
+        fi
         systemctl start "$SERVICE_NAME"
       elif has_user_unit; then
         user_systemctl start "$SERVICE_NAME"
@@ -485,13 +608,18 @@ do_cmd() {
       fi
       ;;
     start-watchdog)
-      rm -f "$STOPFILE" 2>/dev/null || true
-      [ -d "${DIR}.prev" ] && kill_tree_by_prefix "${DIR}.prev"
-      start_direct 1
+      if has_system_unit || has_user_unit; then
+        do_cmd start
+      else
+        rm -f "$STOPFILE" 2>/dev/null || true
+        [ -d "${DIR}.prev" ] && kill_tree_by_prefix "${DIR}.prev"
+        start_direct 1
+      fi
       ;;
     ensure)
       [ -f "$STOPFILE" ] && return 0
       if has_system_unit; then
+        [ "$MY_UID" -eq 0 ] || return 0
         systemctl is-active --quiet "$SERVICE_NAME" || systemctl start "$SERVICE_NAME"
       elif has_user_unit; then
         user_systemctl is-active --quiet "$SERVICE_NAME" || user_systemctl start "$SERVICE_NAME"
@@ -500,17 +628,25 @@ do_cmd() {
       fi
       ;;
     stop)
-      safe_mark_stopped "$STOPFILE"
       if has_system_unit; then
-        systemctl stop "$SERVICE_NAME" 2>/dev/null || true
+        if [ "$MY_UID" -ne 0 ]; then
+          echo "✖ Каталог $DIR зарегистрирован как системный сервис systemd ($SERVICE_NAME). Выполните с правами администратора: sudo $0 stop" >&2
+          exit 1
+        fi
+        systemctl stop "$SERVICE_NAME"
+        [ -d "${DIR}.prev" ] && kill_tree_by_prefix "${DIR}.prev"
       elif has_user_unit; then
-        user_systemctl stop "$SERVICE_NAME" 2>/dev/null || true
+        user_systemctl stop "$SERVICE_NAME"
+        [ -d "${DIR}.prev" ] && kill_tree_by_prefix "${DIR}.prev"
+      else
+        ensure_runtime_dirs
+        safe_mark_stopped "$STOPFILE"
+        stop_direct
       fi
-      stop_direct
       ;;
     stop-all)
       stop_all_my_instances
-      echo "✔ Все процессы k6-lab остановлены."
+      echo "✔ Процессы k6-lab для $DIR остановлены."
       ;;
     restart)
       do_cmd stop
@@ -524,12 +660,12 @@ do_cmd() {
             "$DIR/config/tls/k6-lab-root-ca.crt" \
             "$DIR/config/tls/k6-lab-root-ca.key" 2>/dev/null || true
       echo "✔ Пользовательские TLS-сертификаты сброшены (будет перевыпущен встроенный авто-CA k6-lab)."
-      if is_app_running || (has_system_unit && systemctl is-active --quiet "$SERVICE_NAME") || (has_user_unit && user_systemctl is-active --quiet "$SERVICE_NAME"); then
+      if is_app_running || (has_system_unit && systemctl is-active --quiet "$SERVICE_NAME" 2>/dev/null) || (has_user_unit && user_systemctl is-active --quiet "$SERVICE_NAME"); then
         do_cmd restart
       fi
       ;;
     status)
-      if has_any_system_unit && systemctl is-active --quiet "$SERVICE_NAME" 2>/dev/null; then
+      if has_system_unit && systemctl is-active --quiet "$SERVICE_NAME" 2>/dev/null; then
         echo "running (systemd: $SERVICE_NAME, $PORT_SUMMARY, dir $DIR)"
         return 0
       fi
@@ -538,7 +674,7 @@ do_cmd() {
         return 0
       fi
       if is_app_running; then
-        _p="$(cat "$PIDFILE" 2>/dev/null || true)"
+        _p="$(cat "$PIDFILE" 2>/dev/null || find_jar_pids_for_prefix "$DIR" | head -n 1)"
         echo "running (pid $_p, $PORT_SUMMARY, dir $DIR)"
         return 0
       fi
@@ -549,8 +685,12 @@ do_cmd() {
       if has_system_unit; then
         exec journalctl -u "$SERVICE_NAME" -n 100 -f
       elif has_user_unit; then
-        exec XDG_RUNTIME_DIR="${XDG_RUNTIME_DIR:-/run/user/$MY_UID}" journalctl --user -u "$SERVICE_NAME" -n 100 -f
+        XDG_RUNTIME_DIR="${XDG_RUNTIME_DIR:-/run/user/$MY_UID}"
+        DBUS_SESSION_BUS_ADDRESS="${DBUS_SESSION_BUS_ADDRESS:-unix:path=/run/user/$MY_UID/bus}"
+        export XDG_RUNTIME_DIR DBUS_SESSION_BUS_ADDRESS
+        exec journalctl --user -u "$SERVICE_NAME" -n 100 -f
       else
+        ensure_runtime_dirs
         ( touch "$LOGFILE" ) 2>/dev/null || true
         exec tail -n 100 -f "$LOGFILE"
       fi
@@ -567,17 +707,40 @@ if [ "$CMD" = "watchdog-loop" ] || [ "$CMD" = "daemon-loop" ]; then
   exit 0
 fi
 
+resolve_lockfile() {
+  if [ -d "$RUN_DIR" ] && ( ( umask 002; printf '' >> "$LOCKFILE" ) 2>/dev/null ); then
+    if [ "$MY_UID" -eq 0 ]; then
+      _ro="$(stat -c %U "$RUN_DIR" 2>/dev/null || true)"
+      [ -n "$_ro" ] && [ "$_ro" != "root" ] && chown "$_ro" "$LOCKFILE" 2>/dev/null || true
+    fi
+    printf '%s\n' "$LOCKFILE"
+    return 0
+  fi
+  _dhash="$(printf '%s' "$DIR" | cksum 2>/dev/null | awk '{print $1}')"
+  printf '/tmp/k6-lab-ctl-%s-%s.lock\n' "${_dhash:-0}" "$MY_UID"
+}
+
 case "$CMD" in
-  start|start-watchdog|ensure)
+  ensure)
     if command -v flock >/dev/null 2>&1; then
-      _eff_lock="$LOCKFILE"
-      if ! ( printf '' >> "$_eff_lock" ) 2>/dev/null; then
-        _eff_lock="/tmp/k6-lab-ctl-$MY_UID.lock"
-      fi
+      _eff_lock="$(resolve_lockfile)"
       (
         flock -n 9 || exit 0
         do_cmd "$CMD"
-      ) 9>"$_eff_lock"
+      ) 9>>"$_eff_lock"
+    else
+      do_cmd "$CMD"
+    fi
+    ;;
+  start|start-watchdog|stop|stop-all|restart|reset-tls)
+    if command -v flock >/dev/null 2>&1; then
+      _eff_lock="$(resolve_lockfile)"
+      (
+        if ! flock -w 60 9 2>/dev/null; then
+          flock 9 || exit 1
+        fi
+        do_cmd "$CMD"
+      ) 9>>"$_eff_lock"
     else
       do_cmd "$CMD"
     fi

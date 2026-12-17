@@ -65,6 +65,19 @@ class PromQueriesTest {
         Names custom = new Names("x_dur", "x_iter_dur", "x_iters", "x_drop", "x_cnt", "x_err", "x_failed", "x_checks", "x_vus");
         assertThat(PromQueries.percentileMs(custom, true, 90, 1, 15)).contains("x_dur{");
         assertThat(PromQueries.ratePerSec(custom, 1, 15)).contains("x_iters{");
+
+        Names customHttp = new Names("x_dur", "x_iter_dur", "x_iters", "x_drop", "x_cnt", "x_err", "x_failed", "x_checks", "x_vus", "custom_http_dur_sec");
+        assertThat(customHttp.httpReqDuration()).isEqualTo("custom_http_dur_sec");
+        assertThat(customHttp.withClassic(true).httpReqDuration()).isEqualTo("custom_http_dur_sec");
+        assertThat(PromQueries.percentileMs(customHttp, false, 95, 1, 30)).contains("custom_http_dur_sec{");
+    }
+
+    @Test
+    void batchScenarioQueriesUseAnchoredAlternationWithEscapedMetacharacters() {
+        String pct = PromQueries.httpPercentileMsForScenarios(n, 95, 7, java.util.List.of("login", "pay.v1", "get(2)"), 30);
+        assertThat(pct).contains("scenario=~\"login|pay\\\\.v1|get\\\\(2\\\\)\"");
+        String err = PromQueries.httpErrorPctForScenarios(n.withClassic(true), 7, java.util.List.of("op_a", "op_b"), 30);
+        assertThat(err).contains("scenario=~\"op_a|op_b\"").doesNotContain("avg_over_time");
     }
 
     @Test

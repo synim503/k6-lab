@@ -29,11 +29,17 @@ export function ScriptsListPage() {
   const confirm = useConfirm();
   const qc = useQueryClient();
   const [q, setQ] = useState('');
+  const [stoppingIds, setStoppingIds] = useState<Set<number>>(new Set());
 
   const { data, isLoading } = useQuery({
     queryKey: ['scripts'],
     queryFn: () => apiFetch('/api/v1/scripts'),
-    refetchInterval: 8000,
+    refetchInterval: (query) => {
+      const d = query.state.data as any;
+      const hasActive = (d?.items || []).some((s: any) => Boolean(s.activeRun));
+      return hasActive ? 6000 : 30_000;
+    },
+    refetchIntervalInBackground: false,
   });
 
   const { data: bkData } = useQuery({
@@ -59,11 +65,25 @@ export function ScriptsListPage() {
 
   const stopMutation = useMutation({
     mutationFn: (runId: number) => apiFetch(`/api/v1/runs/${runId}/stop`, { method: 'POST' }),
+    onMutate: (runId) => {
+      setStoppingIds((prev) => {
+        const next = new Set(prev);
+        next.add(runId);
+        return next;
+      });
+    },
     onSuccess: () => {
       toast.success('Команда остановки отправлена');
       qc.invalidateQueries({ queryKey: ['scripts'] });
     },
     onError: (err: any) => toast.error(err.message),
+    onSettled: (_data, _err, runId) => {
+      setStoppingIds((prev) => {
+        const next = new Set(prev);
+        next.delete(runId);
+        return next;
+      });
+    },
   });
 
   const items: any[] = data?.items || [];
@@ -261,6 +281,7 @@ export function ScriptsListPage() {
                               <Button
                                 variant="danger"
                                 size="xs"
+                                loading={stoppingIds.has(activeRun.id)}
                                 onClick={async () => {
                                   const ok = await confirm({
                                     title: 'Остановить выполняющийся скрипт?',

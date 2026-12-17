@@ -1,4 +1,4 @@
-import React, { useEffect, useMemo, useRef, useState } from 'react';
+import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { Link, useLocation, useNavigate, useParams } from 'react-router-dom';
 import { useMutation, useQuery, useQueryClient } from '@tanstack/react-query';
 import {
@@ -246,6 +246,20 @@ function logLineSignature(l: any): string {
   return `${l?.id ?? ''}|${l?.ts ?? l?.timestamp ?? ''}|${l?.generatorId ?? ''}|${l?.level ?? ''}|${l?.line ?? ''}`;
 }
 
+function normalizeLogLevel(l: any): 'ERROR' | 'WARN' | 'INFO' | 'DEBUG' {
+  const rawLv = String(l?.level || '').trim().toUpperCase();
+  if (rawLv === 'ERROR' || rawLv === 'ERR' || rawLv === 'FATAL' || rawLv === 'PANIC') return 'ERROR';
+  if (rawLv === 'WARN' || rawLv === 'WARNING') return 'WARN';
+  if (rawLv === 'DEBUG' || rawLv === 'TRACE') return 'DEBUG';
+  const line = String(l?.line || '');
+  if (line.includes('ERRO') || /\blevel=error\b/i.test(line)) return 'ERROR';
+  if (line.includes('WARN[') || /\blevel=warn(?:ing)?\b/i.test(line)) return 'WARN';
+  if (line.includes('DEBU[') || /\blevel=debug\b/i.test(line)) return 'DEBUG';
+  return 'INFO';
+}
+
+const EMPTY_STEPS: any[] = [];
+
 function fmtCompactDuration(sec: number): string {
   const s = Math.max(0, Math.round(sec || 0));
   const h = Math.floor(s / 3600);
@@ -284,6 +298,12 @@ const CHART_PRESET_LABELS: Record<ChartTimePreset, string> = {
   '6h': 'Последние 6 ч',
 };
 
+interface ChartSeriesStats {
+  last: number | null;
+  mean: number | null;
+  max: number | null;
+}
+
 interface GrafanaChartSeries {
   group: string;
   label: string;
@@ -291,6 +311,32 @@ interface GrafanaChartSeries {
   dashed?: boolean;
   inLegend?: boolean;
   data: (number | null)[];
+  stats?: ChartSeriesStats;
+}
+
+function calcSeriesStats(arr: (number | null)[], startIdx = 0, endIdxExclusive = arr.length): ChartSeriesStats {
+  let n = 0;
+  let sum = 0;
+  let max: number | null = null;
+  let last: number | null = null;
+  const limit = Math.min(arr.length, endIdxExclusive);
+  for (let i = Math.max(0, startIdx); i < limit; i++) {
+    const v = arr[i];
+    if (v === null || v === undefined || !Number.isFinite(v)) continue;
+    n++;
+    sum += v;
+    last = v;
+    if (max === null || v > max) max = v;
+  }
+  return { last, mean: n > 0 ? sum / n : null, max };
+}
+
+function isSameTimeRange(a: ChartTimeRange, b: ChartTimeRange): boolean {
+  if (a.kind !== b.kind) return false;
+  if (a.kind === 'preset' && b.kind === 'preset') return a.preset === b.preset;
+  if (a.kind === 'step' && b.kind === 'step') return a.stepNo === b.stepNo;
+  if (a.kind === 'custom' && b.kind === 'custom') return a.fromMs === b.fromMs && a.toMs === b.toMs;
+  return false;
 }
 
 function pixelToCategoryIndex(chart: ChartJS<'line'>, px: number, count: number): number {
@@ -306,7 +352,7 @@ function pixelToCategoryIndex(chart: ChartJS<'line'>, px: number, count: number)
   return Math.max(0, Math.min(count - 1, Math.round(ratio * (count - 1))));
 }
 
-function ChartTimeRangeToolbar({
+const ChartTimeRangeToolbar = React.memo(function ChartTimeRangeToolbar({
   chartTimeRange,
   isZoomed,
   canZoomBack,
@@ -403,8 +449,15 @@ function ChartTimeRangeToolbar({
 
   const validSteps = (runSteps || []).filter((st: any) => {
     const s = new Date(st?.rampStartAt || st?.holdStartAt || 0).getTime();
-    const e = new Date(st?.holdEndAt || 0).getTime();
-    return Number.isFinite(s) && Number.isFinite(e) && e > s;
+    if (!Number.isFinite(s) || s <= 0) return false;
+    let e: number;
+    if (!st?.holdEndAt && isLive) {
+      const liveEnd = lastDataMs || Date.now();
+      e = liveEnd > s ? liveEnd : Date.now();
+    } else {
+      e = new Date(st?.holdEndAt || 0).getTime();
+    }
+    return Number.isFinite(e) && e > s;
   });
 
   const handleApplyManualRange = () => {
@@ -575,7 +628,7 @@ function ChartTimeRangeToolbar({
                 </div>
               </div>
 
-              {validSteps.length >= 2 && (
+              {validSteps.length >= 1 && (
                 <div className="border-t border-slate-100 dark:border-[#2a3650] pt-2.5">
                   <div className="text-[11px] font-semibold uppercase tracking-wide text-slate-400 mb-1.5">
                     Перейти к ступени нагрузки
@@ -656,9 +709,9 @@ function ChartTimeRangeToolbar({
       </div>
     </div>
   );
-}
+});
 
-function GrafanaMetricCard({
+const GrafanaMetricCard = React.memo(function GrafanaMetricCard({
   title,
   unit,
   decimals = 1,
@@ -743,13 +796,13 @@ function GrafanaMetricCard({
   }, []);
 
   const pluginDelegateRef = useRef(
-    createCategoryPhasesAndStepsPlugin(phases, stepSpans, isDark, totalRunStepsCount >= 2)
+    createCategoryPhasesAndStepsPlugin(phases, stepSpans, isDark, totalRunStepsCount >= 1)
   );
   pluginDelegateRef.current = createCategoryPhasesAndStepsPlugin(
     phases,
     stepSpans,
     isDark,
-    totalRunStepsCount >= 2
+    totalRunStepsCount >= 1
   );
 
   const stablePlugin = useMemo(
@@ -907,35 +960,38 @@ function GrafanaMetricCard({
     }
   };
 
-  const calcStats = (arr: (number | null)[]) => {
-    let n = 0;
-    let sum = 0;
-    let max: number | null = null;
-    let last: number | null = null;
-    for (const v of arr) {
-      if (v === null || v === undefined || !Number.isFinite(v)) continue;
-      n++;
-      sum += v;
-      last = v;
-      if (max === null || v > max) max = v;
-    }
-    return { last, mean: n > 0 ? sum / n : null, max };
-  };
-
   const fillAlpha = isDark ? 0.14 : 0.10;
-  const datasets = series.map((s) => ({
-    label: s.label,
-    data: s.data,
-    borderColor: s.color,
-    backgroundColor: s.dashed ? 'transparent' : hexToRgba(s.color, fillAlpha),
-    fill: s.dashed ? false : ('origin' as const),
-    borderDash: s.dashed ? [5, 4] : [],
-    borderWidth: s.dashed ? 1.5 : 2.2,
-    tension: 0,
-    hidden: selectable && !!selectedOps && !selectedOps.has(s.group),
-  }));
+  const datasets = useMemo(
+    () =>
+      series.map((s) => ({
+        label: s.label,
+        data: s.data,
+        borderColor: s.color,
+        backgroundColor: s.dashed ? 'transparent' : hexToRgba(s.color, fillAlpha),
+        fill: s.dashed ? false : ('origin' as const),
+        borderDash: s.dashed ? [5, 4] : [],
+        borderWidth: s.dashed ? 1.5 : 2.2,
+        tension: 0,
+        hidden: selectable && !!selectedOps && !selectedOps.has(s.group),
+      })),
+    [series, fillAlpha, selectable, selectedOps]
+  );
 
-  const legendSeries = series.filter((s) => (s.inLegend === undefined ? !s.dashed : s.inLegend));
+  const chartData = useMemo(() => ({ labels, datasets }), [labels, datasets]);
+
+  const legendSeries = useMemo(
+    () => series.filter((s) => (s.inLegend === undefined ? !s.dashed : s.inLegend)),
+    [series]
+  );
+
+  const statsByLabel = useMemo(() => {
+    const map = new Map<string, ChartSeriesStats>();
+    for (const s of legendSeries) {
+      map.set(s.label, s.stats ?? calcSeriesStats(s.data));
+    }
+    return map;
+  }, [legendSeries]);
+
   const canBrushZoom = Boolean(onSelectTimeRange && pointTimesMs.length >= 2);
 
   return (
@@ -981,7 +1037,7 @@ function GrafanaMetricCard({
           ref={chartRef}
           key={`${title}-${isDark}`}
           plugins={[stablePlugin]}
-          data={{ labels, datasets }}
+          data={chartData}
           options={chartOptions}
         />
         <div
@@ -999,7 +1055,7 @@ function GrafanaMetricCard({
       {legendSeries.length > 0 && (
         <div className="mt-3 pt-2.5 border-t border-slate-100 dark:border-[#253047] flex flex-wrap items-center gap-1.5">
           {legendSeries.map((s) => {
-            const st = calcStats(s.data);
+            const st = statsByLabel.get(s.label) || { last: null, mean: null, max: null };
             const off = selectable && !!selectedOps && !selectedOps.has(s.group);
             const highlighted = selectable && !!selectedOps && selectedOps.has(s.group);
             return (
@@ -1035,7 +1091,414 @@ function GrafanaMetricCard({
       )}
     </Card>
   );
+});
+
+const LiveIntensityControlCard = React.memo(function LiveIntensityControlCard({
+  runId,
+  liveCtl,
+  activeVus,
+  isControlPending,
+  isLevelPending,
+  onControlAction,
+  onApplyLevel,
+}: {
+  runId: string | undefined;
+  liveCtl: any;
+  activeVus: number | null;
+  isControlPending: boolean;
+  isLevelPending: boolean;
+  onControlAction: (action: 'pause' | 'resume') => void;
+  onApplyLevel: (payload: number | { levelPct?: number; opRates?: Record<string, number> }) => void;
+}) {
+  const [liveLevelInput, setLiveLevelInput] = useState<number>(100);
+  const [liveOpInputs, setLiveOpInputs] = useState<Record<string, number>>({});
+  const [liveOpLastNonZero, setLiveOpLastNonZero] = useState<Record<string, number>>({});
+  const [liveOpsOpen, setLiveOpsOpen] = useState<boolean>(true);
+  const liveHydratedRef = useRef<string | null>(null);
+
+  useEffect(() => {
+    if (!liveCtl || !runId) return;
+    const opsArr: any[] = Array.isArray(liveCtl.ops) ? liveCtl.ops : [];
+    const sig = `${runId}:${liveCtl.levelPct}:${opsArr.map((o) => `${o.name}=${o.currentRatePerSec ?? o.ratePerSec}`).join(',')}`;
+    if (liveHydratedRef.current === sig) return;
+    liveHydratedRef.current = sig;
+    setLiveLevelInput(Number(liveCtl.levelPct) || 0);
+    const nextOps: Record<string, number> = {};
+    const nextNonZero: Record<string, number> = {};
+    for (const o of opsArr) {
+      const cur = Number(o.currentRatePerSec ?? o.ratePerSec) || 0;
+      nextOps[o.name] = cur;
+      if (cur > 0) nextNonZero[o.name] = cur;
+    }
+    setLiveOpInputs(nextOps);
+    setLiveOpLastNonZero((prev) => ({ ...prev, ...nextNonZero }));
+  }, [runId, liveCtl]);
+
+  const maxPctNum = Number(liveCtl.maxPct) || 200;
+
+  return (
+    <Card className="p-4 border-indigo-300 dark:border-indigo-500/45 bg-indigo-50/55 dark:bg-indigo-950/25 space-y-3">
+      <div className="flex flex-wrap items-center justify-between gap-3">
+        <div className="flex flex-wrap items-center gap-2.5">
+          <span className="inline-flex items-center gap-1.5 text-sm font-bold text-indigo-950 dark:text-indigo-100">
+            <Gauge className="h-4 w-4 text-indigo-600 dark:text-indigo-400" />
+            Живое управление интенсивностью
+          </span>
+          <Badge variant="info">сейчас {liveCtl.levelPct}%</Badge>
+          <span className="text-xs font-mono text-slate-700 dark:text-slate-300">
+            план {Number(liveCtl.targetRatePerSec).toFixed(2)} оп/с · {liveCtl.vus} VU
+            {activeVus != null ? ` (активно ${activeVus})` : ''} · потолок {liveCtl.maxPct}%
+          </span>
+        </div>
+        <div className="flex items-center gap-2">
+          <Button
+            variant="outline"
+            size="xs"
+            loading={isControlPending}
+            onClick={() => onControlAction('pause')}
+          >
+            <Pause className="h-3.5 w-3.5 text-amber-600" />
+            Пауза
+          </Button>
+          <Button
+            variant="outline"
+            size="xs"
+            loading={isControlPending}
+            onClick={() => onControlAction('resume')}
+          >
+            <Play className="h-3.5 w-3.5 text-emerald-600 fill-emerald-600" />
+            Продолжить
+          </Button>
+        </div>
+      </div>
+
+      <div className="flex flex-wrap items-center gap-3">
+        <input
+          type="range"
+          min={0}
+          max={maxPctNum}
+          step={1}
+          value={liveLevelInput}
+          onChange={(e) => setLiveLevelInput(Number(e.target.value))}
+          className="flex-1 min-w-[220px] accent-indigo-600 cursor-pointer"
+        />
+        <div className="flex items-center gap-1.5">
+          <Input
+            type="number"
+            min={0}
+            max={maxPctNum}
+            value={liveLevelInput}
+            onChange={(e) =>
+              setLiveLevelInput(Math.max(0, Math.min(maxPctNum, Number(e.target.value) || 0)))
+            }
+            onKeyDown={(e) => {
+              if (e.key === 'Enter') {
+                e.preventDefault();
+                onApplyLevel(liveLevelInput);
+              }
+            }}
+            className="h-8 w-20 font-mono text-xs bg-white dark:bg-[#0f1523]"
+          />
+          <span className="text-xs text-slate-600 dark:text-slate-300">%</span>
+          <Button
+            variant="primary"
+            size="xs"
+            loading={isLevelPending}
+            disabled={Number(liveLevelInput) === Number(liveCtl.levelPct)}
+            onClick={() => onApplyLevel(liveLevelInput)}
+          >
+            Применить
+          </Button>
+        </div>
+      </div>
+
+      <div className="flex flex-wrap items-center gap-1.5">
+        {[-25, -10, -5, 5, 10, 25].map((d) => (
+          <button
+            key={`d${d}`}
+            type="button"
+            disabled={isLevelPending}
+            onClick={() => {
+              const next = Math.max(0, Math.min(maxPctNum, Number(liveCtl.levelPct) + d));
+              setLiveLevelInput(next);
+              onApplyLevel(next);
+            }}
+            className="rounded-md border border-indigo-200 dark:border-indigo-500/40 bg-white dark:bg-[#192236] px-2 py-1 text-xs font-mono font-semibold text-indigo-800 dark:text-indigo-200 hover:bg-indigo-100 dark:hover:bg-indigo-500/25 cursor-pointer disabled:opacity-50"
+          >
+            {d > 0 ? `+${d}%` : `${d}%`}
+          </button>
+        ))}
+        <span className="mx-1 h-4 w-px bg-indigo-200 dark:bg-indigo-500/30" />
+        {[50, 100, 150, 200].filter((v) => v <= maxPctNum).map((v) => (
+          <button
+            key={`a${v}`}
+            type="button"
+            disabled={isLevelPending}
+            onClick={() => {
+              setLiveLevelInput(v);
+              onApplyLevel(v);
+            }}
+            className={`rounded-md border px-2 py-1 text-xs font-mono font-semibold cursor-pointer disabled:opacity-50 ${
+              Number(liveCtl.levelPct) === v
+                ? 'border-indigo-600 bg-indigo-600 text-white'
+                : 'border-indigo-200 dark:border-indigo-500/40 bg-white dark:bg-[#192236] text-indigo-800 dark:text-indigo-200 hover:bg-indigo-100 dark:hover:bg-indigo-500/25'
+            }`}
+          >
+            {v}%
+          </button>
+        ))}
+      </div>
+
+      {/* Пометодная регулировка в одном процессе k6 */}
+      {Array.isArray(liveCtl.ops) && liveCtl.ops.length > 0 && (() => {
+        const opsArr: any[] = liveCtl.ops;
+        const maxRate = Number(liveCtl.maxRatePerSec) || (Number(liveCtl.totalRatePerSec) * maxPctNum) / 100;
+        const sumDraft = opsArr.reduce((acc, o) => acc + (Number(liveOpInputs[o.name] ?? o.currentRatePerSec ?? o.ratePerSec) || 0), 0);
+        const draftPct = Number(liveCtl.totalRatePerSec) > 0 ? (sumDraft / Number(liveCtl.totalRatePerSec)) * 100 : 0;
+        const draftVus = sumDraft > 0
+          ? Math.max(1, Math.min(Number(liveCtl.maxVus) || 1, Math.round((sumDraft * (Number(liveCtl.pacingMs) || 1000)) / 1000)))
+          : 0;
+        const overCap = sumDraft > maxRate + 1e-6;
+        const hasChanges = opsArr.some((o) => {
+          const cur = Number(o.currentRatePerSec ?? o.ratePerSec) || 0;
+          const val = Number(liveOpInputs[o.name] ?? cur) || 0;
+          return Math.abs(val - cur) > 1e-4;
+        });
+        const applyOps = () => {
+          const changed: Record<string, number> = {};
+          for (const o of opsArr) {
+            const val = Math.max(0, Number(liveOpInputs[o.name] ?? o.currentRatePerSec ?? o.ratePerSec) || 0);
+            changed[o.name] = Math.round(val * 1000) / 1000;
+          }
+          onApplyLevel({ opRates: changed });
+        };
+        const resetDraft = () => {
+          const m: Record<string, number> = {};
+          for (const o of opsArr) {
+            m[o.name] = Number(o.currentRatePerSec ?? o.ratePerSec) || 0;
+          }
+          setLiveOpInputs(m);
+        };
+        return (
+          <div className="pt-2 border-t border-indigo-200/70 dark:border-indigo-500/25 space-y-2">
+            <div className="flex flex-wrap items-center justify-between gap-2">
+              <button
+                type="button"
+                onClick={() => setLiveOpsOpen((v) => !v)}
+                className="inline-flex items-center gap-1.5 text-xs font-semibold text-indigo-900 dark:text-indigo-200 hover:underline cursor-pointer"
+              >
+                <span>{liveOpsOpen ? '▾' : '▸'}</span>
+                <span>По операциям ({opsArr.length}) — можно менять каждый метод отдельно или выключать (0 оп/с)</span>
+              </button>
+              <span className={`text-xs font-mono ${overCap ? 'text-rose-600 dark:text-rose-400 font-semibold' : 'text-slate-600 dark:text-slate-300'}`}>
+                Сумма: {sumDraft.toFixed(2)} / {maxRate.toFixed(2)} оп/с ({draftPct.toFixed(0)}% · ~{draftVus}/{liveCtl.maxVus} VU)
+              </span>
+            </div>
+
+            {liveOpsOpen && (
+              <div className="space-y-1.5 max-h-72 overflow-y-auto pr-1">
+                {opsArr.map((o) => {
+                  const base = Number(o.ratePerSec) || 0;
+                  const cur = Number(o.currentRatePerSec ?? base) || 0;
+                  const val = Number(liveOpInputs[o.name] ?? cur) || 0;
+                  const pct = base > 0 ? Math.round((val / base) * 100) : 0;
+                  const enabled = val > 0;
+                  const sliderMax = Math.max(base * (maxPctNum / 100), Math.min(maxRate, Math.max(val, base * 2)));
+                  const stepVal = sliderMax >= 100 ? 1 : sliderMax >= 10 ? 0.5 : 0.1;
+                  return (
+                    <div
+                      key={o.name}
+                      className={`flex flex-wrap items-center gap-2 rounded-lg border px-2.5 py-1.5 transition-colors ${
+                        enabled
+                          ? 'border-indigo-200/80 dark:border-indigo-500/30 bg-white/80 dark:bg-[#101829]/80'
+                          : 'border-slate-200 dark:border-slate-700/60 bg-slate-100/70 dark:bg-slate-900/40 opacity-75'
+                      }`}
+                    >
+                      <input
+                        type="checkbox"
+                        checked={enabled}
+                        title={enabled ? 'Выключить операцию (0 оп/с)' : 'Включить операцию'}
+                        onChange={(e) => {
+                          if (e.target.checked) {
+                            const restore = liveOpLastNonZero[o.name] || base || 1;
+                            setLiveOpInputs((p) => ({ ...p, [o.name]: restore }));
+                          } else {
+                            if (val > 0) setLiveOpLastNonZero((p) => ({ ...p, [o.name]: val }));
+                            setLiveOpInputs((p) => ({ ...p, [o.name]: 0 }));
+                          }
+                        }}
+                        className="h-3.5 w-3.5 accent-indigo-600 cursor-pointer"
+                      />
+                      <div className="min-w-[140px] max-w-[220px] flex-shrink-0">
+                        <div className="text-xs font-mono font-semibold text-slate-800 dark:text-slate-100 truncate" title={o.name}>
+                          {o.name}
+                        </div>
+                        <div className="text-[10px] font-mono text-slate-500 dark:text-slate-400">
+                          база {base} оп/с
+                        </div>
+                      </div>
+                      <input
+                        type="range"
+                        min={0}
+                        max={Number(sliderMax.toFixed(2))}
+                        step={stepVal}
+                        value={val}
+                        onChange={(e) => {
+                          const nv = Number(e.target.value) || 0;
+                          if (nv > 0) setLiveOpLastNonZero((p) => ({ ...p, [o.name]: nv }));
+                          setLiveOpInputs((p) => ({ ...p, [o.name]: nv }));
+                        }}
+                        className="flex-1 min-w-[140px] accent-indigo-600 cursor-pointer"
+                      />
+                      <div className="flex items-center gap-1.5">
+                        <Input
+                          type="number"
+                          min={0}
+                          max={Number(maxRate.toFixed(2))}
+                          step={stepVal}
+                          value={val}
+                          onChange={(e) => {
+                            const nv = Math.max(0, Number(e.target.value) || 0);
+                            if (nv > 0) setLiveOpLastNonZero((p) => ({ ...p, [o.name]: nv }));
+                            setLiveOpInputs((p) => ({ ...p, [o.name]: nv }));
+                          }}
+                          onKeyDown={(e) => {
+                            if (e.key === 'Enter' && !overCap && hasChanges) {
+                              e.preventDefault();
+                              applyOps();
+                            }
+                          }}
+                          className="h-7 w-20 font-mono text-xs bg-white dark:bg-[#0f1523]"
+                        />
+                        <span className="text-[11px] text-slate-500 dark:text-slate-400 w-8">оп/с</span>
+                        <span className="text-[11px] font-mono text-indigo-700 dark:text-indigo-300 w-11 text-right">
+                          {pct}%
+                        </span>
+                      </div>
+                    </div>
+                  );
+                })}
+              </div>
+            )}
+
+            {liveOpsOpen && (
+              <div className="flex flex-wrap items-center justify-between gap-2 pt-1">
+                <span className="text-[11px] text-rose-600 dark:text-rose-400">
+                  {overCap ? `Превышен потолок ${maxRate.toFixed(2)} оп/с — снизьте одну из операций или задайте потолок выше при старте.` : ''}
+                </span>
+                <div className="flex items-center gap-2">
+                  {hasChanges && (
+                    <Button variant="ghost" size="xs" disabled={isLevelPending} onClick={resetDraft}>
+                      Сбросить
+                    </Button>
+                  )}
+                  <Button
+                    variant="primary"
+                    size="xs"
+                    loading={isLevelPending}
+                    disabled={!hasChanges || overCap}
+                    onClick={applyOps}
+                  >
+                    Применить операции
+                  </Button>
+                </div>
+              </div>
+            )}
+          </div>
+        );
+      })()}
+
+      <div className="text-[11px] text-slate-500 dark:text-slate-400 leading-relaxed">
+        Шаг регулировки ≈ {liveCtl.stepPct}% (100% = {Number(liveCtl.vusAt100).toFixed(1)} VU, итерация каждые{' '}
+        {(Number(liveCtl.pacingMs) / 1000).toFixed(1)} с на VU). Каждая смена уровня закрывает текущую ступень и открывает
+        новую: итоги, SLA и автостоп считаются по каждой полке отдельно; первые ~{Math.max(5, Math.min(60, Math.ceil(Number(liveCtl.pacingMs) / 1000)))} с
+        новой ступени — разгон.
+      </div>
+    </Card>
+  );
+});
+
+interface ParsedSeriesAccumulator {
+  runId: string;
+  processedCount: number;
+  firstPointRef: any;
+  lastTs: number;
+  hasData: boolean;
+  lastPoint: any;
+  firstDataMs: number;
+  lastDataMs: number;
+  labels: string[];
+  pointTimesMs: number[];
+  phases: string[];
+  vusActual: (number | null)[];
+  vusMax: (number | null)[];
+  opOrder: string[];
+  opSet: Set<string>;
+  pctNByOp: Map<string, number>;
+  rateActual: Map<string, (number | null)[]>;
+  rateTarget: Map<string, (number | null)[]>;
+  pctVal: Map<string, (number | null)[]>;
+  pctSla: Map<string, (number | null)[]>;
+  iterVal: Map<string, (number | null)[]>;
+  errVal: Map<string, (number | null)[]>;
+  errMax: Map<string, (number | null)[]>;
+  dropRate: Map<string, (number | null)[]>;
 }
+
+function createEmptySeriesAccumulator(runId: string): ParsedSeriesAccumulator {
+  return {
+    runId,
+    processedCount: 0,
+    firstPointRef: null,
+    lastTs: 0,
+    hasData: false,
+    lastPoint: null,
+    firstDataMs: 0,
+    lastDataMs: 0,
+    labels: [],
+    pointTimesMs: [],
+    phases: [],
+    vusActual: [],
+    vusMax: [],
+    opOrder: [],
+    opSet: new Set<string>(),
+    pctNByOp: new Map<string, number>(),
+    rateActual: new Map(),
+    rateTarget: new Map(),
+    pctVal: new Map(),
+    pctSla: new Map(),
+    iterVal: new Map(),
+    errVal: new Map(),
+    errMax: new Map(),
+    dropRate: new Map(),
+  };
+}
+
+const EMPTY_STRING_ARR: string[] = [];
+const EMPTY_NUM_ARR: number[] = [];
+const EMPTY_STEP_SPANS: CategoryStepSpan[] = [];
+const EMPTY_SERIES_ARR: GrafanaChartSeries[] = [];
+
+const EMPTY_VIEW_METRICS = {
+  axisLabels: EMPTY_STRING_ARR,
+  fullLabels: EMPTY_STRING_ARR,
+  pointTimesMs: EMPTY_NUM_ARR,
+  phases: EMPTY_STRING_ARR,
+  stepSpans: EMPTY_STEP_SPANS,
+  rateSeries: EMPTY_SERIES_ARR,
+  pctSeries: EMPTY_SERIES_ARR,
+  iterSeries: EMPTY_SERIES_ARR,
+  errSeries: EMPTY_SERIES_ARR,
+  vusSeries: EMPTY_SERIES_ARR,
+  dropSeries: EMPTY_SERIES_ARR,
+  firstDataMs: 0,
+  lastDataMs: 0,
+  visibleFromMs: 0,
+  visibleToMs: 0,
+  visiblePointsCount: 0,
+  totalPointsCount: 0,
+  isZoomed: false,
+};
 
 type RunTab = 'metrics' | 'system' | 'results' | 'logs' | 'snapshot';
 
@@ -1123,6 +1586,10 @@ export function RunDetailPage() {
     lastTs: 0,
     points: [],
   });
+  const seriesAccRef = useRef<ParsedSeriesAccumulator>(createEmptySeriesAccumulator(''));
+  const frozenReportTrackRef = useRef<{ minSec: number; maxSec: number } | null>(null);
+  const chartTimeRangeRef = useRef<ChartTimeRange>(chartTimeRange);
+  chartTimeRangeRef.current = chartTimeRange;
 
   useEffect(() => {
     setClearedAtKey(null);
@@ -1130,6 +1597,10 @@ export function RunDetailPage() {
 
   useEffect(() => {
     metricsAccRef.current = { runId: id || '', lastTs: 0, points: [] };
+    seriesAccRef.current = createEmptySeriesAccumulator(id || '');
+    frozenReportTrackRef.current = null;
+    reportInitRunRef.current = undefined;
+    vuHydratedRunRef.current = null;
     setChartTimeRange({ kind: 'preset', preset: 'all' });
     setChartZoomHistory([]);
   }, [id]);
@@ -1163,15 +1634,19 @@ export function RunDetailPage() {
     refetchIntervalInBackground: false,
   });
 
-  const buildResultsApiUrl = (refresh = false) => {
+  const includeResultCharts = resultsSubTab === 'charts' || reportPreviewOpen;
+
+  const buildResultsApiUrl = (refresh = false, withCharts = includeResultCharts) => {
     const qs = new URLSearchParams();
     if (refresh) qs.set('refresh', 'true');
+    qs.set('includeCharts', String(withCharts));
     if (repTimeAxis) qs.set('time', repTimeAxis);
     if (repWarmup) qs.set('warmup', repWarmup);
     if (repSortBy) qs.set('sort', repSortBy);
     if (repSortDir) qs.set('dir', repSortDir);
-    const savedS = Number(resData?.reportConfig?.startOffsetSec || 0);
-    const savedE = Number(resData?.reportConfig?.endOffsetSec || 0);
+    const savedCfg = resData?.reportConfig ?? detail?.run?.reportConfig ?? detail?.reportConfig;
+    const savedS = Number(savedCfg?.startOffsetSec || 0);
+    const savedE = Number(savedCfg?.endOffsetSec || 0);
     if (repStartOffsetSec !== 0 || repEndOffsetSec !== 0 || savedS !== 0 || savedE !== 0) {
       qs.set('fromOffset', String(repStartOffsetSec));
       qs.set('toOffset', String(repEndOffsetSec));
@@ -1180,16 +1655,48 @@ export function RunDetailPage() {
     return `/api/v1/runs/${id}/results${s ? `?${s}` : ''}`;
   };
 
-  // Вкладка «Результаты и отчёт» загружается без таймера (перестроение только при смене фильтров графиков или по кнопке)
+  const detailHasReportConfig = Boolean(detail?.run?.reportConfig || detail?.reportConfig);
+  const resultsEnabled =
+    !!id &&
+    (tab === 'results' || reportPreviewOpen || reportSettingsOpen) &&
+    (!detailHasReportConfig || reportInitRunRef.current === id);
+
+  // Вкладка «Результаты и отчёт» загружается лениво без таймера (и без рендера PNG на вкладке «Сводка»)
   const {
     data: resData,
     error: resError,
     refetch: refetchResults,
     isFetching: fetchingResults,
-  } = useQuery({
-    queryKey: ['run-results', id, repTimeAxis, repWarmup, repSortBy, repSortDir, repStartOffsetSec, repEndOffsetSec],
-    queryFn: () => apiFetch(buildResultsApiUrl(false)),
-    enabled: !!id,
+  } = useQuery<any>({
+    queryKey: [
+      'run-results',
+      id,
+      repTimeAxis,
+      repWarmup,
+      repSortBy,
+      repSortDir,
+      repStartOffsetSec,
+      repEndOffsetSec,
+      includeResultCharts,
+    ],
+    queryFn: () => {
+      if (!includeResultCharts) {
+        const cachedWithCharts = qc.getQueryData([
+          'run-results',
+          id,
+          repTimeAxis,
+          repWarmup,
+          repSortBy,
+          repSortDir,
+          repStartOffsetSec,
+          repEndOffsetSec,
+          true,
+        ]);
+        if (cachedWithCharts) return cachedWithCharts;
+      }
+      return apiFetch(buildResultsApiUrl(false, includeResultCharts));
+    },
+    enabled: resultsEnabled,
   });
 
   useEffect(() => {
@@ -1240,51 +1747,69 @@ export function RunDetailPage() {
       eOff: Math.round(eOff || 0),
     });
 
+  const hydrateReportConfigState = useCallback((cfgRaw: any, concRaw: any, commRaw: any) => {
+    const cfg = cfgRaw || {};
+    const secs = {
+      summary: cfg.sections?.summary !== false,
+      config: cfg.sections?.config !== false,
+      env: cfg.sections?.env !== false,
+      steps: cfg.sections?.steps !== false,
+      charts: cfg.sections?.charts !== false,
+      generators: cfg.sections?.generators !== false,
+    };
+    const excl = Array.isArray(cfg.excludedCharts) ? cfg.excludedCharts : [];
+    const tAxis = (cfg.timeAxis || '') as '' | 'rel' | 'abs';
+    const wMode = (cfg.warmup || '') as '' | 'include' | 'skip';
+    const sBy = (cfg.sortBy || '') as '' | 'NONE' | 'MAX' | 'MEAN' | 'LAST';
+    const sDir = (cfg.sortDir || '') as '' | 'DESC' | 'ASC';
+    const sOff = Math.round(Number(cfg.startOffsetSec) || 0);
+    const eOff = Math.round(Number(cfg.endOffsetSec) || 0);
+    const conc = concRaw || '';
+    const comm = commRaw || '';
+    const cTitle = cfg.customTitle || '';
+
+    setConclusion(conc);
+    setComment(comm);
+    setRepCustomTitle(cTitle);
+    setRepSections(secs);
+    setRepExcludedCharts(excl);
+    setRepTimeAxis(tAxis);
+    setRepWarmup(wMode);
+    setRepSortBy(sBy);
+    setRepSortDir(sDir);
+    setRepStartOffsetSec(sOff);
+    setRepEndOffsetSec(eOff);
+    setDraftStartOffsetSec(sOff);
+    setDraftEndOffsetSec(eOff);
+    setStartOffsetText(fmtSignedOffsetInput(sOff));
+    setEndOffsetText(fmtSignedOffsetInput(eOff));
+    setReportWindowOpen(false);
+    setEditingConclusion(false);
+    setExpandedStepNos(null);
+    setSavedReportSnap(makeReportSnap(conc, comm, cTitle, secs, excl, tAxis, wMode, sBy, sDir, sOff, eOff));
+  }, []);
+
+  useEffect(() => {
+    if (!detail || !id) return;
+    const cfg = detail?.run?.reportConfig ?? detail?.reportConfig;
+    if (!cfg) return;
+    if (reportInitRunRef.current !== id) {
+      reportInitRunRef.current = id;
+      hydrateReportConfigState(
+        cfg,
+        detail.conclusion ?? detail.run?.conclusion ?? '',
+        detail.conclusionComment ?? detail.run?.conclusionComment ?? ''
+      );
+    }
+  }, [detail, id, hydrateReportConfigState]);
+
   useEffect(() => {
     if (!resData || !id) return;
     if (reportInitRunRef.current !== id) {
       reportInitRunRef.current = id;
-      const cfg = resData.reportConfig || {};
-      const secs = {
-        summary: cfg.sections?.summary !== false,
-        config: cfg.sections?.config !== false,
-        env: cfg.sections?.env !== false,
-        steps: cfg.sections?.steps !== false,
-        charts: cfg.sections?.charts !== false,
-        generators: cfg.sections?.generators !== false,
-      };
-      const excl = Array.isArray(cfg.excludedCharts) ? cfg.excludedCharts : [];
-      const tAxis = (cfg.timeAxis || '') as '' | 'rel' | 'abs';
-      const wMode = (cfg.warmup || '') as '' | 'include' | 'skip';
-      const sBy = (cfg.sortBy || '') as '' | 'NONE' | 'MAX' | 'MEAN' | 'LAST';
-      const sDir = (cfg.sortDir || '') as '' | 'DESC' | 'ASC';
-      const sOff = Math.round(Number(cfg.startOffsetSec) || 0);
-      const eOff = Math.round(Number(cfg.endOffsetSec) || 0);
-      const conc = resData.conclusion || '';
-      const comm = resData.conclusionComment || '';
-      const cTitle = cfg.customTitle || '';
-
-      setConclusion(conc);
-      setComment(comm);
-      setRepCustomTitle(cTitle);
-      setRepSections(secs);
-      setRepExcludedCharts(excl);
-      setRepTimeAxis(tAxis);
-      setRepWarmup(wMode);
-      setRepSortBy(sBy);
-      setRepSortDir(sDir);
-      setRepStartOffsetSec(sOff);
-      setRepEndOffsetSec(eOff);
-      setDraftStartOffsetSec(sOff);
-      setDraftEndOffsetSec(eOff);
-      setStartOffsetText(fmtSignedOffsetInput(sOff));
-      setEndOffsetText(fmtSignedOffsetInput(eOff));
-      setReportWindowOpen(false);
-      setEditingConclusion(false);
-      setExpandedStepNos(null);
-      setSavedReportSnap(makeReportSnap(conc, comm, cTitle, secs, excl, tAxis, wMode, sBy, sDir, sOff, eOff));
+      hydrateReportConfigState(resData.reportConfig, resData.conclusion, resData.conclusionComment);
     }
-  }, [resData, id]);
+  }, [resData, id, hydrateReportConfigState]);
 
   const currentReportConfigPayload = useMemo(
     () => ({
@@ -1342,38 +1867,56 @@ export function RunDetailPage() {
   );
 
   const isReportDirty = Boolean(savedReportSnap && currentReportSnap !== savedReportSnap);
-  useUnsavedChangesGuard(isReportDirty);
+  useUnsavedChangesGuard(canEdit && isReportDirty);
 
   // Инкрементальная история и живые точки метрик Prometheus (/api/v1/runs/${id}/metrics/history?afterTs=...)
-  const { data: metricsPoints = [] } = useQuery<any[]>({
+  const { data: metricsPoints = EMPTY_STEPS } = useQuery<any[]>({
     queryKey: ['run-metrics-history', id],
+    structuralSharing: false,
     queryFn: async () => {
-      if (!id) return [];
+      if (!id) return EMPTY_STEPS;
       if (metricsAccRef.current.runId !== id) {
         metricsAccRef.current = { runId: id, lastTs: 0, points: [] };
       }
       const afterTs = metricsAccRef.current.lastTs;
       const url = `/api/v1/runs/${id}/metrics/history${afterTs > 0 ? `?afterTs=${afterTs}` : ''}`;
       const raw = await apiFetch<any[]>(url);
-      const arr = (Array.isArray(raw) ? raw : []).map((item: any) =>
-        typeof item === 'string' ? JSON.parse(item) : item
-      );
-      if (arr.length > 0) {
-        let maxTs = metricsAccRef.current.lastTs;
-        const nextPoints = [...metricsAccRef.current.points];
-        for (const item of arr) {
-          if (!item) continue;
-          const ptTs = Number(item.ts) || 0;
-          if (ptTs > maxTs) {
-            nextPoints.push(item);
-            maxTs = ptTs;
-          } else if (maxTs === 0) {
-            nextPoints.push(item);
-          }
-        }
-        metricsAccRef.current = { runId: id, lastTs: maxTs, points: nextPoints };
+      if (!Array.isArray(raw) || raw.length === 0) {
+        return metricsAccRef.current.points;
       }
-      return [...metricsAccRef.current.points];
+      const arr = raw.map((item: any) => (typeof item === 'string' ? JSON.parse(item) : item));
+      if (arr.length === 0) {
+        return metricsAccRef.current.points;
+      }
+      let maxTs = metricsAccRef.current.lastTs;
+      const prevLen = metricsAccRef.current.points.length;
+      let nextPoints: any[] | null = null;
+      for (const item of arr) {
+        if (!item) continue;
+        const ptTs = Number(item.ts) || 0;
+        if (ptTs > maxTs) {
+          if (!nextPoints) nextPoints = metricsAccRef.current.points.slice();
+          nextPoints.push(item);
+          maxTs = ptTs;
+        } else if (maxTs === 0) {
+          if (!nextPoints) nextPoints = metricsAccRef.current.points.slice();
+          nextPoints.push(item);
+        }
+      }
+      if (!nextPoints) {
+        return metricsAccRef.current.points;
+      }
+      // Очищаем тяжёлое поле rowsAll у всех точек кроме последней, чтобы не копить сотни МБ в RAM на 12–24ч прогонах
+      const clearFrom = Math.max(0, prevLen - 1);
+      const clearEnd = nextPoints.length - 1;
+      for (let i = clearFrom; i < clearEnd; i++) {
+        const pt = nextPoints[i];
+        if (pt && 'rowsAll' in pt) {
+          delete pt.rowsAll;
+        }
+      }
+      metricsAccRef.current = { runId: id, lastTs: maxTs, points: nextPoints };
+      return nextPoints;
     },
     enabled: !!id && (tab === 'metrics' || tab === 'system' || !!detail?.run?.live),
     refetchInterval: detail?.run?.live ? 5000 : false,
@@ -1388,13 +1931,7 @@ export function RunDetailPage() {
         `/api/v1/runs/${id}/logs?limit=800${logGenFilter ? `&generatorId=${encodeURIComponent(logGenFilter)}` : ''}`
       ),
     enabled: !!id,
-    refetchInterval: detail?.run?.live
-      ? tab === 'logs'
-        ? logPaused
-          ? false
-          : 3000
-        : 15000
-      : false,
+    refetchInterval: detail?.run?.live && !logPaused ? (tab === 'logs' ? 3000 : 15000) : false,
     refetchIntervalInBackground: false,
   });
 
@@ -1450,28 +1987,6 @@ export function RunDetailPage() {
   });
 
   const liveCtl: any = detail?.run?.liveControl || null;
-  const [liveLevelInput, setLiveLevelInput] = useState<number>(100);
-  const [liveOpInputs, setLiveOpInputs] = useState<Record<string, number>>({});
-  const [liveOpLastNonZero, setLiveOpLastNonZero] = useState<Record<string, number>>({});
-  const [liveOpsOpen, setLiveOpsOpen] = useState<boolean>(true);
-  const liveHydratedRef = useRef<string | null>(null);
-  useEffect(() => {
-    if (!liveCtl || !id) return;
-    const opsArr: any[] = Array.isArray(liveCtl.ops) ? liveCtl.ops : [];
-    const sig = `${id}:${liveCtl.levelPct}:${opsArr.map((o) => `${o.name}=${o.currentRatePerSec ?? o.ratePerSec}`).join(',')}`;
-    if (liveHydratedRef.current === sig) return;
-    liveHydratedRef.current = sig;
-    setLiveLevelInput(Number(liveCtl.levelPct) || 0);
-    const nextOps: Record<string, number> = {};
-    const nextNonZero: Record<string, number> = {};
-    for (const o of opsArr) {
-      const cur = Number(o.currentRatePerSec ?? o.ratePerSec) || 0;
-      nextOps[o.name] = cur;
-      if (cur > 0) nextNonZero[o.name] = cur;
-    }
-    setLiveOpInputs(nextOps);
-    setLiveOpLastNonZero((prev) => ({ ...prev, ...nextNonZero }));
-  }, [id, liveCtl]);
 
   const levelMut = useMutation({
     mutationFn: (payload: number | { levelPct?: number; opRates?: Record<string, number> }) =>
@@ -1502,6 +2017,20 @@ export function RunDetailPage() {
     },
     onError: (err: any) => toast.error(err.message),
   });
+
+  const handleLiveControlAction = useCallback(
+    (action: 'pause' | 'resume') => {
+      controlMut.mutate({ action });
+    },
+    [controlMut.mutate]
+  );
+
+  const handleApplyLiveLevel = useCallback(
+    (payload: number | { levelPct?: number; opRates?: Record<string, number> }) => {
+      levelMut.mutate(payload);
+    },
+    [levelMut.mutate]
+  );
 
   const isExternallyControlled = useMemo(() => {
     if (!detail) return false;
@@ -1641,7 +2170,7 @@ export function RunDetailPage() {
   const handleToggleReportSection = (secKey: string) => {
     const next = { ...repSections, [secKey]: repSections[secKey] === false };
     setRepSections(next);
-    if (resData?.terminal) {
+    if (canEdit && resData?.terminal) {
       saveReportConfigQuick(next, repExcludedCharts);
     }
   };
@@ -1652,13 +2181,13 @@ export function RunDetailPage() {
     else set.add(chartTitle);
     const next = Array.from(set);
     setRepExcludedCharts(next);
-    if (resData?.terminal) {
+    if (canEdit && resData?.terminal) {
       saveReportConfigQuick(repSections, next);
     }
   };
 
   const handleExportAction = async (url: string, mode: 'tab' | 'download' | 'preview') => {
-    if (isReportDirty && resData?.terminal) {
+    if (canEdit && isReportDirty && resData?.terminal) {
       try {
         await saveConclusionMut.mutateAsync(true);
       } catch {
@@ -1739,8 +2268,9 @@ export function RunDetailPage() {
     }
     setCopyingMd(true);
     try {
-      const savedS = Number(resData?.reportConfig?.startOffsetSec || 0);
-      const savedE = Number(resData?.reportConfig?.endOffsetSec || 0);
+      const savedCfg = resData?.reportConfig ?? detail?.run?.reportConfig ?? detail?.reportConfig;
+      const savedS = Number(savedCfg?.startOffsetSec || 0);
+      const savedE = Number(savedCfg?.endOffsetSec || 0);
       const offQs =
         repStartOffsetSec !== 0 || repEndOffsetSec !== 0 || savedS !== 0 || savedE !== 0
           ? `&fromOffset=${repStartOffsetSec}&toOffset=${repEndOffsetSec}`
@@ -1759,8 +2289,9 @@ export function RunDetailPage() {
 
   const handleDownloadMarkdownReport = async () => {
     if (!id) return;
-    const savedS = Number(resData?.reportConfig?.startOffsetSec || 0);
-    const savedE = Number(resData?.reportConfig?.endOffsetSec || 0);
+    const savedCfg = resData?.reportConfig ?? detail?.run?.reportConfig ?? detail?.reportConfig;
+    const savedS = Number(savedCfg?.startOffsetSec || 0);
+    const savedE = Number(savedCfg?.endOffsetSec || 0);
     const offQs =
       repStartOffsetSec !== 0 || repEndOffsetSec !== 0 || savedS !== 0 || savedE !== 0
         ? `?fromOffset=${repStartOffsetSec}&toOffset=${repEndOffsetSec}`
@@ -1861,9 +2392,19 @@ export function RunDetailPage() {
   const handleManualRefreshResults = async () => {
     setRefreshingResults(true);
     try {
-      const fresh = await apiFetch(buildResultsApiUrl(true));
+      const fresh = await apiFetch(buildResultsApiUrl(true, includeResultCharts));
       qc.setQueryData(
-        ['run-results', id, repTimeAxis, repWarmup, repSortBy, repSortDir, repStartOffsetSec, repEndOffsetSec],
+        [
+          'run-results',
+          id,
+          repTimeAxis,
+          repWarmup,
+          repSortBy,
+          repSortDir,
+          repStartOffsetSec,
+          repEndOffsetSec,
+          includeResultCharts,
+        ],
         fresh
       );
       toast.success('Итоги пересчитаны');
@@ -1874,7 +2415,7 @@ export function RunDetailPage() {
     }
   };
 
-  const handleToggleOp = (op: string, multi: boolean) => {
+  const handleToggleOp = useCallback((op: string, multi: boolean) => {
     setSelectedOps((prev) => {
       if (multi) {
         if (!prev) return new Set([op]);
@@ -1889,113 +2430,120 @@ export function RunDetailPage() {
       if (prev && prev.size === 1 && prev.has(op)) return null;
       return new Set([op]);
     });
-  };
+  }, []);
 
-  // Построение временных рядов из истории метрик точно как в run-metrics.js
-  const parsedMetrics = useMemo(() => {
-    const labels: string[] = [];
-    const phases: string[] = [];
-    const pointTimesMs: number[] = [];
-    const vusActual: (number | null)[] = [];
-    const vusMax: (number | null)[] = [];
-    const opOrder: string[] = [];
-    const opSet = new Set<string>();
+  const handleResetOps = useCallback(() => {
+    setSelectedOps(null);
+  }, []);
 
-    const deduped: any[] = [];
-    let lastTs = 0;
-    for (const m of metricsPoints) {
+  // Инкрементальное построение временных рядов из истории метрик без полного перепарса на каждом рефетче
+  const parsedSeries = useMemo(() => {
+    const runKey = id || '';
+    let acc = seriesAccRef.current;
+    if (
+      acc.runId !== runKey ||
+      metricsPoints.length < acc.processedCount ||
+      (acc.processedCount > 0 && metricsPoints.length > 0 && metricsPoints[0] !== acc.firstPointRef)
+    ) {
+      acc = createEmptySeriesAccumulator(runKey);
+      seriesAccRef.current = acc;
+    }
+    if (acc.processedCount === 0 && metricsPoints.length > 0) {
+      acc.firstPointRef = metricsPoints[0];
+    }
+
+    for (let i = acc.processedCount; i < metricsPoints.length; i++) {
+      const m = metricsPoints[i];
       if (!m) continue;
-      if (m.ts && m.ts <= lastTs) continue;
-      if (m.ts) lastTs = m.ts;
-      deduped.push(m);
+      if (m.ts && m.ts <= acc.lastTs) continue;
+      if (m.ts) acc.lastTs = m.ts;
+      acc.lastPoint = m;
+
+      const curLen = acc.labels.length;
       if (Array.isArray(m.rows)) {
         for (const r of m.rows) {
-          if (r?.op && !opSet.has(r.op)) {
-            opSet.add(r.op);
-            opOrder.push(r.op);
+          if (r?.op && !acc.opSet.has(r.op)) {
+            acc.opSet.add(r.op);
+            acc.opOrder.push(r.op);
+            acc.rateActual.set(r.op, new Array<number | null>(curLen).fill(null));
+            acc.rateTarget.set(r.op, new Array<number | null>(curLen).fill(null));
+            acc.pctVal.set(r.op, new Array<number | null>(curLen).fill(null));
+            acc.pctSla.set(r.op, new Array<number | null>(curLen).fill(null));
+            acc.iterVal.set(r.op, new Array<number | null>(curLen).fill(null));
+            acc.errVal.set(r.op, new Array<number | null>(curLen).fill(null));
+            acc.errMax.set(r.op, new Array<number | null>(curLen).fill(null));
+            acc.dropRate.set(r.op, new Array<number | null>(curLen).fill(null));
           }
         }
       }
-    }
 
-    const rateActual = new Map<string, (number | null)[]>();
-    const rateTarget = new Map<string, (number | null)[]>();
-    const pctVal = new Map<string, (number | null)[]>();
-    const pctSla = new Map<string, (number | null)[]>();
-    const pctNByOp = new Map<string, number>();
-    const iterVal = new Map<string, (number | null)[]>();
-    const errVal = new Map<string, (number | null)[]>();
-    const errMax = new Map<string, (number | null)[]>();
-    const dropRate = new Map<string, (number | null)[]>();
-
-    for (const op of opOrder) {
-      rateActual.set(op, []);
-      rateTarget.set(op, []);
-      pctVal.set(op, []);
-      pctSla.set(op, []);
-      iterVal.set(op, []);
-      errVal.set(op, []);
-      errMax.set(op, []);
-      dropRate.set(op, []);
-    }
-
-    deduped.forEach((m, idx) => {
       if (m.phase === 'init') {
-        labels.push(stampMs(m.ts));
-        phases.push('init');
-        pointTimesMs.push(Number(m.ts) || 0);
-        vusActual.push(null);
-        vusMax.push(null);
-        for (const op of opOrder) {
-          rateActual.get(op)!.push(null);
-          rateTarget.get(op)!.push(null);
-          pctVal.get(op)!.push(null);
-          pctSla.get(op)!.push(null);
-          iterVal.get(op)!.push(null);
-          errVal.get(op)!.push(null);
-          errMax.get(op)!.push(null);
-          dropRate.get(op)!.push(null);
+        const ptMs = Number(m.ts) || 0;
+        if (ptMs > 0) {
+          if (acc.firstDataMs === 0) acc.firstDataMs = ptMs;
+          acc.lastDataMs = ptMs;
         }
-        return;
+        acc.labels.push(stampMs(m.ts));
+        acc.phases.push('init');
+        acc.pointTimesMs.push(ptMs);
+        acc.vusActual.push(null);
+        acc.vusMax.push(null);
+        for (const op of acc.opOrder) {
+          acc.rateActual.get(op)!.push(null);
+          acc.rateTarget.get(op)!.push(null);
+          acc.pctVal.get(op)!.push(null);
+          acc.pctSla.get(op)!.push(null);
+          acc.iterVal.get(op)!.push(null);
+          acc.errVal.get(op)!.push(null);
+          acc.errMax.get(op)!.push(null);
+          acc.dropRate.get(op)!.push(null);
+        }
+        continue;
       }
 
-      labels.push(stampMs(m.dataTs || m.ts));
-      phases.push(m.phase === 'warmup' ? 'warmup' : '');
-      pointTimesMs.push(Number(m.dataTs || m.ts) || 0);
-      vusActual.push(m.vus ?? null);
-      vusMax.push(m.vusMax ?? null);
+      acc.hasData = true;
+      const ptMs = Number(m.dataTs || m.ts) || 0;
+      if (ptMs > 0) {
+        if (acc.firstDataMs === 0) acc.firstDataMs = ptMs;
+        acc.lastDataMs = ptMs;
+      }
+      acc.labels.push(stampMs(m.dataTs || m.ts));
+      acc.phases.push(m.phase === 'warmup' ? 'warmup' : '');
+      acc.pointTimesMs.push(ptMs);
+      acc.vusActual.push(m.vus ?? null);
+      acc.vusMax.push(m.vusMax ?? null);
 
       const byOp = new Map<string, any>();
-      (m.rows || []).forEach((r: any) => {
-        if (r?.op) {
-          byOp.set(r.op, r);
-          if (r.pctN) pctNByOp.set(r.op, r.pctN);
+      if (Array.isArray(m.rows)) {
+        for (const r of m.rows) {
+          if (r?.op) {
+            byOp.set(r.op, r);
+            if (r.pctN) acc.pctNByOp.set(r.op, r.pctN);
+          }
         }
-      });
+      }
 
-      for (const op of opOrder) {
+      for (const op of acc.opOrder) {
         const r = byOp.get(op);
-        rateActual.get(op)!.push(r?.actual ?? null);
-        rateTarget.get(op)!.push(r?.target ?? null);
-        pctVal.get(op)!.push(r?.pct ?? null);
-        pctSla.get(op)!.push(r?.sla ?? null);
-        iterVal.get(op)!.push(r?.iterPct ?? null);
-        errVal.get(op)!.push(r?.err ?? null);
-        errMax.get(op)!.push(r?.maxErr ?? null);
-        dropRate
+        acc.rateActual.get(op)!.push(r?.actual ?? null);
+        acc.rateTarget.get(op)!.push(r?.target ?? null);
+        acc.pctVal.get(op)!.push(r?.pct ?? null);
+        acc.pctSla.get(op)!.push(r?.sla ?? null);
+        acc.iterVal.get(op)!.push(r?.iterPct ?? null);
+        acc.errVal.get(op)!.push(r?.err ?? null);
+        acc.errMax.get(op)!.push(r?.maxErr ?? null);
+        acc.dropRate
           .get(op)!
           .push(
             r?.droppedPerSec != null
               ? r.droppedPerSec
               : r?.dropped != null
-              ? r.dropped / Math.max(1, m.windowSec || 1)
-              : null
+                ? r.dropped / Math.max(1, m.windowSec || 1)
+                : null
           );
       }
-      void idx;
-    });
-
-    const lastPoint = deduped.length > 0 ? deduped[deduped.length - 1] : null;
+    }
+    acc.processedCount = metricsPoints.length;
 
     const rateSeries: GrafanaChartSeries[] = [];
     const pctSeries: GrafanaChartSeries[] = [];
@@ -2003,64 +2551,37 @@ export function RunDetailPage() {
     const errSeries: GrafanaChartSeries[] = [];
     const dropSeries: GrafanaChartSeries[] = [];
 
-    opOrder.forEach((op, i) => {
+    acc.opOrder.forEach((op, i) => {
       const col = PALETTE[i % PALETTE.length];
-      const pN = pctNByOp.get(op) || 95;
-      rateSeries.push({ group: op, label: `${op} факт`, color: col, data: rateActual.get(op)! });
-      rateSeries.push({ group: op, label: `${op} план`, color: col, dashed: true, data: rateTarget.get(op)! });
+      const pN = acc.pctNByOp.get(op) || 95;
+      rateSeries.push({ group: op, label: `${op} факт`, color: col, data: acc.rateActual.get(op)! });
+      rateSeries.push({ group: op, label: `${op} план`, color: col, dashed: true, data: acc.rateTarget.get(op)! });
 
-      pctSeries.push({ group: op, label: `${op} p${pN}`, color: col, data: pctVal.get(op)! });
-      pctSeries.push({ group: op, label: `${op} SLA`, color: col, dashed: true, data: pctSla.get(op)! });
+      pctSeries.push({ group: op, label: `${op} p${pN}`, color: col, data: acc.pctVal.get(op)! });
+      pctSeries.push({ group: op, label: `${op} SLA`, color: col, dashed: true, data: acc.pctSla.get(op)! });
 
-      iterSeries.push({ group: op, label: `${op} p${pN}`, color: col, data: iterVal.get(op)! });
+      iterSeries.push({ group: op, label: `${op} p${pN}`, color: col, data: acc.iterVal.get(op)! });
 
-      errSeries.push({ group: op, label: op, color: col, data: errVal.get(op)! });
-      errSeries.push({ group: op, label: `${op} порог`, color: col, dashed: true, data: errMax.get(op)! });
+      errSeries.push({ group: op, label: op, color: col, data: acc.errVal.get(op)! });
+      errSeries.push({ group: op, label: `${op} порог`, color: col, dashed: true, data: acc.errMax.get(op)! });
 
-      dropSeries.push({ group: op, label: op, color: col, data: dropRate.get(op)! });
+      dropSeries.push({ group: op, label: op, color: col, data: acc.dropRate.get(op)! });
     });
 
     const vusSeries: GrafanaChartSeries[] = [
-      { group: 'Задействовано', label: 'Задействовано', color: '#6366f1', inLegend: true, data: vusActual },
-      { group: 'Максимум', label: 'Максимум', color: '#10b981', dashed: true, inLegend: true, data: vusMax },
+      { group: 'Задействовано', label: 'Задействовано', color: '#6366f1', inLegend: true, data: acc.vusActual },
+      { group: 'Максимум', label: 'Максимум', color: '#10b981', dashed: true, inLegend: true, data: acc.vusMax },
     ];
 
-    const stepSpans: CategoryStepSpan[] = [];
-    const rawRunSteps: any[] = detail?.steps || [];
-    if (rawRunSteps.length >= 1 && pointTimesMs.length > 0) {
-      for (const st of rawRunSteps) {
-        const startMs = new Date(st.rampStartAt || st.holdStartAt || 0).getTime();
-        const endMs = new Date(st.holdEndAt || 0).getTime();
-        if (!Number.isFinite(startMs) || !Number.isFinite(endMs) || endMs <= startMs) continue;
-        let fromIdx = -1;
-        let toIdx = -1;
-        for (let k = 0; k < pointTimesMs.length; k++) {
-          if (phases[k] !== '') continue;
-          const tMs = pointTimesMs[k];
-          if (tMs >= startMs - 1500 && tMs <= endMs + 1500) {
-            if (fromIdx < 0) fromIdx = k;
-            toIdx = k;
-          }
-        }
-        if (fromIdx >= 0 && toIdx >= fromIdx) {
-          stepSpans.push({
-            stepNo: st.stepNo,
-            fromIdx,
-            toIdx,
-            label: `С${st.stepNo}`,
-          });
-        }
-      }
-    }
-
     return {
-      hasData: deduped.some((m) => m.phase !== 'init'),
-      lastPoint,
-      labels,
-      pointTimesMs,
-      phases,
-      stepSpans,
-      totalStepsCount: rawRunSteps.length,
+      hasData: acc.hasData,
+      lastPoint: acc.lastPoint,
+      firstDataMs: acc.firstDataMs,
+      lastDataMs: acc.lastDataMs,
+      labels: acc.labels,
+      pointTimesMs: acc.pointTimesMs,
+      phases: acc.phases,
+      pointCount: acc.pointTimesMs.length,
       rateSeries,
       pctSeries,
       iterSeries,
@@ -2068,43 +2589,74 @@ export function RunDetailPage() {
       vusSeries,
       dropSeries,
     };
-  }, [metricsPoints, detail?.steps]);
+  }, [metricsPoints, id]);
+
+  // Пересчёт только stepSpans при обновлении detail?.steps (без повторного разбора всех точек метрик)
+  const computedStepSpans = useMemo<CategoryStepSpan[]>(() => {
+    const rawRunSteps: any[] = detail?.steps || EMPTY_STEPS;
+    const { pointTimesMs, phases, lastDataMs } = parsedSeries;
+    if (rawRunSteps.length === 0 || pointTimesMs.length === 0) return EMPTY_STEP_SPANS;
+    const isLive = Boolean(detail?.run?.live);
+    const spans: CategoryStepSpan[] = [];
+    for (const st of rawRunSteps) {
+      const startMs = new Date(st.rampStartAt || st.holdStartAt || 0).getTime();
+      if (!Number.isFinite(startMs) || startMs <= 0) continue;
+      let endMs: number;
+      if (!st.holdEndAt && isLive) {
+        const liveEnd = lastDataMs || Date.now();
+        endMs = liveEnd > startMs ? liveEnd : Date.now();
+      } else {
+        endMs = new Date(st.holdEndAt || 0).getTime();
+      }
+      if (!Number.isFinite(endMs) || endMs <= startMs) continue;
+      let fromIdx = -1;
+      let toIdx = -1;
+      for (let k = 0; k < pointTimesMs.length; k++) {
+        if (phases[k] !== '') continue;
+        const tMs = pointTimesMs[k];
+        if (tMs >= startMs - 1500 && tMs <= endMs + 1500) {
+          if (fromIdx < 0) fromIdx = k;
+          toIdx = k;
+        }
+      }
+      if (fromIdx >= 0 && toIdx >= fromIdx) {
+        spans.push({
+          stepNo: st.stepNo,
+          fromIdx,
+          toIdx,
+          label: `С${st.stepNo}`,
+        });
+      }
+    }
+    return spans;
+  }, [parsedSeries, detail?.steps, detail?.run?.live]);
+
+  const parsedMetrics = useMemo(
+    () => ({
+      ...parsedSeries,
+      stepSpans: computedStepSpans,
+      totalStepsCount: (detail?.steps || EMPTY_STEPS).length,
+    }),
+    [parsedSeries, computedStepSpans, detail?.steps]
+  );
+
+  const isChartsTab = tab === 'metrics' || tab === 'system';
 
   const viewMetrics = useMemo(() => {
+    if (!isChartsTab) {
+      return EMPTY_VIEW_METRICS;
+    }
     const pts = parsedMetrics.pointTimesMs;
     const n = pts.length;
     if (!parsedMetrics.hasData || n === 0) {
       return {
-        axisLabels: parsedMetrics.labels,
-        fullLabels: parsedMetrics.labels,
-        pointTimesMs: pts,
-        phases: parsedMetrics.phases,
-        stepSpans: parsedMetrics.stepSpans,
-        rateSeries: parsedMetrics.rateSeries,
-        pctSeries: parsedMetrics.pctSeries,
-        iterSeries: parsedMetrics.iterSeries,
-        errSeries: parsedMetrics.errSeries,
-        vusSeries: parsedMetrics.vusSeries,
-        dropSeries: parsedMetrics.dropSeries,
-        firstDataMs: 0,
-        lastDataMs: 0,
-        visibleFromMs: 0,
-        visibleToMs: 0,
-        visiblePointsCount: 0,
+        ...EMPTY_VIEW_METRICS,
         totalPointsCount: n,
-        isZoomed: false,
       };
     }
 
-    let firstDataMs = 0;
-    let lastDataMs = 0;
-    for (let k = 0; k < n; k++) {
-      const t = pts[k] || 0;
-      if (t > 0) {
-        if (firstDataMs === 0) firstDataMs = t;
-        lastDataMs = t;
-      }
-    }
+    const firstDataMs = parsedMetrics.firstDataMs;
+    const lastDataMs = parsedMetrics.lastDataMs;
 
     let startIdx = 0;
     let endIdx = n - 1;
@@ -2120,11 +2672,14 @@ export function RunDetailPage() {
         targetToMs = lastDataMs;
         targetFromMs = lastDataMs - durMs;
       } else if (chartTimeRange.kind === 'step') {
-        const stItem = (detail?.steps || []).find((s: any) => s?.stepNo === chartTimeRange.stepNo);
+        const stItem = (detail?.steps || EMPTY_STEPS).find((s: any) => s?.stepNo === chartTimeRange.stepNo);
         if (stItem) {
           const hs = new Date(stItem.rampStartAt || stItem.holdStartAt || 0).getTime();
-          const he = new Date(stItem.holdEndAt || 0).getTime();
-          if (Number.isFinite(hs) && Number.isFinite(he) && he > hs) {
+          const he =
+            !stItem.holdEndAt && detail?.run?.live
+              ? Math.max(lastDataMs || 0, Date.now())
+              : new Date(stItem.holdEndAt || 0).getTime();
+          if (Number.isFinite(hs) && hs > 0 && Number.isFinite(he) && he > hs) {
             targetFromMs = hs;
             targetToMs = he;
           }
@@ -2168,8 +2723,135 @@ export function RunDetailPage() {
     }
 
     const sliceEnd = endIdx + 1;
-    const visPointTimesMs = pts.slice(startIdx, sliceEnd);
-    const visFullLabels = parsedMetrics.labels.slice(startIdx, sliceEnd);
+    const rawVisibleLen = sliceEnd - startIdx;
+    const MAX_WINDOW_POINTS = 1000;
+    const TARGET_BUCKETS = 450; // 2 + 2 * 450 = 902 точки (~800–1000)
+
+    let visPointTimesMs: number[];
+    let visFullLabels: string[];
+    let visPhases: string[];
+    let visStepSpans: CategoryStepSpan[];
+    let mapSeries: (arr: GrafanaChartSeries[]) => GrafanaChartSeries[];
+
+    if (rawVisibleLen <= MAX_WINDOW_POINTS) {
+      visPointTimesMs = pts.slice(startIdx, sliceEnd);
+      visFullLabels = parsedMetrics.labels.slice(startIdx, sliceEnd);
+      visPhases = parsedMetrics.phases.slice(startIdx, sliceEnd);
+      visStepSpans = [];
+      for (const sp of parsedMetrics.stepSpans) {
+        if (sp.toIdx < startIdx || sp.fromIdx > endIdx) continue;
+        visStepSpans.push({
+          stepNo: sp.stepNo,
+          fromIdx: Math.max(0, sp.fromIdx - startIdx),
+          toIdx: Math.min(endIdx - startIdx, sp.toIdx - startIdx),
+          label: sp.label,
+          clippedStart: sp.fromIdx < startIdx,
+        });
+      }
+      mapSeries = (arr: GrafanaChartSeries[]): GrafanaChartSeries[] =>
+        arr.map((s) => ({
+          ...s,
+          data: s.data.slice(startIdx, sliceEnd),
+          stats: calcSeriesStats(s.data, startIdx, sliceEnd),
+        }));
+    } else {
+      // Min-max даунсэмплинг до ~902 точек с сохранением экстремумов min/max внутри каждого бакета
+      const innerLen = rawVisibleLen - 2;
+      const numBuckets = TARGET_BUCKETS;
+      const outLen = 2 + 2 * numBuckets;
+      const bucketRanges = new Array<[number, number]>(numBuckets);
+
+      visPointTimesMs = new Array<number>(outLen);
+      visFullLabels = new Array<string>(outLen);
+      visPhases = new Array<string>(outLen);
+
+      visPointTimesMs[0] = pts[startIdx];
+      visFullLabels[0] = parsedMetrics.labels[startIdx];
+      visPhases[0] = parsedMetrics.phases[startIdx];
+
+      for (let b = 0; b < numBuckets; b++) {
+        const bStart = startIdx + 1 + Math.floor((b * innerLen) / numBuckets);
+        const bEnd = startIdx + 1 + Math.floor(((b + 1) * innerLen) / numBuckets);
+        bucketRanges[b] = [bStart, bEnd];
+        const lastInBucket = Math.max(bStart, bEnd - 1);
+        const slot0 = 1 + 2 * b;
+        const slot1 = slot0 + 1;
+        visPointTimesMs[slot0] = pts[bStart];
+        visFullLabels[slot0] = parsedMetrics.labels[bStart];
+        visPhases[slot0] = parsedMetrics.phases[bStart];
+        visPointTimesMs[slot1] = pts[lastInBucket];
+        visFullLabels[slot1] = parsedMetrics.labels[lastInBucket];
+        visPhases[slot1] = parsedMetrics.phases[lastInBucket];
+      }
+
+      visPointTimesMs[outLen - 1] = pts[endIdx];
+      visFullLabels[outLen - 1] = parsedMetrics.labels[endIdx];
+      visPhases[outLen - 1] = parsedMetrics.phases[endIdx];
+
+      const mapOrigToOut = (origIdx: number, isEnd: boolean): number => {
+        if (origIdx <= startIdx) return 0;
+        if (origIdx >= endIdx) return outLen - 1;
+        const rel = origIdx - (startIdx + 1);
+        const b = Math.max(0, Math.min(numBuckets - 1, Math.floor((rel * numBuckets) / innerLen)));
+        return isEnd ? 1 + 2 * b + 1 : 1 + 2 * b;
+      };
+
+      visStepSpans = [];
+      for (const sp of parsedMetrics.stepSpans) {
+        if (sp.toIdx < startIdx || sp.fromIdx > endIdx) continue;
+        visStepSpans.push({
+          stepNo: sp.stepNo,
+          fromIdx: mapOrigToOut(Math.max(startIdx, sp.fromIdx), false),
+          toIdx: mapOrigToOut(Math.min(endIdx, sp.toIdx), true),
+          label: sp.label,
+          clippedStart: sp.fromIdx < startIdx,
+        });
+      }
+
+      mapSeries = (arr: GrafanaChartSeries[]): GrafanaChartSeries[] =>
+        arr.map((s) => {
+          const src = s.data;
+          const out = new Array<number | null>(outLen);
+          out[0] = src[startIdx] ?? null;
+          for (let b = 0; b < numBuckets; b++) {
+            const [bStart, bEnd] = bucketRanges[b];
+            let minVal = 0;
+            let minIdx = -1;
+            let maxVal = 0;
+            let maxIdx = -1;
+            for (let k = bStart; k < bEnd; k++) {
+              const v = src[k];
+              if (v === null || v === undefined || !Number.isFinite(v)) continue;
+              if (minIdx < 0 || v < minVal) {
+                minVal = v;
+                minIdx = k;
+              }
+              if (maxIdx < 0 || v > maxVal) {
+                maxVal = v;
+                maxIdx = k;
+              }
+            }
+            const slot0 = 1 + 2 * b;
+            if (minIdx < 0) {
+              out[slot0] = null;
+              out[slot0 + 1] = null;
+            } else if (minIdx <= maxIdx) {
+              out[slot0] = minVal;
+              out[slot0 + 1] = maxVal;
+            } else {
+              out[slot0] = maxVal;
+              out[slot0 + 1] = minVal;
+            }
+          }
+          out[outLen - 1] = src[endIdx] ?? null;
+          return {
+            ...s,
+            data: out,
+            stats: calcSeriesStats(src, startIdx, sliceEnd),
+          };
+        });
+    }
+
     const visFromMs = visPointTimesMs[0] || firstDataMs;
     const visToMs = visPointTimesMs[visPointTimesMs.length - 1] || lastDataMs;
 
@@ -2181,83 +2863,87 @@ export function RunDetailPage() {
       ? visPointTimesMs.map((t, i) => (t > 0 ? new Date(t).toTimeString().slice(0, 8) : visFullLabels[i] || ''))
       : visFullLabels;
 
-    const visPhases = parsedMetrics.phases.slice(startIdx, sliceEnd);
-    const visStepSpans: CategoryStepSpan[] = [];
-    for (const sp of parsedMetrics.stepSpans) {
-      if (sp.toIdx < startIdx || sp.fromIdx > endIdx) continue;
-      visStepSpans.push({
-        stepNo: sp.stepNo,
-        fromIdx: Math.max(0, sp.fromIdx - startIdx),
-        toIdx: Math.min(endIdx - startIdx, sp.toIdx - startIdx),
-        label: sp.label,
-        clippedStart: sp.fromIdx < startIdx,
-      });
-    }
-
-    const sliceSeries = (arr: GrafanaChartSeries[]): GrafanaChartSeries[] =>
-      arr.map((s) => ({
-        ...s,
-        data: s.data.slice(startIdx, sliceEnd),
-      }));
-
     return {
       axisLabels,
       fullLabels: visFullLabels,
       pointTimesMs: visPointTimesMs,
       phases: visPhases,
       stepSpans: visStepSpans,
-      rateSeries: sliceSeries(parsedMetrics.rateSeries),
-      pctSeries: sliceSeries(parsedMetrics.pctSeries),
-      iterSeries: sliceSeries(parsedMetrics.iterSeries),
-      errSeries: sliceSeries(parsedMetrics.errSeries),
-      vusSeries: sliceSeries(parsedMetrics.vusSeries),
-      dropSeries: sliceSeries(parsedMetrics.dropSeries),
+      rateSeries: mapSeries(parsedMetrics.rateSeries),
+      pctSeries: mapSeries(parsedMetrics.pctSeries),
+      iterSeries: mapSeries(parsedMetrics.iterSeries),
+      errSeries: mapSeries(parsedMetrics.errSeries),
+      vusSeries: mapSeries(parsedMetrics.vusSeries),
+      dropSeries: mapSeries(parsedMetrics.dropSeries),
       firstDataMs,
       lastDataMs,
       visibleFromMs: visFromMs,
       visibleToMs: visToMs,
-      visiblePointsCount: visPointTimesMs.length,
+      visiblePointsCount: rawVisibleLen,
       totalPointsCount: n,
       isZoomed,
     };
-  }, [parsedMetrics, chartTimeRange, detail?.steps]);
+  }, [isChartsTab, parsedMetrics, chartTimeRange, detail?.steps, detail?.run?.live]);
 
-  const handleSelectChartPreset = (preset: ChartTimePreset) => {
-    if (preset === 'all') {
-      setChartZoomHistory([]);
-    }
-    setChartTimeRange({ kind: 'preset', preset });
-  };
+  const viewMetricsRef = useRef(viewMetrics);
+  viewMetricsRef.current = viewMetrics;
 
-  const handleSelectChartStep = (stepNo: number) => {
-    setChartZoomHistory((prev) => [...prev.slice(-11), chartTimeRange]);
-    setChartTimeRange({ kind: 'step', stepNo });
-  };
+  const applyNextChartTimeRange = useCallback((next: ChartTimeRange) => {
+    const cur = chartTimeRangeRef.current;
+    if (isSameTimeRange(cur, next)) return;
+    setChartZoomHistory((prev) => [...prev.slice(-11), cur]);
+    chartTimeRangeRef.current = next;
+    setChartTimeRange(next);
+  }, []);
 
-  const handleChartBrushZoom = (fromMs: number, toMs: number) => {
-    const lo = Math.min(fromMs, toMs);
-    const hi = Math.max(fromMs, toMs);
-    if (hi <= lo) return;
-    setChartZoomHistory((prev) => [...prev.slice(-11), chartTimeRange]);
-    setChartTimeRange({ kind: 'custom', fromMs: lo, toMs: hi });
-  };
+  const handleSelectChartPreset = useCallback(
+    (preset: ChartTimePreset) => {
+      applyNextChartTimeRange({ kind: 'preset', preset });
+    },
+    [applyNextChartTimeRange]
+  );
 
-  const handleChartZoomBack = () => {
+  const handleResetChartRange = useCallback(() => {
+    applyNextChartTimeRange({ kind: 'preset', preset: 'all' });
+  }, [applyNextChartTimeRange]);
+
+  const handleSelectChartStep = useCallback(
+    (stepNo: number) => {
+      applyNextChartTimeRange({ kind: 'step', stepNo });
+    },
+    [applyNextChartTimeRange]
+  );
+
+  const handleChartBrushZoom = useCallback(
+    (fromMs: number, toMs: number) => {
+      const lo = Math.min(fromMs, toMs);
+      const hi = Math.max(fromMs, toMs);
+      if (hi <= lo) return;
+      applyNextChartTimeRange({ kind: 'custom', fromMs: lo, toMs: hi });
+    },
+    [applyNextChartTimeRange]
+  );
+
+  const handleChartZoomBack = useCallback(() => {
     setChartZoomHistory((prev) => {
       if (prev.length === 0) {
-        setChartTimeRange({ kind: 'preset', preset: 'all' });
+        const allRange: ChartTimeRange = { kind: 'preset', preset: 'all' };
+        chartTimeRangeRef.current = allRange;
+        setChartTimeRange(allRange);
         return prev;
       }
       const nextHist = prev.slice(0, -1);
-      setChartTimeRange(prev[prev.length - 1]);
+      const restored = prev[prev.length - 1];
+      chartTimeRangeRef.current = restored;
+      setChartTimeRange(restored);
       return nextHist;
     });
-  };
+  }, []);
 
-  const handleChartZoomOut2x = () => {
-    const { firstDataMs, lastDataMs, visibleFromMs, visibleToMs } = viewMetrics;
+  const handleChartZoomOut2x = useCallback(() => {
+    const { firstDataMs, lastDataMs, visibleFromMs, visibleToMs } = viewMetricsRef.current;
     if (!firstDataMs || !lastDataMs || lastDataMs <= firstDataMs) {
-      handleSelectChartPreset('all');
+      applyNextChartTimeRange({ kind: 'preset', preset: 'all' });
       return;
     }
     const span = Math.max(10_000, visibleToMs - visibleFromMs);
@@ -2265,29 +2951,33 @@ export function RunDetailPage() {
     const nextFrom = Math.max(firstDataMs, Math.round(mid - span));
     const nextTo = Math.min(lastDataMs, Math.round(mid + span));
     if (nextFrom <= firstDataMs + 2000 && nextTo >= lastDataMs - 2000) {
-      handleSelectChartPreset('all');
+      applyNextChartTimeRange({ kind: 'preset', preset: 'all' });
     } else {
-      setChartTimeRange({ kind: 'custom', fromMs: nextFrom, toMs: nextTo });
+      applyNextChartTimeRange({ kind: 'custom', fromMs: nextFrom, toMs: nextTo });
     }
-  };
+  }, [applyNextChartTimeRange]);
 
-  const handleChartPan = (dir: -1 | 1) => {
-    const { firstDataMs, lastDataMs, visibleFromMs, visibleToMs } = viewMetrics;
-    if (!firstDataMs || !lastDataMs || lastDataMs <= firstDataMs) return;
-    const span = Math.max(10_000, visibleToMs - visibleFromMs);
-    const delta = Math.round(span * 0.5) * dir;
-    let nextFrom = visibleFromMs + delta;
-    let nextTo = visibleToMs + delta;
-    if (nextFrom < firstDataMs) {
-      nextFrom = firstDataMs;
-      nextTo = Math.min(lastDataMs, firstDataMs + span);
-    }
-    if (nextTo > lastDataMs) {
-      nextTo = lastDataMs;
-      nextFrom = Math.max(firstDataMs, lastDataMs - span);
-    }
-    setChartTimeRange({ kind: 'custom', fromMs: nextFrom, toMs: nextTo });
-  };
+  const handleChartPan = useCallback(
+    (dir: -1 | 1) => {
+      const { firstDataMs, lastDataMs, visibleFromMs, visibleToMs } = viewMetricsRef.current;
+      if (!firstDataMs || !lastDataMs || lastDataMs <= firstDataMs) return;
+      const span = Math.max(10_000, visibleToMs - visibleFromMs);
+      const delta = Math.round(span * 0.5) * dir;
+      let nextFrom = visibleFromMs + delta;
+      let nextTo = visibleToMs + delta;
+      if (nextFrom < firstDataMs) {
+        nextFrom = firstDataMs;
+        nextTo = Math.min(lastDataMs, firstDataMs + span);
+      }
+      if (nextTo > lastDataMs) {
+        nextTo = lastDataMs;
+        nextFrom = Math.max(firstDataMs, lastDataMs - span);
+      }
+      if (nextFrom === visibleFromMs && nextTo === visibleToMs) return;
+      applyNextChartTimeRange({ kind: 'custom', fromMs: nextFrom, toMs: nextTo });
+    },
+    [applyNextChartTimeRange]
+  );
 
   useEffect(() => {
     if (!id || !detail?.run?.live || !isExternallyControlled) return;
@@ -2326,11 +3016,8 @@ export function RunDetailPage() {
   const logCounts = useMemo(() => {
     const c = { all: allLogLines.length, ERROR: 0, WARN: 0, INFO: 0, DEBUG: 0 };
     for (const l of allLogLines) {
-      const lv = String(l.level || 'INFO').toUpperCase();
-      if (lv === 'ERROR') c.ERROR++;
-      else if (lv === 'WARN') c.WARN++;
-      else if (lv === 'DEBUG') c.DEBUG++;
-      else c.INFO++;
+      const lv = normalizeLogLevel(l);
+      c[lv]++;
     }
     return c;
   }, [allLogLines]);
@@ -2338,7 +3025,7 @@ export function RunDetailPage() {
   const filteredLogs = useMemo(() => {
     const q = logSearch.trim().toLowerCase();
     return allLogLines.filter((l) => {
-      if (logLevel && String(l.level || 'INFO').toUpperCase() !== logLevel) return false;
+      if (logLevel && normalizeLogLevel(l) !== logLevel) return false;
       if (q && !String(l.line || '').toLowerCase().includes(q)) return false;
       return true;
     });
@@ -2392,8 +3079,9 @@ export function RunDetailPage() {
     if (repWarmup) qs.set('warmup', repWarmup);
     if (repSortBy) qs.set('sort', repSortBy);
     if (repSortDir) qs.set('dir', repSortDir);
-    const savedS = Number(resData?.reportConfig?.startOffsetSec || 0);
-    const savedE = Number(resData?.reportConfig?.endOffsetSec || 0);
+    const savedCfg = resData?.reportConfig ?? detail?.run?.reportConfig ?? detail?.reportConfig;
+    const savedS = Number(savedCfg?.startOffsetSec || 0);
+    const savedE = Number(savedCfg?.endOffsetSec || 0);
     if (repStartOffsetSec !== 0 || repEndOffsetSec !== 0 || savedS !== 0 || savedE !== 0) {
       qs.set('fromOffset', String(repStartOffsetSec));
       qs.set('toOffset', String(repEndOffsetSec));
@@ -2693,284 +3381,15 @@ export function RunDetailPage() {
 
         {/* Живое управление интенсивностью (запуск с liveControl) */}
         {run.live && liveCtl && canEdit && (
-          <Card className="p-4 border-indigo-300 dark:border-indigo-500/45 bg-indigo-50/55 dark:bg-indigo-950/25 space-y-3">
-            <div className="flex flex-wrap items-center justify-between gap-3">
-              <div className="flex flex-wrap items-center gap-2.5">
-                <span className="inline-flex items-center gap-1.5 text-sm font-bold text-indigo-950 dark:text-indigo-100">
-                  <Gauge className="h-4 w-4 text-indigo-600 dark:text-indigo-400" />
-                  Живое управление интенсивностью
-                </span>
-                <Badge variant="info">сейчас {liveCtl.levelPct}%</Badge>
-                <span className="text-xs font-mono text-slate-700 dark:text-slate-300">
-                  план {Number(liveCtl.targetRatePerSec).toFixed(2)} оп/с · {liveCtl.vus} VU
-                  {(lastM?.vus ?? null) != null ? ` (активно ${lastM?.vus})` : ''} · потолок {liveCtl.maxPct}%
-                </span>
-              </div>
-              <div className="flex items-center gap-2">
-                <Button
-                  variant="outline"
-                  size="xs"
-                  loading={controlMut.isPending}
-                  onClick={() => controlMut.mutate({ action: 'pause' })}
-                >
-                  <Pause className="h-3.5 w-3.5 text-amber-600" />
-                  Пауза
-                </Button>
-                <Button
-                  variant="outline"
-                  size="xs"
-                  loading={controlMut.isPending}
-                  onClick={() => controlMut.mutate({ action: 'resume' })}
-                >
-                  <Play className="h-3.5 w-3.5 text-emerald-600 fill-emerald-600" />
-                  Продолжить
-                </Button>
-              </div>
-            </div>
-
-            <div className="flex flex-wrap items-center gap-3">
-              <input
-                type="range"
-                min={0}
-                max={Number(liveCtl.maxPct) || 200}
-                step={1}
-                value={liveLevelInput}
-                onChange={(e) => setLiveLevelInput(Number(e.target.value))}
-                className="flex-1 min-w-[220px] accent-indigo-600 cursor-pointer"
-              />
-              <div className="flex items-center gap-1.5">
-                <Input
-                  type="number"
-                  min={0}
-                  max={Number(liveCtl.maxPct) || 200}
-                  value={liveLevelInput}
-                  onChange={(e) =>
-                    setLiveLevelInput(Math.max(0, Math.min(Number(liveCtl.maxPct) || 200, Number(e.target.value) || 0)))
-                  }
-                  onKeyDown={(e) => {
-                    if (e.key === 'Enter') {
-                      e.preventDefault();
-                      levelMut.mutate(liveLevelInput);
-                    }
-                  }}
-                  className="h-8 w-20 font-mono text-xs bg-white dark:bg-[#0f1523]"
-                />
-                <span className="text-xs text-slate-600 dark:text-slate-300">%</span>
-                <Button
-                  variant="primary"
-                  size="xs"
-                  loading={levelMut.isPending}
-                  disabled={Number(liveLevelInput) === Number(liveCtl.levelPct)}
-                  onClick={() => levelMut.mutate(liveLevelInput)}
-                >
-                  Применить
-                </Button>
-              </div>
-            </div>
-
-            <div className="flex flex-wrap items-center gap-1.5">
-              {[-25, -10, -5, 5, 10, 25].map((d) => (
-                <button
-                  key={`d${d}`}
-                  type="button"
-                  disabled={levelMut.isPending}
-                  onClick={() => {
-                    const next = Math.max(0, Math.min(Number(liveCtl.maxPct) || 200, Number(liveCtl.levelPct) + d));
-                    setLiveLevelInput(next);
-                    levelMut.mutate(next);
-                  }}
-                  className="rounded-md border border-indigo-200 dark:border-indigo-500/40 bg-white dark:bg-[#192236] px-2 py-1 text-xs font-mono font-semibold text-indigo-800 dark:text-indigo-200 hover:bg-indigo-100 dark:hover:bg-indigo-500/25 cursor-pointer disabled:opacity-50"
-                >
-                  {d > 0 ? `+${d}%` : `${d}%`}
-                </button>
-              ))}
-              <span className="mx-1 h-4 w-px bg-indigo-200 dark:bg-indigo-500/30" />
-              {[50, 100, 150, 200].filter((v) => v <= (Number(liveCtl.maxPct) || 200)).map((v) => (
-                <button
-                  key={`a${v}`}
-                  type="button"
-                  disabled={levelMut.isPending}
-                  onClick={() => {
-                    setLiveLevelInput(v);
-                    levelMut.mutate(v);
-                  }}
-                  className={`rounded-md border px-2 py-1 text-xs font-mono font-semibold cursor-pointer disabled:opacity-50 ${
-                    Number(liveCtl.levelPct) === v
-                      ? 'border-indigo-600 bg-indigo-600 text-white'
-                      : 'border-indigo-200 dark:border-indigo-500/40 bg-white dark:bg-[#192236] text-indigo-800 dark:text-indigo-200 hover:bg-indigo-100 dark:hover:bg-indigo-500/25'
-                  }`}
-                >
-                  {v}%
-                </button>
-              ))}
-            </div>
-
-            {/* Пометодная регулировка в одном процессе k6 */}
-            {Array.isArray(liveCtl.ops) && liveCtl.ops.length > 0 && (() => {
-              const opsArr: any[] = liveCtl.ops;
-              const maxRate = Number(liveCtl.maxRatePerSec) || (Number(liveCtl.totalRatePerSec) * (Number(liveCtl.maxPct) || 200)) / 100;
-              const sumDraft = opsArr.reduce((acc, o) => acc + (Number(liveOpInputs[o.name] ?? o.currentRatePerSec ?? o.ratePerSec) || 0), 0);
-              const draftPct = Number(liveCtl.totalRatePerSec) > 0 ? (sumDraft / Number(liveCtl.totalRatePerSec)) * 100 : 0;
-              const draftVus = sumDraft > 0
-                ? Math.max(1, Math.min(Number(liveCtl.maxVus) || 1, Math.round((sumDraft * (Number(liveCtl.pacingMs) || 1000)) / 1000)))
-                : 0;
-              const overCap = sumDraft > maxRate + 1e-6;
-              const hasChanges = opsArr.some((o) => {
-                const cur = Number(o.currentRatePerSec ?? o.ratePerSec) || 0;
-                const val = Number(liveOpInputs[o.name] ?? cur) || 0;
-                return Math.abs(val - cur) > 1e-4;
-              });
-              const applyOps = () => {
-                const changed: Record<string, number> = {};
-                for (const o of opsArr) {
-                  const val = Math.max(0, Number(liveOpInputs[o.name] ?? o.currentRatePerSec ?? o.ratePerSec) || 0);
-                  changed[o.name] = Math.round(val * 1000) / 1000;
-                }
-                levelMut.mutate({ opRates: changed });
-              };
-              const resetDraft = () => {
-                const m: Record<string, number> = {};
-                for (const o of opsArr) {
-                  m[o.name] = Number(o.currentRatePerSec ?? o.ratePerSec) || 0;
-                }
-                setLiveOpInputs(m);
-              };
-              return (
-                <div className="pt-2 border-t border-indigo-200/70 dark:border-indigo-500/25 space-y-2">
-                  <div className="flex flex-wrap items-center justify-between gap-2">
-                    <button
-                      type="button"
-                      onClick={() => setLiveOpsOpen((v) => !v)}
-                      className="inline-flex items-center gap-1.5 text-xs font-semibold text-indigo-900 dark:text-indigo-200 hover:underline cursor-pointer"
-                    >
-                      <span>{liveOpsOpen ? '▾' : '▸'}</span>
-                      <span>По операциям ({opsArr.length}) — можно менять каждый метод отдельно или выключать (0 оп/с)</span>
-                    </button>
-                    <span className={`text-xs font-mono ${overCap ? 'text-rose-600 dark:text-rose-400 font-semibold' : 'text-slate-600 dark:text-slate-300'}`}>
-                      Сумма: {sumDraft.toFixed(2)} / {maxRate.toFixed(2)} оп/с ({draftPct.toFixed(0)}% · ~{draftVus}/{liveCtl.maxVus} VU)
-                    </span>
-                  </div>
-
-                  {liveOpsOpen && (
-                    <div className="space-y-1.5 max-h-72 overflow-y-auto pr-1">
-                      {opsArr.map((o) => {
-                        const base = Number(o.ratePerSec) || 0;
-                        const cur = Number(o.currentRatePerSec ?? base) || 0;
-                        const val = Number(liveOpInputs[o.name] ?? cur) || 0;
-                        const pct = base > 0 ? Math.round((val / base) * 100) : 0;
-                        const enabled = val > 0;
-                        const sliderMax = Math.max(base * ((Number(liveCtl.maxPct) || 200) / 100), Math.min(maxRate, Math.max(val, base * 2)));
-                        const stepVal = sliderMax >= 100 ? 1 : sliderMax >= 10 ? 0.5 : 0.1;
-                        return (
-                          <div
-                            key={o.name}
-                            className={`flex flex-wrap items-center gap-2 rounded-lg border px-2.5 py-1.5 transition-colors ${
-                              enabled
-                                ? 'border-indigo-200/80 dark:border-indigo-500/30 bg-white/80 dark:bg-[#101829]/80'
-                                : 'border-slate-200 dark:border-slate-700/60 bg-slate-100/70 dark:bg-slate-900/40 opacity-75'
-                            }`}
-                          >
-                            <input
-                              type="checkbox"
-                              checked={enabled}
-                              title={enabled ? 'Выключить операцию (0 оп/с)' : 'Включить операцию'}
-                              onChange={(e) => {
-                                if (e.target.checked) {
-                                  const restore = liveOpLastNonZero[o.name] || base || 1;
-                                  setLiveOpInputs((p) => ({ ...p, [o.name]: restore }));
-                                } else {
-                                  if (val > 0) setLiveOpLastNonZero((p) => ({ ...p, [o.name]: val }));
-                                  setLiveOpInputs((p) => ({ ...p, [o.name]: 0 }));
-                                }
-                              }}
-                              className="h-3.5 w-3.5 accent-indigo-600 cursor-pointer"
-                            />
-                            <div className="min-w-[140px] max-w-[220px] flex-shrink-0">
-                              <div className="text-xs font-mono font-semibold text-slate-800 dark:text-slate-100 truncate" title={o.name}>
-                                {o.name}
-                              </div>
-                              <div className="text-[10px] font-mono text-slate-500 dark:text-slate-400">
-                                база {base} оп/с
-                              </div>
-                            </div>
-                            <input
-                              type="range"
-                              min={0}
-                              max={Number(sliderMax.toFixed(2))}
-                              step={stepVal}
-                              value={val}
-                              onChange={(e) => {
-                                const nv = Number(e.target.value) || 0;
-                                if (nv > 0) setLiveOpLastNonZero((p) => ({ ...p, [o.name]: nv }));
-                                setLiveOpInputs((p) => ({ ...p, [o.name]: nv }));
-                              }}
-                              className="flex-1 min-w-[140px] accent-indigo-600 cursor-pointer"
-                            />
-                            <div className="flex items-center gap-1.5">
-                              <Input
-                                type="number"
-                                min={0}
-                                max={Number(maxRate.toFixed(2))}
-                                step={stepVal}
-                                value={val}
-                                onChange={(e) => {
-                                  const nv = Math.max(0, Number(e.target.value) || 0);
-                                  if (nv > 0) setLiveOpLastNonZero((p) => ({ ...p, [o.name]: nv }));
-                                  setLiveOpInputs((p) => ({ ...p, [o.name]: nv }));
-                                }}
-                                onKeyDown={(e) => {
-                                  if (e.key === 'Enter' && !overCap && hasChanges) {
-                                    e.preventDefault();
-                                    applyOps();
-                                  }
-                                }}
-                                className="h-7 w-20 font-mono text-xs bg-white dark:bg-[#0f1523]"
-                              />
-                              <span className="text-[11px] text-slate-500 dark:text-slate-400 w-8">оп/с</span>
-                              <span className="text-[11px] font-mono text-indigo-700 dark:text-indigo-300 w-11 text-right">
-                                {pct}%
-                              </span>
-                            </div>
-                          </div>
-                        );
-                      })}
-                    </div>
-                  )}
-
-                  {liveOpsOpen && (
-                    <div className="flex flex-wrap items-center justify-between gap-2 pt-1">
-                      <span className="text-[11px] text-rose-600 dark:text-rose-400">
-                        {overCap ? `Превышен потолок ${maxRate.toFixed(2)} оп/с — снизьте одну из операций или задайте потолок выше при старте.` : ''}
-                      </span>
-                      <div className="flex items-center gap-2">
-                        {hasChanges && (
-                          <Button variant="ghost" size="xs" disabled={levelMut.isPending} onClick={resetDraft}>
-                            Сбросить
-                          </Button>
-                        )}
-                        <Button
-                          variant="primary"
-                          size="xs"
-                          loading={levelMut.isPending}
-                          disabled={!hasChanges || overCap}
-                          onClick={applyOps}
-                        >
-                          Применить операции
-                        </Button>
-                      </div>
-                    </div>
-                  )}
-                </div>
-              );
-            })()}
-
-            <div className="text-[11px] text-slate-500 dark:text-slate-400 leading-relaxed">
-              Шаг регулировки ≈ {liveCtl.stepPct}% (100% = {Number(liveCtl.vusAt100).toFixed(1)} VU, итерация каждые{' '}
-              {(Number(liveCtl.pacingMs) / 1000).toFixed(1)} с на VU). Каждая смена уровня закрывает текущую ступень и открывает
-              новую: итоги, SLA и автостоп считаются по каждой полке отдельно; первые ~{Math.max(5, Math.min(60, Math.ceil(Number(liveCtl.pacingMs) / 1000)))} с
-              новой ступени — разгон.
-            </div>
-          </Card>
+          <LiveIntensityControlCard
+            runId={id}
+            liveCtl={liveCtl}
+            activeVus={lastM?.vus ?? null}
+            isControlPending={controlMut.isPending}
+            isLevelPending={levelMut.isPending}
+            onControlAction={handleLiveControlAction}
+            onApplyLevel={handleApplyLiveLevel}
+          />
         )}
 
         {/* Интерактивная панель управления VU в реальном времени для externally-controlled */}
@@ -3465,7 +3884,7 @@ export function RunDetailPage() {
                 visibleToMs={viewMetrics.visibleToMs}
                 visiblePointsCount={viewMetrics.visiblePointsCount}
                 totalPointsCount={viewMetrics.totalPointsCount}
-                runSteps={detail?.steps || []}
+                runSteps={detail?.steps || EMPTY_STEPS}
                 onSelectPreset={handleSelectChartPreset}
                 onSelectStep={handleSelectChartStep}
                 onSelectCustomRange={handleChartBrushZoom}
@@ -3488,10 +3907,10 @@ export function RunDetailPage() {
                   series={viewMetrics.rateSeries}
                   selectedOps={selectedOps}
                   onToggleOp={handleToggleOp}
-                  onResetOps={() => setSelectedOps(null)}
+                  onResetOps={handleResetOps}
                   isZoomed={viewMetrics.isZoomed}
                   onSelectTimeRange={handleChartBrushZoom}
-                  onResetTimeRange={() => handleSelectChartPreset('all')}
+                  onResetTimeRange={handleResetChartRange}
                 />
                 <GrafanaMetricCard
                   title="Время запросов (HTTP): перцентиль SLA и порог"
@@ -3506,10 +3925,10 @@ export function RunDetailPage() {
                   series={viewMetrics.pctSeries}
                   selectedOps={selectedOps}
                   onToggleOp={handleToggleOp}
-                  onResetOps={() => setSelectedOps(null)}
+                  onResetOps={handleResetOps}
                   isZoomed={viewMetrics.isZoomed}
                   onSelectTimeRange={handleChartBrushZoom}
-                  onResetTimeRange={() => handleSelectChartPreset('all')}
+                  onResetTimeRange={handleResetChartRange}
                 />
                 <GrafanaMetricCard
                   title="Время метода целиком (итерация k6) — перцентиль SLA"
@@ -3524,10 +3943,10 @@ export function RunDetailPage() {
                   series={viewMetrics.iterSeries}
                   selectedOps={selectedOps}
                   onToggleOp={handleToggleOp}
-                  onResetOps={() => setSelectedOps(null)}
+                  onResetOps={handleResetOps}
                   isZoomed={viewMetrics.isZoomed}
                   onSelectTimeRange={handleChartBrushZoom}
-                  onResetTimeRange={() => handleSelectChartPreset('all')}
+                  onResetTimeRange={handleResetChartRange}
                 />
                 <GrafanaMetricCard
                   title="Ошибки: факт (сплошная) и порог SLA (пунктир)"
@@ -3542,10 +3961,10 @@ export function RunDetailPage() {
                   series={viewMetrics.errSeries}
                   selectedOps={selectedOps}
                   onToggleOp={handleToggleOp}
-                  onResetOps={() => setSelectedOps(null)}
+                  onResetOps={handleResetOps}
                   isZoomed={viewMetrics.isZoomed}
                   onSelectTimeRange={handleChartBrushZoom}
-                  onResetTimeRange={() => handleSelectChartPreset('all')}
+                  onResetTimeRange={handleResetChartRange}
                 />
               </div>
             </div>
@@ -3574,7 +3993,7 @@ export function RunDetailPage() {
                 visibleToMs={viewMetrics.visibleToMs}
                 visiblePointsCount={viewMetrics.visiblePointsCount}
                 totalPointsCount={viewMetrics.totalPointsCount}
-                runSteps={detail?.steps || []}
+                runSteps={detail?.steps || EMPTY_STEPS}
                 onSelectPreset={handleSelectChartPreset}
                 onSelectStep={handleSelectChartStep}
                 onSelectCustomRange={handleChartBrushZoom}
@@ -3599,7 +4018,7 @@ export function RunDetailPage() {
                   selectedOps={null}
                   isZoomed={viewMetrics.isZoomed}
                   onSelectTimeRange={handleChartBrushZoom}
-                  onResetTimeRange={() => handleSelectChartPreset('all')}
+                  onResetTimeRange={handleResetChartRange}
                 />
                 <GrafanaMetricCard
                   title="Пропущенные итерации (Dropped iterations)"
@@ -3614,10 +4033,10 @@ export function RunDetailPage() {
                   series={viewMetrics.dropSeries}
                   selectedOps={selectedOps}
                   onToggleOp={handleToggleOp}
-                  onResetOps={() => setSelectedOps(null)}
+                  onResetOps={handleResetOps}
                   isZoomed={viewMetrics.isZoomed}
                   onSelectTimeRange={handleChartBrushZoom}
-                  onResetTimeRange={() => handleSelectChartPreset('all')}
+                  onResetTimeRange={handleResetChartRange}
                 />
               </div>
             </div>
@@ -3650,7 +4069,7 @@ export function RunDetailPage() {
                     <RefreshCw className="h-3.5 w-3.5" />
                     Повторить
                   </Button>
-                  {run.terminal && (
+                  {isTerminal && (
                     <Button
                       variant="primary"
                       size="xs"
@@ -3741,8 +4160,10 @@ export function RunDetailPage() {
               const effDraftDurationSec = Math.max(15, baseSpanSec + draftEndOffsetSec - draftStartOffsetSec);
 
               const marginSec = Math.max(60, Math.round(baseSpanSec * 0.15));
-              const trackMinSec = Math.min(-marginSec, draftStartOffsetSec - 60);
-              const trackMaxSec = Math.max(baseSpanSec + marginSec, baseSpanSec + draftEndOffsetSec + 60);
+              const computedTrackMinSec = Math.min(-marginSec, draftStartOffsetSec - 60);
+              const computedTrackMaxSec = Math.max(baseSpanSec + marginSec, baseSpanSec + draftEndOffsetSec + 60);
+              const trackMinSec = frozenReportTrackRef.current ? frozenReportTrackRef.current.minSec : computedTrackMinSec;
+              const trackMaxSec = frozenReportTrackRef.current ? frozenReportTrackRef.current.maxSec : computedTrackMaxSec;
               const trackSpanSec = Math.max(30, trackMaxSec - trackMinSec);
               const sliderStepSec = baseSpanSec <= 300 ? 5 : baseSpanSec <= 1800 ? 15 : baseSpanSec <= 7200 ? 30 : 60;
 
@@ -3837,7 +4258,11 @@ export function RunDetailPage() {
                         >
                           <BarChart3 className="h-3.5 w-3.5" />
                           <span>Графики отчёта</span>
-                          <span className="opacity-75 font-mono text-[10px]">{allReportCharts.length}</span>
+                          {(resData.chartsCount != null || allReportCharts.length > 0) && (
+                            <span className="opacity-75 font-mono text-[10px]">
+                              {resData.chartsCount ?? allReportCharts.length}
+                            </span>
+                          )}
                         </button>
                         {resData.terminal && resultGens.length > 0 && (
                           <button
@@ -4124,7 +4549,9 @@ export function RunDetailPage() {
                               if (!parent) return;
                               btn.setPointerCapture(e.pointerId);
                               const fixedMin = trackMinSec;
+                              const fixedMax = trackMaxSec;
                               const fixedSpan = trackSpanSec;
+                              frozenReportTrackRef.current = { minSec: fixedMin, maxSec: fixedMax };
                               let latestS = draftStartOffsetSec;
                               const onMove = (ev: PointerEvent) => {
                                 const rect = parent.getBoundingClientRect();
@@ -4137,6 +4564,7 @@ export function RunDetailPage() {
                                 setStartOffsetText(fmtSignedOffsetInput(latestS));
                               };
                               const onUp = (ev: PointerEvent) => {
+                                frozenReportTrackRef.current = null;
                                 btn.releasePointerCapture(ev.pointerId);
                                 btn.removeEventListener('pointermove', onMove);
                                 btn.removeEventListener('pointerup', onUp);
@@ -4171,7 +4599,9 @@ export function RunDetailPage() {
                               if (!parent) return;
                               btn.setPointerCapture(e.pointerId);
                               const fixedMin = trackMinSec;
+                              const fixedMax = trackMaxSec;
                               const fixedSpan = trackSpanSec;
+                              frozenReportTrackRef.current = { minSec: fixedMin, maxSec: fixedMax };
                               let latestE = draftEndOffsetSec;
                               const onMove = (ev: PointerEvent) => {
                                 const rect = parent.getBoundingClientRect();
@@ -4185,6 +4615,7 @@ export function RunDetailPage() {
                                 setEndOffsetText(fmtSignedOffsetInput(latestE));
                               };
                               const onUp = (ev: PointerEvent) => {
+                                frozenReportTrackRef.current = null;
                                 btn.releasePointerCapture(ev.pointerId);
                                 btn.removeEventListener('pointermove', onMove);
                                 btn.removeEventListener('pointerup', onUp);
@@ -4591,7 +5022,7 @@ export function RunDetailPage() {
                                   {repSections.summary === false && (
                                     <Badge variant="default">скрыто из экспорта</Badge>
                                   )}
-                                  {isReportDirty && (
+                                  {canEdit && isReportDirty && (
                                     <Badge variant="warning">● не сохранено</Badge>
                                   )}
                                 </div>
@@ -5104,7 +5535,7 @@ export function RunDetailPage() {
                                   </button>
                                 ))}
 
-                              {resData.terminal && repExcludedCharts.length > 0 && (
+                              {canEdit && resData.terminal && repExcludedCharts.length > 0 && (
                                 <Button
                                   variant="ghost"
                                   size="xs"
@@ -5186,17 +5617,21 @@ export function RunDetailPage() {
                           </Card>
 
                           {allReportCharts.length === 0 ? (
-                            <Card className="p-8 text-center text-xs text-slate-500 space-y-2.5">
-                              <div>Графики отчёта для этого запуска не построены.</div>
-                              {run.scriptId != null && canEdit && (
-                                <div>
-                                  <Button variant="outline" size="xs" onClick={() => setDashboardImportOpen(true)}>
-                                    <Upload className="h-3.5 w-3.5" />
-                                    Импортировать дашборд в графики отчёта
-                                  </Button>
-                                </div>
-                              )}
-                            </Card>
+                            fetchingResults ? (
+                              <Spinner label="Построение графиков отчёта…" />
+                            ) : (
+                              <Card className="p-8 text-center text-xs text-slate-500 space-y-2.5">
+                                <div>Графики отчёта для этого запуска не построены.</div>
+                                {run.scriptId != null && canEdit && (
+                                  <div>
+                                    <Button variant="outline" size="xs" onClick={() => setDashboardImportOpen(true)}>
+                                      <Upload className="h-3.5 w-3.5" />
+                                      Импортировать дашборд в графики отчёта
+                                    </Button>
+                                  </div>
+                                )}
+                              </Card>
+                            )
                           ) : (
                             <div className="grid grid-cols-1 xl:grid-cols-2 gap-4">
                               {filteredReportCharts.map((ch: any, idx: number) => {
@@ -5225,7 +5660,7 @@ export function RunDetailPage() {
                                         </span>
                                       </div>
                                       <div className="flex items-center gap-1 shrink-0">
-                                        {resData.terminal && (
+                                        {canEdit && resData.terminal && (
                                           <button
                                             type="button"
                                             onClick={() => handleToggleChartIncluded(ch.title)}
@@ -5445,7 +5880,7 @@ export function RunDetailPage() {
               >
                 <Eraser className="h-3.5 w-3.5" />
               </Button>
-              <a href={`/runs/${run.id}/log.txt`}>
+              <a href={`/runs/${run.id}/log.txt`} download>
                 <Button variant="outline" size="xs">
                   <Download className="h-3.5 w-3.5" />
                   Скачать
@@ -5464,16 +5899,18 @@ export function RunDetailPage() {
               <span className="text-slate-500">Логи пусты</span>
             ) : (
               filteredLogs.map((l: any, idx: number) => {
-                const lv = String(l.level || '').toUpperCase();
+                const lv = normalizeLogLevel(l);
                 return (
                   <div
                     key={idx}
                     className={
-                      lv === 'ERROR' || String(l.line || '').includes('ERRO')
+                      lv === 'ERROR'
                         ? 'text-rose-400'
                         : lv === 'WARN'
                           ? 'text-amber-300'
-                          : 'text-slate-200'
+                          : lv === 'DEBUG'
+                            ? 'text-slate-400'
+                            : 'text-slate-200'
                     }
                   >
                     {l.line}

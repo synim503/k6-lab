@@ -26,6 +26,7 @@ if [ -z "${DIR:-}" ]; then
 fi
 
 case "$DIR" in
+  "~") DIR="${HOME:?не задан HOME}" ;;
   "~/"*) DIR="${HOME:?не задан HOME}/${DIR#\~/}" ;;
 esac
 DIR="${DIR%/}"
@@ -36,20 +37,44 @@ fi
 
 NEW="$DIR.new"
 PREV="$DIR.prev"
+MY_UID="$(id -u)"
+MY_USER="$(id -un)"
+
+systemd_escape_wd() {
+  printf '%s' "$1" | sed 's/%/%%/g'
+}
+
+unit_matches_dir() {
+  local ufile="$1"
+  local udir="$2"
+  [ -f "$ufile" ] || return 1
+  local esc_udir
+  esc_udir="$(systemd_escape_wd "$udir")"
+  awk -v d1="WorkingDirectory=$udir" \
+      -v d2="WorkingDirectory=$esc_udir" \
+      -v d3="WorkingDirectory=\"$udir\"" \
+      -v d4="WorkingDirectory=\"$esc_udir\"" '
+    {
+      sub(/\r$/, "")
+      if ($0 == d1 || $0 == d2 || $0 == d3 || $0 == d4) { found = 1; exit }
+    }
+    END { exit(found ? 0 : 1) }
+  ' "$ufile" 2>/dev/null
+}
 
 has_system_unit() {
   [ -d /run/systemd/system ] &&
     command -v systemctl >/dev/null 2>&1 &&
-    [ -f "/etc/systemd/system/$SERVICE.service" ] &&
-    grep -Fq "WorkingDirectory=$DIR" "/etc/systemd/system/$SERVICE.service" 2>/dev/null
+    unit_matches_dir "/etc/systemd/system/$SERVICE.service" "$DIR"
 }
 
 has_user_unit() {
-  [ "$(id -u)" -ne 0 ] &&
+  [ "$MY_UID" -ne 0 ] &&
     command -v systemctl >/dev/null 2>&1 &&
-    [ -f "${HOME:-/nonexistent}/.config/systemd/user/$SERVICE.service" ] &&
-    grep -Fq "WorkingDirectory=$DIR" "${HOME:-/nonexistent}/.config/systemd/user/$SERVICE.service" 2>/dev/null &&
-    XDG_RUNTIME_DIR="${XDG_RUNTIME_DIR:-/run/user/$(id -u)}" systemctl --user show-environment >/dev/null 2>&1
+    unit_matches_dir "${HOME:-/nonexistent}/.config/systemd/user/$SERVICE.service" "$DIR" &&
+    XDG_RUNTIME_DIR="${XDG_RUNTIME_DIR:-/run/user/$MY_UID}" \
+    DBUS_SESSION_BUS_ADDRESS="${DBUS_SESSION_BUS_ADDRESS:-unix:path=/run/user/$MY_UID/bus}" \
+    systemctl --user show-environment >/dev/null 2>&1
 }
 
 can_replace_without_sudo() {
@@ -70,11 +95,11 @@ can_replace_without_sudo() {
 }
 
 SUDO=""
-if [ "$(id -u)" -ne 0 ]; then
+if [ "$MY_UID" -ne 0 ]; then
   if has_system_unit || ! can_replace_without_sudo; then
-    if command -v sudo >/dev/null 2>&1 && sudo -n true 2>/dev/null; then
+    if command -v sudo >/dev/null 2>&1 && LC_ALL=C sudo -n true 2>/dev/null; then
       SUDO="sudo"
-    elif has_system_unit; then
+    elif has_system_unit && command -v sudo >/dev/null 2>&1; then
       SUDO="sudo"
     elif command -v sudo >/dev/null 2>&1; then
       echo "⚠ Каталог $DIR недоступен для записи без прав администратора — запрашиваю sudo (для работы без sudo укажите --dir ~/k6-lab)"
@@ -86,38 +111,58 @@ if [ "$(id -u)" -ne 0 ]; then
   fi
 fi
 
-OWNER="$( [ -d "$DIR" ] && stat -c %U "$DIR" 2>/dev/null || id -un )"
+OWNER="$MY_USER"
+if [ -d "$DIR" ]; then
+  _existing_owner="$(stat -c %U "$DIR" 2>/dev/null || true)"
+  [ -n "$_existing_owner" ] && OWNER="$_existing_owner"
+fi
 
 stop_app() {
   if has_system_unit; then
     $SUDO systemctl stop "$SERVICE" || true
   fi
-  if [ -z "$SUDO" ] && [ -x "$NEW/ctl.sh" ]; then
-    "$NEW/ctl.sh" stop-all || true
-  elif [ -z "$SUDO" ] && [ -x "$DIR/ctl.sh" ]; then
-    "$DIR/ctl.sh" stop-all || "$DIR/ctl.sh" stop || true
+  if [ -x "$NEW/ctl.sh" ]; then
+    $SUDO env K6LAB_NO_SUDO=1 K6LAB_TARGET_DIR="$DIR" K6LAB_ORIG_USER="$MY_USER" K6LAB_ORIG_UID="$MY_UID" K6LAB_ORIG_HOME="${HOME:-}" "$NEW/ctl.sh" stop-all || true
+  elif [ -x "$DIR/ctl.sh" ]; then
+    $SUDO env K6LAB_NO_SUDO=1 K6LAB_ORIG_USER="$MY_USER" K6LAB_ORIG_UID="$MY_UID" K6LAB_ORIG_HOME="${HOME:-}" "$DIR/ctl.sh" stop-all || true
   elif has_user_unit; then
-    XDG_RUNTIME_DIR="${XDG_RUNTIME_DIR:-/run/user/$(id -u)}" systemctl --user stop "$SERVICE" || true
+    XDG_RUNTIME_DIR="${XDG_RUNTIME_DIR:-/run/user/$MY_UID}" \
+    DBUS_SESSION_BUS_ADDRESS="${DBUS_SESSION_BUS_ADDRESS:-unix:path=/run/user/$MY_UID/bus}" \
+    systemctl --user stop "$SERVICE" || true
+  else
+    local esc_dir
+    esc_dir="$(printf '%s' "$DIR" | sed 's/[.[\\*^$()+?{|]/\\&/g')"
+    $SUDO pkill -f "${esc_dir}(\\.prev)?/(ctl\\.sh|k6-lab-admin\\.jar)" 2>/dev/null || true
+    sleep 2
+    $SUDO pkill -9 -f "${esc_dir}(\\.prev)?/(ctl\\.sh|k6-lab-admin\\.jar)" 2>/dev/null || true
   fi
-  $SUDO pkill -f "[c]tl.sh (daemon|watchdog)-loop" 2>/dev/null || true
-  $SUDO pkill -f "[k]6-lab-admin.jar" 2>/dev/null || true
-  for _ in $(seq 1 15); do
-    pgrep -f "[k]6-lab-admin.jar" >/dev/null 2>&1 || break
-    sleep 1
-  done
-  $SUDO pkill -9 -f "[c]tl.sh (daemon|watchdog)-loop" 2>/dev/null || true
-  $SUDO pkill -9 -f "[k]6-lab-admin.jar" 2>/dev/null || true
 }
 
 start_app() {
   if has_system_unit; then
     $SUDO systemctl start "$SERVICE"
-  elif [ -z "$SUDO" ] && [ -x "$DIR/install-service.sh" ]; then
-    "$DIR/install-service.sh" --user
-  elif [ -z "$SUDO" ] && [ -x "$DIR/ctl.sh" ]; then
-    "$DIR/ctl.sh" start
-  elif [ -n "$SUDO" ] && [ "$OWNER" != "$(id -un)" ]; then
-    $SUDO -u "$OWNER" sh -c "cd $(printf "'%s'" "$DIR") && setsid nohup ./start.sh > k6-lab.log 2>&1 < /dev/null &"
+  elif [ -n "$SUDO" ] || [ "$MY_UID" -eq 0 ]; then
+    if [ "$SERVICE" = "k6-lab" ] && [ -d /run/systemd/system ] && command -v systemctl >/dev/null 2>&1 && [ -x "$DIR/install-service.sh" ]; then
+      $SUDO env K6LAB_NO_SUDO=1 K6LAB_ORIG_USER="$MY_USER" K6LAB_ORIG_UID="$MY_UID" K6LAB_ORIG_HOME="${HOME:-}" "$DIR/install-service.sh" "$OWNER"
+    elif [ -x "$DIR/ctl.sh" ]; then
+      if [ -n "$SUDO" ] && [ -n "$OWNER" ] && [ "$OWNER" != "root" ]; then
+        $SUDO -u "$OWNER" env K6LAB_NO_SUDO=1 "$DIR/ctl.sh" start
+      else
+        $SUDO env K6LAB_NO_SUDO=1 "$DIR/ctl.sh" start
+      fi
+    elif [ -n "$OWNER" ] && [ "$OWNER" != "root" ]; then
+      $SUDO -u "$OWNER" sh -c "cd $(printf "'%s'" "$DIR") && setsid nohup ./start.sh > k6-lab.log 2>&1 < /dev/null &"
+    else
+      $SUDO sh -c "cd $(printf "'%s'" "$DIR") && setsid nohup ./start.sh > k6-lab.log 2>&1 < /dev/null &"
+    fi
+  elif has_user_unit; then
+    XDG_RUNTIME_DIR="${XDG_RUNTIME_DIR:-/run/user/$MY_UID}" \
+    DBUS_SESSION_BUS_ADDRESS="${DBUS_SESSION_BUS_ADDRESS:-unix:path=/run/user/$MY_UID/bus}" \
+    systemctl --user start "$SERVICE"
+  elif [ -x "$DIR/install-service.sh" ]; then
+    K6LAB_NO_SUDO=1 "$DIR/install-service.sh" --user
+  elif [ -x "$DIR/ctl.sh" ]; then
+    K6LAB_NO_SUDO=1 "$DIR/ctl.sh" start
   else
     (cd "$DIR" && setsid nohup ./start.sh > "$DIR/k6-lab.log" 2>&1 < /dev/null &)
   fi
@@ -126,7 +171,7 @@ start_app() {
 healthy() {
   if ! command -v curl >/dev/null 2>&1; then
     echo "⚠ curl не найден на хосте — проверяю статус процесса" >&2
-    [ -x "$DIR/ctl.sh" ] && "$DIR/ctl.sh" status >/dev/null 2>&1 && return 0
+    [ -x "$DIR/ctl.sh" ] && $SUDO env K6LAB_NO_SUDO=1 "$DIR/ctl.sh" status >/dev/null 2>&1 && return 0
     return 1
   fi
   local eff_port="$PORT"
@@ -168,9 +213,13 @@ if [ -d "$DIR" ]; then
   [ -d "$DIR/config" ] && $SUDO cp -a "$DIR/config" "$NEW/config"
   [ -d "$DIR/data" ] && $SUDO cp -a "$DIR/data" "$NEW/data"
   [ -d "$DIR/logs" ] && $SUDO cp -a "$DIR/logs" "$NEW/logs"
-  if [ -n "$SUDO" ] || [ "$(id -u)" -eq 0 ]; then
+  if [ -n "$SUDO" ] || [ "$MY_UID" -eq 0 ]; then
     $SUDO chown -R --reference="$DIR" "$NEW"
   fi
+elif [ -n "$SUDO" ] && [ -n "$OWNER" ] && [ "$OWNER" != "root" ]; then
+  # Первичная установка через sudo: передаём права на каталог целевому пользователю сервиса
+  $SUDO mkdir -p "$NEW/config" "$NEW/data" "$NEW/logs" "$NEW/run"
+  $SUDO chown -R "$OWNER" "$NEW"
 fi
 
 echo "== Замена и запуск"

@@ -51,10 +51,29 @@ class AnalysisTest {
         assertThat(analyze(1, m(100, 94.9, 100, 0, 0)).reasons()).anyMatch(r -> r.contains("интенсивность"));
         assertThat(analyze(1, m(100, 100, 100, 0, 1)).reasons()).anyMatch(r -> r.contains("dropped"));
         assertThat(analyze(1, m(100, 100, 100, 0, 1)).status()).isEqualTo(Status.FAILED);
-        // На длительных soak-тестах допустим процентный порог maxDroppedPct (например, 0.5%)
+        // На длительных soak-тестах допустим процентный порог maxDroppedPct (например, 0.5%) с учётом реального winSec
         var soakCriteria = new SuccessCriteria(95.0, 0.0, 85.0, 0.5);
         assertThat(StepAnalysis.analyze(1, true, false, List.of(m(100, 100, 100, 0, 5)), SLA, soakCriteria).status())
                 .isEqualTo(Status.SUCCESS);
+        // 24-часовой soak-тест (winSec = 86400): 100 оп/с × 86400 с = 8 640 000 план; 1000 дропов = 0.0116% <= 0.5%
+        assertThat(StepAnalysis.analyze(1, true, false, List.of(m(100, 100, 100, 0, 1000)), SLA, soakCriteria, List.of(), 86_400L).status())
+                .isEqualTo(Status.SUCCESS);
+        // При winSec = 60 те же 1000 дропов = 16.67% > 0.5% -> FAILED
+        assertThat(StepAnalysis.analyze(1, true, false, List.of(m(100, 100, 100, 0, 1000)), SLA, soakCriteria, List.of(), 60L).status())
+                .isEqualTo(Status.FAILED);
+    }
+
+    @Test
+    void intentionallyDisabledZeroTargetOperationDoesNotFailLiveStep() {
+        var multiSla = Map.of(
+                "activeOp", new OpSla("activeOp", 95, 800, 1.0),
+                "disabledOp", new OpSla("disabledOp", 95, 800, 1.0));
+        var active = new OpMetrics("activeOp", 50.0, 49.5, 100.0, 200.0, 250.0, 350.0, 0.0, 0.0);
+        var disabled = new OpMetrics("disabledOp", 0.0, null, null, null, null, null, null, 0.0, true);
+        var verdict = StepAnalysis.analyze(2, true, false, List.of(active, disabled), multiSla, C, List.of(), 120L);
+        assertThat(verdict.status()).isEqualTo(Status.SUCCESS);
+        assertThat(verdict.reasons()).isEmpty();
+        assertThat(verdict.operations()).allMatch(StepAnalysis.OpVerdict::ok);
     }
 
     @Test
@@ -146,6 +165,14 @@ class AnalysisTest {
         assertThat(ev.evaluate(bad)).isPresent();
         ev.reset();
         assertThat(ev.evaluate(bad)).isEmpty();
+
+        // Два подряд пустых ответа Prometheus (samples = List.of() и customSamples = List.of()) сбрасывают залипшие серии
+        var evEmpty = new StopCriteriaEvaluator(new StopCriteriaEvaluator.Config(true, 1.5, true, true, 90, true, 1.0, 2, 60));
+        var customBad = List.of(new StopCriteriaEvaluator.CustomSample("1:CPU", true, "CPU: 95% > 80%"));
+        assertThat(evEmpty.evaluate(bad, customBad)).isEmpty(); // 1/2
+        assertThat(evEmpty.evaluate(List.of(), List.of())).isEmpty(); // 1-й пропуск прощается
+        assertThat(evEmpty.evaluate(List.of(), List.of())).isEmpty(); // 2-й пропуск очищает обе серии
+        assertThat(evEmpty.evaluate(bad, customBad)).isEmpty(); // счётчик начался заново с 1/2
     }
 
     // ---------------------------------------------------------------- state machine

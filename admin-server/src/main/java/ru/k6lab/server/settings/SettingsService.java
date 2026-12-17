@@ -60,6 +60,8 @@ public class SettingsService {
     private final SecretCipher cipher;
     private final AuditService audit;
     private final AppProperties props;
+    private final java.util.concurrent.ConcurrentHashMap<String, Optional<String>> cache = new java.util.concurrent.ConcurrentHashMap<>();
+    private volatile Prometheus prometheusCache;
 
     public SettingsService(JdbcTemplate jdbc, SecretCipher cipher, AuditService audit, AppProperties props) {
         this.jdbc = jdbc;
@@ -69,8 +71,13 @@ public class SettingsService {
     }
 
     public Optional<String> get(String key) {
-        List<String> r = jdbc.queryForList("select value #>> '{}' from setting where key = ?", String.class, key);
-        return r.isEmpty() || r.get(0) == null ? Optional.empty() : Optional.of(r.get(0));
+        if (key == null) {
+            return Optional.empty();
+        }
+        return cache.computeIfAbsent(key, k -> {
+            List<String> r = jdbc.queryForList("select value #>> '{}' from setting where key = ?", String.class, k);
+            return r.isEmpty() || r.get(0) == null ? Optional.empty() : Optional.of(r.get(0));
+        });
     }
 
     public String get(String key, String def) {
@@ -88,13 +95,30 @@ public class SettingsService {
     public void set(String key, String value) {
         jdbc.update("insert into setting (key, value, updated_at) values (?, to_jsonb(?::text), now()) "
                 + "on conflict (key) do update set value = excluded.value, updated_at = now()", key, value);
+        if (key != null) {
+            cache.remove(key);
+        }
+        prometheusCache = null;
     }
 
     public void delete(String key) {
         jdbc.update("delete from setting where key = ?", key);
+        if (key != null) {
+            cache.remove(key);
+        }
+        prometheusCache = null;
+    }
+
+    public void invalidateCache() {
+        cache.clear();
+        prometheusCache = null;
     }
 
     public Prometheus prometheus() {
+        Prometheus cached = prometheusCache;
+        if (cached != null) {
+            return cached;
+        }
         AuthType t;
         try {
             t = AuthType.valueOf(get(PROM_AUTH_TYPE, "NONE"));
@@ -102,8 +126,11 @@ public class SettingsService {
             t = AuthType.NONE;
         }
         String secret = get(PROM_AUTH_SECRET).map(s -> cipher.decrypt(Base64.getDecoder().decode(s))).orElse(null);
-        return new Prometheus(get(PROM_RW_URL, props.getPrometheusRwUrl()), get(PROM_QUERY_URL, props.getPrometheusQueryUrl()), t,
+        Prometheus resolved = new Prometheus(get(PROM_RW_URL, props.getPrometheusRwUrl()),
+                get(PROM_QUERY_URL, props.getPrometheusQueryUrl()), t,
                 get(PROM_AUTH_USER).orElse(null), secret);
+        prometheusCache = resolved;
+        return resolved;
     }
 
     /** Сохраняет настройки Prometheus; пустой секрет = не менять. */

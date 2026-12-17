@@ -1079,8 +1079,13 @@ public class GrafanaDashboardImport {
                     spec.path("defaultValue").isTextual() ? spec.path("defaultValue").asText("") : "");
             if (val.isEmpty() && spec.path("defaultValue").isArray()) {
                 List<String> parts = new ArrayList<>();
-                spec.path("defaultValue").forEach(x -> parts.add(x.asText("")));
-                val = parts.isEmpty() || parts.contains("$__all") ? ".*" : String.join("|", parts);
+                spec.path("defaultValue").forEach(x -> {
+                    String t = x.asText("");
+                    if (!t.isEmpty()) {
+                        parts.add(t);
+                    }
+                });
+                val = parts.isEmpty() || parts.contains("$__all") ? ".*" : joinMultiSelectLiterals(parts);
             }
             if (val.isEmpty() || "$__all".equals(val) || "All".equalsIgnoreCase(val)) {
                 val = kind.contains("text") && !val.isEmpty() ? val : ".*";
@@ -1099,7 +1104,7 @@ public class GrafanaDashboardImport {
                     parts.add(t);
                 }
             });
-            return parts.isEmpty() || parts.contains("$__all") || parts.contains("All") ? ".*" : String.join("|", parts);
+            return parts.isEmpty() || parts.contains("$__all") || parts.contains("All") ? ".*" : joinMultiSelectLiterals(parts);
         }
         String val = curVal == null || curVal.isNull() ? "" : curVal.asText("").strip();
         if (val.isEmpty() && options != null && options.isArray()) {
@@ -1113,7 +1118,7 @@ public class GrafanaDashboardImport {
                 }
             }
             if (!selected.isEmpty()) {
-                val = selected.contains("$__all") ? ".*" : String.join("|", selected);
+                val = selected.contains("$__all") || selected.contains("All") ? ".*" : joinMultiSelectLiterals(selected);
             }
         }
         if (val.isEmpty() && "constant".equals(vt)) {
@@ -1125,6 +1130,39 @@ public class GrafanaDashboardImport {
             return ".*";
         }
         return val;
+    }
+
+    /**
+     * Склеивает значения multi-select переменной через {@code |}, экранируя regex-метасимволы литеральных элементов.
+     * Для единственного выбранного элемента возвращает литерал без изменений, чтобы не ломать точное сравнение {@code =}.
+     */
+    static String joinMultiSelectLiterals(List<String> parts) {
+        if (parts == null || parts.isEmpty()) {
+            return ".*";
+        }
+        if (parts.size() == 1) {
+            return parts.get(0);
+        }
+        List<String> escaped = new ArrayList<>(parts.size());
+        for (String p : parts) {
+            escaped.add(escapeRegexLiteral(p));
+        }
+        return String.join("|", escaped);
+    }
+
+    static String escapeRegexLiteral(String s) {
+        if (s == null || s.isEmpty()) {
+            return "";
+        }
+        StringBuilder sb = new StringBuilder(s.length() + 8);
+        for (int i = 0; i < s.length(); i++) {
+            char c = s.charAt(i);
+            if ("\\.*+?[]()^${}|".indexOf(c) >= 0) {
+                sb.append('\\');
+            }
+            sb.append(c);
+        }
+        return sb.toString();
     }
 
     private static String sanitizeVarName(String rawName, Map<String, String> aliases) {
@@ -1193,7 +1231,15 @@ public class GrafanaDashboardImport {
         StringBuilder sb = new StringBuilder();
         while (m.find()) {
             String rawName = m.group(1) != null ? m.group(1) : m.group(2) != null ? m.group(2) : m.group(3);
-            String mapped = aliases != null && aliases.containsKey(rawName) ? aliases.get(rawName) : rawName;
+            String mapped;
+            if (aliases != null && aliases.containsKey(rawName)) {
+                mapped = aliases.get(rawName);
+            } else if (rawName.indexOf('-') >= 0 && !rawName.startsWith("__")) {
+                String sanitized = sanitizeVarName(rawName, null);
+                mapped = sanitized.isEmpty() ? rawName : sanitized;
+            } else {
+                mapped = rawName;
+            }
             String token = m.group();
             String rep;
             if (token.startsWith("[[")) {
@@ -1210,8 +1256,8 @@ public class GrafanaDashboardImport {
     }
 
     /**
-     * Подстановка переменных и встроенных интервалов Grafana.
-     * Если значение переменной является regex-шаблоном ({@code .*}, {@code .+} или {@code a|b}),
+     * Подстановка переменных и встроенных интервалов Grafana (до 2 проходов для вложенных переменных).
+     * Если значение переменной содержит regex-метасимволы ({@code .*+?[]()^$|}),
      * автоматически повышает точное сравнение метки {@code label="$var"} до {@code label=~"$var"} (и {@code !=} до {@code !~}).
      */
     static String substitute(String s, Map<String, String> vars) {
@@ -1219,22 +1265,65 @@ public class GrafanaDashboardImport {
             return "";
         }
         Map<String, String> safeVars = vars == null ? Map.of() : vars;
-        String upgraded = safeVars.isEmpty() ? s : upgradeRegexMatchers(s, safeVars);
+        Map<String, String> resolvedVars = resolveOneHopVars(safeVars);
+        String pass1 = substituteOnce(s, safeVars, resolvedVars);
+        if (!safeVars.isEmpty() && !pass1.equals(s) && (pass1.indexOf('$') >= 0 || pass1.contains("[["))) {
+            return substituteOnce(pass1, safeVars, resolvedVars);
+        }
+        return pass1;
+    }
+
+    private static Map<String, String> resolveOneHopVars(Map<String, String> vars) {
+        if (vars.isEmpty()) {
+            return Map.of();
+        }
+        Map<String, String> out = new LinkedHashMap<>(vars.size());
+        for (Map.Entry<String, String> e : vars.entrySet()) {
+            String v = e.getValue();
+            if (v != null && !"$__all".equals(v) && (v.indexOf('$') >= 0 || v.contains("[["))) {
+                Matcher m = VAR.matcher(v);
+                StringBuilder sb = new StringBuilder();
+                while (m.find()) {
+                    String ref = m.group(1) != null ? m.group(1) : m.group(2) != null ? m.group(2) : m.group(3);
+                    if (ref != null && !ref.equals(e.getKey()) && vars.containsKey(ref)) {
+                        String rv = vars.get(ref);
+                        m.appendReplacement(sb, Matcher.quoteReplacement(rv == null ? "" : ("$__all".equals(rv) ? ".*" : rv)));
+                    } else if ("__all".equals(ref)) {
+                        m.appendReplacement(sb, Matcher.quoteReplacement(".*"));
+                    } else {
+                        m.appendReplacement(sb, Matcher.quoteReplacement(m.group()));
+                    }
+                }
+                m.appendTail(sb);
+                out.put(e.getKey(), sb.toString());
+            } else {
+                out.put(e.getKey(), v);
+            }
+        }
+        return out;
+    }
+
+    private static String substituteOnce(String s, Map<String, String> rawVars, Map<String, String> resolvedVars) {
+        String upgraded = resolvedVars.isEmpty() ? s : upgradeRegexMatchers(s, resolvedVars);
         Matcher m = VAR.matcher(upgraded);
         StringBuilder sb = new StringBuilder();
         while (m.find()) {
             String name = m.group(1) != null ? m.group(1) : m.group(2) != null ? m.group(2) : m.group(3);
             String rep;
-            if (name.equals("__interval") || name.equals("__rate_interval") || name.equals("__range")) {
+            if (name.equals("__interval") || name.equals("__rate_interval")) {
                 rep = "{range}";
-            } else if (name.equals("__range_s")) {
-                rep = "{range_s}";
-            } else if (name.equals("__interval_ms") || name.equals("__range_ms")) {
+            } else if (name.equals("__interval_ms")) {
                 rep = "{range_ms}";
+            } else if (name.equals("__range")) {
+                rep = "{step_range}";
+            } else if (name.equals("__range_s")) {
+                rep = "{step_range_s}";
+            } else if (name.equals("__range_ms")) {
+                rep = "{step_range_ms}";
             } else if (name.equals("__all")) {
                 rep = ".*";
-            } else if (safeVars.containsKey(name)) {
-                String v = safeVars.get(name);
+            } else if (rawVars.containsKey(name)) {
+                String v = rawVars.get(name);
                 rep = v == null ? "" : ("$__all".equals(v) ? ".*" : v);
             } else {
                 rep = m.group(); // неизвестная переменная остаётся как есть
@@ -1243,6 +1332,18 @@ public class GrafanaDashboardImport {
         }
         m.appendTail(sb);
         return sb.toString();
+    }
+
+    private static boolean containsRegexMeta(String val) {
+        if (val == null || val.isEmpty()) {
+            return false;
+        }
+        for (int i = 0; i < val.length(); i++) {
+            if (".*+?[]()^$|".indexOf(val.charAt(i)) >= 0) {
+                return true;
+            }
+        }
+        return false;
     }
 
     private static String upgradeRegexMatchers(String promql, Map<String, String> vars) {
@@ -1258,8 +1359,9 @@ public class GrafanaDashboardImport {
             if (name != null && vars.containsKey(name)) {
                 String rawVal = vars.get(name);
                 String val = "$__all".equals(rawVal) ? ".*" : (rawVal == null ? "" : rawVal);
-                if (".*".equals(val) || ".+".equals(val) || val.contains("|")) {
-                    m.appendReplacement(sb, Matcher.quoteReplacement(lhs + bang + "=~" + sp + quote + varExpr + quote));
+                if (containsRegexMeta(val)) {
+                    String op = "!".equals(bang) ? "!~" : "=~";
+                    m.appendReplacement(sb, Matcher.quoteReplacement(lhs + op + sp + quote + varExpr + quote));
                     continue;
                 }
             }

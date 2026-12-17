@@ -52,12 +52,50 @@ public class LoadService {
     }
 
     /**
-     * Операции нагрузки, функции которых есть в последней версии скрипта. После загрузки версии без старой функции
-     * её операция не показывается и не запускается (строка в базе остаётся до сохранения формы: при откате она вернётся).
+     * Включённые операции нагрузки, функции которых есть в последней версии скрипта. После загрузки версии без старой функции
+     * её операция не показывается и не запускается (строка в базе остаётся: при откате она вернётся).
      */
     @Transactional(readOnly = true)
     public List<LoadOperation> activeOperations(Long scriptId) {
+        return activeOf(scriptId, operations(scriptId)).stream().filter(LoadOperation::isEnabled).toList();
+    }
+
+    /** Все операции активной версии скрипта из load_operation, включая временно выключенные (enabled=false). */
+    @Transactional(readOnly = true)
+    public List<LoadOperation> allActiveVersionOperations(Long scriptId) {
         return activeOf(scriptId, operations(scriptId));
+    }
+
+    /** Пакетная проверка наличия описанной нагрузки для списка скриптов одним SQL-запросом (без N+1). */
+    @Transactional(readOnly = true)
+    public Set<Long> definedScriptIds(java.util.Collection<Long> scriptIds, Map<Long, ScriptVersion> latestByScript) {
+        if (scriptIds == null || scriptIds.isEmpty()) {
+            return Set.of();
+        }
+        Map<Long, Set<String>> availableByScript = new java.util.HashMap<>();
+        if (latestByScript != null) {
+            latestByScript.forEach((sid, v) -> {
+                if (v != null) {
+                    availableByScript.put(sid, new HashSet<>(v.operationNames()));
+                }
+            });
+        }
+        Set<Long> defined = new HashSet<>();
+        for (LoadOperation op : operations.findByScriptIdInOrderByScriptIdAscPositionAsc(scriptIds)) {
+            if (!op.isEnabled()) {
+                continue;
+            }
+            Set<String> avail = availableByScript.get(op.getScriptId());
+            if (avail == null) {
+                if (latestByScript == null) {
+                    avail = scripts.latest(op.getScriptId()).map(v -> (Set<String>) new HashSet<>(v.operationNames())).orElse(null);
+                }
+            }
+            if (avail == null || avail.contains(op.getExecFn())) {
+                defined.add(op.getScriptId());
+            }
+        }
+        return defined;
     }
 
     /** Из переданных операций (сохранённых или взятых из профиля) - те, функции которых есть в последней версии скрипта. */
@@ -103,12 +141,13 @@ public class LoadService {
         f.setEnvText(LoadForm.formatKv(script.getEnv()));
         f.setStop(LoadForm.StopForm.of(script.getStopCriteria()));
         readBaseConfigIntoForm(script, f);
-        List<LoadOperation> saved = activeOperations(scriptId);
+        List<LoadOperation> saved = allActiveVersionOperations(scriptId);
         for (LoadOperation o : saved) {
             LoadForm.OpForm of = new LoadForm.OpForm();
             of.setName(o.getName());
             of.setExecFn(o.getExecFn());
-            of.setRatePerSec(o.isEnabled() ? o.getRatePerSec() : null);
+            of.setRatePerSec(o.isEnabled() || (o.getRatePerSec() > 0 && !OperationSpec.isProfile(o.getExecutor(), o.getScenario()))
+                    ? o.getRatePerSec() : null);
             of.setSlaPercentile(o.getSlaPercentile());
             of.setSlaThresholdMs(o.getSlaThresholdMs());
             of.setMaxErrorPct(o.getMaxErrorPct());
@@ -125,11 +164,14 @@ public class LoadService {
         return f;
     }
 
-    /** Заполняет в форме сохранённые настройки ручной рассылки и общего прогрева из script.successCriteria. */
+    /** Заполняет в форме сохранённые настройки ручной рассылки и общего прогрева из script.successCriteria (с учётом script.warmupSec). */
     public void readBaseConfigIntoForm(Script script, LoadForm f) {
         Map<String, Object> sc = script.getSuccessCriteria();
         f.setBaseProfileActive(false); // постоянной привязки к базовому профилю больше нет
         if (sc == null) {
+            if (script.getWarmupSec() > 0) {
+                f.setBaseWarmupDuration(script.getWarmupSec() + "s");
+            }
             return;
         }
         f.setBaseOverrideEnv(!sc.containsKey("baseOverrideEnv") || Boolean.TRUE.equals(sc.get("baseOverrideEnv")));
@@ -139,7 +181,11 @@ public class LoadService {
         f.setBaseOverrideData(!sc.containsKey("baseOverrideData") || Boolean.TRUE.equals(sc.get("baseOverrideData")));
         f.setBaseOverrideGenerators(!sc.containsKey("baseOverrideGenerators") || Boolean.TRUE.equals(sc.get("baseOverrideGenerators")));
         Object wd = sc.get("baseWarmupDuration");
-        f.setBaseWarmupDuration(wd instanceof String s ? s.strip() : "");
+        String warmDur = wd instanceof String s ? s.strip() : "";
+        if (warmDur.isEmpty() && !sc.containsKey("baseWarmupDuration") && script.getWarmupSec() > 0) {
+            warmDur = script.getWarmupSec() + "s";
+        }
+        f.setBaseWarmupDuration(warmDur);
     }
 
     /** Применяет сохранённые в базовом профиле SLA к операциям формы (в том числе выключенным в базе, но используемым в 40 профилях). */
@@ -314,11 +360,81 @@ public class LoadService {
     public void save(Long scriptId, LoadForm f) {
         Script script = scripts.get(scriptId);
         boolean allowEmptyOps = !profiles.list(scriptId).isEmpty();
-        List<LoadOperation> preservedFromOtherVersions = staleOperations(scriptId);
+        List<LoadOperation> existingOps = operations(scriptId);
+        List<LoadOperation> preservedFromOtherVersions = staleOf(scriptId, existingOps);
+        applyBaseWarmupToProfileOps(f);
         BuiltLoad b = build(scriptId, f, allowEmptyOps);
         List<LoadOperation> toPersist = new ArrayList<>(b.ops());
         Set<String> usedNames = new HashSet<>();
         toPersist.forEach(op -> usedNames.add(op.getName()));
+
+        // Сохраняем в load_operation выключенные операции активной версии с enabled=false (не удаляя их настройки физически)
+        List<LoadOperation> activeExisting = activeOf(scriptId, existingOps);
+        Map<String, LoadOperation> existingByName = new java.util.LinkedHashMap<>();
+        Map<String, LoadOperation> existingByFn = new java.util.LinkedHashMap<>();
+        for (LoadOperation ex : activeExisting) {
+            existingByName.putIfAbsent(ex.getName(), ex);
+            existingByFn.putIfAbsent(ex.getExecFn(), ex);
+        }
+        Set<String> activeFnSet = scripts.latest(scriptId)
+                .map(v -> (Set<String>) new HashSet<>(v.operationNames()))
+                .orElse(null);
+        if (f.getOps() != null) {
+            for (LoadForm.OpForm o : f.getOps()) {
+                if (o == null || o.blank() || o.isEnabled()) {
+                    continue;
+                }
+                String fn = o.getExecFn() == null ? "" : o.getExecFn().trim();
+                String nm = (o.getName() == null || o.getName().isBlank()) ? fn : o.getName().trim();
+                if (nm.isEmpty() || fn.isEmpty() || !OP_NAME.matcher(nm).matches() || !FN_NAME.matcher(fn).matches()) {
+                    continue;
+                }
+                if (activeFnSet != null && !activeFnSet.contains(fn)) {
+                    continue;
+                }
+                LoadOperation prev = existingByName.getOrDefault(nm, existingByFn.get(fn));
+                Map<String, Object> parsedSc = null;
+                try {
+                    parsedSc = o.parseScenario();
+                } catch (RuntimeException ignored) {
+                }
+                String rawEx = o.getExecutor() == null || o.getExecutor().isBlank() ? OperationSpec.PROFILE_EXECUTOR : o.getExecutor().trim();
+                boolean hasConfiguredScenario = parsedSc != null && !parsedSc.isEmpty()
+                        && !OperationSpec.isProfile(rawEx, parsedSc)
+                        && ru.k6lab.core.k6config.K6ConfigGenerator.executors().contains(rawEx);
+                if (prev == null && !hasConfiguredScenario) {
+                    continue;
+                }
+                if (!usedNames.add(nm)) {
+                    continue;
+                }
+                validateSlaOnly(o);
+                LoadOperation dis = new LoadOperation();
+                dis.setScriptId(scriptId);
+                dis.setPosition(toPersist.size());
+                dis.setName(nm);
+                dis.setExecFn(fn);
+                if (hasConfiguredScenario) {
+                    dis.setExecutor(rawEx);
+                    dis.setScenario(new java.util.LinkedHashMap<>(parsedSc));
+                    double r = effectiveRate(rawEx, parsedSc);
+                    dis.setRatePerSec(r > 0 ? r : (o.getRatePerSec() != null && o.getRatePerSec() > 0 ? o.getRatePerSec() : (prev != null ? prev.getRatePerSec() : 1.0)));
+                } else if (prev != null) {
+                    dis.setExecutor(prev.getExecutor());
+                    dis.setScenario(prev.getScenario() == null ? new java.util.LinkedHashMap<>() : new java.util.LinkedHashMap<>(prev.getScenario()));
+                    dis.setRatePerSec(o.getRatePerSec() != null && o.getRatePerSec() > 0 ? o.getRatePerSec() : prev.getRatePerSec());
+                }
+                dis.setExpectedDurationSec(o.getExpectedDurationSec() != null && o.getExpectedDurationSec() > 0
+                        ? o.getExpectedDurationSec() : (prev != null ? prev.getExpectedDurationSec() : 0.3));
+                dis.setSlaPercentile(o.getSlaPercentile());
+                dis.setSlaThresholdMs(o.getSlaThresholdMs() != null ? o.getSlaThresholdMs() : (prev != null ? prev.getSlaThresholdMs() : 1000.0));
+                dis.setMaxErrorPct(o.getMaxErrorPct() != null ? o.getMaxErrorPct() : (prev != null ? prev.getMaxErrorPct() : 1.0));
+                dis.setFailureSource(o.getFailureSource() != null ? o.getFailureSource() : (prev != null ? prev.getFailureSource() : OperationSpec.FailureSource.HTTP));
+                dis.setEnabled(false);
+                toPersist.add(dis);
+            }
+        }
+
         for (LoadOperation old : preservedFromOtherVersions) {
             if (old.getName() != null && usedNames.add(old.getName())) {
                 LoadOperation copy = new LoadOperation();
@@ -359,6 +475,57 @@ public class LoadService {
         b.dataFiles().forEach(dataFiles::save);
 
         audit.record("script.load", "script", scriptId, Map.of("operations", b.ops().size()));
+    }
+
+    /** Валидирует и сохраняет профиль нагрузки с применением общего прогрева формы (applyBaseWarmupToProfileOps). */
+    @Transactional
+    public LoadProfileStore.Saved saveProfile(Long scriptId, String rawName, String folder, LoadForm f, String user) {
+        String name = rawName == null ? "" : rawName.strip();
+        if (name.isEmpty() || name.length() > 120) {
+            throw new IllegalArgumentException("Название профиля: от 1 до 120 символов");
+        }
+        applyBaseWarmupToProfileOps(f);
+        filterAndCompleteForActiveVersion(scriptId, f);
+        if (f.getOps() != null) {
+            f.getOps().removeIf(LoadForm.OpForm::blank);
+            f.getOps().forEach(LoadForm.OpForm::parseScenario);
+        }
+        if (f.getOps() == null || f.getOps().stream().noneMatch(LoadForm.OpForm::isEnabled)) {
+            throw new IllegalArgumentException("В профиле нет включённых операций");
+        }
+        build(scriptId, f);
+        String who = (user == null || user.isBlank()) ? "system" : user;
+        LoadForm toStore = withPreservedInactiveProfileOps(scriptId, name, f);
+        LoadProfileStore.Saved saved = folder == null
+                ? profiles.save(scriptId, name, LoadJson.toJson(toStore), who)
+                : profiles.save(scriptId, name, folder, LoadJson.toJson(toStore), who);
+        filterAndCompleteForActiveVersion(scriptId, f);
+        populateWarmupDurationFromOps(f);
+        return saved;
+    }
+
+    /** Применяет baseWarmupDuration формы к операциям (если прогрев задан или явно отправлен пустым). */
+    public void applyBaseWarmupToProfileOps(LoadForm f) {
+        if (f == null || f.getOps() == null) {
+            return;
+        }
+        String warmDur = f.getBaseWarmupDuration() == null ? "" : f.getBaseWarmupDuration().strip();
+        if (!warmDur.isEmpty()) {
+            double sec = ru.k6lab.core.k6config.ConfigDuration.parse(warmDur, -1);
+            if (sec < 5 || sec > 3600) {
+                throw new IllegalArgumentException("Общий прогрев: укажите длительность от 5 секунд до 1 часа (например, 2m или 30s)");
+            }
+            applyBaseWarmupToProfileOps(warmDur, f.getOps());
+        } else if (f.isBaseConfigSubmitted()) {
+            applyBaseWarmupToProfileOps("", f.getOps());
+        }
+    }
+
+    /** Восстанавливает поле baseWarmupDuration формы по warmup сценариев профиля при открытии профиля. */
+    public static void populateWarmupDurationFromOps(LoadForm f) {
+        if (f != null && (f.getBaseWarmupDuration() == null || f.getBaseWarmupDuration().isBlank())) {
+            f.setBaseWarmupDuration(extractWarmupDurationFromOps(f.getOps()));
+        }
     }
 
     /** Сохраняет метаданные базового профиля (выбранные разделы для ручной рассылки, общий прогрев и SLA) в script.successCriteria. */
@@ -474,7 +641,7 @@ public class LoadService {
 
     private void applyBaseSlaToProfileOps(Script script, LoadForm profileForm) {
         applyBaseSlaToFormOps(script, profileForm);
-        List<LoadOperation> savedOps = activeOperations(script.getId());
+        List<LoadOperation> savedOps = allActiveVersionOperations(script.getId());
         if (savedOps.isEmpty()) {
             return;
         }
@@ -912,6 +1079,12 @@ public class LoadService {
     @Transactional(readOnly = true)
     public BuiltLoad fromProfile(Long scriptId, Long profileId) {
         var p = profiles.find(scriptId, profileId).orElseThrow(() -> new IllegalArgumentException("Профиль нагрузки не найден (возможно, удалён)"));
+        return fromProfile(scriptId, p);
+    }
+
+    /** Собирает нагрузку из уже загруженного объекта профиля без повторного SELECT из load_profile (убирает N+1 в runInit). */
+    @Transactional(readOnly = true)
+    public BuiltLoad fromProfile(Long scriptId, LoadProfileStore.Profile p) {
         try {
             LoadForm pf = LoadJson.fromJson(p.data());
             BuiltLoad b = build(scriptId, pf);
@@ -962,14 +1135,19 @@ public class LoadService {
         if (profileId == null) {
             return null;
         }
-        return profiles.find(scriptId, profileId).map(p -> {
-            try {
-                Integer gc = LoadJson.fromJson(p.data()).getGeneratorCount();
-                return gc != null && gc >= 1 ? gc : null;
-            } catch (RuntimeException e) {
-                return null;
-            }
-        }).orElse(null);
+        return profiles.find(scriptId, profileId).map(LoadService::profileGeneratorCount).orElse(null);
+    }
+
+    public static Integer profileGeneratorCount(LoadProfileStore.Profile p) {
+        if (p == null) {
+            return null;
+        }
+        try {
+            Integer gc = LoadJson.fromJson(p.data()).getGeneratorCount();
+            return gc != null && gc >= 1 ? gc : null;
+        } catch (RuntimeException e) {
+            return null;
+        }
     }
 
     /** Интенсивность в оп/с для constant-arrival-rate и пиковая по стадиям для ramping-arrival-rate; для остальных исполнителей плана по оп/с нет. */

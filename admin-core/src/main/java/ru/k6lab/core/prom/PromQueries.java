@@ -15,12 +15,34 @@ public final class PromQueries {
 
     /** Имена метрик в Prometheus (с суффиксами единиц). По умолчанию - по документации k6 для native histograms. */
     public record Names(String opDuration, String iterationDuration, String iterations, String dropped, String opCount,
-                        String opErrors, String httpReqFailed, String checks, String vus, boolean classic) {
+                        String opErrors, String httpReqFailed, String checks, String vus, boolean classic,
+                        String httpReqDuration) {
+
+        public Names {
+            if (httpReqDuration == null || httpReqDuration.isBlank()) {
+                httpReqDuration = defaultHttpReqDuration(iterationDuration);
+            }
+        }
+
+        /** Обратная совместимость: httpReqDuration вычисляется из iterationDuration по умолчанию. */
+        public Names(String opDuration, String iterationDuration, String iterations, String dropped, String opCount,
+                     String opErrors, String httpReqFailed, String checks, String vus, boolean classic) {
+            this(opDuration, iterationDuration, iterations, dropped, opCount, opErrors, httpReqFailed, checks, vus,
+                    classic, defaultHttpReqDuration(iterationDuration));
+        }
 
         /** native histograms (по умолчанию в этом конструкторе). */
         public Names(String opDuration, String iterationDuration, String iterations, String dropped, String opCount,
                      String opErrors, String httpReqFailed, String checks, String vus) {
-            this(opDuration, iterationDuration, iterations, dropped, opCount, opErrors, httpReqFailed, checks, vus, false);
+            this(opDuration, iterationDuration, iterations, dropped, opCount, opErrors, httpReqFailed, checks, vus,
+                    false, defaultHttpReqDuration(iterationDuration));
+        }
+
+        /** С явным именем метрики http_req_duration (native histograms по умолчанию). */
+        public Names(String opDuration, String iterationDuration, String iterations, String dropped, String opCount,
+                     String opErrors, String httpReqFailed, String checks, String vus, String httpReqDuration) {
+            this(opDuration, iterationDuration, iterations, dropped, opCount, opErrors, httpReqFailed, checks, vus,
+                    false, httpReqDuration);
         }
 
         /** Максимум VU (vus_max): к имени метрики vus добавляется суффикс _max. */
@@ -28,8 +50,7 @@ public final class PromQueries {
             return vus + "_max";
         }
 
-        /** Время HTTP-запросов (http_req_duration): имя берётся из имени iteration_duration, чтобы совпадали суффиксы единиц и формат. */
-        public String httpReqDuration() {
+        public static String defaultHttpReqDuration(String iterationDuration) {
             return iterationDuration != null && iterationDuration.contains("iteration_duration")
                     ? iterationDuration.replace("iteration_duration", "http_req_duration")
                     : "k6_http_req_duration_seconds";
@@ -38,12 +59,13 @@ public final class PromQueries {
         public static Names defaults() {
             return new Names("k6_op_duration_seconds", "k6_iteration_duration_seconds", "k6_iterations_total",
                     "k6_dropped_iterations_total", "k6_op_count_total", "k6_op_errors_total", "k6_http_req_failed_rate",
-                    "k6_checks_rate", "k6_vus");
+                    "k6_checks_rate", "k6_vus", false, "k6_http_req_duration_seconds");
         }
 
         /** Те же имена, но гистограммы - классические (_bucket{le}), которые агент формирует из native histograms. */
         public Names withClassic(boolean classic) {
-            return new Names(opDuration, iterationDuration, iterations, dropped, opCount, opErrors, httpReqFailed, checks, vus, classic);
+            return new Names(opDuration, iterationDuration, iterations, dropped, opCount, opErrors, httpReqFailed, checks,
+                    vus, classic, httpReqDuration);
         }
     }
 
@@ -51,15 +73,49 @@ public final class PromQueries {
     public enum FailureSource { HELPER, HTTP, CHECKS }
 
     private static String selector(String metric, long runId, String scenarioFilter) {
+        return selector(metric, runId, scenarioFilter, false);
+    }
+
+    private static String selector(String metric, long runId, String scenarioFilter, boolean regex) {
         StringBuilder sb = new StringBuilder(metric).append("{test_run_id=\"").append(runId).append('"');
         if (scenarioFilter != null) {
-            sb.append(",scenario=\"").append(escape(scenarioFilter)).append('"');
+            sb.append(regex ? ",scenario=~\"" : ",scenario=\"").append(escape(scenarioFilter)).append('"');
         }
         return sb.append('}').toString();
     }
 
     static String escape(String v) {
         return v.replace("\\", "\\\\").replace("\"", "\\\"").replace("\n", "\\n").replace("\r", "\\r");
+    }
+
+    /** Экранирует метасимволы RE2/PromQL-регулярного выражения для точного сопоставления литерального имени операции. */
+    public static String escapeRegex(String literal) {
+        if (literal == null || literal.isEmpty()) {
+            return "";
+        }
+        StringBuilder sb = new StringBuilder(literal.length() + 8);
+        for (int i = 0; i < literal.length(); i++) {
+            char c = literal.charAt(i);
+            if ("\\.*+?^$()[]{}|".indexOf(c) >= 0) {
+                sb.append('\\');
+            }
+            sb.append(c);
+        }
+        return sb.toString();
+    }
+
+    private static String scenarioAlternation(java.util.Collection<String> scenarios) {
+        StringBuilder sb = new StringBuilder();
+        for (String sc : scenarios) {
+            if (sc == null || sc.isBlank()) {
+                continue;
+            }
+            if (sb.length() > 0) {
+                sb.append('|');
+            }
+            sb.append(escapeRegex(sc));
+        }
+        return sb.toString();
     }
 
     private static String range(long seconds) {
@@ -72,36 +128,48 @@ public final class PromQueries {
      */
     public static String percentileMs(Names n, boolean helper, int percentile, long runId, long rangeSec) {
         if (helper) {
-            return quantile(n.opDuration(), n.classic(), percentile, runId, null, rangeSec);
+            return quantile(n.opDuration(), n.classic(), percentile, runId, null, false, rangeSec);
         }
         // у сценариев без HTTP-запросов (gRPC, брокеры, SQL) http_req_duration нет: для них берётся время итерации, иначе SLA было бы «нет данных»
-        return "(" + quantile(n.httpReqDuration(), n.classic(), percentile, runId, null, rangeSec) + ") or ("
-                + quantile(n.iterationDuration(), n.classic(), percentile, runId, null, rangeSec) + ")";
+        return "(" + quantile(n.httpReqDuration(), n.classic(), percentile, runId, null, false, rangeSec) + ") or ("
+                + quantile(n.iterationDuration(), n.classic(), percentile, runId, null, false, rangeSec) + ")";
     }
 
     /** Перцентиль времени HTTP-запросов (http_req_duration), мс, с опциональным фильтром по одной операции scenario (снижает кардинальность поиска в VictoriaMetrics). */
     public static String httpPercentileMs(Names n, int percentile, long runId, String scenarioFilter, long rangeSec) {
-        return quantile(n.httpReqDuration(), n.classic(), percentile, runId, scenarioFilter, rangeSec);
+        return quantile(n.httpReqDuration(), n.classic(), percentile, runId, scenarioFilter, false, rangeSec);
+    }
+
+    /** Перцентиль времени HTTP-запросов для пачки операций {@code scenario=~"op1|op2|..."} (обход лимита серий пачками вместо поштучного цикла). */
+    public static String httpPercentileMsForScenarios(Names n, int percentile, long runId, java.util.Collection<String> scenarios, long rangeSec) {
+        if (scenarios == null || scenarios.isEmpty()) {
+            return httpPercentileMs(n, percentile, runId, null, rangeSec);
+        }
+        if (scenarios.size() == 1) {
+            return httpPercentileMs(n, percentile, runId, scenarios.iterator().next(), rangeSec);
+        }
+        return quantile(n.httpReqDuration(), n.classic(), percentile, runId, scenarioAlternation(scenarios), true, rangeSec);
     }
 
     /** Перцентиль времени метода целиком (итерации: все запросы, паузы и работа генератора), мс, по сценариям. Показатель здоровья генератора, не SLA. */
     public static String iterationPercentileMs(Names n, int percentile, long runId, long rangeSec) {
-        return quantile(n.iterationDuration(), n.classic(), percentile, runId, null, rangeSec);
+        return quantile(n.iterationDuration(), n.classic(), percentile, runId, null, false, rangeSec);
     }
 
     /** Перцентиль времени итерации с опциональным фильтром по конкретной операции scenario. */
     public static String iterationPercentileMs(Names n, int percentile, long runId, String scenarioFilter, long rangeSec) {
-        return quantile(n.iterationDuration(), n.classic(), percentile, runId, scenarioFilter, rangeSec);
+        return quantile(n.iterationDuration(), n.classic(), percentile, runId, scenarioFilter, false, rangeSec);
     }
 
-    private static String quantile(String metric, boolean classicHistogram, int percentile, long runId, String scenarioFilter, long rangeSec) {
+    private static String quantile(String metric, boolean classicHistogram, int percentile, long runId,
+                                   String scenarioFilter, boolean regex, long rangeSec) {
         if (classicHistogram) {
             // классические корзины: суммируем по всем генераторам с сохранением le, затем квантиль
-            return "histogram_quantile(" + (percentile / 100.0) + ", sum by (scenario, le) (increase(" + selector(metric + "_bucket", runId, scenarioFilter)
-                    + "[" + range(rangeSec) + "]))) * 1000";
+            return "histogram_quantile(" + (percentile / 100.0) + ", sum by (scenario, le) (increase("
+                    + selector(metric + "_bucket", runId, scenarioFilter, regex) + "[" + range(rangeSec) + "]))) * 1000";
         }
-        return "histogram_quantile(" + (percentile / 100.0) + ", sum by (scenario) (increase(" + selector(metric, runId, scenarioFilter)
-                + "[" + range(rangeSec) + "]))) * 1000";
+        return "histogram_quantile(" + (percentile / 100.0) + ", sum by (scenario) (increase("
+                + selector(metric, runId, scenarioFilter, regex) + "[" + range(rangeSec) + "]))) * 1000";
     }
 
     /** Фактическая интенсивность, оп/с, по операциям. */
@@ -132,24 +200,32 @@ public final class PromQueries {
 
     /** Процент HTTP-ошибок с опциональным фильтром по одной операции scenario. */
     public static String httpErrorPctForScenario(Names n, long runId, String scenarioFilter, long rangeSec) {
-        String r = range(rangeSec);
-        String all = httpCount(n, runId, scenarioFilter, r, false);
-        String iterZero = "(sum by (scenario) (increase(" + selector(n.iterations(), runId, scenarioFilter) + "[" + r + "])) > 0) * 0";
-        return "(100 * (" + httpCount(n, runId, scenarioFilter, r, true) + " / (" + all + " > 0) or " + all + " * 0)) or (" + iterZero + ")";
+        return httpErrorPctInternal(n, runId, scenarioFilter, false, rangeSec);
     }
 
-    /** Запасной расчёт процента ошибок HTTP при превышении лимита серий на http_req_duration_count (по http_req_failed_rate / iterations). */
-    public static String httpFailedRateFallbackErrorPct(Names n, long runId, long rangeSec) {
+    /** Процент HTTP-ошибок для пачки операций {@code scenario=~"op1|op2|..."}. */
+    public static String httpErrorPctForScenarios(Names n, long runId, java.util.Collection<String> scenarios, long rangeSec) {
+        if (scenarios == null || scenarios.isEmpty()) {
+            return httpErrorPctInternal(n, runId, null, false, rangeSec);
+        }
+        if (scenarios.size() == 1) {
+            return httpErrorPctInternal(n, runId, scenarios.iterator().next(), false, rangeSec);
+        }
+        return httpErrorPctInternal(n, runId, scenarioAlternation(scenarios), true, rangeSec);
+    }
+
+    private static String httpErrorPctInternal(Names n, long runId, String scenarioFilter, boolean regex, long rangeSec) {
         String r = range(rangeSec);
-        return "(100 * avg by (scenario) (avg_over_time(" + selector(n.httpReqFailed(), runId, null) + "[" + r
-                + "]))) or ((sum by (scenario) (increase(" + selector(n.iterations(), runId, null) + "[" + r + "])) > 0) * 0)";
+        String all = httpCount(n, runId, scenarioFilter, regex, r, false);
+        String iterZero = "(sum by (scenario) (increase(" + selector(n.iterations(), runId, scenarioFilter, regex) + "[" + r + "])) > 0) * 0";
+        return "(100 * (" + httpCount(n, runId, scenarioFilter, regex, r, true) + " / (" + all + " > 0) or " + all + " * 0)) or (" + iterZero + ")";
     }
 
     /** Число HTTP-запросов за окно по операциям (счётчик гистограммы http_req_duration); failedOnly - только неуспешные. */
-    private static String httpCount(Names n, long runId, String scenarioFilter, String range, boolean failedOnly) {
+    private static String httpCount(Names n, long runId, String scenarioFilter, boolean regex, String range, boolean failedOnly) {
         StringBuilder labels = new StringBuilder("{test_run_id=\"").append(runId).append('"');
         if (scenarioFilter != null) {
-            labels.append(",scenario=\"").append(escape(scenarioFilter)).append('"');
+            labels.append(regex ? ",scenario=~\"" : ",scenario=\"").append(escape(scenarioFilter)).append('"');
         }
         if (failedOnly) {
             labels.append(",expected_response=\"false\"");

@@ -364,7 +364,7 @@ export function RunsComparePage() {
           data: allOperationNames.map((opName) => {
             const op = opMap?.get(opName);
             const v = op?.[opChartMetric];
-            return v != null ? Number(v) : 0;
+            return v != null ? Number(v) : null;
           }),
           backgroundColor: hexToRgba(color, isDark ? 0.75 : 0.82),
           borderColor: color,

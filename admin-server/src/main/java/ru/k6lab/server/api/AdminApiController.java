@@ -123,6 +123,7 @@ public class AdminApiController {
     // ==================== Secrets ====================
 
     @GetMapping("/secrets")
+    @PreAuthorize("hasAnyRole('ADMIN', 'USER')")
     public Map<String, Object> listSecrets() {
         List<Map<String, Object>> items = secrets.list().stream().map(AdminApiController::toSecretDto).toList();
         return Map.of("items", items);

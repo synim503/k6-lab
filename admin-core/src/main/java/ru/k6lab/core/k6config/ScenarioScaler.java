@@ -31,43 +31,65 @@ public final class ScenarioScaler {
 
     /** Масштабирует сценарий на месте с учётом минимума VU (= числу генераторов) и переподбором timeUnit при потере точности. */
     public static boolean scale(ObjectNode sc, double factor, int generatorCount) {
-        if (sc == null || factor <= 0 || Math.abs(factor - 1) < 1e-9) {
+        if (sc == null || factor <= 0) {
             return false;
         }
-        int minVus = Math.max(1, generatorCount);
-        String ex = sc.path("executor").asText("");
         boolean changed = false;
-        switch (ex) {
-            case "constant-arrival-rate" -> changed |= scaleConstantArrivalRate(sc, factor);
-            case "ramping-arrival-rate" -> changed |= scaleRampingArrivalRate(sc, factor);
-            case "constant-vus", "externally-controlled", "per-vu-iterations" -> changed |= num(sc, "vus", factor, minVus);
-            case "ramping-vus" -> {
-                changed |= num(sc, "startVUs", factor, minVus);
-                changed |= stages(sc, factor, minVus);
-            }
-            case "shared-iterations" -> {
-                changed |= num(sc, "iterations", factor, 1);
-                if (sc.path("iterations").isNumber() && sc.path("vus").isNumber()
-                        && sc.get("vus").asLong() > sc.get("iterations").asLong()) {
-                    sc.put("vus", sc.get("iterations").asLong());
-                    changed = true;
+        if (Math.abs(factor - 1) >= 1e-9) {
+            int minVus = Math.max(1, generatorCount);
+            String ex = sc.path("executor").asText("");
+            switch (ex) {
+                case "constant-arrival-rate" -> changed |= scaleConstantArrivalRate(sc, factor);
+                case "ramping-arrival-rate" -> changed |= scaleRampingArrivalRate(sc, factor);
+                case "constant-vus", "externally-controlled", "per-vu-iterations" -> changed |= num(sc, "vus", factor, minVus);
+                case "ramping-vus" -> {
+                    changed |= num(sc, "startVUs", factor, minVus);
+                    changed |= stages(sc, factor, minVus);
+                }
+                case "shared-iterations" -> {
+                    changed |= num(sc, "iterations", factor, 1);
+                    if (sc.path("iterations").isNumber() && sc.path("vus").isNumber()
+                            && sc.get("vus").asLong() > sc.get("iterations").asLong()) {
+                        sc.put("vus", sc.get("iterations").asLong());
+                        changed = true;
+                    }
+                }
+                default -> {
                 }
             }
-            default -> {
-            }
-        }
-        if (ex.endsWith("arrival-rate") || ex.equals("externally-controlled")) {
-            double up = Math.max(1, factor);
-            for (String k : new String[]{"preAllocatedVUs", "maxVUs"}) {
-                if (sc.path(k).isNumber()) {
-                    long before = sc.get(k).asLong();
-                    long after = (long) Math.ceil(sc.get(k).asDouble() * up - 1e-9);
-                    sc.put(k, after);
-                    changed |= before != after;
+            if (ex.endsWith("arrival-rate") || ex.equals("externally-controlled")) {
+                double up = Math.max(1, factor);
+                for (String k : new String[]{"preAllocatedVUs", "maxVUs"}) {
+                    if (sc.path(k).isNumber()) {
+                        long before = sc.get(k).asLong();
+                        long after = (long) Math.ceil(sc.get(k).asDouble() * up - 1e-9);
+                        sc.put(k, after);
+                        changed |= before != after;
+                    }
                 }
             }
         }
+        changed |= ensureMaxVusBounds(sc);
         return changed;
+    }
+
+    private static boolean ensureMaxVusBounds(ObjectNode sc) {
+        if (!sc.path("maxVUs").isNumber()) {
+            return false;
+        }
+        long curMax = sc.get("maxVUs").asLong();
+        long required = curMax;
+        if (sc.path("vus").isNumber()) {
+            required = Math.max(required, sc.get("vus").asLong());
+        }
+        if (sc.path("preAllocatedVUs").isNumber()) {
+            required = Math.max(required, sc.get("preAllocatedVUs").asLong());
+        }
+        if (required > curMax) {
+            sc.put("maxVUs", required);
+            return true;
+        }
+        return false;
     }
 
     private static boolean scaleConstantArrivalRate(ObjectNode sc, double factor) {

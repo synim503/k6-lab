@@ -1,4 +1,4 @@
-import React, { useEffect, useMemo, useState } from 'react';
+import React, { useEffect, useMemo, useRef, useState } from 'react';
 import { Button, Input, Select } from '@/components/ui/primitives';
 import { FormulaInput, calcExpr } from './FormulaInput';
 import { fmtDurationSec, parseDurationToSec } from '@/lib/utils';
@@ -124,7 +124,7 @@ export function parseStepsFromStages(
     const s = main[i];
     const sd = parseDurationToSec(s.duration);
     const st = Number(s.target) || 0;
-    if (sd > 0 && st > 0 && Math.abs(st - prev) < 1e-9) {
+    if (sd > 0 && st >= 0 && (st > 0 || steps.length > 0) && Math.abs(st - prev) < 1e-9) {
       steps.push({ target: st, hold: s.duration, ramp: '0s' });
       prev = st;
       i += 1;
@@ -134,7 +134,7 @@ export function parseStepsFromStages(
       const n = main[i + 1];
       const nd = parseDurationToSec(n.duration);
       const nt = Number(n.target) || 0;
-      if (nd > 0 && nt > 0 && Math.abs(nt - st) < 1e-9) {
+      if (nd > 0 && nt >= 0 && Math.abs(nt - st) < 1e-9) {
         steps.push({ target: nt, hold: n.duration, ramp: s.duration || '0s' });
         prev = nt;
         i += 2;
@@ -142,7 +142,7 @@ export function parseStepsFromStages(
       }
     }
     exact = false;
-    if (sd > 0 && st > 0) {
+    if (sd > 0 && st >= 0) {
       steps.push({ target: st, hold: s.duration, ramp: '0s' });
     }
     prev = st;
@@ -160,11 +160,10 @@ export function stepsToStages(warm: K6Stage | null, steps: LoadStep[], fallbackW
     out.push({ duration: warm.duration || fallbackWarmDur, target: wt });
   }
   (steps || []).forEach((st, idx) => {
-    const hold = String(st.hold || '').trim();
-    if (!hold) return;
+    const hold = String(st.hold ?? '').trim();
     const ramp = idx === 0 && warm ? '0s' : String(st.ramp || '').trim() || '0s';
     const tg = Number(st.target) || 0;
-    out.push({ duration: ramp, target: tg }, { duration: hold, target: tg });
+    out.push({ duration: ramp, target: tg }, { duration: hold || '0s', target: tg });
   });
   return out;
 }
@@ -197,6 +196,8 @@ export function StageConstructor({
   );
 
   const [mode, setMode] = useState<'steps' | 'raw'>(() => (parsed.exact ? 'steps' : 'raw'));
+  const [localSteps, setLocalSteps] = useState<LoadStep[]>(() => parsed.steps);
+  const lastEmittedStagesRef = useRef<K6Stage[] | null>(null);
   const [ladderOpen, setLadderOpen] = useState(false);
   const [ladStart, setLadStart] = useState<number>(
     parsed.steps[0]?.target || (isRate ? 100 : 20)
@@ -208,10 +209,14 @@ export function StageConstructor({
   const [ladRamp, setLadRamp] = useState<string>('0s');
 
   useEffect(() => {
+    if (stages === lastEmittedStagesRef.current) {
+      return;
+    }
+    setLocalSteps(parsed.steps);
     if (!parsed.exact && mode === 'steps' && stages.length > warmupStagesCount) {
       setMode('raw');
     }
-  }, [parsed.exact, stages.length, warmupStagesCount]);
+  }, [stages, parsed.exact, parsed.steps, warmupStagesCount]);
 
   const totalSec = useMemo(
     () => (stages || []).reduce((acc, s) => acc + parseDurationToSec(s.duration), 0),
@@ -219,7 +224,10 @@ export function StageConstructor({
   );
 
   const commitSteps = (warm: K6Stage | null, nextSteps: LoadStep[]) => {
-    onChangeStages(stepsToStages(warm, nextSteps, globalWarmupDur));
+    setLocalSteps(nextSteps);
+    const emitted = stepsToStages(warm, nextSteps, globalWarmupDur);
+    lastEmittedStagesRef.current = emitted;
+    onChangeStages(emitted);
   };
 
   // Live preview of ladder generator
@@ -241,6 +249,7 @@ export function StageConstructor({
     const preset = STAGE_PRESETS[presetIdx];
     if (!preset) return;
     const base =
+      localSteps[0]?.target ||
       parsed.steps[0]?.target ||
       stages[warmupStagesCount]?.target ||
       stages[stages.length - 1]?.target ||
@@ -251,12 +260,15 @@ export function StageConstructor({
       const wDur = parsed.warm?.duration || globalWarmupDur || '2m';
       built.unshift({ duration: wDur, target: wTarget });
     }
+    const reparsed = parseStepsFromStages(built, startVal, warmupStagesCount, globalWarmupDur);
+    setLocalSteps(reparsed.steps);
+    lastEmittedStagesRef.current = built;
     onChangeStages(built);
     setMode('steps');
   };
 
   const addSmartStep = (forcePlus20: boolean) => {
-    const cur = parsed.steps;
+    const cur = localSteps;
     const last = cur[cur.length - 1];
     const prev = cur.length >= 2 ? cur[cur.length - 2] : null;
     const defVal = isRate ? 100 : 20;
@@ -270,12 +282,13 @@ export function StageConstructor({
     } else {
       nextTarget = Math.max(1, Math.round(last.target * 1.2));
     }
-    const hold = last?.hold || '5m';
-    const ramp = last?.ramp || '0s';
+    const hold = last?.hold?.trim() ? last.hold : '5m';
+    const ramp = last?.ramp?.trim() ? last.ramp : '0s';
     commitSteps(parsed.warm, [...cur, { target: nextTarget, hold, ramp }]);
   };
 
-  const baseStepTarget = parsed.steps[0]?.target || 0;
+  const activeSteps = mode === 'steps' ? localSteps : parsed.steps;
+  const baseStepTarget = activeSteps[0]?.target || 0;
 
   return (
     <div className="rounded-xl border border-slate-200 bg-slate-50/70 p-3 space-y-2.5">
@@ -289,6 +302,8 @@ export function StageConstructor({
                 if (mode !== 'steps') {
                   if (!parsed.exact && parsed.steps.length > 0) {
                     commitSteps(parsed.warm, parsed.steps);
+                  } else {
+                    setLocalSteps(parsed.steps);
                   }
                   setMode('steps');
                 }
@@ -297,7 +312,7 @@ export function StageConstructor({
                 mode === 'steps' ? 'bg-indigo-600 text-white' : 'text-slate-600 hover:bg-slate-100'
               }`}
             >
-              Ступени ({parsed.steps.length})
+              Ступени ({activeSteps.length})
             </button>
             <button
               type="button"
@@ -326,8 +341,8 @@ export function StageConstructor({
               variant={ladderOpen ? 'primary' : 'outline'}
               size="xs"
               onClick={() => {
-                if (!ladderOpen && parsed.steps[0]?.target) {
-                  setLadStart(parsed.steps[0].target);
+                if (!ladderOpen && localSteps[0]?.target) {
+                  setLadStart(localSteps[0].target);
                 }
                 setLadderOpen((v) => !v);
               }}
@@ -454,7 +469,7 @@ export function StageConstructor({
             Прогрев до 1-й ступени:
           </span>
           <span className="rounded bg-white/90 border border-amber-200 px-2 py-0.5 font-mono font-semibold text-amber-900">
-            {startVal || 0} → {parsed.steps[0]?.target ?? parsed.warm.target} {unit}
+            {startVal || 0} → {activeSteps[0]?.target ?? parsed.warm.target} {unit}
           </span>
           <div className="flex items-center gap-1">
             <span className="text-[11px] text-amber-800">за</span>
@@ -462,8 +477,11 @@ export function StageConstructor({
               value={parsed.warm.duration}
               onChange={(e) => {
                 const next = [...stages];
-                const step1Target = parsed.steps[0]?.target ?? parsed.warm?.target ?? 0;
+                const step1Target = activeSteps[0]?.target ?? parsed.warm?.target ?? 0;
                 next[0] = { duration: e.target.value, target: step1Target };
+                if (mode === 'steps') {
+                  lastEmittedStagesRef.current = next;
+                }
                 onChangeStages(next);
               }}
               className="h-7 w-20 text-xs font-mono bg-white"
@@ -478,7 +496,7 @@ export function StageConstructor({
       {mode === 'steps' ? (
         <div className="space-y-2">
           {/* Массовые чипы перехода и полки */}
-          {parsed.steps.length > 0 && (
+          {localSteps.length > 0 && (
             <div className="flex flex-wrap items-center justify-between gap-2 text-[11px] text-slate-500">
               <div className="flex flex-wrap items-center gap-1">
                 <span>Переход всем:</span>
@@ -489,7 +507,7 @@ export function StageConstructor({
                     onClick={() =>
                       commitSteps(
                         parsed.warm,
-                        parsed.steps.map((s) => ({ ...s, ramp: rv }))
+                        localSteps.map((s) => ({ ...s, ramp: rv }))
                       )
                     }
                     className="rounded border border-slate-200 bg-white px-1.5 py-0.5 font-mono text-slate-700 hover:border-indigo-300 hover:bg-indigo-50 cursor-pointer"
@@ -507,7 +525,7 @@ export function StageConstructor({
                     onClick={() =>
                       commitSteps(
                         parsed.warm,
-                        parsed.steps.map((s) => ({ ...s, hold: hv }))
+                        localSteps.map((s) => ({ ...s, hold: hv }))
                       )
                     }
                     className="rounded border border-slate-200 bg-white px-1.5 py-0.5 font-mono text-slate-700 hover:border-indigo-300 hover:bg-indigo-50 cursor-pointer"
@@ -521,9 +539,9 @@ export function StageConstructor({
 
           {/* Список ступеней */}
           <div className="space-y-1.5">
-            {parsed.steps.map((st, sIdx) => {
+            {localSteps.map((st, sIdx) => {
               const pct =
-                baseStepTarget > 0 && st.target > 0
+                baseStepTarget > 0 && st.target >= 0
                   ? Math.round((st.target / baseStepTarget) * 1000) / 10
                   : null;
               return (
@@ -542,7 +560,7 @@ export function StageConstructor({
                     <FormulaInput
                       value={st.target}
                       onChange={(v) => {
-                        const next = parsed.steps.map((x, i) => (i === sIdx ? { ...x, target: v } : x));
+                        const next = localSteps.map((x, i) => (i === sIdx ? { ...x, target: v } : x));
                         commitSteps(parsed.warm, next);
                       }}
                       suffix={unit}
@@ -555,10 +573,18 @@ export function StageConstructor({
                     <Input
                       value={st.hold}
                       onChange={(e) => {
-                        const next = parsed.steps.map((x, i) =>
+                        const next = localSteps.map((x, i) =>
                           i === sIdx ? { ...x, hold: e.target.value } : x
                         );
                         commitSteps(parsed.warm, next);
+                      }}
+                      onBlur={() => {
+                        if (!String(st.hold ?? '').trim()) {
+                          const next = localSteps.map((x, i) =>
+                            i === sIdx ? { ...x, hold: '1m' } : x
+                          );
+                          commitSteps(parsed.warm, next);
+                        }
                       }}
                       placeholder="5m"
                       title="Длительность удержания ступени: 3m, 5m, 10m"
@@ -571,7 +597,7 @@ export function StageConstructor({
                     <Input
                       value={st.ramp}
                       onChange={(e) => {
-                        const next = parsed.steps.map((x, i) =>
+                        const next = localSteps.map((x, i) =>
                           i === sIdx ? { ...x, ramp: e.target.value } : x
                         );
                         commitSteps(parsed.warm, next);
@@ -600,7 +626,7 @@ export function StageConstructor({
                       title="Выше"
                       onClick={() => {
                         if (sIdx === 0) return;
-                        const next = [...parsed.steps];
+                        const next = [...localSteps];
                         [next[sIdx - 1], next[sIdx]] = [next[sIdx], next[sIdx - 1]];
                         commitSteps(parsed.warm, next);
                       }}
@@ -610,11 +636,11 @@ export function StageConstructor({
                     </button>
                     <button
                       type="button"
-                      disabled={sIdx >= parsed.steps.length - 1}
+                      disabled={sIdx >= localSteps.length - 1}
                       title="Ниже"
                       onClick={() => {
-                        if (sIdx >= parsed.steps.length - 1) return;
-                        const next = [...parsed.steps];
+                        if (sIdx >= localSteps.length - 1) return;
+                        const next = [...localSteps];
                         [next[sIdx + 1], next[sIdx]] = [next[sIdx], next[sIdx + 1]];
                         commitSteps(parsed.warm, next);
                       }}
@@ -626,7 +652,7 @@ export function StageConstructor({
                       type="button"
                       title="Удалить ступень"
                       onClick={() => {
-                        const next = parsed.steps.filter((_, i) => i !== sIdx);
+                        const next = localSteps.filter((_, i) => i !== sIdx);
                         commitSteps(parsed.warm, next);
                       }}
                       className="rounded p-1 text-slate-400 hover:bg-rose-50 hover:text-rose-600 cursor-pointer"
@@ -652,11 +678,11 @@ export function StageConstructor({
             </div>
 
             <div className="flex items-center gap-1.5 text-[11px] text-slate-500">
-              {parsed.steps.length >= 2 ? (
+              {localSteps.length >= 2 ? (
                 <>
                   <CheckCircle2 className="h-3.5 w-3.5 text-emerald-600 shrink-0" />
                   <span>
-                    В отчёте автоматически появится блок <b>«Поиск максимума»</b> по {parsed.steps.length} ступеням
+                    В отчёте автоматически появится блок <b>«Поиск максимума»</b> по {localSteps.length} ступеням
                   </span>
                 </>
               ) : (

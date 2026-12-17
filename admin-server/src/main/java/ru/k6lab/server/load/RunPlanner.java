@@ -37,6 +37,14 @@ public class RunPlanner {
     static final int GRACEFUL_STOP_SEC = 30;
     static final int GRACEFUL_RAMP_DOWN_SEC = 30;
 
+    private static final int MAX_DATA_ROW_CACHE_SIZE = 1024;
+
+    private record DataRowCacheKey(long versionId, String sha256, String path, boolean hasHeader) {
+    }
+
+    private final java.util.concurrent.ConcurrentHashMap<DataRowCacheKey, Long> dataRowCountCache =
+            new java.util.concurrent.ConcurrentHashMap<>();
+
     private final ScriptService scripts;
     private final LoadService load;
     private final ru.k6lab.server.settings.SettingsService settings;
@@ -126,6 +134,9 @@ public class RunPlanner {
                 long spanSec = ru.k6lab.core.k6config.ConfigDuration.of(finalConfig).totalSec();
                 if (spanSec > 0) {
                     int warmEnd = specs.stream().mapToInt(K6ConfigGenerator::warmupEndSec).max().orElse(0);
+                    if (warmEnd == 0 && built == null && script.getWarmupSec() > 0) {
+                        warmEnd = script.getWarmupSec();
+                    }
                     java.util.Map<String, Double> nominalRates = resolveNominalRates(scriptId, ops);
                     List<StepPlan> extracted = ru.k6lab.core.k6config.StageStepExtractor.extract(finalConfig, warmEnd, nominalRates);
                     if (extracted.size() >= 2) {
@@ -169,7 +180,7 @@ public class RunPlanner {
             }
         }
         return new RunPlan(script, version, ops, steps, GRACEFUL_STOP_SEC, GRACEFUL_RAMP_DOWN_SEC, gen, finalConfig,
-                json, errors, warnings, generatorCount, gen == null ? null : gen.config(), overridePaths);
+                json, errors, warnings, generatorCount, gen == null ? null : gen.config(), overridePaths, built != null);
     }
 
     /**
@@ -178,7 +189,7 @@ public class RunPlanner {
      * масштабировал проценты ступеней относительно 100% номинала, а не первой ступени.
      */
     private java.util.Map<String, Double> resolveNominalRates(Long scriptId, List<LoadOperation> currentOps) {
-        List<LoadOperation> baseOps = load.operations(scriptId);
+        List<LoadOperation> baseOps = load.activeOperations(scriptId);
         if (baseOps == null || baseOps.isEmpty()) {
             return java.util.Map.of();
         }
@@ -250,35 +261,53 @@ public class RunPlanner {
     private void dataWarnings(Script script, ScriptVersion v, com.fasterxml.jackson.databind.JsonNode finalConfig,
                               GeneratedConfig gen, List<StepPlan> steps, int generators,
                               List<String> warnings, List<ScriptDataFile> files) {
-        if (files.stream().noneMatch(f -> f.getMode() == ScriptDataFile.Mode.SPLIT && f.isConsumed())) {
+        if (v == null || files.stream().noneMatch(f -> f.getMode() == ScriptDataFile.Mode.SPLIT && f.isConsumed())) {
             return;
         }
         double total = IterationEstimator.totalFromConfig(finalConfig, gen, steps);
         double perGenerator = total / Math.max(1, generators);
-        byte[] zip;
-        try {
-            zip = scripts.zipBytes(v);
-        } catch (IOException e) {
-            return;
-        }
+        byte[] zip = null;
+        String sha = v.getSha256() == null ? "" : v.getSha256();
+        long versionId = v.getId() == null ? 0L : v.getId();
         for (ScriptDataFile f : files) {
             if (f.getMode() != ScriptDataFile.Mode.SPLIT || !f.isConsumed()) {
                 continue;
             }
-            try {
-                long rows = DataFileStats.countRows(zip, f.getPath(), f.isHasHeader());
-                if (rows < 0) {
-                    warnings.add("Файл данных " + f.getPath() + " отсутствует в версии v" + v.getNumber());
+            DataRowCacheKey key = new DataRowCacheKey(versionId, sha, f.getPath(), f.isHasHeader());
+            Long cached = versionId > 0 ? dataRowCountCache.get(key) : null;
+            long rows;
+            if (cached != null) {
+                rows = cached;
+            } else {
+                try {
+                    if (zip == null) {
+                        zip = scripts.zipBytes(v);
+                    }
+                } catch (IOException e) {
+                    return;
+                }
+                try {
+                    rows = DataFileStats.countRows(zip, f.getPath(), f.isHasHeader());
+                    if (versionId > 0) {
+                        if (dataRowCountCache.size() >= MAX_DATA_ROW_CACHE_SIZE) {
+                            dataRowCountCache.clear();
+                        }
+                        dataRowCountCache.put(key, rows);
+                    }
+                } catch (IOException e) {
+                    warnings.add("Не удалось прочитать файл данных " + f.getPath());
                     continue;
                 }
-                long perGen = DataSplitter.range(rows, Fraction.ZERO, Fraction.of(1, Math.max(1, generators))).count();
-                if (perGen < perGenerator) {
-                    warnings.add(String.format(Locale.ROOT, "Данные %s: после нарезки на %d генераторов на каждый приходится ~%d строк, "
-                            + "а ожидается ~%.0f итераций - данные закончатся (если они расходуются)", f.getPath(), generators,
-                            perGen, perGenerator));
-                }
-            } catch (IOException e) {
-                warnings.add("Не удалось прочитать файл данных " + f.getPath());
+            }
+            if (rows < 0) {
+                warnings.add("Файл данных " + f.getPath() + " отсутствует в версии v" + v.getNumber());
+                continue;
+            }
+            long perGen = DataSplitter.range(rows, Fraction.ZERO, Fraction.of(1, Math.max(1, generators))).count();
+            if (perGen < perGenerator) {
+                warnings.add(String.format(Locale.ROOT, "Данные %s: после нарезки на %d генераторов на каждый приходится ~%d строк, "
+                        + "а ожидается ~%.0f итераций - данные закончатся (если они расходуются)", f.getPath(), generators,
+                        perGen, perGenerator));
             }
         }
     }

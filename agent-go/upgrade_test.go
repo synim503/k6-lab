@@ -78,7 +78,8 @@ func TestSavePermanentNeverTruncatesOnError(t *testing.T) {
 		if err != nil {
 			t.Fatal(err)
 		}
-		if strings.TrimSpace(string(b)) != "agent.token=perm-ok" || cfg.CurrentToken() != "perm-ok" {
+		wantProps := "agent.token=perm-ok\nagent.token.permanent=true"
+		if strings.TrimSpace(string(b)) != wantProps || cfg.CurrentToken() != "perm-ok" {
 			t.Fatalf("неожиданное содержимое %q / токен %q", string(b), cfg.CurrentToken())
 		}
 	})
@@ -165,17 +166,25 @@ func TestJournalStreamingCompactionAndNextSeqRecovery(t *testing.T) {
 	}
 	unacked := j4.Unacked()
 	hasExit := false
+	hasStatus := false
+	logCount := 0
 	for _, u := range unacked {
-		typ, _ := decodeType(u)
-		if typ == "LOG_BATCH" {
-			t.Fatalf("LOG_BATCH должен был быть вытеснен при переполнении: %s", u)
-		}
-		if typ == "EXIT" {
+		var hdr journalHeader
+		_ = json.Unmarshal(u, &hdr)
+		switch hdr.Type {
+		case "LOG_BATCH":
+			logCount++
+			if hdr.Seq != wantLastSeq {
+				t.Fatalf("старый LOG_BATCH seq=%d должен был быть вытеснен при переполнении (wantLastSeq=%d): %s", hdr.Seq, wantLastSeq, u)
+			}
+		case "K6_STATUS":
+			hasStatus = true
+		case "EXIT":
 			hasExit = true
 		}
 	}
-	if !hasExit {
-		t.Fatal("критичное событие EXIT было потеряно при компакции")
+	if !hasExit || !hasStatus || logCount > 1 {
+		t.Fatalf("некорректный результат вытеснения с гистерезисом: hasExit=%v hasStatus=%v logCount=%d", hasExit, hasStatus, logCount)
 	}
 }
 

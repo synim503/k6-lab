@@ -9,6 +9,9 @@ import org.springframework.http.HttpStatus;
 import org.springframework.http.ResponseEntity;
 import org.springframework.http.converter.HttpMessageNotReadableException;
 import org.springframework.security.access.AccessDeniedException;
+import org.springframework.security.core.Authentication;
+import org.springframework.security.core.GrantedAuthority;
+import org.springframework.security.core.context.SecurityContextHolder;
 import org.springframework.validation.FieldError;
 import org.springframework.web.bind.MethodArgumentNotValidException;
 import org.springframework.web.bind.MissingServletRequestParameterException;
@@ -16,6 +19,7 @@ import org.springframework.web.bind.annotation.ExceptionHandler;
 import org.springframework.web.bind.annotation.RestControllerAdvice;
 import org.springframework.web.method.annotation.MethodArgumentTypeMismatchException;
 import org.springframework.web.multipart.MaxUploadSizeExceededException;
+import ru.k6lab.server.mcp.McpManagementApiController;
 
 import java.io.IOException;
 import java.sql.SQLException;
@@ -24,8 +28,11 @@ import java.util.Map;
 import java.util.NoSuchElementException;
 import java.util.stream.Collectors;
 
-/** Единый JSON-формат ошибок для REST API React SPA (/api/v1/**) и встроенного MCP-сервера (/mcp/**). */
-@RestControllerAdvice(basePackages = {"ru.k6lab.server.api", "ru.k6lab.server.mcp", "ru.k6lab.server.tls"})
+/** Единый JSON-формат ошибок для REST API React SPA (/api/v1/**), исключая JSON-RPC транспорт /mcp. */
+@RestControllerAdvice(
+        basePackages = {"ru.k6lab.server.api", "ru.k6lab.server.tls"},
+        assignableTypes = {McpManagementApiController.class}
+)
 public class ApiExceptionHandler {
 
     private static final Logger log = LoggerFactory.getLogger(ApiExceptionHandler.class);
@@ -81,7 +88,14 @@ public class ApiExceptionHandler {
 
     @ExceptionHandler(IOException.class)
     public ResponseEntity<Map<String, Object>> ioError(IOException e) {
-        return error(HttpStatus.BAD_REQUEST, e.getMessage() != null ? e.getMessage() : "Ошибка ввода-вывода");
+        String errorId = ErrorRef.newId();
+        log.error("Ошибка ввода-вывода REST API [errorId={}]", errorId, e);
+        String msg = isAdminCaller()
+                ? "Ошибка ввода-вывода: " + ErrorRef.rootCause(e) + " (код ошибки " + errorId + ")"
+                : "Внутренняя ошибка ввода-вывода (код ошибки " + errorId + ")";
+        ResponseEntity<Map<String, Object>> resp = error(HttpStatus.INTERNAL_SERVER_ERROR, msg);
+        resp.getBody().put("errorId", errorId);
+        return resp;
     }
 
     @ExceptionHandler(Exception.class)
@@ -90,11 +104,25 @@ public class ApiExceptionHandler {
         log.error("Непредвиденная ошибка REST API [errorId={}]", errorId, e);
         String title = e instanceof DataAccessException || e instanceof SQLException || hasDatabaseCause(e)
                 ? "Внутренняя ошибка базы данных" : "Внутренняя ошибка сервера";
-        // код ошибки и короткая причина видны пользователю: по ним сразу находится полный стек в логе сервера
-        ResponseEntity<Map<String, Object>> resp = error(HttpStatus.INTERNAL_SERVER_ERROR,
-                title + ": " + ErrorRef.rootCause(e) + " (код ошибки " + errorId + ")");
+        String msg = isAdminCaller()
+                ? title + ": " + ErrorRef.rootCause(e) + " (код ошибки " + errorId + ")"
+                : title + " (код ошибки " + errorId + ")";
+        ResponseEntity<Map<String, Object>> resp = error(HttpStatus.INTERNAL_SERVER_ERROR, msg);
         resp.getBody().put("errorId", errorId);
         return resp;
+    }
+
+    private static boolean isAdminCaller() {
+        Authentication auth = SecurityContextHolder.getContext().getAuthentication();
+        if (auth == null || !auth.isAuthenticated() || auth.getAuthorities() == null) {
+            return false;
+        }
+        for (GrantedAuthority ga : auth.getAuthorities()) {
+            if ("ROLE_ADMIN".equals(ga.getAuthority())) {
+                return true;
+            }
+        }
+        return false;
     }
 
     private static boolean hasDatabaseCause(Throwable t) {

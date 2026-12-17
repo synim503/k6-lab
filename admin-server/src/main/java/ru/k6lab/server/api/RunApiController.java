@@ -123,7 +123,9 @@ public class RunApiController {
 
     public record ScheduleRunPayload(Long profileId, String runAt, String queuePosition,
                                      Integer count, List<Long> generatorIds, Boolean shift,
-                                     Map<String, Double> intensityPct, Map<String, String> env) {
+                                     Map<String, Double> intensityPct, Map<String, String> env, String envMode,
+                                     String httpDebug, List<String> flags, List<String> k6Flags,
+                                     Object liveControl, Double liveStartPct, Double liveMaxPct) {
     }
 
     public record ControlPayload(String action, Integer vus) {
@@ -145,11 +147,11 @@ public class RunApiController {
         Long firstValidProfileId = null;
         Map<Long, Integer> genCountByProfile = new LinkedHashMap<>();
         for (var p : profList) {
-            Integer pgc = load.profileGeneratorCount(id, p.id());
+            Integer pgc = LoadService.profileGeneratorCount(p);
             int effGens = pgc != null && pgc >= 1 ? pgc : Math.max(1, s.getGeneratorCount());
             genCountByProfile.put(p.id(), effGens);
             try {
-                var built = load.fromProfile(id, p.id());
+                var built = load.fromProfile(id, p);
                 RunPlan pp = planner.plan(id, effGens, built);
                 Map<String, Object> sum = summaryOf(p.name(), pp, built.env(), pp.operations().stream().map(o -> o.getName()).toList());
                 sum.put("generatorCount", effGens);
@@ -266,14 +268,21 @@ public class RunApiController {
     public Map<String, Object> scheduleRun(@PathVariable Long id, @RequestBody ScheduleRunPayload req, Principal user) {
         String by = user != null ? user.getName() : "system";
         List<Long> gids = req.generatorIds() != null ? req.generatorIds() : List.of();
-        Map<String, String> env = req.env() != null ? req.env() : Map.of();
+        Map<String, String> env = null;
+        if ("custom".equalsIgnoreCase(req.envMode())) {
+            env = req.env() != null ? req.env() : Map.of();
+        } else if (req.env() != null && !req.env().isEmpty()) {
+            env = req.env();
+        }
         Map<String, Double> pct = req.intensityPct() != null ? req.intensityPct() : Map.of();
+        Map<String, Object> liveCtrl = extractScheduleLiveControl(req.liveControl(), req.liveStartPct(), req.liveMaxPct());
+        List<String> flagNames = extractScheduleFlags(req.flags(), req.k6Flags(), req.httpDebug());
 
         if ("front".equalsIgnoreCase(req.queuePosition()) || "back".equalsIgnoreCase(req.queuePosition())) {
             ScheduledRunService.QueuePosition pos = "front".equalsIgnoreCase(req.queuePosition())
                     ? ScheduledRunService.QueuePosition.FRONT
                     : ScheduledRunService.QueuePosition.BACK;
-            var enq = schedule.enqueueParams(id, req.profileId(), gids, req.count(), env, pct, pos, by);
+            var enq = schedule.enqueueParams(id, req.profileId(), gids, req.count(), env, pct, pos, by, liveCtrl, flagNames);
             return Map.of(
                     "ok", true,
                     "scheduleId", enq.scheduleId(),
@@ -284,8 +293,56 @@ public class RunApiController {
 
         Instant runAt = (req.runAt() != null && !req.runAt().isBlank()) ? Instant.parse(req.runAt().trim()) : null;
         boolean shift = Boolean.TRUE.equals(req.shift());
-        long sid = schedule.schedule(id, runAt, gids, req.count(), env, pct, req.profileId(), by, shift);
+        long sid = schedule.schedule(id, runAt, gids, req.count(), env, pct, req.profileId(), by, shift, liveCtrl, flagNames);
         return Map.of("ok", true, "scheduleId", sid, "message", "Запуск поставлен в расписание (#" + sid + ")");
+    }
+
+    private static Map<String, Object> extractScheduleLiveControl(Object rawLive, Double startPct, Double maxPct) {
+        if (rawLive instanceof Map<?, ?> m && !m.isEmpty()) {
+            if (Boolean.FALSE.equals(m.get("enabled"))) {
+                return null;
+            }
+            Map<String, Object> out = new LinkedHashMap<>();
+            m.forEach((k, v) -> {
+                if (k != null && v != null) {
+                    out.put(String.valueOf(k), v);
+                }
+            });
+            if (!out.containsKey("startPct") && startPct != null) {
+                out.put("startPct", startPct);
+            }
+            if (!out.containsKey("maxPct") && maxPct != null) {
+                out.put("maxPct", maxPct);
+            }
+            return out;
+        }
+        if (Boolean.TRUE.equals(rawLive)) {
+            Map<String, Object> out = new LinkedHashMap<>();
+            out.put("startPct", startPct != null ? startPct : 100.0);
+            out.put("maxPct", maxPct != null ? maxPct : 200.0);
+            return out;
+        }
+        return null;
+    }
+
+    private static List<String> extractScheduleFlags(List<String> flags, List<String> k6Flags, String httpDebug) {
+        List<String> out = new ArrayList<>();
+        if (flags != null) {
+            out.addAll(flags);
+        }
+        if (k6Flags != null) {
+            for (String f : k6Flags) {
+                if (f != null && !out.contains(f)) {
+                    out.add(f);
+                }
+            }
+        }
+        if ("headers".equalsIgnoreCase(httpDebug)) {
+            out.add(K6Flag.HTTP_DEBUG.name());
+        } else if ("full".equalsIgnoreCase(httpDebug)) {
+            out.add(K6Flag.HTTP_DEBUG_FULL.name());
+        }
+        return K6Flag.parse(out).stream().map(Enum::name).toList();
     }
 
     @GetMapping("/runs")
@@ -296,10 +353,12 @@ public class RunApiController {
                                         @RequestParam(defaultValue = "0") int page,
                                         @RequestParam(defaultValue = "30") int size) {
         Page<Run> p = runs.searchFiltered(scriptId, status, group, q, Math.max(0, page), Math.min(100, Math.max(1, size)));
-        List<Map<String, Object>> activeDtos = runs.activeAndQueuedRuns().stream()
+        List<Run> filteredActive = runs.activeAndQueuedRuns().stream()
                 .filter(r -> scriptId == null || scriptId.equals(r.getScriptId()))
                 .sorted(Comparator.comparing(Run::getId).reversed())
-                .map(r -> DashboardApiController.toRunViewDto(runViews.view(r.getId())))
+                .toList();
+        List<Map<String, Object>> activeDtos = runViews.views(filteredActive).stream()
+                .map(DashboardApiController::toRunViewDto)
                 .toList();
         Map<String, Object> out = new LinkedHashMap<>();
         out.put("items", p.getContent().stream().map(DashboardApiController::toRunSummaryDto).toList());
@@ -336,11 +395,13 @@ public class RunApiController {
         RunViewService.RunView rv = runViews.view(id);
         Run r = rv.run();
         Map<String, Object> runDto = DashboardApiController.toRunViewDto(rv);
+        Map<String, Object> reportCfg = r.getReportConfig();
         runDto.put("initSec", r.getInitSec());
         runDto.put("k6Flags", r.getRequest() != null ? r.getRequest().get("k6Flags") : null);
         runDto.put("baselineRunId", runs.findBaselineRunId(r));
         runDto.put("isExternallyControlled", rv.canControl());
         runDto.put("liveControl", liveControlDto(r, rv.steps(), orchestrator.liveOpRates(r.getId())));
+        runDto.put("reportConfig", reportCfg);
 
         String grafanaUrl = null;
         String tpl = settings.get(ru.k6lab.server.settings.SettingsService.GRAFANA_URL_TPL, "");
@@ -351,6 +412,7 @@ public class RunApiController {
 
         Map<String, Object> out = new LinkedHashMap<>();
         out.put("run", runDto);
+        out.put("reportConfig", reportCfg);
         out.put("snapshot", rv.snapshot());
         out.put("steps", rv.steps());
         out.put("k6Config", r.getK6Config());
@@ -535,15 +597,25 @@ public class RunApiController {
         }
         double level = r.getRequest().get(RunService.LIVE_KEY) instanceof Map<?, ?> m && m.get("startPct") instanceof Number n
                 ? plan.levelFor(plan.vusFor(n.doubleValue())) : 100;
+        Map<String, Double> effectiveRates = liveRates;
         if (steps != null && !steps.isEmpty()) {
-            level = steps.stream().max(Comparator.comparingInt(ru.k6lab.server.run.RunStep::getStepNo)).get().getLevelPct();
+            ru.k6lab.server.run.RunStep lastStep = steps.stream()
+                    .max(Comparator.comparingInt(ru.k6lab.server.run.RunStep::getStepNo))
+                    .get();
+            level = lastStep.getLevelPct();
+            if ((effectiveRates == null || effectiveRates.isEmpty())
+                    && lastStep.getOpRates() != null && !lastStep.getOpRates().isEmpty()) {
+                effectiveRates = lastStep.getOpRates();
+            }
         }
         final double effLevel = level;
         List<Map<String, Object>> opDtos = new ArrayList<>();
+        double totalCurrentRate = 0.0;
         for (var o : plan.ops()) {
-            double curRate = liveRates != null && liveRates.containsKey(o.name())
-                    ? liveRates.get(o.name())
+            double curRate = effectiveRates != null && effectiveRates.containsKey(o.name())
+                    ? effectiveRates.get(o.name())
                     : Math.round(o.ratePerSec() * effLevel / 100.0 * 1000.0) / 1000.0;
+            totalCurrentRate += curRate;
             double curPct = o.ratePerSec() > 0 ? Math.round(curRate / o.ratePerSec() * 1000.0) / 10.0 : 0;
             Map<String, Object> om = new LinkedHashMap<>();
             om.put("name", o.name());
@@ -561,7 +633,9 @@ public class RunApiController {
         out.put("maxVus", plan.maxVus());
         out.put("pacingMs", plan.pacingMs());
         out.put("totalRatePerSec", plan.totalRatePerSec());
-        out.put("targetRatePerSec", plan.totalRatePerSec() * effLevel / 100.0);
+        out.put("targetRatePerSec", effectiveRates != null && !effectiveRates.isEmpty()
+                ? Math.round(totalCurrentRate * 1000.0) / 1000.0
+                : plan.totalRatePerSec() * effLevel / 100.0);
         out.put("stepPct", plan.vusAt100() > 0 ? Math.round(1000.0 / plan.vusAt100()) / 10.0 : 100);
         out.put("ops", opDtos);
         return out;
@@ -570,6 +644,7 @@ public class RunApiController {
     @GetMapping("/runs/{id}/results")
     public Map<String, Object> runResults(@PathVariable Long id,
                                           @RequestParam(defaultValue = "false") boolean refresh,
+                                          @RequestParam(defaultValue = "true") boolean includeCharts,
                                           @RequestParam(required = false) Boolean skipWarmup,
                                           @RequestParam(required = false) String warmup,
                                           @RequestParam(required = false) String time,
@@ -601,7 +676,7 @@ public class RunApiController {
         ru.k6lab.server.result.ChartStyle.SortDir effDir = parseSortDirParam(dir);
 
         List<Map<String, Object>> charts = List.of();
-        if (data != null && data.prometheusOk()) {
+        if (includeCharts && data != null && data.prometheusOk()) {
             try {
                 var imgs = reports.allChartsForEditor(run, snap, data, effAbs, effSort, effDir, effSkip, fromOffset, toOffset);
                 charts = imgs.stream().map(im -> {

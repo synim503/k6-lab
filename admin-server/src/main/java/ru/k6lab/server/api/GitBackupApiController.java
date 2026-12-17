@@ -93,6 +93,7 @@ public class GitBackupApiController {
     }
 
     @PostMapping("/push-script/{scriptId}")
+    @PreAuthorize("hasRole('ADMIN')")
     public ResponseEntity<Map<String, Object>> pushScript(@PathVariable Long scriptId,
                                                           Authentication auth) throws IOException {
         Long effRepoId = backup.getConfig().repoId();
@@ -109,6 +110,7 @@ public class GitBackupApiController {
     }
 
     @PostMapping("/inspect")
+    @PreAuthorize("hasRole('ADMIN')")
     public ResponseEntity<Map<String, Object>> inspect(@RequestBody(required = false) InspectPayload p) throws IOException {
         Long effRepoId = p != null && p.repoId() != null ? p.repoId() : backup.getConfig().repoId();
         try {

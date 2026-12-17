@@ -1,6 +1,7 @@
 package main
 
 import (
+	"bytes"
 	"os"
 	"strconv"
 	"strings"
@@ -40,6 +41,39 @@ func (s *SystemMetrics) Snapshot(k6 *string, agentVersion string, active []strin
 	}
 }
 
+// readFirstLine читает только первые <= 512 байт файла и возвращает первую строку без чтения десятков КБ и strings.Split.
+func readFirstLine(path string) string {
+	f, err := os.Open(path)
+	if err != nil {
+		return ""
+	}
+	defer f.Close()
+	var buf [512]byte
+	n, _ := f.Read(buf[:])
+	if n <= 0 {
+		return ""
+	}
+	b := buf[:n]
+	if i := bytes.IndexByte(b, '\n'); i >= 0 {
+		b = b[:i]
+	}
+	return string(b)
+}
+
+func readSmallFile(path string) string {
+	f, err := os.Open(path)
+	if err != nil {
+		return ""
+	}
+	defer f.Close()
+	var buf [2048]byte
+	n, _ := f.Read(buf[:])
+	if n <= 0 {
+		return ""
+	}
+	return string(buf[:n])
+}
+
 func readLines(path string) []string {
 	b, err := os.ReadFile(path)
 	if err != nil {
@@ -49,11 +83,11 @@ func readLines(path string) []string {
 }
 
 func (s *SystemMetrics) cpuPct() float64 {
-	lines := readLines("/proc/stat")
-	if len(lines) == 0 {
+	first := readFirstLine("/proc/stat")
+	if first == "" {
 		return 0
 	}
-	p := strings.Fields(lines[0])
+	p := strings.Fields(first)
 	if len(p) < 5 {
 		return 0
 	}
@@ -134,11 +168,11 @@ func (s *SystemMetrics) netRates() (int64, int64) {
 }
 
 func loadAvg() (float64, float64, float64) {
-	l := readLines("/proc/loadavg")
-	if len(l) == 0 {
+	first := readFirstLine("/proc/loadavg")
+	if first == "" {
 		return 0, 0, 0
 	}
-	p := strings.Fields(l[0])
+	p := strings.Fields(first)
 	if len(p) < 3 {
 		return 0, 0, 0
 	}
@@ -149,16 +183,52 @@ func loadAvg() (float64, float64, float64) {
 }
 
 func sockets() int {
-	for _, l := range readLines("/proc/net/sockstat") {
-		if strings.HasPrefix(l, "sockets:") {
+	return parseSockstat(readSmallFile("/proc/net/sockstat"), readSmallFile("/proc/net/sockstat6"))
+}
+
+// parseSockstat суммирует активные сокеты (sockets: used) и TCP TIME_WAIT (tw) из /proc/net/sockstat и /proc/net/sockstat6.
+func parseSockstat(sockstat, sockstat6 string) int {
+	used := 0
+	tw := 0
+	for _, rawLine := range strings.Split(sockstat, "\n") {
+		l := strings.TrimSpace(rawLine)
+		switch {
+		case strings.HasPrefix(l, "sockets:"):
 			f := strings.Fields(l)
-			if len(f) > 2 {
-				n, _ := strconv.Atoi(f[2])
-				return n
+			for i := 1; i+1 < len(f); i += 2 {
+				if f[i] == "used" {
+					if n, err := strconv.Atoi(f[i+1]); err == nil && n > 0 {
+						used += n
+					}
+				}
+			}
+		case strings.HasPrefix(l, "TCP:"):
+			f := strings.Fields(l)
+			for i := 1; i+1 < len(f); i += 2 {
+				if f[i] == "tw" {
+					if n, err := strconv.Atoi(f[i+1]); err == nil && n > 0 {
+						tw += n
+					}
+				}
 			}
 		}
 	}
-	return 0
+	if sockstat6 != "" {
+		for _, rawLine := range strings.Split(sockstat6, "\n") {
+			l := strings.TrimSpace(rawLine)
+			if strings.HasPrefix(l, "TCP6:") || strings.HasPrefix(l, "TCP:") {
+				f := strings.Fields(l)
+				for i := 1; i+1 < len(f); i += 2 {
+					if f[i] == "tw" {
+						if n, err := strconv.Atoi(f[i+1]); err == nil && n > 0 {
+							tw += n
+						}
+					}
+				}
+			}
+		}
+	}
+	return used + tw
 }
 
 func max64(a, b int64) int64 {

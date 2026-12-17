@@ -52,11 +52,16 @@ public class K6Tool {
     private volatile Path cachedVersionPath;
     private static final int MAX_OUTPUT_BYTES = 4 * 1024 * 1024;
     private static final java.util.concurrent.Semaphore INSPECT_SEMAPHORE = new java.util.concurrent.Semaphore(4);
-    private static final java.util.concurrent.ExecutorService STREAM_READER = java.util.concurrent.Executors.newCachedThreadPool(r -> {
+    private final java.util.concurrent.ExecutorService streamReader = java.util.concurrent.Executors.newCachedThreadPool(r -> {
         Thread t = new Thread(r, "k6tool-io");
         t.setDaemon(true);
         return t;
     });
+
+    @jakarta.annotation.PreDestroy
+    void shutdown() {
+        streamReader.shutdownNow();
+    }
 
     public K6Tool(AppProperties props, DistributionService distributions, StorageService storage) {
         this.props = props;
@@ -278,7 +283,7 @@ public class K6Tool {
         }
     }
 
-    private static Result exec(List<String> cmd, Path dir, Duration timeout) throws IOException {
+    private Result exec(List<String> cmd, Path dir, Duration timeout) throws IOException {
         ProcessBuilder pb = new ProcessBuilder(new ArrayList<>(cmd));
         if (dir != null) {
             pb.directory(dir.toFile());
@@ -305,28 +310,39 @@ public class K6Tool {
         env.put("K6_AUTO_EXTENSION_RESOLUTION", "false");
         Process p = pb.start();
         p.getOutputStream().close();
-        var out = java.util.concurrent.CompletableFuture.supplyAsync(() -> read(p.getInputStream()), STREAM_READER);
-        var err = java.util.concurrent.CompletableFuture.supplyAsync(() -> read(p.getErrorStream()), STREAM_READER);
+        var out = java.util.concurrent.CompletableFuture.supplyAsync(() -> read(p.getInputStream()), streamReader);
+        var err = java.util.concurrent.CompletableFuture.supplyAsync(() -> read(p.getErrorStream()), streamReader);
         try {
             if (!p.waitFor(timeout.toMillis(), TimeUnit.MILLISECONDS)) {
-                p.destroyForcibly();
+                killProcessTree(p);
                 out.cancel(true);
                 err.cancel(true);
                 return new Result(-1, "", "", true);
             }
             return new Result(p.exitValue(), out.get(5, TimeUnit.SECONDS), err.get(5, TimeUnit.SECONDS), false);
         } catch (InterruptedException e) {
-            p.destroyForcibly();
+            killProcessTree(p);
             out.cancel(true);
             err.cancel(true);
             Thread.currentThread().interrupt();
             throw new IOException("Прервано", e);
         } catch (java.util.concurrent.ExecutionException | java.util.concurrent.TimeoutException e) {
-            p.destroyForcibly();
+            killProcessTree(p);
             out.cancel(true);
             err.cancel(true);
             throw new IOException("Не удалось прочитать вывод k6", e);
         }
+    }
+
+    private static void killProcessTree(Process p) {
+        if (p == null) {
+            return;
+        }
+        try {
+            p.toHandle().descendants().forEach(ProcessHandle::destroyForcibly);
+        } catch (Exception ignored) {
+        }
+        p.destroyForcibly();
     }
 
     private static String read(InputStream in) {

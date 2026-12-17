@@ -84,6 +84,7 @@ public class ScriptApiController {
     @GetMapping
     public Map<String, Object> list() {
         List<Script> all = scripts.list();
+        List<Long> scriptIds = all.stream().map(Script::getId).toList();
         Map<Long, Integer> profCounts = profiles.countsByScript();
         Map<Long, Run> activeByScript = new HashMap<>();
         for (Run r : runs.activeRuns()) {
@@ -91,18 +92,21 @@ public class ScriptApiController {
                 activeByScript.putIfAbsent(r.getScriptId(), r);
             }
         }
+        List<GitRepo> repos = gitRepos.list();
         Map<Long, GitRepo> repoMap = new HashMap<>();
-        for (GitRepo r : gitRepos.list()) {
+        for (GitRepo r : repos) {
             repoMap.put(r.getId(), r);
         }
-        Map<Long, Run> lastRunByScript = runs.latestByScriptIds(all.stream().map(Script::getId).toList());
+        Map<Long, ScriptVersion> latestByScript = scripts.latestByScriptIds(scriptIds);
+        java.util.Set<Long> definedScripts = load.definedScriptIds(scriptIds, latestByScript);
+        Map<Long, Run> lastRunByScript = runs.latestByScriptIds(scriptIds);
 
         List<Map<String, Object>> items = new ArrayList<>(all.size());
         for (Script s : all) {
-            Optional<ScriptVersion> latest = scripts.latest(s.getId());
+            ScriptVersion latest = latestByScript.get(s.getId());
             Map<String, Object> dto = toScriptDto(s, repoMap.get(s.getGitRepoId()));
-            dto.put("latestVersion", latest.map(v -> toVersionSummaryDto(v, scripts.hasFiles(v))).orElse(null));
-            dto.put("loadDefined", load.isDefined(s.getId()));
+            dto.put("latestVersion", latest != null ? toVersionSummaryDto(latest, scripts.hasFiles(latest)) : null);
+            dto.put("loadDefined", definedScripts.contains(s.getId()));
             dto.put("profilesCount", profCounts.getOrDefault(s.getId(), 0));
             Run active = activeByScript.get(s.getId());
             dto.put("activeRun", active != null ? DashboardApiController.toRunSummaryDto(active) : null);
@@ -110,7 +114,7 @@ public class ScriptApiController {
             dto.put("lastRun", recent != null ? DashboardApiController.toRunSummaryDto(recent) : null);
             items.add(dto);
         }
-        return Map.of("items", items, "gitRepos", gitRepos.list().stream().map(GitRepoApiController::toRepoDto).toList());
+        return Map.of("items", items, "gitRepos", repos.stream().map(GitRepoApiController::toRepoDto).toList());
     }
 
     @PostMapping

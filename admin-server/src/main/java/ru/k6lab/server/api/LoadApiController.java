@@ -124,6 +124,7 @@ public class LoadApiController {
                     .orElseThrow(() -> new IllegalArgumentException("Профиль не найден"));
             f = LoadJson.fromJson(p.data());
             load.filterAndCompleteForActiveVersion(id, f);
+            LoadService.populateWarmupDurationFromOps(f);
             loadedProfileId = p.id();
             loadedProfileName = p.name();
         }
@@ -198,23 +199,8 @@ public class LoadApiController {
     @PostMapping("/profile")
     public Map<String, Object> saveProfile(@PathVariable Long id, @RequestBody SaveProfilePayload req, Principal user) {
         String name = req.profileName() == null ? "" : req.profileName().strip();
-        if (name.isEmpty() || name.length() > 120) {
-            throw new IllegalArgumentException("Название профиля: от 1 до 120 символов");
-        }
         LoadForm f = prepareForm(req.form(), req.env(), req.baseWarmupDuration());
-        load.filterAndCompleteForActiveVersion(id, f);
-        if (f.getOps() != null) {
-            f.getOps().removeIf(LoadForm.OpForm::blank);
-            f.getOps().forEach(LoadForm.OpForm::parseScenario);
-        }
-        if (f.getOps() == null || f.getOps().stream().noneMatch(LoadForm.OpForm::isEnabled)) {
-            throw new IllegalArgumentException("В профиле нет включённых операций");
-        }
-        load.build(id, f);
-        String who = user != null ? user.getName() : "system";
-        LoadForm toStore = load.withPreservedInactiveProfileOps(id, name, f);
-        var saved = profiles.save(id, name, req.folder(), LoadJson.toJson(toStore), who);
-        load.filterAndCompleteForActiveVersion(id, f);
+        var saved = load.saveProfile(id, name, req.folder(), f, user != null ? user.getName() : "system");
         Script s = scripts.get(id);
         int gens = Math.max(1, f.getGeneratorCount() != null ? f.getGeneratorCount() : s.getGeneratorCount());
         Map<String, Object> state = buildLoadState(s, f, gens, saved.id(), name);
@@ -394,6 +380,7 @@ public class LoadApiController {
         }
         if (baseWarmupDuration != null) {
             f.setBaseWarmupDuration(baseWarmupDuration);
+            f.setBaseConfigSubmitted(true);
         }
         if (f.getOps() == null) {
             f.setOps(new ArrayList<>());
@@ -465,8 +452,11 @@ public class LoadApiController {
         out.put("form", f);
         out.put("env", LoadForm.parseKv(f.getEnvText()));
         out.put("baseWarmupDuration", f.getBaseWarmupDuration());
+        var auth = org.springframework.security.core.context.SecurityContextHolder.getContext().getAuthentication();
+        boolean canReadSecrets = auth != null && auth.getAuthorities().stream()
+                .anyMatch(a -> "ROLE_ADMIN".equals(a.getAuthority()) || "ROLE_USER".equals(a.getAuthority()));
         out.put("profiles", serializeProfiles(id, profList));
-        out.put("secretNames", secrets.list().stream().map(Secret::getName).toList());
+        out.put("secretNames", canReadSecrets ? secrets.list().stream().map(Secret::getName).toList() : List.of());
         out.put("scriptCharts", chartTemplates.list(id));
         out.put("chartVariables", chartVariables.list(id));
         out.put("staleOps", List.of());

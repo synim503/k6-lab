@@ -51,10 +51,35 @@ public class RunViewService {
 
     public RunView view(Long runId) {
         Run run = runService.get(runId);
+        return buildView(run, runService.stepsOf(runId), runService.generatorsOf(runId), settings.prometheus().configured());
+    }
+
+    /** Пакетное построение представлений запусков без N+1 запросов к run, run_step и run_generator. */
+    public List<RunView> views(List<Run> runs) {
+        if (runs == null || runs.isEmpty()) {
+            return List.of();
+        }
+        List<Long> ids = runs.stream().map(Run::getId).toList();
+        java.util.Map<Long, List<RunStep>> stepsByRun = runService.stepsByRunIds(ids);
+        java.util.Map<Long, List<RunGenerator>> gensByRun = runService.generatorsByRunIds(ids);
+        boolean promConfigured = settings.prometheus().configured();
+        List<RunView> out = new java.util.ArrayList<>(runs.size());
+        for (Run run : runs) {
+            out.add(buildView(
+                    run,
+                    stepsByRun.getOrDefault(run.getId(), List.of()),
+                    gensByRun.getOrDefault(run.getId(), List.of()),
+                    promConfigured
+            ));
+        }
+        return out;
+    }
+
+    private RunView buildView(Run run, List<RunStep> steps, List<RunGenerator> assignedGens, boolean promConfigured) {
+        Long runId = run.getId();
         RunSnapshot snap = runService.snapshot(run);
-        List<RunStep> steps = runService.stepsOf(runId);
         var live = orchestrator.liveGenerators(runId);
-        List<GenView> gens = runService.generatorsOf(runId).stream().map(rg -> {
+        List<GenView> gens = assignedGens.stream().map(rg -> {
             var lg = live.stream().filter(l -> l.generatorId() == (rg.getGeneratorId() == null ? -1 : rg.getGeneratorId())).findFirst().orElse(null);
             var m = rg.getGeneratorId() == null ? null : metrics.latest(rg.getGeneratorId());
             Double cpu = m == null ? null : m.hb().cpuPct();
@@ -76,7 +101,7 @@ public class RunViewService {
             // k6 ещё инициализирует скрипт: нагрузки нет, шкалу запуска показывать рано
             // «нагрузки нет» - только если реальный старт определяется по Prometheus (он настроен) и ни один генератор не показывает работающих VU или итераций
             boolean loadSeen = live.stream().anyMatch(l -> l.vus() > 0 || l.iterations() > 0);
-            if (run.getStatus() == RunStatus.RUNNING && run.getInitSec() == null && elapsed >= 15 && settings.prometheus().configured() && !loadSeen) {
+            if (run.getStatus() == RunStatus.RUNNING && run.getInitSec() == null && elapsed >= 15 && promConfigured && !loadSeen) {
                 initializing = true;
                 initElapsed = elapsed;
                 elapsed = 0;

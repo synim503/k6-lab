@@ -122,6 +122,11 @@ public class Run extends Auditable {
     @Column(name = "created_by")
     private String createdBy;
 
+    /** Сохранённые настройки отчёта этого прогона (нормализованная карта ReportConfig). */
+    public Map<String, Object> getReportConfig() {
+        return ru.k6lab.server.result.ReportConfig.fromRun(this).toMap();
+    }
+
     /** Статус с явной проверкой допустимости перехода. */
     public void transitionTo(RunStatus next) {
         this.status = status.transitionTo(next);

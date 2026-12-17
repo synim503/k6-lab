@@ -95,6 +95,23 @@ interface QueryDiag {
   error?: string | null;
 }
 
+interface ChartQueryDraft {
+  _qid: string;
+  promql: string;
+  legend: string;
+  sourceId?: number | null;
+}
+
+let nextChartQueryUid = 0;
+function mkChartQuery(promql = '', legend = '', sourceId: number | null = null): ChartQueryDraft {
+  return {
+    _qid: `cq-${++nextChartQueryUid}`,
+    promql,
+    legend,
+    sourceId,
+  };
+}
+
 export function ChartsStudioPage() {
   const { id } = useParams<{ id: string }>();
   const confirm = useConfirm();
@@ -115,12 +132,12 @@ export function ChartsStudioPage() {
   const [name, setName] = useState('');
   const [unit, setUnit] = useState('');
   const [enabled, setEnabled] = useState(true);
-  const [queries, setQueries] = useState<{ promql: string; legend: string; sourceId?: number | null }[]>([{ promql: '', legend: '' }]);
+  const [queries, setQueries] = useState<ChartQueryDraft[]>(() => [mkChartQuery()]);
   const [chartVarRows, setChartVarRows] = useState<{ name: string; value: string }[]>([]);
   const [baselineJson, setBaselineJson] = useState('');
   const [saving, setSaving] = useState(false);
 
-  const queryTaRefs = useRef<(HTMLTextAreaElement | null)[]>([]);
+  const queryTaRefs = useRef<Record<string, HTMLTextAreaElement | null>>({});
 
   // Preview state
   const [previewSrc, setPreviewSrc] = useState<string>('live:15');
@@ -133,8 +150,8 @@ export function ChartsStudioPage() {
     seriesCount: number;
     elapsedMs: number;
   } | null>(null);
-  const [queryDiags, setQueryDiags] = useState<Record<number, QueryDiag>>({});
-  const [expandedDiagIdx, setExpandedDiagIdx] = useState<Record<number, boolean>>({});
+  const [queryDiags, setQueryDiags] = useState<Record<string, QueryDiag>>({});
+  const [expandedDiagByKey, setExpandedDiagByKey] = useState<Record<string, boolean>>({});
   const [previewLoading, setPreviewLoading] = useState(false);
   const [zoomOpen, setZoomOpen] = useState(false);
   const previewAbortRef = useRef<AbortController | null>(null);
@@ -171,6 +188,50 @@ export function ChartsStudioPage() {
   const [stSkipWarmup, setStSkipWarmup] = useState(false);
   const [savingStyle, setSavingStyle] = useState(false);
 
+  const rawStylePreviewUrl = useMemo(() => {
+    const sp = new URLSearchParams({
+      theme: stTheme,
+      width: String(stWidth),
+      height: String(stHeight),
+      legend: stLegend,
+      stats: String(stStats),
+      maxLegend: String(stMaxLegend),
+      autoWidth: String(stAutoWidth),
+      sortBy: stSortBy,
+      sortDir: stSortDir,
+      timeAxis: stAbsTime ? 'abs' : 'rel',
+      skipWarmup: String(stSkipWarmup),
+      seriesCount: '6',
+    });
+    return `/settings/report-charts/preview.png?${sp.toString()}`;
+  }, [
+    stTheme,
+    stWidth,
+    stHeight,
+    stLegend,
+    stStats,
+    stMaxLegend,
+    stAutoWidth,
+    stSortBy,
+    stSortDir,
+    stAbsTime,
+    stSkipWarmup,
+  ]);
+
+  const [debouncedStylePreviewUrl, setDebouncedStylePreviewUrl] = useState(rawStylePreviewUrl);
+  useEffect(() => {
+    if (!styleOpen) return;
+    const timer = window.setTimeout(() => {
+      setDebouncedStylePreviewUrl(rawStylePreviewUrl);
+    }, 350);
+    return () => window.clearTimeout(timer);
+  }, [styleOpen, rawStylePreviewUrl]);
+
+  const invalidateScriptChartCaches = useCallback(() => {
+    qc.invalidateQueries({ queryKey: ['script-charts', id] });
+    qc.invalidateQueries({ queryKey: ['script-load', id] });
+  }, [qc, id]);
+
   const { data, isLoading } = useQuery({
     queryKey: ['script-charts', id],
     queryFn: () => apiFetch(`/api/v1/scripts/${id}/charts`),
@@ -197,7 +258,7 @@ export function ChartsStudioPage() {
   );
 
   const isDirty = baselineJson !== '' && currentSnapshot !== baselineJson;
-  useUnsavedChangesGuard(isDirty);
+  useUnsavedChangesGuard(canEdit && isDirty);
 
   const buildChartVarsMap = useCallback((rows: { name: string; value: string }[]) => {
     const out: Record<string, string> = {};
@@ -213,7 +274,7 @@ export function ChartsStudioPage() {
       override?: {
         name: string;
         unit: string;
-        queries: { promql: string; legend: string; sourceId?: number | null }[];
+        queries: ChartQueryDraft[];
         chartVars: { name: string; value: string }[];
       }
     ) => {
@@ -245,6 +306,8 @@ export function ChartsStudioPage() {
         minutes = Number(previewSrc.slice(5)) || 15;
       }
 
+      const qidsSnapshot = targetQueries.map((q) => q._qid);
+
       try {
         const res = await apiFetch(`/api/v1/scripts/${id}/charts/preview`, {
           method: 'POST',
@@ -252,7 +315,7 @@ export function ChartsStudioPage() {
           body: {
             name: targetName || 'Предпросмотр',
             unit: targetUnit,
-            // Сохраняем 1:1 индексы для точной привязки QueryDiag!
+            // Сохраняем 1:1 соответствие со стабильными _qid запросов
             queries: targetQueries.map((q) => ({ promql: q.promql, legend: q.legend, sourceId: q.sourceId ?? null })),
             variables: buildChartVarsMap(targetVars),
             runId,
@@ -260,9 +323,10 @@ export function ChartsStudioPage() {
           },
         });
 
-        const diagMap: Record<number, QueryDiag> = {};
+        const diagMap: Record<string, QueryDiag> = {};
         (res.queries || []).forEach((qd: QueryDiag) => {
-          diagMap[qd.index] = qd;
+          const qid = qidsSnapshot[qd.index];
+          if (qid) diagMap[qid] = qd;
         });
         setQueryDiags(diagMap);
 
@@ -308,13 +372,13 @@ export function ChartsStudioPage() {
       setPreviewErr(null);
       setPreviewMeta(null);
       setQueryDiags({});
-      setExpandedDiagIdx({});
+      setExpandedDiagByKey({});
 
       if (!tpl) {
         setSelectedId(null);
         const defName = '';
         const defUnit = '';
-        const defQs = [{ promql: '', legend: '' }];
+        const defQs = [mkChartQuery()];
         const defVars: { name: string; value: string }[] = [];
         setName(defName);
         setUnit(defUnit);
@@ -329,10 +393,10 @@ export function ChartsStudioPage() {
       const tName = tpl.name || '';
       const tUnit = tpl.unit || '';
       const tEn = tpl.enabled !== false;
-      const tQs =
+      const tQs: ChartQueryDraft[] =
         tpl.queries?.length > 0
-          ? tpl.queries.map((q: any) => ({ promql: q.promql || '', legend: q.legend || '', sourceId: normalizeSourceId(q.sourceId) }))
-          : [{ promql: '', legend: '' }];
+          ? tpl.queries.map((q: any) => mkChartQuery(q.promql || '', q.legend || '', normalizeSourceId(q.sourceId)))
+          : [mkChartQuery()];
       const tVars = Object.entries(tpl.variables || {}).map(([k, v]) => ({
         name: k,
         value: String(v ?? ''),
@@ -370,11 +434,14 @@ export function ChartsStudioPage() {
 
   const handleSaveChart = async (e?: React.FormEvent) => {
     if (e) e.preventDefault();
+    if (!canEdit) return;
     if (!name.trim()) {
       toast.error('Введите заголовок графика');
       return;
     }
-    const nonEmptyQueries = queries.filter((q) => q.promql.trim());
+    const nonEmptyQueries = queries
+      .filter((q) => q.promql.trim())
+      .map(({ promql, legend, sourceId }) => ({ promql, legend, sourceId: sourceId ?? null }));
     if (nonEmptyQueries.length === 0) {
       toast.error('Введите хотя бы один PromQL-запрос');
       return;
@@ -394,6 +461,7 @@ export function ChartsStudioPage() {
       });
       setTemplates(res.templates || []);
       if (res.template) loadIntoEditor(res.template, false);
+      invalidateScriptChartCaches();
       toast.success(res.message || 'График сохранён');
     } catch (err: any) {
       toast.error(err.message);
@@ -483,12 +551,14 @@ export function ChartsStudioPage() {
   }, [templates, searchText, filterMode]);
 
   const reorderTemplates = async (nextOrderedIds: number[]) => {
+    if (!canEdit) return;
     try {
       const res = await apiFetch(`/api/v1/scripts/${id}/charts/reorder`, {
         method: 'POST',
         body: { ids: nextOrderedIds },
       });
       setTemplates(res.templates || []);
+      invalidateScriptChartCaches();
     } catch (err: any) {
       toast.error(err.message);
     }
@@ -593,9 +663,14 @@ export function ChartsStudioPage() {
               title="Экспортировать графики и переменные в JSON дашборда Grafana (совместим с импортом в Grafana и k6-lab)"
               onClick={() => {
                 const srcList = checkedIds.size > 0 ? templates.filter((t) => checkedIds.has(t.id)) : templates;
+                const scriptVarsObj: Record<string, string> = {};
                 const varMap = new Map<string, string>();
                 variables.forEach((v: any) => {
-                  if (v.name) varMap.set(v.name, v.value || '');
+                  if (v.name) {
+                    const valStr = String(v.value ?? '');
+                    scriptVarsObj[v.name] = valStr;
+                    varMap.set(v.name, valStr);
+                  }
                 });
                 srcList.forEach((t: any) => {
                   if (t.variables && typeof t.variables === 'object') {
@@ -605,8 +680,16 @@ export function ChartsStudioPage() {
                   }
                 });
                 const payload = {
+                  x_k6lab: {
+                    version: 1,
+                    variables: scriptVarsObj,
+                  },
                   dashboard: {
                     title: `${data.script?.name || 'script'} — графики отчёта`,
+                    x_k6lab: {
+                      version: 1,
+                      variables: scriptVarsObj,
+                    },
                     templating: {
                       list: Array.from(varMap.entries()).map(([vName, vVal]) => ({
                         name: vName,
@@ -614,18 +697,33 @@ export function ChartsStudioPage() {
                         current: { value: vVal, text: vVal },
                       })),
                     },
-                    panels: srcList.map((t: any, pIdx: number) => ({
-                      id: pIdx + 1,
-                      type: 'timeseries',
-                      title: t.name,
-                      fieldConfig: { defaults: { unit: t.unit || '' } },
-                      targets: (t.queries || []).map((q: any, qIdx: number) => ({
-                        refId: String.fromCharCode(65 + (qIdx % 26)),
-                        datasource: { type: 'prometheus' },
-                        expr: q.promql || '',
-                        legendFormat: q.legend || '',
-                      })),
-                    })),
+                    panels: srcList.map((t: any, pIdx: number) => {
+                      const panelVars =
+                        t.variables && typeof t.variables === 'object' ? { ...t.variables } : {};
+                      const firstSourceId = normalizeSourceId(
+                        (t.queries || []).find((q: any) => normalizeSourceId(q.sourceId) != null)?.sourceId
+                      );
+                      return {
+                        id: pIdx + 1,
+                        type: 'timeseries',
+                        title: t.name,
+                        fieldConfig: { defaults: { unit: t.unit || '' } },
+                        x_k6lab: {
+                          enabled: t.enabled !== false,
+                          sourceId: firstSourceId,
+                          variables: panelVars,
+                        },
+                        targets: (t.queries || []).map((q: any, qIdx: number) => ({
+                          refId: String.fromCharCode(65 + (qIdx % 26)),
+                          datasource: { type: 'prometheus' },
+                          expr: q.promql || '',
+                          legendFormat: q.legend || '',
+                          x_k6lab: {
+                            sourceId: normalizeSourceId(q.sourceId),
+                          },
+                        })),
+                      };
+                    }),
                   },
                 };
                 const blob = new Blob([JSON.stringify(payload, null, 2)], { type: 'application/json' });
@@ -654,17 +752,43 @@ export function ChartsStudioPage() {
             <button
               type="button"
               onClick={() => {
-                setStTheme(chartStyle.theme || 'DARK');
-                setStWidth(chartStyle.width || 1100);
-                setStHeight(chartStyle.height || 320);
-                setStLegend(chartStyle.legend || 'BOTTOM');
-                setStStats(chartStyle.stats !== false);
-                setStMaxLegend(chartStyle.maxLegend || 20);
-                setStAutoWidth(chartStyle.autoWidth !== false);
-                setStSortBy(chartStyle.sortBy || 'NONE');
-                setStSortDir(chartStyle.sortDir || 'DESC');
-                setStAbsTime(!!chartStyle.absoluteTime);
-                setStSkipWarmup(!!chartStyle.skipWarmup);
+                const nextTheme = chartStyle.theme || 'DARK';
+                const nextWidth = chartStyle.width || 1100;
+                const nextHeight = chartStyle.height || 320;
+                const nextLegend = chartStyle.legend || 'BOTTOM';
+                const nextStats = chartStyle.stats !== false;
+                const nextMaxLegend = chartStyle.maxLegend || 20;
+                const nextAutoWidth = chartStyle.autoWidth !== false;
+                const nextSortBy = chartStyle.sortBy || 'NONE';
+                const nextSortDir = chartStyle.sortDir || 'DESC';
+                const nextAbsTime = !!chartStyle.absoluteTime;
+                const nextSkipWarmup = !!chartStyle.skipWarmup;
+                setStTheme(nextTheme);
+                setStWidth(nextWidth);
+                setStHeight(nextHeight);
+                setStLegend(nextLegend);
+                setStStats(nextStats);
+                setStMaxLegend(nextMaxLegend);
+                setStAutoWidth(nextAutoWidth);
+                setStSortBy(nextSortBy);
+                setStSortDir(nextSortDir);
+                setStAbsTime(nextAbsTime);
+                setStSkipWarmup(nextSkipWarmup);
+                const sp = new URLSearchParams({
+                  theme: nextTheme,
+                  width: String(nextWidth),
+                  height: String(nextHeight),
+                  legend: nextLegend,
+                  stats: String(nextStats),
+                  maxLegend: String(nextMaxLegend),
+                  autoWidth: String(nextAutoWidth),
+                  sortBy: nextSortBy,
+                  sortDir: nextSortDir,
+                  timeAxis: nextAbsTime ? 'abs' : 'rel',
+                  skipWarmup: String(nextSkipWarmup),
+                  seriesCount: '6',
+                });
+                setDebouncedStylePreviewUrl(`/settings/report-charts/preview.png?${sp.toString()}`);
                 setStyleOpen(true);
               }}
               className="inline-flex items-center gap-1 rounded-lg border border-slate-200 bg-slate-50 px-2.5 py-1 text-slate-600 hover:bg-indigo-50 hover:border-indigo-200 hover:text-indigo-700 cursor-pointer transition-colors"
@@ -688,6 +812,7 @@ export function ChartsStudioPage() {
                 setTemplates(res.templates || []);
                 setCheckedIds(new Set());
                 loadIntoEditor(null, false);
+                invalidateScriptChartCaches();
                 toast.info('Все графики удалены');
               }}
             >
@@ -764,7 +889,7 @@ export function ChartsStudioPage() {
                     Выбрать все ({checkedIds.size})
                   </label>
 
-                  {checkedIds.size > 0 && (
+                  {canEdit && checkedIds.size > 0 && (
                     <div className="flex items-center gap-1">
                       <Button
                         variant="outline"
@@ -775,6 +900,8 @@ export function ChartsStudioPage() {
                             body: { ids: Array.from(checkedIds), enabled: true },
                           });
                           setTemplates(res.templates || []);
+                          if (selectedId && checkedIds.has(selectedId)) setEnabled(true);
+                          invalidateScriptChartCaches();
                           toast.success(`Включено: ${res.count}`);
                         }}
                       >
@@ -789,6 +916,8 @@ export function ChartsStudioPage() {
                             body: { ids: Array.from(checkedIds), enabled: false },
                           });
                           setTemplates(res.templates || []);
+                          if (selectedId && checkedIds.has(selectedId)) setEnabled(false);
+                          invalidateScriptChartCaches();
                           toast.success(`Выключено: ${res.count}`);
                         }}
                       >
@@ -813,6 +942,7 @@ export function ChartsStudioPage() {
                           if (selectedId && ids.includes(selectedId)) {
                             loadIntoEditor(res.templates?.[0] || null, false);
                           }
+                          invalidateScriptChartCaches();
                         }}
                       >
                         Удалить
@@ -841,11 +971,15 @@ export function ChartsStudioPage() {
               return (
                 <div
                   key={t.id}
-                  draggable={!searchText.trim() && filterMode === 'all'}
-                  onDragStart={() => setDragSrcId(t.id)}
-                  onDragOver={(e) => e.preventDefault()}
+                  draggable={canEdit && !searchText.trim() && filterMode === 'all'}
+                  onDragStart={() => {
+                    if (canEdit) setDragSrcId(t.id);
+                  }}
+                  onDragOver={(e) => {
+                    if (canEdit) e.preventDefault();
+                  }}
                   onDrop={() => {
-                    if (dragSrcId == null || dragSrcId === t.id) return;
+                    if (!canEdit || dragSrcId == null || dragSrcId === t.id) return;
                     const ids = templates.map((x) => x.id);
                     const from = ids.indexOf(dragSrcId);
                     const to = ids.indexOf(t.id);
@@ -856,7 +990,7 @@ export function ChartsStudioPage() {
                     reorderTemplates(ids);
                   }}
                   onClick={async () => {
-                    if (!isSelected) {
+                    if (!isSelected && canEdit) {
                       const ok = await confirmDiscardIfDirty(isDirty, confirm);
                       if (!ok) return;
                     }
@@ -869,7 +1003,7 @@ export function ChartsStudioPage() {
                   } ${!t.enabled ? 'opacity-65' : ''}`}
                 >
                   <div className="flex items-center gap-2">
-                    <GripVertical className="h-3.5 w-3.5 text-slate-300 shrink-0 cursor-grab" />
+                    {canEdit && <GripVertical className="h-3.5 w-3.5 text-slate-300 shrink-0 cursor-grab" />}
                     <input
                       type="checkbox"
                       checked={checkedIds.has(t.id)}
@@ -888,27 +1022,33 @@ export function ChartsStudioPage() {
                       onClick={(ev) => ev.stopPropagation()}
                       className="flex items-center gap-1 shrink-0"
                     >
-                      <button
-                        type="button"
-                        disabled={globalIdx <= 0}
-                        title="Выше в отчёте"
-                        onClick={() => moveTemplateByOffset(t.id, -1)}
-                        className="opacity-0 group-hover:opacity-100 rounded p-0.5 text-slate-400 hover:bg-slate-200/60 hover:text-slate-700 disabled:opacity-20 cursor-pointer"
-                      >
-                        <ArrowUp className="h-3 w-3" />
-                      </button>
-                      <button
-                        type="button"
-                        disabled={globalIdx >= templates.length - 1}
-                        title="Ниже в отчёте"
-                        onClick={() => moveTemplateByOffset(t.id, 1)}
-                        className="opacity-0 group-hover:opacity-100 rounded p-0.5 text-slate-400 hover:bg-slate-200/60 hover:text-slate-700 disabled:opacity-20 cursor-pointer"
-                      >
-                        <ArrowDown className="h-3 w-3" />
-                      </button>
+                      {canEdit && (
+                        <>
+                          <button
+                            type="button"
+                            disabled={globalIdx <= 0}
+                            title="Выше в отчёте"
+                            onClick={() => moveTemplateByOffset(t.id, -1)}
+                            className="opacity-0 group-hover:opacity-100 rounded p-0.5 text-slate-400 hover:bg-slate-200/60 hover:text-slate-700 disabled:opacity-20 cursor-pointer"
+                          >
+                            <ArrowUp className="h-3 w-3" />
+                          </button>
+                          <button
+                            type="button"
+                            disabled={globalIdx >= templates.length - 1}
+                            title="Ниже в отчёте"
+                            onClick={() => moveTemplateByOffset(t.id, 1)}
+                            className="opacity-0 group-hover:opacity-100 rounded p-0.5 text-slate-400 hover:bg-slate-200/60 hover:text-slate-700 disabled:opacity-20 cursor-pointer"
+                          >
+                            <ArrowDown className="h-3 w-3" />
+                          </button>
+                        </>
+                      )}
                       <Switch
                         checked={!!t.enabled}
+                        disabled={!canEdit}
                         onChange={async (en) => {
+                          if (!canEdit) return;
                           await apiFetch(`/api/v1/scripts/${id}/charts/${t.id}/toggle`, {
                             method: 'POST',
                             body: { enabled: en },
@@ -917,6 +1057,7 @@ export function ChartsStudioPage() {
                             prev.map((item) => (item.id === t.id ? { ...item, enabled: en } : item))
                           );
                           if (selectedId === t.id) setEnabled(en);
+                          invalidateScriptChartCaches();
                         }}
                       />
                     </div>
@@ -947,11 +1088,13 @@ export function ChartsStudioPage() {
                 <p className="text-[11px] text-slate-500">
                   Создайте график вручную в конструкторе справа, импортируйте дашборд Grafana или скопируйте графики из другого скрипта.
                 </p>
-                <div className="flex flex-wrap justify-center gap-1.5">
-                  <Button variant="outline" size="xs" onClick={() => setGrafanaOpen(true)}>
-                    Импорт Grafana
-                  </Button>
-                </div>
+                {canEdit && (
+                  <div className="flex flex-wrap justify-center gap-1.5">
+                    <Button variant="outline" size="xs" onClick={() => setGrafanaOpen(true)}>
+                      Импорт Grafana
+                    </Button>
+                  </div>
+                )}
               </div>
             )}
           </CardBody>
@@ -964,11 +1107,11 @@ export function ChartsStudioPage() {
               <span className="font-semibold text-sm">
                 {selectedId ? `Редактирование графика #${selectedId}` : 'Конструктор нового графика'}
               </span>
-              {isDirty && <Badge variant="warning">● Изменено</Badge>}
+              {canEdit && isDirty && <Badge variant="warning">● Изменено</Badge>}
             </div>
 
             <div className="flex flex-wrap items-center gap-1.5">
-              {isDirty && (
+              {canEdit && isDirty && (
                 <Button
                   variant="outline"
                   size="xs"
@@ -994,6 +1137,7 @@ export function ChartsStudioPage() {
                       });
                       setTemplates(res.templates || []);
                       if (res.template) loadIntoEditor(res.template, false);
+                      invalidateScriptChartCaches();
                       toast.success(res.message || 'Создана копия');
                     }}
                   >
@@ -1014,6 +1158,7 @@ export function ChartsStudioPage() {
                       });
                       setTemplates(res.templates || []);
                       loadIntoEditor(res.templates?.[0] || null, false);
+                      invalidateScriptChartCaches();
                     }}
                   >
                     <Trash2 className="h-3.5 w-3.5" />
@@ -1031,6 +1176,7 @@ export function ChartsStudioPage() {
                   <label className="block text-slate-600 font-medium">Заголовок графика *</label>
                   <Input
                     required
+                    disabled={!canEdit}
                     value={name}
                     onChange={(e) => setName(e.target.value)}
                     placeholder="Утилизация CPU серверов ($env)"
@@ -1046,6 +1192,7 @@ export function ChartsStudioPage() {
                   <label className="block text-slate-600 font-medium">Единица измерения</label>
                   <Input
                     list="chart-unit-options"
+                    disabled={!canEdit}
                     value={unit}
                     onChange={(e) => setUnit(e.target.value)}
                     placeholder="%, мс, оп/с, Б/с"
@@ -1064,6 +1211,7 @@ export function ChartsStudioPage() {
                 <div className="sm:col-span-2 pt-6">
                   <Switch
                     checked={enabled}
+                    disabled={!canEdit}
                     onChange={setEnabled}
                     label={<span className="text-xs font-medium">В отчёте</span>}
                   />
@@ -1076,18 +1224,20 @@ export function ChartsStudioPage() {
                   <span className="font-semibold text-slate-700">
                     Локальные переменные графика ({chartVarRows.filter((r) => r.name.trim()).length})
                   </span>
-                  <Button
-                    type="button"
-                    variant="outline"
-                    size="xs"
-                    onClick={() => setChartVarRows((prev) => [...prev, { name: '', value: '' }])}
-                  >
-                    <Plus className="h-3 w-3" />
-                    Переменная графика
-                  </Button>
+                  {canEdit && (
+                    <Button
+                      type="button"
+                      variant="outline"
+                      size="xs"
+                      onClick={() => setChartVarRows((prev) => [...prev, { name: '', value: '' }])}
+                    >
+                      <Plus className="h-3 w-3" />
+                      Переменная графика
+                    </Button>
+                  )}
                 </div>
 
-                {missingEditorVars.length > 0 && (
+                {canEdit && missingEditorVars.length > 0 && (
                   <div className="flex flex-wrap items-center gap-1.5 rounded-lg border border-amber-200 bg-amber-50 px-2.5 py-1.5 text-[11px] text-amber-900">
                     <AlertTriangle className="h-3.5 w-3.5 text-amber-600 shrink-0" />
                     <span>В запросах найдены незаданные переменные (клик добавит):</span>
@@ -1111,6 +1261,7 @@ export function ChartsStudioPage() {
                         <span className="font-mono text-slate-400">$</span>
                         <Input
                           value={vr.name}
+                          disabled={!canEdit}
                           onChange={(e) =>
                             setChartVarRows((prev) =>
                               prev.map((it, i) =>
@@ -1124,6 +1275,7 @@ export function ChartsStudioPage() {
                         <span className="text-slate-400">=</span>
                         <Input
                           value={vr.value}
+                          disabled={!canEdit}
                           onChange={(e) =>
                             setChartVarRows((prev) =>
                               prev.map((it, i) => (i === vIdx ? { ...it, value: e.target.value } : it))
@@ -1132,13 +1284,15 @@ export function ChartsStudioPage() {
                           placeholder="app-01:9100|app-02:9100"
                           className="h-7 flex-1 font-mono text-xs bg-white"
                         />
-                        <button
-                          type="button"
-                          onClick={() => setChartVarRows((prev) => prev.filter((_, i) => i !== vIdx))}
-                          className="text-slate-400 hover:text-rose-600 cursor-pointer"
-                        >
-                          <X className="h-3.5 w-3.5" />
-                        </button>
+                        {canEdit && (
+                          <button
+                            type="button"
+                            onClick={() => setChartVarRows((prev) => prev.filter((_, i) => i !== vIdx))}
+                            className="text-slate-400 hover:text-rose-600 cursor-pointer"
+                          >
+                            <X className="h-3.5 w-3.5" />
+                          </button>
+                        )}
                       </div>
                     ))}
                   </div>
@@ -1149,25 +1303,31 @@ export function ChartsStudioPage() {
               <div className="space-y-2.5">
                 <div className="flex items-center justify-between">
                   <span className="font-semibold text-slate-800">Запросы PromQL ({queries.length})</span>
-                  <Button
-                    type="button"
-                    variant="outline"
-                    size="xs"
-                    onClick={() =>
-                      setQueries((prev) => [...prev, { promql: '', legend: '', sourceId: prev[prev.length - 1]?.sourceId ?? null }])
-                    }
-                  >
-                    <Plus className="h-3.5 w-3.5" />
-                    Добавить запрос
-                  </Button>
+                  {canEdit && (
+                    <Button
+                      type="button"
+                      variant="outline"
+                      size="xs"
+                      onClick={() =>
+                        setQueries((prev) => [
+                          ...prev,
+                          mkChartQuery('', '', prev[prev.length - 1]?.sourceId ?? null),
+                        ])
+                      }
+                    >
+                      <Plus className="h-3.5 w-3.5" />
+                      Добавить запрос
+                    </Button>
+                  )}
                 </div>
 
                 {queries.map((qItem, qIdx) => {
                   const letter = String.fromCharCode(65 + (qIdx % 26));
-                  const diag = queryDiags[qIdx];
+                  const qKey = qItem._qid;
+                  const diag = queryDiags[qKey];
 
                   return (
-                    <div key={qIdx} className="rounded-xl border border-slate-200 bg-slate-50/70 p-3 space-y-2">
+                    <div key={qKey} className="rounded-xl border border-slate-200 bg-slate-50/70 p-3 space-y-2">
                       {/* Шапка запроса + диагностика + управление строкой */}
                       <div className="flex flex-wrap items-center gap-2">
                         <span className="inline-flex h-6 w-6 items-center justify-center rounded-md bg-indigo-600 font-mono text-xs font-bold text-white">
@@ -1187,7 +1347,7 @@ export function ChartsStudioPage() {
                               <button
                                 type="button"
                                 onClick={() =>
-                                  setExpandedDiagIdx((p) => ({ ...p, [qIdx]: !p[qIdx] }))
+                                  setExpandedDiagByKey((p) => ({ ...p, [qKey]: !p[qKey] }))
                                 }
                                 className="inline-flex items-center gap-1 text-[11px] text-indigo-600 hover:underline cursor-pointer"
                               >
@@ -1198,82 +1358,90 @@ export function ChartsStudioPage() {
                           </>
                         )}
 
-                        <div className="flex items-center gap-0.5 ml-auto">
-                          <button
-                            type="button"
-                            disabled={qIdx === 0}
-                            title="Выше"
-                            onClick={() => {
-                              if (qIdx === 0) return;
-                              setQueries((prev) => {
-                                const next = [...prev];
-                                [next[qIdx - 1], next[qIdx]] = [next[qIdx], next[qIdx - 1]];
-                                return next;
-                              });
-                            }}
-                            className="rounded p-1 text-slate-400 hover:bg-slate-200/60 hover:text-slate-700 disabled:opacity-30 cursor-pointer"
-                          >
-                            <ArrowUp className="h-3.5 w-3.5" />
-                          </button>
-                          <button
-                            type="button"
-                            disabled={qIdx >= queries.length - 1}
-                            title="Ниже"
-                            onClick={() => {
-                              if (qIdx >= queries.length - 1) return;
-                              setQueries((prev) => {
-                                const next = [...prev];
-                                [next[qIdx + 1], next[qIdx]] = [next[qIdx], next[qIdx + 1]];
-                                return next;
-                              });
-                            }}
-                            className="rounded p-1 text-slate-400 hover:bg-slate-200/60 hover:text-slate-700 disabled:opacity-30 cursor-pointer"
-                          >
-                            <ArrowDown className="h-3.5 w-3.5" />
-                          </button>
-                          <button
-                            type="button"
-                            title="Дублировать запрос"
-                            onClick={() =>
-                              setQueries((prev) => [
-                                ...prev.slice(0, qIdx + 1),
-                                { ...qItem },
-                                ...prev.slice(qIdx + 1),
-                              ])
-                            }
-                            className="rounded p-1 text-slate-400 hover:bg-slate-200/60 hover:text-indigo-600 cursor-pointer"
-                          >
-                            <Copy className="h-3.5 w-3.5" />
-                          </button>
-                          {queries.length > 1 && (
+                        {canEdit && (
+                          <div className="flex items-center gap-0.5 ml-auto">
                             <button
                               type="button"
-                              title="Удалить запрос"
-                              onClick={() => setQueries((prev) => prev.filter((_, i) => i !== qIdx))}
-                              className="rounded p-1 text-slate-400 hover:bg-rose-50 hover:text-rose-600 cursor-pointer"
+                              disabled={qIdx === 0}
+                              title="Выше"
+                              onClick={() => {
+                                if (qIdx === 0) return;
+                                setQueries((prev) => {
+                                  const next = [...prev];
+                                  [next[qIdx - 1], next[qIdx]] = [next[qIdx], next[qIdx - 1]];
+                                  return next;
+                                });
+                              }}
+                              className="rounded p-1 text-slate-400 hover:bg-slate-200/60 hover:text-slate-700 disabled:opacity-30 cursor-pointer"
                             >
-                              <X className="h-3.5 w-3.5" />
+                              <ArrowUp className="h-3.5 w-3.5" />
                             </button>
-                          )}
-                        </div>
+                            <button
+                              type="button"
+                              disabled={qIdx >= queries.length - 1}
+                              title="Ниже"
+                              onClick={() => {
+                                if (qIdx >= queries.length - 1) return;
+                                setQueries((prev) => {
+                                  const next = [...prev];
+                                  [next[qIdx + 1], next[qIdx]] = [next[qIdx], next[qIdx + 1]];
+                                  return next;
+                                });
+                              }}
+                              className="rounded p-1 text-slate-400 hover:bg-slate-200/60 hover:text-slate-700 disabled:opacity-30 cursor-pointer"
+                            >
+                              <ArrowDown className="h-3.5 w-3.5" />
+                            </button>
+                            <button
+                              type="button"
+                              title="Дублировать запрос"
+                              onClick={() =>
+                                setQueries((prev) => [
+                                  ...prev.slice(0, qIdx + 1),
+                                  mkChartQuery(qItem.promql, qItem.legend, qItem.sourceId ?? null),
+                                  ...prev.slice(qIdx + 1),
+                                ])
+                              }
+                              className="rounded p-1 text-slate-400 hover:bg-slate-200/60 hover:text-indigo-600 cursor-pointer"
+                            >
+                              <Copy className="h-3.5 w-3.5" />
+                            </button>
+                            {queries.length > 1 && (
+                              <button
+                                type="button"
+                                title="Удалить запрос"
+                                onClick={() => setQueries((prev) => prev.filter((it) => it._qid !== qKey))}
+                                className="rounded p-1 text-slate-400 hover:bg-rose-50 hover:text-rose-600 cursor-pointer"
+                              >
+                                <X className="h-3.5 w-3.5" />
+                              </button>
+                            )}
+                          </div>
+                        )}
                       </div>
 
                       {/* Редактор PromQL с автодополнением метрик, функций, меток и переменных */}
                       <PromqlEditor
                         textareaRef={(el) => {
-                          queryTaRefs.current[qIdx] = el;
+                          queryTaRefs.current[qKey] = el;
                         }}
                         rows={2}
+                        disabled={!canEdit}
                         value={qItem.promql}
                         onChange={(val) =>
                           setQueries((prev) =>
-                            prev.map((it, i) => (i === qIdx ? { ...it, promql: val } : it))
+                            prev.map((it) => (it._qid === qKey ? { ...it, promql: val } : it))
                           )
                         }
                         scriptId={id}
                         sourceId={qItem.sourceId ?? null}
-                        onSourceChange={(sid) =>
-                          setQueries((prev) => prev.map((it, i) => (i === qIdx ? { ...it, sourceId: sid } : it)))
+                        onSourceChange={
+                          canEdit
+                            ? (sid) =>
+                                setQueries((prev) =>
+                                  prev.map((it) => (it._qid === qKey ? { ...it, sourceId: sid } : it))
+                                )
+                            : undefined
                         }
                         variables={Object.keys(effectiveVarsMap)}
                         varValues={effectiveVarsMap}
@@ -1288,9 +1456,10 @@ export function ChartsStudioPage() {
                         <span className="text-[11px] text-slate-500">Легенда:</span>
                         <Input
                           value={qItem.legend}
+                          disabled={!canEdit}
                           onChange={(e) =>
                             setQueries((prev) =>
-                              prev.map((it, i) => (i === qIdx ? { ...it, legend: e.target.value } : it))
+                              prev.map((it) => (it._qid === qKey ? { ...it, legend: e.target.value } : it))
                             )
                           }
                           placeholder="{{instance}}"
@@ -1304,7 +1473,7 @@ export function ChartsStudioPage() {
                         </div>
                       )}
 
-                      {expandedDiagIdx[qIdx] && diag?.expandedPromql && (
+                      {expandedDiagByKey[qKey] && diag?.expandedPromql && (
                         <div className="rounded-lg border border-slate-200 bg-slate-900 text-slate-100 px-2.5 py-1.5 font-mono text-[11px] break-all">
                           {diag.expandedPromql}
                         </div>
@@ -1500,6 +1669,7 @@ export function ChartsStudioPage() {
                           body: { name: v.name, value: editedVal },
                         });
                         setVariables(res.variables || []);
+                        invalidateScriptChartCaches();
                         toast.success(`Переменная $${v.name} обновлена`);
                       }}
                     >
@@ -1514,6 +1684,7 @@ export function ChartsStudioPage() {
                         method: 'POST',
                       });
                       if (res.variables) setVariables(res.variables);
+                      invalidateScriptChartCaches();
                     }}
                   >
                     <X className="h-4 w-4 text-rose-500" />
@@ -1544,6 +1715,7 @@ export function ChartsStudioPage() {
                 setVarEdits(edits);
                 setNewVarName('');
                 setNewVarVal('');
+                invalidateScriptChartCaches();
                 toast.success(`Переменная $${res.name} сохранена`);
               } catch (err: any) {
                 toast.error(err.message);
@@ -1582,6 +1754,7 @@ export function ChartsStudioPage() {
             if (res.templates?.length > 0 && selectedId == null) {
               loadIntoEditor(res.templates[0], false);
             }
+            invalidateScriptChartCaches();
           }}
         />
       )}
@@ -1620,7 +1793,7 @@ export function ChartsStudioPage() {
                 setTemplates(res.templates || []);
                 if (res.variables) setVariables(res.variables);
                 setCopyOpen(false);
-                qc.invalidateQueries({ queryKey: ['script-charts', id] });
+                invalidateScriptChartCaches();
                 toast.success(res.message || 'Графики скопированы');
               } catch (err: any) {
                 toast.error(err.message);
@@ -1877,6 +2050,8 @@ export function ChartsStudioPage() {
                           },
                         });
                         await qc.invalidateQueries({ queryKey: ['script-charts', id] });
+                        qc.invalidateQueries({ queryKey: ['script-load', id] });
+                        qc.invalidateQueries({ queryKey: ['settings'] });
                         setStyleOpen(false);
                         toast.success('Стиль графиков отчёта обновлён');
                         if (queries.some((q) => q.promql.trim())) {
@@ -1901,7 +2076,7 @@ export function ChartsStudioPage() {
             <div className="font-medium text-slate-700">Живой макет PNG-графика в отчёте:</div>
             <div className="rounded-xl border border-slate-200 bg-slate-100/70 p-2.5 flex items-center justify-center min-h-[260px]">
               <img
-                src={`/settings/report-charts/preview.png?theme=${stTheme}&width=${stWidth}&height=${stHeight}&legend=${stLegend}&stats=${stStats}&maxLegend=${stMaxLegend}&autoWidth=${stAutoWidth}&sortBy=${stSortBy}&sortDir=${stSortDir}&timeAxis=${stAbsTime ? 'abs' : 'rel'}&skipWarmup=${stSkipWarmup}&seriesCount=6`}
+                src={debouncedStylePreviewUrl}
                 alt="Предпросмотр стиля графиков"
                 className="max-w-full h-auto rounded-lg shadow-xs"
               />

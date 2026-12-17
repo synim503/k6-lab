@@ -1,4 +1,4 @@
-import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
+import React, { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react';
 import { Link } from 'react-router-dom';
 import { keepPreviousData, useQuery } from '@tanstack/react-query';
 import {
@@ -182,7 +182,7 @@ export const ScheduleTimeline = React.memo(function ScheduleTimeline({
    */
   const [pinnedStartMs, setPinnedStartMs] = useState<number | null>(null);
   const [shownKey, setShownKey] = useState<string | null>(null);
-  const [hoverInfo, setHoverInfo] = useState<{ bar: TimelineBar; x: number; y: number } | null>(null);
+  const [hoveredBar, setHoveredBar] = useState<TimelineBar | null>(null);
   const [pickingTime, setPickingTime] = useState(false);
   const [panning, setPanning] = useState(false);
   const [extraWarn, setExtraWarn] = useState<string | null>(null);
@@ -190,6 +190,30 @@ export const ScheduleTimeline = React.memo(function ScheduleTimeline({
   const containerRef = useRef<HTMLDivElement>(null);
   const canvasBoxRef = useRef<HTMLDivElement>(null);
   const trackAreaRef = useRef<HTMLDivElement>(null);
+  const tooltipRef = useRef<HTMLDivElement>(null);
+  const hoverCoordsRef = useRef<{ left: number; top: number }>({ left: 12, top: 8 });
+
+  const updateTooltipCoords = useCallback((clientX: number, clientY: number) => {
+    const box = containerRef.current?.getBoundingClientRect();
+    if (!box) return;
+    const x = clientX - box.left;
+    const y = clientY - box.top;
+    const maxLeft = Math.max(12, (box.width || 600) - 290);
+    const left = Math.min(Math.max(12, x + 12), maxLeft);
+    const top = Math.max(8, y - 84);
+    hoverCoordsRef.current = { left, top };
+    if (tooltipRef.current) {
+      tooltipRef.current.style.left = `${left}px`;
+      tooltipRef.current.style.top = `${top}px`;
+    }
+  }, []);
+
+  useLayoutEffect(() => {
+    if (hoveredBar && tooltipRef.current) {
+      tooltipRef.current.style.left = `${hoverCoordsRef.current.left}px`;
+      tooltipRef.current.style.top = `${hoverCoordsRef.current.top}px`;
+    }
+  }, [hoveredBar]);
 
   // Замораживаем базовые данные на время перетаскивания, чтобы 5-секундный фоновый пуллинг не вызывал рывков
   const frozenBaseRef = useRef<TimelineData | null | undefined>(null);
@@ -518,7 +542,7 @@ export const ScheduleTimeline = React.memo(function ScheduleTimeline({
       const delta = Math.abs(e.deltaX) > Math.abs(e.deltaY) ? e.deltaX : e.shiftKey ? e.deltaY : 0;
       if (delta !== 0) {
         e.preventDefault();
-        setHoverInfo(null);
+        setHoveredBar(null);
         wheelAccumMsRef.current += Math.round((delta / 420) * curSpan);
         if (rafWheelRef.current === null) {
           rafWheelRef.current = window.requestAnimationFrame(() => {
@@ -538,13 +562,13 @@ export const ScheduleTimeline = React.memo(function ScheduleTimeline({
   }, []);
 
   const shiftWindow = (fraction: number) => {
-    setHoverInfo(null);
+    setHoveredBar(null);
     const step = Math.round(spanMs * fraction);
     setPinnedStartMs((prev) => (prev !== null ? prev : defaultStartMs) + step);
   };
 
   const handleResetToNow = () => {
-    setHoverInfo(null);
+    setHoveredBar(null);
     setPinnedStartMs(null);
   };
 
@@ -574,7 +598,7 @@ export const ScheduleTimeline = React.memo(function ScheduleTimeline({
 
   const beginTrackDrag = (clientX: number, mode: 'pan' | 'pick') => {
     const rect = measureTrackRect() || { left: 0, width: 600 };
-    setHoverInfo(null);
+    setHoveredBar(null);
     panStartRef.current = {
       clientX,
       startW0: w0,
@@ -609,20 +633,15 @@ export const ScheduleTimeline = React.memo(function ScheduleTimeline({
         }}
         onMouseEnter={(e) => {
           if (panning || pickingTime) return;
-          const box = containerRef.current?.getBoundingClientRect();
-          if (box) {
-            setHoverInfo({ bar: b, x: e.clientX - box.left, y: e.clientY - box.top });
-          }
+          updateTooltipCoords(e.clientX, e.clientY);
+          setHoveredBar((prev) => (prev === b ? prev : b));
         }}
         onMouseMove={(e) => {
           if (panning || pickingTime) return;
-          const box = containerRef.current?.getBoundingClientRect();
-          if (box) {
-            setHoverInfo({ bar: b, x: e.clientX - box.left, y: e.clientY - box.top });
-          }
+          updateTooltipCoords(e.clientX, e.clientY);
         }}
         onMouseLeave={() => {
-          if (hoverInfo) setHoverInfo(null);
+          setHoveredBar((prev) => (prev === b ? null : prev));
         }}
         onClick={(e) => {
           if (panStartRef.current?.moved) return;
@@ -896,28 +915,29 @@ export const ScheduleTimeline = React.memo(function ScheduleTimeline({
         )}
       </div>
 
-      {/* Всплывающий тултип при наведении на полосу */}
-      {hoverInfo && !panning && !pickingTime && (
+      {/* Всплывающий тултип при наведении на полосу (координаты двигаются через DOM ref без ререндера сетки) */}
+      {hoveredBar && !panning && !pickingTime && (
         <div
+          ref={tooltipRef}
           style={{
-            left: Math.min(Math.max(12, hoverInfo.x + 12), (containerRef.current?.clientWidth || 600) - 290),
-            top: Math.max(8, hoverInfo.y - 84),
+            left: hoverCoordsRef.current.left,
+            top: hoverCoordsRef.current.top,
           }}
           className="pointer-events-none absolute z-40 w-72 rounded-xl bg-slate-900/95 px-3 py-2 text-[11px] text-slate-100 shadow-xl ring-1 ring-white/10 space-y-1"
         >
           <div className="flex items-center justify-between gap-2">
-            <span className="font-bold text-white truncate">{hoverInfo.bar.script}</span>
+            <span className="font-bold text-white truncate">{hoveredBar.script}</span>
             <span className="rounded bg-white/15 px-1.5 py-0.5 text-[10px] font-medium shrink-0">
-              {barVisualStyle(hoverInfo.bar).badgeLabel}
+              {barVisualStyle(hoveredBar).badgeLabel}
             </span>
           </div>
-          {hoverInfo.bar.profile && <div className="text-indigo-200 truncate">Профиль: {hoverInfo.bar.profile}</div>}
+          {hoveredBar.profile && <div className="text-indigo-200 truncate">Профиль: {hoveredBar.profile}</div>}
           <div className="font-mono text-slate-300">
-            {dm(hoverInfo.bar.from)} — {dm(hoverInfo.bar.to)} (~
-            {Math.max(1, Math.round((hoverInfo.bar.to - hoverInfo.bar.from) / 60_000))} мин)
+            {dm(hoveredBar.from)} — {dm(hoveredBar.to)} (~
+            {Math.max(1, Math.round((hoveredBar.to - hoveredBar.from) / 60_000))} мин)
           </div>
-          {hoverInfo.bar.genNames && <div className="text-slate-300 truncate">Серверы: {hoverInfo.bar.genNames}</div>}
-          {hoverInfo.bar.by && <div className="text-slate-400">Назначил: {hoverInfo.bar.by}</div>}
+          {hoveredBar.genNames && <div className="text-slate-300 truncate">Серверы: {hoveredBar.genNames}</div>}
+          {hoveredBar.by && <div className="text-slate-400">Назначил: {hoveredBar.by}</div>}
         </div>
       )}
 

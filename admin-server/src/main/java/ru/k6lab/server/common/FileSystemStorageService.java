@@ -80,6 +80,19 @@ public class FileSystemStorageService implements StorageService {
         Files.deleteIfExists(resolve(key));
     }
 
+    @Override
+    public void deleteCategory(String category) throws IOException {
+        Path catDir = resolve(sanitize(category));
+        if (!Files.exists(catDir) || catDir.equals(root)) {
+            return;
+        }
+        try (var walk = Files.walk(catDir)) {
+            for (Path p : walk.sorted(java.util.Comparator.reverseOrder()).toList()) {
+                Files.deleteIfExists(p);
+            }
+        }
+    }
+
     private Path resolve(String key) {
         Path p = root.resolve(key).normalize();
         if (!p.startsWith(root)) {

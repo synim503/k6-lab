@@ -16,16 +16,23 @@ FONT_PROP=""
 if [ -d "$DIR/fonts" ]; then
   FONT_PROP="-Dsun.java2d.fontpath=$DIR/fonts"
   if [ -z "${FONTCONFIG_FILE:-}" ] && { [ ! -f /etc/fonts/fonts.conf ] || ! command -v fc-list >/dev/null 2>&1 || [ -z "$(fc-list 2>/dev/null | head -n 1)" ]; }; then
-    mkdir -p "$DIR/run/fontconfig-cache" 2>/dev/null || true
-    cat > "$DIR/run/fonts.conf" <<EOF
+    _fc_dir="$DIR/run"
+    if ! ( mkdir -p "$_fc_dir/fontconfig-cache" && rm -f "$_fc_dir/fonts.conf" && : > "$_fc_dir/fonts.conf" ) 2>/dev/null; then
+      _fc_dir="${TMPDIR:-/tmp}/k6-lab-fontconfig-$(id -u)"
+      mkdir -p "$_fc_dir/fontconfig-cache" 2>/dev/null || true
+    fi
+    if (
+      cat > "$_fc_dir/fonts.conf" <<EOF
 <?xml version="1.0"?>
 <!DOCTYPE fontconfig SYSTEM "fonts.dtd">
 <fontconfig>
   <dir>$DIR/fonts</dir>
-  <cachedir>$DIR/run/fontconfig-cache</cachedir>
+  <cachedir>$_fc_dir/fontconfig-cache</cachedir>
 </fontconfig>
 EOF
-    export FONTCONFIG_FILE="$DIR/run/fonts.conf"
+    ) 2>/dev/null; then
+      export FONTCONFIG_FILE="$_fc_dir/fonts.conf"
+    fi
   fi
 fi
 # shellcheck disable=SC2086

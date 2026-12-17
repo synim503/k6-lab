@@ -99,6 +99,14 @@ public final class ChartRenderer {
         return STYLE.get();
     }
 
+    static ChartStyle currentStyle() {
+        return STYLE.get();
+    }
+
+    static TimeBase currentTimeBase() {
+        return TIME.get();
+    }
+
     private static boolean dark() {
         return style().theme() == ChartStyle.Theme.DARK;
     }
@@ -248,7 +256,46 @@ public final class ChartRenderer {
         }
     }
 
-    public record Img(String title, String dataUri) {
+    /** Читает размеры PNG напрямую из 24-байтного заголовка IHDR без декодирования пикселей через ImageIO. */
+    public static int[] pngDimensions(byte[] png) {
+        if (png == null || png.length < 24) {
+            return null;
+        }
+        if (png[0] != (byte) 0x89 || png[1] != 'P' || png[2] != 'N' || png[3] != 'G'
+                || png[12] != 'I' || png[13] != 'H' || png[14] != 'D' || png[15] != 'R') {
+            return null;
+        }
+        int w = ((png[16] & 0xFF) << 24) | ((png[17] & 0xFF) << 16) | ((png[18] & 0xFF) << 8) | (png[19] & 0xFF);
+        int h = ((png[20] & 0xFF) << 24) | ((png[21] & 0xFF) << 16) | ((png[22] & 0xFF) << 8) | (png[23] & 0xFF);
+        return (w > 0 && h > 0) ? new int[]{w, h} : null;
+    }
+
+    private static int[] pngDimensionsFromDataUri(String dataUri) {
+        if (dataUri == null) {
+            return null;
+        }
+        int comma = dataUri.indexOf(',');
+        if (comma < 0 || comma + 33 > dataUri.length()) {
+            return null;
+        }
+        try {
+            byte[] header = Base64.getDecoder().decode(dataUri.substring(comma + 1, Math.min(dataUri.length(), comma + 37)));
+            return pngDimensions(header);
+        } catch (IllegalArgumentException e) {
+            return null;
+        }
+    }
+
+    public record Img(String title, String dataUri, int width, int height) {
+
+        public Img(String title, String dataUri) {
+            this(title, dataUri, dimAt(dataUri, 0), dimAt(dataUri, 1));
+        }
+
+        private static int dimAt(String dataUri, int idx) {
+            int[] d = pngDimensionsFromDataUri(dataUri);
+            return d != null ? d[idx] : 0;
+        }
 
         /** PNG-байты (для docx). */
         public byte[] png() {
@@ -420,6 +467,10 @@ public final class ChartRenderer {
 
     /** Все графики отчёта: латентность по операциям, выполнение плана по интенсивности, ошибки. */
     public static List<Img> charts(ResultData data) {
+        return charts(data, null);
+    }
+
+    public static List<Img> charts(ResultData data, java.util.function.Predicate<String> titleFilter) {
         List<Img> out = new ArrayList<>();
         List<ResultData.StepRow> steps = data.steps().stream().filter(s -> !"NOT_RUN".equals(s.status()) && !s.ops().isEmpty()).toList();
         // график «по уровню нагрузки» из одной ступени - одна точка: при одной ступени строятся графики по времени
@@ -430,6 +481,10 @@ public final class ChartRenderer {
         Color[] palette = colors();
         List<String> ops = steps.get(0).ops().stream().map(ResultData.OpRow::operation).toList();
         for (String op : ops) {
+            String chartTitle = "Время ответа: " + op;
+            if (titleFilter != null && !titleFilter.test(chartTitle)) {
+                continue;
+            }
             List<Double> x = new ArrayList<>();
             List<Double> y = new ArrayList<>();
             double sla = 0;
@@ -454,7 +509,7 @@ public final class ChartRenderer {
             addLineSpec(specs, sla > 0 ? "SLA (" + num(sla) + " мс)" : "SLA",
                     List.of(min(x), max(x)), List.of(sla, sla), red().getRGB() & 0xFFFFFF, false);
             if (!specs.isEmpty()) {
-                out.add(renderSpec(new PanelSpec("Время ответа: " + op, "Уровень нагрузки, %", "мс", specs, null, cs, false)));
+                out.add(renderSpec(new PanelSpec(chartTitle, "Уровень нагрузки, %", "мс", specs, null, cs, false)));
             }
         }
         List<SeriesSpec> rateSpecs = new ArrayList<>();
@@ -487,10 +542,10 @@ public final class ChartRenderer {
                 addLineSpec(errSpecs, op, x2, y2, col, true);
             }
         }
-        if (!rateSpecs.isEmpty()) {
+        if (!rateSpecs.isEmpty() && (titleFilter == null || titleFilter.test("Выполнение плана по интенсивности"))) {
             out.add(renderSpec(new PanelSpec("Выполнение плана по интенсивности", "Уровень нагрузки, %", "% от цели", rateSpecs, null, cs, false)));
         }
-        if (!errSpecs.isEmpty()) {
+        if (!errSpecs.isEmpty() && (titleFilter == null || titleFilter.test("Ошибки"))) {
             out.add(renderSpec(new PanelSpec("Ошибки", "Уровень нагрузки, %", "%", errSpecs, null, cs, false)));
         }
         return out;
@@ -498,11 +553,16 @@ public final class ChartRenderer {
 
     /** Графики по времени: от начала теста, минуты по оси X; интенсивность (факт и план), время ответа с порогом SLA, ошибки. */
     public static List<Img> timeCharts(List<RunSeriesService.OpSeries> series) {
-        return timeCharts(series, false);
+        return timeCharts(series, false, null);
     }
 
     /** Графики по времени: при skipWarmup=true участки до конца прогрева обрезаются и линия «Прогрев до ...» не рисуется. */
     public static List<Img> timeCharts(List<RunSeriesService.OpSeries> series, boolean skipWarmup) {
+        return timeCharts(series, skipWarmup, null);
+    }
+
+    public static List<Img> timeCharts(List<RunSeriesService.OpSeries> series, boolean skipWarmup,
+                                       java.util.function.Predicate<String> titleFilter) {
         List<Img> out = new ArrayList<>();
         if (series == null || series.isEmpty()) {
             return out;
@@ -517,24 +577,30 @@ public final class ChartRenderer {
         String xTitle = timeTitle();
         Color[] palette = colors();
 
-        List<SeriesSpec> rateSpecs = new ArrayList<>();
-        int i = 0;
-        for (RunSeriesService.OpSeries s : ops) {
-            int col = palette[i++ % palette.length].getRGB() & 0xFFFFFF;
-            if (!s.actual().isEmpty()) {
-                addTimeSpec(rateSpecs, s.op() + " факт", s.actual(), col, false, tb, cs.stats());
-            }
-            if (!s.plan().isEmpty()) {
-                addTimeSpec(rateSpecs, s.op() + " план", s.plan(), col, true, tb, cs.stats());
-            }
-        }
         double warm = ops.get(0).warmupMin();
-        if (!rateSpecs.isEmpty()) {
-            addWarmupSpec(rateSpecs, warm, tb);
-            out.add(renderSpec(new PanelSpec("Интенсивность: факт и план", xTitle, "оп/с", rateSpecs, tb, cs, false)));
+        if (titleFilter == null || titleFilter.test("Интенсивность: факт и план")) {
+            List<SeriesSpec> rateSpecs = new ArrayList<>();
+            int i = 0;
+            for (RunSeriesService.OpSeries s : ops) {
+                int col = palette[i++ % palette.length].getRGB() & 0xFFFFFF;
+                if (!s.actual().isEmpty()) {
+                    addTimeSpec(rateSpecs, s.op() + " факт", s.actual(), col, false, tb, cs.stats());
+                }
+                if (!s.plan().isEmpty()) {
+                    addTimeSpec(rateSpecs, s.op() + " план", s.plan(), col, true, tb, cs.stats());
+                }
+            }
+            if (!rateSpecs.isEmpty()) {
+                addWarmupSpec(rateSpecs, warm, tb);
+                out.add(renderSpec(new PanelSpec("Интенсивность: факт и план", xTitle, "оп/с", rateSpecs, tb, cs, false)));
+            }
         }
         for (RunSeriesService.OpSeries s : ops) {
             if (s.pct().isEmpty()) {
+                continue;
+            }
+            String chartTitle = "Время ответа: " + s.op();
+            if (titleFilter != null && !titleFilter.test(chartTitle)) {
                 continue;
             }
             List<SeriesSpec> pctSpecs = new ArrayList<>();
@@ -553,34 +619,36 @@ public final class ChartRenderer {
                         red().getRGB() & 0xFFFFFF, true, tb, cs.stats());
             }
             addWarmupSpec(pctSpecs, warm, tb);
-            out.add(renderSpec(new PanelSpec("Время ответа: " + s.op(), xTitle, "мс", pctSpecs, tb, cs, false)));
+            out.add(renderSpec(new PanelSpec(chartTitle, xTitle, "мс", pctSpecs, tb, cs, false)));
         }
-        List<SeriesSpec> errSpecs = new ArrayList<>();
-        i = 0;
-        for (RunSeriesService.OpSeries s : ops) {
-            int col = palette[i++ % palette.length].getRGB() & 0xFFFFFF;
-            if (s.err().isEmpty()) {
-                continue;
+        if (titleFilter == null || titleFilter.test("Ошибки")) {
+            List<SeriesSpec> errSpecs = new ArrayList<>();
+            int i = 0;
+            for (RunSeriesService.OpSeries s : ops) {
+                int col = palette[i++ % palette.length].getRGB() & 0xFFFFFF;
+                if (s.err().isEmpty()) {
+                    continue;
+                }
+                int before = errSpecs.size();
+                addTimeSpec(errSpecs, s.op(), s.err(), col, false, tb, cs.stats());
+                if (errSpecs.size() == before) {
+                    continue;
+                }
+                double first = s.err().get(0).min();
+                double last = s.err().get(s.err().size() - 1).min();
+                if (Math.abs(last - first) < 1e-6) {
+                    last = first + 1.0 / 60.0;
+                }
+                if (Double.isFinite(s.maxErrPct())) {
+                    addTimeSpec(errSpecs, s.op() + " порог (" + num(s.maxErrPct()) + "%)",
+                            List.of(new RunSeriesService.Pt(first, s.maxErrPct()), new RunSeriesService.Pt(last, s.maxErrPct())),
+                            col, true, tb, cs.stats());
+                }
             }
-            int before = errSpecs.size();
-            addTimeSpec(errSpecs, s.op(), s.err(), col, false, tb, cs.stats());
-            if (errSpecs.size() == before) {
-                continue;
+            if (!errSpecs.isEmpty()) {
+                addWarmupSpec(errSpecs, warm, tb);
+                out.add(renderSpec(new PanelSpec("Ошибки", xTitle, "%", errSpecs, tb, cs, false)));
             }
-            double first = s.err().get(0).min();
-            double last = s.err().get(s.err().size() - 1).min();
-            if (Math.abs(last - first) < 1e-6) {
-                last = first + 1.0 / 60.0;
-            }
-            if (Double.isFinite(s.maxErrPct())) {
-                addTimeSpec(errSpecs, s.op() + " порог (" + num(s.maxErrPct()) + "%)",
-                        List.of(new RunSeriesService.Pt(first, s.maxErrPct()), new RunSeriesService.Pt(last, s.maxErrPct())),
-                        col, true, tb, cs.stats());
-            }
-        }
-        if (!errSpecs.isEmpty()) {
-            addWarmupSpec(errSpecs, warm, tb);
-            out.add(renderSpec(new PanelSpec("Ошибки", xTitle, "%", errSpecs, tb, cs, false)));
         }
         return out;
     }
@@ -716,7 +784,9 @@ public final class ChartRenderer {
         if (!awtFontsBroken && !forcePureJavaForTest) {
             try {
                 byte[] png = renderSpecWithXChart(spec);
-                return new Img(title, "data:image/png;base64," + Base64.getEncoder().encodeToString(png));
+                int[] dims = pngDimensions(png);
+                return new Img(title, "data:image/png;base64," + Base64.getEncoder().encodeToString(png),
+                        dims != null ? dims[0] : 0, dims != null ? dims[1] : 0);
             } catch (Throwable t) {
                 if (!awtFontsBroken) {
                     awtFontsBroken = true;
@@ -727,7 +797,9 @@ public final class ChartRenderer {
         }
         try {
             byte[] png = PureJavaChartRenderer.render(spec);
-            return new Img(title, "data:image/png;base64," + Base64.getEncoder().encodeToString(png));
+            int[] dims = pngDimensions(png);
+            return new Img(title, "data:image/png;base64," + Base64.getEncoder().encodeToString(png),
+                    dims != null ? dims[0] : 0, dims != null ? dims[1] : 0);
         } catch (IOException e) {
             throw new IllegalStateException(e);
         }
