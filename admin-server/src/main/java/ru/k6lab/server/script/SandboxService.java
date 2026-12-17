@@ -486,14 +486,13 @@ public class SandboxService {
         blocked.add("metadata.google.internal");
         blocked.add("100.100.100.200");
         if (!callerIsAdmin) {
+            // Примечание: k6 blockHostnames принимает только DNS/IPv4-шаблоны без двоеточий (IPv6-литералы с ':' вызывают exitCode 104)
             blocked.add("127.0.0.1");
+            blocked.add("0.0.0.0");
             blocked.add("localhost");
             blocked.add("*.localhost");
-            blocked.add("::1");
-            blocked.add("0.0.0.0");
             blocked.add("ip6-localhost");
             blocked.add("ip6-loopback");
-            blocked.add("fd00:ec2::254");
             blocked.add("metadata.goog");
         }
         root.putObject("scenarios").set("debug", sc);
