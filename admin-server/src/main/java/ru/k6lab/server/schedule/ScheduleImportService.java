@@ -96,7 +96,8 @@ public class ScheduleImportService {
                     try {
                         Parsed p = parseOne(t, scriptsByName, profilesByScript, genById, genByName);
                         List<Long> targetIds = p.genIds();
-                        int need = !targetIds.isEmpty() ? targetIds.size()
+                        boolean explicitHosts = !targetIds.isEmpty();
+                        int need = explicitHosts ? targetIds.size()
                                 : (p.count() != null ? p.count() : Math.max(1, p.script().getGeneratorCount()));
                         // если время не задано: ставим строго последовательно после предыдущего авто-теста + пауза (≥5 мин),
                         // переиспользуя те же генераторы (если не заданы свои), чтобы тесты не ушли в параллель и не склеились при сдвиге
@@ -106,7 +107,7 @@ public class ScheduleImportService {
                         }
                         boolean itemShift = p.shift() && (!autoSeq || done.isEmpty() || !targetIds.isEmpty());
                         var res = schedule.scheduleInBatch(snap, planCache, builtCache, p.script(), p.runAt(),
-                                autoSeq ? cursor : null, targetIds, p.count(), p.env(), p.profileId(), user, itemShift);
+                                autoSeq ? cursor : null, targetIds, explicitHosts, p.count(), p.env(), p.profileId(), user, itemShift);
                         done.add(new Created(res.id(), p.script().getName(), p.profileName(), res.runAt()));
                         if (autoSeq) {
                             if (!res.generatorIds().isEmpty()) {

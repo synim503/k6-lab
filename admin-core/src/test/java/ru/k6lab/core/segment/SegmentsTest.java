@@ -159,4 +159,32 @@ class SegmentsTest {
                 .isEqualTo(new DataSplitter.Range(25, 50));
         assertThat(DataSplitter.range(7, Fraction.ZERO, Fraction.ONE).count()).isEqualTo(7);
     }
+
+    @Test
+    void splitLargeMultiChunkFileStopsEarlyAndPreservesExactRows(@TempDir Path dir) throws IOException {
+        Path src = dir.resolve("big.csv");
+        StringBuilder sb = new StringBuilder("id,payload\n");
+        String pad = "x".repeat(60);
+        for (int i = 0; i < 5_000; i++) {
+            sb.append(i).append(',').append(pad).append('\n');
+        }
+        Files.writeString(src, sb.toString(), StandardCharsets.UTF_8);
+        assertThat(Files.size(src)).isGreaterThan(300_000L);
+
+        var plan = ExecutionSegments.equal(5);
+        List<String> reassembled = new ArrayList<>();
+        for (int i = 0; i < 5; i++) {
+            Path dst = dir.resolve("seg-" + i + ".csv");
+            var res = DataSplitter.split(src, dst, plan.start(i), plan.end(i), true);
+            assertThat(res.totalRows()).isEqualTo(5_000L);
+            assertThat(res.range().count()).isEqualTo(1_000L);
+            List<String> got = lines(dst);
+            assertThat(got.get(0)).isEqualTo("id,payload");
+            assertThat(got).hasSize(1_001);
+            reassembled.addAll(got.subList(1, got.size()));
+        }
+        assertThat(reassembled).hasSize(5_000);
+        assertThat(reassembled.get(0)).startsWith("0,");
+        assertThat(reassembled.get(4_999)).startsWith("4999,");
+    }
 }

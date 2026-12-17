@@ -1,5 +1,4 @@
 import React, { createContext, useContext, useEffect, useMemo, useState } from 'react';
-import { Chart as ChartJS } from 'chart.js';
 
 export type ThemeMode = 'light' | 'dark' | 'system';
 
@@ -25,11 +24,6 @@ function readStoredMode(): ThemeMode {
 function getSystemDark(): boolean {
   if (typeof window === 'undefined' || !window.matchMedia) return false;
   return window.matchMedia('(prefers-color-scheme: dark)').matches;
-}
-
-function applyChartDefaults(isDark: boolean) {
-  ChartJS.defaults.color = isDark ? '#94a3b8' : '#64748b';
-  ChartJS.defaults.borderColor = isDark ? 'rgba(148, 163, 184, 0.14)' : 'rgba(226, 232, 240, 0.85)';
 }
 
 const ThemeContext = createContext<ThemeContextValue>({
@@ -58,7 +52,6 @@ export function ThemeProvider({ children }: { children: React.ReactNode }) {
     const root = document.documentElement;
     root.classList.toggle('dark', isDark);
     root.style.colorScheme = isDark ? 'dark' : 'light';
-    applyChartDefaults(isDark);
   }, [resolvedTheme]);
 
   const setMode = (next: ThemeMode) => {

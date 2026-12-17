@@ -31,6 +31,7 @@ public class UserService implements UserDetailsService {
     private final AppProperties props;
     private final AuditService audit;
     private final SessionRegistry sessions;
+    private ru.k6lab.server.mcp.ApiTokenService apiTokens;
 
     public UserService(UserRepository users, PasswordEncoder encoder, AppProperties props, AuditService audit,
                        SessionRegistry sessions) {
@@ -39,6 +40,11 @@ public class UserService implements UserDetailsService {
         this.props = props;
         this.audit = audit;
         this.sessions = sessions;
+    }
+
+    @org.springframework.beans.factory.annotation.Autowired(required = false)
+    public void setApiTokens(ru.k6lab.server.mcp.ApiTokenService apiTokens) {
+        this.apiTokens = apiTokens;
     }
 
     @Override
@@ -127,6 +133,9 @@ public class UserService implements UserDetailsService {
     }
 
     private void expireUserSessions(String username, String keepSessionId) {
+        if (username != null && apiTokens != null) {
+            apiTokens.invalidateByUsername(username);
+        }
         if (sessions == null || username == null) {
             return;
         }

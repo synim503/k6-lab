@@ -101,7 +101,11 @@ public class LoadService {
     /** Из переданных операций (сохранённых или взятых из профиля) - те, функции которых есть в последней версии скрипта. */
     @Transactional(readOnly = true)
     public List<LoadOperation> activeOf(Long scriptId, List<LoadOperation> all) {
-        Set<String> available = scripts.latest(scriptId).map(v -> (Set<String>) new HashSet<>(v.operationNames())).orElse(null);
+        return activeOf(scripts.latest(scriptId).orElse(null), all);
+    }
+
+    public List<LoadOperation> activeOf(ScriptVersion latest, List<LoadOperation> all) {
+        Set<String> available = latest == null ? null : new HashSet<>(latest.operationNames());
         return available == null ? all : all.stream().filter(o -> available.contains(o.getExecFn())).toList();
     }
 
@@ -138,7 +142,7 @@ public class LoadService {
         f.setRampSec(0); // разгона нет: нагрузка стартует сразу на целевой интенсивности
         f.setHoldMinutes(script.getHoldSec() / 60.0);
         f.setGeneratorCount(script.getGeneratorCount());
-        f.setEnvText(LoadForm.formatKv(script.getEnv()));
+        f.setEnv(script.getEnv());
         f.setStop(LoadForm.StopForm.of(script.getStopCriteria()));
         readBaseConfigIntoForm(script, f);
         List<LoadOperation> saved = allActiveVersionOperations(scriptId);
@@ -146,8 +150,7 @@ public class LoadService {
             LoadForm.OpForm of = new LoadForm.OpForm();
             of.setName(o.getName());
             of.setExecFn(o.getExecFn());
-            of.setRatePerSec(o.isEnabled() || (o.getRatePerSec() > 0 && !OperationSpec.isProfile(o.getExecutor(), o.getScenario()))
-                    ? o.getRatePerSec() : null);
+            of.setRatePerSec(o.isEnabled() || o.getRatePerSec() > 0 ? o.getRatePerSec() : null);
             of.setSlaPercentile(o.getSlaPercentile());
             of.setSlaThresholdMs(o.getSlaThresholdMs());
             of.setMaxErrorPct(o.getMaxErrorPct());
@@ -278,7 +281,14 @@ public class LoadService {
         if (existingOpt.isEmpty()) {
             return activeForm;
         }
-        Set<String> available = new HashSet<>(latest.get().operationNames());
+        return withPreservedInactiveProfileOps(latest.get(), existingOpt.get(), activeForm);
+    }
+
+    private LoadForm withPreservedInactiveProfileOps(ScriptVersion latest, LoadProfileStore.Profile existing, LoadForm activeForm) {
+        if (latest == null || existing == null) {
+            return activeForm;
+        }
+        Set<String> available = new HashSet<>(latest.operationNames());
         LoadForm copy = LoadJson.fromJson(LoadJson.toJson(activeForm));
         Set<String> usedNames = new HashSet<>();
         if (copy.getOps() != null) {
@@ -291,7 +301,7 @@ public class LoadService {
             copy.setOps(new ArrayList<>());
         }
         try {
-            LoadForm prev = LoadJson.fromJson(existingOpt.get().data());
+            LoadForm prev = LoadJson.fromJson(existing.data());
             if (prev.getOps() != null) {
                 for (LoadForm.OpForm oldOp : prev.getOps()) {
                     if (oldOp == null || oldOp.blank() || !oldOp.isEnabled()) {
@@ -340,12 +350,14 @@ public class LoadService {
     public void saveK6Overrides(Long scriptId, java.util.Map<String, Object> overrides) {
         Script script = scripts.get(scriptId);
         script.setK6Overrides(overrides == null ? new java.util.LinkedHashMap<>() : overrides);
+        script.setUpdatedAt(java.time.Instant.now());
         scriptRepo.save(script);
         audit.record(overrides == null || overrides.isEmpty() ? "script.k6config_reset" : "script.k6config_edit", "script", scriptId,
                 java.util.Map.of("paths", K6ConfigOverrides.paths(overrides).size()));
     }
 
     public static final int MAX_GENERATORS = 200;
+    public static final double MAX_HOLD_MINUTES = 43_200.0;
 
     /** Нагрузка, собранная из формы или профиля, но не сохранённая в скрипт: операции, переменные, режимы файлов данных; profileName - у профиля. */
     public record BuiltLoad(List<LoadOperation> ops, Map<String, String> env, List<ScriptDataFile> dataFiles, String profileName,
@@ -393,33 +405,46 @@ public class LoadService {
                     continue;
                 }
                 LoadOperation prev = existingByName.getOrDefault(nm, existingByFn.get(fn));
-                Map<String, Object> parsedSc = null;
-                try {
-                    parsedSc = o.parseScenario();
-                } catch (RuntimeException ignored) {
-                }
+                // Невалидный JSON параметров сценария даже у временно выключенной операции не должен молча превращаться в {}
+                Map<String, Object> parsedSc = o.parseScenario();
                 String rawEx = o.getExecutor() == null || o.getExecutor().isBlank() ? OperationSpec.PROFILE_EXECUTOR : o.getExecutor().trim();
-                boolean hasConfiguredScenario = parsedSc != null && !parsedSc.isEmpty()
-                        && !OperationSpec.isProfile(rawEx, parsedSc)
-                        && ru.k6lab.core.k6config.K6ConfigGenerator.executors().contains(rawEx);
-                if (prev == null && !hasConfiguredScenario) {
+                if (!ru.k6lab.core.k6config.K6ConfigGenerator.executors().contains(rawEx)) {
+                    throw new IllegalArgumentException("Операция «" + nm + "»: неизвестный исполнитель «" + rawEx + "». Допустимые: "
+                            + String.join(", ", ru.k6lab.core.k6config.K6ConfigGenerator.executors()));
+                }
+                boolean hasExplicitConfig = (parsedSc != null && !parsedSc.isEmpty())
+                        || (o.getRatePerSec() != null && o.getRatePerSec() > 0)
+                        || (!"constant-arrival-rate".equals(rawEx) && !OperationSpec.PROFILE_EXECUTOR.equals(rawEx));
+                if (prev == null && !hasExplicitConfig) {
                     continue;
                 }
                 if (!usedNames.add(nm)) {
                     continue;
                 }
                 validateSlaOnly(o);
+                if (o.getExpectedDurationSec() != null && (!Double.isFinite(o.getExpectedDurationSec()) || o.getExpectedDurationSec() <= 0)) {
+                    throw new IllegalArgumentException("Операция «" + nm + "»: ожидаемая длительность должна быть больше 0");
+                }
+                if (o.getRatePerSec() != null && (!Double.isFinite(o.getRatePerSec()) || o.getRatePerSec() < 0)) {
+                    throw new IllegalArgumentException("Операция «" + nm + "»: интенсивность не может быть отрицательной");
+                }
                 LoadOperation dis = new LoadOperation();
                 dis.setScriptId(scriptId);
                 dis.setPosition(toPersist.size());
                 dis.setName(nm);
                 dis.setExecFn(fn);
-                if (hasConfiguredScenario) {
+                if (hasExplicitConfig || prev == null || (o.getExecutor() != null && !o.getExecutor().isBlank() && !rawEx.equals(prev.getExecutor()))) {
                     dis.setExecutor(rawEx);
-                    dis.setScenario(new java.util.LinkedHashMap<>(parsedSc));
-                    double r = effectiveRate(rawEx, parsedSc);
-                    dis.setRatePerSec(r > 0 ? r : (o.getRatePerSec() != null && o.getRatePerSec() > 0 ? o.getRatePerSec() : (prev != null ? prev.getRatePerSec() : 1.0)));
-                } else if (prev != null) {
+                    Map<String, Object> nextSc = parsedSc != null && !parsedSc.isEmpty()
+                            ? new java.util.LinkedHashMap<>(parsedSc)
+                            : (prev != null && rawEx.equals(prev.getExecutor()) && prev.getScenario() != null
+                            ? new java.util.LinkedHashMap<>(prev.getScenario())
+                            : new java.util.LinkedHashMap<>());
+                    dis.setScenario(nextSc);
+                    double r = effectiveRate(rawEx, nextSc);
+                    dis.setRatePerSec(r > 0 ? r : (o.getRatePerSec() != null && o.getRatePerSec() > 0
+                            ? o.getRatePerSec() : (prev != null ? prev.getRatePerSec() : 1.0)));
+                } else {
                     dis.setExecutor(prev.getExecutor());
                     dis.setScenario(prev.getScenario() == null ? new java.util.LinkedHashMap<>() : new java.util.LinkedHashMap<>(prev.getScenario()));
                     dis.setRatePerSec(o.getRatePerSec() != null && o.getRatePerSec() > 0 ? o.getRatePerSec() : prev.getRatePerSec());
@@ -467,6 +492,8 @@ public class LoadService {
         script.setEnv(b.env());
         script.setStopCriteria(b.stop() == null ? new java.util.LinkedHashMap<>() : new java.util.LinkedHashMap<>(b.stop()));
         saveBaseConfigToScript(script, f);
+        // Принудительно обновляем updatedAt, чтобы инвалидировать кэш базовой нагрузки в ScheduleApiController даже при правке только load_operation
+        script.setUpdatedAt(java.time.Instant.now());
         scriptRepo.save(script);
 
         // режимы тестовых данных: только файлы данных последней версии
@@ -480,6 +507,11 @@ public class LoadService {
     /** Валидирует и сохраняет профиль нагрузки с применением общего прогрева формы (applyBaseWarmupToProfileOps). */
     @Transactional
     public LoadProfileStore.Saved saveProfile(Long scriptId, String rawName, String folder, LoadForm f, String user) {
+        return saveProfile(scriptId, null, rawName, folder, f, user);
+    }
+
+    @Transactional
+    public LoadProfileStore.Saved saveProfile(Long scriptId, Long profileId, String rawName, String folder, LoadForm f, String user) {
         String name = rawName == null ? "" : rawName.strip();
         if (name.isEmpty() || name.length() > 120) {
             throw new IllegalArgumentException("Название профиля: от 1 до 120 символов");
@@ -495,10 +527,19 @@ public class LoadService {
         }
         build(scriptId, f);
         String who = (user == null || user.isBlank()) ? "system" : user;
-        LoadForm toStore = withPreservedInactiveProfileOps(scriptId, name, f);
-        LoadProfileStore.Saved saved = folder == null
-                ? profiles.save(scriptId, name, LoadJson.toJson(toStore), who)
-                : profiles.save(scriptId, name, folder, LoadJson.toJson(toStore), who);
+        LoadProfileStore.Saved saved;
+        if (profileId != null) {
+            var existingById = profiles.find(scriptId, profileId);
+            LoadForm toStore = existingById.isPresent()
+                    ? withPreservedInactiveProfileOps(scripts.latest(scriptId).orElse(null), existingById.get(), f)
+                    : withPreservedInactiveProfileOps(scriptId, name, f);
+            saved = profiles.updateById(scriptId, profileId, name, folder, LoadJson.toJson(toStore), who);
+        } else {
+            LoadForm toStore = withPreservedInactiveProfileOps(scriptId, name, f);
+            saved = folder == null
+                    ? profiles.save(scriptId, name, LoadJson.toJson(toStore), who)
+                    : profiles.save(scriptId, name, folder, LoadJson.toJson(toStore), who);
+        }
         filterAndCompleteForActiveVersion(scriptId, f);
         populateWarmupDurationFromOps(f);
         return saved;
@@ -621,9 +662,9 @@ public class LoadService {
             profileForm.setGeneratorCount(script.getGeneratorCount());
         }
         if (profileForm.isBaseOverrideEnv() && script.getEnv() != null && !script.getEnv().isEmpty()) {
-            Map<String, String> mergedEnv = new java.util.LinkedHashMap<>(LoadForm.parseKv(profileForm.getEnvText()));
+            Map<String, String> mergedEnv = new java.util.LinkedHashMap<>(profileForm.resolveEnv());
             mergedEnv.putAll(script.getEnv());
-            profileForm.setEnvText(LoadForm.formatKv(mergedEnv));
+            profileForm.setEnv(mergedEnv);
         }
         if (profileForm.isBaseOverrideStop()) {
             profileForm.setStop(LoadForm.StopForm.of(script.getStopCriteria()));
@@ -678,7 +719,7 @@ public class LoadService {
             }
             boolean isRamp = ex.startsWith("ramping-");
             if (dur.isEmpty()) {
-                // прогрев отключён в базе — убираем прогрев из сценария профиля
+                // прогрев отключён — убираем прогрев из сценария (при старом формате warmup: {stages: N} снимаем только эти N добавленных стадий)
                 if (isRamp && sc.get("warmup") instanceof Map<?, ?> wm && wm.get("stages") instanceof Number n && n.intValue() > 0) {
                     int wn = n.intValue();
                     if (sc.get("stages") instanceof List<?> rawStages && rawStages.size() > wn) {
@@ -687,56 +728,71 @@ public class LoadService {
                 }
                 sc.remove("warmup");
             } else if (isRamp) {
-                List<Map<String, Object>> stages = new ArrayList<>();
-                if (sc.get("stages") instanceof List<?> rawList) {
-                    for (Object item : rawList) {
-                        if (item instanceof Map<?, ?> m) {
-                            Map<String, Object> copy = new java.util.LinkedHashMap<>();
-                            m.forEach((k, v) -> copy.put(String.valueOf(k), v));
-                            stages.add(copy);
+                // Храним прогрев декларативно в поле warmup, НИКОГДА не затирая пользовательские stages[1].duration в "0s"
+                // и сохраняя кастомный warmup.target, если он уже задан!
+                if (sc.get("warmup") instanceof Map<?, ?> wm && wm.get("stages") instanceof Number n && n.intValue() > 0) {
+                    int wn = n.intValue();
+                    Object legacyTarget = null;
+                    if (sc.get("stages") instanceof List<?> rawStages && rawStages.size() > wn) {
+                        if (rawStages.get(0) instanceof Map<?, ?> firstWarmStage) {
+                            legacyTarget = firstWarmStage.get("target");
+                        }
+                        sc.put("stages", new ArrayList<>(rawStages.subList(wn, rawStages.size())));
+                    }
+                    Map<String, Object> nextWarm = new java.util.LinkedHashMap<>();
+                    nextWarm.put("duration", dur);
+                    nextWarm.put("target", legacyTarget instanceof Number tn && tn.doubleValue() > 0
+                            ? legacyTarget : defaultWarmTarget(ex, sc.get("stages")));
+                    sc.put("warmup", nextWarm);
+                } else if (sc.get("warmup") instanceof Map<?, ?> wm) {
+                    Map<String, Object> nextWarm = new java.util.LinkedHashMap<>();
+                    nextWarm.put("duration", dur);
+                    if (wm.get("target") != null) {
+                        nextWarm.put("target", wm.get("target"));
+                    } else {
+                        double stagesDur = sumStagesDurationSec(sc.get("stages"));
+                        double warmSec = ru.k6lab.core.k6config.ConfigDuration.parse(dur, 0);
+                        if (stagesDur > 0 && warmSec >= stagesDur) {
+                            nextWarm.put("target", defaultWarmTarget(ex, sc.get("stages")));
                         }
                     }
-                }
-                int existingWarm = (sc.get("warmup") instanceof Map<?, ?> wm && wm.get("stages") instanceof Number n) ? n.intValue() : 0;
-                int searchFrom = existingWarm > 0 && existingWarm < stages.size() ? existingWarm : 0;
-                double firstTarget = ex.contains("arrival") ? 50 : 20;
-                for (int i = searchFrom; i < stages.size(); i++) {
-                    Object tObj = stages.get(i).get("target");
-                    if (tObj instanceof Number tn && tn.doubleValue() > 0) {
-                        firstTarget = tn.doubleValue();
-                        break;
-                    }
-                }
-                long warmTarget = Math.max(1L, Math.round(firstTarget));
-                if (existingWarm > 0 && !stages.isEmpty()) {
-                    if (existingWarm > 1 && stages.size() >= existingWarm) {
-                        stages.subList(1, existingWarm).clear();
-                    }
-                    stages.get(0).put("duration", dur);
-                    stages.get(0).put("target", warmTarget);
+                    sc.put("warmup", nextWarm);
                 } else {
-                    Map<String, Object> warmStage = new java.util.LinkedHashMap<>();
-                    warmStage.put("duration", dur);
-                    warmStage.put("target", warmTarget);
-                    stages.add(0, warmStage);
+                    Map<String, Object> nextWarm = new java.util.LinkedHashMap<>();
+                    nextWarm.put("duration", dur);
+                    nextWarm.put("target", defaultWarmTarget(ex, sc.get("stages")));
+                    sc.put("warmup", nextWarm);
                 }
-                // Если 1-я ступень уже начинается с пары (разгон -> полка) на том же уровне warmTarget, убираем лишний разгон после прогрева
-                if (stages.size() >= 3) {
-                    Object t1 = stages.get(1).get("target");
-                    Object t2 = stages.get(2).get("target");
-                    if (t1 instanceof Number n1 && t2 instanceof Number n2
-                            && Math.round(n1.doubleValue()) == warmTarget
-                            && Math.round(n2.doubleValue()) == warmTarget) {
-                        stages.get(1).put("duration", "0s");
-                    }
-                }
-                sc.put("stages", stages);
-                sc.put("warmup", Map.of("stages", 1));
             } else if ("constant-arrival-rate".equals(ex) || "constant-vus".equals(ex)) {
                 sc.put("warmup", Map.of("duration", dur));
             }
             o.setScenario(sc);
         }
+    }
+
+    private static long defaultWarmTarget(String executor, Object rawStages) {
+        double firstTarget = executor.contains("arrival") ? 50 : 20;
+        if (rawStages instanceof List<?> list) {
+            for (Object item : list) {
+                if (item instanceof Map<?, ?> m && m.get("target") instanceof Number tn && tn.doubleValue() > 0) {
+                    firstTarget = tn.doubleValue();
+                    break;
+                }
+            }
+        }
+        return Math.max(1L, Math.round(firstTarget));
+    }
+
+    private static double sumStagesDurationSec(Object rawStages) {
+        double sum = 0;
+        if (rawStages instanceof List<?> list) {
+            for (Object item : list) {
+                if (item instanceof Map<?, ?> m) {
+                    sum += Math.max(0, ru.k6lab.core.k6config.ConfigDuration.seconds(m.get("duration"), 0));
+                }
+            }
+        }
+        return sum;
     }
 
     /** Режим рассылки разделов из базового профиля в целевые профили. */
@@ -763,9 +819,18 @@ public class LoadService {
         }
     }
 
+    /** Итог адресной рассылки базовых разделов в профили: число обновлённых профилей и причины пропусков по несовместимым профилям. */
+    public record SyncResult(int updated, List<String> errors) {
+    }
+
     /** Прописывает базовые параметры скрипта напрямую во все сохранённые профили скрипта (в режиме слияния по умолчанию). */
     @Transactional
     public int syncBaseToAllProfiles(Long scriptId, String user) {
+        return syncBaseToAllProfilesDetailed(scriptId, user).updated();
+    }
+
+    @Transactional
+    public SyncResult syncBaseToAllProfilesDetailed(Long scriptId, String user) {
         Script script = scripts.get(scriptId);
         LoadForm f = toForm(scriptId);
         readBaseConfigIntoForm(script, f);
@@ -779,7 +844,7 @@ public class LoadService {
                 SyncMode.MERGE,
                 null
         );
-        return syncBaseToProfiles(scriptId, null, opts, user);
+        return syncBaseToProfilesDetailed(scriptId, null, opts, user);
     }
 
     /**
@@ -788,6 +853,11 @@ public class LoadService {
      */
     @Transactional
     public int syncBaseToProfiles(Long scriptId, LoadForm submittedBaseForm, BaseSyncOptions opts, String user) {
+        return syncBaseToProfilesDetailed(scriptId, submittedBaseForm, opts, user).updated();
+    }
+
+    @Transactional
+    public SyncResult syncBaseToProfilesDetailed(Long scriptId, LoadForm submittedBaseForm, BaseSyncOptions opts, String user) {
         if (opts == null || !opts.hasAnySection()) {
             throw new IllegalArgumentException("Выберите хотя бы один раздел для отправки в профили");
         }
@@ -795,6 +865,7 @@ public class LoadService {
             throw new IllegalArgumentException("Выберите хотя бы один целевой профиль");
         }
         Script script = scripts.get(scriptId);
+        ScriptVersion latest = scripts.latest(scriptId).orElse(null);
         SyncMode mode = opts.mode() == null ? SyncMode.MERGE : opts.mode();
         Set<Long> filterIds = opts.targetProfileIds() == null ? null : new HashSet<>(opts.targetProfileIds());
 
@@ -810,10 +881,17 @@ public class LoadService {
         } else {
             warmDur = extractWarmupDurationFromOps(sourceOps);
         }
+        if (opts.warmup() && !warmDur.isEmpty()) {
+            double warmSec = ru.k6lab.core.k6config.ConfigDuration.parse(warmDur, -1);
+            if (!Double.isFinite(warmSec) || warmSec < 5 || warmSec > 3600) {
+                throw new IllegalArgumentException("Общий прогрев: укажите длительность от 5 секунд до 1 часа (например, 2m или 30s)");
+            }
+        }
 
         List<LoadForm.DataForm> baseDataRows = opts.data() ? dataRows(scriptId, dataFiles(scriptId)) : List.of();
         String who = user == null || user.isBlank() ? "system" : user;
         int updated = 0;
+        List<String> syncErrors = new ArrayList<>();
 
         for (var p : profiles.list(scriptId)) {
             if (filterIds != null && !filterIds.contains(p.id())) {
@@ -822,19 +900,24 @@ public class LoadService {
             try {
                 LoadForm pf = LoadJson.fromJson(p.data());
                 applySelectedSectionsToProfile(script, sourceOps, warmDur, baseDataRows, pf, opts, mode);
-                profiles.save(scriptId, p.name(), LoadJson.toJson(pf), who);
+                // Валидируем профиль целиком перед записью в БД, чтобы не испортить профиль несовместимым прогревом/параметрами
+                build(script, latest, pf, false);
+                profiles.updateById(scriptId, p.id(), p.name(), p.folder(), LoadJson.toJson(pf), who);
                 updated++;
-            } catch (IllegalArgumentException e) {
+            } catch (IllegalArgumentException | IllegalStateException e) {
+                String errMsg = "«" + p.name() + "»: " + e.getMessage();
+                syncErrors.add(errMsg);
                 org.slf4j.LoggerFactory.getLogger(LoadService.class)
-                        .warn("Скрипт {}: не удалось синхронизировать базовые параметры в профиль «{}»: {}", scriptId, p.name(), e.getMessage());
+                        .warn("Скрипт {}: не удалось синхронизировать базовые параметры в профиль {}: {}", scriptId, errMsg, e.toString());
             }
         }
         audit.record("script.load_sync_profiles", "script", scriptId, Map.of(
                 "updated", updated,
+                "errors", syncErrors.size(),
                 "mode", mode.name(),
                 "targeted", filterIds != null
         ));
-        return updated;
+        return new SyncResult(updated, List.copyOf(syncErrors));
     }
 
     private void applySelectedSectionsToProfile(Script script,
@@ -851,11 +934,11 @@ public class LoadService {
         if (opts.env()) {
             Map<String, String> baseEnv = script.getEnv() == null ? Map.of() : script.getEnv();
             if (mode == SyncMode.REPLACE) {
-                pf.setEnvText(LoadForm.formatKv(baseEnv));
+                pf.setEnv(baseEnv);
             } else {
-                Map<String, String> mergedEnv = new java.util.LinkedHashMap<>(LoadForm.parseKv(pf.getEnvText()));
+                Map<String, String> mergedEnv = new java.util.LinkedHashMap<>(pf.resolveEnv());
                 mergedEnv.putAll(baseEnv);
-                pf.setEnvText(LoadForm.formatKv(mergedEnv));
+                pf.setEnv(mergedEnv);
             }
         }
 
@@ -953,6 +1036,8 @@ public class LoadService {
         if (mode == SyncMode.REPLACE) {
             applyBaseSlaToFormOps(script, pf);
         }
+        Map<?, ?> storedBaseSla = script.getSuccessCriteria() != null && script.getSuccessCriteria().get("baseOpSla") instanceof Map<?, ?> m
+                ? m : Map.of();
 
         for (LoadForm.OpForm po : pf.getOps()) {
             if (po == null || po.blank()) {
@@ -978,10 +1063,14 @@ public class LoadService {
                 po.setMaxErrorPct(match.getMaxErrorPct() == null ? 1.0 : match.getMaxErrorPct());
                 po.setFailureSource(match.getFailureSource() == null ? OperationSpec.FailureSource.HTTP : match.getFailureSource());
             } else if (mode == SyncMode.REPLACE) {
-                po.setSlaPercentile(95);
-                po.setSlaThresholdMs(1000.0);
-                po.setMaxErrorPct(1.0);
-                po.setFailureSource(OperationSpec.FailureSource.HTTP);
+                boolean fromBaseMap = (!pName.isEmpty() && storedBaseSla.get(pName) instanceof Map<?, ?>)
+                        || (!pFn.isEmpty() && storedBaseSla.get(pFn) instanceof Map<?, ?>);
+                if (!fromBaseMap) {
+                    po.setSlaPercentile(95);
+                    po.setSlaThresholdMs(1000.0);
+                    po.setMaxErrorPct(1.0);
+                    po.setFailureSource(OperationSpec.FailureSource.HTTP);
+                }
             }
         }
     }
@@ -994,21 +1083,34 @@ public class LoadService {
 
     @Transactional(readOnly = true)
     public BuiltLoad build(Long scriptId, LoadForm f, boolean allowEmptyOps) {
-        if (f.getLevelPct() <= 0) {
+        return build(scripts.get(scriptId), scripts.latest(scriptId).orElse(null), f, allowEmptyOps);
+    }
+
+    @Transactional(readOnly = true)
+    public BuiltLoad build(Script script, ScriptVersion latestVersion, LoadForm f, boolean allowEmptyOps) {
+        Long scriptId = script.getId();
+        if (!Double.isFinite(f.getLevelPct()) || f.getLevelPct() <= 0) {
             throw new IllegalArgumentException("Уровень нагрузки должен быть больше 0");
         }
-        if (f.getRampSec() < 0) {
+        if (f.getRampSec() < 0 || f.getRampSec() > 86_400) {
             throw new IllegalArgumentException("Разгон не может быть отрицательным");
         }
-        int holdSec = (int) Math.round(f.getHoldMinutes() * 60);
-        if (holdSec < 1) {
+        if (!Double.isFinite(f.getHoldMinutes()) || f.getHoldMinutes() > MAX_HOLD_MINUTES) {
+            throw new IllegalArgumentException("Длительность удержания: от 1 секунды до 30 суток (43200 минут)");
+        }
+        long holdSecLong = Math.round(f.getHoldMinutes() * 60.0);
+        if (holdSecLong < 1 || holdSecLong > 43_200L * 60L) {
             throw new IllegalArgumentException("Длительность должна быть не меньше секунды");
         }
-        Map<String, String> env = LoadForm.parseKv(f.getEnvText());
-        secrets.requireExist(SecretService.referencedNames(env));
+        int holdSec = (int) holdSecLong;
+        Map<String, String> env = f.resolveEnv();
+        Set<String> refSecrets = SecretService.referencedNames(env);
+        if (!refSecrets.isEmpty()) {
+            secrets.requireExist(refSecrets);
+        }
         int effGeneratorCount = f.getGeneratorCount() != null && f.getGeneratorCount() >= 1
                 ? f.getGeneratorCount()
-                : Math.max(1, scripts.get(scriptId).getGeneratorCount());
+                : Math.max(1, script.getGeneratorCount());
 
         Set<String> names = new HashSet<>();
         List<LoadOperation> built = new ArrayList<>();
@@ -1057,7 +1159,9 @@ public class LoadService {
         // режимы тестовых данных: только файлы данных последней версии
         List<ScriptDataFile> data = new ArrayList<>();
         Set<String> dataPaths = new HashSet<>();
-        scripts.latest(scriptId).ifPresent(v -> v.getFiles().stream().filter(x -> x.kind().equals("DATA")).forEach(x -> dataPaths.add(x.path())));
+        if (latestVersion != null) {
+            latestVersion.getFiles().stream().filter(x -> x.kind().equals("DATA")).forEach(x -> dataPaths.add(x.path()));
+        }
         for (LoadForm.DataForm d : f.getDataFiles()) {
             if (d == null || d.getPath() == null || !dataPaths.contains(d.getPath())) {
                 continue;
@@ -1085,13 +1189,61 @@ public class LoadService {
     /** Собирает нагрузку из уже загруженного объекта профиля без повторного SELECT из load_profile (убирает N+1 в runInit). */
     @Transactional(readOnly = true)
     public BuiltLoad fromProfile(Long scriptId, LoadProfileStore.Profile p) {
+        return fromProfile(scripts.get(scriptId), scripts.latest(scriptId).orElse(null), p);
+    }
+
+    @Transactional(readOnly = true)
+    public BuiltLoad fromProfile(Script script, ScriptVersion latestVersion, LoadProfileStore.Profile p) {
         try {
             LoadForm pf = LoadJson.fromJson(p.data());
-            BuiltLoad b = build(scriptId, pf);
+            BuiltLoad b = build(script, latestVersion, pf, false);
             return new BuiltLoad(b.ops(), b.env(), b.dataFiles(), p.name(), b.stop());
         } catch (IllegalArgumentException | IllegalStateException e) {
             throw new IllegalArgumentException("Профиль «" + p.name() + "»: " + e.getMessage());
         }
+    }
+
+    private static final com.fasterxml.jackson.databind.ObjectMapper INSPECT_MAPPER = new com.fasterxml.jackson.databind.ObjectMapper();
+    private static final Pattern SECRET_REF = Pattern.compile("\\$\\{secret:[^}]+}");
+
+    /**
+     * Создаёт в рабочем каталоге {@code dir} временную обёртку entrypoint для {@code k6 inspect --execution-requirements},
+     * подставляющую переменные окружения профиля/скрипта в {@code __ENV} до инициализации пользовательского модуля
+     * (ссылки {@code ${secret:...}} заменяются безопасной заглушкой без расшифровки секретов).
+     */
+    public static String prepareInspectEntrypoint(java.nio.file.Path dir, ScriptVersion version, Map<String, String> rawEnv)
+            throws java.io.IOException {
+        String entry = version.getEntrypoint();
+        if (rawEnv == null || rawEnv.isEmpty()) {
+            return entry;
+        }
+        Map<String, String> safeEnv = new java.util.LinkedHashMap<>();
+        rawEnv.forEach((k, v) -> {
+            if (k != null && !k.isBlank()) {
+                String val = v == null ? "" : SECRET_REF.matcher(v).replaceAll("placeholder");
+                safeEnv.put(k.strip(), val);
+            }
+        });
+        if (safeEnv.isEmpty()) {
+            return entry;
+        }
+        java.nio.file.Path adminDir = dir.resolve("__admin");
+        java.nio.file.Files.createDirectories(adminDir);
+        String envJson = INSPECT_MAPPER.writeValueAsString(safeEnv);
+        java.nio.file.Files.writeString(adminDir.resolve("__k6lab_inspect_env.js"),
+                "if (typeof __ENV === 'object' && __ENV !== null) { Object.assign(__ENV, " + envJson + "); }\n",
+                java.nio.charset.StandardCharsets.UTF_8);
+        String rel = "../" + entry.replace('\\', '/');
+        String q = rel.replace("\\", "\\\\").replace("'", "\\'");
+        StringBuilder wrapper = new StringBuilder();
+        wrapper.append("import './__k6lab_inspect_env.js';\n");
+        wrapper.append("export * from '").append(q).append("';\n");
+        if (version.operationNames().contains("default")) {
+            wrapper.append("export { default } from '").append(q).append("';\n");
+        }
+        java.nio.file.Files.writeString(adminDir.resolve("__k6lab_inspect_entry.js"),
+                wrapper.toString(), java.nio.charset.StandardCharsets.UTF_8);
+        return "__admin/__k6lab_inspect_entry.js";
     }
 
     /** Названия включённых операций каждого профиля скрипта (только функции, присутствующие в активной версии скрипта). */
@@ -1155,28 +1307,33 @@ public class LoadService {
         if (scenario == null) {
             return 0;
         }
-        double unit = ru.k6lab.core.k6config.ConfigDuration.parse(String.valueOf(scenario.getOrDefault("timeUnit", "1s")), 1);
-        if (unit <= 0) {
+        double unit = ru.k6lab.core.k6config.ConfigDuration.seconds(scenario.getOrDefault("timeUnit", "1s"), 1);
+        if (!Double.isFinite(unit) || unit <= 0) {
             return 0;
         }
         if ("constant-arrival-rate".equals(executor) && scenario.get("rate") instanceof Number n) {
-            return Math.max(0, n.doubleValue() / unit);
+            double r = n.doubleValue() / unit;
+            return Double.isFinite(r) ? Math.max(0, r) : 0;
         }
         if ("ramping-arrival-rate".equals(executor)) {
-            double peak = scenario.get("startRate") instanceof Number sr ? sr.doubleValue() : 0.0;
+            double peak = scenario.get("startRate") instanceof Number sr && Double.isFinite(sr.doubleValue()) ? sr.doubleValue() : 0.0;
             if (scenario.get("stages") instanceof Iterable<?> stages) {
                 for (Object item : stages) {
-                    if (item instanceof Map<?, ?> st && st.get("target") instanceof Number tn) {
+                    if (item instanceof Map<?, ?> st && st.get("target") instanceof Number tn && Double.isFinite(tn.doubleValue())) {
                         peak = Math.max(peak, tn.doubleValue());
                     } else if (item instanceof Map<?, ?> st && st.get("target") != null) {
                         try {
-                            peak = Math.max(peak, Double.parseDouble(String.valueOf(st.get("target")).trim()));
+                            double parsed = Double.parseDouble(String.valueOf(st.get("target")).trim());
+                            if (Double.isFinite(parsed)) {
+                                peak = Math.max(peak, parsed);
+                            }
                         } catch (NumberFormatException ignored) {
                         }
                     }
                 }
             }
-            return Math.max(0, peak / unit);
+            double r = peak / unit;
+            return Double.isFinite(r) ? Math.max(0, r) : 0;
         }
         return 0;
     }
@@ -1186,10 +1343,10 @@ public class LoadService {
         if (o.getSlaPercentile() != 90 && o.getSlaPercentile() != 95 && o.getSlaPercentile() != 99) {
             throw new IllegalArgumentException("Операция «" + label + "»: перцентиль SLA - 90, 95 или 99");
         }
-        if (o.getSlaThresholdMs() != null && o.getSlaThresholdMs() <= 0) {
+        if (o.getSlaThresholdMs() != null && (!Double.isFinite(o.getSlaThresholdMs()) || o.getSlaThresholdMs() <= 0)) {
             throw new IllegalArgumentException("Операция «" + label + "»: порог времени ответа должен быть больше 0");
         }
-        if (o.getMaxErrorPct() != null && (o.getMaxErrorPct() < 0 || o.getMaxErrorPct() > 100)) {
+        if (o.getMaxErrorPct() != null && (!Double.isFinite(o.getMaxErrorPct()) || o.getMaxErrorPct() < 0 || o.getMaxErrorPct() > 100)) {
             throw new IllegalArgumentException("Операция «" + label + "»: допустимый % ошибок - от 0 до 100");
         }
     }
@@ -1214,16 +1371,16 @@ public class LoadService {
         if (o.getSlaPercentile() != 90 && o.getSlaPercentile() != 95 && o.getSlaPercentile() != 99) {
             throw new IllegalArgumentException("Операция «" + label + "»: перцентиль SLA - 90, 95 или 99");
         }
-        if (o.getSlaThresholdMs() != null && o.getSlaThresholdMs() <= 0) {
+        if (o.getSlaThresholdMs() != null && (!Double.isFinite(o.getSlaThresholdMs()) || o.getSlaThresholdMs() <= 0)) {
             throw new IllegalArgumentException("Операция «" + label + "»: порог времени ответа должен быть больше 0");
         }
-        if (o.getMaxErrorPct() != null && (o.getMaxErrorPct() < 0 || o.getMaxErrorPct() > 100)) {
+        if (o.getMaxErrorPct() != null && (!Double.isFinite(o.getMaxErrorPct()) || o.getMaxErrorPct() < 0 || o.getMaxErrorPct() > 100)) {
             throw new IllegalArgumentException("Операция «" + label + "»: допустимый % ошибок - от 0 до 100");
         }
-        if (o.getExpectedDurationSec() != null && o.getExpectedDurationSec() <= 0) {
+        if (o.getExpectedDurationSec() != null && (!Double.isFinite(o.getExpectedDurationSec()) || o.getExpectedDurationSec() <= 0)) {
             throw new IllegalArgumentException("Операция «" + label + "»: ожидаемая длительность должна быть больше 0");
         }
-        if (o.getRatePerSec() != null && o.getRatePerSec() < 0) {
+        if (o.getRatePerSec() != null && (!Double.isFinite(o.getRatePerSec()) || o.getRatePerSec() < 0)) {
             throw new IllegalArgumentException("Операция «" + label + "»: интенсивность не может быть отрицательной");
         }
     }

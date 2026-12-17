@@ -28,6 +28,20 @@ public class ChartVariableStore {
         return jdbc.query("select * from chart_variable where script_id = ? order by lower(name)", ROWS, scriptId);
     }
 
+    /** Пакетная загрузка переменных графиков для набора скриптов одним SQL-запросом (без N+1). */
+    public Map<Long, List<Variable>> listByScripts(java.util.Collection<Long> scriptIds) {
+        if (scriptIds == null || scriptIds.isEmpty()) {
+            return Map.of();
+        }
+        String marks = String.join(",", java.util.Collections.nCopies(scriptIds.size(), "?"));
+        Map<Long, List<Variable>> out = new LinkedHashMap<>();
+        for (Variable v : jdbc.query("select * from chart_variable where script_id in (" + marks + ") order by script_id, lower(name)",
+                ROWS, scriptIds.toArray())) {
+            out.computeIfAbsent(v.scriptId(), k -> new java.util.ArrayList<>()).add(v);
+        }
+        return out;
+    }
+
     public Map<String, String> map(long scriptId) {
         Map<String, String> out = new LinkedHashMap<>();
         list(scriptId).forEach(v -> out.put(v.name(), v.value()));

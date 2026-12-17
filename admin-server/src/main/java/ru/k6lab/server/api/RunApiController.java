@@ -178,10 +178,11 @@ public class RunApiController {
             autoSelected = true;
         }
 
+        Map<Long, Integer> usedSlots = runs.activeAndQueuedSlotsByGenerator();
         Map<String, Object> out = new LinkedHashMap<>();
         out.put("script", ScriptApiController.toScriptDto(s, s.getGitRepoId() != null ? safeRepo(s.getGitRepoId()) : null));
         out.put("defaultCount", s.getGeneratorCount());
-        out.put("freeCount", allGens.stream().filter(Generator::isAvailableForRuns).count());
+        out.put("freeCount", allGens.stream().filter(g -> runs.isGeneratorFreeNow(g, usedSlots)).count());
         out.put("baseOk", basePlan.ok());
         out.put("selectedProfileId", selected);
         out.put("autoSelectedProfile", autoSelected);
@@ -197,14 +198,15 @@ public class RunApiController {
         out.put("profileDetails", detailsByProfile);
         out.put("pendingScheduleCount", schedule.pendingOf(id).size());
         out.put("generators", allGens.stream().map(g -> {
+            boolean free = runs.isGeneratorFreeNow(g, usedSlots);
             Map<String, Object> gm = new LinkedHashMap<>();
             gm.put("id", g.getId());
             gm.put("name", g.getName());
             gm.put("host", g.getHost());
             gm.put("status", g.getStatus().name());
             gm.put("statusTitle", g.getStatus().getTitle());
-            gm.put("busy", g.isBusy());
-            gm.put("availableForRuns", g.isAvailableForRuns());
+            gm.put("busy", g.isBusy() || usedSlots.getOrDefault(g.getId(), 0) > 0);
+            gm.put("availableForRuns", free);
             return gm;
         }).toList());
         out.put("k6Flags", Arrays.stream(K6Flag.values()).filter(f -> !f.isHttpDebug()).map(f -> Map.of(
@@ -228,15 +230,17 @@ public class RunApiController {
         List<K6Flag> flags = K6Flag.parse(flagIds);
 
         List<Long> chosen;
-        if (req.generatorIds() != null && !req.generatorIds().isEmpty()) {
+        boolean poolMode = req.generatorIds() == null || req.generatorIds().isEmpty();
+        if (!poolMode) {
             chosen = req.generatorIds().stream().sorted().toList();
         } else {
             int n = req.count() == null ? scripts.get(id).getGeneratorCount() : req.count();
             if (n < 1) {
                 throw new IllegalArgumentException("Число генераторов должно быть не меньше 1");
             }
+            Map<Long, Integer> usedSlots = runs.activeAndQueuedSlotsByGenerator();
             List<Long> free = generators.findAll().stream()
-                    .filter(Generator::isAvailableForRuns)
+                    .filter(g -> runs.isGeneratorFreeNow(g, usedSlots))
                     .sorted(Comparator.comparing(Generator::getName))
                     .map(Generator::getId)
                     .toList();
@@ -257,7 +261,7 @@ public class RunApiController {
                 ? new RunService.LiveControl(req.liveStartPct() == null ? 100 : req.liveStartPct(),
                 req.liveMaxPct() == null ? 200 : req.liveMaxPct())
                 : null;
-        Run run = runs.create(new RunService.CreateRequest(id, sel, Run.FailurePolicy.CONTINUE, 120, flags, ov, live));
+        Run run = runs.create(new RunService.CreateRequest(id, sel, Run.FailurePolicy.CONTINUE, 120, flags, ov, live, poolMode));
         if ((req.generatorIds() == null || req.generatorIds().isEmpty()) && req.count() != null && req.count() >= 1) {
             scripts.rememberGeneratorCount(id, req.count());
         }

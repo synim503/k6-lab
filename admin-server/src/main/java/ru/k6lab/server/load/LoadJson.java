@@ -19,12 +19,20 @@ public final class LoadJson {
     }
 
     public static String toJson(LoadForm f) {
-        ObjectNode n = MAPPER.valueToTree(f);
+        ObjectNode n;
+        try {
+            n = MAPPER.valueToTree(f);
+        } catch (IllegalArgumentException e) {
+            if (e.getCause() instanceof IllegalArgumentException cause) {
+                throw cause;
+            }
+            throw e;
+        }
         n.remove("envText");
         JsonNode ops = n.remove("ops");
         n.set("operations", ops);
         ObjectNode env = n.putObject("env");
-        LoadForm.parseKv(f.getEnvText()).forEach(env::put);
+        f.resolveEnv().forEach(env::put);
         JsonNode data = n.remove("dataFiles");
         n.set("dataFiles", data);
         try {
@@ -73,7 +81,7 @@ public final class LoadJson {
                     kv.put(e.getKey(), e.getValue() == null || e.getValue().isNull() ? "" : e.getValue().asText());
                 }
             }
-            f.setEnvText(LoadForm.formatKv(kv));
+            f.setEnv(kv);
             return f;
         } catch (UnrecognizedPropertyException e) {
             throw new IllegalArgumentException("Некорректный конфиг: неизвестное поле «" + e.getPropertyName() + "» в " + where(e)

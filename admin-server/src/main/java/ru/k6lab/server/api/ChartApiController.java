@@ -44,9 +44,6 @@ import java.util.regex.Pattern;
 @RequestMapping("/api/v1/scripts/{id}/charts")
 public class ChartApiController {
 
-    private static final Pattern VAR_NAME = Pattern.compile("[A-Za-z_][A-Za-z0-9_]{0,63}");
-    private static final Pattern VAR_REF = Pattern.compile(
-            "\\$\\{([A-Za-z_][A-Za-z0-9_]*)(?::[^}]*)?}|\\$([A-Za-z_][A-Za-z0-9_]*)|\\[\\[([A-Za-z_][A-Za-z0-9_]*)(?::[^\\]]*)?]]");
     private static final DateTimeFormatter RUN_DT = DateTimeFormatter.ofPattern("dd.MM HH:mm").withZone(ZoneId.systemDefault());
 
     private final ScriptService scripts;
@@ -114,14 +111,14 @@ public class ChartApiController {
         scripts.get(id);
         String n = req.name() == null ? "" : req.name().strip();
         String u = req.unit() == null || req.unit().isBlank() ? null : req.unit().strip();
-        List<ChartTemplateStore.Query> queries = toQueries(req.queries());
-        String err = validateChart(n, u, queries);
+        List<ChartTemplateStore.Query> queries = ChartTemplateController.toQueries(req.queries());
+        String err = ChartTemplateController.validateChart(n, u, queries);
         if (err != null) {
             return ResponseEntity.badRequest().body(Map.of("ok", false, "error", err));
         }
         Map<String, String> chartVars;
         try {
-            chartVars = cleanChartVars(req.variables());
+            chartVars = ChartTemplateController.cleanChartVars(req.variables());
         } catch (IllegalArgumentException e) {
             return ResponseEntity.badRequest().body(Map.of("ok", false, "error", e.getMessage()));
         }
@@ -136,7 +133,7 @@ public class ChartApiController {
             body.put("message", (isUpdate ? "График «" : "Создан график «") + saved.name() + (isUpdate ? "» обновлён" : "»"));
             return ResponseEntity.ok(body);
         } catch (IllegalArgumentException | InvalidDataAccessApiUsageException e) {
-            return ResponseEntity.badRequest().body(Map.of("ok", false, "error", rootMessage(e)));
+            return ResponseEntity.badRequest().body(Map.of("ok", false, "error", ChartTemplateController.rootMessage(e)));
         }
     }
 
@@ -156,7 +153,7 @@ public class ChartApiController {
             return ResponseEntity.ok(Map.of("ok", true, "template", copy, "templates", store.list(id),
                     "message", "Создана копия «" + copy.name() + "»"));
         } catch (IllegalArgumentException | InvalidDataAccessApiUsageException e) {
-            return ResponseEntity.badRequest().body(Map.of("ok", false, "error", rootMessage(e)));
+            return ResponseEntity.badRequest().body(Map.of("ok", false, "error", ChartTemplateController.rootMessage(e)));
         }
     }
 
@@ -216,7 +213,7 @@ public class ChartApiController {
         }
         Map<String, String> chartVars;
         try {
-            chartVars = cleanChartVars(req.variables());
+            chartVars = ChartTemplateController.cleanChartVars(req.variables());
         } catch (IllegalArgumentException e) {
             return new CustomChartService.PreviewResult(false, req.name() == null ? "" : req.name(), null, "", 0, 0,
                     e.getMessage(), List.of());
@@ -243,7 +240,7 @@ public class ChartApiController {
     public ResponseEntity<Map<String, Object>> saveVariable(@PathVariable Long id, @RequestBody ChartTemplateController.VarReq req) {
         scripts.get(id);
         String n = req.name() == null ? "" : req.name().strip().replaceFirst("^\\$", "");
-        if (!VAR_NAME.matcher(n).matches()) {
+        if (!ChartTemplateController.isValidVariableName(n)) {
             return ResponseEntity.badRequest().body(Map.of("ok", false,
                     "error", "Имя переменной: латинские буквы, цифры и _, не с цифры (в запросе пишется $имя)"));
         }
@@ -261,17 +258,7 @@ public class ChartApiController {
     @GetMapping("/other-scripts")
     public Map<String, Object> otherScripts(@PathVariable Long id) {
         scripts.get(id);
-        Map<Long, Integer> counts = store.chartCountsByScript(id);
-        List<ChartTemplateController.SourceScriptDto> list = new ArrayList<>();
-        for (var s : scripts.list()) {
-            if (s.getId().equals(id) || !counts.containsKey(s.getId())) {
-                continue;
-            }
-            List<ChartTemplateStore.Template> tpls = store.list(s.getId());
-            List<ChartVariableStore.Variable> vars = variables.list(s.getId());
-            list.add(new ChartTemplateController.SourceScriptDto(s.getId(), s.getName(), tpls.size(), vars.size(), tpls, vars));
-        }
-        return Map.of("ok", true, "scripts", list);
+        return Map.of("ok", true, "scripts", ChartTemplateController.buildOtherScriptsList(id, scripts, store, variables));
     }
 
     @PostMapping("/copy-from-script")
@@ -312,11 +299,12 @@ public class ChartApiController {
             body.put("message", msg);
             return ResponseEntity.ok(body);
         } catch (IllegalArgumentException | InvalidDataAccessApiUsageException e) {
-            return ResponseEntity.badRequest().body(Map.of("ok", false, "error", rootMessage(e)));
+            return ResponseEntity.badRequest().body(Map.of("ok", false, "error", ChartTemplateController.rootMessage(e)));
         }
     }
 
     @PostMapping("/import-grafana")
+    @org.springframework.transaction.annotation.Transactional
     public Map<String, Object> importGrafana(@PathVariable Long id,
                                              @RequestParam(required = false) String json,
                                              @RequestParam(required = false) MultipartFile file,
@@ -324,7 +312,7 @@ public class ChartApiController {
                                              @RequestParam(required = false, defaultValue = "true") boolean overwrite,
                                              Principal user) throws IOException {
         scripts.get(id);
-        String body = file != null && !file.isEmpty() ? new String(file.getBytes(), StandardCharsets.UTF_8) : json;
+        String body = ChartTemplateController.readDashboardInput(json, file);
         var res = grafana.parse(body);
         if (res.panels().isEmpty()) {
             throw new IllegalArgumentException("В дашборде нет панелей с запросами Prometheus/VictoriaMetrics"
@@ -337,7 +325,7 @@ public class ChartApiController {
         }
         String by = user != null ? user.getName() : "system";
         for (var pn : res.panels()) {
-            Map<String, String> panelVars = panelVariables(pn, res.variables());
+            Map<String, String> panelVars = ChartTemplateController.panelVariables(pn, res.variables());
             List<ChartTemplateStore.Query> queries = effectiveSourceId == null
                     ? pn.queries()
                     : pn.queries().stream()
@@ -399,90 +387,6 @@ public class ChartApiController {
             }
         }
         return out;
-    }
-
-    private static Map<String, String> panelVariables(GrafanaDashboardImport.Panel pn, Map<String, String> dashVars) {
-        Map<String, String> out = new LinkedHashMap<>();
-        if (dashVars == null || dashVars.isEmpty()) {
-            return out;
-        }
-        java.util.function.Consumer<String> scan = txt -> {
-            if (txt == null || txt.isEmpty()) {
-                return;
-            }
-            var m = VAR_REF.matcher(txt);
-            while (m.find()) {
-                String k = m.group(1) != null ? m.group(1) : (m.group(2) != null ? m.group(2) : m.group(3));
-                if (k != null && dashVars.containsKey(k)) {
-                    out.putIfAbsent(k, dashVars.get(k));
-                }
-            }
-        };
-        scan.accept(pn.name());
-        pn.queries().forEach(q -> {
-            scan.accept(q.promql());
-            scan.accept(q.legend());
-        });
-        return out;
-    }
-
-    private static Map<String, String> cleanChartVars(Map<String, String> raw) {
-        Map<String, String> out = new LinkedHashMap<>();
-        if (raw == null) {
-            return out;
-        }
-        for (var e : raw.entrySet()) {
-            String k = e.getKey() == null ? "" : e.getKey().strip().replaceFirst("^\\$", "");
-            if (k.isEmpty()) {
-                continue;
-            }
-            if (!VAR_NAME.matcher(k).matches()) {
-                throw new IllegalArgumentException("Имя переменной «" + k + "»: буквы, цифры и _, не с цифры (в запросе пишется $имя)");
-            }
-            out.put(k, e.getValue() == null ? "" : e.getValue().strip());
-        }
-        return out;
-    }
-
-    private static List<ChartTemplateStore.Query> toQueries(List<ChartTemplateController.QueryDto> dtos) {
-        List<ChartTemplateStore.Query> out = new ArrayList<>();
-        if (dtos != null) {
-            for (ChartTemplateController.QueryDto d : dtos) {
-                if (d == null) {
-                    continue;
-                }
-                String q = d.promql() == null ? "" : d.promql().strip();
-                if (!q.isEmpty()) {
-                    String l = d.legend() == null ? "" : d.legend().strip();
-                    out.add(new ChartTemplateStore.Query(q, l, d.source()));
-                }
-            }
-        }
-        return out;
-    }
-
-    private static String validateChart(String name, String unit, List<ChartTemplateStore.Query> queries) {
-        if (name.isEmpty() || name.length() > 120) {
-            return "Имя графика: от 1 до 120 символов";
-        }
-        if (unit != null && unit.length() > 32) {
-            return "Единицы измерения: не более 32 символов";
-        }
-        if (queries.isEmpty()) {
-            return "Введите хотя бы один PromQL-запрос";
-        }
-        if (queries.size() > 20) {
-            return "На одном графике не больше 20 запросов";
-        }
-        return null;
-    }
-
-    private static String rootMessage(RuntimeException e) {
-        Throwable cur = e;
-        while (cur.getCause() != null && cur.getCause() != cur) {
-            cur = cur.getCause();
-        }
-        return cur.getMessage() != null ? cur.getMessage() : e.getMessage();
     }
 
     private ru.k6lab.server.git.GitRepo safeRepo(Long repoId) {

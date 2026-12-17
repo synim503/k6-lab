@@ -96,4 +96,31 @@ class ScriptOptionsStripperTest {
                 .doesNotContain("vus: 20")
                 .contains("export default function () { return x / 2; }");
     }
+
+    @Test
+    void handlesExportListOptionsRegexInTemplateAndTsNonNullAssertionDivision() {
+        String src = """
+                const tpl = `brace:${/{/.test('a{b')}`;
+                const half = count! / 2 + items[0]! / 4;
+                const myOpts = {
+                  vus: 15,
+                  duration: '45s',
+                  insecureSkipTLSVerify: true,
+                };
+                export { myOpts   as   options };
+                export default function () { return half / 2; }
+                """;
+        var r = ScriptOptionsStripper.strip(src);
+        assertThat(r.removed()).containsExactly("vus", "duration");
+        assertThat(r.source())
+                .contains("const myOpts = {")
+                .contains("insecureSkipTLSVerify: true")
+                .contains("export { myOpts   as   options };")
+                .doesNotContain("vus: 15");
+
+        String allManaged = "const options = { vus: 5, duration: '10s' };\nexport { options };\nexport default function () {}\n";
+        var r2 = ScriptOptionsStripper.strip(allManaged);
+        assertThat(r2.removed()).containsExactly("vus", "duration");
+        assertThat(r2.source()).contains("const options = {};").doesNotContain("export const options = {};").contains("export { options };");
+    }
 }

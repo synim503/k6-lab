@@ -4,9 +4,9 @@ import { toast } from 'sonner';
 import { useAuth } from '@/context/AuthContext';
 import { useTheme } from '@/context/ThemeContext';
 import { RouteErrorBoundary } from '@/components/ui/RouteErrorBoundary';
-import { Button, Input, Modal } from '@/components/ui/primitives';
+import { Button, Input, Modal, openModalStack } from '@/components/ui/primitives';
 import { apiFetch } from '@/lib/api';
-import { cn } from '@/lib/utils';
+import { cn, formatUrlHost } from '@/lib/utils';
 import {
   Activity,
   Bot,
@@ -73,7 +73,7 @@ export function AppLayout() {
   const isPlainHttp = typeof window !== 'undefined' && window.location.protocol === 'http:';
   const httpsJumpUrl =
     isPlainHttp && httpsActive && httpsPort && typeof window !== 'undefined'
-      ? `https://${window.location.hostname}${httpsPort === 443 ? '' : ':' + httpsPort}${window.location.pathname}${window.location.search}`
+      ? `https://${formatUrlHost(window.location.hostname)}${httpsPort === 443 ? '' : ':' + httpsPort}${window.location.pathname}${window.location.search}${window.location.hash}`
       : null;
   const { mode: themeMode, setMode: setThemeMode } = useTheme();
   const navigate = useNavigate();
@@ -100,6 +100,11 @@ export function AppLayout() {
   const allEntries = [...visiblePrimary, ...visibleMore];
 
   useEffect(() => {
+    setMoreOpen(false);
+    setMobileOpen(false);
+  }, [location.pathname, location.search]);
+
+  useEffect(() => {
     const onDocClick = (e: MouseEvent) => {
       if (moreRef.current && !moreRef.current.contains(e.target as Node)) {
         setMoreOpen(false);
@@ -110,6 +115,7 @@ export function AppLayout() {
         e.preventDefault();
         setCmdkOpen((v) => !v);
       } else if (e.key === 'Escape') {
+        if (e.defaultPrevented || openModalStack.length > 0) return;
         setCmdkOpen(false);
         setMoreOpen(false);
       }

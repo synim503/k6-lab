@@ -37,6 +37,7 @@ parse_args() {
 parse_args "$@"
 
 MY_UID="$(id -u)"
+SERVICE_NAME="${K6LAB_SERVICE_NAME:-k6-lab}"
 ORIG_USER="${K6LAB_ORIG_USER:-${SUDO_USER:-$(id -un)}}"
 ORIG_UID="${K6LAB_ORIG_UID:-${SUDO_UID:-$MY_UID}}"
 ORIG_HOME="${K6LAB_ORIG_HOME:-${HOME:-}}"
@@ -92,17 +93,17 @@ unit_matches_dir() {
 if [ "$MY_UID" -ne 0 ] && [ "$FORCE_USER" -eq 0 ] && [ "${K6LAB_NO_SUDO:-0}" != "1" ] &&
    [ "${K6LAB_SUDO_TRIED:-0}" != "1" ] && [ -d /run/systemd/system ] && command -v sudo >/dev/null 2>&1; then
   _sys_unit_here=0
-  unit_matches_dir /etc/systemd/system/k6-lab.service "$DIR" && _sys_unit_here=1
+  unit_matches_dir "/etc/systemd/system/$SERVICE_NAME.service" "$DIR" && _sys_unit_here=1
   _unwritable_run=0
   [ -e "$DIR/run" ] && [ ! -w "$DIR/run" ] && _unwritable_run=1
 
   if [ "$FORCE_SUDO" -eq 1 ] || [ "$_sys_unit_here" -eq 1 ] || [ "$_unwritable_run" -eq 1 ] || ! is_under_home "$DIR"; then
     if LC_ALL=C sudo -n true >/dev/null 2>&1; then
-      exec sudo K6LAB_SUDO_TRIED=1 K6LAB_ORIG_USER="$ORIG_USER" K6LAB_ORIG_UID="$ORIG_UID" K6LAB_ORIG_HOME="$ORIG_HOME" "$0" "$@"
+      exec sudo K6LAB_SUDO_TRIED=1 K6LAB_SERVICE_NAME="$SERVICE_NAME" K6LAB_ORIG_USER="$ORIG_USER" K6LAB_ORIG_UID="$ORIG_UID" K6LAB_ORIG_HOME="$ORIG_HOME" "$0" "$@"
     elif [ -t 0 ] && [ -t 1 ] && { [ "$FORCE_SUDO" -eq 1 ] || user_has_sudo_group; }; then
       echo "== Обнаружен sudo — запрашиваем права администратора для регистрации системного сервиса systemd (для режима без sudo укажите --user)..."
       if sudo -v; then
-        exec sudo K6LAB_SUDO_TRIED=1 K6LAB_ORIG_USER="$ORIG_USER" K6LAB_ORIG_UID="$ORIG_UID" K6LAB_ORIG_HOME="$ORIG_HOME" "$0" "$@"
+        exec sudo K6LAB_SUDO_TRIED=1 K6LAB_SERVICE_NAME="$SERVICE_NAME" K6LAB_ORIG_USER="$ORIG_USER" K6LAB_ORIG_UID="$ORIG_UID" K6LAB_ORIG_HOME="$ORIG_HOME" "$0" "$@"
       elif [ "$FORCE_SUDO" -eq 1 ]; then
         echo "✖ Не удалось получить права sudo." >&2
         exit 1
@@ -132,16 +133,24 @@ JAVA_BIN="$(command -v java 2>/dev/null || true)"
 
 CRON_MARK="# k6-lab-admin"
 
+filter_crontab_for_dir() {
+  _fdir="$1"
+  _fesc="$(printf '%s/ctl.sh' "$_fdir" | sed 's/\\/\\\\/g; s/"/\\"/g; s/%/\\%/g')"
+  _fprev="${_fdir}.prev/ctl.sh"
+  _fprev_esc="$(printf '%s/ctl.sh' "${_fdir}.prev" | sed 's/\\/\\\\/g; s/"/\\"/g; s/%/\\%/g')"
+  grep -Fv "$_fdir/ctl.sh" | grep -Fv "$_fesc" | grep -Fv "$_fprev" | grep -Fv "$_fprev_esc" || true
+}
+
 clear_cron_watchdog_for() {
   _cu="${1:-}"
   command -v crontab >/dev/null 2>&1 || return 0
   if [ "$MY_UID" -eq 0 ] && [ -n "$_cu" ]; then
-    if crontab -u "$_cu" -l 2>/dev/null | grep -Fq "k6-lab"; then
-      (crontab -u "$_cu" -l 2>/dev/null | grep -Fv "# k6-lab-admin" | grep -Fv "/ctl.sh ensure" | grep -Fv "/ctl.sh start" || true) | crontab -u "$_cu" - 2>/dev/null || true
+    if crontab -u "$_cu" -l 2>/dev/null | grep -Fq "$DIR/ctl.sh"; then
+      (crontab -u "$_cu" -l 2>/dev/null | filter_crontab_for_dir "$DIR") | crontab -u "$_cu" - 2>/dev/null || true
     fi
   else
-    if crontab -l 2>/dev/null | grep -Fq "k6-lab"; then
-      (crontab -l 2>/dev/null | grep -Fv "# k6-lab-admin" | grep -Fv "/ctl.sh ensure" | grep -Fv "/ctl.sh start" || true) | crontab - 2>/dev/null || true
+    if crontab -l 2>/dev/null | grep -Fq "$DIR/ctl.sh"; then
+      (crontab -l 2>/dev/null | filter_crontab_for_dir "$DIR") | crontab - 2>/dev/null || true
     fi
   fi
 }
@@ -150,15 +159,19 @@ disable_user_systemd_unit_for() {
   _uhome="$1"
   _uuser="$2"
   _uuid="$3"
-  [ -n "$_uhome" ] && [ -f "$_uhome/.config/systemd/user/k6-lab.service" ] || return 0
+  _ufile="$_uhome/.config/systemd/user/$SERVICE_NAME.service"
+  [ -n "$_uhome" ] && [ -f "$_ufile" ] || return 0
+  if ! unit_matches_dir "$_ufile" "$DIR" && ! unit_matches_dir "$_ufile" "${DIR}.prev"; then
+    return 0
+  fi
   if [ "$MY_UID" -eq 0 ] && [ -n "$_uuser" ] && [ "$_uuser" != "root" ]; then
     [ -n "$_uuid" ] || _uuid="$(id -u "$_uuser" 2>/dev/null || true)"
     if [ -n "$_uuid" ] && [ -d "/run/user/$_uuid" ] && command -v su >/dev/null 2>&1; then
-      su -s /bin/sh "$_uuser" -c "XDG_RUNTIME_DIR=/run/user/$_uuid DBUS_SESSION_BUS_ADDRESS=unix:path=/run/user/$_uuid/bus systemctl --user disable --now k6-lab" >/dev/null 2>&1 || true
-      rm -f "$_uhome/.config/systemd/user/k6-lab.service" "$_uhome/.config/systemd/user/default.target.wants/k6-lab.service" 2>/dev/null || true
-      su -s /bin/sh "$_uuser" -c "XDG_RUNTIME_DIR=/run/user/$_uuid DBUS_SESSION_BUS_ADDRESS=unix:path=/run/user/$_uuid/bus systemctl --user daemon-reload; XDG_RUNTIME_DIR=/run/user/$_uuid DBUS_SESSION_BUS_ADDRESS=unix:path=/run/user/$_uuid/bus systemctl --user reset-failed k6-lab" >/dev/null 2>&1 || true
+      su -s /bin/sh "$_uuser" -c "XDG_RUNTIME_DIR=/run/user/$_uuid DBUS_SESSION_BUS_ADDRESS=unix:path=/run/user/$_uuid/bus systemctl --user disable --now $SERVICE_NAME" >/dev/null 2>&1 || true
+      rm -f "$_ufile" "$_uhome/.config/systemd/user/default.target.wants/$SERVICE_NAME.service" 2>/dev/null || true
+      su -s /bin/sh "$_uuser" -c "XDG_RUNTIME_DIR=/run/user/$_uuid DBUS_SESSION_BUS_ADDRESS=unix:path=/run/user/$_uuid/bus systemctl --user daemon-reload; XDG_RUNTIME_DIR=/run/user/$_uuid DBUS_SESSION_BUS_ADDRESS=unix:path=/run/user/$_uuid/bus systemctl --user reset-failed $SERVICE_NAME" >/dev/null 2>&1 || true
     else
-      rm -f "$_uhome/.config/systemd/user/k6-lab.service" "$_uhome/.config/systemd/user/default.target.wants/k6-lab.service" 2>/dev/null || true
+      rm -f "$_ufile" "$_uhome/.config/systemd/user/default.target.wants/$SERVICE_NAME.service" 2>/dev/null || true
     fi
   fi
 }
@@ -166,7 +179,7 @@ disable_user_systemd_unit_for() {
 install_cron_watchdog() {
   command -v crontab >/dev/null 2>&1 || return 1
   _cur="$(crontab -l 2>/dev/null || true)"
-  _filtered="$(printf '%s\n' "$_cur" | grep -Fv "# k6-lab-admin" | grep -Fv "/ctl.sh ensure" | grep -Fv "/ctl.sh start" || true)"
+  _filtered="$(printf '%s\n' "$_cur" | filter_crontab_for_dir "$DIR")"
   _cron_ctl="$(printf '%s/ctl.sh' "$DIR" | sed 's/\\/\\\\/g; s/"/\\"/g; s/%/\\%/g')"
   {
     [ -n "$_filtered" ] && printf '%s\n' "$_filtered"
@@ -207,7 +220,7 @@ if [ "$MY_UID" -eq 0 ] && [ "$FORCE_USER" -eq 0 ] && [ -d /run/systemd/system ] 
     chown -R "$RUN_USER" "$DIR/config" "$DIR/data" "$DIR/logs" "$DIR/run" 2>/dev/null || true
   fi
 
-  cat > /etc/systemd/system/k6-lab.service <<UNIT
+  cat > "/etc/systemd/system/$SERVICE_NAME.service" <<UNIT
 [Unit]
 Description=k6-lab admin
 After=network-online.target postgresql.service
@@ -229,17 +242,17 @@ WantedBy=multi-user.target
 UNIT
   systemctl daemon-reload
   if [ "$NO_START" -eq 1 ]; then
-    systemctl enable k6-lab
-    echo "✔ Системный сервис k6-lab зарегистрирован (User=$RUN_USER, автозапуск включён)."
+    systemctl enable "$SERVICE_NAME"
+    echo "✔ Системный сервис $SERVICE_NAME зарегистрирован (User=$RUN_USER, автозапуск включён)."
   else
-    K6LAB_NO_SUDO=1 "$DIR/ctl.sh" stop-all >/dev/null 2>&1 || true
+    K6LAB_NO_SUDO=1 K6LAB_SERVICE_NAME="$SERVICE_NAME" "$DIR/ctl.sh" stop-all >/dev/null 2>&1 || true
     rm -f "$DIR/run/stopped" "$DIR/run/fonts.conf" 2>/dev/null || true
     if [ -n "$RUN_USER" ] && [ "$RUN_USER" != "root" ]; then
       chown -R "$RUN_USER" "$DIR/run" "$DIR/logs" 2>/dev/null || true
     fi
-    systemctl enable k6-lab
-    systemctl restart k6-lab
-    echo "✔ Системный сервис k6-lab запущен (systemd, User=$RUN_USER). Логи: journalctl -u k6-lab -f"
+    systemctl enable "$SERVICE_NAME"
+    systemctl restart "$SERVICE_NAME"
+    echo "✔ Системный сервис $SERVICE_NAME запущен (systemd, User=$RUN_USER). Логи: journalctl -u $SERVICE_NAME -f"
   fi
   exit 0
 fi
@@ -263,7 +276,7 @@ if [ "$MY_UID" -ne 0 ] && [ "$LINGER_YES" -eq 1 ] && command -v systemctl >/dev/
   clear_cron_watchdog_for ""
   UNIT_DIR="${HOME}/.config/systemd/user"
   mkdir -p "$UNIT_DIR"
-  cat > "$UNIT_DIR/k6-lab.service" <<UNIT
+  cat > "$UNIT_DIR/$SERVICE_NAME.service" <<UNIT
 [Unit]
 Description=k6-lab admin (user)
 After=network-online.target
@@ -283,22 +296,25 @@ WantedBy=default.target
 UNIT
   systemctl --user daemon-reload
   if [ "$NO_START" -eq 1 ]; then
-    systemctl --user enable k6-lab
-    echo "✔ Пользовательский сервис k6-lab зарегистрирован (systemd --user)."
+    systemctl --user enable "$SERVICE_NAME"
+    echo "✔ Пользовательский сервис $SERVICE_NAME зарегистрирован (systemd --user)."
   else
-    K6LAB_NO_SUDO=1 "$DIR/ctl.sh" stop-all >/dev/null 2>&1 || true
+    K6LAB_NO_SUDO=1 K6LAB_SERVICE_NAME="$SERVICE_NAME" "$DIR/ctl.sh" stop-all >/dev/null 2>&1 || true
     rm -f "$DIR/run/stopped" 2>/dev/null || true
-    systemctl --user enable k6-lab
-    systemctl --user restart k6-lab
-    echo "✔ Сервис k6-lab запущен без sudo через systemd --user. Логи: $DIR/ctl.sh logs"
+    systemctl --user enable "$SERVICE_NAME"
+    systemctl --user restart "$SERVICE_NAME"
+    echo "✔ Сервис $SERVICE_NAME запущен без sudo через systemd --user. Логи: $DIR/ctl.sh logs"
   fi
   exit 0
 fi
 
-if [ -n "${HOME:-}" ] && [ -f "$HOME/.config/systemd/user/k6-lab.service" ]; then
-  systemctl --user disable --now k6-lab 2>/dev/null || true
-  rm -f "$HOME/.config/systemd/user/k6-lab.service"
-  systemctl --user daemon-reload 2>/dev/null || true
+if [ -n "${HOME:-}" ] && [ -f "$HOME/.config/systemd/user/$SERVICE_NAME.service" ]; then
+  if unit_matches_dir "$HOME/.config/systemd/user/$SERVICE_NAME.service" "$DIR" ||
+     unit_matches_dir "$HOME/.config/systemd/user/$SERVICE_NAME.service" "${DIR}.prev"; then
+    systemctl --user disable --now "$SERVICE_NAME" 2>/dev/null || true
+    rm -f "$HOME/.config/systemd/user/$SERVICE_NAME.service"
+    systemctl --user daemon-reload 2>/dev/null || true
+  fi
 fi
 
 # 3. Автозапуск через crontab (@reboot + минутный ensure)
@@ -306,8 +322,8 @@ if install_cron_watchdog; then
   if [ "$NO_START" -eq 1 ]; then
     echo "✔ Автозапуск k6-lab зарегистрирован без sudo через crontab (@reboot + минутный ensure)."
   else
-    K6LAB_NO_SUDO=1 "$DIR/ctl.sh" stop-all >/dev/null 2>&1 || true
-    K6LAB_NO_SUDO=1 "$DIR/ctl.sh" start
+    K6LAB_NO_SUDO=1 K6LAB_SERVICE_NAME="$SERVICE_NAME" "$DIR/ctl.sh" stop-all >/dev/null 2>&1 || true
+    K6LAB_NO_SUDO=1 K6LAB_SERVICE_NAME="$SERVICE_NAME" "$DIR/ctl.sh" start
     echo "✔ k6-lab запущен без sudo (один процесс java + автозапуск через crontab)."
   fi
   exit 0
@@ -317,8 +333,8 @@ fi
 if [ "$NO_START" -eq 1 ]; then
   echo "✔ Подготовлен автономный контроллер $DIR/ctl.sh."
 else
-  K6LAB_NO_SUDO=1 "$DIR/ctl.sh" stop-all >/dev/null 2>&1 || true
-  K6LAB_NO_SUDO=1 "$DIR/ctl.sh" start-watchdog
+  K6LAB_NO_SUDO=1 K6LAB_SERVICE_NAME="$SERVICE_NAME" "$DIR/ctl.sh" stop-all >/dev/null 2>&1 || true
+  K6LAB_NO_SUDO=1 K6LAB_SERVICE_NAME="$SERVICE_NAME" "$DIR/ctl.sh" start-watchdog
   echo "✔ k6-lab запущен без sudo под управлением watchdog ($DIR/ctl.sh)."
   echo "  Примечание: на этом хосте выключены linger и crontab, поэтому после перезагрузки ОС запустите: $DIR/ctl.sh start-watchdog"
 fi

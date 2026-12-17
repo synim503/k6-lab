@@ -45,6 +45,7 @@ public class McpProtocolService {
     public static final String DEFAULT_PROTOCOL_VERSION = "2025-03-26";
     private static final Set<String> SUPPORTED_VERSIONS = Set.of("2025-06-18", "2025-03-26", "2024-11-05");
     private static final long SESSION_TTL_MS = 6 * 3600_000L;
+    private static final int MAX_SESSIONS = 1024;
 
     public static final class McpSession {
         private final String id;
@@ -107,7 +108,7 @@ public class McpProtocolService {
         this.toolService = toolService;
         this.compactMapper = springMapper.copy().disable(SerializationFeature.WRITE_DATES_AS_TIMESTAMPS);
         BuildProperties bp = buildProps.getIfAvailable();
-        this.serverVersion = bp != null && bp.getVersion() != null ? bp.getVersion() : "0.1.100";
+        this.serverVersion = bp != null && bp.getVersion() != null ? bp.getVersion() : "0.1.101";
         AtomicInteger threadNo = new AtomicInteger(1);
         this.keepAlivePool = new ThreadPoolExecutor(
                 1, 4, 60L, TimeUnit.SECONDS,
@@ -135,10 +136,12 @@ public class McpProtocolService {
     }
 
     public McpSession openOrAttachSseSession(String requestedSessionId, String username, SseEmitter emitter) {
-        purgeExpiredSessions();
         String sessionId = (requestedSessionId != null && !requestedSessionId.isBlank())
                 ? requestedSessionId.strip()
                 : UUID.randomUUID().toString();
+        if (!sessions.containsKey(sessionId)) {
+            ensureSessionCapacity();
+        }
         final SseEmitter[] previousEmitter = new SseEmitter[1];
         McpSession session = sessions.compute(sessionId, (sid, existing) -> {
             if (existing != null) {
@@ -152,10 +155,7 @@ public class McpProtocolService {
             return new McpSession(sid, username, System.currentTimeMillis(), emitter);
         });
         if (previousEmitter[0] != null && previousEmitter[0] != emitter) {
-            try {
-                previousEmitter[0].complete();
-            } catch (RuntimeException ignored) {
-            }
+            completeEmitterQuietly(previousEmitter[0]);
         }
         Runnable cleanup = () -> {
             sessions.computeIfPresent(sessionId, (sid, cur) -> cur.emitter() == emitter ? null : cur);
@@ -181,10 +181,56 @@ public class McpProtocolService {
             ka.cancel(true);
         }
         if (removed != null && removed.emitter() != null) {
-            try {
-                removed.emitter().complete();
-            } catch (RuntimeException ignored) {
+            completeEmitterQuietly(removed.emitter());
+        }
+    }
+
+    public void dropSessionsForUser(String username) {
+        if (username == null || username.isBlank()) {
+            return;
+        }
+        List<String> toDrop = new ArrayList<>();
+        for (var e : sessions.entrySet()) {
+            if (username.equals(e.getValue().username())) {
+                toDrop.add(e.getKey());
             }
+        }
+        for (String sid : toDrop) {
+            dropSession(sid);
+        }
+    }
+
+    private static void completeEmitterQuietly(SseEmitter emitter) {
+        if (emitter == null) {
+            return;
+        }
+        try {
+            synchronized (emitter) {
+                emitter.complete();
+            }
+        } catch (RuntimeException ignored) {
+        }
+    }
+
+    private void ensureSessionCapacity() {
+        if (sessions.size() < MAX_SESSIONS) {
+            return;
+        }
+        purgeExpiredSessions();
+        while (sessions.size() >= MAX_SESSIONS) {
+            String oldestId = null;
+            long oldestTouch = Long.MAX_VALUE;
+            for (var e : sessions.entrySet()) {
+                long t = e.getValue().lastTouchedMs();
+                if (t < oldestTouch) {
+                    oldestTouch = t;
+                    oldestId = e.getKey();
+                }
+            }
+            if (oldestId == null) {
+                break;
+            }
+            dropSession(oldestId);
         }
     }
 
@@ -199,7 +245,6 @@ public class McpProtocolService {
     }
 
     public DispatchResult dispatch(JsonNode payload, String incomingSessionId, CallContext ctx) {
-        purgeExpiredSessions();
         if (incomingSessionId != null && !incomingSessionId.isBlank()) {
             McpSession existing = sessions.get(incomingSessionId.strip());
             if (existing != null) {
@@ -252,19 +297,20 @@ public class McpProtocolService {
         if (req == null || !req.isObject()) {
             return new SingleResult(jsonRpcError(null, -32600, "Некорректный элемент JSON-RPC"), null);
         }
-        boolean hasId = req.has("id") && !req.get("id").isNull();
-        Object id = hasId ? extractId(req.get("id")) : null;
+        boolean hasIdField = req.has("id");
+        Object id = hasIdField ? extractId(req.get("id")) : null;
         String method = req.hasNonNull("method") ? req.get("method").asText("").strip() : "";
         JsonNode params = req.has("params") && !req.get("params").isNull() ? req.get("params") : compactMapper.createObjectNode();
 
         if (method.isEmpty()) {
-            return hasId
+            return hasIdField
                     ? new SingleResult(jsonRpcError(id, -32600, "Поле method обязательно"), null)
                     : new SingleResult(null, null);
         }
 
-        // Уведомления клиента (notifications/initialized, notifications/cancelled и др.) не требуют ответа
-        if (!hasId || method.startsWith("notifications/")) {
+        // Уведомления клиента (отсутствует ключ "id" либо method начинается с "notifications/") не требуют ответа;
+        // при этом "id": null в JSON-RPC 2.0 является валидным идентификатором запроса.
+        if (!hasIdField || method.startsWith("notifications/")) {
             return new SingleResult(null, null);
         }
 
@@ -301,6 +347,9 @@ public class McpProtocolService {
         String sessionId = incomingSessionId != null && !incomingSessionId.isBlank()
                 ? incomingSessionId.strip()
                 : UUID.randomUUID().toString();
+        if (!sessions.containsKey(sessionId)) {
+            ensureSessionCapacity();
+        }
         sessions.compute(sessionId, (sid, existing) -> {
             if (existing != null) {
                 if (!existing.username().equals(ctx.username())) {
@@ -501,6 +550,31 @@ public class McpProtocolService {
         return res;
     }
 
+    public static Object extractRpcId(JsonNode req) {
+        if (req != null && req.isObject() && req.has("id")) {
+            return extractId(req.get("id"));
+        }
+        return null;
+    }
+
+    public static boolean hasRpcReplyTarget(JsonNode req) {
+        if (req == null) {
+            return false;
+        }
+        if (req.isObject()) {
+            String method = req.hasNonNull("method") ? req.get("method").asText("").strip() : "";
+            return req.has("id") && !method.startsWith("notifications/");
+        }
+        if (req.isArray()) {
+            for (JsonNode item : req) {
+                if (hasRpcReplyTarget(item)) {
+                    return true;
+                }
+            }
+        }
+        return false;
+    }
+
     private static Object extractId(JsonNode n) {
         if (n == null || n.isNull()) return null;
         if (n.isIntegralNumber()) return n.longValue();
@@ -508,8 +582,17 @@ public class McpProtocolService {
         return n.asText();
     }
 
-    private void purgeExpiredSessions() {
+    @Scheduled(fixedDelay = 60_000)
+    public void purgeExpiredSessions() {
         long now = System.currentTimeMillis();
-        sessions.entrySet().removeIf(e -> e.getValue().emitter() == null && now - e.getValue().lastTouchedMs() > SESSION_TTL_MS);
+        List<String> expiredIds = new ArrayList<>();
+        for (var e : sessions.entrySet()) {
+            if (now - e.getValue().lastTouchedMs() > SESSION_TTL_MS) {
+                expiredIds.add(e.getKey());
+            }
+        }
+        for (String sid : expiredIds) {
+            dropSession(sid);
+        }
     }
 }

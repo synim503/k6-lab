@@ -329,10 +329,17 @@ class McpServerIT extends AbstractIT {
                         .content("{\"jsonrpc\":\"2.0\",\"id\":100,\"method\":\"ping\"}"))
                 .andExpect(status().isAccepted());
 
-        // 8. API-токен также работает для обычного REST API (/api/v1/**) через X-API-Key без CSRF-токена
+        // 8. API-токен также работает для обычного REST API (/api/v1/**) через X-API-Key без CSRF-токена,
+        // но ограниченный VIEWER-токен не может выпускать новые ADMIN-токены (защита от эскалации привилегий C-21)
         mvc.perform(get("/api/v1/scripts")
                         .header("X-API-Key", viewerRawToken))
                 .andExpect(status().isOk());
+
+        mvc.perform(post("/api/v1/mcp/tokens")
+                        .header("X-API-Key", viewerRawToken)
+                        .contentType(MediaType.APPLICATION_JSON)
+                        .content("{\"name\":\"escalate\",\"maxRole\":\"ADMIN\"}"))
+                .andExpect(status().isForbidden());
 
         String playgroundResp = mvc.perform(post("/api/v1/mcp/playground")
                         .header("X-API-Key", userRawToken)
@@ -454,11 +461,12 @@ class McpServerIT extends AbstractIT {
                 .doesNotContain("STAGE_GUARD_ITER=3");
 
         // 4. Флаги k6 (алиас INSECURE_SKIP_TLS_VERIFY, CLI --no-connection-reuse, http_debug_full) + раскрытие и маскирование ${secret:NAME}
+        // Роли USER запрещено раскрывать глобальные секреты ${secret:...} в локальной песочнице (защита C-23), а для ADMIN секрет раскрывается и маскируется в логах
         String secretName = "mcp_sbx_tok_" + UUID.randomUUID().toString().substring(0, 6);
         String secretRawValue = "TopSecretTokenValue#998877";
         secretService.save(secretName, "Токен для проверки MCP песочницы", secretRawValue);
 
-        JsonNode secretAndHttpCall = callToolViaMcp(rawToken, "k6lab_run_sandbox", Map.of(
+        Map<String, Object> secretSandboxArgs = Map.of(
                 "flags", List.of("INSECURE_SKIP_TLS_VERIFY", "--no-connection-reuse", "http_debug_full"),
                 "env", Map.of(
                         "TARGET_URL", prom.baseUrl() + "/api/v1/query?query=up",
@@ -475,7 +483,13 @@ class McpServerIT extends AbstractIT {
                                 + "    'secret expanded': () => !__ENV.AUTH_HEADER.includes('${secret:') && __ENV.AUTH_HEADER.length > 20\n"
                                 + "  });\n"
                                 + "}\n"))
-        ));
+        );
+
+        JsonNode userSecretDenied = callToolViaMcp(rawToken, "k6lab_run_sandbox", secretSandboxArgs);
+        assertThat(userSecretDenied.path("result").path("isError").asBoolean()).isTrue();
+
+        String adminSandboxToken = apiTokens.create("admin", "Admin Sandbox Secret E2E", Role.ADMIN, 7).rawToken();
+        JsonNode secretAndHttpCall = callToolViaMcp(adminSandboxToken, "k6lab_run_sandbox", secretSandboxArgs);
         assertThat(secretAndHttpCall.path("result").path("isError").asBoolean()).isFalse();
         String fullMcpText = secretAndHttpCall.toString();
         JsonNode secretOut = secretAndHttpCall.path("result").path("structuredContent");

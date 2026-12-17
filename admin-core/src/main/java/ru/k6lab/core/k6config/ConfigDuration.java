@@ -46,7 +46,12 @@ public final class ConfigDuration {
                 }
                 case "ramping-arrival-rate" -> duration = stages(sc);
                 case "per-vu-iterations", "shared-iterations" -> duration = seconds(sc.path("maxDuration"), DEFAULT_MAX_DURATION_SEC);
-                default -> duration = seconds(sc.path("duration"), 0); // constant-vus, constant-arrival-rate, externally-controlled
+                case "externally-controlled" -> {
+                    duration = seconds(sc.path("duration"), 0);
+                    // externally-controlled в k6 не поддерживает gracefulStop и завершается сразу по истечении duration
+                    scenarioGraceful = 0;
+                }
+                default -> duration = seconds(sc.path("duration"), 0); // constant-vus, constant-arrival-rate
             }
             total = Math.max(total, seconds(sc.path("startTime"), 0) + duration);
             graceful = Math.max(graceful, scenarioGraceful);
@@ -68,7 +73,8 @@ public final class ConfigDuration {
             return def;
         }
         if (n.isNumber()) {
-            return n.asDouble() / 1000.0; // число в k6 - миллисекунды
+            double d = n.asDouble();
+            return Double.isFinite(d) ? d / 1000.0 : def; // число в k6 - миллисекунды
         }
         return parse(n.asText(), def);
     }
@@ -82,7 +88,8 @@ public final class ConfigDuration {
             return seconds(n, def);
         }
         if (v instanceof Number num) {
-            return num.doubleValue() / 1000.0;
+            double d = num.doubleValue();
+            return Double.isFinite(d) ? d / 1000.0 : def;
         }
         return parse(String.valueOf(v), def);
     }
@@ -102,6 +109,9 @@ public final class ConfigDuration {
                 return def;
             }
             double v = Double.parseDouble(m.group(1));
+            if (!Double.isFinite(v)) {
+                return def;
+            }
             sum += switch (m.group(2)) {
                 case "ns" -> v / 1_000_000_000.0;
                 case "us", "µs", "μs" -> v / 1_000_000.0;
@@ -114,6 +124,6 @@ public final class ConfigDuration {
             matched++;
             end = m.end();
         }
-        return matched == 0 || !trimmed.substring(end).isBlank() ? def : sum;
+        return matched == 0 || !Double.isFinite(sum) || !trimmed.substring(end).isBlank() ? def : sum;
     }
 }

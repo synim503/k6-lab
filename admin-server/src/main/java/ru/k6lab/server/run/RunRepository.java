@@ -79,20 +79,20 @@ public interface RunRepository extends JpaRepository<Run, Long>, JpaSpecificatio
     @Modifying(clearAutomatically = true, flushAutomatically = true)
     @Query(value = "update run set baseline = false, lock_version = lock_version + 1 "
             + "where script_id = :scriptId and baseline = true and id <> :excludeId "
-            + "and (request ->> 'loadProfileId') = :profileIdStr", nativeQuery = true)
+            + "and btrim(coalesce(request ->> 'loadProfileId', '')) = :profileIdStr", nativeQuery = true)
     int clearBaselineForProfile(Long scriptId, String profileIdStr, Long excludeId);
 
     @Modifying(clearAutomatically = true, flushAutomatically = true)
     @Query(value = "update run set baseline = false, lock_version = lock_version + 1 "
             + "where script_id = :scriptId and baseline = true and id <> :excludeId "
-            + "and ((request ->> 'loadProfileId') is null or (request ->> 'loadProfileId') = '')", nativeQuery = true)
+            + "and btrim(coalesce(request ->> 'loadProfileId', '')) = ''", nativeQuery = true)
     int clearBaselineForBaseLoad(Long scriptId, Long excludeId);
 
     @Query(value = "select id from run where script_id = :scriptId and baseline = true "
-            + "and (request ->> 'loadProfileId') = :profileIdStr order by id desc limit 1", nativeQuery = true)
+            + "and btrim(coalesce(request ->> 'loadProfileId', '')) = :profileIdStr order by id desc limit 1", nativeQuery = true)
     Optional<Long> findBaselineRunIdForProfile(Long scriptId, String profileIdStr);
 
     @Query(value = "select id from run where script_id = :scriptId and baseline = true "
-            + "and ((request ->> 'loadProfileId') is null or (request ->> 'loadProfileId') = '') order by id desc limit 1", nativeQuery = true)
+            + "and btrim(coalesce(request ->> 'loadProfileId', '')) = '' order by id desc limit 1", nativeQuery = true)
     Optional<Long> findBaselineRunIdForBaseLoad(Long scriptId);
 }

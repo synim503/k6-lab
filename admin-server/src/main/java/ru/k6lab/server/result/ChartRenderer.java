@@ -286,7 +286,27 @@ public final class ChartRenderer {
         }
     }
 
-    public record Img(String title, String dataUri, int width, int height) {
+    public static final class Img {
+        private final String title;
+        private final byte[] png;
+        private final int width;
+        private final int height;
+        private volatile String cachedDataUri;
+
+        public Img(String title, byte[] png, int width, int height) {
+            this.title = title;
+            this.png = png != null ? png : new byte[0];
+            this.width = width;
+            this.height = height;
+        }
+
+        public Img(String title, String dataUri, int width, int height) {
+            this.title = title;
+            this.cachedDataUri = dataUri;
+            this.png = decodeDataUri(dataUri);
+            this.width = width;
+            this.height = height;
+        }
 
         public Img(String title, String dataUri) {
             this(title, dataUri, dimAt(dataUri, 0), dimAt(dataUri, 1));
@@ -297,10 +317,69 @@ public final class ChartRenderer {
             return d != null ? d[idx] : 0;
         }
 
-        /** PNG-байты (для docx). */
-        public byte[] png() {
+        private static byte[] decodeDataUri(String dataUri) {
+            if (dataUri == null || dataUri.isEmpty()) {
+                return new byte[0];
+            }
             int i = dataUri.indexOf(',');
-            return Base64.getDecoder().decode(dataUri.substring(i + 1));
+            return Base64.getDecoder().decode(i >= 0 ? dataUri.substring(i + 1) : dataUri);
+        }
+
+        public String title() {
+            return title;
+        }
+
+        public String getTitle() {
+            return title;
+        }
+
+        public String dataUri() {
+            String d = cachedDataUri;
+            if (d == null) {
+                d = "data:image/png;base64," + Base64.getEncoder().encodeToString(png);
+                cachedDataUri = d;
+            }
+            return d;
+        }
+
+        public String getDataUri() {
+            return dataUri();
+        }
+
+        public int width() {
+            return width;
+        }
+
+        public int getWidth() {
+            return width;
+        }
+
+        public int height() {
+            return height;
+        }
+
+        public int getHeight() {
+            return height;
+        }
+
+        /** PNG-байты (для docx и прямых бинарных ответов без повторного Base64-декодирования). */
+        public byte[] png() {
+            return png;
+        }
+
+        @Override
+        public boolean equals(Object o) {
+            if (this == o) return true;
+            if (!(o instanceof Img other)) return false;
+            return width == other.width && height == other.height
+                    && java.util.Objects.equals(title, other.title)
+                    && java.util.Arrays.equals(png, other.png);
+        }
+
+        @Override
+        public int hashCode() {
+            int result = java.util.Objects.hash(title, width, height);
+            return 31 * result + java.util.Arrays.hashCode(png);
         }
     }
 
@@ -736,21 +815,28 @@ public final class ChartRenderer {
         out.add(new SeriesSpec(safeName, xs, ys, rgb, dashed, clean.size() == 1, st, showStats));
     }
 
-    /** Граница прогрева: вертикальная пунктирная линия на уровне максимума графика; всё левее - прогрев, он не оценивается. */
+    /** Граница прогрева: вертикальная пунктирная линия от минимума до максимума графика; всё левее - прогрев, он не оценивается. */
     private static void addWarmupSpec(List<SeriesSpec> specs, double warmupMin, TimeBase tb) {
         if (warmupMin <= 0 || specs.isEmpty()) {
             return;
         }
+        double min = 0;
         double max = 0;
         for (SeriesSpec s : specs) {
             for (double v : s.y()) {
                 if (Double.isFinite(v)) {
+                    min = Math.min(min, v);
                     max = Math.max(max, v);
                 }
             }
         }
+        double yLow = min < 0 ? min * 1.05 : 0;
+        double yHigh = max > 0 ? max * 1.05 : (min < 0 ? 0 : 1);
+        if (Math.abs(yHigh - yLow) < 1e-9) {
+            yHigh = yLow + 1;
+        }
         addTimeSpec(specs, String.format(java.util.Locale.ROOT, "Прогрев до %.1f мин", warmupMin),
-                List.of(new RunSeriesService.Pt(warmupMin, 0), new RunSeriesService.Pt(warmupMin, max <= 0 ? 1 : max * 1.05)),
+                List.of(new RunSeriesService.Pt(warmupMin, yLow), new RunSeriesService.Pt(warmupMin, yHigh)),
                 warmupColor().getRGB() & 0xFFFFFF, true, tb, false);
     }
 
@@ -785,8 +871,7 @@ public final class ChartRenderer {
             try {
                 byte[] png = renderSpecWithXChart(spec);
                 int[] dims = pngDimensions(png);
-                return new Img(title, "data:image/png;base64," + Base64.getEncoder().encodeToString(png),
-                        dims != null ? dims[0] : 0, dims != null ? dims[1] : 0);
+                return new Img(title, png, dims != null ? dims[0] : 0, dims != null ? dims[1] : 0);
             } catch (Throwable t) {
                 if (!awtFontsBroken) {
                     awtFontsBroken = true;
@@ -798,8 +883,7 @@ public final class ChartRenderer {
         try {
             byte[] png = PureJavaChartRenderer.render(spec);
             int[] dims = pngDimensions(png);
-            return new Img(title, "data:image/png;base64," + Base64.getEncoder().encodeToString(png),
-                    dims != null ? dims[0] : 0, dims != null ? dims[1] : 0);
+            return new Img(title, png, dims != null ? dims[0] : 0, dims != null ? dims[1] : 0);
         } catch (IOException e) {
             throw new IllegalStateException(e);
         }
@@ -1393,11 +1477,30 @@ public final class ChartRenderer {
         if (fm.stringWidth(s) <= maxW) {
             return s;
         }
-        String out = s;
-        while (out.length() > 1 && fm.stringWidth(out + "…") > maxW) {
-            out = out.substring(0, out.length() - 1);
+        int cpCount = s.codePointCount(0, s.length());
+        if (cpCount <= 1) {
+            return s + "…";
         }
-        return out + "…";
+        int[] endOffsets = new int[cpCount];
+        int idx = 0;
+        for (int k = 0; k < cpCount; k++) {
+            idx = s.offsetByCodePoints(idx, 1);
+            endOffsets[k] = idx;
+        }
+        int lo = 1;
+        int hi = cpCount - 1;
+        int best = 1;
+        while (lo <= hi) {
+            int mid = (lo + hi) >>> 1;
+            String cand = s.substring(0, endOffsets[mid - 1]) + "…";
+            if (fm.stringWidth(cand) <= maxW) {
+                best = mid;
+                lo = mid + 1;
+            } else {
+                hi = mid - 1;
+            }
+        }
+        return s.substring(0, endOffsets[best - 1]) + "…";
     }
 
     private static double maxOf(XYSeries s) {

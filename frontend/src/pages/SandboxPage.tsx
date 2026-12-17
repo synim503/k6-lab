@@ -1,8 +1,8 @@
 import React, { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react';
 import { Link, useNavigate, useSearchParams } from 'react-router-dom';
 import { useQuery, useQueryClient } from '@tanstack/react-query';
-import { apiFetch } from '@/lib/api';
-import { Badge, Button, Card, Input, Modal, Select, Spinner, Textarea } from '@/components/ui/primitives';
+import { apiFetch, getCsrf } from '@/lib/api';
+import { Badge, Button, Card, Input, Modal, openModalStack, Select, Spinner, Textarea } from '@/components/ui/primitives';
 import { useConfirm } from '@/components/ui/ConfirmContext';
 import { confirmDiscardIfDirty, useUnsavedChangesGuard } from '@/hooks/useUnsavedChangesGuard';
 import { MonacoEditor } from '@/components/ui/MonacoEditor';
@@ -76,6 +76,10 @@ function clampInt(raw: string, min: number, max: number, fallback: number): numb
 
 const LOG_WINDOW_STEP = 400;
 const EMPTY_LOG_COUNTS: SandboxLogCounts = createSandboxLogParserState().counts;
+const LOG_CARD_CV_STYLE: React.CSSProperties = {
+  contentVisibility: 'auto',
+  containIntrinsicSize: '0 36px',
+};
 
 interface SandboxLogConsoleProps {
   entries: ParsedSandboxEntry[];
@@ -145,10 +149,10 @@ const SandboxLogConsole = React.memo(function SandboxLogConsole({
   useEffect(() => {
     if (!logExpanded) return;
     const onKeyDown = (e: KeyboardEvent) => {
-      if (e.key === 'Escape') {
-        e.preventDefault();
-        setLogExpanded(false);
-      }
+      if (e.key !== 'Escape') return;
+      if (e.defaultPrevented || openModalStack.length > 0) return;
+      e.preventDefault();
+      setLogExpanded(false);
     };
     window.addEventListener('keydown', onKeyDown);
     return () => window.removeEventListener('keydown', onKeyDown);
@@ -585,6 +589,7 @@ const SandboxLogConsole = React.memo(function SandboxLogConsole({
                       return (
                         <div
                           key={`sum-${grp.entries[0]?.index ?? gIdx}`}
+                          style={LOG_CARD_CV_STYLE}
                           className="rounded-lg border border-slate-800 bg-slate-900/75 px-3.5 py-2.5 overflow-x-auto"
                         >
                           <div className="mb-1.5 flex items-center justify-between border-b border-slate-800/80 pb-1 text-[11px] text-slate-400">
@@ -625,6 +630,7 @@ const SandboxLogConsole = React.memo(function SandboxLogConsole({
                       return (
                         <div
                           key={e.index}
+                          style={LOG_CARD_CV_STYLE}
                           className="flex items-center gap-2 rounded-lg border border-slate-800 bg-slate-900/90 px-3 py-1.5 text-[11px] text-slate-300"
                         >
                           <span className="text-indigo-400 font-bold select-none">❯</span>
@@ -639,6 +645,7 @@ const SandboxLogConsole = React.memo(function SandboxLogConsole({
                       return (
                         <div
                           key={e.index}
+                          style={LOG_CARD_CV_STYLE}
                           className={`flex items-start gap-2 rounded-md px-2.5 py-1 text-[11px] ${
                             e.level === 'WARN'
                               ? 'bg-amber-950/30 text-amber-300 border border-amber-900/50'
@@ -667,6 +674,7 @@ const SandboxLogConsole = React.memo(function SandboxLogConsole({
                       return (
                         <div
                           key={e.index}
+                          style={LOG_CARD_CV_STYLE}
                           className={`rounded-lg border px-3 py-1.5 ${
                             e.level === 'ERROR'
                               ? 'border-rose-900/60 bg-rose-950/20'
@@ -740,7 +748,7 @@ const SandboxLogConsole = React.memo(function SandboxLogConsole({
                       const headersOpen = openHttpHeaders[e.index] ?? e.http.headers.length <= 6;
 
                       return (
-                        <div key={e.index} className={`rounded-lg border p-2.5 space-y-2 ${statusBorder}`}>
+                        <div key={e.index} style={LOG_CARD_CV_STYLE} className={`rounded-lg border p-2.5 space-y-2 ${statusBorder}`}>
                           <div className="flex flex-wrap items-center gap-2">
                             {e.timeShort && (
                               <span className="text-slate-500 text-[11px] tabular-nums">{e.timeShort}</span>
@@ -808,6 +816,7 @@ const SandboxLogConsole = React.memo(function SandboxLogConsole({
                       return (
                         <div
                           key={e.index}
+                          style={LOG_CARD_CV_STYLE}
                           className={`rounded-lg border-l-4 border px-3 py-2 space-y-1 ${
                             isErr
                               ? 'border-rose-900/70 border-l-rose-500 bg-rose-950/30 text-rose-200'
@@ -855,6 +864,7 @@ const SandboxLogConsole = React.memo(function SandboxLogConsole({
                     return (
                       <div
                         key={e.index}
+                        style={LOG_CARD_CV_STYLE}
                         className={`px-2 py-0.5 text-slate-200 ${
                           logWrap ? 'whitespace-pre-wrap break-words' : 'whitespace-pre'
                         }`}
@@ -974,34 +984,69 @@ export function SandboxPage() {
   const [saveComment, setSaveComment] = useState('');
   const [saving, setSaving] = useState(false);
 
-  const applyExampleTemplate = useCallback((tpl: ScriptExampleTemplate) => {
-    ++loadSeqRef.current;
-    const nextFiles: Record<string, SbFile> = {};
-    for (const [p, content] of Object.entries(tpl.files)) {
-      nextFiles[p] = { text: content, b64: null };
+  const stopActiveSessionSilently = useCallback((resetUi = false) => {
+    const sess = activeSessionRef.current;
+    ++runSeqRef.current;
+    activeSessionRef.current = null;
+    if (sess) {
+      const { token, header } = getCsrf();
+      const headers: Record<string, string> = { Accept: 'application/json' };
+      if (token) headers[header] = token;
+      fetch(`/api/v1/sandbox/${sess.id}/stop`, {
+        method: 'POST',
+        credentials: 'same-origin',
+        headers,
+        keepalive: true,
+      }).catch(() => {});
     }
-    const envStr = Object.entries(tpl.env)
-      .map(([k, v]) => `${k}=${v}`)
-      .join('\n');
-
-    liveStateRef.current.files = nextFiles;
-    liveStateRef.current.entry = tpl.entrypoint;
-    liveStateRef.current.execFn = tpl.defaultExecFn || 'default';
-    liveStateRef.current.envText = envStr;
-
-    setExistingScript(null);
-    setSelectedScriptId('');
-    setFiles(nextFiles);
-    setEntry(tpl.entrypoint);
-    setCurrentPath(tpl.entrypoint);
-    setExecFn(tpl.defaultExecFn || 'default');
-    setEnvText(envStr);
-    setSaveName(tpl.suggestedName);
-    setSaveDesc(tpl.title);
-    setDirty(false);
-    setExamplesModal(false);
-    toast.success(`Загружен пример: «${tpl.title}»`);
+    if (resetUi) {
+      setActiveSession(null);
+      setRunning(false);
+      setStarting(false);
+    }
   }, []);
+
+  useEffect(() => {
+    const onPageHide = () => stopActiveSessionSilently(false);
+    window.addEventListener('pagehide', onPageHide);
+    return () => {
+      window.removeEventListener('pagehide', onPageHide);
+      stopActiveSessionSilently(false);
+    };
+  }, [stopActiveSessionSilently]);
+
+  const applyExampleTemplate = useCallback(
+    (tpl: ScriptExampleTemplate) => {
+      stopActiveSessionSilently(true);
+      ++loadSeqRef.current;
+      const nextFiles: Record<string, SbFile> = {};
+      for (const [p, content] of Object.entries(tpl.files)) {
+        nextFiles[p] = { text: content, b64: null };
+      }
+      const envStr = Object.entries(tpl.env)
+        .map(([k, v]) => `${k}=${v}`)
+        .join('\n');
+
+      liveStateRef.current.files = nextFiles;
+      liveStateRef.current.entry = tpl.entrypoint;
+      liveStateRef.current.execFn = tpl.defaultExecFn || 'default';
+      liveStateRef.current.envText = envStr;
+
+      setExistingScript(null);
+      setSelectedScriptId('');
+      setFiles(nextFiles);
+      setEntry(tpl.entrypoint);
+      setCurrentPath(tpl.entrypoint);
+      setExecFn(tpl.defaultExecFn || 'default');
+      setEnvText(envStr);
+      setSaveName(tpl.suggestedName);
+      setSaveDesc(tpl.title);
+      setDirty(false);
+      setExamplesModal(false);
+      toast.success(`Загружен пример: «${tpl.title}»`);
+    },
+    [stopActiveSessionSilently]
+  );
 
   const preselectExample = searchParams.get('example') || '';
 
@@ -1010,25 +1055,27 @@ export function SandboxPage() {
     queryFn: () => apiFetch('/api/v1/sandbox/init'),
   });
 
-  const loadScriptById = useCallback(async (idStr: string) => {
-    const mySeq = ++loadSeqRef.current;
-    if (!idStr) {
-      setExistingScript(null);
-      const initFiles = { 'main.js': { text: DEFAULT_TEMPLATE, b64: null } };
-      liveStateRef.current.files = initFiles;
-      liveStateRef.current.entry = 'main.js';
-      liveStateRef.current.execFn = 'default';
-      liveStateRef.current.envText = '';
-      setFiles(initFiles);
-      setEntry('main.js');
-      setCurrentPath('main.js');
-      setExecFn('default');
-      setEnvText('');
-      setDirty(false);
-      return;
-    }
-    try {
-      const data = await apiFetch(`/scripts/sandbox/script/${idStr}`);
+  const loadScriptById = useCallback(
+    async (idStr: string) => {
+      stopActiveSessionSilently(true);
+      const mySeq = ++loadSeqRef.current;
+      if (!idStr) {
+        setExistingScript(null);
+        const initFiles = { 'main.js': { text: DEFAULT_TEMPLATE, b64: null } };
+        liveStateRef.current.files = initFiles;
+        liveStateRef.current.entry = 'main.js';
+        liveStateRef.current.execFn = 'default';
+        liveStateRef.current.envText = '';
+        setFiles(initFiles);
+        setEntry('main.js');
+        setCurrentPath('main.js');
+        setExecFn('default');
+        setEnvText('');
+        setDirty(false);
+        return;
+      }
+      try {
+        const data = await apiFetch(`/api/v1/sandbox/script/${idStr}`);
       if (mySeq !== loadSeqRef.current) return;
       const nextFiles: Record<string, SbFile> = {};
       for (const f of data.files || []) {
@@ -1062,7 +1109,7 @@ export function SandboxPage() {
     } catch (err: any) {
       if (mySeq === loadSeqRef.current) toast.error(err.message);
     }
-  }, []);
+  }, [stopActiveSessionSilently]);
 
   useEffect(() => {
     if (preselectId) {
@@ -1086,7 +1133,7 @@ export function SandboxPage() {
     }
     let cancelled = false;
     const timer = setTimeout(() => {
-      apiFetch('/scripts/sandbox/functions', {
+      apiFetch('/api/v1/sandbox/functions', {
         method: 'POST',
         body: { source: entrySource },
       })
@@ -1119,7 +1166,7 @@ export function SandboxPage() {
 
     const poll = async () => {
       try {
-        const chunk = await apiFetch(`/scripts/sandbox/${sid}/log?from=${nextIdx}`);
+        const chunk = await apiFetch(`/api/v1/sandbox/${sid}/log?from=${nextIdx}`);
         if (cancelled || seq !== runSeqRef.current) return;
         if (chunk.lines?.length) {
           if (chunk.lines.some((ln: any) => String(ln.level || '').toUpperCase() === 'ERROR')) {
@@ -1217,7 +1264,7 @@ export function SandboxPage() {
     setStarting(true);
 
     try {
-      const res = await apiFetch('/scripts/sandbox/run', {
+      const res = await apiFetch('/api/v1/sandbox/run', {
         method: 'POST',
         body: {
           files: buildPayloadFiles(st.files),
@@ -1230,7 +1277,12 @@ export function SandboxPage() {
           flags,
         },
       });
-      if (mySeq !== runSeqRef.current) return;
+      if (mySeq !== runSeqRef.current) {
+        if (res?.id) {
+          void apiFetch(`/api/v1/sandbox/${res.id}/stop`, { method: 'POST' }).catch(() => {});
+        }
+        return;
+      }
       setStarting(false);
       setRunning(true);
       setActiveSession({ id: res.id, seq: mySeq });
@@ -1245,7 +1297,7 @@ export function SandboxPage() {
   const handleStop = useCallback(async () => {
     const sess = activeSessionRef.current;
     if (!sess) return;
-    await apiFetch(`/scripts/sandbox/${sess.id}/stop`, { method: 'POST' }).catch(() => {});
+    await apiFetch(`/api/v1/sandbox/${sess.id}/stop`, { method: 'POST' }).catch(() => {});
   }, []);
 
   const handleClearLog = useCallback(() => {
@@ -1326,7 +1378,7 @@ export function SandboxPage() {
     setSaving(true);
     const st = liveStateRef.current;
     try {
-      const res = await apiFetch('/scripts/sandbox/save', {
+      const res = await apiFetch('/api/v1/sandbox/save', {
         method: 'POST',
         body: {
           scriptId: existingScript?.id ?? null,
@@ -1347,6 +1399,9 @@ export function SandboxPage() {
       setSelectedScriptId(String(res.scriptId));
       qc.invalidateQueries({ queryKey: ['sandbox-init'] });
       qc.invalidateQueries({ queryKey: ['scripts'] });
+      qc.invalidateQueries({ queryKey: ['script', String(res.scriptId)] });
+      qc.invalidateQueries({ queryKey: ['script-load', String(res.scriptId)] });
+      qc.invalidateQueries({ queryKey: ['script-run-init', String(res.scriptId)] });
       toast.success(`Сохранено: «${savedName}» v${verNum}`, {
         action: {
           label: 'Открыть скрипт',

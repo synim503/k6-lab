@@ -38,13 +38,14 @@ public class ReportService {
     private static final Logger log = LoggerFactory.getLogger(ReportService.class);
     private static final int CHART_RENDER_THREADS = 6;
     private static final int MAX_TERMINAL_CHART_CACHE = 16;
+    private static final java.time.Duration TERMINAL_CACHE_SETTLE = java.time.Duration.ofMinutes(2);
 
     private record RawChart(String category, ChartRenderer.Img img) {
     }
 
     private record ChartCacheKey(long runId, long fromOffset, long toOffset, boolean effAbs,
                                  ChartStyle.SortBy effSort, ChartStyle.SortDir effDir, boolean effSkip,
-                                 String styleSig, String templatesSig) {
+                                 String styleSig, String templatesSig, Instant computedAt, String settingsSig) {
     }
 
     private final SpringTemplateEngine engine;
@@ -54,6 +55,9 @@ public class ReportService {
     private final CustomChartService customCharts;
     private final ChartStyleService chartStyle;
     private final ExecutorService chartPool;
+    private final java.util.concurrent.Semaphore pdfSemaphore = new java.util.concurrent.Semaphore(2);
+    private ru.k6lab.server.settings.SettingsService settingsService;
+    private ru.k6lab.server.metrics.MetricNamesService metricNamesService;
     private final Map<ChartCacheKey, List<RawChart>> terminalChartCache = Collections.synchronizedMap(
             new LinkedHashMap<>(24, 0.75f, true) {
                 @Override
@@ -76,6 +80,20 @@ public class ReportService {
             t.setDaemon(true);
             return t;
         });
+    }
+
+    @org.springframework.beans.factory.annotation.Autowired(required = false)
+    void setReportSettingsDeps(ru.k6lab.server.settings.SettingsService settingsService,
+                               ru.k6lab.server.metrics.MetricNamesService metricNamesService) {
+        this.settingsService = settingsService;
+        this.metricNamesService = metricNamesService;
+    }
+
+    /** Сбрасывает закэшированные графики отчёта для указанного прогона (вызывается при пересчёте run_result). */
+    public void invalidateRun(long runId) {
+        synchronized (terminalChartCache) {
+            terminalChartCache.keySet().removeIf(k -> k.runId() == runId);
+        }
     }
 
     @PreDestroy
@@ -306,12 +324,21 @@ public class ReportService {
         if (run == null || run.getId() == null || run.getStatus() == null || !run.getStatus().isTerminal()) {
             return null;
         }
+        if (run.getFinishedAt() == null
+                || java.time.Duration.between(run.getFinishedAt(), Instant.now()).compareTo(TERMINAL_CACHE_SETTLE) < 0) {
+            return null;
+        }
         String styleSig = style.theme() + "|" + style.width() + "|" + style.height() + "|" + style.legend()
                 + "|" + style.stats() + "|" + style.maxLegend() + "|" + style.autoWidth();
         String templatesSig = customCharts.templatesSignature(run, effectiveChecks, runVars)
                 + "#steps=" + (data.steps() == null ? 0 : data.steps().size());
+        String settingsSig = (settingsService != null
+                ? (settingsService.classicHistograms() + "|" + settingsService.pushIntervalSec() + "|"
+                        + String.valueOf(settingsService.prometheus().queryUrl()))
+                : "")
+                + "|" + (metricNamesService != null ? metricNamesService.json() : "");
         return new ChartCacheKey(run.getId(), win.startOffsetSec(), win.endOffsetSec(), effAbs,
-                style.sortBy(), style.sortDir(), effSkip, styleSig, templatesSig);
+                style.sortBy(), style.sortDir(), effSkip, styleSig, templatesSig, data.computedAt(), settingsSig);
     }
 
     private List<RawChart> buildRawChartsParallel(Run run, RunSnapshot snap, ResultData data, boolean skipWarmup,
@@ -797,22 +824,36 @@ public class ReportService {
     public byte[] renderPdf(long runId, Boolean abs, ChartStyle.SortBy sortBy, ChartStyle.SortDir sortDir,
                             Boolean skipWarmup, Long fromOffsetSec, Long toOffsetSec) {
         String html = renderHtml(runId, abs, sortBy, sortDir, skipWarmup, fromOffsetSec, toOffsetSec);
-        var jsoup = Jsoup.parse(html);
-        org.w3c.dom.Document doc = new W3CDom().fromJsoup(jsoup);
-        try (ByteArrayOutputStream out = new ByteArrayOutputStream()) {
-            PdfRendererBuilder b = new PdfRendererBuilder();
-            b.useFastMode();
-            b.useFont(() -> font("DejaVuSans.ttf"), "DejaVu Sans", 400, PdfRendererBuilder.FontStyle.NORMAL, true);
-            b.useFont(() -> font("DejaVuSans-Bold.ttf"), "DejaVu Sans", 700, PdfRendererBuilder.FontStyle.NORMAL, true);
-            b.useFont(() -> font("DejaVuSans-Oblique.ttf"), "DejaVu Sans", 400, PdfRendererBuilder.FontStyle.ITALIC, true);
-            b.withW3cDocument(doc, "http://localhost/");
-            b.toStream(out);
-            b.run();
-            return out.toByteArray();
-        } catch (IOException e) {
-            throw new IllegalStateException("Не удалось сформировать PDF: " + e.getMessage(), e);
+        boolean acquired = false;
+        try {
+            acquired = pdfSemaphore.tryAcquire(60, java.util.concurrent.TimeUnit.SECONDS);
+            if (!acquired) {
+                throw new IllegalStateException("Сервер занят формированием других PDF-отчётов, повторите попытку через несколько секунд");
+            }
+            var jsoup = Jsoup.parse(html);
+            org.w3c.dom.Document doc = new W3CDom().fromJsoup(jsoup);
+            try (ByteArrayOutputStream out = new ByteArrayOutputStream()) {
+                PdfRendererBuilder b = new PdfRendererBuilder();
+                b.useFastMode();
+                b.useFont(() -> font("DejaVuSans.ttf"), "DejaVu Sans", 400, PdfRendererBuilder.FontStyle.NORMAL, true);
+                b.useFont(() -> font("DejaVuSans-Bold.ttf"), "DejaVu Sans", 700, PdfRendererBuilder.FontStyle.NORMAL, true);
+                b.useFont(() -> font("DejaVuSans-Oblique.ttf"), "DejaVu Sans", 400, PdfRendererBuilder.FontStyle.ITALIC, true);
+                b.withW3cDocument(doc, "http://localhost/");
+                b.toStream(out);
+                b.run();
+                return out.toByteArray();
+            }
+        } catch (InterruptedException e) {
+            Thread.currentThread().interrupt();
+            throw new IllegalStateException("Формирование PDF прервано", e);
+        } catch (IllegalStateException e) {
+            throw e;
         } catch (Exception e) {
             throw new IllegalStateException("Не удалось сформировать PDF: " + e.getMessage(), e);
+        } finally {
+            if (acquired) {
+                pdfSemaphore.release();
+            }
         }
     }
 

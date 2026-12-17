@@ -263,6 +263,9 @@ public class GitBackupService {
             String pendingBindEntrypoint = null;
 
             if (codeOnly) {
+                if (basePrefix.isEmpty()) {
+                    throw new IllegalArgumentException("Для выгрузки в режиме CODE_ONLY укажите подкаталог репозитория (subdir), чтобы не перезаписать корень ветки");
+                }
                 ScriptVersion lv = scripts.latest(script.getId())
                         .orElseThrow(() -> new IllegalArgumentException("У скрипта «" + script.getName() + "» ещё нет версий"));
                 if (!scripts.hasFiles(lv)) {

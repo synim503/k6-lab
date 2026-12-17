@@ -68,7 +68,7 @@ public final class LiveControlPlan {
         List<Op> active = new ArrayList<>();
         if (ops != null) {
             for (Op o : ops) {
-                if (o != null && o.ratePerSec() > 0 && o.name() != null && o.execFn() != null) {
+                if (o != null && Double.isFinite(o.ratePerSec()) && o.ratePerSec() > 0 && o.name() != null && o.execFn() != null) {
                     active.add(o);
                 }
             }
@@ -83,7 +83,9 @@ public final class LiveControlPlan {
             throw new IllegalArgumentException("Длительность живого прогона должна быть не меньше 10 секунд");
         }
         double total = active.stream().mapToDouble(Op::ratePerSec).sum();
-        double maxDur = active.stream().mapToDouble(o -> o.expectedDurationSec() > 0 ? o.expectedDurationSec() : 0.3).max().orElse(0.3);
+        double maxDur = active.stream()
+                .mapToDouble(o -> Double.isFinite(o.expectedDurationSec()) && o.expectedDurationSec() > 0 ? o.expectedDurationSec() : 0.3)
+                .max().orElse(0.3);
         // период итерации: с запасом в 3 ожидаемые длительности (иначе ответ не уложится и интенсивность просядет)
         // и не короче, чем нужно для MIN_VUS_AT_100 VU (иначе регулировка процентами будет слишком грубой)
         long pacing = Math.max(MIN_PACING_MS, (long) Math.ceil(Math.max(maxDur * 3_000, MIN_VUS_AT_100 / total * 1_000) - 1e-9));
@@ -96,6 +98,9 @@ public final class LiveControlPlan {
 
     /** Число VU (на весь кластер) для уровня в процентах, в пределах [0, maxVus]. */
     public int vusFor(double levelPct) {
+        if (!Double.isFinite(levelPct) || levelPct <= 0) {
+            return 0;
+        }
         double pct = Math.max(0, Math.min(maxPct, levelPct));
         return (int) Math.max(0, Math.min(maxVus, Math.round(vusAt100 * pct / 100.0)));
     }
@@ -185,14 +190,31 @@ public final class LiveControlPlan {
                 "export * from '" + q + "';",
                 "",
                 "let PLAN = null, PACING = 1000, TOTAL = 0, cur = null, warmed = false;",
-                "let ctrlUrl = '', ctrlVer = 1, lastSync = 0;",
+                "let ctrlUrl = '', ctrlVer = 1, lastSync = 0, lastIterEnd = 0;",
                 "",
                 "function fnOf(o) { return o.fn === 'default' ? __m.default : __m[o.fn]; }",
+                "",
+                "// smooth weighted round-robin: доли операций сохраняются при любом числе VU",
+                "function pick() {",
+                "  let best = 0;",
+                "  for (let i = 0; i < PLAN.length; i++) {",
+                "    cur[i] += PLAN[i].w;",
+                "    if (cur[i] > cur[best]) best = i;",
+                "  }",
+                "  cur[best] -= TOTAL;",
+                "  return PLAN[best];",
+                "}",
                 "",
                 "function applyPlan(raw) {",
                 "  PLAN = (Array.isArray(raw) ? raw : []).filter((o) => o && o.w > 0 && typeof fnOf(o) === 'function');",
                 "  TOTAL = PLAN.reduce((s, o) => s + o.w, 0);",
-                "  cur = PLAN.map((o) => Math.random() * o.w);",
+                "  cur = PLAN.map(() => 0);",
+                "  if (PLAN.length > 1 && TOTAL > 0) {",
+                "    const minW = PLAN.reduce((m, o) => (o.w < m ? o.w : m), TOTAL);",
+                "    const cycle = minW > 0 ? Math.min(256, Math.max(PLAN.length, Math.round(TOTAL / minW))) : PLAN.length;",
+                "    const spins = Math.floor(Math.random() * cycle);",
+                "    for (let s = 0; s < spins; s++) pick();",
+                "  }",
                 "}",
                 "",
                 "// env сценария виден только в итерациях, поэтому план читается при первом вызове",
@@ -206,10 +228,10 @@ public final class LiveControlPlan {
                 "  lastSync = Date.now();",
                 "}",
                 "",
-                "function syncPlan() {",
+                "function syncPlan(force) {",
                 "  if (!ctrlUrl) return;",
                 "  const now = Date.now();",
-                "  if (now - lastSync < 1500) return;",
+                "  if (!force && now - lastSync < 1500) return;",
                 "  lastSync = now;",
                 "  exec.vu.metrics.tags.scenario = '" + SCENARIO + "';",
                 "  try {",
@@ -219,41 +241,53 @@ public final class LiveControlPlan {
                 "    });",
                 "    if (r && r.status === 200 && r.body) {",
                 "      const d = JSON.parse(r.body);",
-                "      if (d && typeof d.v === 'number') ctrlVer = d.v;",
-                "      if (d && Array.isArray(d.ops)) applyPlan(d.ops);",
+                "      if (d && typeof d.v === 'number' && d.v !== ctrlVer) {",
+                "        ctrlVer = d.v;",
+                "        if (Array.isArray(d.ops)) applyPlan(d.ops);",
+                "      }",
                 "    }",
                 "  } catch (_) {",
                 "    // локальный контроллер временно недоступен - продолжаем по последнему плану",
                 "  }",
                 "}",
                 "",
-                "// smooth weighted round-robin: доли операций сохраняются при любом числе VU",
-                "function pick() {",
-                "  let best = 0;",
-                "  for (let i = 0; i < PLAN.length; i++) {",
-                "    cur[i] += PLAN[i].w;",
-                "    if (cur[i] > cur[best]) best = i;",
-                "  }",
-                "  cur[best] -= TOTAL;",
-                "  return PLAN[best];",
-                "}",
-                "",
                 "function pace(t0) {",
                 "  const left = PACING - (Date.now() - t0);",
                 "  if (left > 0) sleep(left / 1000);",
+                "  lastIterEnd = Date.now();",
+                "}",
+                "",
+                "function paceAsync(t0) {",
+                "  const left = PACING - (Date.now() - t0);",
+                "  if (left <= 0) { lastIterEnd = Date.now(); return Promise.resolve(); }",
+                "  if (typeof setTimeout === 'function') {",
+                "    return new Promise((resolve) => setTimeout(() => { lastIterEnd = Date.now(); resolve(); }, left));",
+                "  }",
+                "  sleep(left / 1000);",
+                "  lastIterEnd = Date.now();",
+                "  return Promise.resolve();",
                 "}",
                 "",
                 "export function " + EXEC_FN + "(data) {",
                 "  if (PLAN === null) init();",
-                "  syncPlan();",
-                "  if (PLAN.length === 0) { sleep(0.5); return undefined; }",
-                "  // новый VU (старт или повышение уровня) входит со случайной задержкой - без залпа запросов;",
-                "  // эта итерация не относится ни к одной операции (тег scenario остаётся служебным)",
-                "  if (!warmed) { warmed = true; sleep((Math.random() * PACING) / 1000); return undefined; }",
+                "  // новый VU (старт или реактивация после паузы/снижения уровня) входит со случайной задержкой без холостой итерации",
+                "  if (!warmed || (lastIterEnd > 0 && Date.now() - lastIterEnd > 2 * PACING)) {",
+                "    warmed = true;",
+                "    sleep((Math.random() * PACING) / 1000);",
+                "  }",
+                "  let t0 = Date.now();",
+                "  syncPlan(false);",
+                "  if (PLAN.length === 0) {",
+                "    while (PLAN.length === 0) {",
+                "      sleep(0.5);",
+                "      syncPlan(true);",
+                "    }",
+                "    sleep((Math.random() * PACING) / 1000);",
+                "    t0 = Date.now();",
+                "  }",
                 "  const op = pick();",
                 "  exec.vu.metrics.tags.scenario = op.name;",
                 "  const fn = fnOf(op);",
-                "  const t0 = Date.now();",
                 "  let res;",
                 "  try {",
                 "    res = fn(data);",
@@ -262,7 +296,10 @@ public final class LiveControlPlan {
                 "    throw e;",
                 "  }",
                 "  if (res && typeof res.then === 'function') {",
-                "    return res.then((v) => { pace(t0); return v; }, (e) => { pace(t0); throw e; });",
+                "    return res.then(",
+                "      (v) => paceAsync(t0).then(() => v),",
+                "      (e) => paceAsync(t0).then(() => { throw e; })",
+                "    );",
                 "  }",
                 "  pace(t0);",
                 "  return res;",

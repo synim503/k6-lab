@@ -137,17 +137,24 @@ public record ResultData(List<StepRow> steps, boolean prometheusOk, String error
     @JsonIgnoreProperties(ignoreUnknown = true)
     public record CustomMetricRow(String name, String promql, String cmp, double threshold, String unit,
                                   boolean stepSla, boolean autoStop, Double value, String worstSeries,
-                                  boolean ok, boolean dataMissing, String agg) {
+                                  boolean ok, boolean dataMissing, String agg, Long sourceId) {
 
         public CustomMetricRow {
             agg = new ru.k6lab.core.analysis.StepAnalysis.CustomCheck(
-                    name, promql, cmp, threshold, unit, stepSla, autoStop, null, agg).normalizedAgg();
+                    name, promql, cmp, threshold, unit, stepSla, autoStop, sourceId, agg).normalizedAgg();
+            sourceId = (sourceId != null && sourceId > 0) ? sourceId : null;
+        }
+
+        public CustomMetricRow(String name, String promql, String cmp, double threshold, String unit,
+                               boolean stepSla, boolean autoStop, Double value, String worstSeries,
+                               boolean ok, boolean dataMissing, String agg) {
+            this(name, promql, cmp, threshold, unit, stepSla, autoStop, value, worstSeries, ok, dataMissing, agg, null);
         }
 
         public CustomMetricRow(String name, String promql, String cmp, double threshold, String unit,
                                boolean stepSla, boolean autoStop, Double value, String worstSeries,
                                boolean ok, boolean dataMissing) {
-            this(name, promql, cmp, threshold, unit, stepSla, autoStop, value, worstSeries, ok, dataMissing, "WORST");
+            this(name, promql, cmp, threshold, unit, stepSla, autoStop, value, worstSeries, ok, dataMissing, "WORST", null);
         }
 
         public boolean observationOnly() {
@@ -175,7 +182,7 @@ public record ResultData(List<StepRow> steps, boolean prometheusOk, String error
 
         private ru.k6lab.core.analysis.StepAnalysis.CustomCheck asCheck() {
             return new ru.k6lab.core.analysis.StepAnalysis.CustomCheck(
-                    name, promql, cmp, threshold, unit, stepSla, autoStop, null, agg);
+                    name, promql, cmp, threshold, unit, stepSla, autoStop, sourceId, agg);
         }
     }
 

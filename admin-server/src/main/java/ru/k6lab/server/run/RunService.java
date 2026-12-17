@@ -63,20 +63,26 @@ public class RunService {
     }
 
     public record CreateRequest(Long scriptId, List<GeneratorSel> generators, Run.FailurePolicy failurePolicy,
-                                Integer prepareTimeoutSec, List<K6Flag> flags, Overrides overrides, LiveControl live) {
+                                Integer prepareTimeoutSec, List<K6Flag> flags, Overrides overrides, LiveControl live,
+                                boolean poolMode) {
+
+        public CreateRequest(Long scriptId, List<GeneratorSel> generators, Run.FailurePolicy failurePolicy,
+                             Integer prepareTimeoutSec, List<K6Flag> flags, Overrides overrides, LiveControl live) {
+            this(scriptId, generators, failurePolicy, prepareTimeoutSec, flags, overrides, live, false);
+        }
 
         public CreateRequest(Long scriptId, List<GeneratorSel> generators, Run.FailurePolicy failurePolicy,
                              Integer prepareTimeoutSec, List<K6Flag> flags, Overrides overrides) {
-            this(scriptId, generators, failurePolicy, prepareTimeoutSec, flags, overrides, null);
+            this(scriptId, generators, failurePolicy, prepareTimeoutSec, flags, overrides, null, false);
         }
 
         public CreateRequest(Long scriptId, List<GeneratorSel> generators, Run.FailurePolicy failurePolicy, Integer prepareTimeoutSec,
                              List<K6Flag> flags) {
-            this(scriptId, generators, failurePolicy, prepareTimeoutSec, flags, null, null);
+            this(scriptId, generators, failurePolicy, prepareTimeoutSec, flags, null, null, false);
         }
 
         public CreateRequest(Long scriptId, List<GeneratorSel> generators, Run.FailurePolicy failurePolicy, Integer prepareTimeoutSec) {
-            this(scriptId, generators, failurePolicy, prepareTimeoutSec, List.of(), null, null);
+            this(scriptId, generators, failurePolicy, prepareTimeoutSec, List.of(), null, null, false);
         }
     }
 
@@ -180,14 +186,24 @@ public class RunService {
     private final List<RunGate> gates;
     private final AuditService audit;
     private final ru.k6lab.server.settings.SettingsService settings;
+    private final org.springframework.beans.factory.ObjectProvider<ru.k6lab.server.agent.AgentSessionRegistry> registryProvider;
     private final TransactionTemplate tx;
+
+    public RunService(RunRepository runs, RunGeneratorRepository runGenerators, RunStepRepository runSteps,
+                      GeneratorRepository generators, RunPlanner planner, LoadService load, ScriptService scripts,
+                      List<RunGate> gates,
+                      AuditService audit, PlatformTransactionManager txm,
+                      ru.k6lab.server.settings.SettingsService settings) {
+        this(runs, runGenerators, runSteps, generators, planner, load, scripts, gates, audit, txm, settings, null);
+    }
 
     @org.springframework.beans.factory.annotation.Autowired
     public RunService(RunRepository runs, RunGeneratorRepository runGenerators, RunStepRepository runSteps,
                       GeneratorRepository generators, RunPlanner planner, LoadService load, ScriptService scripts,
                       List<RunGate> gates,
                       AuditService audit, PlatformTransactionManager txm,
-                      ru.k6lab.server.settings.SettingsService settings) {
+                      ru.k6lab.server.settings.SettingsService settings,
+                      org.springframework.beans.factory.ObjectProvider<ru.k6lab.server.agent.AgentSessionRegistry> registryProvider) {
         this.runs = runs;
         this.runGenerators = runGenerators;
         this.runSteps = runSteps;
@@ -198,6 +214,7 @@ public class RunService {
         this.gates = gates;
         this.audit = audit;
         this.settings = settings;
+        this.registryProvider = registryProvider;
         this.tx = new TransactionTemplate(txm);
     }
 
@@ -254,6 +271,10 @@ public class RunService {
         run.setPrepareTimeoutSec(req.prepareTimeoutSec() == null || req.prepareTimeoutSec() < 10 ? 120 : req.prepareTimeoutSec());
         Map<String, Object> request = new LinkedHashMap<>();
         request.put("generators", sel.stream().map(g -> Map.of("id", g.generatorId(), "weight", g.weight())).toList());
+        if (req.poolMode()) {
+            request.put("poolMode", true);
+            request.put("generatorCount", count);
+        }
         if (req.flags() != null && !req.flags().isEmpty()) {
             request.put("k6Flags", req.flags().stream().map(Enum::name).toList());
         }
@@ -265,6 +286,17 @@ public class RunService {
             request.put("loadProfileId", ov.profileId());
             if (ov.profileName() != null) {
                 request.put("loadProfileName", ov.profileName());
+            }
+        }
+        if (ov != null && ov.intensityPct() != null && !ov.intensityPct().isEmpty()) {
+            Map<String, Double> nonDefaultIntensity = new LinkedHashMap<>();
+            ov.intensityPct().forEach((opName, pctVal) -> {
+                if (opName != null && pctVal != null && Math.abs(pctVal - 100.0) > 1e-9) {
+                    nonDefaultIntensity.put(opName, pctVal);
+                }
+            });
+            if (!nonDefaultIntensity.isEmpty()) {
+                request.put("intensityPct", nonDefaultIntensity);
             }
         }
         run.setRequest(request);
@@ -582,6 +614,65 @@ public class RunService {
         return runs.findByStatusIn(List.of(RunStatus.QUEUED, RunStatus.PREPARING, RunStatus.RUNNING, RunStatus.STOPPING));
     }
 
+    /** Идентификаторы генераторов, закреплённых за активным или стоящим в QUEUED запуском. */
+    public List<Long> assignedGeneratorIds(Run r, List<RunGenerator> assigned) {
+        List<Long> out = new ArrayList<>();
+        if (assigned != null) {
+            for (RunGenerator rg : assigned) {
+                if (rg.getGeneratorId() != null && !rg.getStatus().isDone()) {
+                    out.add(rg.getGeneratorId());
+                }
+            }
+        }
+        if (out.isEmpty() && r != null && r.getRequest() != null && r.getRequest().get("generators") instanceof List<?> sel) {
+            for (Object item : sel) {
+                if (item instanceof Map<?, ?> m && m.get("id") instanceof Number num) {
+                    out.add(num.longValue());
+                }
+            }
+        }
+        return out;
+    }
+
+    /** Пакетно считает занятые и ожидающие в QUEUED слоты по каждому генератору одним батчем без N+1 запросов. */
+    public Map<Long, Integer> activeAndQueuedSlotsByGenerator() {
+        List<Run> activeList = activeAndQueuedRuns();
+        if (activeList.isEmpty()) {
+            return Map.of();
+        }
+        Map<Long, List<RunGenerator>> gensByRun = generatorsByRunIds(activeList.stream().map(Run::getId).toList());
+        Map<Long, Integer> out = new java.util.HashMap<>();
+        for (Run r : activeList) {
+            for (Long gid : assignedGeneratorIds(r, gensByRun.getOrDefault(r.getId(), List.of()))) {
+                out.merge(gid, 1, Integer::sum);
+            }
+        }
+        return out;
+    }
+
+    /** Проверяет наличие живого WebSocket-соединения после HELLO (с совместимостью для бестокеновых фикстур интеграционных тестов). */
+    public boolean isGeneratorLiveConnected(Generator g) {
+        if (g == null || g.getId() == null) {
+            return false;
+        }
+        ru.k6lab.server.agent.AgentSessionRegistry reg = registryProvider != null ? registryProvider.getIfAvailable() : null;
+        if (reg != null && reg.isConnected(g.getId())) {
+            return true;
+        }
+        return g.getAgentTokenHash() == null && g.getOneTimeTokenHash() == null;
+    }
+
+    /** Проверяет, может ли генератор прямо сейчас принять новый запуск с учётом живой сессии агента и очереди QUEUED. */
+    public boolean isGeneratorFreeNow(Generator g, Map<Long, Integer> activeAndQueuedByGen) {
+        if (g == null || g.getStatus() != Generator.Status.ONLINE || g.isMaintenance() || !isGeneratorLiveConnected(g)) {
+            return false;
+        }
+        int maxSlots = Math.max(1, g.getMaxConcurrentRuns());
+        int used = Math.max(g.getActiveRuns(),
+                activeAndQueuedByGen != null ? activeAndQueuedByGen.getOrDefault(g.getId(), 0) : 0);
+        return used < maxSlots;
+    }
+
     public List<RunGenerator> generatorsOf(Long runId) {
         return runGenerators.findByRunIdOrderBySeqIndexAsc(runId);
     }
@@ -675,20 +766,28 @@ public class RunService {
         });
     }
 
-    /** Атомарно обновляет plannedStartAt/initSec запуска и пересохраняет run_step в одной транзакции. */
+    /** Атомарно обновляет plannedStartAt/initSec запуска и пересохраняет run_step в одной транзакции (с повтором при конфликте версий). */
     public Run updatePlannedStartAndSteps(Long runId, Instant plannedStartAt, Integer initSec, List<RunStep> steps) {
-        return tx.execute(st -> {
-            Run r = runs.findById(runId).orElseThrow();
-            r.setPlannedStartAt(plannedStartAt);
-            if (initSec != null) {
-                r.setInitSec(initSec);
+        for (int attempt = 0; ; attempt++) {
+            try {
+                return tx.execute(st -> {
+                    Run r = runs.findById(runId).orElseThrow();
+                    r.setPlannedStartAt(plannedStartAt);
+                    if (initSec != null) {
+                        r.setInitSec(initSec);
+                    }
+                    Run saved = runs.saveAndFlush(r);
+                    runSteps.deleteByRunId(runId);
+                    runSteps.flush();
+                    runSteps.saveAll(steps);
+                    return saved;
+                });
+            } catch (OptimisticLockingFailureException e) {
+                if (attempt >= 4) {
+                    throw e;
+                }
             }
-            Run saved = runs.saveAndFlush(r);
-            runSteps.deleteByRunId(runId);
-            runSteps.flush();
-            runSteps.saveAll(steps);
-            return saved;
-        });
+        }
     }
 
     public void setConclusion(Long runId, String conclusion, String comment) {

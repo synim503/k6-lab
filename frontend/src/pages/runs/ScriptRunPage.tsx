@@ -26,7 +26,7 @@ import { ScriptHead } from '../scripts/ScriptHead';
 
 type TimePreset = 'front' | 'back' | 'auto' | '+15m' | '+1h' | '22:00' | 'custom';
 
-export function ScriptRunPage() {
+function ScriptRunPageInner() {
   const { id } = useParams<{ id: string }>();
   const [searchParams] = useSearchParams();
   const location = useLocation();
@@ -145,7 +145,7 @@ export function ScriptRunPage() {
     const sp = new URLSearchParams();
     if (profileId) sp.set('profile', profileId);
     sp.set('count', String(effectiveGenCount));
-    return `/scripts/${id}/schedule/timeline?${sp.toString()}`;
+    return `/api/v1/schedule/scripts/${id}/timeline?${sp.toString()}`;
   }, [id, mode, profileId, effectiveGenCount]);
 
   if (isLoading || !data) return <Spinner label="Подготовка параметров запуска…" />;
@@ -275,6 +275,11 @@ export function ScriptRunPage() {
         },
       });
       toast.success(`Запуск #${res.runId} стартовал`);
+      qc.invalidateQueries({ queryKey: ['runs'] });
+      qc.invalidateQueries({ queryKey: ['dashboard'] });
+      qc.invalidateQueries({ queryKey: ['script', id] });
+      qc.invalidateQueries({ queryKey: ['scripts'] });
+      qc.invalidateQueries({ queryKey: ['generators'] });
       navigate(`/runs/${res.runId}`);
     } catch (err: any) {
       toast.error(err.message);
@@ -907,9 +912,9 @@ export function ScriptRunPage() {
                           {Object.entries(pctByOp).map(([opName, val]) => (
                             <div
                               key={opName}
-                              className="flex items-center rounded-lg border border-slate-300 overflow-hidden bg-slate-50"
+                              className="flex items-center rounded-lg border border-slate-300 dark:border-[#354261] overflow-hidden bg-slate-50 dark:bg-slate-900/60"
                             >
-                              <span className="px-2.5 py-1 flex-1 truncate text-slate-700">{opName}</span>
+                              <span className="px-2.5 py-1 flex-1 truncate text-slate-700 dark:text-slate-200">{opName}</span>
                               <input
                                 type="number"
                                 min={1}
@@ -920,9 +925,9 @@ export function ScriptRunPage() {
                                   setPctAllChip(null);
                                   setPctByOp((p) => ({ ...p, [opName]: Number(e.target.value) }));
                                 }}
-                                className="w-20 h-7 bg-white border-x border-slate-300 px-2 text-right font-mono text-slate-900 focus:outline-none"
+                                className="w-20 h-7 bg-white dark:bg-[#0a0e16] border-x border-slate-300 dark:border-[#354261] px-2 text-right font-mono text-slate-900 dark:text-slate-100 focus:outline-none focus:ring-1 focus:ring-indigo-500/40"
                               />
-                              <span className="px-2 text-slate-500">%</span>
+                              <span className="px-2 text-slate-500 dark:text-slate-400">%</span>
                             </div>
                           ))}
                         </div>
@@ -1107,4 +1112,9 @@ export function ScriptRunPage() {
       />
     </div>
   );
+}
+
+export function ScriptRunPage() {
+  const { id } = useParams<{ id: string }>();
+  return <ScriptRunPageInner key={id} />;
 }

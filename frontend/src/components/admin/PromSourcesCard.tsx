@@ -151,6 +151,7 @@ export function PromSourcesCard({ className }: { className?: string }) {
                     size="xs"
                     variant="ghost"
                     title="Удалить"
+                    loading={deleteMut.isPending && deleteMut.variables === s.id}
                     onClick={async () => {
                       const ok = await confirm({
                         title: 'Удалить источник Prometheus',

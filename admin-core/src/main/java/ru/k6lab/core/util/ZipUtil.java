@@ -65,9 +65,13 @@ public final class ZipUtil {
         Files.createDirectories(root);
         long total = 0;
         int count = 0;
+        byte[] buf = new byte[64 * 1024];
         try (ZipInputStream in = new ZipInputStream(zip)) {
             ZipEntry e;
             while ((e = in.getNextEntry()) != null) {
+                if (++count > MAX_ENTRIES) {
+                    throw new IOException("В архиве слишком много файлов");
+                }
                 if (e.isDirectory()) {
                     String sp = safePath(e.getName());
                     if (sp != null) {
@@ -87,12 +91,8 @@ public final class ZipUtil {
                 if (!target.startsWith(root) || target.equals(root)) {
                     throw new IOException("Недопустимый путь в архиве: " + e.getName());
                 }
-                if (++count > MAX_ENTRIES) {
-                    throw new IOException("В архиве слишком много файлов");
-                }
                 Files.createDirectories(target.getParent());
                 try (OutputStream out = Files.newOutputStream(target)) {
-                    byte[] buf = new byte[64 * 1024];
                     int n;
                     while ((n = in.read(buf)) > 0) {
                         total += n;
@@ -109,15 +109,16 @@ public final class ZipUtil {
     public static List<Entry> list(InputStream zip) throws IOException {
         List<Entry> out = new ArrayList<>();
         long total = 0;
+        int count = 0;
         try (ZipInputStream in = new ZipInputStream(zip)) {
             ZipEntry e;
             byte[] buf = new byte[64 * 1024];
             while ((e = in.getNextEntry()) != null) {
+                if (++count > MAX_ENTRIES) {
+                    throw new IOException("В архиве слишком много файлов");
+                }
                 if (e.isDirectory()) {
                     continue;
-                }
-                if (out.size() >= MAX_ENTRIES) {
-                    throw new IOException("В архиве слишком много файлов");
                 }
                 String sp = safePath(e.getName());
                 if (sp == null) {
@@ -169,15 +170,16 @@ public final class ZipUtil {
     public static Map<String, byte[]> readAll(InputStream zip) throws IOException {
         Map<String, byte[]> out = new LinkedHashMap<>();
         long total = 0;
+        int count = 0;
         byte[] buf = new byte[64 * 1024];
         try (ZipInputStream in = new ZipInputStream(zip)) {
             ZipEntry e;
             while ((e = in.getNextEntry()) != null) {
+                if (++count > MAX_ENTRIES) {
+                    throw new IOException("В архиве слишком много файлов");
+                }
                 if (e.isDirectory()) {
                     continue;
-                }
-                if (out.size() >= MAX_ENTRIES) {
-                    throw new IOException("В архиве слишком много файлов");
                 }
                 String sp = safePath(e.getName());
                 if (sp == null) {

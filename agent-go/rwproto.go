@@ -104,8 +104,13 @@ func (r *pbReader) skip(wire uint64) error {
 
 func zigzag(v uint64) int64 { return int64(v>>1) ^ -int64(v&1) }
 
-// parseWriteRequest разбирает несжатое тело remote write.
+// parseWriteRequest разбирает несжатое тело remote write (с копированием Raw гистограмм).
 func parseWriteRequest(b []byte) ([]TimeSeries, error) {
+	return parseWriteRequestOpts(b, true)
+}
+
+// parseWriteRequestOpts разбирает несжатое тело remote write; при copyRawHist=false пропускает аллокацию h.Raw (для classic-режима).
+func parseWriteRequestOpts(b []byte, copyRawHist bool) ([]TimeSeries, error) {
 	var out []TimeSeries
 	r := &pbReader{b: b}
 	for !r.eof() {
@@ -119,7 +124,7 @@ func parseWriteRequest(b []byte) ([]TimeSeries, error) {
 			if err != nil {
 				return nil, err
 			}
-			ts, err := parseTimeSeries(body)
+			ts, err := parseTimeSeriesOpts(body, copyRawHist)
 			if err != nil {
 				return nil, err
 			}
@@ -134,6 +139,10 @@ func parseWriteRequest(b []byte) ([]TimeSeries, error) {
 }
 
 func parseTimeSeries(b []byte) (TimeSeries, error) {
+	return parseTimeSeriesOpts(b, true)
+}
+
+func parseTimeSeriesOpts(b []byte, copyRawHist bool) (TimeSeries, error) {
 	var ts TimeSeries
 	r := &pbReader{b: b}
 	for !r.eof() {
@@ -170,7 +179,9 @@ func parseTimeSeries(b []byte) (TimeSeries, error) {
 			if err != nil {
 				return ts, err
 			}
-			h.Raw = append([]byte(nil), body...)
+			if copyRawHist {
+				h.Raw = append([]byte(nil), body...)
+			}
 			ts.Histograms = append(ts.Histograms, h)
 		}
 	}

@@ -64,8 +64,18 @@ public class PrometheusSourceApiController {
         } else {
             SettingsService.AuthType t = authType(req.authType());
             String secret = req.secret();
-            if ((secret == null || secret.isEmpty()) && req.id() != null && req.id() > 0 && t != SettingsService.AuthType.NONE) {
-                secret = sources.resolve(req.id()).secret();
+            if ((secret == null || secret.isEmpty()) && t != SettingsService.AuthType.NONE) {
+                if (req.id() != null && req.id() > 0) {
+                    var stored = sources.find(req.id()).orElse(null);
+                    if (stored != null && PrometheusSources.sameOriginAndAuth(stored.queryUrl(), stored.authType(), url, t)) {
+                        secret = sources.resolve(req.id()).secret();
+                    }
+                } else if (req.id() == null || req.id() == 0L) {
+                    SettingsService.Prometheus main = sources.resolve(0L);
+                    if (PrometheusSources.sameOriginAndAuth(main.queryUrl(), main.authType(), url, t)) {
+                        secret = main.secret();
+                    }
+                }
             }
             p = new SettingsService.Prometheus(null, url, t, req.user() == null ? null : req.user().strip(), secret);
         }
@@ -73,11 +83,12 @@ public class PrometheusSourceApiController {
         Map<String, Object> out = new LinkedHashMap<>();
         try {
             prom.ping(p);
-            int metrics = prom.metricNames(p).size();
+            int metrics = prom.metricNames(p, 100).size();
+            String countLabel = metrics >= 100 ? "100+" : String.valueOf(metrics);
             out.put("ok", true);
             out.put("metrics", metrics);
             out.put("elapsedMs", Math.max(1, (System.nanoTime() - t0) / 1_000_000L));
-            out.put("message", "Подключение успешно: метрик " + metrics);
+            out.put("message", "Подключение успешно: метрик " + countLabel);
         } catch (IOException | RuntimeException e) {
             out.put("ok", false);
             out.put("error", e.getMessage() == null ? e.toString() : e.getMessage());

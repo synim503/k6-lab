@@ -2,6 +2,7 @@ package ru.k6lab.server.mcp;
 
 import com.fasterxml.jackson.databind.JsonNode;
 import jakarta.servlet.http.HttpServletRequest;
+import org.springframework.security.access.AccessDeniedException;
 import org.springframework.security.core.Authentication;
 import org.springframework.web.bind.annotation.GetMapping;
 import org.springframework.web.bind.annotation.PathVariable;
@@ -83,10 +84,11 @@ public class McpManagementApiController {
         out.put("rootCaDownloadUrl", tlsInfo.get("rootCaDownloadUrl"));
         out.put("tlsDnsSans", tlsInfo.get("dnsSans"));
         out.put("tlsIpSans", tlsInfo.get("ipSans"));
+        boolean apiTokenAuth = ApiTokenAuthFilter.isApiTokenAuth(auth) || ApiTokenAuthFilter.hasApiTokenHeader(req);
         out.put("username", ctx.username());
         out.put("userRole", ctx.role().name());
         out.put("allowedTokenRoles", allowedRoles);
-        out.put("tokens", tokens.list(ctx.username(), allTokens, isAdmin).stream()
+        out.put("tokens", tokens.list(ctx.username(), allTokens && !apiTokenAuth, isAdmin && !apiTokenAuth).stream()
                 .map(McpManagementApiController::toTokenDto)
                 .toList());
         out.put("tools", tools.allTools().stream()
@@ -101,17 +103,26 @@ public class McpManagementApiController {
     }
 
     @PostMapping("/tokens")
-    public Map<String, Object> createToken(@RequestBody CreateTokenPayload payload, Authentication auth) {
+    public Map<String, Object> createToken(@RequestBody CreateTokenPayload payload,
+                                           HttpServletRequest req,
+                                           Authentication auth) {
+        if (ApiTokenAuthFilter.isApiTokenAuth(auth) || ApiTokenAuthFilter.hasApiTokenHeader(req)) {
+            throw new AccessDeniedException("Управление API-токенами доступно только из интерактивной веб-сессии");
+        }
         CallContext ctx = McpController.contextFrom(auth);
         Role requestedRole = ctx.role();
         if (payload != null && payload.maxRole() != null && !payload.maxRole().isBlank()) {
             requestedRole = Role.valueOf(payload.maxRole().strip().toUpperCase(Locale.ROOT));
         }
+        if (ApiTokenService.roleRank(requestedRole) > ApiTokenService.roleRank(ctx.role())) {
+            throw new IllegalArgumentException("Нельзя выпустить токен с правами выше вашей роли (" + ctx.role() + ")");
+        }
         ApiTokenService.CreatedToken created = tokens.create(
                 ctx.username(),
                 payload != null ? payload.name() : null,
                 requestedRole,
-                payload != null ? payload.expiresInDays() : null
+                payload != null ? payload.expiresInDays() : null,
+                ctx.role()
         );
         Map<String, Object> out = new LinkedHashMap<>();
         out.put("ok", true);
@@ -121,7 +132,12 @@ public class McpManagementApiController {
     }
 
     @PostMapping("/tokens/{id}/revoke")
-    public Map<String, Object> revokeToken(@PathVariable long id, Authentication auth) {
+    public Map<String, Object> revokeToken(@PathVariable long id,
+                                           HttpServletRequest req,
+                                           Authentication auth) {
+        if (ApiTokenAuthFilter.isApiTokenAuth(auth) || ApiTokenAuthFilter.hasApiTokenHeader(req)) {
+            throw new AccessDeniedException("Управление API-токенами доступно только из интерактивной веб-сессии");
+        }
         CallContext ctx = McpController.contextFrom(auth);
         boolean revoked = tokens.revoke(id, ctx.username(), ctx.role() == Role.ADMIN);
         return Map.of("ok", revoked, "id", id);
@@ -156,11 +172,12 @@ public class McpManagementApiController {
     }
 
     private static String buildOrigin(HttpServletRequest req) {
-        String proto = firstHeader(req, "X-Forwarded-Proto", req.getScheme());
-        String hostHeader = firstHeader(req, "X-Forwarded-Host", req.getHeader("Host"));
+        boolean trustedProxy = TlsApiController.isTrustedProxy(req);
+        String proto = trustedProxy ? firstHeader(req, "X-Forwarded-Proto", req.getScheme()) : req.getScheme();
+        String hostHeader = trustedProxy ? firstHeader(req, "X-Forwarded-Host", req.getHeader("Host")) : req.getHeader("Host");
         String ctxPath = req.getContextPath() != null ? req.getContextPath() : "";
         if (hostHeader != null && !hostHeader.isBlank()) {
-            return proto + "://" + hostHeader + ctxPath;
+            return proto + "://" + hostHeader.strip() + ctxPath;
         }
         int port = req.getServerPort();
         boolean stdPort = ("http".equalsIgnoreCase(proto) && port == 80) || ("https".equalsIgnoreCase(proto) && port == 443);

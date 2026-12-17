@@ -26,6 +26,9 @@ public class LoadForm {
     /** Число генераторов, которое подставляется при запуске; null - не менять (форма нагрузки его не передаёт, задаётся на форме запуска). */
     private Integer generatorCount;
     private String envText;
+    /** Прямая карта переменных из JSON/REST без потерь многострочных значений (PEM/JSON) и пробелов по краям. */
+    @JsonIgnore
+    private Map<String, String> env;
     private List<DataForm> dataFiles = new ArrayList<>();
     /** Автостоп: сервер останавливает тест, когда он «пошёл по одному месту» (интенсивность ниже цели, dropped, ошибки, время ответа). */
     private StopForm stop = new StopForm();
@@ -113,13 +116,13 @@ public class LoadForm {
         }
 
         public void validate() {
-            if (minRatePct < 1 || minRatePct > 100) {
+            if (!Double.isFinite(minRatePct) || minRatePct < 1 || minRatePct > 100) {
                 throw new IllegalArgumentException("Автостоп: порог интенсивности от 1 до 100 %");
             }
-            if (maxDroppedPct < 0 || maxDroppedPct > 100) {
+            if (!Double.isFinite(maxDroppedPct) || maxDroppedPct < 0 || maxDroppedPct > 100) {
                 throw new IllegalArgumentException("Автостоп: порог dropped от 0 до 100 %");
             }
-            if (slaMultiplier < 1 || slaMultiplier > 100) {
+            if (!Double.isFinite(slaMultiplier) || slaMultiplier < 1 || slaMultiplier > 100) {
                 throw new IllegalArgumentException("Автостоп: множитель SLA от 1 до 100");
             }
             if (consecutive < 1 || consecutive > 100) {
@@ -231,14 +234,10 @@ public class LoadForm {
 
         private static final ObjectMapper MAPPER = new ObjectMapper();
 
-        /** Параметры сценария для конфига (JSON-экспорт); при ошибке в тексте - пусто, ошибку покажет {@link #parseScenario()}. */
+        /** Параметры сценария для конфига (JSON-экспорт); при ошибке в тексте выбрасывает понятный {@link IllegalArgumentException}. */
         @JsonProperty("scenario")
         public Map<String, Object> getScenario() {
-            try {
-                return parseScenario();
-            } catch (IllegalArgumentException e) {
-                return new LinkedHashMap<>();
-            }
+            return parseScenario();
         }
 
         @JsonProperty("scenario")
@@ -282,6 +281,32 @@ public class LoadForm {
         private boolean consumed = true;
     }
 
+    public void setEnvText(String envText) {
+        this.envText = envText;
+        this.env = null;
+    }
+
+    public void setEnv(Map<String, String> env) {
+        if (env == null) {
+            this.env = null;
+            this.envText = null;
+            return;
+        }
+        Map<String, String> copy = new LinkedHashMap<>();
+        env.forEach((k, v) -> {
+            if (k != null && !k.strip().isEmpty()) {
+                copy.put(k.strip(), v == null ? "" : v);
+            }
+        });
+        this.env = copy;
+        this.envText = formatKv(copy);
+    }
+
+    /** Возвращает переменные окружения без потери многострочных значений/пробелов (при наличии прямой карты) либо разбирает {@code envText}. */
+    public Map<String, String> resolveEnv() {
+        return env != null ? new LinkedHashMap<>(env) : parseKv(envText);
+    }
+
     /** Строки KEY=VALUE -> Map (пустые и комментарии # пропускаются). */
     public static Map<String, String> parseKv(String text) {
         Map<String, String> out = new LinkedHashMap<>();
@@ -303,8 +328,11 @@ public class LoadForm {
     }
 
     public static String formatKv(Map<String, String> map) {
+        if (map == null || map.isEmpty()) {
+            return "";
+        }
         StringBuilder sb = new StringBuilder();
-        map.forEach((k, v) -> sb.append(k).append('=').append(v).append('\n'));
+        map.forEach((k, v) -> sb.append(k).append('=').append(v == null ? "" : v).append('\n'));
         return sb.toString().stripTrailing();
     }
 }

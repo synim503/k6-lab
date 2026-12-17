@@ -28,14 +28,26 @@ public final class ScriptAnalyzer {
 
     private static final Pattern EXPORT_FUNCTION = Pattern.compile("\\bexport\\s+(?:async\\s+)?function\\s*\\*?\\s*([A-Za-z_$][\\w$]*)");
     private static final Pattern EXPORT_CONST_FN = Pattern.compile(
-            "\\bexport\\s+(?:const|let|var)\\s+([A-Za-z_$][\\w$]*)\\s*=\\s*(?:async\\s+)?(?:function\\b|\\([^)]*\\)\\s*=>|[A-Za-z_$][\\w$]*\\s*=>)");
+            "\\bexport\\s+(?:const|let|var)\\s+([A-Za-z_$][\\w$]*)\\s*(?::[^=;{]+)?=\\s*(?:async\\s+)?(?:function\\b|\\([^)]*\\)\\s*=>|[A-Za-z_$][\\w$]*\\s*=>)");
     private static final Pattern EXPORT_CONST_CALL = Pattern.compile(
-            "\\bexport\\s+(?:const|let|var)\\s+([A-Za-z_$][\\w$]*)\\s*=\\s*(?!new\\b)([A-Za-z_$][\\w$]*)\\s*\\(");
+            "\\bexport\\s+(?:const|let|var)\\s+([A-Za-z_$][\\w$]*)\\s*(?::[^=;{]+)?=\\s*(?!new\\b)([A-Za-z_$][\\w$]*)\\s*\\(");
+    private static final Pattern ANY_FN_DECL = Pattern.compile("\\b(?:async\\s+)?function\\s*\\*?\\s+([A-Za-z_$][\\w$]*)\\b");
+    private static final Pattern ANY_CONST_FN = Pattern.compile(
+            "\\b(?:const|let|var)\\s+([A-Za-z_$][\\w$]*)\\s*(?::[^=;{]+)?=\\s*(?:async\\s+)?(?:function\\b|\\([^)]*\\)\\s*=>|[A-Za-z_$][\\w$]*\\s*=>)");
+    private static final Pattern ANY_CONST_CALL = Pattern.compile(
+            "\\b(?:const|let|var)\\s+([A-Za-z_$][\\w$]*)\\s*(?::[^=;{]+)?=\\s*(?!new\\b)([A-Za-z_$][\\w$]*)\\s*\\(");
+    private static final Pattern ANY_CONST_ALIAS = Pattern.compile(
+            "\\b(?:const|let|var)\\s+([A-Za-z_$][\\w$]*)\\s*(?::[^=;{]+)?=\\s*([A-Za-z_$][\\w$]*)\\s*(?:;|,|\\r|\\n|$)");
+    private static final Pattern ANY_VALUE_DECL = Pattern.compile(
+            "\\b(?:const|let|var)\\s+([A-Za-z_$][\\w$]*)\\s*(?::[^=;{]+)?=");
     private static final Pattern LOCAL_FN_DECL = Pattern.compile("\\bfunction\\s+([A-Za-z_$][\\w$]*)\\s*\\([^)]*\\)\\s*\\{");
     private static final Pattern LOCAL_ARROW_FACTORY = Pattern.compile(
             "\\b(?:const|let|var)\\s+([A-Za-z_$][\\w$]*)\\s*=\\s*(?:async\\s+)?(?:\\([^)]*\\)|[A-Za-z_$][\\w$]*)\\s*=>\\s*(?:(?:async\\s+)?(?:function\\b|\\([^)]*\\)\\s*=>|[A-Za-z_$][\\w$]*\\s*=>)|\\{)");
     private static final Pattern RETURN_FN = Pattern.compile(
             "\\breturn\\s+(?:async\\s+)?(?:function\\b|\\([^)]*\\)\\s*=>|[A-Za-z_$][\\w$]*\\s*=>)");
+    private static final Pattern FUNCTION_KW = Pattern.compile("\\bfunction\\b");
+    private static final Pattern AS_SPLIT = Pattern.compile("\\s+as\\s+");
+    private static final Pattern IDENT = Pattern.compile("^[A-Za-z_$][\\w$]*$");
     private static final Pattern RELATIVE_NAMED_IMPORT = Pattern.compile(
             "\\bimport\\s*\\{([^}]*)}\\s*from\\s*['\"]\\.{1,2}/[^'\"]+['\"]");
     private static final Pattern RELATIVE_DEFAULT_IMPORT = Pattern.compile(
@@ -45,12 +57,26 @@ public final class ScriptAnalyzer {
             "Date", "Array", "Object", "Map", "Set", "JSON", "encodeURI", "encodeURIComponent", "decodeURI",
             "decodeURIComponent", "b64encode", "b64decode", "check", "group", "sleep", "fail");
     private static final Pattern EXPORT_LIST = Pattern.compile("\\bexport\\s*\\{([^}]*)\\}");
+    private static final Pattern EXPORT_LIST_WITH_FROM = Pattern.compile("\\bexport\\s*\\{([^}]*)\\}\\s*from\\s*['\"]");
     private static final Pattern HELPER_IMPORT = Pattern.compile(
             "(?:from\\s*|require\\s*\\(\\s*|import\\s*\\(?\\s*)['\"]\\.{1,2}/(?:[^'\"]*/)?__admin/admin\\.js['\"]");
     private static final Pattern SLEEP_CALL = Pattern.compile("\\bsleep\\s*\\(");
     private static final Pattern K6_CHECK_IMPORT = Pattern.compile("import\\s*\\{[^}]*\\bcheck\\b[^}]*}\\s*from\\s*['\"]k6['\"]");
     private static final Pattern DYNAMIC_URL = Pattern.compile(
             "\\bhttp\\.(?:(?:get|post|put|patch|del|delete|head|options)\\s*\\(\\s*`[^`]*\\$\\{|request\\s*\\(\\s*[^,)]*,\\s*`[^`]*\\$\\{)");
+    private static final Map<String, Pattern> BLOCKING_UNQUOTED_PATTERNS;
+    private static final Map<String, Pattern> BLOCKING_QUOTED_PATTERNS;
+
+    static {
+        Map<String, Pattern> unq = new LinkedHashMap<>();
+        Map<String, Pattern> quo = new LinkedHashMap<>();
+        for (String key : BLOCKING_OPTIONS) {
+            unq.put(key, Pattern.compile("(?:^|[{,\\s])" + Pattern.quote(key) + "\\s*:"));
+            quo.put(key, Pattern.compile("(?:^|[{,\\s])['\"]" + Pattern.quote(key) + "['\"]\\s*:"));
+        }
+        BLOCKING_UNQUOTED_PATTERNS = Map.copyOf(unq);
+        BLOCKING_QUOTED_PATTERNS = Map.copyOf(quo);
+    }
 
     private ScriptAnalyzer() {
     }
@@ -66,21 +92,37 @@ public final class ScriptAnalyzer {
     public static Analysis analyze(String source) {
         String code = stripComments(source);
         String masked = ScriptOptionsStripper.mask(source);
+        Set<String> factories = detectFactories(code, masked);
         Map<String, Operation> ops = new LinkedHashMap<>();
         collect(EXPORT_FUNCTION, masked, 1, ops);
         collect(EXPORT_CONST_FN, masked, 1, ops);
-        collectFactoryExports(code, masked, ops);
+        collectFactoryExports(masked, factories, ops);
+        Set<String> knownFunctions = collectKnownFunctions(code, masked, factories);
+        Set<String> valueDecls = collectValueDeclarations(masked);
+        Set<Integer> reexportFromStarts = new LinkedHashSet<>();
+        Matcher listFrom = EXPORT_LIST_WITH_FROM.matcher(code);
+        while (listFrom.find()) {
+            reexportFromStarts.add(listFrom.start());
+        }
         Matcher list = EXPORT_LIST.matcher(masked);
         while (list.find()) {
+            boolean isReexportFromModule = reexportFromStarts.contains(list.start());
             for (String part : list.group(1).split(",")) {
                 String p = part.trim();
                 if (p.isEmpty()) {
                     continue;
                 }
-                String exported = p.contains(" as ") ? p.substring(p.indexOf(" as ") + 4).trim() : p;
-                if (exported.matches("[A-Za-z_$][\\w$]*") && !NOT_OPERATIONS.contains(exported)) {
-                    ops.putIfAbsent(exported, new Operation(exported, Operation.HEURISTIC));
+                String[] tokens = AS_SPLIT.split(p, 2);
+                String local = tokens[0].trim();
+                String exported = tokens.length == 2 ? tokens[1].trim() : local;
+                if (!IDENT.matcher(local).matches() || !IDENT.matcher(exported).matches() || NOT_OPERATIONS.contains(exported)) {
+                    continue;
                 }
+                // Отсекаем константы данных/метрик вида `const LIMIT = 123; export { LIMIT }`, но пропускаем функции и реэкспорты из модулей
+                if (!isReexportFromModule && valueDecls.contains(local) && !knownFunctions.contains(local)) {
+                    continue;
+                }
+                ops.putIfAbsent(exported, new Operation(exported, Operation.HEURISTIC));
             }
         }
         // export default function () {...}: основная функция k6 тоже может быть операцией (идёт последней в списке)
@@ -117,8 +159,7 @@ public final class ScriptAnalyzer {
      * или {@code export const op1 = wrapOp('op1', () => { ... })}, не путая их с константами данных
      * ({@code open()}, {@code parseInt()}, {@code new Trend()}).
      */
-    private static void collectFactoryExports(String codeWithoutComments, String masked, Map<String, Operation> ops) {
-        Set<String> factories = detectFactories(codeWithoutComments, masked);
+    private static void collectFactoryExports(String masked, Set<String> factories, Map<String, Operation> ops) {
         Matcher m = EXPORT_CONST_CALL.matcher(masked);
         while (m.find()) {
             String exportedName = m.group(1);
@@ -129,11 +170,54 @@ public final class ScriptAnalyzer {
             int openParen = m.end() - 1;
             int closeParen = matchingParen(masked, openParen);
             String callArgs = closeParen > openParen ? masked.substring(openParen + 1, closeParen) : "";
-            boolean callbackArg = callArgs.contains("=>") || Pattern.compile("\\bfunction\\b").matcher(callArgs).find();
+            boolean callbackArg = callArgs.contains("=>") || FUNCTION_KW.matcher(callArgs).find();
             if (factories.contains(callee) || callbackArg) {
                 ops.putIfAbsent(exportedName, new Operation(exportedName, Operation.HEURISTIC));
             }
         }
+    }
+
+    private static Set<String> collectKnownFunctions(String codeWithoutComments, String masked, Set<String> factories) {
+        Set<String> fns = new LinkedHashSet<>(factories);
+        Matcher fn = ANY_FN_DECL.matcher(masked);
+        while (fn.find()) {
+            fns.add(fn.group(1));
+        }
+        Matcher cfn = ANY_CONST_FN.matcher(masked);
+        while (cfn.find()) {
+            fns.add(cfn.group(1));
+        }
+        Matcher call = ANY_CONST_CALL.matcher(masked);
+        while (call.find()) {
+            String name = call.group(1);
+            String callee = call.group(2);
+            if (NON_FACTORY_BUILTINS.contains(callee)) {
+                continue;
+            }
+            int openParen = call.end() - 1;
+            int closeParen = matchingParen(masked, openParen);
+            String callArgs = closeParen > openParen ? masked.substring(openParen + 1, closeParen) : "";
+            boolean callbackArg = callArgs.contains("=>") || FUNCTION_KW.matcher(callArgs).find();
+            if (factories.contains(callee) || callbackArg) {
+                fns.add(name);
+            }
+        }
+        Matcher alias = ANY_CONST_ALIAS.matcher(masked);
+        while (alias.find()) {
+            if (fns.contains(alias.group(2))) {
+                fns.add(alias.group(1));
+            }
+        }
+        return fns;
+    }
+
+    private static Set<String> collectValueDeclarations(String masked) {
+        Set<String> vals = new LinkedHashSet<>();
+        Matcher m = ANY_VALUE_DECL.matcher(masked);
+        while (m.find()) {
+            vals.add(m.group(1));
+        }
+        return vals;
     }
 
     private static Set<String> detectFactories(String codeWithoutComments, String masked) {
@@ -169,8 +253,9 @@ public final class ScriptAnalyzer {
             for (String part : relNamed.group(1).split(",")) {
                 String p = part.trim();
                 if (p.isEmpty()) continue;
-                String local = p.contains(" as ") ? p.substring(p.indexOf(" as ") + 4).trim() : p;
-                if (local.matches("[A-Za-z_$][\\w$]*") && !NON_FACTORY_BUILTINS.contains(local)) {
+                String[] tokens = AS_SPLIT.split(p, 2);
+                String local = (tokens.length == 2 ? tokens[1] : tokens[0]).trim();
+                if (IDENT.matcher(local).matches() && !NON_FACTORY_BUILTINS.contains(local)) {
                     factories.add(local);
                 }
             }
@@ -210,31 +295,21 @@ public final class ScriptAnalyzer {
      * Консервативно: ключ на любой глубине объекта options считается нарушением.
      */
     public static List<String> blockedOptionKeys(String source) {
+        if (source == null || source.isBlank()) {
+            return List.of();
+        }
         String masked = ScriptOptionsStripper.mask(source);
-        Matcher m = Pattern.compile("\\bexport\\s+(?:const|let|var)\\s+options\\s*(?::[^=;{]+)?=\\s*\\{").matcher(masked);
+        List<ScriptOptionsStripper.OptionsDecl> decls = ScriptOptionsStripper.findOptionsDeclarations(masked);
         Set<String> found = new LinkedHashSet<>();
-        while (m.find()) {
-            int start = m.end() - 1;
-            int depth = 0;
-            int end = start;
-            for (int i = start; i < masked.length(); i++) {
-                char c = masked.charAt(i);
-                if (c == '{') {
-                    depth++;
-                } else if (c == '}') {
-                    depth--;
-                    if (depth == 0) {
-                        end = i;
-                        break;
-                    }
-                }
-            }
+        for (ScriptOptionsStripper.OptionsDecl decl : decls) {
+            int start = decl.openBrace();
+            int end = Math.max(start, decl.closeBrace());
             // используем исходный текст с замаскированными комментариями/строками, чтобы не терять строковые ключи вроде 'vus': 10
-            String body = source.substring(start, Math.max(start, end));
-            String maskedBody = masked.substring(start, Math.max(start, end));
+            String body = source.substring(start, end);
+            String maskedBody = masked.substring(start, end);
             for (String key : BLOCKING_OPTIONS) {
-                if (Pattern.compile("(?:^|[{,\\s])" + key + "\\s*:").matcher(maskedBody).find()
-                        || Pattern.compile("(?:^|[{,\\s])['\"]" + key + "['\"]\\s*:").matcher(body).find()) {
+                if (BLOCKING_UNQUOTED_PATTERNS.get(key).matcher(maskedBody).find()
+                        || BLOCKING_QUOTED_PATTERNS.get(key).matcher(body).find()) {
                     found.add(key);
                 }
             }

@@ -69,8 +69,12 @@ public class SandboxController {
     @PostMapping("/functions")
     @ResponseBody
     public Map<String, Object> functions(@RequestBody Map<String, String> body) {
-        String source = body.getOrDefault("source", "");
-        if (source.length() > 2_000_000) {
+        return analyzeFunctions(body);
+    }
+
+    public static Map<String, Object> analyzeFunctions(Map<String, String> body) {
+        String source = body != null ? body.getOrDefault("source", "") : "";
+        if (source == null || source.length() > 2_000_000) {
             return Map.of("functions", List.of());
         }
         return Map.of("functions", ru.k6lab.core.script.ScriptAnalyzer.analyze(source).operations().stream()
@@ -85,38 +89,42 @@ public class SandboxController {
     }
 
     /** Лимит на загрузку существующего скрипта в отладчик: файлы целиком уходят в браузер. */
-    private static final long MAX_LOAD_BYTES = 20L * 1024 * 1024;
+    public static final long MAX_LOAD_BYTES = 20L * 1024 * 1024;
 
     /** Файлы последней версии существующего скрипта для отладчика (текст как есть, остальное base64). */
     @GetMapping("/script/{id}")
     @ResponseBody
     public ResponseEntity<?> loadScript(@PathVariable Long id) {
         try {
-            Script s = scripts.get(id);
-            ScriptVersion v = scripts.latest(id).orElseThrow(() -> new IllegalArgumentException("У скрипта нет версий"));
-            Map<String, byte[]> files = ZipUtil.readAll(new ByteArrayInputStream(scripts.zipBytes(v)));
-            long total = files.values().stream().mapToLong(b -> b.length).sum();
-            if (total > MAX_LOAD_BYTES) {
-                throw new IllegalArgumentException("Скрипт слишком большой для отладки в браузере: " + total / 1024 / 1024 + " МБ, максимум "
-                        + MAX_LOAD_BYTES / 1024 / 1024 + " МБ");
-            }
-            List<SandboxService.FileIn> out = new java.util.ArrayList<>();
-            for (var e : files.entrySet()) {
-                String text = utf8(e.getValue());
-                out.add(text != null ? new SandboxService.FileIn(e.getKey(), text, null)
-                        : new SandboxService.FileIn(e.getKey(), null, java.util.Base64.getEncoder().encodeToString(e.getValue())));
-            }
-            Map<String, Object> body = new java.util.LinkedHashMap<>();
-            body.put("id", s.getId());
-            body.put("name", s.getName());
-            body.put("version", v.getNumber());
-            body.put("entrypoint", v.getEntrypoint());
-            body.put("env", s.getEnv());
-            body.put("files", out);
-            return ResponseEntity.ok(body);
+            return ResponseEntity.ok(loadScriptPayload(scripts, id));
         } catch (IllegalArgumentException | IllegalStateException | IOException e) {
             return ResponseEntity.badRequest().body(Map.of("error", String.valueOf(e.getMessage())));
         }
+    }
+
+    public static Map<String, Object> loadScriptPayload(ScriptService scripts, Long id) throws IOException {
+        Script s = scripts.get(id);
+        ScriptVersion v = scripts.latest(id).orElseThrow(() -> new IllegalArgumentException("У скрипта нет версий"));
+        Map<String, byte[]> files = ZipUtil.readAll(new ByteArrayInputStream(scripts.zipBytes(v)));
+        long total = files.values().stream().mapToLong(b -> b.length).sum();
+        if (total > MAX_LOAD_BYTES) {
+            throw new IllegalArgumentException("Скрипт слишком большой для отладки в браузере: " + total / 1024 / 1024 + " МБ, максимум "
+                    + MAX_LOAD_BYTES / 1024 / 1024 + " МБ");
+        }
+        List<SandboxService.FileIn> out = new java.util.ArrayList<>();
+        for (var e : files.entrySet()) {
+            String text = utf8(e.getValue());
+            out.add(text != null ? new SandboxService.FileIn(e.getKey(), text, null)
+                    : new SandboxService.FileIn(e.getKey(), null, java.util.Base64.getEncoder().encodeToString(e.getValue())));
+        }
+        Map<String, Object> body = new java.util.LinkedHashMap<>();
+        body.put("id", s.getId());
+        body.put("name", s.getName());
+        body.put("version", v.getNumber());
+        body.put("entrypoint", v.getEntrypoint());
+        body.put("env", s.getEnv());
+        body.put("files", out);
+        return body;
     }
 
     /** Строгое декодирование UTF-8: null для бинарных данных (в т.ч. с нулевыми байтами). */
@@ -144,7 +152,7 @@ public class SandboxController {
     /** Имена переменных окружения: как у скрипта в нагрузке. */
     private static final java.util.regex.Pattern ENV_NAME = java.util.regex.Pattern.compile("^[A-Za-z_][A-Za-z0-9_]{0,100}$");
 
-    private static Map<String, String> cleanEnv(Map<String, String> env) {
+    public static Map<String, String> cleanEnv(Map<String, String> env) {
         Map<String, String> out = new java.util.LinkedHashMap<>();
         if (env != null) {
             env.forEach((k, v) -> {
@@ -157,36 +165,42 @@ public class SandboxController {
         return out;
     }
 
+    public static Map<String, Object> savePayload(ScriptService scripts, SaveRequest req) throws IOException {
+        Map<String, byte[]> files = SandboxService.decode(req.files());
+        if (req.scriptId() != null) {
+            ScriptVersion nv = scripts.addVersionFromFiles(req.scriptId(), files,
+                    req.entrypoint() == null ? "" : req.entrypoint(),
+                    req.comment() == null || req.comment().isBlank() ? "правка в режиме отладки" : req.comment());
+            if (req.env() != null) {
+                scripts.updateEnv(req.scriptId(), cleanEnv(req.env()));
+            }
+            return Map.of(
+                    "ok", true,
+                    "redirect", "/scripts/" + req.scriptId() + "/versions/" + nv.getId(),
+                    "scriptId", req.scriptId(),
+                    "version", nv.getNumber(),
+                    "name", scripts.get(req.scriptId()).getName());
+        }
+        ScriptVersion v = scripts.createFromFiles(req.name() == null ? "" : req.name(),
+                req.description() == null ? "" : req.description(), files,
+                req.entrypoint() == null ? "" : req.entrypoint(), "создан в режиме отладки");
+        if (req.env() != null && !req.env().isEmpty()) {
+            scripts.updateEnv(v.getScriptId(), cleanEnv(req.env()));
+        }
+        return Map.of(
+                "ok", true,
+                "redirect", "/scripts/" + v.getScriptId(),
+                "scriptId", v.getScriptId(),
+                "version", v.getNumber(),
+                "name", req.name() == null ? "" : req.name().strip());
+    }
+
     /** Сохранение набора файлов как обычного скрипта (версия 1) или новой версии без схлопывания каталогов. */
     @PostMapping("/save")
     @ResponseBody
     public ResponseEntity<Map<String, Object>> save(@RequestBody SaveRequest req) {
         try {
-            Map<String, byte[]> files = SandboxService.decode(req.files());
-            if (req.scriptId() != null) {
-                ScriptVersion nv = scripts.addVersionFromFiles(req.scriptId(), files,
-                        req.entrypoint() == null ? "" : req.entrypoint(),
-                        req.comment() == null || req.comment().isBlank() ? "правка в режиме отладки" : req.comment());
-                if (req.env() != null) {
-                    scripts.updateEnv(req.scriptId(), cleanEnv(req.env())); // переменные из отладчика - в нагрузку скрипта
-                }
-                return ResponseEntity.ok(Map.of(
-                        "redirect", "/scripts/" + req.scriptId() + "/versions/" + nv.getId(),
-                        "scriptId", req.scriptId(),
-                        "version", nv.getNumber(),
-                        "name", scripts.get(req.scriptId()).getName()));
-            }
-            ScriptVersion v = scripts.createFromFiles(req.name() == null ? "" : req.name(),
-                    req.description() == null ? "" : req.description(), files,
-                    req.entrypoint() == null ? "" : req.entrypoint(), "создан в режиме отладки");
-            if (req.env() != null && !req.env().isEmpty()) {
-                scripts.updateEnv(v.getScriptId(), cleanEnv(req.env()));
-            }
-            return ResponseEntity.ok(Map.of(
-                    "redirect", "/scripts/" + v.getScriptId(),
-                    "scriptId", v.getScriptId(),
-                    "version", v.getNumber(),
-                    "name", req.name() == null ? "" : req.name().strip()));
+            return ResponseEntity.ok(savePayload(scripts, req));
         } catch (IllegalArgumentException | IllegalStateException | IOException e) {
             return ResponseEntity.badRequest().body(Map.of("error", String.valueOf(e.getMessage())));
         }

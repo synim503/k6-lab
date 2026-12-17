@@ -70,6 +70,8 @@ export function DistributionsPage() {
       setLabel('');
       setFile(null);
       qc.invalidateQueries({ queryKey: ['distributions'] });
+      qc.invalidateQueries({ queryKey: ['generators'] });
+      qc.invalidateQueries({ queryKey: ['generator'] });
     },
     onError: (e: Error) => toast.error(e.message),
   });
@@ -79,6 +81,8 @@ export function DistributionsPage() {
     onSuccess: () => {
       toast.success('Назначен дистрибутивом по умолчанию');
       qc.invalidateQueries({ queryKey: ['distributions'] });
+      qc.invalidateQueries({ queryKey: ['generators'] });
+      qc.invalidateQueries({ queryKey: ['generator'] });
     },
     onError: (e: Error) => toast.error(e.message),
   });
@@ -88,6 +92,8 @@ export function DistributionsPage() {
     onSuccess: () => {
       toast.success('Дистрибутив удалён');
       qc.invalidateQueries({ queryKey: ['distributions'] });
+      qc.invalidateQueries({ queryKey: ['generators'] });
+      qc.invalidateQueries({ queryKey: ['generator'] });
     },
     onError: (e: Error) => toast.error(e.message),
   });
@@ -186,7 +192,7 @@ export function DistributionsPage() {
                         <Button
                           variant="ghost"
                           size="xs"
-                          loading={defaultMut.isPending}
+                          loading={defaultMut.isPending && defaultMut.variables === d.id}
                           onClick={() => defaultMut.mutate(d.id)}
                         >
                           <Star className="h-3.5 w-3.5 text-amber-500" />
@@ -196,6 +202,7 @@ export function DistributionsPage() {
                       <Button
                         variant="ghost"
                         size="xs"
+                        loading={deleteMut.isPending && deleteMut.variables === d.id}
                         onClick={async () => {
                           const ok = await confirm({
                             title: 'Удалить дистрибутив',

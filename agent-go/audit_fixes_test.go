@@ -121,27 +121,27 @@ func TestRWProxyOutOfOrderDuplicatesTTLEvictionAndSerializedUpstream(t *testing.
 		t.Fatalf("ожидался кумулятивный count=5 без ложного сброса, получено conv=%d count=%v", convNext, getCount(outNext))
 	}
 
-	// 4. TTL-очистка p.rawPrev для динамических URL старше 3 минут
-	_, _ = p.convertClassicAggregated(mkSeries("https://stale/dynamic-uuid", []float64{0.1}, 16000))
+	// 4. Серии старше 3 минут НЕ удаляются по TTL (исключено задвоение кумулятивных гистограмм C-8);
+	// аварийное вытеснение старейших срабатывает только при превышении потолка maxRawPrev.
+	_, _ = p.convertClassicAggregated(mkSeries("https://rare/status-500", []float64{0.1}, 16000))
 	p.mu.Lock()
 	if len(p.rawPrev) != 2 {
 		p.mu.Unlock()
 		t.Fatalf("ожидалось 2 записи в rawPrev, получено %d", len(p.rawPrev))
 	}
 	for k, st := range p.rawPrev {
-		if strings.Contains(k, "stale") {
-			st.lastSeen = time.Now().Add(-4 * time.Minute)
+		if strings.Contains(k, "rare") {
+			st.lastSeen = time.Now().Add(-10 * time.Minute)
 		}
 	}
-	p.lastSweep = time.Now().Add(-2 * time.Minute)
 	p.mu.Unlock()
 
 	_, _ = p.convertClassicAggregated(mkSeries("https://a/1", []float64{0.05, 0.06, 0.07, 0.08, 0.09, 0.1}, 20000))
 	p.mu.Lock()
 	remRaw := len(p.rawPrev)
 	p.mu.Unlock()
-	if remRaw != 1 {
-		t.Fatalf("устаревшая запись rawPrev должна была удалиться по TTL: осталось %d", remRaw)
+	if remRaw != 2 {
+		t.Fatalf("редкая серия не должна вытесняться по 3-минутному TTL: осталось %d", remRaw)
 	}
 
 	// 5. Параллельные POST в StartRWProxy сериализуются перед отправкой в upstream (timestamps строго возрастают)
@@ -182,8 +182,8 @@ func TestRWProxyOutOfOrderDuplicatesTTLEvictionAndSerializedUpstream(t *testing.
 		t.Fatal(err)
 	}
 	defer proxy.Close()
-	if proxy.tr.MaxIdleConnsPerHost != 16 || proxy.srv.ReadTimeout != 15*time.Second || proxy.srv.IdleTimeout != 60*time.Second {
-		t.Fatalf("неверные параметры транспорта/сервера: tr=%+v srv.ReadTimeout=%v", proxy.tr, proxy.srv.ReadTimeout)
+	if proxy.tr.MaxIdleConnsPerHost != 16 || proxy.srv.ReadHeaderTimeout != 10*time.Second || proxy.srv.ReadTimeout != 0 || proxy.srv.IdleTimeout != 60*time.Second {
+		t.Fatalf("неверные параметры транспорта/сервера: tr=%+v srv.ReadHeaderTimeout=%v srv.ReadTimeout=%v", proxy.tr, proxy.srv.ReadHeaderTimeout, proxy.srv.ReadTimeout)
 	}
 
 	var wg sync.WaitGroup
@@ -659,12 +659,12 @@ func TestSplitDataAndCountRowsHugeLineZeroOOM(t *testing.T) {
 
 func TestParseSockstatIncludesTimeWaitAndRotatingWriter(t *testing.T) {
 	sock4 := "sockets: used 350\nTCP: inuse 25 orphan 0 tw 12400 alloc 30 mem 5\nUDP: inuse 4 mem 1\n"
-	sock6 := "TCP6: inuse 8 orphan 0 tw 600\nUDP6: inuse 2\n"
-	if got := parseSockstat(sock4, sock6); got != 350+12400+600 {
-		t.Fatalf("parseSockstat: got %d, want %d", got, 350+12400+600)
+	sock6 := "TCP6: inuse 8 orphan 0\nUDP6: inuse 2\n"
+	if got := parseSockstat(sock4, sock6); got != 25+12400+4+8+2 {
+		t.Fatalf("parseSockstat: got %d, want %d", got, 25+12400+4+8+2)
 	}
-	if got := parseSockstat(sock4, "TCP6: inuse 8\n"); got != 350+12400 {
-		t.Fatalf("parseSockstat без tw в sockstat6: got %d, want %d", got, 350+12400)
+	if got := parseSockstat(sock4, "TCP6: inuse 8\n"); got != 25+12400+4+8 {
+		t.Fatalf("parseSockstat без UDP6: got %d, want %d", got, 25+12400+4+8)
 	}
 
 	// Проверяем потокобезопасную runtime-ротацию лога при превышении лимита

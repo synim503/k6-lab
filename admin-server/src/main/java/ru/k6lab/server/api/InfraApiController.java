@@ -106,20 +106,22 @@ public class InfraApiController {
                 : "ws://" + req.getServerName() + ":" + props.getAgentPort() + "/agent/ws";
         boolean isAdmin = auth != null && auth.getAuthorities().stream()
                 .anyMatch(a -> "ROLE_ADMIN".equals(a.getAuthority()));
+        boolean isViewer = auth == null || auth.getAuthorities().stream()
+                .noneMatch(a -> "ROLE_ADMIN".equals(a.getAuthority()) || "ROLE_USER".equals(a.getAuthority()));
 
         Map<String, Object> out = new LinkedHashMap<>();
         out.put("items", all.stream().map(DashboardApiController::toGenDto).toList());
         out.put("outdatedCount", outdated);
-        out.put("defaultServerUrl", defUrl);
+        out.put("defaultServerUrl", isViewer ? "" : defUrl);
         out.put("sshCredentials", !isAdmin ? List.of() : sshCreds.list().stream().map(c -> Map.of(
                 "id", c.getId(),
                 "name", c.getName(),
                 "username", c.getUsername(),
                 "authType", c.getAuthType().name()
         )).toList());
-        out.put("agents", distributions.findByKindOrderByCreatedAtDesc(DistributionArtifact.Kind.AGENT).stream()
+        out.put("agents", isViewer ? List.of() : distributions.findByKindOrderByCreatedAtDesc(DistributionArtifact.Kind.AGENT).stream()
                 .map(AdminApiController::toDistDto).toList());
-        out.put("k6s", k6Distributions());
+        out.put("k6s", isViewer ? List.of() : k6Distributions());
         return out;
     }
 
@@ -130,25 +132,34 @@ public class InfraApiController {
     }
 
     @GetMapping("/generators/{id}")
-    public Map<String, Object> generatorDetail(@PathVariable Long id) {
+    public Map<String, Object> generatorDetail(@PathVariable Long id, Authentication auth) {
+        boolean isViewer = auth == null || auth.getAuthorities().stream()
+                .noneMatch(a -> "ROLE_ADMIN".equals(a.getAuthority()) || "ROLE_USER".equals(a.getAuthority()));
         GeneratorView v = generatorViews.one(id);
         Generator g = v.g();
         Map<String, Object> dto = DashboardApiController.toGenDto(v);
-        dto.put("installMode", g.getInstallMode() != null ? g.getInstallMode().name() : "SYSTEM");
-        dto.put("installDir", g.getInstallDir());
-        dto.put("supervisor", g.getSupervisor() != null ? g.getSupervisor().name() : null);
         dto.put("osName", g.getOsName());
         dto.put("arch", g.getArch());
-        dto.put("serverUrl", g.getServerUrl());
+        if (isViewer) {
+            dto.put("installMode", null);
+            dto.put("installDir", null);
+            dto.put("supervisor", null);
+            dto.put("serverUrl", null);
+        } else {
+            dto.put("installMode", g.getInstallMode() != null ? g.getInstallMode().name() : "SYSTEM");
+            dto.put("installDir", g.getInstallDir());
+            dto.put("supervisor", g.getSupervisor() != null ? g.getSupervisor().name() : null);
+            dto.put("serverUrl", g.getServerUrl());
+        }
 
         Map<String, Object> out = new LinkedHashMap<>();
         out.put("generator", dto);
-        out.put("history", deployments.findRecentSummariesByGeneratorId(id, 20).stream()
+        out.put("history", isViewer ? List.of() : deployments.findRecentSummariesByGeneratorId(id, 20).stream()
                 .map(DashboardApiController::toDeploymentDto)
                 .toList());
-        out.put("agents", distributions.findByKindOrderByCreatedAtDesc(DistributionArtifact.Kind.AGENT).stream()
+        out.put("agents", isViewer ? List.of() : distributions.findByKindOrderByCreatedAtDesc(DistributionArtifact.Kind.AGENT).stream()
                 .map(AdminApiController::toDistDto).toList());
-        out.put("k6s", k6Distributions());
+        out.put("k6s", isViewer ? List.of() : k6Distributions());
         return out;
     }
 

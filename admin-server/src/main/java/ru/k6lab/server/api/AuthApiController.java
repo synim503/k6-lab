@@ -34,21 +34,35 @@ public class AuthApiController {
     private final ru.k6lab.server.user.UserService userService;
     private final ru.k6lab.server.tls.TlsCertificateService tls;
     private final org.springframework.core.env.Environment env;
+    private final ru.k6lab.server.config.AuthRateLimiter rateLimiter;
+    private final ru.k6lab.server.audit.AuditService audit;
 
     public AuthApiController(GlobalModel globalModel,
                              ru.k6lab.server.user.UserService userService,
                              ru.k6lab.server.tls.TlsCertificateService tls,
-                             org.springframework.core.env.Environment env) {
+                             org.springframework.core.env.Environment env,
+                             ru.k6lab.server.config.AuthRateLimiter rateLimiter,
+                             ru.k6lab.server.audit.AuditService audit) {
         this.globalModel = globalModel;
         this.userService = userService;
         this.tls = tls;
         this.env = env;
+        this.rateLimiter = rateLimiter;
+        this.audit = audit;
     }
 
     public record LoginRequest(String username, String password) {
     }
 
     public record ChangePasswordRequest(String currentPassword, String newPassword) {
+    }
+
+    @GetMapping("/csrf")
+    public Map<String, Object> csrf(CsrfToken csrfToken) {
+        Map<String, Object> out = new LinkedHashMap<>();
+        out.put("csrfToken", csrfToken != null ? csrfToken.getToken() : null);
+        out.put("csrfHeader", csrfToken != null ? csrfToken.getHeaderName() : "X-CSRF-TOKEN");
+        return out;
     }
 
     @GetMapping("/me")
@@ -60,8 +74,8 @@ public class AuthApiController {
                 : List.of();
         boolean isAdmin = roles.contains("ROLE_ADMIN");
 
-        // Не создаём принудительно 12-часовую сессию для анонимных клиентов; если CsrfToken создал pre-login сессию —
-        // ограничиваем её коротким TTL (180 с), а полноценный TTL (12 ч) выставляется после успешной аутентификации.
+        // CSRF-токен хранится в cookie (CookieCsrfTokenRepository), поэтому чтение csrfToken.getToken()
+        // НЕ создаёт серверную HttpSession для анонимных клиентов.
         String tokenVal = csrfToken != null ? csrfToken.getToken() : null;
         String headerName = csrfToken != null ? csrfToken.getHeaderName() : "X-CSRF-TOKEN";
         var session = request.getSession(false);
@@ -109,6 +123,11 @@ public class AuthApiController {
     public ResponseEntity<Map<String, Object>> login(@RequestBody LoginRequest body,
                                                      HttpServletRequest request,
                                                      CsrfToken csrfToken) {
+        String ip = request.getRemoteAddr();
+        if (rateLimiter != null && rateLimiter.isBlocked(ip)) {
+            return ResponseEntity.status(HttpStatus.TOO_MANY_REQUESTS)
+                    .body(Map.of("ok", false, "error", "Слишком много неудачных попыток входа, повторите через минуту"));
+        }
         String user = body == null || body.username() == null ? "" : body.username().trim();
         String pass = body == null || body.password() == null ? "" : body.password();
         if (user.isEmpty() || pass.isEmpty()) {
@@ -120,6 +139,9 @@ public class AuthApiController {
                 request.logout();
             }
             request.login(user, pass);
+            if (rateLimiter != null) {
+                rateLimiter.clear(ip);
+            }
             request.changeSessionId();
             var authSession = request.getSession(false);
             if (authSession != null) {
@@ -129,6 +151,18 @@ public class AuthApiController {
             sessionData.put("ok", true);
             return ResponseEntity.ok(sessionData);
         } catch (ServletException e) {
+            boolean nowBlocked = rateLimiter != null && rateLimiter.recordFailure(ip);
+            if (audit != null) {
+                String safeUser = user.length() > 120 ? user.substring(0, 120) : user;
+                audit.record("auth.login.failed", "auth", null, Map.of(
+                        "username", safeUser,
+                        "ip", ip != null ? ip : "unknown"
+                ));
+            }
+            if (nowBlocked) {
+                return ResponseEntity.status(HttpStatus.TOO_MANY_REQUESTS)
+                        .body(Map.of("ok", false, "error", "Слишком много неудачных попыток входа, повторите через минуту"));
+            }
             return ResponseEntity.status(HttpStatus.UNAUTHORIZED)
                     .body(Map.of("ok", false, "error", "Неверный логин или пароль"));
         }

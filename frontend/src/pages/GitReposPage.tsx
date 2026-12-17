@@ -68,6 +68,7 @@ export function GitReposPage() {
   const { data: bkData } = useQuery({
     queryKey: ['git-backup'],
     queryFn: () => apiFetch('/api/v1/git-backup'),
+    enabled: isAdmin,
     refetchInterval: 30000,
   });
 
@@ -82,7 +83,18 @@ export function GitReposPage() {
     setBkPruneDeleted(!!c.pruneDeleted);
   }, [bkData]);
 
+  useEffect(() => {
+    if (!bkRepoId || !Array.isArray(data?.items)) return;
+    if (!data.items.some((r: any) => String(r.id) === bkRepoId)) {
+      setBkRepoId('');
+    }
+  }, [data?.items, bkRepoId]);
+
   const handleRefresh = async (repo: any, silentSuccessModal = false) => {
+    if (!canEdit) {
+      setRefsModal({ repo, refs: repo.cachedRefs || [] });
+      return;
+    }
     setRefreshingId(repo.id);
     try {
       const res = await apiFetch(`/api/v1/git-repos/${repo.id}/refresh`, { method: 'POST' });
@@ -119,9 +131,14 @@ export function GitReposPage() {
 
   const delMut = useMutation({
     mutationFn: (id: number) => apiFetch(`/api/v1/git-repos/${id}/delete`, { method: 'POST' }),
-    onSuccess: () => {
+    onSuccess: (_res, deletedId) => {
+      if (bkRepoId === String(deletedId)) {
+        setBkRepoId('');
+      }
       qc.invalidateQueries({ queryKey: ['git-repos'] });
-      qc.invalidateQueries({ queryKey: ['git-backup'] });
+      if (isAdmin) {
+        qc.invalidateQueries({ queryKey: ['git-backup'] });
+      }
       toast.success('Репозиторий удалён');
     },
     onError: (err: any) => toast.error(err.message),
@@ -302,7 +319,7 @@ export function GitReposPage() {
             {bkCfg.lastStatus === 'ERROR' && <Badge variant="danger">ошибка синхронизации</Badge>}
             {bkCfg.autoSync && <Badge variant="purple">автобэкап включён</Badge>}
           </div>
-          {canEdit && (
+          {isAdmin && (
             <div className="flex flex-wrap items-center gap-2">
               <Button
                 variant="outline"
@@ -505,6 +522,7 @@ export function GitReposPage() {
                             <Button
                               variant="ghost"
                               size="icon"
+                              loading={delMut.isPending && delMut.variables === r.id}
                               onClick={async () => {
                                 const ok = await confirm({
                                   title: 'Удалить репозиторий?',

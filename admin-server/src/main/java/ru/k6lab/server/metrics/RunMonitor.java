@@ -211,7 +211,7 @@ public class RunMonitor {
         }
         // метрики приходят в Prometheus с задержкой: всё считаем на момент последних полученных данных, а не на «сейчас»,
         // иначе окно «удержания» захватывает ещё разгон и интенсивность выглядит заниженной
-        long lag = measureLag(run, p, wall);
+        long lag = measureLag(run, snap, p, wall);
         Instant now = wall.minusSeconds(lag);
         List<RunStep> steps = runService.stepsOf(run.getId());
         RunStep current = null;
@@ -258,7 +258,9 @@ public class RunMonitor {
         long whole = Math.max(0, now.getEpochSecond() - wholeFrom.getEpochSecond());
         if (whole >= minWindow && (st.wholeRows == null || intervalElapsed(st.lastWholeAt, wall, wholeRecalcIntervalSec(whole)))) {
             try {
-                st.wholeRows = liveRows(snap, current, hold ? current.getLevelPct() : null, run.getId(), whole, now, p,
+                RunStep wholeStep = syntheticWholeStep(run, snap, steps, wholeFrom, now, current);
+                Double wholeLevel = wholeStep != null ? wholeStep.getLevelPct() : (hold && current != null ? current.getLevelPct() : null);
+                st.wholeRows = liveRows(snap, wholeStep, wholeLevel, run.getId(), whole, now, p,
                         run.getK6Config(), run.getPlannedStartAt(), true);
                 st.wholeSec = whole;
                 st.lastWholeAt = wall;
@@ -327,6 +329,84 @@ public class RunMonitor {
 
     boolean hasEffectiveCustomChecks(Run run, RunSnapshot snap) {
         return !stepResults.getEffectiveCustomChecks(run, snap).isEmpty();
+    }
+
+    String customChecksSignature(Run run, RunSnapshot snap) {
+        var checks = stepResults.getEffectiveCustomChecks(run, snap);
+        if (checks.isEmpty()) {
+            return "";
+        }
+        var vars = stepResults.varsForRun(run, snap);
+        return checks.toString() + "|" + vars.toString();
+    }
+
+    static RunStep syntheticWholeStep(Run run, RunSnapshot snap, List<RunStep> steps, Instant from, Instant to, RunStep fallback) {
+        if (steps == null || steps.isEmpty() || from == null || to == null || !to.isAfter(from)) {
+            return fallback;
+        }
+        boolean isLive = run != null && run.getRequest() != null && run.getRequest().get("liveControl") != null;
+        boolean hasOpRates = steps.stream().anyMatch(s -> s.getOpRates() != null && !s.getOpRates().isEmpty());
+        if (!isLive && !hasOpRates && run != null && run.getK6Config() != null) {
+            return fallback;
+        }
+        long totalMs = 0L;
+        double weightedLevel = 0.0;
+        List<RunSnapshot.OpInfo> enabledOps = snap != null && snap.operations() != null
+                ? snap.operations().stream().filter(RunSnapshot.OpInfo::enabled).toList()
+                : List.of();
+        Map<String, Double> weightedOpRates = new LinkedHashMap<>();
+        for (int i = 0; i < steps.size(); i++) {
+            RunStep s = steps.get(i);
+            Instant sStart = s.getHoldStartAt() != null ? s.getHoldStartAt() : s.getRampStartAt();
+            if (sStart == null || !sStart.isBefore(to)) {
+                continue;
+            }
+            Instant sEnd = s.getHoldEndAt();
+            if (i + 1 < steps.size()) {
+                RunStep next = steps.get(i + 1);
+                Instant nextStart = next.getHoldStartAt() != null ? next.getHoldStartAt() : next.getRampStartAt();
+                if (nextStart != null && (sEnd == null || sEnd.isAfter(nextStart))) {
+                    sEnd = nextStart;
+                }
+            }
+            if (sEnd == null || sEnd.isAfter(to)) {
+                sEnd = to;
+            }
+            Instant ovStart = sStart.isBefore(from) ? from : sStart;
+            Instant ovEnd = sEnd.isAfter(to) ? to : sEnd;
+            long durMs = java.time.Duration.between(ovStart, ovEnd).toMillis();
+            if (durMs <= 0L) {
+                continue;
+            }
+            totalMs += durMs;
+            weightedLevel += s.getLevelPct() * durMs;
+            if (isLive || hasOpRates) {
+                for (RunSnapshot.OpInfo o : enabledOps) {
+                    Double explicit = s.getOpRates() != null ? s.getOpRates().get(o.name()) : null;
+                    double opRate = (explicit != null && Double.isFinite(explicit))
+                            ? Math.max(0.0, explicit)
+                            : (o.ratePerSec() * s.getLevelPct() / 100.0);
+                    weightedOpRates.merge(o.name(), opRate * durMs, Double::sum);
+                }
+            }
+        }
+        if (totalMs <= 0L) {
+            return fallback;
+        }
+        RunStep syn = new RunStep();
+        syn.setStepNo(fallback != null ? fallback.getStepNo() : steps.get(steps.size() - 1).getStepNo());
+        syn.setHoldStartAt(from);
+        syn.setHoldEndAt(to);
+        syn.setRampStartAt(from);
+        syn.setLevelPct(weightedLevel / (double) totalMs);
+        if (!weightedOpRates.isEmpty()) {
+            Map<String, Double> avgRates = new LinkedHashMap<>();
+            for (var e : weightedOpRates.entrySet()) {
+                avgRates.put(e.getKey(), e.getValue() / (double) totalMs);
+            }
+            syn.setOpRates(avgRates);
+        }
+        return syn;
     }
 
     List<ru.k6lab.core.analysis.StepAnalysis.CustomCheckResult> evaluateAndPutCustomChecks(
@@ -419,7 +499,7 @@ public class RunMonitor {
         boolean hasCustomAutoStop = customEval != null && customEval.stream().anyMatch(cr -> cr.check().autoStop());
         boolean warm = snap != null && inWarmup(snap, run != null ? run.getPlannedStartAt() : null, current, now);
         boolean k6Ready = cfg.anyEnabled() && hold && intoHold - SETTLE_SEC >= minWindow;
-        boolean customReady = hasCustomAutoStop && hold && !warm && intoHold >= SETTLE_SEC;
+        boolean customReady = hasCustomAutoStop && hold && !warm && intoHold - SETTLE_SEC >= minWindow;
         if ((k6Ready || customReady)
                 && intervalElapsed(st.lastStopCheckAt, wall, STOP_CHECK_INTERVAL_SEC)
                 && run.getStatus() == RunStatus.RUNNING) {
@@ -450,7 +530,9 @@ public class RunMonitor {
             }
             Optional<String> reason = st.evaluator.evaluate(samples, customSamples, evalWindowSec);
             if (reason.isPresent()) {
-                boolean isMaxSearch = steps != null && steps.size() >= 2;
+                boolean isLiveOrManual = (run.getRequest() != null && run.getRequest().get("liveControl") != null)
+                        || (run.getId() != null && orchestrator.supportsControl(run.getId()));
+                boolean isMaxSearch = !isLiveOrManual && steps != null && steps.size() >= 2;
                 if (isMaxSearch && cfg.extraStepOnMaxSearch() && current != null) {
                     RunStep nextStep = steps.stream()
                             .filter(s -> s.getStepNo() > stepNo)
@@ -466,17 +548,6 @@ public class RunMonitor {
                         logs.addSystem(run.getId(), "WARN", "Обнаружены условия автостопа на ступени " + stepNo + " (" + reason.get()
                                 + "). Поиск максимума: проходим ещё одну ступень (ступень " + nextStep.getStepNo()
                                 + "), после чего тест будет остановлен.");
-                        return;
-                    }
-                    if (current.getHoldEndAt() != null && now.isBefore(current.getHoldEndAt())) {
-                        st.pendingStopTriggerStep = stepNo;
-                        st.pendingStopAfterStep = stepNo;
-                        st.pendingStopReason = reason.get();
-                        st.pendingStopAt = current.getHoldEndAt();
-                        log.warn("Run {}: обнаружены условия автостопа на последней ступени {} ({}) — завершаем её до конца",
-                                run.getId(), stepNo, reason.get());
-                        logs.addSystem(run.getId(), "WARN", "Обнаружены условия автостопа на последней ступени " + stepNo
-                                + " (" + reason.get() + ") — завершаем текущую ступень до конца.");
                         return;
                     }
                 }
@@ -499,9 +570,17 @@ public class RunMonitor {
     }
 
     /** Сколько секунд назад Prometheus получил последний сэмпл run; нет данных - значение по умолчанию. */
-    private long measureLag(Run run, SettingsService.Prometheus p, Instant wall) {
+    private long measureLag(Run run, RunSnapshot snap, SettingsService.Prometheus p, Instant wall) {
         try {
-            List<PrometheusClient.Sample> s = prom.query(p, PromQueries.lastSampleTime(names.names(), run.getId()), wall);
+            PromQueries.Names n = names.names();
+            boolean multiGen = snap != null && snap.generators() != null && snap.generators().size() > 1;
+            List<PrometheusClient.Sample> s = List.of();
+            if (multiGen) {
+                s = prom.query(p, PromQueries.minGeneratorLastSampleTime(n, run.getId()), wall);
+            }
+            if (s.isEmpty() || !Double.isFinite(s.get(0).value())) {
+                s = prom.query(p, PromQueries.lastSampleTime(n, run.getId()), wall);
+            }
             if (!s.isEmpty() && Double.isFinite(s.get(0).value())) {
                 long lag = Math.round(wall.getEpochSecond() - s.get(0).value());
                 return Math.max(0, Math.min(MAX_LAG_SEC, lag));

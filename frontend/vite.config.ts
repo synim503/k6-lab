@@ -18,11 +18,12 @@ export default defineConfig({
     rollupOptions: {
       output: {
         manualChunks(id) {
-          if (id.includes('node_modules')) {
-            if (id.includes('chart.js') || id.includes('react-chartjs-2')) return 'charts';
-            if (id.includes('lucide-react')) return 'icons';
-            if (id.includes('@tanstack/react-query') || id.includes('sonner')) return 'query-ui';
-            if (id.includes('react-router') || id.includes('react-dom') || id.includes('/react/')) return 'vendor';
+          const norm = id.replace(/\\/g, '/');
+          if (norm.includes('node_modules')) {
+            if (norm.includes('chart.js') || norm.includes('react-chartjs-2')) return 'charts';
+            if (norm.includes('lucide-react')) return 'icons';
+            if (norm.includes('@tanstack/react-query') || norm.includes('sonner')) return 'query-ui';
+            if (norm.includes('react-router') || norm.includes('react-dom') || norm.includes('/react/')) return 'vendor';
           }
           return undefined;
         },

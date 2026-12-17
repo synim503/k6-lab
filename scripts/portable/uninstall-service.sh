@@ -6,6 +6,7 @@ set -u
 
 DIR="$(cd "$(dirname "$0")" && pwd)"
 MY_UID="$(id -u)"
+SERVICE_NAME="${K6LAB_SERVICE_NAME:-k6-lab}"
 ORIG_USER="${K6LAB_ORIG_USER:-${SUDO_USER:-$(id -un)}}"
 ORIG_UID="${K6LAB_ORIG_UID:-${SUDO_UID:-$MY_UID}}"
 ORIG_HOME="${K6LAB_ORIG_HOME:-${HOME:-}}"
@@ -47,7 +48,7 @@ unit_matches_dir() {
 # Автоматическое использование sudo, только если есть системный юнит для $DIR, root-файлы в run/, либо каталог вне $HOME и у пользователя есть права sudo
 if [ "$MY_UID" -ne 0 ] && [ "${K6LAB_NO_SUDO:-0}" != "1" ] && [ "${K6LAB_SUDO_TRIED:-0}" != "1" ] && command -v sudo >/dev/null 2>&1; then
   _sys_unit_here=0
-  if unit_matches_dir /etc/systemd/system/k6-lab.service "$DIR" || unit_matches_dir /etc/systemd/system/k6-lab.service "${DIR}.prev"; then
+  if unit_matches_dir "/etc/systemd/system/$SERVICE_NAME.service" "$DIR" || unit_matches_dir "/etc/systemd/system/$SERVICE_NAME.service" "${DIR}.prev"; then
     _sys_unit_here=1
   fi
   _unwritable_run=0
@@ -55,11 +56,11 @@ if [ "$MY_UID" -ne 0 ] && [ "${K6LAB_NO_SUDO:-0}" != "1" ] && [ "${K6LAB_SUDO_TR
 
   if [ "$_sys_unit_here" -eq 1 ] || [ "$_unwritable_run" -eq 1 ] || ! is_under_home "$DIR"; then
     if LC_ALL=C sudo -n true >/dev/null 2>&1; then
-      exec sudo K6LAB_SUDO_TRIED=1 K6LAB_ORIG_USER="$ORIG_USER" K6LAB_ORIG_UID="$ORIG_UID" K6LAB_ORIG_HOME="$ORIG_HOME" "$0" "$@"
+      exec sudo K6LAB_SUDO_TRIED=1 K6LAB_SERVICE_NAME="$SERVICE_NAME" K6LAB_ORIG_USER="$ORIG_USER" K6LAB_ORIG_UID="$ORIG_UID" K6LAB_ORIG_HOME="$ORIG_HOME" "$0" "$@"
     elif [ -t 0 ] && [ -t 1 ] && user_has_sudo_group && { [ "$_sys_unit_here" -eq 1 ] || [ "$_unwritable_run" -eq 1 ]; }; then
       echo "== Обнаружен системный сервис sudo — запрашиваем права администратора для полной остановки системного сервиса..."
       if sudo -v; then
-        exec sudo K6LAB_SUDO_TRIED=1 K6LAB_ORIG_USER="$ORIG_USER" K6LAB_ORIG_UID="$ORIG_UID" K6LAB_ORIG_HOME="$ORIG_HOME" "$0" "$@"
+        exec sudo K6LAB_SUDO_TRIED=1 K6LAB_SERVICE_NAME="$SERVICE_NAME" K6LAB_ORIG_USER="$ORIG_USER" K6LAB_ORIG_UID="$ORIG_UID" K6LAB_ORIG_HOME="$ORIG_HOME" "$0" "$@"
       else
         echo "⚠ Права sudo недоступны — останавливаем только пользовательские сервисы $ORIG_USER."
       fi
@@ -73,19 +74,27 @@ fi
 
 echo "== Остановка сервисов и удаление автозапуска k6-lab ($DIR)"
 
-# 1. Убираем crontab (и у текущего пользователя, и у исходного пользователя при запуске через sudo)
+# 1. Убираем crontab ТОЛЬКО для текущего $DIR (и у текущего пользователя, и у исходного пользователя при запуске через sudo)
+filter_crontab_for_dir() {
+  _fdir="$1"
+  _fesc="$(printf '%s/ctl.sh' "$_fdir" | sed 's/\\/\\\\/g; s/"/\\"/g; s/%/\\%/g')"
+  _fprev="${_fdir}.prev/ctl.sh"
+  _fprev_esc="$(printf '%s/ctl.sh' "${_fdir}.prev" | sed 's/\\/\\\\/g; s/"/\\"/g; s/%/\\%/g')"
+  grep -Fv "$_fdir/ctl.sh" | grep -Fv "$_fesc" | grep -Fv "$_fprev" | grep -Fv "$_fprev_esc" || true
+}
+
 clean_user_crontab() {
   _u="$1"
   command -v crontab >/dev/null 2>&1 || return 0
   if [ "$MY_UID" -eq 0 ] && [ -n "$_u" ]; then
-    if crontab -u "$_u" -l 2>/dev/null | grep -Fq "k6-lab"; then
-      (crontab -u "$_u" -l 2>/dev/null | grep -Fv "# k6-lab-admin" | grep -Fv "/ctl.sh ensure" | grep -Fv "/ctl.sh start" || true) | crontab -u "$_u" - 2>/dev/null || true
-      echo "✔ Записи автозапуска k6-lab удалены из crontab пользователя $_u."
+    if crontab -u "$_u" -l 2>/dev/null | grep -Fq "$DIR/ctl.sh"; then
+      (crontab -u "$_u" -l 2>/dev/null | filter_crontab_for_dir "$DIR") | crontab -u "$_u" - 2>/dev/null || true
+      echo "✔ Записи автозапуска k6-lab ($DIR) удалены из crontab пользователя $_u."
     fi
   else
-    if crontab -l 2>/dev/null | grep -Fq "k6-lab"; then
-      (crontab -l 2>/dev/null | grep -Fv "# k6-lab-admin" | grep -Fv "/ctl.sh ensure" | grep -Fv "/ctl.sh start" || true) | crontab - 2>/dev/null || true
-      echo "✔ Записи автозапуска k6-lab удалены из crontab."
+    if crontab -l 2>/dev/null | grep -Fq "$DIR/ctl.sh"; then
+      (crontab -l 2>/dev/null | filter_crontab_for_dir "$DIR") | crontab - 2>/dev/null || true
+      echo "✔ Записи автозапуска k6-lab ($DIR) удалены из crontab."
     fi
   fi
 }
@@ -100,7 +109,7 @@ clean_user_systemd() {
   _uhome="$1"
   _uuser="$2"
   _uuid="$3"
-  _ufile="$_uhome/.config/systemd/user/k6-lab.service"
+  _ufile="$_uhome/.config/systemd/user/$SERVICE_NAME.service"
   [ -n "$_uhome" ] && [ -f "$_ufile" ] || return 0
   if ! unit_matches_dir "$_ufile" "$DIR" && ! unit_matches_dir "$_ufile" "${DIR}.prev"; then
     return 0
@@ -108,25 +117,25 @@ clean_user_systemd() {
   if [ "$MY_UID" -eq 0 ] && [ -n "$_uuser" ] && [ "$_uuser" != "root" ]; then
     [ -n "$_uuid" ] || _uuid="$(id -u "$_uuser" 2>/dev/null || true)"
     if [ -n "$_uuid" ] && [ -d "/run/user/$_uuid" ] && command -v su >/dev/null 2>&1; then
-      su -s /bin/sh "$_uuser" -c "XDG_RUNTIME_DIR=/run/user/$_uuid DBUS_SESSION_BUS_ADDRESS=unix:path=/run/user/$_uuid/bus systemctl --user disable --now k6-lab" >/dev/null 2>&1 || true
-      rm -f "$_ufile" "$_uhome/.config/systemd/user/default.target.wants/k6-lab.service" 2>/dev/null || true
-      su -s /bin/sh "$_uuser" -c "XDG_RUNTIME_DIR=/run/user/$_uuid DBUS_SESSION_BUS_ADDRESS=unix:path=/run/user/$_uuid/bus systemctl --user daemon-reload; XDG_RUNTIME_DIR=/run/user/$_uuid DBUS_SESSION_BUS_ADDRESS=unix:path=/run/user/$_uuid/bus systemctl --user reset-failed k6-lab" >/dev/null 2>&1 || true
+      su -s /bin/sh "$_uuser" -c "XDG_RUNTIME_DIR=/run/user/$_uuid DBUS_SESSION_BUS_ADDRESS=unix:path=/run/user/$_uuid/bus systemctl --user disable --now $SERVICE_NAME" >/dev/null 2>&1 || true
+      rm -f "$_ufile" "$_uhome/.config/systemd/user/default.target.wants/$SERVICE_NAME.service" 2>/dev/null || true
+      su -s /bin/sh "$_uuser" -c "XDG_RUNTIME_DIR=/run/user/$_uuid DBUS_SESSION_BUS_ADDRESS=unix:path=/run/user/$_uuid/bus systemctl --user daemon-reload; XDG_RUNTIME_DIR=/run/user/$_uuid DBUS_SESSION_BUS_ADDRESS=unix:path=/run/user/$_uuid/bus systemctl --user reset-failed $SERVICE_NAME" >/dev/null 2>&1 || true
     else
-      rm -f "$_ufile" "$_uhome/.config/systemd/user/default.target.wants/k6-lab.service" 2>/dev/null || true
+      rm -f "$_ufile" "$_uhome/.config/systemd/user/default.target.wants/$SERVICE_NAME.service" 2>/dev/null || true
     fi
   else
     export XDG_RUNTIME_DIR="${XDG_RUNTIME_DIR:-/run/user/$MY_UID}"
     export DBUS_SESSION_BUS_ADDRESS="${DBUS_SESSION_BUS_ADDRESS:-unix:path=/run/user/$MY_UID/bus}"
     if command -v systemctl >/dev/null 2>&1; then
-      systemctl --user disable --now k6-lab 2>/dev/null || true
-      rm -f "$_ufile" "$_uhome/.config/systemd/user/default.target.wants/k6-lab.service" 2>/dev/null || true
+      systemctl --user disable --now "$SERVICE_NAME" 2>/dev/null || true
+      rm -f "$_ufile" "$_uhome/.config/systemd/user/default.target.wants/$SERVICE_NAME.service" 2>/dev/null || true
       systemctl --user daemon-reload 2>/dev/null || true
-      systemctl --user reset-failed k6-lab 2>/dev/null || true
+      systemctl --user reset-failed "$SERVICE_NAME" 2>/dev/null || true
     else
-      rm -f "$_ufile" "$_uhome/.config/systemd/user/default.target.wants/k6-lab.service" 2>/dev/null || true
+      rm -f "$_ufile" "$_uhome/.config/systemd/user/default.target.wants/$SERVICE_NAME.service" 2>/dev/null || true
     fi
   fi
-  echo "✔ Пользовательский сервис systemd --user (k6-lab) удалён."
+  echo "✔ Пользовательский сервис systemd --user ($SERVICE_NAME) удалён."
 }
 
 clean_user_systemd "${HOME:-}" "$(id -un)" "$MY_UID"
@@ -135,23 +144,23 @@ if [ "$MY_UID" -eq 0 ] && [ -n "$ORIG_HOME" ] && [ "$ORIG_HOME" != "${HOME:-}" ]
 fi
 
 # 3. Отключаем системный systemd юнит, относящийся к $DIR / $DIR.prev
-if [ -f /etc/systemd/system/k6-lab.service ]; then
-  if unit_matches_dir /etc/systemd/system/k6-lab.service "$DIR" || unit_matches_dir /etc/systemd/system/k6-lab.service "${DIR}.prev"; then
+if [ -f "/etc/systemd/system/$SERVICE_NAME.service" ]; then
+  if unit_matches_dir "/etc/systemd/system/$SERVICE_NAME.service" "$DIR" || unit_matches_dir "/etc/systemd/system/$SERVICE_NAME.service" "${DIR}.prev"; then
     if [ "$MY_UID" -eq 0 ]; then
-      systemctl disable --now k6-lab 2>/dev/null || true
-      rm -f /etc/systemd/system/k6-lab.service
+      systemctl disable --now "$SERVICE_NAME" 2>/dev/null || true
+      rm -f "/etc/systemd/system/$SERVICE_NAME.service"
       systemctl daemon-reload 2>/dev/null || true
-      systemctl reset-failed k6-lab 2>/dev/null || true
-      echo "✔ Системный сервис /etc/systemd/system/k6-lab.service удалён."
+      systemctl reset-failed "$SERVICE_NAME" 2>/dev/null || true
+      echo "✔ Системный сервис /etc/systemd/system/$SERVICE_NAME.service удалён."
     else
-      echo "⚠ Обнаружен /etc/systemd/system/k6-lab.service для $DIR, но права sudo у пользователя $(id -un) отсутствуют."
+      echo "⚠ Обнаружен /etc/systemd/system/$SERVICE_NAME.service для $DIR, но права sudo у пользователя $(id -un) отсутствуют."
     fi
   fi
 fi
 
 # 4. Останавливаем процессы k6-lab текущего $DIR и $DIR.prev в текущем PID namespace
 if [ -f "$DIR/ctl.sh" ]; then
-  K6LAB_NO_SUDO=1 sh "$DIR/ctl.sh" stop-all
+  K6LAB_NO_SUDO=1 K6LAB_SERVICE_NAME="$SERVICE_NAME" sh "$DIR/ctl.sh" stop-all
 else
   _esc_dir="$(printf '%s' "$DIR" | sed 's/[.[\\*^$()+?{|]/\\&/g')"
   if [ "$MY_UID" -eq 0 ]; then

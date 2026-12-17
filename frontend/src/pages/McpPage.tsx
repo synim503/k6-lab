@@ -162,6 +162,7 @@ export function McpPage() {
   useEffect(() => {
     if (selectedTool) {
       setPlaygroundArgsText(JSON.stringify(selectedTool.exampleArgs || {}, null, 2));
+      setPlaygroundResult(null);
     }
   }, [selectedTool?.name]);
 
@@ -231,10 +232,10 @@ export function McpPage() {
   });
 
   const playgroundMut = useMutation({
-    mutationFn: async () => {
-      if (!selectedTool) throw new Error('Выберите инструмент');
+    mutationFn: async ({ toolName, argsText }: { toolName: string; argsText: string }) => {
+      if (!toolName) throw new Error('Выберите инструмент');
       let parsed: unknown = {};
-      const trimmed = playgroundArgsText.trim();
+      const trimmed = argsText.trim();
       if (trimmed) {
         try {
           parsed = JSON.parse(trimmed);
@@ -252,30 +253,33 @@ export function McpPage() {
       }>('/api/v1/mcp/playground', {
         method: 'POST',
         body: {
-          tool: selectedTool.name,
+          tool: toolName,
           arguments: parsed,
         },
       });
     },
-    onSuccess: (res) => {
+    onSuccess: (res, vars) => {
+      if (selectedTool?.name && selectedTool.name !== vars.toolName) return;
       const toolReportedFailure =
         Boolean(res.isError) ||
         Boolean(res.structured && typeof res.structured === 'object' && 'ok' in res.structured && res.structured.ok === false);
       setPlaygroundResult({
-        tool: res.tool,
+        tool: res.tool || vars.toolName,
         elapsedMs: res.elapsedMs,
         text: res.text,
         error: toolReportedFailure,
       });
     },
-    onError: (err: any) => {
-      setPlaygroundResult({
-        tool: selectedTool?.name || '',
-        elapsedMs: 0,
-        text: err?.message || 'Ошибка вызова инструмента',
-        error: true,
-      });
-      toast.error(err?.message || 'Ошибка вызова инструмента');
+    onError: (err: any, vars) => {
+      if (!selectedTool?.name || selectedTool.name === vars.toolName) {
+        setPlaygroundResult({
+          tool: vars.toolName,
+          elapsedMs: 0,
+          text: err?.message || 'Ошибка вызова инструмента',
+          error: true,
+        });
+      }
+      toast.error(`${vars.toolName}: ${err?.message || 'Ошибка вызова инструмента'}`);
     },
   });
 
@@ -680,6 +684,7 @@ export function McpPage() {
                           <Button
                             variant="ghost"
                             size="xs"
+                            loading={revokeTokenMut.isPending && revokeTokenMut.variables === t.id}
                             className="text-rose-600 hover:text-rose-700"
                             onClick={async () => {
                               const ok = await confirm({
@@ -857,7 +862,7 @@ export function McpPage() {
                 size="sm"
                 disabled={!selectedTool.available}
                 loading={playgroundMut.isPending}
-                onClick={() => playgroundMut.mutate()}
+                onClick={() => playgroundMut.mutate({ toolName: selectedTool.name, argsText: playgroundArgsText })}
               >
                 <Play className="h-3.5 w-3.5 fill-current" />
                 Выполнить

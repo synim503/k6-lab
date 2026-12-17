@@ -332,6 +332,8 @@ export function PromqlEditor({
   const sid = normalizeSourceId(sourceId);
   const sourceQs = sid != null ? `sourceId=${sid}` : '';
   const innerRef = useRef<HTMLTextAreaElement | null>(null);
+  const blurTimerRef = useRef<number | null>(null);
+  const testAbortRef = useRef<AbortController | null>(null);
   const [focused, setFocused] = useState(false);
   const [dismissed, setDismissed] = useState(false);
   const [ctx, setCtx] = useState<CursorContext | null>(null);
@@ -339,9 +341,20 @@ export function PromqlEditor({
   const [testing, setTesting] = useState(false);
   const [testResult, setTestResult] = useState<any | null>(null);
 
+  useEffect(() => {
+    return () => {
+      if (blurTimerRef.current !== null) {
+        window.clearTimeout(blurTimerRef.current);
+        blurTimerRef.current = null;
+      }
+      testAbortRef.current?.abort();
+      testAbortRef.current = null;
+    };
+  }, []);
+
   const { data: promMetricsData } = useQuery({
     queryKey: ['prometheus-global-metrics', sid],
-    queryFn: () => apiFetch(`/api/v1/prometheus/metrics${sourceQs ? `?${sourceQs}` : ''}`),
+    queryFn: ({ signal }) => apiFetch(`/api/v1/prometheus/metrics${sourceQs ? `?${sourceQs}` : ''}`, { signal }),
     enabled: focused,
     staleTime: 60_000,
     retry: false,
@@ -350,9 +363,10 @@ export function PromqlEditor({
   const activeMetricForLabels = ctx?.mode === 'label' ? ctx.metricForLabel || '' : '';
   const { data: promLabelsData } = useQuery({
     queryKey: ['prometheus-labels', activeMetricForLabels, sid],
-    queryFn: () =>
+    queryFn: ({ signal }) =>
       apiFetch(
-        `/api/v1/prometheus/labels?${[activeMetricForLabels ? `metric=${encodeURIComponent(activeMetricForLabels)}` : '', sourceQs].filter(Boolean).join('&')}`
+        `/api/v1/prometheus/labels?${[activeMetricForLabels ? `metric=${encodeURIComponent(activeMetricForLabels)}` : '', sourceQs].filter(Boolean).join('&')}`,
+        { signal }
       ),
     enabled: focused && ctx?.mode === 'label',
     staleTime: 60_000,
@@ -537,10 +551,14 @@ export function PromqlEditor({
 
   const handleTestQuery = async () => {
     if (!value.trim()) return;
+    testAbortRef.current?.abort();
+    const ac = new AbortController();
+    testAbortRef.current = ac;
     setTesting(true);
     try {
       const res = await apiFetch('/api/v1/prometheus/test-query', {
         method: 'POST',
+        signal: ac.signal,
         body: {
           promql: value,
           scriptId: scriptId ? Number(scriptId) : null,
@@ -549,11 +567,16 @@ export function PromqlEditor({
           sourceId: sid,
         },
       });
-      setTestResult(res);
+      if (!ac.signal.aborted) {
+        setTestResult(res);
+      }
     } catch (err: any) {
+      if (ac.signal.aborted || err?.name === 'AbortError') return;
       setTestResult({ ok: false, error: err?.message || 'Ошибка выполнения запроса' });
     } finally {
-      setTesting(false);
+      if (testAbortRef.current === ac) {
+        setTesting(false);
+      }
     }
   };
 
@@ -585,6 +608,8 @@ export function PromqlEditor({
           value={sid}
           disabled={disabled}
           onChange={(id) => {
+            testAbortRef.current?.abort();
+            setTesting(false);
             setTestResult(null);
             onSourceChange(id);
           }}
@@ -602,12 +627,22 @@ export function PromqlEditor({
           spellCheck={false}
           placeholder={placeholder}
           onFocus={(e) => {
+            if (blurTimerRef.current !== null) {
+              window.clearTimeout(blurTimerRef.current);
+              blurTimerRef.current = null;
+            }
             setFocused(true);
             setDismissed(false);
             refreshCursor(e.currentTarget);
           }}
           onBlur={() => {
-            setTimeout(() => setFocused(false), 180);
+            if (blurTimerRef.current !== null) {
+              window.clearTimeout(blurTimerRef.current);
+            }
+            blurTimerRef.current = window.setTimeout(() => {
+              blurTimerRef.current = null;
+              setFocused(false);
+            }, 180);
           }}
           onClick={(e) => {
             setDismissed(false);

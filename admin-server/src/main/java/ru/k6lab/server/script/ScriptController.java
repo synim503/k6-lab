@@ -275,7 +275,7 @@ public class ScriptController {
     @ResponseBody
     public Map<String, Object> file(@PathVariable Long id, @PathVariable Long vid, @RequestParam String path) throws IOException {
         ScriptVersion v = service.version(id, vid);
-        byte[] data = ZipUtil.read(new ByteArrayInputStream(service.zipBytes(v)), path);
+        byte[] data = service.readVersionFile(v, path);
         if (data == null) {
             throw new IllegalArgumentException("Файл не найден: " + path);
         }

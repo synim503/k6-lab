@@ -86,6 +86,8 @@ export function RunsListPage() {
     onSuccess: (res) => {
       toast.success(res.message || 'Прогон поставлен в очередь');
       qc.invalidateQueries({ queryKey: ['runs'] });
+      qc.invalidateQueries({ queryKey: ['schedule'] });
+      qc.invalidateQueries({ queryKey: ['dashboard'] });
     },
     onError: (err: any) => toast.error(err.message),
     onSettled: (_data, _err, vars) => {
@@ -109,6 +111,8 @@ export function RunsListPage() {
     onSuccess: () => {
       toast.info('Команда остановки отправлена');
       qc.invalidateQueries({ queryKey: ['runs'] });
+      qc.invalidateQueries({ queryKey: ['dashboard'] });
+      qc.invalidateQueries({ queryKey: ['generators'] });
     },
     onError: (err: any) => toast.error(err.message),
     onSettled: (_data, _err, runId) => {

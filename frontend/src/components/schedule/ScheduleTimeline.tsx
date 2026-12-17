@@ -78,6 +78,7 @@ interface ScheduleTimelineProps {
 const STEP_MS = 5 * 60_000;
 const LEAD_MS = 60_000;
 const RANGE_BUCKET_MS = 6 * 3_600_000;
+const MAX_HISTORY_CACHE_BARS = 1500;
 const SCALES = [
   { h: 1, label: '1 ч' },
   { h: 3, label: '3 ч' },
@@ -115,12 +116,61 @@ function barBusyEnd(b: TimelineBar): number {
   return b.busyTo != null && b.busyTo > b.to ? b.busyTo : b.to;
 }
 
-function overlapBusy(b: TimelineBar, s: number, e: number): boolean {
-  return b.from < e && barBusyEnd(b) > s;
-}
-
 function barUniqueKey(b: TimelineBar): string {
   return `${b.kind}-${b.runId ?? ''}-${b.scheduleId ?? ''}-${b.generatorId ?? 'pool'}`;
+}
+
+/**
+ * Sweep-line расчёт пикового числа одновременно активных интервалов на полуоткрытом окне [winStart, winEnd)
+ * и список интервалов насыщения [satStart, satEnd), где занятость >= capacity.
+ */
+function analyzeIntervalsOnWindow(
+  intervals: { from: number; to: number }[],
+  winStart: number,
+  winEnd: number,
+  capacity: number
+): { peak: number; saturated: { from: number; to: number }[] } {
+  if (intervals.length === 0 || winEnd <= winStart) {
+    return { peak: 0, saturated: [] };
+  }
+  const events: { t: number; delta: number }[] = [];
+  for (const iv of intervals) {
+    const s = Math.max(winStart, iv.from);
+    const e = Math.min(winEnd, iv.to);
+    if (s < e) {
+      events.push({ t: s, delta: 1 }, { t: e, delta: -1 });
+    }
+  }
+  if (events.length === 0) {
+    return { peak: 0, saturated: [] };
+  }
+  // При равном t сначала освобождаем (-1), затем занимаем (+1), т.к. интервалы полуоткрытые [s, e)
+  events.sort((a, b) => a.t - b.t || a.delta - b.delta);
+
+  let cur = 0;
+  let peak = 0;
+  let satStart: number | null = null;
+  const saturated: { from: number; to: number }[] = [];
+
+  for (let i = 0; i < events.length; ) {
+    const t = events[i].t;
+    const prev = cur;
+    while (i < events.length && events[i].t === t) {
+      cur += events[i].delta;
+      i++;
+    }
+    if (cur > peak) peak = cur;
+    if (prev < capacity && cur >= capacity) {
+      satStart = t;
+    } else if (prev >= capacity && cur < capacity && satStart !== null) {
+      if (t > satStart) saturated.push({ from: satStart, to: t });
+      satStart = null;
+    }
+  }
+  if (satStart !== null && winEnd > satStart) {
+    saturated.push({ from: satStart, to: winEnd });
+  }
+  return { peak, saturated };
 }
 
 /**
@@ -217,8 +267,13 @@ export const ScheduleTimeline = React.memo(function ScheduleTimeline({
 
   // Замораживаем базовые данные на время перетаскивания, чтобы 5-секундный фоновый пуллинг не вызывал рывков
   const frozenBaseRef = useRef<TimelineData | null | undefined>(null);
-  // Накопительный кэш исторических полос в рамках сессии компонента (исключает исчезновение полос при смене бакета)
-  const historyBarsCacheRef = useRef<Map<string, TimelineBar>>(new Map());
+  // Ограниченный кэш исторических полос в чистом состоянии (очищается при смене endpointUrl)
+  const [historyBarsMap, setHistoryBarsMap] = useState<Map<string, TimelineBar>>(() => new Map());
+
+  useEffect(() => {
+    frozenBaseRef.current = null;
+    setHistoryBarsMap((prev) => (prev.size === 0 ? prev : new Map()));
+  }, [endpointUrl]);
 
   const { data: fetchedData, isError } = useQuery<TimelineData>({
     queryKey: ['schedule-timeline', endpointUrl],
@@ -283,19 +338,35 @@ export const ScheduleTimeline = React.memo(function ScheduleTimeline({
 
   useEffect(() => {
     if (!rangeData?.bars?.length) return;
-    for (const b of rangeData.bars) {
-      if (b.historical) {
-        historyBarsCacheRef.current.set(barUniqueKey(b), b);
+    setHistoryBarsMap((prev) => {
+      let changed = false;
+      const next = new Map(prev);
+      for (const b of rangeData.bars) {
+        if (b.historical) {
+          const key = barUniqueKey(b);
+          if (next.get(key) !== b) {
+            next.delete(key);
+            next.set(key, b);
+            changed = true;
+          }
+        }
       }
-    }
+      if (!changed) return prev;
+      while (next.size > MAX_HISTORY_CACHE_BARS) {
+        const oldestKey = next.keys().next().value;
+        if (oldestKey === undefined) break;
+        next.delete(oldestKey);
+      }
+      return next;
+    });
   }, [rangeData]);
 
   const data = useMemo<TimelineData | null | undefined>(() => {
     if (!baseData) return rangeData;
-    if (historyBarsCacheRef.current.size === 0 && !rangeData?.bars?.length) {
+    if (historyBarsMap.size === 0 && !rangeData?.bars?.length) {
       return baseData;
     }
-    const map = new Map<string, TimelineBar>(historyBarsCacheRef.current);
+    const map = new Map<string, TimelineBar>(historyBarsMap);
     if (rangeData?.bars) {
       for (const b of rangeData.bars) {
         if (b.historical) {
@@ -307,7 +378,7 @@ export const ScheduleTimeline = React.memo(function ScheduleTimeline({
       map.set(barUniqueKey(b), b);
     }
     return { ...baseData, bars: Array.from(map.values()) };
-  }, [baseData, rangeData]);
+  }, [baseData, rangeData, historyBarsMap]);
 
   const ticks = useMemo(() => {
     const stepMs =
@@ -363,36 +434,91 @@ export const ScheduleTimeline = React.memo(function ScheduleTimeline({
       }
       const runDurSec = Math.max(15, data.durationSec || 0);
       const runEndMs = startMs + runDurSec * 1000;
-      const busyEndMs = startMs + ((data.durationSec || 0) + (data.tailSec || 0)) * 1000;
+      const rawBusySec = (data.durationSec || 0) + (data.tailSec || 0);
+      const busyEndMs = startMs + Math.max(runDurSec, rawBusySec) * 1000;
       const needN = pickedGeneratorIds.length > 0 ? pickedGeneratorIds.length : Math.max(1, neededCount || 1);
-      let free = 0;
+
+      let sustainedFree = 0;
       const freeIds = new Set<number>();
       let online = 0;
+
+      // События изменения доступности кластера в окне [startMs, busyEndMs)
+      const deltaMap = new Map<number, { freeDelta: number; poolDelta: number }>();
+      const addClusterDelta = (t: number, freeDelta: number, poolDelta: number) => {
+        const entry = deltaMap.get(t);
+        if (entry) {
+          entry.freeDelta += freeDelta;
+          entry.poolDelta += poolDelta;
+        } else {
+          deltaMap.set(t, { freeDelta, poolDelta });
+        }
+      };
+      addClusterDelta(startMs, 0, 0);
 
       for (const g of data.generators) {
         if (!g.online) continue;
         online++;
-        let n = 0;
+        const slots = Math.max(1, g.slots || 1);
         const gBars = barsByGenerator.get(g.id) || [];
+        const activeIvs: { from: number; to: number }[] = [];
         for (const b of gBars) {
-          if (!b.historical && overlapBusy(b, startMs, busyEndMs)) n++;
+          if (!b.historical) {
+            const bEnd = barBusyEnd(b);
+            if (b.from < busyEndMs && bEnd > startMs) {
+              activeIvs.push({ from: b.from, to: bEnd });
+            }
+          }
         }
-        if (n < g.slots) {
-          free++;
+        const { peak, saturated } = analyzeIntervalsOnWindow(activeIvs, startMs, busyEndMs, slots);
+        if (peak < slots) {
+          sustainedFree++;
           freeIds.add(g.id);
         }
-      }
-
-      let pool = 0;
-      const seen = new Set<number>();
-      for (const b of data.bars) {
-        if (b.generatorId == null && b.scheduleId != null && overlapBusy(b, startMs, busyEndMs) && !seen.has(b.scheduleId)) {
-          seen.add(b.scheduleId);
-          pool += b.count || 1;
+        for (const sat of saturated) {
+          addClusterDelta(sat.from, -1, 0);
+          if (sat.to < busyEndMs) {
+            addClusterDelta(sat.to, +1, 0);
+          }
         }
       }
 
-      const avail = Math.max(0, free - pool);
+      const seenPoolSchedules = new Set<number>();
+      for (const b of data.bars) {
+        if (b.historical || b.generatorId != null || b.scheduleId == null) continue;
+        if (seenPoolSchedules.has(b.scheduleId)) continue;
+        const bEnd = barBusyEnd(b);
+        const s = Math.max(startMs, b.from);
+        const e = Math.min(busyEndMs, bEnd);
+        if (s < e) {
+          seenPoolSchedules.add(b.scheduleId);
+          const demand = Math.max(1, b.count || 1);
+          addClusterDelta(s, 0, +demand);
+          if (e < busyEndMs) {
+            addClusterDelta(e, 0, -demand);
+          }
+        }
+      }
+
+      const pts = Array.from(deltaMap.keys()).sort((a, b) => a - b);
+      let curFree = online;
+      let curPool = 0;
+      let peakPool = 0;
+      let minInstantSurplus = online;
+
+      for (let i = 0; i < pts.length; i++) {
+        const t = pts[i];
+        const d = deltaMap.get(t)!;
+        curFree += d.freeDelta;
+        curPool += d.poolDelta;
+        const nextT = i + 1 < pts.length ? pts[i + 1] : busyEndMs;
+        if (nextT > t) {
+          if (curPool > peakPool) peakPool = curPool;
+          const surplus = curFree - curPool;
+          if (surplus < minInstantSurplus) minInstantSurplus = surplus;
+        }
+      }
+
+      const avail = Math.max(0, Math.min(sustainedFree, minInstantSurplus));
       const bad: number[] = [];
       let ok: boolean;
       if (pickedGeneratorIds.length > 0) {
@@ -403,7 +529,7 @@ export const ScheduleTimeline = React.memo(function ScheduleTimeline({
       } else {
         ok = avail >= needN;
       }
-      return { ok, avail, need: needN, online, bad, pool, end: busyEndMs, runEnd: runEndMs };
+      return { ok, avail, need: needN, online, bad, pool: peakPool, end: busyEndMs, runEnd: runEndMs };
     },
     [data, barsByGenerator, neededCount, pickedGeneratorIds]
   );

@@ -122,9 +122,9 @@ stop_app() {
     $SUDO systemctl stop "$SERVICE" || true
   fi
   if [ -x "$NEW/ctl.sh" ]; then
-    $SUDO env K6LAB_NO_SUDO=1 K6LAB_TARGET_DIR="$DIR" K6LAB_ORIG_USER="$MY_USER" K6LAB_ORIG_UID="$MY_UID" K6LAB_ORIG_HOME="${HOME:-}" "$NEW/ctl.sh" stop-all || true
+    $SUDO env K6LAB_NO_SUDO=1 K6LAB_SERVICE_NAME="$SERVICE" K6LAB_TARGET_DIR="$DIR" K6LAB_ORIG_USER="$MY_USER" K6LAB_ORIG_UID="$MY_UID" K6LAB_ORIG_HOME="${HOME:-}" "$NEW/ctl.sh" stop-all || true
   elif [ -x "$DIR/ctl.sh" ]; then
-    $SUDO env K6LAB_NO_SUDO=1 K6LAB_ORIG_USER="$MY_USER" K6LAB_ORIG_UID="$MY_UID" K6LAB_ORIG_HOME="${HOME:-}" "$DIR/ctl.sh" stop-all || true
+    $SUDO env K6LAB_NO_SUDO=1 K6LAB_SERVICE_NAME="$SERVICE" K6LAB_ORIG_USER="$MY_USER" K6LAB_ORIG_UID="$MY_UID" K6LAB_ORIG_HOME="${HOME:-}" "$DIR/ctl.sh" stop-all || true
   elif has_user_unit; then
     XDG_RUNTIME_DIR="${XDG_RUNTIME_DIR:-/run/user/$MY_UID}" \
     DBUS_SESSION_BUS_ADDRESS="${DBUS_SESSION_BUS_ADDRESS:-unix:path=/run/user/$MY_UID/bus}" \
@@ -142,13 +142,13 @@ start_app() {
   if has_system_unit; then
     $SUDO systemctl start "$SERVICE"
   elif [ -n "$SUDO" ] || [ "$MY_UID" -eq 0 ]; then
-    if [ "$SERVICE" = "k6-lab" ] && [ -d /run/systemd/system ] && command -v systemctl >/dev/null 2>&1 && [ -x "$DIR/install-service.sh" ]; then
-      $SUDO env K6LAB_NO_SUDO=1 K6LAB_ORIG_USER="$MY_USER" K6LAB_ORIG_UID="$MY_UID" K6LAB_ORIG_HOME="${HOME:-}" "$DIR/install-service.sh" "$OWNER"
+    if [ -d /run/systemd/system ] && command -v systemctl >/dev/null 2>&1 && [ -x "$DIR/install-service.sh" ]; then
+      $SUDO env K6LAB_NO_SUDO=1 K6LAB_SERVICE_NAME="$SERVICE" K6LAB_ORIG_USER="$MY_USER" K6LAB_ORIG_UID="$MY_UID" K6LAB_ORIG_HOME="${HOME:-}" "$DIR/install-service.sh" "$OWNER"
     elif [ -x "$DIR/ctl.sh" ]; then
       if [ -n "$SUDO" ] && [ -n "$OWNER" ] && [ "$OWNER" != "root" ]; then
-        $SUDO -u "$OWNER" env K6LAB_NO_SUDO=1 "$DIR/ctl.sh" start
+        $SUDO -u "$OWNER" env K6LAB_NO_SUDO=1 K6LAB_SERVICE_NAME="$SERVICE" "$DIR/ctl.sh" start
       else
-        $SUDO env K6LAB_NO_SUDO=1 "$DIR/ctl.sh" start
+        $SUDO env K6LAB_NO_SUDO=1 K6LAB_SERVICE_NAME="$SERVICE" "$DIR/ctl.sh" start
       fi
     elif [ -n "$OWNER" ] && [ "$OWNER" != "root" ]; then
       $SUDO -u "$OWNER" sh -c "cd $(printf "'%s'" "$DIR") && setsid nohup ./start.sh > k6-lab.log 2>&1 < /dev/null &"
@@ -160,36 +160,98 @@ start_app() {
     DBUS_SESSION_BUS_ADDRESS="${DBUS_SESSION_BUS_ADDRESS:-unix:path=/run/user/$MY_UID/bus}" \
     systemctl --user start "$SERVICE"
   elif [ -x "$DIR/install-service.sh" ]; then
-    K6LAB_NO_SUDO=1 "$DIR/install-service.sh" --user
+    K6LAB_NO_SUDO=1 K6LAB_SERVICE_NAME="$SERVICE" "$DIR/install-service.sh" --user
   elif [ -x "$DIR/ctl.sh" ]; then
-    K6LAB_NO_SUDO=1 "$DIR/ctl.sh" start
+    K6LAB_NO_SUDO=1 K6LAB_SERVICE_NAME="$SERVICE" "$DIR/ctl.sh" start
   else
     (cd "$DIR" && setsid nohup ./start.sh > "$DIR/k6-lab.log" 2>&1 < /dev/null &)
   fi
 }
 
+read_prop_val() {
+  local pfile="$1"
+  local pkey="$2"
+  [ -f "$pfile" ] || return 0
+  awk -v k="$pkey" '
+    {
+      sub(/\r$/, "")
+      line = $0
+      sub(/^[[:space:]]+/, "", line)
+      if (line ~ /^[#!]/) next
+      pos = index(line, "=")
+      cpos = index(line, ":")
+      if (pos == 0 || (cpos > 0 && cpos < pos)) pos = cpos
+      if (pos > 0) {
+        key = substr(line, 1, pos - 1)
+        sub(/[[:space:]]+$/, "", key)
+        if (key == k) {
+          val = substr(line, pos + 1)
+          sub(/^[[:space:]]+/, "", val)
+          sub(/[[:space:]]+$/, "", val)
+          gsub(/^["'\'']|["'\'']$/, "", val)
+          last = val
+        }
+      }
+    }
+    END { if (last != "") printf "%s", last }
+  ' "$pfile" 2>/dev/null || true
+}
+
 healthy() {
   if ! command -v curl >/dev/null 2>&1; then
     echo "⚠ curl не найден на хосте — проверяю статус процесса" >&2
-    [ -x "$DIR/ctl.sh" ] && $SUDO env K6LAB_NO_SUDO=1 "$DIR/ctl.sh" status >/dev/null 2>&1 && return 0
+    [ -x "$DIR/ctl.sh" ] && $SUDO env K6LAB_NO_SUDO=1 K6LAB_SERVICE_NAME="$SERVICE" "$DIR/ctl.sh" status >/dev/null 2>&1 && return 0
     return 1
   fi
   local eff_port="$PORT"
+  local eff_https_port="8443"
+  local eff_https_enabled="true"
   if [ -f "$DIR/config/env.conf" ]; then
-    local cfg_port
-    cfg_port="$(sed -n "s/^K6LAB_HTTP_PORT=['\"]*\([0-9][0-9]*\)['\"]*$/\1/p" "$DIR/config/env.conf" | tail -n1)"
+    local cfg_port cfg_hport cfg_hen
+    cfg_port="$(sed -n "s/^K6LAB_HTTP_PORT=['\"]*\([^'\"]*\)['\"]*$/\1/p" "$DIR/config/env.conf" | tail -n1)"
+    cfg_hport="$(sed -n "s/^K6LAB_HTTPS_PORT=['\"]*\([^'\"]*\)['\"]*$/\1/p" "$DIR/config/env.conf" | tail -n1)"
+    cfg_hen="$(sed -n "s/^K6LAB_HTTPS_ENABLED=['\"]*\([^'\"]*\)['\"]*$/\1/p" "$DIR/config/env.conf" | tail -n1)"
     [ -n "$cfg_port" ] && eff_port="$cfg_port"
+    [ -n "$cfg_hport" ] && eff_https_port="$cfg_hport"
+    [ -n "$cfg_hen" ] && eff_https_enabled="$cfg_hen"
+  fi
+  if [ -f "$DIR/config/k6lab.properties" ]; then
+    local prop_port prop_hport prop_hen
+    prop_port="$(read_prop_val "$DIR/config/k6lab.properties" "server.port")"
+    prop_hport="$(read_prop_val "$DIR/config/k6lab.properties" "k6lab.https.port")"
+    prop_hen="$(read_prop_val "$DIR/config/k6lab.properties" "k6lab.https.enabled")"
+    [ -n "$prop_port" ] && eff_port="$prop_port"
+    [ -n "$prop_hport" ] && eff_https_port="$prop_hport"
+    [ -n "$prop_hen" ] && eff_https_enabled="$prop_hen"
   fi
   for _ in $(seq 1 "$WAIT"); do
     if [ -f "$DIR/config/k6lab.properties" ] || [ -n "${K6LAB_DB_URL:-}" ]; then
-      if curl -fsS "http://127.0.0.1:$eff_port/actuator/health" 2>/dev/null | grep -q '"UP"'; then
-        return 0
+      if [ -n "$eff_port" ] && [ "$eff_port" != "0" ] && [ "$eff_port" != "-1" ]; then
+        if curl -fsS "http://127.0.0.1:$eff_port/actuator/health" 2>/dev/null | grep -q '"UP"'; then
+          return 0
+        fi
+        if curl -kfsS "https://127.0.0.1:$eff_port/actuator/health" 2>/dev/null | grep -q '"UP"'; then
+          return 0
+        fi
+      fi
+      if [ "$eff_https_enabled" != "false" ] && [ "$eff_https_enabled" != "0" ] && [ -n "$eff_https_port" ]; then
+        if curl -kfsS "https://127.0.0.1:$eff_https_port/actuator/health" 2>/dev/null | grep -q '"UP"'; then
+          return 0
+        fi
       fi
     else
       local code
-      code="$(curl -s -o /dev/null -w '%{http_code}' "http://127.0.0.1:$eff_port/" 2>/dev/null || echo 000)"
-      if [ "$code" = "200" ] || [ "$code" = "302" ] || [ "$code" = "303" ]; then
-        return 0
+      if [ -n "$eff_port" ] && [ "$eff_port" != "0" ] && [ "$eff_port" != "-1" ]; then
+        code="$(curl -s -o /dev/null -w '%{http_code}' "http://127.0.0.1:$eff_port/" 2>/dev/null || echo 000)"
+        if [ "$code" = "200" ] || [ "$code" = "302" ] || [ "$code" = "303" ]; then
+          return 0
+        fi
+      fi
+      if [ "$eff_https_enabled" != "false" ] && [ "$eff_https_enabled" != "0" ] && [ -n "$eff_https_port" ]; then
+        code="$(curl -ks -o /dev/null -w '%{http_code}' "https://127.0.0.1:$eff_https_port/" 2>/dev/null || echo 000)"
+        if [ "$code" = "200" ] || [ "$code" = "302" ] || [ "$code" = "303" ]; then
+          return 0
+        fi
       fi
     fi
     sleep 1

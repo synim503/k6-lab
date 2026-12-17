@@ -24,6 +24,8 @@ public final class K6ConfigOverrides {
     /** Поля сценария, от которых зависят расчёт плана, график и отчёт: их правка расходится с планом нагрузки. */
     private static final Set<String> PLAN_FIELDS = Set.of("executor", "exec", "stages", "rate", "startRate", "timeUnit", "duration",
             "iterations", "vus", "startVUs", "startTime", "tags", "env");
+    private static final java.util.regex.Pattern THRESHOLD_SCENARIO = java.util.regex.Pattern.compile(
+            "\\{[^}]*\\bscenario\\s*:\\s*([A-Za-z0-9_-]+)[^}]*}");
 
     private K6ConfigOverrides() {
     }
@@ -31,11 +33,14 @@ public final class K6ConfigOverrides {
     public record Applied(JsonNode config, List<String> notes) {
     }
 
-    /** Сливает правки с расчётным конфигом; правки сценариев, которых в расчёте уже нет, пропускаются с пояснением. */
+    /** Сливает правки с расчётным конфигом; правки сценариев и порогов, которых в расчёте уже нет, пропускаются с пояснением. */
     public static Applied apply(JsonNode base, Map<String, Object> overrides) {
         List<String> notes = new ArrayList<>();
+        if (base == null) {
+            return new Applied(null, notes);
+        }
         if (overrides == null || overrides.isEmpty()) {
-            return new Applied(base == null ? null : base.deepCopy(), notes);
+            return new Applied(base.deepCopy(), notes);
         }
         ObjectNode patch = MAPPER.valueToTree(overrides);
         // сценарий, которого больше нет (операцию переименовали или убрали из нагрузки), создавать из правки нельзя
@@ -57,7 +62,35 @@ public final class K6ConfigOverrides {
                 ((ObjectNode) patchScenarios).remove(n);
             }
         }
+        // Вычищаем осиротевшие пороги вида `{scenario:deleted_op}` для удалённых/переименованных операций
+        JsonNode patchThresholds = patch.get("thresholds");
+        if (patchThresholds != null && patchThresholds.isObject()) {
+            Iterator<String> thKeys = patchThresholds.fieldNames();
+            List<String> orphanThresholds = new ArrayList<>();
+            while (thKeys.hasNext()) {
+                String key = thKeys.next();
+                var m = THRESHOLD_SCENARIO.matcher(key);
+                if (m.find() && !baseScenarios.has(m.group(1))) {
+                    orphanThresholds.add(key);
+                }
+            }
+            for (String key : orphanThresholds) {
+                if (!patchThresholds.get(key).isNull()) {
+                    notes.add("Ручной порог k6 «" + key + "» не применён: соответствующего сценария в нагрузке больше нет");
+                }
+                ((ObjectNode) patchThresholds).remove(key);
+            }
+        }
         JsonNode merged = merge(base, patch);
+        if (merged != null && merged.path("scenarios").isObject()) {
+            merged.path("scenarios").fields().forEachRemaining(e -> {
+                if (e.getValue() instanceof ObjectNode scObj
+                        && "externally-controlled".equals(scObj.path("executor").asText(""))
+                        && scObj.has("gracefulStop")) {
+                    scObj.remove("gracefulStop");
+                }
+            });
+        }
         List<String> risky = riskyPaths(patch);
         if (!risky.isEmpty()) {
             notes.add("Правки конфига k6 затрагивают поля плана нагрузки (" + String.join(", ", risky)
@@ -87,6 +120,9 @@ public final class K6ConfigOverrides {
     /** Патч, превращающий base в edited. Пустой, если конфиги равны. */
     public static ObjectNode diff(JsonNode base, JsonNode edited) {
         ObjectNode patch = MAPPER.createObjectNode();
+        if (base == null || edited == null) {
+            return patch;
+        }
         Iterator<Map.Entry<String, JsonNode>> it = edited.fields();
         while (it.hasNext()) {
             var e = it.next();

@@ -41,16 +41,20 @@ class PromQueriesTest {
     @Test
     void errorPercentFromCountersForHelperAndFromRatesOtherwise() {
         String helper = PromQueries.errorPct(n, FailureSource.HELPER, 1, 60);
-        assertThat(helper).contains("k6_op_errors_total").contains("k6_op_count_total").contains("/ (sum by (scenario)").contains(" or ");
-        // ошибки HTTP - по счётчикам запросов за окно (неуспешные / все); без неуспешных - 0, а не «нет данных»
+        assertThat(helper).contains("k6_op_errors_total").contains("k6_op_count_total").contains("/ (sum by (scenario)").contains(" or ")
+                .contains("> 0) * 0");
+        // ошибки HTTP - по счётчикам запросов за окно (неуспешные / все); при нуле запросов в окне возвращает пустой вектор, а не 0%
         assertThat(PromQueries.errorPct(n, FailureSource.HTTP, 1, 60))
                 .contains("histogram_count(increase(k6_http_req_duration_seconds{test_run_id=\"1\",expected_response=\"false\"}[60s])")
+                .contains("> 0) * 0")
                 .contains(" or ").doesNotContain("avg_over_time");
         assertThat(PromQueries.errorPct(n.withClassic(true), FailureSource.HTTP, 1, 60))
                 .contains("increase(k6_http_req_duration_seconds_count{test_run_id=\"1\",expected_response=\"false\"}[60s])");
         // без HTTP-запросов время берётся из итерации
         assertThat(PromQueries.percentileMs(n, false, 95, 1, 60)).contains(") or (").contains("k6_iteration_duration_seconds");
         assertThat(PromQueries.errorPct(n, FailureSource.CHECKS, 1, 60)).contains("1 - avg by (scenario)").contains("k6_checks_rate");
+        assertThat(PromQueries.minGeneratorLastSampleTime(n, 42))
+                .isEqualTo("min(max by (generator) (timestamp(k6_iterations_total{test_run_id=\"42\"})))");
     }
 
     @Test

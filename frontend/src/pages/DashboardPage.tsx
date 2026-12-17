@@ -1,4 +1,5 @@
 import React, { useEffect, useRef, useState } from 'react';
+import { createPortal } from 'react-dom';
 import { Link, useNavigate } from 'react-router-dom';
 import { useMutation, useQuery, useQueryClient } from '@tanstack/react-query';
 import { toast } from 'sonner';
@@ -77,15 +78,42 @@ function RequeueSplitButton({
   pending: boolean;
 }) {
   const [open, setOpen] = useState(false);
+  const [menuPos, setMenuPos] = useState<{ top: number; left: number } | null>(null);
   const ref = useRef<HTMLDivElement>(null);
+  const menuRef = useRef<HTMLDivElement>(null);
 
   useEffect(() => {
     if (!open) return;
-    const onDoc = (e: MouseEvent) => {
-      if (ref.current && !ref.current.contains(e.target as Node)) setOpen(false);
+    const updatePosition = () => {
+      if (!ref.current) return;
+      const rect = ref.current.getBoundingClientRect();
+      const menuWidth = 256;
+      const menuHeight = 76;
+      const spaceBelow = window.innerHeight - rect.bottom;
+      const top = spaceBelow >= menuHeight + 8 ? rect.bottom + 4 : Math.max(8, rect.top - menuHeight - 4);
+      const left = Math.max(8, Math.min(window.innerWidth - menuWidth - 8, rect.right - menuWidth));
+      setMenuPos({ top, left });
     };
+    updatePosition();
+    const onDoc = (e: MouseEvent) => {
+      const target = e.target as Node;
+      if (ref.current?.contains(target) || menuRef.current?.contains(target)) return;
+      setOpen(false);
+    };
+    const onKey = (e: KeyboardEvent) => {
+      if (e.key === 'Escape') setOpen(false);
+    };
+    const onScrollOrResize = () => updatePosition();
     document.addEventListener('mousedown', onDoc);
-    return () => document.removeEventListener('mousedown', onDoc);
+    window.addEventListener('keydown', onKey);
+    window.addEventListener('scroll', onScrollOrResize, true);
+    window.addEventListener('resize', onScrollOrResize);
+    return () => {
+      document.removeEventListener('mousedown', onDoc);
+      window.removeEventListener('keydown', onKey);
+      window.removeEventListener('scroll', onScrollOrResize, true);
+      window.removeEventListener('resize', onScrollOrResize);
+    };
   }, [open]);
 
   return (
@@ -95,7 +123,7 @@ function RequeueSplitButton({
         disabled={pending}
         onClick={() => onRequeue(runId, 'back')}
         title="Снова добавить в конец очереди"
-        className="inline-flex items-center justify-center h-7 px-2 rounded-l-md border border-indigo-300 bg-white text-indigo-600 hover:bg-indigo-50 text-xs cursor-pointer disabled:opacity-50"
+        className="inline-flex items-center justify-center h-7 px-2 rounded-l-md border border-indigo-300 bg-white dark:bg-[#1e273b] text-indigo-600 dark:text-indigo-300 hover:bg-indigo-50 dark:hover:bg-[#293550] text-xs cursor-pointer disabled:opacity-50"
       >
         <RotateCw className={`h-3.5 w-3.5 ${pending ? 'animate-spin' : ''}`} />
       </button>
@@ -104,36 +132,45 @@ function RequeueSplitButton({
         disabled={pending}
         onClick={() => setOpen((v) => !v)}
         aria-label="Позиция в очереди"
-        className="inline-flex items-center justify-center h-7 px-1.5 rounded-r-md border border-l-0 border-indigo-300 bg-white text-indigo-600 hover:bg-indigo-50 text-xs cursor-pointer disabled:opacity-50"
+        className="inline-flex items-center justify-center h-7 px-1.5 rounded-r-md border border-l-0 border-indigo-300 bg-white dark:bg-[#1e273b] text-indigo-600 dark:text-indigo-300 hover:bg-indigo-50 dark:hover:bg-[#293550] text-xs cursor-pointer disabled:opacity-50"
       >
         <ChevronDown className="h-3 w-3" />
       </button>
-      {open && (
-        <div className="absolute right-0 top-full mt-1 z-30 w-64 rounded-lg border border-slate-200 bg-white py-1 shadow-lg text-left">
-          <button
-            type="button"
-            onClick={() => {
-              setOpen(false);
-              onRequeue(runId, 'front');
-            }}
-            className="w-full flex items-center gap-2 px-3 py-1.5 text-xs text-slate-700 hover:bg-slate-50 cursor-pointer"
+      {open &&
+        menuPos &&
+        typeof document !== 'undefined' &&
+        createPortal(
+          <div
+            ref={menuRef}
+            style={{ top: menuPos.top, left: menuPos.left }}
+            onClick={(e) => e.stopPropagation()}
+            className="fixed z-50 w-64 rounded-lg border border-slate-200 dark:border-[#32405f] bg-white dark:bg-[#161d2c] py-1 shadow-xl text-left"
           >
-            <ChevronsUp className="h-3.5 w-3.5 text-indigo-600 shrink-0" />
-            В начало очереди (после текущего)
-          </button>
-          <button
-            type="button"
-            onClick={() => {
-              setOpen(false);
-              onRequeue(runId, 'back');
-            }}
-            className="w-full flex items-center gap-2 px-3 py-1.5 text-xs text-slate-700 hover:bg-slate-50 cursor-pointer"
-          >
-            <ChevronsDown className="h-3.5 w-3.5 text-indigo-600 shrink-0" />
-            В конец очереди
-          </button>
-        </div>
-      )}
+            <button
+              type="button"
+              onClick={() => {
+                setOpen(false);
+                onRequeue(runId, 'front');
+              }}
+              className="w-full flex items-center gap-2 px-3 py-1.5 text-xs text-slate-700 dark:text-slate-200 hover:bg-slate-50 dark:hover:bg-[#222d44] cursor-pointer"
+            >
+              <ChevronsUp className="h-3.5 w-3.5 text-indigo-600 dark:text-indigo-400 shrink-0" />
+              В начало очереди (после текущего)
+            </button>
+            <button
+              type="button"
+              onClick={() => {
+                setOpen(false);
+                onRequeue(runId, 'back');
+              }}
+              className="w-full flex items-center gap-2 px-3 py-1.5 text-xs text-slate-700 dark:text-slate-200 hover:bg-slate-50 dark:hover:bg-[#222d44] cursor-pointer"
+            >
+              <ChevronsDown className="h-3.5 w-3.5 text-indigo-600 dark:text-indigo-400 shrink-0" />
+              В конец очереди
+            </button>
+          </div>,
+          document.body
+        )}
     </div>
   );
 }

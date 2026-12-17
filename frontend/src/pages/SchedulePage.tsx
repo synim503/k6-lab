@@ -133,7 +133,11 @@ export function SchedulePage() {
     qc.invalidateQueries({ queryKey: ['schedule'] });
     qc.invalidateQueries({ queryKey: ['schedule-timeline'] });
     qc.invalidateQueries({ queryKey: ['schedule-timeline-range'] });
+    qc.invalidateQueries({ queryKey: ['schedule-catalog-for-batch'] });
+    qc.invalidateQueries({ queryKey: ['dashboard'] });
   };
+
+  const isActionPending = (url: string) => actionMut.isPending && actionMut.variables?.url === url;
 
   const actionMut = useMutation({
     mutationFn: ({ url, body }: { url: string; body?: any }) => apiFetch(url, { method: 'POST', body }),
@@ -141,6 +145,10 @@ export function SchedulePage() {
       refresh();
       if (res?.message) toast.success(res.message);
       if (res?.startedRunId) {
+        qc.invalidateQueries({ queryKey: ['runs'] });
+        qc.invalidateQueries({ queryKey: ['scripts'] });
+        qc.invalidateQueries({ queryKey: ['script'] });
+        qc.invalidateQueries({ queryKey: ['generators'] });
         toast.success(`Запущен прогон #${res.startedRunId}`, {
           action: { label: 'Открыть', onClick: () => navigate(`/runs/${res.startedRunId}`) },
         });
@@ -509,6 +517,7 @@ export function SchedulePage() {
               <Button
                 variant="outline"
                 size="xs"
+                loading={isActionPending(`/api/v1/schedule/${it.id}/start-now`)}
                 title="Запустить тест прямо сейчас без ожидания"
                 onClick={() => actionMut.mutate({ url: `/api/v1/schedule/${it.id}/start-now` })}
                 className="border-emerald-300 text-emerald-700 hover:bg-emerald-50"
@@ -1139,6 +1148,7 @@ export function SchedulePage() {
                       <Button
                         variant="outline"
                         size="xs"
+                        loading={isActionPending(`/api/v1/schedule/guards/${g.id}/check`)}
                         onClick={() => actionMut.mutate({ url: `/api/v1/schedule/guards/${g.id}/check` })}
                       >
                         Проверить
@@ -1146,6 +1156,7 @@ export function SchedulePage() {
                       <Button
                         variant="outline"
                         size="xs"
+                        loading={isActionPending(`/api/v1/schedule/guards/${g.id}/run-ssh`)}
                         onClick={() => actionMut.mutate({ url: `/api/v1/schedule/guards/${g.id}/run-ssh` })}
                       >
                         <Terminal className="h-3.5 w-3.5" />
@@ -1165,6 +1176,7 @@ export function SchedulePage() {
                       <Button
                         variant="ghost"
                         size="icon"
+                        loading={isActionPending(`/api/v1/schedule/guards/${g.id}/delete`)}
                         onClick={async () => {
                           const ok = await confirm({
                             title: 'Удалить автопроверку?',
@@ -1378,6 +1390,10 @@ export function SchedulePage() {
               toast.success(res.message);
               setImpProfOpen(false);
               setImpProfJson('');
+              qc.invalidateQueries({ queryKey: ['script-load'] });
+              qc.invalidateQueries({ queryKey: ['script'] });
+              qc.invalidateQueries({ queryKey: ['scripts'] });
+              qc.invalidateQueries({ queryKey: ['script-run-init'] });
               refresh();
             } catch (err: any) {
               toast.error(err.message);
@@ -1486,7 +1502,7 @@ export function SchedulePage() {
                       const thrVal = Number.isFinite(Number(guardModal.threshold))
                         ? Number(guardModal.threshold)
                         : 0;
-                      const r = await apiFetch('/schedule/guards/test-promql', {
+                      const r = await apiFetch('/api/v1/schedule/guards/test-promql', {
                         method: 'POST',
                         body: {
                           promql: guardModal.promql,
@@ -1628,7 +1644,7 @@ export function SchedulePage() {
                   onClick={async () => {
                     setTestingGuard(true);
                     try {
-                      const r = await apiFetch('/schedule/guards/test-ssh', {
+                      const r = await apiFetch('/api/v1/schedule/guards/test-ssh', {
                         method: 'POST',
                         body: {
                           sshHost: guardModal.sshHost,

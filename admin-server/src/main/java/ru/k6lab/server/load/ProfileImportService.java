@@ -56,13 +56,19 @@ public class ProfileImportService {
             throw new IllegalArgumentException("Ожидается непустой массив профилей или объект {\"profiles\": [...]}");
         }
         Script fixed = scriptId == null ? null : scripts.get(scriptId);
+        java.util.Map<String, Script> scriptsByName = new java.util.LinkedHashMap<>();
+        if (fixed == null) {
+            for (Script s : scripts.list()) {
+                scriptsByName.put(s.getName(), s);
+            }
+        }
         List<Ready> ready = new ArrayList<>();
         Set<String> seen = new HashSet<>();
         int n = 0;
         for (JsonNode item : list) {
             n++;
             try {
-                ready.add(prepare(item, fixed));
+                ready.add(prepare(item, fixed, scriptsByName));
             } catch (IllegalArgumentException | IllegalStateException e) {
                 throw new IllegalArgumentException("Профиль №" + n + ": " + e.getMessage(), e);
             }
@@ -79,7 +85,7 @@ public class ProfileImportService {
         return out;
     }
 
-    private Ready prepare(JsonNode item, Script fixed) {
+    private Ready prepare(JsonNode item, Script fixed, java.util.Map<String, Script> scriptsByName) {
         if (!(item instanceof ObjectNode obj)) {
             throw new IllegalArgumentException("профиль должен быть JSON-объектом");
         }
@@ -98,8 +104,10 @@ public class ProfileImportService {
             if (scriptName.isEmpty()) {
                 throw new IllegalArgumentException("не указан script (имя скрипта)");
             }
-            script = scripts.list().stream().filter(s -> s.getName().equals(scriptName)).findFirst()
-                    .orElseThrow(() -> new IllegalArgumentException("скрипт «" + scriptName + "» не найден"));
+            script = scriptsByName.get(scriptName);
+            if (script == null) {
+                throw new IllegalArgumentException("скрипт «" + scriptName + "» не найден");
+            }
         }
         LoadForm f = LoadJson.fromJson(cfg.toString());
         f.getOps().removeIf(LoadForm.OpForm::blank);
@@ -113,14 +121,17 @@ public class ProfileImportService {
             // полная проверка как при запуске и планировании (в том числе что функции операций есть в скрипте):
             // ошибку видно при импорте, а не в назначенный час
             var built = load.build(script.getId(), f);
-            RunPlan plan = planner.plan(script.getId(), Math.max(1, script.getGeneratorCount()), built);
+            int effGens = f.getGeneratorCount() != null && f.getGeneratorCount() >= 1
+                    ? f.getGeneratorCount()
+                    : Math.max(1, script.getGeneratorCount());
+            RunPlan plan = planner.plan(script.getId(), effGens, built);
             if (!plan.ok()) {
                 throw new IllegalArgumentException(String.join("; ", plan.errors()));
             }
         } catch (IllegalArgumentException | IllegalStateException e) {
             throw new IllegalArgumentException("«" + name + "»: " + e.getMessage());
         }
-        return new Ready(script, name, folder, LoadJson.toJson(LoadJson.fromJson(LoadJson.toJson(f))));
+        return new Ready(script, name, folder, LoadJson.toJson(f));
     }
 
     /**

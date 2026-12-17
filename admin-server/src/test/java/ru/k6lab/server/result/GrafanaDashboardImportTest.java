@@ -152,17 +152,18 @@ class GrafanaDashboardImportTest {
         assertThat(res.panels().get(0).unit()).isEqualTo("оп/с");
         assertThat(res.panels().get(0).queries()).hasSize(1);
         assertThat(res.panels().get(0).queries().get(0).promql())
-                .isEqualTo("sum(rate(vm_rows_inserted_total{cluster=\"${cluster_name}\"}[{range}]))");
+                .isEqualTo("sum(rate(vm_rows_inserted_total{cluster=\"${cluster_name}\"}[{rate_range}]))");
         assertThat(res.panels().get(0).queries().get(0).legend()).isEmpty();
         assertThat(res.panels().get(1).name()).isEqualTo("Library Memory Panel");
         assertThat(res.panels().get(1).unit()).isEqualTo("Б");
         assertThat(res.variables()).containsEntry("cluster_name", "vm-a|vm-b");
         assertThat(res.skipped()).anyMatch(s -> s.contains("Logs Panel"));
 
-        // При подстановке мультизначения vm-a|vm-b точный оператор "=" автоматически повышается до "=~"
+        // При подстановке мультизначения vm-a|vm-b точный оператор "=" автоматически повышается до "=~",
+        // а $__rate_interval ({rate_range}) гарантирует окно не меньше 60 с для 15s-30s внешних экспортеров
         String expanded = CustomChartService.expand(
                 res.panels().get(0).queries().get(0).promql(), 77L, 30L, res.variables());
-        assertThat(expanded).isEqualTo("sum(rate(vm_rows_inserted_total{cluster=~\"vm-a|vm-b\"}[30s]))");
+        assertThat(expanded).isEqualTo("sum(rate(vm_rows_inserted_total{cluster=~\"vm-a|vm-b\"}[60s]))");
     }
 
     @Test
@@ -282,8 +283,8 @@ class GrafanaDashboardImportTest {
 
         String expandedCpu = CustomChartService.expand(
                 res.panels().get(1).queries().get(0).promql(), 15L, 45L, res.variables());
-        // namespace="payments" остаётся точным "=", а instance=".*" автоматически становится instance=~".*"
-        assertThat(expandedCpu).contains("namespace=\"payments\"").contains("instance=~\".*\"").contains("[45s]");
+        // namespace="payments" остаётся точным "=", instance=".*" автоматически становится instance=~".*", а {rate_range} = [60s]
+        assertThat(expandedCpu).contains("namespace=\"payments\"").contains("instance=~\".*\"").contains("[60s]");
     }
 
     @Test
@@ -441,7 +442,27 @@ class GrafanaDashboardImportTest {
 
         String expanded = CustomChartService.expand(rawProm, 108L, 45L, 300L, res.variables());
         assertThat(expanded).isEqualTo(
-                "sum(increase(http_requests_total{instance=~\"10\\.0\\.0\\.1:9100|node\\(1\\)\\+a\"}[300s])) / (300 + 300000 / 1000)");
+                "sum(increase(http_requests_total{instance=~\"10\\\\.0\\\\.0\\\\.1:9100|node\\\\(1\\\\)\\\\+a\"}[300s])) / (300 + 300000 / 1000)");
+
+        // IPv4, FQDN, версии и URI с '.' и '?' НЕ должны превращать '=' в '=~', а кавычки внутри значений безопасно экранируются
+        Map<String, String> literalVars = Map.of(
+                "ip", "10.20.30.40:9100",
+                "fqdn", "db-01.prod.internal",
+                "ver", "1.24.3",
+                "uri", "/api/v1/orders?page=1&fast=true",
+                "evil", "val\" , injected=\"1"
+        );
+        String litExpanded = CustomChartService.expand(
+                "http_reqs{instance=\"$ip\",host=\"$fqdn\",version=\"$ver\",path=\"$uri\",tag=\"$evil\"}[{range}]",
+                9L, 30L, 120L, literalVars);
+        assertThat(litExpanded)
+                .contains("instance=\"10.20.30.40:9100\"")
+                .contains("host=\"db-01.prod.internal\"")
+                .contains("version=\"1.24.3\"")
+                .contains("path=\"/api/v1/orders?page=1&fast=true\"")
+                .contains("tag=\"val\\\" , injected=\\\"1\"")
+                .contains("[30s]")
+                .doesNotContain("=~");
 
         // 2. Одиночная панель («Inspect -> Panel JSON») без секции templating санитизирует дефисы в ${my-var} и [[legacy-var]]
         String standalone = """

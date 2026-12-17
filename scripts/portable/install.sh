@@ -82,9 +82,68 @@ esac
 chmod +x "$SRC_DIR"/*.sh 2>/dev/null || true
 
 MY_UID="$(id -u)"
+SERVICE_NAME="${K6LAB_SERVICE_NAME:-k6-lab}"
 ORIG_USER="${K6LAB_ORIG_USER:-${SUDO_USER:-$(id -un)}}"
 ORIG_UID="${K6LAB_ORIG_UID:-${SUDO_UID:-$MY_UID}}"
 ORIG_HOME="${K6LAB_ORIG_HOME:-${HOME:-}}"
+
+systemd_escape_wd() {
+  printf '%s' "$1" | sed 's/%/%%/g'
+}
+
+unit_matches_dir() {
+  _ufile="$1"
+  _udir="$2"
+  [ -f "$_ufile" ] || return 1
+  _esc_udir="$(systemd_escape_wd "$_udir")"
+  awk -v d1="WorkingDirectory=$_udir" \
+      -v d2="WorkingDirectory=$_esc_udir" \
+      -v d3="WorkingDirectory=\"$_udir\"" \
+      -v d4="WorkingDirectory=\"$_esc_udir\"" '
+    {
+      sub(/\r$/, "")
+      if ($0 == d1 || $0 == d2 || $0 == d3 || $0 == d4) { found = 1; exit }
+    }
+    END { exit(found ? 0 : 1) }
+  ' "$_ufile" 2>/dev/null
+}
+
+read_prop_val() {
+  _pfile="$1"
+  _pkey="$2"
+  [ -f "$_pfile" ] || return 0
+  awk -v k="$_pkey" '
+    {
+      sub(/\r$/, "")
+      line = $0
+      sub(/^[[:space:]]+/, "", line)
+      if (line ~ /^[#!]/) next
+      pos = index(line, "=")
+      cpos = index(line, ":")
+      if (pos == 0 || (cpos > 0 && cpos < pos)) pos = cpos
+      if (pos > 0) {
+        key = substr(line, 1, pos - 1)
+        sub(/[[:space:]]+$/, "", key)
+        if (key == k) {
+          val = substr(line, pos + 1)
+          sub(/^[[:space:]]+/, "", val)
+          sub(/[[:space:]]+$/, "", val)
+          gsub(/^["'\'']|["'\'']$/, "", val)
+          last = val
+        }
+      }
+    }
+    END { if (last != "") printf "%s", last }
+  ' "$_pfile" 2>/dev/null || true
+}
+
+filter_crontab_for_dir() {
+  _fdir="$1"
+  _fesc="$(printf '%s/ctl.sh' "$_fdir" | sed 's/\\/\\\\/g; s/"/\\"/g; s/%/\\%/g')"
+  _fprev="${_fdir}.prev/ctl.sh"
+  _fprev_esc="$(printf '%s/ctl.sh' "${_fdir}.prev" | sed 's/\\/\\\\/g; s/"/\\"/g; s/%/\\%/g')"
+  grep -Fv "$_fdir/ctl.sh" | grep -Fv "$_fesc" | grep -Fv "$_fprev" | grep -Fv "$_fprev_esc" || true
+}
 
 is_under_home() {
   _p="$1"
@@ -110,22 +169,43 @@ elif [ -z "$TARGET_DIR" ] && { [ -f "$SRC_DIR/config/k6lab.properties" ] || [ -f
 fi
 
 NEED_ROOT_FOR_PERMS=0
+_cand_dir=""
+if [ "$IN_PLACE" -eq 1 ]; then
+  _cand_dir="$SRC_DIR"
+elif [ -n "$TARGET_DIR" ]; then
+  if [ -d "$TARGET_DIR" ]; then
+    _cand_dir="$(cd "$TARGET_DIR" && pwd)"
+  else
+    _cand_dir="${TARGET_DIR%/}"
+  fi
+elif [ -f "$SRC_DIR/config/k6lab.properties" ] || [ -f "$SRC_DIR/config/env.conf" ]; then
+  _cand_dir="$SRC_DIR"
+elif [ -n "${HOME:-}" ]; then
+  _cand_dir="${HOME%/}/k6-lab"
+fi
+
 if [ -e "$SRC_DIR/run" ] && [ ! -w "$SRC_DIR/run" ]; then
   NEED_ROOT_FOR_PERMS=1
 elif [ -n "$TARGET_DIR" ] && [ -e "$TARGET_DIR" ] && [ ! -w "$TARGET_DIR" ]; then
   NEED_ROOT_FOR_PERMS=1
+elif unit_matches_dir "/etc/systemd/system/$SERVICE_NAME.service" "$SRC_DIR" ||
+     unit_matches_dir "/etc/systemd/system/$SERVICE_NAME.service" "${SRC_DIR}.prev"; then
+  NEED_ROOT_FOR_PERMS=1
+elif [ -n "$_cand_dir" ] && { unit_matches_dir "/etc/systemd/system/$SERVICE_NAME.service" "$_cand_dir" ||
+     unit_matches_dir "/etc/systemd/system/$SERVICE_NAME.service" "${_cand_dir}.prev"; }; then
+  NEED_ROOT_FOR_PERMS=1
 fi
 
-# Автоматическое повышение привилегий через sudo (не вызываем sudo -v для пользователей без прав sudo или при установке в $HOME)
+# Автоматическое повышение привилегий через sudo (не вызываем sudo -v для пользователей без прав sudo или при установке в $HOME без системного юнита)
 if [ "$MY_UID" -ne 0 ] && [ "$FORCE_USER" -eq 0 ] && [ "${K6LAB_NO_SUDO:-0}" != "1" ] &&
    [ "${K6LAB_SUDO_TRIED:-0}" != "1" ] && command -v sudo >/dev/null 2>&1; then
   if [ "$FORCE_SUDO" -eq 1 ] || [ "$NEED_ROOT_FOR_PERMS" -eq 1 ] || [ "$INSTALL_IN_HOME" -eq 0 ]; then
     if LC_ALL=C sudo -n true >/dev/null 2>&1; then
-      exec sudo K6LAB_SUDO_TRIED=1 K6LAB_ORIG_USER="$ORIG_USER" K6LAB_ORIG_UID="$ORIG_UID" K6LAB_ORIG_HOME="$ORIG_HOME" "$0" "$@"
+      exec sudo K6LAB_SUDO_TRIED=1 K6LAB_SERVICE_NAME="$SERVICE_NAME" K6LAB_ORIG_USER="$ORIG_USER" K6LAB_ORIG_UID="$ORIG_UID" K6LAB_ORIG_HOME="$ORIG_HOME" "$0" "$@"
     elif [ -t 0 ] && [ -t 1 ] && { [ "$FORCE_SUDO" -eq 1 ] || user_has_sudo_group; }; then
       echo "== Обнаружен sudo — запрашиваем права администратора для системной установки (для режима без sudo укажите --user)..."
       if sudo -v; then
-        exec sudo K6LAB_SUDO_TRIED=1 K6LAB_ORIG_USER="$ORIG_USER" K6LAB_ORIG_UID="$ORIG_UID" K6LAB_ORIG_HOME="$ORIG_HOME" "$0" "$@"
+        exec sudo K6LAB_SUDO_TRIED=1 K6LAB_SERVICE_NAME="$SERVICE_NAME" K6LAB_ORIG_USER="$ORIG_USER" K6LAB_ORIG_UID="$ORIG_UID" K6LAB_ORIG_HOME="$ORIG_HOME" "$0" "$@"
       elif [ "$FORCE_SUDO" -eq 1 ]; then
         echo "✖ Не удалось получить права sudo." >&2
         exit 1
@@ -167,8 +247,8 @@ elif [ -z "$TARGET_DIR" ]; then
     TARGET_DIR="$SRC_DIR"
   elif [ "$IS_ROOT" -eq 1 ]; then
     _sys_wd=""
-    if [ -f /etc/systemd/system/k6-lab.service ]; then
-      _sys_wd="$(sed -n 's/^WorkingDirectory=//p' /etc/systemd/system/k6-lab.service 2>/dev/null | head -n 1 | tr -d '\r' | sed 's/^"//; s/"$//; s/%%/%/g')"
+    if [ -f "/etc/systemd/system/$SERVICE_NAME.service" ]; then
+      _sys_wd="$(sed -n 's/^WorkingDirectory=//p' "/etc/systemd/system/$SERVICE_NAME.service" 2>/dev/null | head -n 1 | tr -d '\r' | sed 's/^"//; s/"$//; s/%%/%/g')"
     fi
     if [ -n "$_sys_wd" ] && [ -d "$_sys_wd" ]; then
       TARGET_DIR="$_sys_wd"
@@ -236,21 +316,21 @@ else
 fi
 echo "   Каталог: $TARGET_ABS"
 
-# 1. Временно убираем cron-автозапуск и останавливаем старые процессы k6-lab целевого каталога
+# 1. Временно убираем cron-автозапуск и останавливаем старые процессы k6-lab ТОЛЬКО целевого каталога
 if command -v crontab >/dev/null 2>&1; then
-  if crontab -l 2>/dev/null | grep -Fq "k6-lab"; then
-    (crontab -l 2>/dev/null | grep -Fv "# k6-lab-admin" | grep -Fv "/ctl.sh ensure" | grep -Fv "/ctl.sh start" || true) | crontab - 2>/dev/null || true
+  if crontab -l 2>/dev/null | grep -Fq "$TARGET_ABS/ctl.sh"; then
+    (crontab -l 2>/dev/null | filter_crontab_for_dir "$TARGET_ABS") | crontab - 2>/dev/null || true
   fi
   if [ "$IS_ROOT" -eq 1 ] && [ -n "$ORIG_USER" ] && [ "$ORIG_USER" != "root" ]; then
-    if crontab -u "$ORIG_USER" -l 2>/dev/null | grep -Fq "k6-lab"; then
-      (crontab -u "$ORIG_USER" -l 2>/dev/null | grep -Fv "# k6-lab-admin" | grep -Fv "/ctl.sh ensure" | grep -Fv "/ctl.sh start" || true) | crontab -u "$ORIG_USER" - 2>/dev/null || true
+    if crontab -u "$ORIG_USER" -l 2>/dev/null | grep -Fq "$TARGET_ABS/ctl.sh"; then
+      (crontab -u "$ORIG_USER" -l 2>/dev/null | filter_crontab_for_dir "$TARGET_ABS") | crontab -u "$ORIG_USER" - 2>/dev/null || true
     fi
   fi
 fi
 
-K6LAB_NO_SUDO=1 K6LAB_TARGET_DIR="$TARGET_ABS" K6LAB_ORIG_USER="$ORIG_USER" K6LAB_ORIG_UID="$ORIG_UID" K6LAB_ORIG_HOME="$ORIG_HOME" "$SRC_DIR/ctl.sh" stop-all
+K6LAB_NO_SUDO=1 K6LAB_SERVICE_NAME="$SERVICE_NAME" K6LAB_TARGET_DIR="$TARGET_ABS" K6LAB_ORIG_USER="$ORIG_USER" K6LAB_ORIG_UID="$ORIG_UID" K6LAB_ORIG_HOME="$ORIG_HOME" "$SRC_DIR/ctl.sh" stop-all
 if [ "$SRC_DIR" != "$TARGET_ABS" ]; then
-  K6LAB_NO_SUDO=1 K6LAB_ORIG_USER="$ORIG_USER" K6LAB_ORIG_UID="$ORIG_UID" K6LAB_ORIG_HOME="$ORIG_HOME" "$SRC_DIR/ctl.sh" stop-all >/dev/null 2>&1 || true
+  K6LAB_NO_SUDO=1 K6LAB_SERVICE_NAME="$SERVICE_NAME" K6LAB_ORIG_USER="$ORIG_USER" K6LAB_ORIG_UID="$ORIG_UID" K6LAB_ORIG_HOME="$ORIG_HOME" "$SRC_DIR/ctl.sh" stop-all >/dev/null 2>&1 || true
 fi
 
 if [ "$SRC_DIR" != "$TARGET_ABS" ]; then
@@ -330,8 +410,17 @@ EFF_PORT="${K6LAB_HTTP_PORT:-8080}"
 EFF_HTTPS_PORT="${K6LAB_HTTPS_PORT:-8443}"
 EFF_HTTPS_ENABLED="${K6LAB_HTTPS_ENABLED:-true}"
 EFF_AGENT_PORT="${K6LAB_AGENT_PORT:-47331}"
+if [ -f "$TARGET_ABS/config/k6lab.properties" ]; then
+  _prop_port="$(read_prop_val "$TARGET_ABS/config/k6lab.properties" "server.port")"
+  _prop_hport="$(read_prop_val "$TARGET_ABS/config/k6lab.properties" "k6lab.https.port")"
+  _prop_hen="$(read_prop_val "$TARGET_ABS/config/k6lab.properties" "k6lab.https.enabled")"
+  [ -n "$_prop_port" ] && EFF_PORT="$_prop_port"
+  [ -n "$_prop_hport" ] && EFF_HTTPS_PORT="$_prop_hport"
+  [ -n "$_prop_hen" ] && EFF_HTTPS_ENABLED="$_prop_hen"
+fi
 
 export K6LAB_NO_SUDO=1
+export K6LAB_SERVICE_NAME="$SERVICE_NAME"
 export K6LAB_ORIG_USER="$ORIG_USER"
 export K6LAB_ORIG_UID="$ORIG_UID"
 export K6LAB_ORIG_HOME="$ORIG_HOME"
@@ -358,27 +447,48 @@ else
 fi
 
 if [ "$NO_WAIT" -eq 0 ] && command -v curl >/dev/null 2>&1; then
-  echo "== Ожидание готовности веб-интерфейса на порту $EFF_PORT..."
+  echo "== Ожидание готовности веб-интерфейса..."
   _ok=0
   _i=0
   while [ "$_i" -lt 45 ]; do
     if [ -f "$TARGET_ABS/config/k6lab.properties" ] || [ -n "${K6LAB_DB_URL:-}" ]; then
-      if curl -fsS "http://127.0.0.1:$EFF_PORT/actuator/health" 2>/dev/null | grep -q '"UP"'; then
-        _ok=1
-        break
+      if [ -n "$EFF_PORT" ] && [ "$EFF_PORT" != "0" ] && [ "$EFF_PORT" != "-1" ]; then
+        if curl -fsS "http://127.0.0.1:$EFF_PORT/actuator/health" 2>/dev/null | grep -q '"UP"'; then
+          _ok=1
+          break
+        fi
+        if curl -kfsS "https://127.0.0.1:$EFF_PORT/actuator/health" 2>/dev/null | grep -q '"UP"'; then
+          _ok=1
+          break
+        fi
+      fi
+      if [ "$EFF_HTTPS_ENABLED" != "false" ] && [ "$EFF_HTTPS_ENABLED" != "0" ] && [ -n "$EFF_HTTPS_PORT" ]; then
+        if curl -kfsS "https://127.0.0.1:$EFF_HTTPS_PORT/actuator/health" 2>/dev/null | grep -q '"UP"'; then
+          _ok=1
+          break
+        fi
       fi
     else
-      _code="$(curl -s -o /dev/null -w '%{http_code}' "http://127.0.0.1:$EFF_PORT/" 2>/dev/null || echo 000)"
-      if [ "$_code" = "200" ] || [ "$_code" = "302" ] || [ "$_code" = "303" ]; then
-        _ok=1
-        break
+      if [ -n "$EFF_PORT" ] && [ "$EFF_PORT" != "0" ] && [ "$EFF_PORT" != "-1" ]; then
+        _code="$(curl -s -o /dev/null -w '%{http_code}' "http://127.0.0.1:$EFF_PORT/" 2>/dev/null || echo 000)"
+        if [ "$_code" = "200" ] || [ "$_code" = "302" ] || [ "$_code" = "303" ]; then
+          _ok=1
+          break
+        fi
+      fi
+      if [ "$EFF_HTTPS_ENABLED" != "false" ] && [ "$EFF_HTTPS_ENABLED" != "0" ] && [ -n "$EFF_HTTPS_PORT" ]; then
+        _code="$(curl -ks -o /dev/null -w '%{http_code}' "https://127.0.0.1:$EFF_HTTPS_PORT/" 2>/dev/null || echo 000)"
+        if [ "$_code" = "200" ] || [ "$_code" = "302" ] || [ "$_code" = "303" ]; then
+          _ok=1
+          break
+        fi
       fi
     fi
     sleep 1
     _i=$((_i + 1))
   done
   if [ "$_ok" -eq 1 ]; then
-    echo "✔ Веб-сервер отвечает на порту $EFF_PORT"
+    echo "✔ Веб-сервер отвечает"
   else
     echo "⚠ Сервер ещё запускается (проверьте лог: $TARGET_ABS/ctl.sh logs)"
   fi
@@ -387,7 +497,7 @@ fi
 echo
 echo "====================================================================="
 echo " k6-lab установлен: $TARGET_ABS"
-echo " Статус процесса:   $(K6LAB_NO_SUDO=1 "$TARGET_ABS/ctl.sh" status || true)"
+echo " Статус процесса:   $(K6LAB_NO_SUDO=1 K6LAB_SERVICE_NAME="$SERVICE_NAME" "$TARGET_ABS/ctl.sh" status || true)"
 if [ "$EFF_HTTPS_ENABLED" != "false" ] && [ "$EFF_HTTPS_ENABLED" != "0" ]; then
   echo " HTTPS интерфейс:   https://127.0.0.1:$EFF_HTTPS_PORT  (MCP: https://<хост>:$EFF_HTTPS_PORT/mcp)"
   echo " Сертификат RootCA: $TARGET_ABS/config/tls/k6-lab-root-ca.crt"

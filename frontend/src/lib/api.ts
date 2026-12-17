@@ -110,6 +110,22 @@ export async function apiFetch<T = any>(url: string, options: ApiFetchOptions = 
     return isJson ? await response.json().catch(() => null) : await response.text().catch(() => '');
   };
 
+  const isHtmlLoginRedirect = (response: Response, bodyData: unknown) => {
+    const ct = (response.headers.get('content-type') || '').toLowerCase();
+    if (response.redirected) {
+      try {
+        const redirectedPath = new URL(response.url, window.location.origin).pathname;
+        if (/\/login(\/|$)/.test(redirectedPath)) return true;
+      } catch {
+        if (response.url.includes('/login')) return true;
+      }
+    }
+    if (ct.includes('text/html') && typeof bodyData === 'string' && /<form[^>]*login|name=["']username["']/i.test(bodyData)) {
+      return true;
+    }
+    return false;
+  };
+
   let data = await parseBody(res);
 
   // Автообновление протухшего CSRF-токена и повторный запрос 1 раз (но НЕ на обычный RBAC 403)
@@ -128,6 +144,13 @@ export async function apiFetch<T = any>(url: string, options: ApiFetchOptions = 
     }
   }
 
+  if (isHtmlLoginRedirect(res, data)) {
+    if (!options.skipAuthRedirect) {
+      window.dispatchEvent(new CustomEvent('k6:unauthorized'));
+    }
+    throw new ApiError('Сессия истекла, выполните вход повторно', 401);
+  }
+
   if (res.status === 401 && !options.skipAuthRedirect) {
     window.dispatchEvent(new CustomEvent('k6:unauthorized'));
   }
@@ -138,6 +161,10 @@ export async function apiFetch<T = any>(url: string, options: ApiFetchOptions = 
       (data && typeof data === 'object' && 'message' in data && typeof (data as any).message === 'string' && (data as any).message) ||
       `Ошибка запроса (HTTP ${res.status})`;
     throw new ApiError(errMsg, res.status, data);
+  }
+
+  if (typeof data === 'string' && /^\s*<!doctype html|^\s*<html/i.test(data)) {
+    throw new ApiError('Сервер вернул HTML вместо JSON-ответа', res.status || 500);
   }
 
   if (data && typeof data === 'object' && 'ok' in data && (data as any).ok === false) {
@@ -160,13 +187,20 @@ export async function apiPostForm<T = any>(url: string, params: Record<string, s
   return apiFetch<T>(url, {
     method: 'POST',
     rawBody: sp,
-    headers: { 'Content-Type': 'application/x-www-form-urlencoded;charset=UTF-8' },
+    headers: {
+      Accept: 'application/json',
+      'Content-Type': 'application/x-www-form-urlencoded;charset=UTF-8',
+    },
   });
 }
 
-export async function apiUpload<T = any>(url: string, formData: FormData): Promise<T> {
+export async function apiUpload<T = any>(url: string, formData: FormData, options: Omit<ApiFetchOptions, 'method' | 'rawBody' | 'body'> = {}): Promise<T> {
+  const headers = new Headers(options.headers || {});
+  if (!headers.has('Accept')) headers.set('Accept', 'application/json');
   return apiFetch<T>(url, {
+    ...options,
     method: 'POST',
     rawBody: formData,
+    headers,
   });
 }

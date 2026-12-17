@@ -1,11 +1,19 @@
 package ru.k6lab.server.script;
 
+import com.fasterxml.jackson.annotation.JsonCreator;
+import com.fasterxml.jackson.annotation.JsonIgnore;
+import com.fasterxml.jackson.annotation.JsonProperty;
 import com.fasterxml.jackson.databind.ObjectMapper;
+import com.fasterxml.jackson.databind.node.ArrayNode;
 import com.fasterxml.jackson.databind.node.ObjectNode;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 import org.springframework.beans.factory.annotation.Autowired;
 import org.springframework.lang.Nullable;
+import org.springframework.security.access.AccessDeniedException;
+import org.springframework.security.core.Authentication;
+import org.springframework.security.core.GrantedAuthority;
+import org.springframework.security.core.context.SecurityContextHolder;
 import org.springframework.stereotype.Service;
 import ru.k6lab.core.script.ScriptAnalyzer;
 import ru.k6lab.core.script.ScriptOptionsStripper;
@@ -58,11 +66,27 @@ public class SandboxService {
     static {
         var keys = new java.util.LinkedHashSet<>(ScriptOptionsStripper.SANDBOX_BLOCKING_KEYS);
         keys.add("thresholds");
+        keys.add("blockHostnames");
+        keys.add("hosts");
         SANDBOX_BLOCKING_KEYS = java.util.Collections.unmodifiableSet(keys);
     }
 
-    /** Файл из браузера: текст либо base64 (бинарные данные, сертификаты и т.п.). */
-    public record FileIn(String path, String text, String base64) {
+    /** Файл из браузера: текст либо base64 (бинарные данные, сертификаты и т.п.), либо прямые байты из хранилища. */
+    public record FileIn(String path, String text, String base64, @JsonIgnore byte[] rawBytes) {
+        public FileIn(String path, String text, String base64) {
+            this(path, text, base64, null);
+        }
+
+        @JsonCreator
+        public static FileIn fromJson(@JsonProperty("path") String path,
+                                      @JsonProperty("text") String text,
+                                      @JsonProperty("base64") String base64) {
+            return new FileIn(path, text, base64, null);
+        }
+
+        public static FileIn ofBytes(String path, byte[] rawBytes) {
+            return new FileIn(path, null, null, rawBytes);
+        }
     }
 
     public record RunRequest(List<FileIn> files, String entrypoint, String exec, Integer vus, Integer iterations,
@@ -90,6 +114,7 @@ public class SandboxService {
         volatile String note;
         final long created = System.currentTimeMillis();
         volatile long finished;
+        final java.util.concurrent.CompletableFuture<Void> doneFuture = new java.util.concurrent.CompletableFuture<>();
 
         Session(Path dir, SecretMasker masker) {
             this.dir = dir;
@@ -145,7 +170,15 @@ public class SandboxService {
                 throw new IllegalArgumentException("Недопустимый путь файла: " + f.path());
             }
             byte[] data;
-            if (f.base64() != null && !f.base64().isEmpty()) {
+            if (f.rawBytes() != null) {
+                data = f.rawBytes();
+                if (isScriptOrJsonPath(path) && data.length >= 3
+                        && (data[0] & 0xFF) == 0xEF && (data[1] & 0xFF) == 0xBB && (data[2] & 0xFF) == 0xBF) {
+                    byte[] strippedBom = new byte[data.length - 3];
+                    System.arraycopy(data, 3, strippedBom, 0, strippedBom.length);
+                    data = strippedBom;
+                }
+            } else if (f.base64() != null && !f.base64().isEmpty()) {
                 data = Base64.getDecoder().decode(f.base64());
                 if (isScriptOrJsonPath(path) && data.length >= 3
                         && (data[0] & 0xFF) == 0xEF && (data[1] & 0xFF) == 0xBB && (data[2] & 0xFF) == 0xBF) {
@@ -194,12 +227,23 @@ public class SandboxService {
     // ------------------------------------------------------------------ запуск
 
     public String start(RunRequest req) throws IOException {
-        return startDetailed(req).id();
+        return startDetailed(req, isCurrentCallerAdmin()).id();
     }
 
     public StartResult startDetailed(RunRequest req) throws IOException {
+        return startDetailed(req, isCurrentCallerAdmin());
+    }
+
+    public StartResult startDetailed(RunRequest req, boolean callerIsAdmin) throws IOException {
         cleanup();
-        if (!activeSlots.tryAcquire()) {
+        boolean slotAcquired;
+        try {
+            slotAcquired = activeSlots.tryAcquire(15, TimeUnit.SECONDS);
+        } catch (InterruptedException e) {
+            Thread.currentThread().interrupt();
+            throw new IllegalStateException("Ожидание свободного слота песочницы прервано");
+        }
+        if (!slotAcquired) {
             throw new IllegalStateException("Уже идёт " + MAX_ACTIVE + " отладочных запусков: дождитесь завершения или остановите их");
         }
         boolean handoffToPump = false;
@@ -240,7 +284,7 @@ public class SandboxService {
             }
 
             SecretMasker masker = new SecretMasker();
-            Map<String, String> resolvedEnv = resolveEnvSecrets(req.env(), masker);
+            Map<String, String> resolvedEnv = resolveEnvSecrets(req.env(), masker, callerIsAdmin);
 
             RunRequest effectiveReq = new RunRequest(
                     req.files(), entry, effectiveExec, req.vus(), req.iterations(), req.maxDurationSec(), resolvedEnv, req.flags()
@@ -258,7 +302,7 @@ public class SandboxService {
             Files.createDirectories(dir.resolve("__admin"));
             Files.write(dir.resolve("__admin/admin.js"), helper.content());
             Path cfg = dir.resolve("__sandbox-config.json");
-            Files.writeString(cfg, config(effectiveReq), StandardCharsets.UTF_8);
+            Files.writeString(cfg, config(effectiveReq, callerIsAdmin), StandardCharsets.UTF_8);
 
             List<String> cmd = new ArrayList<>(List.of(k6bin.toString(), "run", "--quiet", "--no-color", "--address=", "--config", cfg.toString()));
             flags.forEach(f -> cmd.add(f.getArg()));
@@ -280,7 +324,7 @@ public class SandboxService {
             pb.environment().put("K6_NO_VERSION_CHECK", "true");
             pb.environment().put("K6_AUTO_EXTENSION_RESOLUTION", "false");
             resolvedEnv.forEach((k, v) -> {
-                if (k != null && k.matches("[A-Za-z_][A-Za-z0-9_]*") && v != null) {
+                if (k != null && k.matches("[A-Za-z_][A-Za-z0-9_]*") && !isForbiddenSandboxEnvKey(k) && v != null) {
                     pb.environment().put(k, v);
                 }
             });
@@ -320,7 +364,32 @@ public class SandboxService {
         }
     }
 
-    private Map<String, String> resolveEnvSecrets(Map<String, String> rawEnv, SecretMasker masker) {
+    private static boolean isCurrentCallerAdmin() {
+        Authentication auth = SecurityContextHolder.getContext().getAuthentication();
+        if (auth == null || !auth.isAuthenticated() || auth.getAuthorities() == null) {
+            return false;
+        }
+        for (GrantedAuthority ga : auth.getAuthorities()) {
+            if ("ROLE_ADMIN".equals(ga.getAuthority())) {
+                return true;
+            }
+        }
+        return false;
+    }
+
+    private static boolean isForbiddenSandboxEnvKey(String key) {
+        String up = key.toUpperCase(Locale.ROOT);
+        return up.equals("PATH") || up.equals("HOME") || up.equals("SYSTEMROOT")
+                || up.equals("TEMP") || up.equals("TMP")
+                || up.equals("HTTP_PROXY") || up.equals("HTTPS_PROXY")
+                || up.equals("ALL_PROXY") || up.equals("NO_PROXY")
+                || up.equals("SSLKEYLOGFILE") || up.equals("GODEBUG") || up.equals("GOMEMLIMIT")
+                || up.startsWith("K6_") || up.startsWith("XK6_")
+                || up.startsWith("LD_") || up.startsWith("DYLD_")
+                || up.startsWith("AWS_") || up.startsWith("GOOGLE_") || up.startsWith("AZURE_");
+    }
+
+    private Map<String, String> resolveEnvSecrets(Map<String, String> rawEnv, SecretMasker masker, boolean callerIsAdmin) {
         Map<String, String> out = new LinkedHashMap<>();
         if (rawEnv == null || rawEnv.isEmpty()) {
             return out;
@@ -328,6 +397,11 @@ public class SandboxService {
         Set<String> referenced = SecretService.referencedNames(rawEnv);
         Map<String, String> secretValues = Map.of();
         if (!referenced.isEmpty()) {
+            if (!callerIsAdmin) {
+                throw new AccessDeniedException(
+                        "Использование глобальных секретов ${secret:...} в локальной песочнице доступно только администратору; для прогона с секретами используйте запуск на генераторе"
+                );
+            }
             if (secrets == null) {
                 throw new IllegalStateException("Сервис секретов недоступен для раскрытия ${secret:...}");
             }
@@ -358,6 +432,10 @@ public class SandboxService {
 
     /** Конфиг для k6: один сценарий, выполняющий выбранную функцию (или default), по умолчанию 1 VU и 1 итерация. */
     static String config(RunRequest req) {
+        return config(req, false);
+    }
+
+    static String config(RunRequest req, boolean callerIsAdmin) {
         ObjectNode sc = MAPPER.createObjectNode();
         sc.put("executor", "per-vu-iterations");
         sc.put("vus", clamp(req.vus(), 1, 50, 1));
@@ -371,6 +449,15 @@ public class SandboxService {
             sc.put("exec", req.exec().trim());
         }
         ObjectNode root = MAPPER.createObjectNode();
+        ArrayNode blocked = root.putArray("blockHostnames");
+        blocked.add("169.254.169.254");
+        blocked.add("metadata.google.internal");
+        blocked.add("100.100.100.200");
+        if (!callerIsAdmin) {
+            blocked.add("127.0.0.1");
+            blocked.add("localhost");
+            blocked.add("*.localhost");
+        }
         root.putObject("scenarios").set("debug", sc);
         return root.toString();
     }
@@ -450,6 +537,7 @@ public class SandboxService {
             s.finished = System.currentTimeMillis();
             s.done = true;
             activeSlots.release();
+            s.doneFuture.complete(null);
         }
     }
 
@@ -527,6 +615,20 @@ public class SandboxService {
         }
     }
 
+    /** Ожидание завершения сессии без поллинга Thread.sleep. */
+    public boolean awaitDone(String id, long timeout, TimeUnit unit) throws InterruptedException {
+        Session s = sessions.get(id);
+        if (s == null || s.done) {
+            return true;
+        }
+        try {
+            s.doneFuture.get(Math.max(1L, timeout), unit);
+            return true;
+        } catch (java.util.concurrent.TimeoutException | java.util.concurrent.ExecutionException e) {
+            return s.done;
+        }
+    }
+
     /** Принудительная остановка по таймауту ожидания MCP с дожиданием завершения pump-потока и освобождения слота. */
     public void stopByWaitTimeout(String id, int waitSec, long awaitDoneMs) {
         Session s = sessions.get(id);
@@ -537,13 +639,12 @@ public class SandboxService {
             s.note = "Остановлено по таймауту ожидания MCP (" + waitSec + " с)";
             killTree(s.process, true);
         }
-        long deadline = System.currentTimeMillis() + Math.max(200L, awaitDoneMs);
-        while (!s.done && System.currentTimeMillis() < deadline) {
+        if (!s.done) {
             try {
-                Thread.sleep(100L);
+                s.doneFuture.get(Math.max(200L, awaitDoneMs), TimeUnit.MILLISECONDS);
             } catch (InterruptedException e) {
                 Thread.currentThread().interrupt();
-                break;
+            } catch (java.util.concurrent.TimeoutException | java.util.concurrent.ExecutionException ignored) {
             }
         }
     }
@@ -591,17 +692,46 @@ public class SandboxService {
     }
 
     private static void killTree(Process p, boolean force) {
-        p.descendants().forEach(h -> {
-            if (force) {
-                h.destroyForcibly();
-            } else {
-                h.destroy();
-            }
-        });
+        if (p == null) {
+            return;
+        }
+        ProcessHandle handle = null;
+        try {
+            handle = p.toHandle();
+        } catch (Exception ignored) {
+        }
+        // Сначала останавливаем родителя, чтобы он не породил новых потомков во время обхода дерева
         if (force) {
             p.destroyForcibly();
         } else {
             p.destroy();
+        }
+        if (handle != null) {
+            try {
+                handle.descendants().forEach(h -> {
+                    if (force) {
+                        h.destroyForcibly();
+                    } else {
+                        h.destroy();
+                    }
+                });
+            } catch (Exception ignored) {
+            }
+        }
+        if (force) {
+            closeQuietly(p.getOutputStream());
+            closeQuietly(p.getInputStream());
+            closeQuietly(p.getErrorStream());
+        }
+    }
+
+    private static void closeQuietly(java.io.Closeable c) {
+        if (c == null) {
+            return;
+        }
+        try {
+            c.close();
+        } catch (IOException ignored) {
         }
     }
 

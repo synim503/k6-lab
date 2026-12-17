@@ -76,7 +76,21 @@ public class HostTuningService {
         t.setDaemon(true);
         return t;
     });
-    private final Map<Long, ReentrantLock> hostLocks = new ConcurrentHashMap<>();
+    private static final int HOST_LOCK_STRIPES = 64;
+    private final ReentrantLock[] hostLocks = initHostLockStripes();
+
+    private static ReentrantLock[] initHostLockStripes() {
+        ReentrantLock[] arr = new ReentrantLock[HOST_LOCK_STRIPES];
+        for (int i = 0; i < HOST_LOCK_STRIPES; i++) {
+            arr[i] = new ReentrantLock();
+        }
+        return arr;
+    }
+
+    private ReentrantLock hostLock(Long generatorId) {
+        int idx = ((generatorId == null ? 0 : Long.hashCode(generatorId)) & 0x7fffffff) & (HOST_LOCK_STRIPES - 1);
+        return hostLocks[idx];
+    }
 
     public HostTuningService(GeneratorRepository generators, SshCredentialService credentials, SshConnector connector,
                              HostTuningStore store, AuditService audit, DeployStore deployStore,
@@ -257,8 +271,13 @@ public class HostTuningService {
     }
 
     private String applyOne(Generator g, String user, Map<String, String> forced, String sourceName) {
-        ReentrantLock lock = hostLocks.computeIfAbsent(g.getId(), k -> new ReentrantLock());
-        lock.lock();
+        ReentrantLock lock = hostLock(g.getId());
+        try {
+            lock.lockInterruptibly();
+        } catch (InterruptedException ie) {
+            Thread.currentThread().interrupt();
+            return "ошибка: операция прервана по таймауту";
+        }
         try {
             Generator fresh = generators.findById(g.getId()).orElse(g);
             if (fresh.isBusy()) {
@@ -410,8 +429,13 @@ public class HostTuningService {
     }
 
     private String rollbackOne(Generator g, String user) {
-        ReentrantLock lock = hostLocks.computeIfAbsent(g.getId(), k -> new ReentrantLock());
-        lock.lock();
+        ReentrantLock lock = hostLock(g.getId());
+        try {
+            lock.lockInterruptibly();
+        } catch (InterruptedException ie) {
+            Thread.currentThread().interrupt();
+            return "ошибка: операция прервана по таймауту";
+        }
         try {
             Generator fresh = generators.findById(g.getId()).orElse(g);
             if (fresh.isBusy()) {
@@ -477,10 +501,11 @@ public class HostTuningService {
 
     /** Команда записи значения параметра на хосте (значение уже проверено {@link TuningAnalyzer#valid}). */
     private static String writeCmd(String key, String v) {
+        String qv = SshConnection.quote(v);
         return switch (key) {
-            case TuningAnalyzer.THP -> "echo " + v + " > " + THP_FILE + " || rc=1; ";
-            case TuningAnalyzer.GOVERNOR -> "for f in " + GOV_GLOB + "; do [ -e \"$f\" ] || continue; echo " + v + " > \"$f\" || rc=1; done; ";
-            default -> "sysctl -w " + key + "=\"" + v + "\" >/dev/null || rc=1; ";
+            case TuningAnalyzer.THP -> "echo " + qv + " > " + THP_FILE + " || rc=1; ";
+            case TuningAnalyzer.GOVERNOR -> "for f in " + GOV_GLOB + "; do [ -e \"$f\" ] || continue; echo " + qv + " > \"$f\" || rc=1; done; ";
+            default -> "sysctl -w " + key + "=" + qv + " >/dev/null || rc=1; ";
         };
     }
 

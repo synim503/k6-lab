@@ -213,10 +213,13 @@ export function StageConstructor({
       return;
     }
     setLocalSteps(parsed.steps);
-    if (!parsed.exact && mode === 'steps' && stages.length > warmupStagesCount) {
-      setMode('raw');
-    }
+    setMode(parsed.exact || stages.length <= warmupStagesCount ? 'steps' : 'raw');
   }, [stages, parsed.exact, parsed.steps, warmupStagesCount]);
+
+  const emitRawStages = (nextStages: K6Stage[]) => {
+    lastEmittedStagesRef.current = nextStages;
+    onChangeStages(nextStages);
+  };
 
   const totalSec = useMemo(
     () => (stages || []).reduce((acc, s) => acc + parseDurationToSec(s.duration), 0),
@@ -256,8 +259,15 @@ export function StageConstructor({
       (isRate ? 50 : 20);
     const built = preset.fn(base);
     if (warmupStagesCount > 0) {
-      const wTarget = parsed.warm?.target || Math.max(1, Math.round(base * 0.3));
+      const firstBuiltTarget = Number(built[0]?.target) || base;
+      const wTarget =
+        firstBuiltTarget > 0 && firstBuiltTarget < 1
+          ? Number(firstBuiltTarget.toFixed(3))
+          : Math.max(1, Math.round(firstBuiltTarget));
       const wDur = parsed.warm?.duration || globalWarmupDur || '2m';
+      if (built.length >= 2 && Math.abs((Number(built[0]?.target) || 0) - wTarget) < 1e-6) {
+        built[0] = { ...built[0], duration: '0s' };
+      }
       built.unshift({ duration: wDur, target: wTarget });
     }
     const reparsed = parseStepsFromStages(built, startVal, warmupStagesCount, globalWarmupDur);
@@ -479,10 +489,7 @@ export function StageConstructor({
                 const next = [...stages];
                 const step1Target = activeSteps[0]?.target ?? parsed.warm?.target ?? 0;
                 next[0] = { duration: e.target.value, target: step1Target };
-                if (mode === 'steps') {
-                  lastEmittedStagesRef.current = next;
-                }
-                onChangeStages(next);
+                emitRawStages(next);
               }}
               className="h-7 w-20 text-xs font-mono bg-white"
             />
@@ -507,7 +514,9 @@ export function StageConstructor({
                     onClick={() =>
                       commitSteps(
                         parsed.warm,
-                        localSteps.map((s) => ({ ...s, ramp: rv }))
+                        localSteps.map((s, idx) =>
+                          idx === 0 && parsed.warm ? { ...s, ramp: '0s' } : { ...s, ramp: rv }
+                        )
                       )
                     }
                     className="rounded border border-slate-200 bg-white px-1.5 py-0.5 font-mono text-slate-700 hover:border-indigo-300 hover:bg-indigo-50 cursor-pointer"
@@ -595,7 +604,8 @@ export function StageConstructor({
                   <div className="flex items-center gap-1">
                     <span className="text-[11px] text-slate-500">Переход</span>
                     <Input
-                      value={st.ramp}
+                      value={sIdx === 0 && parsed.warm ? '0s' : st.ramp}
+                      disabled={sIdx === 0 && Boolean(parsed.warm)}
                       onChange={(e) => {
                         const next = localSteps.map((x, i) =>
                           i === sIdx ? { ...x, ramp: e.target.value } : x
@@ -603,7 +613,11 @@ export function StageConstructor({
                         commitSteps(parsed.warm, next);
                       }}
                       placeholder="0s"
-                      title="Время выхода на ступень: 0s — скачком, 30s — плавный разгон"
+                      title={
+                        sIdx === 0 && parsed.warm
+                          ? 'Плавный разгон до 1-й ступени уже выполняется стадией прогрева выше'
+                          : 'Время выхода на ступень: 0s — скачком, 30s — плавный разгон'
+                      }
                       className="h-7 w-20 text-xs font-mono"
                     />
                   </div>
@@ -715,7 +729,7 @@ export function StageConstructor({
                     onChange={(e) => {
                       const next = [...stages];
                       next[sIdx] = { ...next[sIdx], duration: e.target.value };
-                      onChangeStages(next);
+                      emitRawStages(next);
                     }}
                     placeholder="5m"
                     title="Длительность стадии (0s, 30s, 5m)"
@@ -737,7 +751,7 @@ export function StageConstructor({
                         if (sIdx === warmupStagesCount && warmupStagesCount > 0) {
                           next[0] = { ...next[0], target: v };
                         }
-                        onChangeStages(next);
+                        emitRawStages(next);
                       }}
                       suffix={unit}
                       className="flex-1 min-w-[90px]"
@@ -755,7 +769,7 @@ export function StageConstructor({
                             { ...st },
                             ...stages.slice(sIdx + 1),
                           ];
-                          onChangeStages(next);
+                          emitRawStages(next);
                         }}
                         className="rounded p-1 text-slate-400 hover:bg-slate-100 hover:text-indigo-600 cursor-pointer"
                       >
@@ -769,7 +783,7 @@ export function StageConstructor({
                           if (sIdx <= warmupStagesCount) return;
                           const next = [...stages];
                           [next[sIdx - 1], next[sIdx]] = [next[sIdx], next[sIdx - 1]];
-                          onChangeStages(next);
+                          emitRawStages(next);
                         }}
                         className="rounded p-1 text-slate-400 hover:bg-slate-100 hover:text-slate-700 disabled:opacity-30 cursor-pointer"
                       >
@@ -783,7 +797,7 @@ export function StageConstructor({
                           if (sIdx >= stages.length - 1) return;
                           const next = [...stages];
                           [next[sIdx + 1], next[sIdx]] = [next[sIdx], next[sIdx + 1]];
-                          onChangeStages(next);
+                          emitRawStages(next);
                         }}
                         className="rounded p-1 text-slate-400 hover:bg-slate-100 hover:text-slate-700 disabled:opacity-30 cursor-pointer"
                       >
@@ -792,7 +806,7 @@ export function StageConstructor({
                       <button
                         type="button"
                         title="Удалить стадию"
-                        onClick={() => onChangeStages(stages.filter((_, i) => i !== sIdx))}
+                        onClick={() => emitRawStages(stages.filter((_, i) => i !== sIdx))}
                         className="rounded p-1 text-slate-400 hover:bg-rose-50 hover:text-rose-600 cursor-pointer"
                       >
                         <X className="h-3.5 w-3.5" />

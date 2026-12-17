@@ -10,7 +10,6 @@
 #   ./build.sh --online           # Maven из интернета/кеша ~/.m2 вместо vendor/maven (по умолчанию берётся vendor/maven)
 #   ./build.sh --offline          # mvnw в офлайн-режиме (зависимости только из ~/.m2); нужен только без vendor/maven
 #   ./build.sh --with-tests       # перед сборкой прогнать все тесты (./mvnw verify)
-#   ./build.sh --with-jre         # добавить JRE 21 для Java-агента (для Go-агента не нужна; требует интернет)
 #   ./build.sh --download         # ТОЛЬКО на машине с интернетом: скачать k6, собрать xk6 и обновить vendor/
 #   ./build.sh --k6 v1.7.1        # версия k6 (используется с --download)
 #   ./build.sh --k6-dir ДИР       # взять k6 из другого каталога (k6-linux-amd64, k6-linux-arm64)
@@ -22,7 +21,7 @@ set -euo pipefail
 cd "$(dirname "$0")/.."
 
 K6_DIR="vendor/k6"; XK6_DIR="vendor/xk6"; K6_VERSION="v1.7.1"
-WITH_TESTS=0; WITH_JRE=0; CHECK=0; DOWNLOAD=0; OFFLINE=0; ONLINE=0
+WITH_TESTS=0; CHECK=0; DOWNLOAD=0; OFFLINE=0; ONLINE=0
 while [ $# -gt 0 ]; do
   case "$1" in
     --k6) K6_VERSION="$2"; shift 2 ;;
@@ -32,9 +31,8 @@ while [ $# -gt 0 ]; do
     --offline) OFFLINE=1; shift ;;
     --online) ONLINE=1; shift ;;
     --with-tests) WITH_TESTS=1; shift ;;
-    --with-jre) WITH_JRE=1; shift ;;
     --check) CHECK=1; shift ;;
-    -h|--help) sed -n 2,20p "$0"; exit 0 ;;
+    -h|--help) sed -n 2,19p "$0"; exit 0 ;;
     *) echo "Неизвестный параметр: $1 (см. ./build.sh --help)"; exit 2 ;;
   esac
 done
@@ -107,21 +105,22 @@ if [ "$ONLINE" -eq 0 ] && [ -f "$VM_REPO" ] && [ "$(wc -c < "$VM_REPO")" -gt 100
   if [ ! -f .m2-vendor/.ready ]; then
     rm -rf .m2-vendor
     mkdir -p .m2-vendor && tar -xzf "$VM_REPO" -C .m2-vendor
+    find .m2-vendor \( -name "_remote.repositories" -o -name "resolver-status.properties" \) -delete 2>/dev/null || true
+    while IFS= read -r -d '' f; do
+      dir="${f%/*}"
+      [ -f "$dir/maven-metadata-central.xml" ] || cp "$f" "$dir/maven-metadata-central.xml"
+      [ -f "$dir/maven-metadata-local.xml" ] || cp "$f" "$dir/maven-metadata-local.xml"
+    done < <(find .m2-vendor -name "maven-metadata-central-https.xml" -print0 2>/dev/null)
+    printf '<settings/>\n' > .m2-vendor/empty-settings.xml
     touch .m2-vendor/.ready
   fi
-  find .m2-vendor \( -name "_remote.repositories" -o -name "resolver-status.properties" \) -delete 2>/dev/null || true
-  while IFS= read -r -d '' f; do
-    dir="${f%/*}"
-    [ -f "$dir/maven-metadata-central.xml" ] || cp "$f" "$dir/maven-metadata-central.xml"
-    [ -f "$dir/maven-metadata-local.xml" ] || cp "$f" "$dir/maven-metadata-local.xml"
-  done < <(find .m2-vendor -name "maven-metadata-central-https.xml" -print0 2>/dev/null)
   [ -f .m2-vendor/empty-settings.xml ] || printf '<settings/>\n' > .m2-vendor/empty-settings.xml
   HOST_PWD="$(pwd -W 2>/dev/null || pwd)"
   MVN=(bash .tools/apache-maven-3.9.11/bin/mvn -o -Dmaven.legacyLocalRepo=true -s "$HOST_PWD/.m2-vendor/empty-settings.xml" "-Dmaven.repo.local=$HOST_PWD/.m2-vendor")
 fi
 
 rm -rf portable
-mkdir -p "$DIST/agent/linux-amd64" "$DIST/agent/linux-arm64" "$DIST/k6/linux-amd64" "$DIST/k6/linux-arm64" "$DIST/jre"
+mkdir -p "$DIST/agent/linux-amd64" "$DIST/agent/linux-arm64" "$DIST/k6/linux-amd64" "$DIST/k6/linux-arm64"
 
 # ---------------------------------------------------------------- фронтенд (React SPA -> static/app/)
 if [ -d frontend/node_modules ] && command -v npm >/dev/null 2>&1; then
@@ -168,15 +167,6 @@ for arch in amd64 arm64; do
     echo "  (нет $XK6_DIR/xk6-linux-$arch - сборка без расширений для $arch)"
   fi
 done
-
-if [ "$WITH_JRE" -eq 1 ]; then
-  echo "== JRE 21 для Java-агента (Temurin, нужен интернет)"
-  for pair in "x64:linux-amd64" "aarch64:linux-arm64"; do
-    a="${pair%%:*}"; d="${pair##*:}"
-    mkdir -p "$DIST/jre/$d"
-    curl -fsSL -o "$DIST/jre/$d/temurin-jre21.tar.gz" "https://api.adoptium.net/v3/binary/latest/21/ga/linux/${a}/jre/hotspot/normal/eclipse"
-  done
-fi
 
 # ---------------------------------------------------------------- упаковка (утилита на Go, зависимостей нет)
 cp scripts/portable/install.sh scripts/portable/ctl.sh \

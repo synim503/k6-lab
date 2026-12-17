@@ -4,23 +4,34 @@ import jakarta.annotation.PostConstruct;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 import org.springframework.stereotype.Service;
+import ru.k6lab.core.k6config.LiveControlPlan;
 import ru.k6lab.core.util.ZipUtil;
 import ru.k6lab.server.common.StorageService;
 import ru.k6lab.server.script.AdminHelper;
 import ru.k6lab.server.script.ScriptService;
 import ru.k6lab.server.script.ScriptVersion;
 
+import java.io.BufferedInputStream;
+import java.io.BufferedOutputStream;
 import java.io.ByteArrayInputStream;
 import java.io.IOException;
+import java.io.InputStream;
 import java.nio.charset.StandardCharsets;
+import java.nio.file.Files;
+import java.nio.file.Path;
 import java.util.Comparator;
-import java.util.Map;
+import java.util.HashSet;
 import java.util.Objects;
+import java.util.Set;
 import java.util.concurrent.ConcurrentHashMap;
+import java.util.zip.ZipEntry;
+import java.util.zip.ZipInputStream;
+import java.util.zip.ZipOutputStream;
 
 /**
  * Архив для запуска: версия скрипта + __admin/admin.js рядом с entrypoint. Код пользовательского скрипта не
- * меняется. Архив собирается один раз на версию (с проверкой sha256) и раздаётся агентам по одноразовым подписанным ссылкам.
+ * меняется. Архив собирается один раз на версию потоковым копированием на диске (без загрузки больших CSV-файлов
+ * данных в кучу JVM) и раздаётся агентам по одноразовым подписанным ссылкам.
  */
 @Service
 public class RunArtifactService {
@@ -28,6 +39,7 @@ public class RunArtifactService {
     private static final Logger log = LoggerFactory.getLogger(RunArtifactService.class);
     private static final String CATEGORY = "run-artifacts";
     private static final int MAX_CACHE_ENTRIES = 200;
+    private static final int STREAM_BUFFER_SIZE = 65_536;
 
     public record Artifact(String storageKey, String sha256, long size) {
     }
@@ -78,21 +90,91 @@ public class RunArtifactService {
                 cache.remove(versionId, cur);
                 deleteQuietly(cur.artifact().storageKey());
             }
-            Map<String, byte[]> files = ZipUtil.readAll(new ByteArrayInputStream(scripts.zipBytes(v)));
-            files.put(AdminHelper.PATH, helper.content());
-            // обёртка живого управления интенсивностью (используется только запусками в живом режиме)
-            if (v.getEntrypoint() != null && !v.getEntrypoint().isBlank()) {
-                files.put(ru.k6lab.core.k6config.LiveControlPlan.ENTRYPOINT,
-                        ru.k6lab.core.k6config.LiveControlPlan.entrypointSource(v.getEntrypoint())
-                                .getBytes(StandardCharsets.UTF_8));
+            Path tempZip = Files.createTempFile("k6lab-run-artifact-", ".zip");
+            try {
+                streamBuildZip(v, tempZip);
+                StorageService.StoredFile stored;
+                try (InputStream fis = new BufferedInputStream(Files.newInputStream(tempZip), STREAM_BUFFER_SIZE)) {
+                    stored = storage.store(CATEGORY, "v" + versionId + "-l1.zip", fis);
+                }
+                Artifact a = new Artifact(stored.key(), stored.sha256(), stored.size());
+                evictIfNeeded(versionId);
+                cache.put(versionId, new CachedEntry(v.getSha256(), v.getEntrypoint(), a, System.nanoTime()));
+                return a;
+            } finally {
+                try {
+                    Files.deleteIfExists(tempZip);
+                } catch (IOException ignored) {
+                }
             }
-            byte[] zip = ZipUtil.write(files);
-            var stored = storage.store(CATEGORY, "v" + versionId + "-l1.zip", new ByteArrayInputStream(zip));
-            Artifact a = new Artifact(stored.key(), stored.sha256(), stored.size());
-            evictIfNeeded(versionId);
-            cache.put(versionId, new CachedEntry(v.getSha256(), v.getEntrypoint(), a, System.nanoTime()));
-            return a;
         }
+    }
+
+    private InputStream openSourceZip(ScriptVersion v) throws IOException {
+        if (v.getStorageKey() != null && !v.getStorageKey().isBlank() && storage.exists(v.getStorageKey())) {
+            return storage.open(v.getStorageKey());
+        }
+        return new ByteArrayInputStream(scripts.zipBytes(v));
+    }
+
+    private void streamBuildZip(ScriptVersion v, Path targetZip) throws IOException {
+        byte[] buf = new byte[STREAM_BUFFER_SIZE];
+        Set<String> seen = new HashSet<>();
+        int entries = 0;
+        long totalBytes = 0L;
+        try (InputStream rawIn = openSourceZip(v);
+             ZipInputStream zis = new ZipInputStream(new BufferedInputStream(rawIn, STREAM_BUFFER_SIZE), StandardCharsets.UTF_8);
+             ZipOutputStream zos = new ZipOutputStream(
+                     new BufferedOutputStream(Files.newOutputStream(targetZip), STREAM_BUFFER_SIZE), StandardCharsets.UTF_8)) {
+            ZipEntry entry;
+            while ((entry = zis.getNextEntry()) != null) {
+                if (++entries > ZipUtil.MAX_ENTRIES) {
+                    throw new IllegalArgumentException("В архиве слишком много файлов (максимум " + ZipUtil.MAX_ENTRIES + ")");
+                }
+                if (entry.isDirectory()) {
+                    zis.closeEntry();
+                    continue;
+                }
+                String safe = ZipUtil.safePath(entry.getName());
+                if (safe == null
+                        || AdminHelper.PATH.equals(safe)
+                        || LiveControlPlan.ENTRYPOINT.equals(safe)
+                        || !seen.add(safe)) {
+                    zis.closeEntry();
+                    continue;
+                }
+                ZipEntry outEntry = new ZipEntry(safe);
+                outEntry.setTime(0);
+                zos.putNextEntry(outEntry);
+                int n;
+                while ((n = zis.read(buf)) >= 0) {
+                    if (n == 0) {
+                        continue;
+                    }
+                    totalBytes += n;
+                    if (totalBytes > ZipUtil.MAX_TOTAL_BYTES) {
+                        throw new IllegalArgumentException("Архив слишком большой (лимит " + (ZipUtil.MAX_TOTAL_BYTES >> 20) + " МБ)");
+                    }
+                    zos.write(buf, 0, n);
+                }
+                zos.closeEntry();
+                zis.closeEntry();
+            }
+
+            writeGeneratedEntry(zos, AdminHelper.PATH, helper.content());
+            if (v.getEntrypoint() != null && !v.getEntrypoint().isBlank()) {
+                writeGeneratedEntry(zos, LiveControlPlan.ENTRYPOINT,
+                        LiveControlPlan.entrypointSource(v.getEntrypoint()).getBytes(StandardCharsets.UTF_8));
+            }
+        }
+    }
+
+    private static void writeGeneratedEntry(ZipOutputStream zos, String path, byte[] bytes) throws IOException {
+        ZipEntry ze = new ZipEntry(path);
+        ze.setTime(0);
+        zos.putNextEntry(ze);
+        zos.write(bytes);
+        zos.closeEntry();
     }
 
     private boolean isValid(CachedEntry entry, ScriptVersion v) {

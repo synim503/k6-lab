@@ -66,6 +66,14 @@ export function SshCredentialsPage() {
     queryFn: () => apiFetch('/api/v1/ssh-credentials'),
   });
 
+  const invalidateSshDependents = () => {
+    qc.invalidateQueries({ queryKey: ['ssh-credentials'] });
+    qc.invalidateQueries({ queryKey: ['generators'] });
+    qc.invalidateQueries({ queryKey: ['generator'] });
+    qc.invalidateQueries({ queryKey: ['git-repos'] });
+    qc.invalidateQueries({ queryKey: ['schedule'] });
+  };
+
   const saveMut = useMutation({
     mutationFn: () =>
       apiFetch('/api/v1/ssh-credentials', {
@@ -88,7 +96,7 @@ export function SshCredentialsPage() {
     onSuccess: () => {
       toast.success('SSH-учётка сохранена');
       setModalOpen(false);
-      qc.invalidateQueries({ queryKey: ['ssh-credentials'] });
+      invalidateSshDependents();
     },
     onError: (e: Error) => toast.error(e.message),
   });
@@ -97,7 +105,7 @@ export function SshCredentialsPage() {
     mutationFn: (id: number) => apiFetch(`/api/v1/ssh-credentials/${id}/delete`, { method: 'POST' }),
     onSuccess: () => {
       toast.success('SSH-учётка удалена');
-      qc.invalidateQueries({ queryKey: ['ssh-credentials'] });
+      invalidateSshDependents();
     },
     onError: (e: Error) => toast.error(e.message),
   });
@@ -106,7 +114,7 @@ export function SshCredentialsPage() {
     mutationFn: (id: number) => apiFetch(`/api/v1/ssh-credentials/known-hosts/${id}/delete`, { method: 'POST' }),
     onSuccess: () => {
       toast.success('Отпечаток хоста удалён из доверенных');
-      qc.invalidateQueries({ queryKey: ['ssh-credentials'] });
+      invalidateSshDependents();
     },
     onError: (e: Error) => toast.error(e.message),
   });
@@ -216,6 +224,7 @@ export function SshCredentialsPage() {
                       <Button
                         variant="ghost"
                         size="xs"
+                        loading={deleteMut.isPending && deleteMut.variables === c.id}
                         onClick={async () => {
                           const ok = await confirm({
                             title: 'Удалить SSH-учётку',
@@ -275,7 +284,7 @@ export function SshCredentialsPage() {
                       <Button
                         variant="outline"
                         size="xs"
-                        loading={forgetHostMut.isPending}
+                        loading={forgetHostMut.isPending && forgetHostMut.variables === h.id}
                         onClick={() => forgetHostMut.mutate(h.id)}
                       >
                         Забыть ключ

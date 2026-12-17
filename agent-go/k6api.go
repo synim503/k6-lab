@@ -1,12 +1,21 @@
 package main
 
 import (
-	"bytes"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
+	"net"
 	"net/http"
+	"strings"
+	"sync/atomic"
+	"syscall"
 	"time"
+)
+
+const (
+	k6StartupRetryWindow = 2500 * time.Millisecond
+	k6StartupRetryStep   = 100 * time.Millisecond
 )
 
 var k6HTTPClient = &http.Client{
@@ -20,8 +29,10 @@ var k6HTTPClient = &http.Client{
 
 // REST API k6 (--address 127.0.0.1:port): статус, счётчики и управление (pause/resume/scale).
 type K6Api struct {
-	base string
-	http *http.Client
+	base       string
+	http       *http.Client
+	ready      atomic.Bool
+	deadlineNs atomic.Int64
 }
 
 type K6State struct {
@@ -32,11 +43,69 @@ type K6State struct {
 }
 
 func NewK6Api(port int) *K6Api {
-	return &K6Api{base: fmt.Sprintf("http://127.0.0.1:%d", port), http: k6HTTPClient}
+	api := &K6Api{
+		base: fmt.Sprintf("http://127.0.0.1:%d", port),
+		http: k6HTTPClient,
+	}
+	api.deadlineNs.Store(time.Now().Add(k6StartupRetryWindow).UnixNano())
+	return api
+}
+
+func isK6DialError(err error) bool {
+	if err == nil {
+		return false
+	}
+	var opErr *net.OpError
+	if errors.As(err, &opErr) && opErr.Op == "dial" {
+		return true
+	}
+	return errors.Is(err, syscall.ECONNREFUSED)
+}
+
+func (a *K6Api) doWithStartupRetry(makeReq func() (*http.Request, error)) (*http.Response, error) {
+	req, err := makeReq()
+	if err != nil {
+		return nil, err
+	}
+	resp, err := a.http.Do(req)
+	if err == nil {
+		a.ready.Store(true)
+		return resp, nil
+	}
+	if a.ready.Load() || !isK6DialError(err) {
+		return nil, err
+	}
+	dl := a.deadlineNs.Load()
+	if dl == 0 {
+		cand := time.Now().Add(k6StartupRetryWindow).UnixNano()
+		if a.deadlineNs.CompareAndSwap(0, cand) {
+			dl = cand
+		} else {
+			dl = a.deadlineNs.Load()
+		}
+	}
+	for time.Now().UnixNano() < dl {
+		time.Sleep(k6StartupRetryStep)
+		req, rerr := makeReq()
+		if rerr != nil {
+			return nil, rerr
+		}
+		resp, err = a.http.Do(req)
+		if err == nil {
+			a.ready.Store(true)
+			return resp, nil
+		}
+		if !isK6DialError(err) {
+			return nil, err
+		}
+	}
+	return nil, err
 }
 
 func (a *K6Api) get(path string, out any) error {
-	r, err := a.http.Get(a.base + path)
+	r, err := a.doWithStartupRetry(func() (*http.Request, error) {
+		return http.NewRequest(http.MethodGet, a.base+path, nil)
+	})
 	if err != nil {
 		return err
 	}
@@ -86,12 +155,14 @@ func (a *K6Api) Counter(metric string) (int64, error) {
 }
 
 func (a *K6Api) patch(body string) error {
-	req, err := http.NewRequest(http.MethodPatch, a.base+"/v1/status", bytes.NewBufferString(body))
-	if err != nil {
-		return err
-	}
-	req.Header.Set("Content-Type", "application/json")
-	r, err := a.http.Do(req)
+	r, err := a.doWithStartupRetry(func() (*http.Request, error) {
+		req, err := http.NewRequest(http.MethodPatch, a.base+"/v1/status", strings.NewReader(body))
+		if err != nil {
+			return nil, err
+		}
+		req.Header.Set("Content-Type", "application/json")
+		return req, nil
+	})
 	if err != nil {
 		return err
 	}

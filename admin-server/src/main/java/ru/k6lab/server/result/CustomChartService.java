@@ -85,10 +85,15 @@ public class CustomChartService {
     }
 
     static String expand(String promql, long runId, long rangeSec, long stepRangeSec, Map<String, String> vars) {
+        return expand(promql, runId, rangeSec, Math.max(60L, rangeSec), stepRangeSec, vars);
+    }
+
+    static String expand(String promql, long runId, long rangeSec, long rateRangeSec, long stepRangeSec, Map<String, String> vars) {
         if (promql == null || promql.isEmpty()) {
             return "";
         }
         long effRangeSec = Math.max(1L, rangeSec);
+        long effRateSec = Math.max(60L, Math.max(effRangeSec, rateRangeSec));
         long effStepSec = Math.max(1L, stepRangeSec > 0 ? stepRangeSec : effRangeSec);
         String runIdStr = String.valueOf(runId);
         String s = substituteVariables(promql, runId, vars);
@@ -98,6 +103,9 @@ public class CustomChartService {
                 .replace("{{step_range_ms}}", String.valueOf(effStepSec * 1000L))
                 .replace("{{step_range_s}}", String.valueOf(effStepSec))
                 .replace("{{step_range}}", effStepSec + "s")
+                .replace("{{rate_range_ms}}", String.valueOf(effRateSec * 1000L))
+                .replace("{{rate_range_s}}", String.valueOf(effRateSec))
+                .replace("{{rate_range}}", effRateSec + "s")
                 .replace("{{range_ms}}", String.valueOf(effRangeSec * 1000L))
                 .replace("{{range_s}}", String.valueOf(effRangeSec))
                 .replace("{{range}}", effRangeSec + "s")
@@ -106,6 +114,9 @@ public class CustomChartService {
                 .replace("{step_range_ms}", String.valueOf(effStepSec * 1000L))
                 .replace("{step_range_s}", String.valueOf(effStepSec))
                 .replace("{step_range}", effStepSec + "s")
+                .replace("{rate_range_ms}", String.valueOf(effRateSec * 1000L))
+                .replace("{rate_range_s}", String.valueOf(effRateSec))
+                .replace("{rate_range}", effRateSec + "s")
                 .replace("{range_ms}", String.valueOf(effRangeSec * 1000L))
                 .replace("{range_s}", String.valueOf(effRangeSec))
                 .replace("{range}", effRangeSec + "s");
@@ -145,7 +156,7 @@ public class CustomChartService {
                 }
             });
         }
-        return GrafanaDashboardImport.substitute(name, shown);
+        return GrafanaDashboardImport.substituteText(name, shown);
     }
 
     /** Объединение переменных: локальные переменные графика имеют приоритет над общими переменными скрипта. */
@@ -216,6 +227,7 @@ public class CustomChartService {
         int push = settings.pushIntervalSec();
         final int step = (int) Math.max(push, (long) Math.ceil(total / (double) MAX_POINTS));
         final long window = Math.max(Math.max(15L, 3L * push), step);
+        final long rateWindow = Math.max(window, Math.max(60L, 4L * step));
         Map<String, String> scriptVars = variables.map(run.getScriptId());
         final long t0 = baseStart.getEpochSecond();
         final long minTs = queryStart.getEpochSecond();
@@ -240,7 +252,7 @@ public class CustomChartService {
                             continue;
                         }
                         List<PrometheusClient.Series> raw = prom.rangeSeries(
-                                p, expand(q.promql(), run.getId(), window, total, vars), queryStart, end, step);
+                                p, expand(q.promql(), run.getId(), window, rateWindow, total, vars), queryStart, end, step);
                         for (PrometheusClient.Series sr : raw) {
                             String label = seriesName(q.legend(), sr.labels(), sr.labelText(), raw.size());
                             List<RunSeriesService.Pt> mapped = sr.points().stream()
@@ -334,6 +346,7 @@ public class CustomChartService {
         int push = settings.pushIntervalSec();
         final int step = (int) Math.max(push, (long) Math.ceil(total / (double) MAX_POINTS));
         final long window = Math.max(Math.max(15L, 3L * push), step);
+        final long rateWindow = Math.max(window, Math.max(60L, 4L * step));
         final long t0 = baseStart.getEpochSecond();
         final long minTs = queryStart.getEpochSecond();
         final long maxTs = end.getEpochSecond();
@@ -359,7 +372,7 @@ public class CustomChartService {
                         return null;
                     }
                     List<PrometheusClient.Series> raw = prom.rangeSeries(
-                            p, expand(cc.promql(), run.getId(), window, total, effectiveVars), queryStart, end, step);
+                            p, expand(cc.promql(), run.getId(), window, rateWindow, total, effectiveVars), queryStart, end, step);
                     for (PrometheusClient.Series sr : raw) {
                         String label = seriesName("", sr.labels(), sr.labelText(), raw.size());
                         if (label == null || label.isBlank()) {
@@ -479,13 +492,14 @@ public class CustomChartService {
         long total = Math.max(1, end.getEpochSecond() - start.getEpochSecond());
         int step = (int) Math.max(push, (long) Math.ceil(total / (double) MAX_POINTS));
         long window = Math.max(Math.max(15L, 3L * push), step);
+        long rateWindow = Math.max(window, Math.max(60L, 4L * step));
 
         List<QueryDiag> diags = new ArrayList<>();
         if (queries.stream().noneMatch(q -> source(q.sourceId()).queryable())) {
             for (int i = 0; i < queries.size(); i++) {
                 ChartTemplateStore.Query q = queries.get(i);
                 String raw = q.promql() == null ? "" : q.promql().strip();
-                String exp = raw.isEmpty() ? "" : expand(raw, effectiveRunId, window, total, vars);
+                String exp = raw.isEmpty() ? "" : expand(raw, effectiveRunId, window, rateWindow, total, vars);
                 diags.add(new QueryDiag(i, raw, exp, q.legend() == null ? "" : q.legend().strip(), 0, List.of(), null));
             }
             return new PreviewResult(false, renderedTitle, null, windowLabel, 0, elapsedMs(tStartNs),
@@ -502,7 +516,7 @@ public class CustomChartService {
                 diags.add(new QueryDiag(i, "", "", leg, 0, List.of(), "Пустой запрос"));
                 continue;
             }
-            String expanded = expand(raw, effectiveRunId, window, total, vars);
+            String expanded = expand(raw, effectiveRunId, window, rateWindow, total, vars);
             try {
                 List<PrometheusClient.Series> rawSeries = prom.rangeSeries(source(q.sourceId()), expanded, start, end, step);
                 TreeSet<String> labelKeys = new TreeSet<>();

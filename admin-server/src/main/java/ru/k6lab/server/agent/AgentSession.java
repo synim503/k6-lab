@@ -44,7 +44,10 @@ public class AgentSession {
             recordPingSent(p.pingId());
         }
         try {
-            ws.sendMessage(new TextMessage(ProtocolCodec.encode(message)));
+            TextMessage payload = new TextMessage(ProtocolCodec.encode(message));
+            synchronized (ws) {
+                ws.sendMessage(payload);
+            }
         } catch (IOException | RuntimeException e) {
             if (message instanceof Messages.Ping p && p.pingId() != null) {
                 pendingPings.remove(p.pingId());
@@ -148,6 +151,87 @@ public class AgentSession {
         synchronized (samples) {
             samples.clear();
         }
+    }
+
+    private final Object clockSyncLock = new Object();
+    private java.util.concurrent.CompletableFuture<Long> inFlightClockSync;
+
+    /**
+     * Координирует замер расхождения часов агента: параллельные запуски на одном генераторе (maxConcurrentRuns > 1)
+     * разделяют один общий in-flight замер и не сбрасывают выборку друг другу.
+     */
+    public java.util.concurrent.CompletableFuture<Long> measureClockOffsetAsync(java.util.concurrent.Executor pool, long maxSkewMs) {
+        Long cur = clockOffsetMs();
+        if (cur != null && Math.abs(cur) <= maxSkewMs && lastSampleAgeMs() < 60_000) {
+            return java.util.concurrent.CompletableFuture.completedFuture(cur);
+        }
+        java.util.concurrent.CompletableFuture<Long> fut;
+        boolean owner = false;
+        synchronized (clockSyncLock) {
+            cur = clockOffsetMs();
+            if (cur != null && Math.abs(cur) <= maxSkewMs && lastSampleAgeMs() < 60_000) {
+                return java.util.concurrent.CompletableFuture.completedFuture(cur);
+            }
+            if (inFlightClockSync == null) {
+                fut = new java.util.concurrent.CompletableFuture<>();
+                inFlightClockSync = fut;
+                owner = true;
+            } else {
+                fut = inFlightClockSync;
+            }
+        }
+        if (owner) {
+            final java.util.concurrent.CompletableFuture<Long> ownFut = fut;
+            try {
+                pool.execute(() -> {
+                    try {
+                        ownFut.complete(performClockMeasurement());
+                    } catch (Throwable t) {
+                        ownFut.completeExceptionally(t);
+                    } finally {
+                        synchronized (clockSyncLock) {
+                            if (inFlightClockSync == ownFut) {
+                                inFlightClockSync = null;
+                            }
+                        }
+                    }
+                });
+            } catch (RuntimeException e) {
+                synchronized (clockSyncLock) {
+                    if (inFlightClockSync == ownFut) {
+                        inFlightClockSync = null;
+                    }
+                }
+                ownFut.completeExceptionally(e);
+            }
+        }
+        return fut;
+    }
+
+    private Long performClockMeasurement() {
+        resetOffsetSamples();
+        for (int i = 0; i < 5; i++) {
+            try {
+                send(new Messages.Ping("clk-start-" + System.nanoTime(), System.currentTimeMillis()));
+            } catch (RuntimeException e) {
+                break;
+            }
+        }
+        long deadline = System.currentTimeMillis() + 2500;
+        while (System.currentTimeMillis() < deadline && clockOffsetMs() == null) {
+            try {
+                Thread.sleep(50);
+            } catch (InterruptedException e) {
+                Thread.currentThread().interrupt();
+                break;
+            }
+        }
+        try {
+            Thread.sleep(300); // дать прийти остальным ответам: берётся замер с наименьшей задержкой
+        } catch (InterruptedException e) {
+            Thread.currentThread().interrupt();
+        }
+        return clockOffsetMs();
     }
 
     /** Сколько мс прошло с последнего отправленного PING по монотонным часам (Long.MAX_VALUE, если ещё не отправлялся). */

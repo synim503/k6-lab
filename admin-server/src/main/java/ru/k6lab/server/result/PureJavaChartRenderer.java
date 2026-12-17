@@ -299,11 +299,31 @@ final class PureJavaChartRenderer {
         if (textWidth(s, bold, sizePx) <= maxW) {
             return s;
         }
-        String out = s;
-        while (out.length() > 1 && textWidth(out + "…", bold, sizePx) > maxW) {
-            out = out.substring(0, out.length() - 1);
+        float ellipsisAdv = glyph(bold, sizePx, '…').advance();
+        float budget = maxW - ellipsisAdv;
+        float sum = 0f;
+        int lastEnd = 0;
+        for (int i = 0; i < s.length(); ) {
+            int cp = s.codePointAt(i);
+            int next = i + Character.charCount(cp);
+            float adv = glyph(bold, sizePx, cp).advance();
+            if (lastEnd > 0 && Math.round(sum + adv) > budget) {
+                break;
+            }
+            sum += adv;
+            lastEnd = next;
+            if (Math.round(sum) > budget) {
+                break;
+            }
+            i = next;
         }
-        return out + "…";
+        if (lastEnd <= 0) {
+            lastEnd = s.offsetByCodePoints(0, 1);
+        }
+        if (lastEnd >= s.length()) {
+            return s;
+        }
+        return s.substring(0, lastEnd) + "…";
     }
 
     private static final class Canvas {

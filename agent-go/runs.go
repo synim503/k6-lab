@@ -19,6 +19,7 @@ import (
 	"path/filepath"
 	"regexp"
 	"sort"
+	"strconv"
 	"strings"
 	"sync"
 	"syscall"
@@ -83,12 +84,40 @@ type Run struct {
 	softPaused    bool
 }
 
+func matchesOrphanK6Cmdline(cmdline []byte, runDir string) bool {
+	if len(cmdline) == 0 || runDir == "" {
+		return false
+	}
+	args := strings.Split(string(cmdline), "\x00")
+	if len(args) == 0 || strings.TrimSpace(args[0]) == "" {
+		return false
+	}
+	exeBase := strings.ToLower(filepath.Base(strings.ReplaceAll(args[0], "\\", "/")))
+	if !strings.Contains(exeBase, "k6") {
+		return false
+	}
+	normDir := strings.TrimRight(filepath.ToSlash(runDir), "/")
+	if normDir == "" {
+		return false
+	}
+	prefix := normDir + "/"
+	for _, arg := range args[1:] {
+		normArg := filepath.ToSlash(arg)
+		if normArg == normDir || strings.HasPrefix(normArg, prefix) {
+			return true
+		}
+	}
+	return false
+}
+
 func NewRunManager(cfg *Config, emit func(factory func(seq int64) any)) *RunManager {
-	// При старте чистим временные каталоги run, оставшиеся от прежнего аварийно завершившегося процесса
+	// При старте завершаем оставшиеся осиротевшие процессы k6 и чистим временные каталоги run от прежнего процесса агента
 	runsRoot := filepath.Join(cfg.Home, "runs")
 	if entries, err := os.ReadDir(runsRoot); err == nil {
 		for _, e := range entries {
-			_ = os.RemoveAll(filepath.Join(runsRoot, e.Name()))
+			runDir := filepath.Join(runsRoot, e.Name())
+			cleanupOrphanRunProcess(runDir)
+			_ = os.RemoveAll(runDir)
 		}
 	}
 	return &RunManager{
@@ -275,8 +304,6 @@ func (m *RunManager) Shutdown() {
 		r.liveSrv = nil
 		proxy := r.proxy
 		r.proxy = nil
-		logs := r.logs
-		r.logs = nil
 		r.mu.Unlock()
 		r.killQuietly()
 		if liveSrv != nil {
@@ -285,11 +312,17 @@ func (m *RunManager) Shutdown() {
 		if proxy != nil {
 			proxy.Close()
 		}
+	}
+	m.wg.Wait()
+	for _, r := range list {
+		r.mu.Lock()
+		logs := r.logs
+		r.logs = nil
+		r.mu.Unlock()
 		if logs != nil {
 			logs.Close()
 		}
 	}
-	m.wg.Wait()
 }
 
 // ------------------------------------------------------------------ команды
@@ -368,13 +401,24 @@ func (m *RunManager) HandleCommand(typ string, raw []byte) CmdAck {
 				case "PAUSE":
 					r.mu.Lock()
 					seg := r.segmented
-					if seg && !r.softPaused {
-						r.pausedVus = r.lastScaleVus
-						r.softPaused = true
-					}
+					alreadySoftPaused := r.softPaused
+					pauseVus := r.lastScaleVus
 					r.mu.Unlock()
 					if seg {
+						if !alreadySoftPaused {
+							if st, serr := api.Status(); serr == nil && st.Vus > 0 {
+								pauseVus = int(st.Vus)
+							}
+						}
 						err = api.ScaleVus(0)
+						if err == nil {
+							r.mu.Lock()
+							if !r.softPaused {
+								r.pausedVus = pauseVus
+								r.softPaused = true
+							}
+							r.mu.Unlock()
+						}
 					} else {
 						err = api.Pause(true)
 					}
@@ -385,19 +429,41 @@ func (m *RunManager) HandleCommand(typ string, raw []byte) CmdAck {
 					if restore <= 0 {
 						restore = r.lastScaleVus
 					}
-					r.softPaused = false
 					r.mu.Unlock()
 					if seg {
 						err = api.ScaleVus(restore)
+						if err == nil {
+							r.mu.Lock()
+							r.softPaused = false
+							r.lastScaleVus = restore
+							r.mu.Unlock()
+						}
 					} else {
 						err = api.Pause(false)
+						if err == nil {
+							r.mu.Lock()
+							r.softPaused = false
+							r.mu.Unlock()
+						}
 					}
 				default:
 					r.mu.Lock()
-					r.lastScaleVus = c.Vus
-					r.softPaused = false
+					if r.softPaused {
+						r.pausedVus = c.Vus
+						r.lastScaleVus = c.Vus
+						r.mu.Unlock()
+						break
+					}
 					r.mu.Unlock()
 					err = api.ScaleVus(c.Vus)
+					if err == nil {
+						r.mu.Lock()
+						if r.softPaused {
+							r.pausedVus = c.Vus
+						}
+						r.lastScaleVus = c.Vus
+						r.mu.Unlock()
+					}
 				}
 			}
 		}
@@ -424,17 +490,27 @@ func (m *RunManager) HandleCommand(typ string, raw []byte) CmdAck {
 			return ackErr(c.CmdID, err.Error())
 		}
 		if c.Vus != nil {
-			r.mu.Lock()
-			r.lastScaleVus = *c.Vus
-			r.softPaused = false
-			r.mu.Unlock()
 			api, err := r.apiClient()
 			if err != nil {
 				return ackErr(c.CmdID, err.Error())
 			}
+			r.mu.Lock()
+			if r.softPaused {
+				r.pausedVus = *c.Vus
+				r.lastScaleVus = *c.Vus
+				r.mu.Unlock()
+				return ackOK(c.CmdID)
+			}
+			r.mu.Unlock()
 			if err := api.ScaleVus(*c.Vus); err != nil {
 				return ackErr(c.CmdID, err.Error())
 			}
+			r.mu.Lock()
+			if r.softPaused {
+				r.pausedVus = *c.Vus
+			}
+			r.lastScaleVus = *c.Vus
+			r.mu.Unlock()
 		}
 		return ackOK(c.CmdID)
 	}
@@ -665,15 +741,17 @@ func (m *RunManager) prepareSteps(r *Run) error {
 		return err
 	}
 
-	// нарезка данных (SPLIT) пропорционально своему execution segment
+	// разбор execution segment и нарезка данных (SPLIT) пропорционально своему сегменту
+	segStart, segEnd := Fraction{bigInt(0), bigInt(1)}, Fraction{bigInt(1), bigInt(1)}
+	if segRaw := strings.TrimSpace(p.ExecutionSegment); segRaw != "" {
+		if segStart, segEnd, err = parseSegment(segRaw); err != nil {
+			return err
+		}
+	}
+	segmented := !(segStart.isZero() && segEnd.isOne())
+
 	var notes []string
 	if len(p.DataRules) > 0 {
-		start, end := Fraction{bigInt(0), bigInt(1)}, Fraction{bigInt(1), bigInt(1)}
-		if strings.TrimSpace(p.ExecutionSegment) != "" {
-			if start, end, err = parseSegment(p.ExecutionSegment); err != nil {
-				return err
-			}
-		}
 		for _, rule := range p.DataRules {
 			if !strings.EqualFold(rule.Mode, "SPLIT") {
 				continue
@@ -685,7 +763,7 @@ func (m *RunManager) prepareSteps(r *Run) error {
 			if st, e := os.Stat(file); e != nil || st.IsDir() {
 				return fmt.Errorf("Файл данных %s не найден в архиве", rule.Path)
 			}
-			total, from, to, e := splitData(file, start, end, rule.HasHeader)
+			total, from, to, e := splitData(file, segStart, segEnd, rule.HasHeader)
 			if e != nil {
 				return e
 			}
@@ -703,21 +781,36 @@ func (m *RunManager) prepareSteps(r *Run) error {
 		secretValues = append(secretValues, v)
 	}
 	if p.Prometheus != nil {
-		for _, v := range p.Prometheus.Headers {
-			secretValues = append(secretValues, v)
+		for k, v := range p.Prometheus.Headers {
+			if isSecretHeaderName(k) {
+				secretValues = append(secretValues, v)
+			}
 		}
 	}
 	if st, err := os.Stat(m.cfg.K6Path); err != nil || st.IsDir() {
 		return fmt.Errorf("k6 не найден или не исполняемый: %s", m.cfg.K6Path)
 	}
-	seg := strings.TrimSpace(p.ExecutionSegment)
 	initVus := parseInitialExternallyControlledVus(cfgJSON)
+	if segmented {
+		initVus = scaleVusBySegment(initVus, segStart, segEnd)
+	}
 	r.mu.Lock()
 	r.env, r.masker, r.notes = env, NewMasker(secretValues), notes
-	r.segmented = seg != "" && seg != "0:1"
+	r.segmented = segmented
 	r.lastScaleVus = initVus
 	r.mu.Unlock()
 	return nil
+}
+
+func isSecretHeaderName(name string) bool {
+	low := strings.ToLower(strings.TrimSpace(name))
+	if low == "authorization" || low == "proxy-authorization" {
+		return true
+	}
+	return strings.Contains(low, "token") ||
+		strings.Contains(low, "key") ||
+		strings.Contains(low, "secret") ||
+		strings.Contains(low, "pass")
 }
 
 func parseInitialExternallyControlledVus(cfgJSON []byte) int {
@@ -739,7 +832,7 @@ func parseInitialExternallyControlledVus(cfgJSON []byte) int {
 	return best
 }
 
-// download скачивает архив скрипта и потоково считает его SHA-256 через io.TeeReader за один проход без повторного чтения файла с диска.
+// download скачивает архив скрипта с ограничением размера maxZipBytes и потоково считает его SHA-256 через io.TeeReader за один проход.
 func (m *RunManager) download(ctx context.Context, url, target string) (string, error) {
 	req, err := http.NewRequestWithContext(ctx, http.MethodGet, url, nil)
 	if err != nil {
@@ -753,18 +846,27 @@ func (m *RunManager) download(ctx context.Context, url, target string) (string, 
 	if resp.StatusCode != 200 {
 		return "", fmt.Errorf("Не удалось скачать архив скрипта: HTTP %d", resp.StatusCode)
 	}
+	if resp.ContentLength > maxZipBytes {
+		return "", fmt.Errorf("Архив скрипта слишком большой (%d байт > %d)", resp.ContentLength, maxZipBytes)
+	}
 	f, err := os.Create(target)
 	if err != nil {
 		return "", err
 	}
 	h := sha256.New()
-	_, copyErr := io.Copy(f, io.TeeReader(resp.Body, h))
+	written, copyErr := io.Copy(f, io.TeeReader(io.LimitReader(resp.Body, maxZipBytes+1), h))
 	closeErr := f.Close()
 	if copyErr != nil {
+		_ = os.Remove(target)
 		return "", copyErr
 	}
 	if closeErr != nil {
+		_ = os.Remove(target)
 		return "", closeErr
+	}
+	if written > maxZipBytes {
+		_ = os.Remove(target)
+		return "", fmt.Errorf("Архив скрипта превышает лимит %d байт", maxZipBytes)
 	}
 	return hex.EncodeToString(h.Sum(nil)), nil
 }
@@ -828,7 +930,13 @@ func (m *RunManager) launch(r *Run) {
 		(pr.ClassicHistograms || len(pr.AllowMetrics) > 0 || len(pr.KeepHistograms) > 0 || hasLiveSrv) {
 		// k6 шлёт метрики локальному приёмнику: фильтрация allowMetrics/keepHistograms и (при classicHistograms) перевод в классические корзины.
 		// Параметры classic и allow передаются ДО старта приёма запросов.
-		proxy, perr := StartRWProxyWithOpts(pr.URL, pr.Headers, pr.ClassicHistograms, pr.AllowMetrics, pr.KeepHistograms)
+		var customTagKeys []string
+		for k := range p.Tags {
+			if k != "scenario" && strings.TrimSpace(k) != "" {
+				customTagKeys = append(customTagKeys, k)
+			}
+		}
+		proxy, perr := StartRWProxyWithOpts(pr.URL, pr.Headers, pr.ClassicHistograms, pr.AllowMetrics, pr.KeepHistograms, customTagKeys...)
 		if perr != nil {
 			err = fmt.Errorf("не удалось запустить приёмник метрик: %w", perr)
 			goto failed
@@ -921,6 +1029,7 @@ func (m *RunManager) launch(r *Run) {
 		}
 
 		pid := int64(cmd.Process.Pid)
+		_ = os.WriteFile(filepath.Join(r.dir, "k6.pid"), []byte(strconv.FormatInt(pid, 10)+"\n"), 0o644)
 		pollStop := make(chan struct{})
 		pollDone := make(chan struct{})
 		r.mu.Lock()
@@ -1199,6 +1308,7 @@ func (m *RunManager) awaitExit(r *Run, cmd *exec.Cmd, wg *sync.WaitGroup, outR, 
 	code, sig := exitInfo(cmd)
 	// Зачищаем оставшиеся дочерние процессы в группе (-pgid), порождённые расширениями k6
 	_ = killProcessGroup(cmd)
+	_ = os.Remove(filepath.Join(r.dir, "k6.pid"))
 	donePipe := make(chan struct{})
 	go func() {
 		wg.Wait()
@@ -1540,28 +1650,45 @@ func resolveSecrets(env, secrets map[string]string) (map[string]string, error) {
 
 // ------------------------------------------------------------------ утилиты
 
-// reservePort выбирает свободный порт на loopback и резервирует его под m.mu до завершения запуска,
-// исключая TOCTOU-коллизию между двумя одновременно стартующими тестами на одном агенте.
+const (
+	k6ApiPortMin = 16565
+	k6ApiPortMax = 26565
+)
+
+// reservePort выбирает свободный порт на loopback из безопасного диапазона 16565..26565 (вне системных и эфемерных портов ОС)
+// и резервирует его под m.mu до завершения запуска, исключая TOCTOU-коллизию.
 func (m *RunManager) reservePort(preferred int) (int, error) {
-	if preferred < 1024 {
-		preferred = 1024
-	}
 	m.mu.Lock()
 	defer m.mu.Unlock()
-	base := preferred + rand.Intn(200)
-	for port := base; port < base+500 && port < 65535; port++ {
+	tryBind := func(port int) bool {
 		if m.usedPorts[port] {
-			continue
+			return false
 		}
 		l, err := net.Listen("tcp", fmt.Sprintf("127.0.0.1:%d", port))
-		if err == nil {
-			l.Close()
-			m.usedPorts[port] = true
+		if err != nil {
+			return false
+		}
+		_ = l.Close()
+		m.usedPorts[port] = true
+		return true
+	}
+	if preferred >= k6ApiPortMin && preferred <= k6ApiPortMax {
+		if tryBind(preferred) {
+			return preferred, nil
+		}
+	}
+	span := k6ApiPortMax - k6ApiPortMin + 1
+	start := rand.Intn(span)
+	for i := 0; i < span; i++ {
+		port := k6ApiPortMin + (start+i)%span
+		if tryBind(port) {
 			return port, nil
 		}
 	}
-	return 0, fmt.Errorf("Не нашёлся свободный порт для REST API k6 начиная с %d", preferred)
+	return 0, fmt.Errorf("Не нашёлся свободный порт для REST API k6 в диапазоне %d..%d", k6ApiPortMin, k6ApiPortMax)
 }
+
+var drivePrefixRe = regexp.MustCompile(`^[A-Za-z]:`)
 
 const (
 	maxZipEntries = 50000
@@ -1591,7 +1718,7 @@ func extractZip(archive, dest string) error {
 		for strings.HasPrefix(name, "./") {
 			name = name[2:]
 		}
-		bad := name == "" || strings.HasPrefix(name, "/") || regexp.MustCompile(`^[A-Za-z]:`).MatchString(name)
+		bad := name == "" || strings.HasPrefix(name, "/") || drivePrefixRe.MatchString(name)
 		for _, seg := range strings.Split(name, "/") {
 			if seg == ".." {
 				bad = true
@@ -1622,11 +1749,14 @@ func extractZip(archive, dest string) error {
 			rc.Close()
 			return err
 		}
-		n, err := io.Copy(out, io.LimitReader(rc, maxZipBytes-total+1))
-		out.Close()
-		rc.Close()
-		if err != nil {
-			return err
+		n, copyErr := io.Copy(out, io.LimitReader(rc, maxZipBytes-total+1))
+		closeErr := out.Close()
+		_ = rc.Close()
+		if copyErr != nil {
+			return copyErr
+		}
+		if closeErr != nil {
+			return closeErr
 		}
 		total += n
 		if total > maxZipBytes {

@@ -20,12 +20,11 @@ import java.time.Duration;
 import java.time.Instant;
 import java.util.ArrayList;
 import java.util.Collections;
-import java.util.Comparator;
 import java.util.HashMap;
+import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
 import java.util.TreeSet;
-import java.util.concurrent.ConcurrentHashMap;
 
 /**
  * История метрик запуска из Prometheus: те же точки, что live-поток показывает во время теста (интенсивность, время ответа, ошибки,
@@ -44,21 +43,40 @@ public class RunHistoryService {
     private static final long ACTIVE_REBUILD_TTL_MS = 60_000L;
     private static final int CACHE_RUNS = 20;
 
-    private record TimedHistory(List<String> points, long builtAtMs, boolean terminal) {
+    private record CachedHistory(List<String> points, long builtAtMs, boolean terminal, String signature) {
     }
 
     private final PrometheusClient prom;
     private final SettingsService settings;
     private final RunMonitor monitor;
     private final RunService runService;
-    private final Map<Long, List<String>> cache = new ConcurrentHashMap<>();
-    private final Map<Long, TimedHistory> activeRebuildCache = new ConcurrentHashMap<>();
+    private final Map<Long, CachedHistory> cache = Collections.synchronizedMap(
+            new LinkedHashMap<>(CACHE_RUNS, 0.75f, true) {
+                @Override
+                protected boolean removeEldestEntry(Map.Entry<Long, CachedHistory> eldest) {
+                    return size() > CACHE_RUNS;
+                }
+            }
+    );
+    private final Map<Long, CachedHistory> activeRebuildCache = Collections.synchronizedMap(
+            new LinkedHashMap<>(CACHE_RUNS, 0.75f, true) {
+                @Override
+                protected boolean removeEldestEntry(Map.Entry<Long, CachedHistory> eldest) {
+                    return size() > CACHE_RUNS;
+                }
+            }
+    );
 
     public RunHistoryService(PrometheusClient prom, SettingsService settings, RunMonitor monitor, RunService runService) {
         this.prom = prom;
         this.settings = settings;
         this.monitor = monitor;
         this.runService = runService;
+    }
+
+    private String cacheSignature(Run run, SettingsService.Prometheus p) {
+        RunSnapshot snap = run != null ? runService.snapshot(run) : null;
+        return monitor.customChecksSignature(run, snap) + "|" + (p != null ? String.valueOf(p.queryUrl()) : "");
     }
 
     /** Точки метрик запуска в формате live-сообщений (JSON-строки по времени); пусто, если Prometheus не настроен или данных нет. */
@@ -71,37 +89,38 @@ public class RunHistoryService {
         boolean settled = terminal && run.getFinishedAt() != null
                 && Duration.between(run.getFinishedAt(), Instant.now()).compareTo(SETTLED) > 0;
         Long runId = run.getId();
-        if (settled && runId != null && cache.containsKey(runId)) {
-            return cache.get(runId);
+        String sig = cacheSignature(run, p);
+        if (settled && runId != null) {
+            CachedHistory settledHit = cache.get(runId);
+            if (settledHit != null && sig.equals(settledHit.signature())) {
+                return settledHit.points();
+            }
         }
         long nowMs = System.currentTimeMillis();
         if (runId != null) {
-            TimedHistory recent = activeRebuildCache.get(runId);
-            if (recent != null && recent.terminal() == terminal && (nowMs - recent.builtAtMs()) < ACTIVE_REBUILD_TTL_MS) {
+            CachedHistory recent = activeRebuildCache.get(runId);
+            if (recent != null && recent.terminal() == terminal && sig.equals(recent.signature())
+                    && (nowMs - recent.builtAtMs()) < ACTIVE_REBUILD_TTL_MS) {
                 return recent.points();
             }
         }
         List<String> out;
         try {
             out = build(run, p);
+            if (!out.isEmpty()) {
+                out = List.copyOf(finalizeHistory(run, out));
+            }
         } catch (IOException | RuntimeException e) {
             log.debug("История метрик run {} из Prometheus не восстановлена: {}", runId, e.toString());
             return List.of();
         }
+        long builtMs = System.currentTimeMillis();
         if (settled && runId != null && !out.isEmpty()) {
             activeRebuildCache.remove(runId);
-            if (cache.size() >= CACHE_RUNS && !cache.containsKey(runId)) {
-                cache.keySet().stream().min(Long::compare).ifPresent(cache::remove);
-            }
-            cache.put(runId, out);
-        } else if (runId != null && !out.isEmpty()) {
-            if (activeRebuildCache.size() >= CACHE_RUNS && !activeRebuildCache.containsKey(runId)) {
-                activeRebuildCache.entrySet().stream()
-                        .min(Comparator.comparingLong(e -> e.getValue().builtAtMs()))
-                        .map(Map.Entry::getKey)
-                        .ifPresent(activeRebuildCache::remove);
-            }
-            activeRebuildCache.put(runId, new TimedHistory(List.copyOf(out), System.currentTimeMillis(), terminal));
+            cache.put(runId, new CachedHistory(out, builtMs, true, sig));
+        } else if (runId != null) {
+            // Кэшируем в т.ч. пустой ответ (negative cache на 60 с), чтобы старые запуски за пределами retention не бомбили Prometheus
+            activeRebuildCache.put(runId, new CachedHistory(out.isEmpty() ? List.of() : out, builtMs, terminal, sig));
         }
         return out;
     }
@@ -112,7 +131,8 @@ public class RunHistoryService {
      */
     public List<String> complete(Run run, List<String> memory) {
         if (memory.isEmpty()) {
-            return finalizeHistory(run, rebuild(run));
+            // rebuild() уже возвращает финализированный и закэшированный список (включая rowsAll и customChecks)
+            return rebuild(run);
         }
         if (run.getPlannedStartAt() == null || !settings.prometheus().configured()) {
             return finalizeHistory(run, memory);
@@ -224,27 +244,52 @@ public class RunHistoryService {
             boolean modified = false;
             Instant start = run.getPlannedStartAt() != null ? run.getPlannedStartAt() : run.getStartedAt();
             Instant end = run.getFinishedAt() != null ? run.getFinishedAt() : Instant.now();
-            if (!last.has("rowsAll") && !"init".equals(last.path("phase").asText()) && run.getId() != null) {
-                List<RunStep> steps = runService.stepsOf(run.getId());
-                if (!steps.isEmpty()) {
-                    Instant holdStart = steps.get(0).getHoldStartAt() != null ? steps.get(0).getHoldStartAt() : start;
-                    if (holdStart != null && end != null) {
-                        long whole = end.getEpochSecond() - holdStart.getEpochSecond();
-                        if (whole >= monitor.minWindowSec()) {
-                            RunStep lastStep = steps.get(steps.size() - 1);
-                            List<RunMonitor.LiveRow> rows = monitor.liveRows(snap, lastStep, lastStep.getLevelPct(),
-                                    run.getId(), whole, end, p, run.getK6Config(), run.getPlannedStartAt(), true);
-                            last.put("wholeSec", whole);
-                            RunMonitor.putRows(last.putArray("rowsAll"), rows);
-                            modified = true;
-                        }
+            List<RunStep> steps = run.getId() != null ? runService.stepsOf(run.getId()) : List.of();
+            if (!last.has("rowsAll") && !"init".equals(last.path("phase").asText()) && run.getId() != null && !steps.isEmpty()) {
+                Instant holdStart = steps.get(0).getHoldStartAt() != null ? steps.get(0).getHoldStartAt() : start;
+                if (holdStart != null && end != null) {
+                    long whole = end.getEpochSecond() - holdStart.getEpochSecond();
+                    if (whole >= monitor.minWindowSec()) {
+                        RunStep lastStep = steps.get(steps.size() - 1);
+                        RunStep wholeStep = RunMonitor.syntheticWholeStep(run, snap, steps, holdStart, end, lastStep);
+                        Double wholeLevel = wholeStep != null ? wholeStep.getLevelPct() : lastStep.getLevelPct();
+                        List<RunMonitor.LiveRow> rows = monitor.liveRows(snap, wholeStep, wholeLevel,
+                                run.getId(), whole, end, p, run.getK6Config(), run.getPlannedStartAt(), true);
+                        last.put("wholeSec", whole);
+                        RunMonitor.putRows(last.putArray("rowsAll"), rows);
+                        modified = true;
                     }
                 }
             }
             if (start != null && end != null && end.isAfter(start)) {
+                RunStep lastActiveStep = null;
+                Instant activeWindowStart = start;
+                Instant evalEnd = end;
+                for (RunStep s : steps) {
+                    Instant sStart = s.getHoldStartAt() != null ? s.getHoldStartAt() : s.getRampStartAt();
+                    if (sStart != null && sStart.isBefore(end)) {
+                        lastActiveStep = s;
+                        activeWindowStart = sStart;
+                        if (s.getHoldEndAt() != null && s.getHoldEndAt().isBefore(end) && s.getHoldEndAt().isAfter(sStart)) {
+                            evalEnd = s.getHoldEndAt();
+                        } else {
+                            evalEnd = end;
+                        }
+                    }
+                }
+                long lastDataMs = last.path("dataTs").asLong(last.path("ts").asLong(0));
+                if (lastDataMs > 0) {
+                    Instant lastData = Instant.ofEpochMilli(lastDataMs);
+                    if (lastData.isAfter(activeWindowStart) && lastData.isBefore(evalEnd)) {
+                        evalEnd = lastData;
+                    }
+                }
                 long stopWin = Math.max(15L, ru.k6lab.server.load.LoadCriteria.stop(snap.stopCriteria()).windowSec());
-                long winSec = Math.max(15L, Math.min(stopWin, end.getEpochSecond() - start.getEpochSecond()));
-                monitor.evaluateAndPutCustomChecks(last, run, snap, end.minusSeconds(winSec), end, winSec, false, p);
+                long activeSpan = Math.max(15L, evalEnd.getEpochSecond() - activeWindowStart.getEpochSecond());
+                long totalSpan = Math.max(15L, evalEnd.getEpochSecond() - start.getEpochSecond());
+                long winSec = Math.max(15L, Math.min(stopWin, Math.min(activeSpan, totalSpan)));
+                boolean warm = monitor.inWarmup(snap, start, lastActiveStep, evalEnd);
+                monitor.evaluateAndPutCustomChecks(last, run, snap, evalEnd.minusSeconds(winSec), evalEnd, winSec, warm, p);
                 modified = true;
             } else if (!monitor.hasEffectiveCustomChecks(run, snap) && last.has("customChecks")) {
                 last.remove("customChecks");
@@ -340,18 +385,28 @@ public class RunHistoryService {
         if (times.isEmpty()) {
             return List.of();
         }
-        Map<String, Map<Long, Double>> rateAt = index(rate), droppedAt = index(dropped), errAt = new HashMap<>();
+        Map<String, Map<Long, Double>> rateAt = index(rate), droppedAt = index(dropped);
+        Map<String, Map<Long, Double>> errHelperAt = index(errHelper);
+        Map<String, Map<Long, Double>> errHttpAt = index(errHttp);
+        Map<String, Map<Long, Double>> errChecksAt = index(errChecks);
+        Map<Integer, Map<String, Map<Long, Double>>> pctByQ = new HashMap<>();
+        pct.forEach((q, m) -> pctByQ.put(q, index(m)));
+        Map<Integer, Map<String, Map<Long, Double>>> iterByQ = new HashMap<>();
+        iter.forEach((q, m) -> iterByQ.put(q, index(m)));
+
+        Map<String, Map<Long, Double>> errAt = new HashMap<>();
         Map<String, Map<Long, Double>> pctAt = new HashMap<>(), iterAt = new HashMap<>();
         for (RunSnapshot.OpInfo o : ops) {
-            Map<String, List<PrometheusClient.Point>> errSrc = helper ? errHelper : "CHECKS".equals(o.failureSource()) ? errChecks : errHttp;
-            errAt.put(o.name(), index(errSrc).getOrDefault(o.name(), Map.of()));
-            pctAt.put(o.name(), index(pct.getOrDefault(o.slaPercentile(), Map.of())).getOrDefault(o.name(), Map.of()));
-            iterAt.put(o.name(), index(iter.getOrDefault(o.slaPercentile(), Map.of())).getOrDefault(o.name(), Map.of()));
+            Map<String, Map<Long, Double>> errSrc = helper ? errHelperAt : "CHECKS".equals(o.failureSource()) ? errChecksAt : errHttpAt;
+            errAt.put(o.name(), errSrc.getOrDefault(o.name(), Map.of()));
+            pctAt.put(o.name(), pctByQ.getOrDefault(o.slaPercentile(), Map.of()).getOrDefault(o.name(), Map.of()));
+            iterAt.put(o.name(), iterByQ.getOrDefault(o.slaPercentile(), Map.of()).getOrDefault(o.name(), Map.of()));
         }
         List<RunStep> steps = runService.stepsOf(runId);
-        Instant holdStart = steps.isEmpty() ? start : steps.get(0).getHoldStartAt();
+        Instant holdStart = (!steps.isEmpty() && steps.get(0).getHoldStartAt() != null) ? steps.get(0).getHoldStartAt() : start;
         JsonNode cfg = run.getK6Config();
         long t0 = start.getEpochSecond();
+        boolean reanchored = run.getInitSec() != null;
 
         List<String> out = new ArrayList<>();
         for (long t : times) {
@@ -362,13 +417,16 @@ public class RunHistoryService {
             Instant ptInstant = Instant.ofEpochSecond(t);
             RunStep cur = null;
             for (RunStep s : steps) {
-                if (!ptInstant.isBefore(s.getRampStartAt()) && ptInstant.isBefore(s.getHoldEndAt())) {
+                Instant rStart = s.getRampStartAt() != null ? s.getRampStartAt() : s.getHoldStartAt();
+                if (rStart != null && !ptInstant.isBefore(rStart) && (s.getHoldEndAt() == null || ptInstant.isBefore(s.getHoldEndAt()))) {
                     cur = s;
                 }
             }
             int stepNo = cur != null ? cur.getStepNo() : (steps.isEmpty() ? 1 : steps.get(steps.size() - 1).getStepNo());
-            boolean inHold = cur == null ? !ptInstant.isBefore(holdStart) : !ptInstant.isBefore(cur.getHoldStartAt());
-            String phase = inHold ? "hold" : (snap.warmup() != null && stepNo == 1 ? "warmup" : "ramp");
+            Instant curHold = (cur != null && cur.getHoldStartAt() != null) ? cur.getHoldStartAt() : holdStart;
+            boolean inHold = curHold != null && !ptInstant.isBefore(curHold);
+            boolean warm = monitor.inWarmup(snap, start, cur, ptInstant);
+            String phase = warm ? "warmup" : (inHold ? "hold" : "ramp");
             ObjectNode m = MAPPER.createObjectNode();
             m.put("ts", t * 1000);
             m.put("dataTs", t * 1000);
@@ -396,8 +454,9 @@ public class RunHistoryService {
                 }
                 r.put("target", target);
                 Double actual = rateAt.getOrDefault(o.name(), Map.of()).get(t);
-                // в первые секунды окно захватывает время до старта: интенсивность делим на реально прошедшее время
-                RunMonitor.putD(r, "actual", actual == null ? null : elapsed < window ? actual * window / elapsed : actual);
+                // в первые секунды окно захватывает время до старта: интенсивность делим на реально прошедшее время (с учётом pushInterval до reanchor)
+                double effectiveElapsed = reanchored ? Math.min(window, elapsed + push) : elapsed;
+                RunMonitor.putD(r, "actual", actual == null ? null : effectiveElapsed < window ? actual * window / effectiveElapsed : actual);
                 RunMonitor.putD(r, "pct", pctAt.get(o.name()).get(t));
                 RunMonitor.putD(r, "iterPct", iterAt.get(o.name()).get(t));
                 r.put("pctN", o.slaPercentile());
@@ -417,7 +476,7 @@ public class RunHistoryService {
     /** Таблица «Весь тест» для последней точки: те же показатели за период от конца прогрева до конца теста. */
     private void addWholeTest(List<String> out, Run run, RunSnapshot snap, List<RunStep> steps, Instant holdStart,
                               SettingsService.Prometheus p, Instant end) {
-        if (out.isEmpty() || steps.isEmpty()) {
+        if (out.isEmpty() || steps.isEmpty() || holdStart == null) {
             return;
         }
         Instant at = run.getFinishedAt() != null ? run.getFinishedAt() : end;
@@ -426,7 +485,9 @@ public class RunHistoryService {
             return;
         }
         try {
-            List<RunMonitor.LiveRow> rows = monitor.liveRows(snap, steps.get(0), steps.get(0).getLevelPct(), run.getId(), whole, at, p,
+            RunStep wholeStep = RunMonitor.syntheticWholeStep(run, snap, steps, holdStart, at, steps.get(0));
+            Double wholeLevel = wholeStep != null ? wholeStep.getLevelPct() : steps.get(0).getLevelPct();
+            List<RunMonitor.LiveRow> rows = monitor.liveRows(snap, wholeStep, wholeLevel, run.getId(), whole, at, p,
                     run.getK6Config(), run.getPlannedStartAt(), true);
             ObjectNode last = (ObjectNode) MAPPER.readTree(out.get(out.size() - 1));
             last.put("wholeSec", whole);

@@ -19,7 +19,6 @@
     <modules>
         <module>admin-core</module>
         <module>k6-helpers</module>
-        <module>admin-agent</module>
         <module>admin-server</module>
     </modules>
 

@@ -142,7 +142,7 @@ export function ScriptNewPage() {
         text,
         base64: null,
       }));
-      const res = await apiFetch('/scripts/sandbox/save', {
+      const res = await apiFetch('/api/v1/sandbox/save', {
         method: 'POST',
         body: {
           scriptId: null,

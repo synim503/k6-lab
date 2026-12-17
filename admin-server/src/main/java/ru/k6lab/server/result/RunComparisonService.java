@@ -114,14 +114,13 @@ public class RunComparisonService {
         List<Map<String, Object>> points = new ArrayList<>(filtered.size());
         for (Run r : filtered) {
             ResultData data = resultById.get(r.getId());
-            RunSnapshot snap = safeSnapshot(r);
             SummaryMetrics sm = summarize(data);
 
             Map<String, Object> pt = new LinkedHashMap<>();
             pt.put("runId", r.getId());
             pt.put("startedAt", r.getStartedAt() != null ? r.getStartedAt().toString()
                     : (r.getQueuedAt() != null ? r.getQueuedAt().toString() : null));
-            pt.put("versionNumber", snap != null && snap.script() != null ? snap.script().versionNumber() : null);
+            pt.put("versionNumber", extractVersionNumber(r));
             String pName = extractProfileName(r);
             pt.put("profileName", pName != null ? pName : BASE_LOAD_LABEL);
             pt.put("status", r.getStatus().name());
@@ -272,8 +271,9 @@ public class RunComparisonService {
         Double p90 = maxOpMetric(repStep, ResultData.OpRow::p90);
         Double p95 = maxOpMetric(repStep, ResultData.OpRow::p95);
         Double p99 = maxOpMetric(repStep, ResultData.OpRow::p99);
+        Double repErr = (data.isStepTest() && repStep != null) ? repStep.maxErrorPct() : maxErr;
 
-        return new SummaryMetrics(maxOkRps, avgRps, peakRps, p50, p90, p95, p99, maxErr, anyDropped ? totalDropped : null, repStep);
+        return new SummaryMetrics(maxOkRps, avgRps, peakRps, p50, p90, p95, p99, repErr, anyDropped ? totalDropped : null, repStep);
     }
 
     private static List<Map<String, Object>> buildCompareOps(ResultData data, ResultData.StepRow repStep) {
@@ -317,7 +317,9 @@ public class RunComparisonService {
             om.put("slaThresholdMs", o.slaMs());
             om.put("slaPercentile", o.slaPercentile());
             om.put("errorPct", finiteOrNull(o.errorPct()));
-            om.put("slaOk", o.dataMissing() ? null : allStepsOkByOp.getOrDefault(o.operation(), o.ok()));
+            Boolean slaOk = o.dataMissing() ? null
+                    : (data.isStepTest() ? o.ok() : allStepsOkByOp.getOrDefault(o.operation(), o.ok()));
+            om.put("slaOk", slaOk);
             out.add(om);
         }
         return out;
@@ -369,6 +371,31 @@ public class RunComparisonService {
 
     private static Double finiteOrNull(Double v) {
         return v != null && Double.isFinite(v) ? v : null;
+    }
+
+    private Integer extractVersionNumber(Run r) {
+        if (r == null) {
+            return null;
+        }
+        Map<String, Object> rawSnap = r.getSnapshot();
+        if (rawSnap != null && !rawSnap.isEmpty()) {
+            Object scObj = rawSnap.get("script");
+            if (scObj instanceof Map<?, ?> scMap) {
+                Object vn = scMap.get("versionNumber");
+                if (vn instanceof Number n) {
+                    return n.intValue();
+                }
+                if (vn != null) {
+                    try {
+                        return Integer.parseInt(String.valueOf(vn).strip());
+                    } catch (NumberFormatException ignored) {
+                    }
+                }
+            }
+            return null;
+        }
+        RunSnapshot snap = safeSnapshot(r);
+        return snap != null && snap.script() != null ? snap.script().versionNumber() : null;
     }
 
     private RunSnapshot safeSnapshot(Run r) {

@@ -120,6 +120,7 @@ public class GitRepoController {
 
     /** Проверка доступа: clone/fetch и список веток и тегов. Неизвестный ключ SSH-хоста требует подтверждения. */
     @PostMapping("/{id}/refresh")
+    @PreAuthorize("hasAnyRole('ADMIN', 'USER')")
     public String refresh(@PathVariable Long id, Model model) {
         model.addAttribute("repo", service.get(id));
         try {

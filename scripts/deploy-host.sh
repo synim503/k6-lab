@@ -37,19 +37,38 @@ if [ "$BUILD" -eq 1 ]; then
 fi
 [ -f "$ARCHIVE" ] || { echo "✖ нет $ARCHIVE (запустите без --no-build)"; exit 1; }
 
-SSH_OPTS=(-p "$SSH_PORT")
-SCP_OPTS=(-P "$SSH_PORT")
-STAMP="$$-$(date +%s)"
-REMOTE_ARCHIVE="/tmp/k6-lab-${STAMP}.tar.gz"
-REMOTE_SCRIPT="/tmp/k6-lab-remote-update-${STAMP}.sh"
-echo "== Копирование на $TARGET ($(du -h "$ARCHIVE" | cut -f1))"
-scp "${SCP_OPTS[@]}" "$ARCHIVE" "$TARGET:$REMOTE_ARCHIVE"
-scp "${SCP_OPTS[@]}" scripts/remote-update.sh "$TARGET:$REMOTE_SCRIPT"
-
 shq() {
   printf "'%s'" "$(printf '%s' "$1" | sed "s/'/'\\\\''/g")"
 }
 
+SSH_OPTS=(-p "$SSH_PORT")
+SCP_OPTS=(-P "$SSH_PORT")
+SSH_TTY=()
+if [ -t 0 ]; then
+  SSH_TTY=(-t)
+fi
+
+STAMP="$$-$(date +%s)"
+REMOTE_ARCHIVE="/tmp/k6-lab-${STAMP}.tar.gz"
+REMOTE_SCRIPT="/tmp/k6-lab-remote-update-${STAMP}.sh"
+REMOTE_UPLOADED=0
+REMOTE_FINISHED=0
+
+cleanup_remote_tmp() {
+  if [ "$REMOTE_UPLOADED" -eq 1 ] && [ "$REMOTE_FINISHED" -eq 0 ]; then
+    ssh -o BatchMode=yes -o ConnectTimeout=5 "${SSH_OPTS[@]}" "$TARGET" \
+      "rm -f $(shq "$REMOTE_SCRIPT") $(shq "$REMOTE_ARCHIVE")" >/dev/null 2>&1 || true
+  fi
+}
+trap cleanup_remote_tmp EXIT INT TERM
+
+echo "== Копирование на $TARGET ($(du -h "$ARCHIVE" | cut -f1))"
+REMOTE_UPLOADED=1
+scp "${SCP_OPTS[@]}" "$ARCHIVE" "$TARGET:$REMOTE_ARCHIVE"
+scp "${SCP_OPTS[@]}" scripts/remote-update.sh "$TARGET:$REMOTE_SCRIPT"
+
 echo "== Установка / обновление на хосте"
-REMOTE_CMD="ARCHIVE=$(shq "$REMOTE_ARCHIVE") DIR=$(shq "$DIR") SERVICE=$(shq "$SERVICE") PORT=$(shq "$PORT") bash $(shq "$REMOTE_SCRIPT"); rc=\$?; rm -f $(shq "$REMOTE_SCRIPT") $(shq "$REMOTE_ARCHIVE"); exit \$rc"
-ssh -t "${SSH_OPTS[@]}" "$TARGET" "$REMOTE_CMD"
+REMOTE_CLEAN="rm -f $(shq "$REMOTE_SCRIPT") $(shq "$REMOTE_ARCHIVE")"
+REMOTE_CMD="trap $(shq "$REMOTE_CLEAN") EXIT INT TERM HUP; ARCHIVE=$(shq "$REMOTE_ARCHIVE") DIR=$(shq "$DIR") SERVICE=$(shq "$SERVICE") PORT=$(shq "$PORT") bash $(shq "$REMOTE_SCRIPT")"
+ssh "${SSH_TTY[@]}" "${SSH_OPTS[@]}" "$TARGET" "$REMOTE_CMD"
+REMOTE_FINISHED=1

@@ -121,15 +121,15 @@ class RunMonitorMaxSearchAutoStopTest {
     }
 
     @Test
-    void maxSearchOnFinalStepFinishesLastStepBeforeStopping() throws Exception {
-        RunOrchestrator orchestrator = mock(RunOrchestrator.class);
-        RunMonitor monitor = newMonitor(orchestrator, mock(RunLogService.class));
-
+    void maxSearchOnFinalStepAndLiveControlStopImmediately() throws Exception {
         Instant t0 = Instant.parse("2026-11-26T00:00:00Z");
         RunStep s1 = step(1, t0, t0.plusSeconds(300));
         RunStep s2 = step(2, t0.plusSeconds(300), t0.plusSeconds(600));
         List<RunStep> steps = List.of(s1, s2);
 
+        // 1. На последней ступени (nextStep == null) автостоп останавливает прогон сразу, не ожидая holdEndAt
+        RunOrchestrator orchestrator = mock(RunOrchestrator.class);
+        RunMonitor monitor = newMonitor(orchestrator, mock(RunLogService.class));
         Run run = runningRun(43L);
         RunMonitor.State st = new RunMonitor.State();
         st.evaluator = new StopCriteriaEvaluator(new StopCriteriaEvaluator.Config(
@@ -139,20 +139,36 @@ class RunMonitorMaxSearchAutoStopTest {
         monitor.evaluateStop(run, null, st, steps, s2, true, 120, 15, 60, failingRows(), List.of(),
                 wallOnLast.minusSeconds(15), wallOnLast, null, 2);
 
-        verify(orchestrator, never()).stop(anyLong(), anyString());
-        assertThat(st.pendingStopTriggerStep).isEqualTo(2);
-        assertThat(st.pendingStopAfterStep).isEqualTo(2);
-        assertThat(st.pendingStopAt).isEqualTo(s2.getHoldEndAt());
-
-        // Пока now < holdEndAt (из-за lag=15 с) — ждём прихода последних данных ступени 2
-        monitor.evaluateStop(run, null, st, steps, s2, true, 285, 15, 60, failingRows(), List.of(),
-                s2.getHoldEndAt().minusSeconds(15), s2.getHoldEndAt(), null, 2);
-        verify(orchestrator, never()).stop(anyLong(), anyString());
-
-        // Когда now достигает s2.holdEndAt — останавливаем
-        monitor.evaluateStop(run, null, st, steps, s2, true, 300, 15, 60, failingRows(), List.of(),
-                s2.getHoldEndAt(), s2.getHoldEndAt().plusSeconds(15), null, 2);
         verify(orchestrator, times(1)).stop(eq(43L), anyString());
+        assertThat(st.pendingStopAt).isNull();
+
+        // 2. В режиме liveControl (даже при steps.size() >= 2 и на 1-й ступени) отложенного ожидания следующей ступени нет
+        RunOrchestrator liveOrch = mock(RunOrchestrator.class);
+        RunMonitor liveMon = newMonitor(liveOrch, mock(RunLogService.class));
+        Run liveRun = runningRun(44L);
+        liveRun.setRequest(java.util.Map.of("liveControl", true));
+        RunMonitor.State liveSt = new RunMonitor.State();
+        liveSt.evaluator = new StopCriteriaEvaluator(new StopCriteriaEvaluator.Config(
+                false, 1.5, true, false, 90, false, 1, 1, 60, true));
+
+        liveMon.evaluateStop(liveRun, null, liveSt, steps, s1, true, 120, 15, 60, failingRows(), List.of(),
+                t0.plusSeconds(105), t0.plusSeconds(120), null, 1);
+        verify(liveOrch, times(1)).stop(eq(44L), anyString());
+        assertThat(liveSt.pendingStopAt).isNull();
+
+        // 3. Для externally-controlled (orchestrator.supportsControl == true) автостоп также останавливает сразу
+        RunOrchestrator extOrch = mock(RunOrchestrator.class);
+        org.mockito.Mockito.when(extOrch.supportsControl(45L)).thenReturn(true);
+        RunMonitor extMon = newMonitor(extOrch, mock(RunLogService.class));
+        Run extRun = runningRun(45L);
+        RunMonitor.State extSt = new RunMonitor.State();
+        extSt.evaluator = new StopCriteriaEvaluator(new StopCriteriaEvaluator.Config(
+                false, 1.5, true, false, 90, false, 1, 1, 60, true));
+
+        extMon.evaluateStop(extRun, null, extSt, steps, s1, true, 120, 15, 60, failingRows(), List.of(),
+                t0.plusSeconds(105), t0.plusSeconds(120), null, 1);
+        verify(extOrch, times(1)).stop(eq(45L), anyString());
+        assertThat(extSt.pendingStopAt).isNull();
     }
 
     @Test
@@ -217,10 +233,14 @@ class RunMonitorMaxSearchAutoStopTest {
                 t0.plusSeconds(510), t0.plusSeconds(525), null, 3);
         assertThat(st.pendingStopAt).isNull();
 
-        // Переходим на ступень 4 (intoHold = 25 с: уже >= SETTLE_SEC=20, хотя < SETTLE_SEC+minWindow=50!)
-        // Серия не сброшена -> 3-я проверка подряд сразу фиксирует деградацию на ступени 4 и планирует стоп после ступени 5
+        // Переходим на ступень 4: до накопления SETTLE_SEC + minWindow (20 + 30 = 50 с) кастомный автостоп ждёт свежего окна ступени
         monitor.evaluateStop(run, null, st, steps, s4, true, 25, 30, 60, List.of(), breach,
                 t0.plusSeconds(550), t0.plusSeconds(565), null, 4);
+        assertThat(st.pendingStopAt).isNull();
+
+        // После накопления intoHold = 50 с (>= SETTLE_SEC + minWindow) перенесённая серия (3/3) фиксирует деградацию на ступени 4 и планирует стоп после ступени 5
+        monitor.evaluateStop(run, null, st, steps, s4, true, 50, 30, 60, List.of(), breach,
+                t0.plusSeconds(575), t0.plusSeconds(590), null, 4);
         assertThat(st.pendingStopTriggerStep).isEqualTo(4);
         assertThat(st.pendingStopAfterStep).isEqualTo(5);
         assertThat(st.pendingStopAt).isEqualTo(s5.getHoldEndAt());
@@ -278,22 +298,22 @@ class RunMonitorMaxSearchAutoStopTest {
         st.evaluator = new StopCriteriaEvaluator(new StopCriteriaEvaluator.Config(
                 false, 1.5, false, false, 90, false, 1, 2, 60, false));
 
-        // Первая проверка сразу после SETTLE_SEC (intoHold=20) срабатывает без задержки (1/2)
-        monitor.evaluateStop(run, null, st, List.of(s1), s1, true, 20, 30, 60, List.of(), breach,
-                t0.plusSeconds(20), t0.plusSeconds(35), null, 1);
-        assertThat(st.lastStopCheckAt).isEqualTo(t0.plusSeconds(35));
+        // Первая проверка после SETTLE_SEC + minWindow (intoHold=50) срабатывает без задержки (1/2)
+        monitor.evaluateStop(run, null, st, List.of(s1), s1, true, 50, 30, 60, List.of(), breach,
+                t0.plusSeconds(50), t0.plusSeconds(65), null, 1);
+        assertThat(st.lastStopCheckAt).isEqualTo(t0.plusSeconds(65));
         verify(orchestrator, never()).stop(anyLong(), anyString());
 
         // Тики через 5 с и 14 с (< 15 с) пропускаются — автостоп (2/2) НЕ срабатывает преждевременно
-        monitor.evaluateStop(run, null, st, List.of(s1), s1, true, 25, 30, 60, List.of(), breach,
-                t0.plusSeconds(25), t0.plusSeconds(40), null, 1);
-        monitor.evaluateStop(run, null, st, List.of(s1), s1, true, 34, 30, 60, List.of(), breach,
-                t0.plusSeconds(34), t0.plusSeconds(49), null, 1);
+        monitor.evaluateStop(run, null, st, List.of(s1), s1, true, 55, 30, 60, List.of(), breach,
+                t0.plusSeconds(55), t0.plusSeconds(70), null, 1);
+        monitor.evaluateStop(run, null, st, List.of(s1), s1, true, 64, 30, 60, List.of(), breach,
+                t0.plusSeconds(64), t0.plusSeconds(79), null, 1);
         verify(orchestrator, never()).stop(anyLong(), anyString());
 
-        // Ровно через 15 с (t0+50) выполняется 2-я проверка -> автостоп срабатывает
-        monitor.evaluateStop(run, null, st, List.of(s1), s1, true, 35, 30, 60, List.of(), breach,
-                t0.plusSeconds(35), t0.plusSeconds(50), null, 1);
+        // Ровно через 15 с (t0+80) выполняется 2-я проверка -> автостоп срабатывает
+        monitor.evaluateStop(run, null, st, List.of(s1), s1, true, 65, 30, 60, List.of(), breach,
+                t0.plusSeconds(65), t0.plusSeconds(80), null, 1);
         verify(orchestrator, times(1)).stop(eq(79L), anyString());
     }
 

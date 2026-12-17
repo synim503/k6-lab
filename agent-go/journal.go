@@ -3,6 +3,8 @@ package main
 import (
 	"bufio"
 	"bytes"
+	"crypto/rand"
+	"encoding/hex"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -24,8 +26,9 @@ const (
 )
 
 type seqSpan struct {
-	maxSeq int64
-	bytes  int64
+	maxSeq         int64
+	bytes          int64
+	droppableBytes int64
 }
 
 // Journal - дисковый журнал событий (JSON на строку): события удаляются после ACK сервера. seq монотонный и переживает
@@ -35,11 +38,15 @@ type Journal struct {
 	mu             sync.Mutex
 	file           string
 	meta           string
+	id             string
+	idSynced       bool
 	maxBytes       int64
 	lastSeq        int64
 	acked          int64
 	lastCompactAck int64
 	ackedBytes     int64
+	droppableBytes int64
+	droppedInMem   int64
 	spans          []seqSpan
 	compactGen     uint64
 	compactions    int64
@@ -53,6 +60,72 @@ type journalHeader struct {
 	Seq   int64  `json:"seq"`
 	Type  string `json:"type"`
 	RunID string `json:"runId"`
+}
+
+func newJournalID() string {
+	var raw [16]byte
+	if _, err := rand.Read(raw[:]); err == nil {
+		return hex.EncodeToString(raw[:])
+	}
+	return fmt.Sprintf("%016x%016x", time.Now().UnixNano(), int64(os.Getpid()))
+}
+
+func isDroppableEventType(typ string) bool {
+	return typ == "LOG_BATCH" || typ == "K6_STATUS"
+}
+
+func eventTypeOf(ev any, raw []byte) string {
+	switch v := ev.(type) {
+	case LogBatch:
+		return v.Type
+	case *LogBatch:
+		if v != nil {
+			return v.Type
+		}
+	case K6Status:
+		return v.Type
+	case *K6Status:
+		if v != nil {
+			return v.Type
+		}
+	case Status:
+		return v.Type
+	case *Status:
+		if v != nil {
+			return v.Type
+		}
+	case Prepared:
+		return v.Type
+	case *Prepared:
+		if v != nil {
+			return v.Type
+		}
+	case PrepareFailed:
+		return v.Type
+	case *PrepareFailed:
+		if v != nil {
+			return v.Type
+		}
+	case Summary:
+		return v.Type
+	case *Summary:
+		if v != nil {
+			return v.Type
+		}
+	case Exit:
+		return v.Type
+	case *Exit:
+		if v != nil {
+			return v.Type
+		}
+	}
+	if len(raw) > 0 {
+		var h journalHeader
+		if json.Unmarshal(raw, &h) == nil {
+			return h.Type
+		}
+	}
+	return ""
 }
 
 func OpenJournal(dir string, maxBytes int64) (*Journal, error) {
@@ -73,20 +146,51 @@ func NewJournal(dir string, maxBytes int64) (*Journal, error) {
 	return OpenJournal(dir, maxBytes)
 }
 
-func (j *Journal) recordSpanLocked(seq, sz int64) {
+func (j *Journal) ID() string {
+	if j == nil {
+		return ""
+	}
+	j.mu.Lock()
+	defer j.mu.Unlock()
+	if !j.idSynced {
+		j.saveMeta(true)
+	}
+	return j.id
+}
+
+func (j *Journal) minOverflowReclaimBytes() int64 {
+	minReclaim := j.maxBytes / 16
+	if minReclaim < 1<<20 {
+		minReclaim = 1 << 20
+	}
+	if quarter := j.maxBytes / 4; quarter > 0 && minReclaim > quarter {
+		minReclaim = quarter
+	}
+	if minReclaim < 1 {
+		minReclaim = 1
+	}
+	return minReclaim
+}
+
+func (j *Journal) recordSpanLocked(seq, sz, dropSz int64) {
 	if n := len(j.spans); n > 0 && j.spans[n-1].bytes < spanBucketBytes {
 		j.spans[n-1].maxSeq = seq
 		j.spans[n-1].bytes += sz
+		j.spans[n-1].droppableBytes += dropSz
 		return
 	}
-	j.spans = append(j.spans, seqSpan{maxSeq: seq, bytes: sz})
+	j.spans = append(j.spans, seqSpan{maxSeq: seq, bytes: sz, droppableBytes: dropSz})
 }
 
 func (j *Journal) advanceSpansAckLocked(acked int64) {
 	cut := 0
 	for cut < len(j.spans) && j.spans[cut].maxSeq <= acked {
 		j.ackedBytes += j.spans[cut].bytes
+		j.droppableBytes -= j.spans[cut].droppableBytes
 		cut++
+	}
+	if j.droppableBytes < 0 {
+		j.droppableBytes = 0
 	}
 	if cut > 0 {
 		copy(j.spans, j.spans[cut:])
@@ -95,7 +199,10 @@ func (j *Journal) advanceSpansAckLocked(acked int64) {
 }
 
 func (j *Journal) loadMeta() {
+	metaExisted := false
+	hasSavedID := false
 	if b, err := os.ReadFile(j.meta); err == nil {
+		metaExisted = true
 		parts := strings.Split(strings.TrimSpace(string(b)), ",")
 		if len(parts) > 0 {
 			j.lastSeq, _ = strconv.ParseInt(strings.TrimSpace(parts[0]), 10, 64)
@@ -103,6 +210,16 @@ func (j *Journal) loadMeta() {
 		if len(parts) > 1 {
 			j.acked, _ = strconv.ParseInt(strings.TrimSpace(parts[1]), 10, 64)
 		}
+		if len(parts) > 2 {
+			if id := strings.TrimSpace(parts[2]); id != "" {
+				j.id = id
+				hasSavedID = true
+				j.idSynced = true
+			}
+		}
+	}
+	if j.id == "" {
+		j.id = newJournalID()
 	}
 	if st, err := os.Stat(j.file); err == nil {
 		j.size = st.Size()
@@ -117,7 +234,12 @@ func (j *Journal) loadMeta() {
 		if h.Seq <= j.acked {
 			j.ackedBytes += sz
 		} else {
-			j.recordSpanLocked(h.Seq, sz)
+			var dropSz int64
+			if isDroppableEventType(h.Type) {
+				dropSz = sz
+				j.droppableBytes += sz
+			}
+			j.recordSpanLocked(h.Seq, sz, dropSz)
 		}
 		return true
 	})
@@ -126,6 +248,9 @@ func (j *Journal) loadMeta() {
 	}
 	j.lastCompactAck = j.acked
 	j.lastMetaAck = j.acked
+	if metaExisted && !hasSavedID {
+		j.saveMeta(true)
+	}
 }
 
 func writeFileOpts(path string, data []byte, perm os.FileMode, syncDisk bool) error {
@@ -161,13 +286,20 @@ func writeFileAtomic(path string, data []byte, perm os.FileMode) error {
 	return writeFileOpts(path, data, perm, true)
 }
 
-func (j *Journal) saveMeta(syncDisk bool) {
-	if err := writeFileOpts(j.meta, []byte(fmt.Sprintf("%d,%d", j.lastSeq, j.acked)), 0o644, syncDisk); err != nil {
+func (j *Journal) saveMeta(syncDisk bool) bool {
+	if j.id == "" {
+		j.id = newJournalID()
+	}
+	if err := writeFileOpts(j.meta, []byte(fmt.Sprintf("%d,%d,%s", j.lastSeq, j.acked, j.id)), 0o644, syncDisk); err != nil {
 		logf("Не удалось записать meta журнала: %v", err)
-		return
+		return false
+	}
+	if syncDisk {
+		j.idSynced = true
 	}
 	j.lastMetaSave = time.Now()
 	j.lastMetaAck = j.acked
+	return true
 }
 
 func (j *Journal) saveMetaThrottledLocked() {
@@ -175,6 +307,61 @@ func (j *Journal) saveMetaThrottledLocked() {
 	if j.lastMetaSave.IsZero() || j.acked-j.lastMetaAck >= metaSaveMinEvents || now.Sub(j.lastMetaSave) >= metaSaveMinInterval {
 		j.saveMeta(false)
 	}
+}
+
+// healJournalTailLocked проверяет завершающий '\n' в непустом journal.jsonl: если хвост оборван после ENOSPC/SIGKILL,
+// усекает неполный фрагмент до последнего '\n' (либо дописывает '\n', если последняя строка — валидная запись JSON),
+// исключая склейку следующей записи с повреждённым хвостом.
+func healJournalTailLocked(f *os.File, size int64) int64 {
+	if size <= 0 {
+		return 0
+	}
+	var last [1]byte
+	if _, err := f.ReadAt(last[:], size-1); err == nil && last[0] == '\n' {
+		_, _ = f.Seek(size, io.SeekStart)
+		return size
+	}
+	const scanChunk = 8192
+	var buf [scanChunk]byte
+	lastNL := int64(-1)
+	for pos := size; pos > 0 && lastNL < 0; {
+		step := int64(scanChunk)
+		if pos < step {
+			step = pos
+		}
+		pos -= step
+		n, err := f.ReadAt(buf[:step], pos)
+		if n <= 0 {
+			if err != nil {
+				break
+			}
+			continue
+		}
+		if idx := bytes.LastIndexByte(buf[:n], '\n'); idx >= 0 {
+			lastNL = pos + int64(idx)
+			break
+		}
+	}
+	lineStart := lastNL + 1
+	tailLen := size - lineStart
+	if tailLen > 0 && tailLen <= maxJournalLineSize {
+		tail := make([]byte, tailLen)
+		if n, err := f.ReadAt(tail, lineStart); err == nil && int64(n) == tailLen {
+			var h journalHeader
+			if json.Unmarshal(bytes.TrimSpace(tail), &h) == nil && h.Seq > 0 {
+				if _, werr := f.WriteAt([]byte{'\n'}, size); werr == nil {
+					size++
+					_, _ = f.Seek(size, io.SeekStart)
+					return size
+				}
+			}
+		}
+	}
+	if err := f.Truncate(lineStart); err == nil {
+		size = lineStart
+	}
+	_, _ = f.Seek(size, io.SeekStart)
+	return size
 }
 
 func (j *Journal) ensureOutLocked() (*os.File, error) {
@@ -189,6 +376,9 @@ func (j *Journal) ensureOutLocked() (*os.File, error) {
 		j.size = end
 	} else if st, stErr := f.Stat(); stErr == nil {
 		j.size = st.Size()
+	}
+	if j.size > 0 {
+		j.size = healJournalTailLocked(f, j.size)
 	}
 	j.out = f
 	return f, nil
@@ -214,30 +404,51 @@ func (j *Journal) Close() error {
 func (j *Journal) Append(factory func(seq int64) any) []byte {
 	j.mu.Lock()
 	defer j.mu.Unlock()
-	j.lastSeq++
-	raw, err := json.Marshal(factory(j.lastSeq))
+
+	candSeq := j.lastSeq + 1
+	ev := factory(candSeq)
+	raw, err := json.Marshal(ev)
 	if err != nil {
-		j.lastSeq--
 		logf("Не удалось сериализовать событие: %v", err)
 		return nil
 	}
+	typ := eventTypeOf(ev, raw)
+	droppable := isDroppableEventType(typ)
+	minReclaim := j.minOverflowReclaimBytes()
+	if j.size > j.maxBytes && j.ackedBytes+j.droppableBytes < minReclaim && droppable {
+		// Журнал уже переполнен невытесняемыми неподтверждёнными событиями: отбрасываем LOG_BATCH/K6_STATUS в памяти без диска и компакции.
+		j.droppedInMem++
+		return nil
+	}
+
+	j.lastSeq = candSeq
 	f, err := j.ensureOutLocked()
 	if err != nil {
 		logf("Не удалось записать событие в журнал: %v", err)
 		return raw
 	}
+	prevSize := j.size
 	line := make([]byte, len(raw)+1)
 	copy(line, raw)
 	line[len(raw)] = '\n'
 	if _, werr := f.Write(line); werr != nil {
 		logf("Ошибка записи события в журнал (возможно, переполнен диск): %v", werr)
+		if terr := f.Truncate(prevSize); terr != nil {
+			j.closeOutLocked()
+			_ = os.Truncate(j.file, prevSize)
+		}
 		j.closeOutLocked()
 		return raw
 	}
 	sz := int64(len(line))
 	j.size += sz
-	j.recordSpanLocked(j.lastSeq, sz)
-	if j.size > j.maxBytes {
+	var dropSz int64
+	if droppable {
+		dropSz = sz
+		j.droppableBytes += sz
+	}
+	j.recordSpanLocked(j.lastSeq, sz, dropSz)
+	if j.size > j.maxBytes && j.ackedBytes+j.droppableBytes >= minReclaim {
 		j.compact()
 	}
 	return raw
@@ -273,6 +484,9 @@ func (j *Journal) ReadBatchAfter(afterSeq int64, offset int64, gen uint64, maxIt
 	lastSeq = afterSeq
 	curGen = j.compactGen
 	if afterSeq >= j.lastSeq || j.size == 0 {
+		if j.size > 0 && gen == j.compactGen {
+			return nil, lastSeq, j.size, curGen
+		}
 		return nil, lastSeq, 0, curGen
 	}
 	if gen != j.compactGen || offset < 0 || offset > j.size {
@@ -352,6 +566,10 @@ func (j *Journal) Ack(upTo int64) {
 	j.acked = upTo
 	if j.acked >= j.lastSeq {
 		if j.size > 0 {
+			// Сохраняем journal.meta с fsync ДО Truncate(0), чтобы при падении/OOM lastSeq никогда не откатился назад.
+			if !j.saveMeta(true) {
+				return
+			}
 			if j.out != nil {
 				if err := j.out.Truncate(0); err != nil {
 					j.closeOutLocked()
@@ -364,11 +582,13 @@ func (j *Journal) Ack(upTo int64) {
 			}
 			j.size = 0
 			j.compactGen++
+		} else {
+			j.saveMetaThrottledLocked()
 		}
 		j.ackedBytes = 0
+		j.droppableBytes = 0
 		j.spans = j.spans[:0]
 		j.lastCompactAck = j.acked
-		j.saveMetaThrottledLocked()
 		return
 	}
 
@@ -439,6 +659,7 @@ func (j *Journal) compact() {
 		if errors.Is(err, os.ErrNotExist) {
 			j.size = 0
 			j.ackedBytes = 0
+			j.droppableBytes = 0
 			j.spans = j.spans[:0]
 			j.lastCompactAck = j.acked
 			j.saveMeta(true)
@@ -458,17 +679,18 @@ func (j *Journal) compact() {
 
 	rd := bufio.NewReaderSize(inFile, journalIOBufSize)
 	bw := bufio.NewWriterSize(outFile, journalIOBufSize)
-	var written, droppedLogs, droppedStatus int64
+	var written, droppedLogs, droppedStatus, newDroppableBytes int64
 	var newSpans []seqSpan
 	var writeErr error
 
-	addNewSpan := func(seq, sz int64) {
+	addNewSpan := func(seq, sz, dropSz int64) {
 		if n := len(newSpans); n > 0 && newSpans[n-1].bytes < spanBucketBytes {
 			newSpans[n-1].maxSeq = seq
 			newSpans[n-1].bytes += sz
+			newSpans[n-1].droppableBytes += dropSz
 			return
 		}
-		newSpans = append(newSpans, seqSpan{maxSeq: seq, bytes: sz})
+		newSpans = append(newSpans, seqSpan{maxSeq: seq, bytes: sz, droppableBytes: dropSz})
 	}
 
 	for {
@@ -496,7 +718,12 @@ func (j *Journal) compact() {
 						break
 					}
 					written += sz
-					addNewSpan(h.Seq, sz)
+					var dropSz int64
+					if isDroppableEventType(h.Type) {
+						dropSz = sz
+						newDroppableBytes += sz
+					}
+					addNewSpan(h.Seq, sz, dropSz)
 				}
 			} else {
 				logf("Пропущена повреждённая запись журнала")
@@ -530,6 +757,7 @@ func (j *Journal) compact() {
 		_ = os.Remove(tmp)
 		_ = os.Truncate(j.file, 0)
 		j.size = 0
+		j.droppableBytes = 0
 		j.spans = j.spans[:0]
 	} else {
 		if err := os.Rename(tmp, j.file); err != nil {
@@ -538,6 +766,7 @@ func (j *Journal) compact() {
 			return
 		}
 		j.size = written
+		j.droppableBytes = newDroppableBytes
 		j.spans = newSpans
 	}
 	j.ackedBytes = 0

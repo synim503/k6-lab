@@ -175,6 +175,24 @@ public class SettingsController {
             @RequestParam(required = false) String sortDir,
             @RequestParam(required = false) Boolean skipWarmup,
             @RequestParam(required = false) Integer seriesCount) {
+        return renderPreviewReportChart(chartStyle, theme, width, height, legend, stats, maxLegend,
+                timeAxis, autoWidth, sortBy, sortDir, skipWarmup, seriesCount);
+    }
+
+    public static org.springframework.http.ResponseEntity<byte[]> renderPreviewReportChart(
+            ru.k6lab.server.result.ChartStyleService chartStyle,
+            String theme,
+            Integer width,
+            Integer height,
+            String legend,
+            Boolean stats,
+            Integer maxLegend,
+            String timeAxis,
+            Boolean autoWidth,
+            String sortBy,
+            String sortDir,
+            Boolean skipWarmup,
+            Integer seriesCount) {
         ru.k6lab.server.result.ChartStyle saved = chartStyle.get();
         ru.k6lab.server.result.ChartStyle effective = ru.k6lab.server.result.ChartStyle.of(
                 theme != null ? theme : saved.theme().name(),

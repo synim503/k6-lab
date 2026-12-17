@@ -20,6 +20,9 @@ public final class ScenarioScaler {
     }
 
     static long scaled(double value, double factor, int floor) {
+        if (!Double.isFinite(value) || !Double.isFinite(factor) || factor <= 0) {
+            return Math.max(0, Math.round(Double.isFinite(value) ? value : 0));
+        }
         long v = Math.round(value * factor);
         return value > 0 ? Math.max(Math.max(1, floor), v) : v;
     }
@@ -31,7 +34,7 @@ public final class ScenarioScaler {
 
     /** Масштабирует сценарий на месте с учётом минимума VU (= числу генераторов) и переподбором timeUnit при потере точности. */
     public static boolean scale(ObjectNode sc, double factor, int generatorCount) {
-        if (sc == null || factor <= 0) {
+        if (sc == null || !Double.isFinite(factor) || factor <= 0) {
             return false;
         }
         boolean changed = false;

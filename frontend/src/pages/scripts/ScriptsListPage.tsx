@@ -24,7 +24,7 @@ import {
 import { toast } from 'sonner';
 
 export function ScriptsListPage() {
-  const { canEdit } = useAuth();
+  const { isAdmin, canEdit } = useAuth();
   const navigate = useNavigate();
   const confirm = useConfirm();
   const qc = useQueryClient();
@@ -45,6 +45,7 @@ export function ScriptsListPage() {
   const { data: bkData } = useQuery({
     queryKey: ['git-backup'],
     queryFn: () => apiFetch('/api/v1/git-backup'),
+    enabled: isAdmin,
   });
 
   const pushBackupMut = useMutation({
@@ -108,7 +109,7 @@ export function ScriptsListPage() {
           <p className="text-xs text-slate-500">Управление сценариями k6, версиями, профилями нагрузки и графиками</p>
         </div>
         <div className="flex flex-wrap items-center gap-2">
-          {canEdit && (
+          {isAdmin && (
             <Button
               variant="outline"
               size="sm"
@@ -131,7 +132,7 @@ export function ScriptsListPage() {
               {bkData?.config?.repoId ? 'Бэкап в Git' : 'Настроить Git-бэкап'}
             </Button>
           )}
-          <a href="/scripts/admin-helper" download="admin.js">
+          <a href="/api/v1/scripts/admin-helper" download="admin.js">
             <Button variant="outline" size="sm" title="Скачать вспомогательный модуль __admin/admin.js">
               <Download className="h-3.5 w-3.5" />
               admin.js

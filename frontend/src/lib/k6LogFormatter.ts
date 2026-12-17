@@ -102,8 +102,11 @@ export function getSandboxEntrySearchText(e: ParsedSandboxEntry): string {
 const SANDBOX_TMP_PATH_RE =
   /(?:file:\/\/\/)?(?:[A-Za-z]:)?(?:\/|\\)[^\s"'()]*?k6lab-sandbox[^/\\\s"'()]+(?:\/|\\)/g;
 
+export const MAX_SANDBOX_LOG_ENTRIES = 25_000;
+const MAX_PRETTY_JSON_CHARS = 65_536;
+
 export function cleanSandboxPaths(text: string): string {
-  if (!text) return '';
+  if (!text || !text.includes('k6lab-sandbox')) return text || '';
   return text.replace(SANDBOX_TMP_PATH_RE, '');
 }
 
@@ -214,8 +217,9 @@ function normalizeLevel(rawLevel: string | undefined, fallbackLevel: string): 'I
 }
 
 function tryFormatJsonText(candidate: string): string | null {
+  if (!candidate || candidate.length > MAX_PRETTY_JSON_CHARS) return null;
   const trimmed = candidate.trim();
-  if (trimmed.length < 2) return null;
+  if (trimmed.length < 2 || trimmed.length > MAX_PRETTY_JSON_CHARS) return null;
   const first = trimmed[0];
   const last = trimmed[trimmed.length - 1];
   if (!((first === '{' && last === '}') || (first === '[' && last === ']'))) {
@@ -449,7 +453,6 @@ export function appendSandboxLogLines(
       const level = normalizeLevel(fields.level, ln.level);
       const timeShort = formatTimeFromIsoOrEpoch(fields.time, ln.t);
       const source = (fields.source || '').toLowerCase();
-      const rawMsg = cleanSandboxPaths((fields.msg ?? '').replace(/\r\n/g, '\n').replace(/\n+$/, ''));
       const errField = fields.error ? cleanSandboxPaths(fields.error) : null;
       const hintField = fields.hint ? cleanSandboxPaths(fields.hint) : null;
       const vu = fields.vu || null;
@@ -479,6 +482,8 @@ export function appendSandboxLogLines(
           continue;
         }
       }
+
+      const rawMsg = cleanSandboxPaths((fields.msg ?? '').replace(/\r\n/g, '\n').replace(/\n+$/, ''));
 
       if (source === 'console') {
         const { lead, jsonBlock } = splitConsoleTextAndJson(rawMsg);
@@ -623,7 +628,27 @@ export function appendSandboxLogLines(
   }
 
   if (added.length > 0) {
-    state.entries = state.entries.length === 0 ? added : [...state.entries, ...added];
+    let combined = state.entries.length === 0 ? added : [...state.entries, ...added];
+    if (combined.length > MAX_SANDBOX_LOG_ENTRIES) {
+      const overflow = combined.length - MAX_SANDBOX_LOG_ENTRIES;
+      const evicted = combined.slice(0, overflow);
+      combined = combined.slice(overflow);
+      for (let k = 0; k < evicted.length; k++) {
+        const ev = evicted[k];
+        if (ev.kind === 'console' && nextCounts.consoleCnt > 0) nextCounts.consoleCnt--;
+        if (ev.kind === 'http' && nextCounts.httpCnt > 0) nextCounts.httpCnt--;
+        if (ev.level === 'ERROR') {
+          if (nextCounts.errCnt > 0) nextCounts.errCnt--;
+          if (nextCounts.warnCnt > 0) nextCounts.warnCnt--;
+        } else if (ev.level === 'WARN') {
+          if (nextCounts.warnCnt > 0) nextCounts.warnCnt--;
+        }
+      }
+      if (nextCounts.hasSummary && !combined.some((x) => x.kind === 'summary')) {
+        nextCounts.hasSummary = false;
+      }
+    }
+    state.entries = combined;
     state.counts = nextCounts;
   }
 

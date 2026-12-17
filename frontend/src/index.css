@@ -62,6 +62,11 @@
     background-color: #141a27;
   }
 
+  /* Вдавленные поля ввода с утилитарным .bg-white в тёмной теме (в @layer utilities, чтобы перекрывать .bg-white) */
+  :where(html.dark) :is(input:not([type="checkbox"]):not([type="radio"]):not([type="range"]), select, textarea):is(.bg-white, .bg-white\/80, .bg-white\/90, .bg-white\/95):not([class*="dark:bg-"]) {
+    background-color: #0a0e16;
+  }
+
   /* Уровень 2: Вложенные секции, плашки и шапки карточек */
   :where(html.dark) .bg-slate-50:not([class*="dark:bg-"]),
   :where(html.dark) .bg-slate-50\/50:not([class*="dark:bg-"]),

@@ -34,7 +34,7 @@ export function ScriptHead({
   };
   rightActions?: React.ReactNode;
 }) {
-  const { canEdit } = useAuth();
+  const { isAdmin, canEdit } = useAuth();
   const qc = useQueryClient();
 
   const [pushOpen, setPushOpen] = useState(false);
@@ -49,17 +49,24 @@ export function ScriptHead({
   const [extraRefs, setExtraRefs] = useState<any[] | null>(null);
   const [hostKeyPrompt, setHostKeyPrompt] = useState<HostKeyPromptState | null>(null);
 
-  const { data: gitMeta, isLoading: loadingMeta } = useQuery({
+  const { data: gitMeta, isLoading: loadingBackupMeta } = useQuery({
     queryKey: ['git-backup'],
     queryFn: () => apiFetch('/api/v1/git-backup'),
-    enabled: pushOpen,
+    enabled: pushOpen && isAdmin,
   });
 
-  const repos: any[] = gitMeta?.repos || [];
-  const bkConfig = gitMeta?.config;
+  const { data: gitReposFallback, isLoading: loadingReposFallback } = useQuery({
+    queryKey: ['git-repos'],
+    queryFn: () => apiFetch('/api/v1/git-repos'),
+    enabled: pushOpen && !isAdmin,
+  });
+
+  const loadingMeta = isAdmin ? loadingBackupMeta : loadingReposFallback;
+  const repos: any[] = isAdmin ? gitMeta?.repos || [] : gitReposFallback?.items || [];
+  const bkConfig = isAdmin ? gitMeta?.config : null;
 
   useEffect(() => {
-    if (!pushOpen || !gitMeta) return;
+    if (!pushOpen || (isAdmin ? !gitMeta : !gitReposFallback)) return;
     if (script.gitRepoId && repos.some((r) => r.id === script.gitRepoId)) {
       setRepoId(String(script.gitRepoId));
       setBranch(script.gitBranch || 'main');
@@ -77,7 +84,7 @@ export function ScriptHead({
       setMode('FULL_BACKUP');
     }
     setExtraRefs(null);
-  }, [pushOpen, gitMeta, script.gitRepoId, script.gitBranch]);
+  }, [pushOpen, isAdmin, gitMeta, gitReposFallback, script.gitRepoId, script.gitBranch]);
 
   const selectedRepo = repos.find((r) => String(r.id) === repoId);
   const branchOptions: string[] = (extraRefs ?? selectedRepo?.cachedRefs ?? [])
@@ -123,7 +130,9 @@ export function ScriptHead({
       setCommitMessage('');
       qc.invalidateQueries({ queryKey: ['script', String(script.id)] });
       qc.invalidateQueries({ queryKey: ['scripts'] });
-      qc.invalidateQueries({ queryKey: ['git-backup'] });
+      if (isAdmin) {
+        qc.invalidateQueries({ queryKey: ['git-backup'] });
+      }
     } catch (err: any) {
       if (err?.data?.hostKeyRequired) {
         setHostKeyPrompt(err.data);

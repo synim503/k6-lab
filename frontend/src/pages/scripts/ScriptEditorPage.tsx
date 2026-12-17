@@ -21,6 +21,13 @@ function langForPath(p: string) {
   return 'plaintext';
 }
 
+interface PendingEdit {
+  scriptId: string;
+  vid: string;
+  path: string;
+  text: string;
+}
+
 export function ScriptEditorPage() {
   const { id, vid } = useParams<{ id: string; vid: string }>();
   const [searchParams, setSearchParams] = useSearchParams();
@@ -30,6 +37,7 @@ export function ScriptEditorPage() {
   const [curVid, setCurVid] = useState<string>(vid || '');
   const [fileSourceVid, setFileSourceVid] = useState<string>(vid || '');
   const sessionVidRef = useRef<string | null>(null);
+  const forkedFromVidRef = useRef<string | null>(null);
   const prevRouteIdRef = useRef<string | undefined>(id);
   const curVidRef = useRef<string>(vid || '');
   curVidRef.current = curVid;
@@ -60,12 +68,12 @@ export function ScriptEditorPage() {
   const [warnMsg, setWarnMsg] = useState<string | null>(null);
   const [errMsg, setErrMsg] = useState<string | null>(null);
 
-  const isDirty = status === 'pending' || status === 'saving';
-  useUnsavedChangesGuard(isDirty);
-
   const savedTextRef = useRef('');
   const latestTextRef = useRef('');
+  const pendingEditRef = useRef<PendingEdit | null>(null);
   const activeFileRef = useRef(activeFile);
+  const idRef = useRef(id);
+  idRef.current = id;
   const savingRef = useRef(false);
   const queuedRef = useRef(false);
   const inFlightPromiseRef = useRef<Promise<void> | null>(null);
@@ -73,36 +81,6 @@ export function ScriptEditorPage() {
   const timerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
 
   activeFileRef.current = activeFile;
-
-  // Синхронизация vid и id из URL (например при навигации Назад/Вперёд между версиями скрипта)
-  useEffect(() => {
-    const nextVid = vid || '';
-    const scriptChanged = prevRouteIdRef.current !== id;
-    prevRouteIdRef.current = id;
-    if (scriptChanged) {
-      sessionVidRef.current = null;
-      curVidRef.current = nextVid;
-      setCurVid(nextVid);
-      setVerNumber(null);
-      setFileSourceVid(nextVid);
-      return;
-    }
-    if (nextVid && nextVid !== curVidRef.current) {
-      curVidRef.current = nextVid;
-      setCurVid(nextVid);
-      if (nextVid !== sessionVidRef.current) {
-        sessionVidRef.current = null;
-        setVerNumber(null);
-        setFileSourceVid(nextVid);
-      }
-    }
-  }, [id, vid]);
-
-  useEffect(() => {
-    if (verData?.version?.number != null && String(verData?.version?.id ?? '') === String(effectiveVid)) {
-      setVerNumber(verData.version.number);
-    }
-  }, [verData, effectiveVid]);
 
   const flushSave = useCallback(async (): Promise<void> => {
     if (timerRef.current) {
@@ -123,10 +101,18 @@ export function ScriptEditorPage() {
       }
     }
 
-    const path = activeFileRef.current;
-    const text = latestTextRef.current;
-    if (!id || !curVidRef.current || !path) return;
-    if (text === savedTextRef.current) return;
+    const pending = pendingEditRef.current;
+    if (!pending || !pending.scriptId || !pending.vid || !pending.path) return;
+
+    const targetScriptId = pending.scriptId;
+    const targetPath = pending.path;
+    const targetText = pending.text;
+    const targetVid =
+      targetScriptId === idRef.current &&
+      pending.vid === forkedFromVidRef.current &&
+      sessionVidRef.current !== null
+        ? sessionVidRef.current
+        : pending.vid;
 
     const runSingleSave = async () => {
       savingRef.current = true;
@@ -136,30 +122,43 @@ export function ScriptEditorPage() {
         setErrMsg(null);
       }
 
-      const inPlace = sessionVidRef.current !== null && curVidRef.current === sessionVidRef.current;
+      const inPlace =
+        targetScriptId === idRef.current &&
+        sessionVidRef.current !== null &&
+        targetVid === sessionVidRef.current;
       try {
-        const res = await apiFetch(`/api/v1/scripts/${id}/versions/${curVidRef.current}/autosave`, {
+        const res = await apiFetch(`/api/v1/scripts/${targetScriptId}/versions/${targetVid}/autosave`, {
           method: 'POST',
-          body: { file: path, content: text, inPlace },
+          body: { file: targetPath, content: targetText, inPlace },
         });
         const nextVid = String(res.versionId);
-        if (nextVid !== curVidRef.current) {
-          sessionVidRef.current = nextVid;
-          curVidRef.current = nextVid;
-          if (!unmountedRef.current) {
-            setCurVid(nextVid);
-            if (res.versionNumber != null) setVerNumber(res.versionNumber);
-            const currentOpenPath = activeFileRef.current || path;
-            navigate(
-              `/scripts/${id}/versions/${nextVid}/edit${currentOpenPath ? `?file=${encodeURIComponent(currentOpenPath)}` : ''}`,
-              { replace: true }
-            );
+        if (targetScriptId === idRef.current) {
+          if (nextVid !== targetVid) {
+            forkedFromVidRef.current = targetVid;
+            sessionVidRef.current = nextVid;
+            curVidRef.current = nextVid;
+            if (
+              pendingEditRef.current &&
+              pendingEditRef.current.scriptId === targetScriptId &&
+              pendingEditRef.current.vid === targetVid
+            ) {
+              pendingEditRef.current = { ...pendingEditRef.current, vid: nextVid };
+            }
+            if (!unmountedRef.current) {
+              setCurVid(nextVid);
+              if (res.versionNumber != null) setVerNumber(res.versionNumber);
+              const currentOpenPath = activeFileRef.current || targetPath;
+              navigate(
+                `/scripts/${targetScriptId}/versions/${nextVid}/edit${currentOpenPath ? `?file=${encodeURIComponent(currentOpenPath)}` : ''}`,
+                { replace: true }
+              );
+            }
+          } else if (sessionVidRef.current === null) {
+            sessionVidRef.current = nextVid;
           }
-        } else if (sessionVidRef.current === null) {
-          sessionVidRef.current = nextVid;
         }
 
-        if (!unmountedRef.current) {
+        if (!unmountedRef.current && targetScriptId === idRef.current) {
           if (res.valid === false && res.invalidReason) {
             setWarnMsg(res.invalidReason);
           } else {
@@ -167,17 +166,24 @@ export function ScriptEditorPage() {
           }
         }
 
-        if (activeFileRef.current === path) {
-          savedTextRef.current = text;
+        if (
+          pendingEditRef.current &&
+          pendingEditRef.current.scriptId === targetScriptId &&
+          pendingEditRef.current.path === targetPath &&
+          pendingEditRef.current.text === targetText
+        ) {
+          pendingEditRef.current = null;
         }
-        if (!unmountedRef.current && latestTextRef.current === savedTextRef.current) {
+
+        if (targetScriptId === idRef.current && activeFileRef.current === targetPath) {
+          savedTextRef.current = targetText;
+        }
+        if (!unmountedRef.current && pendingEditRef.current === null) {
           setSavedTime(
             new Date().toLocaleTimeString('ru-RU', { hour: '2-digit', minute: '2-digit', second: '2-digit' })
           );
           setStatus('saved');
         }
-        qc.invalidateQueries({ queryKey: ['script', id] });
-        qc.invalidateQueries({ queryKey: ['script-load', id] });
       } catch (err: any) {
         if (!unmountedRef.current) {
           setStatus('error');
@@ -186,6 +192,11 @@ export function ScriptEditorPage() {
         throw err;
       } finally {
         savingRef.current = false;
+        qc.invalidateQueries({ queryKey: ['script-load', targetScriptId] });
+        qc.invalidateQueries({ queryKey: ['script', targetScriptId] });
+        qc.invalidateQueries({ queryKey: ['script-version', targetScriptId] });
+        qc.invalidateQueries({ queryKey: ['scripts'] });
+        qc.invalidateQueries({ queryKey: ['script-run-init', targetScriptId] });
       }
     };
 
@@ -199,36 +210,119 @@ export function ScriptEditorPage() {
       inFlightPromiseRef.current = null;
     }
 
-    if (!hadError && !unmountedRef.current && (queuedRef.current || latestTextRef.current !== savedTextRef.current)) {
+    if (!hadError && !unmountedRef.current && (queuedRef.current || pendingEditRef.current !== null)) {
       queuedRef.current = false;
       await flushSave();
     }
-  }, [id, navigate, qc]);
+  }, [navigate, qc]);
 
   const flushSaveRef = useRef(flushSave);
   flushSaveRef.current = flushSave;
 
-  // Загрузка содержимого выбранного файла
+  const isDirty = status === 'pending' || status === 'saving';
+  useUnsavedChangesGuard(isDirty, {
+    onBeforeNavigate: async () => {
+      try {
+        await flushSaveRef.current();
+        return pendingEditRef.current === null;
+      } catch {
+        return false;
+      }
+    },
+  });
+
+  // Синхронизация vid и id из URL (например при навигации Назад/Вперёд между версиями скрипта)
   useEffect(() => {
-    const targetVid = curVidRef.current || fileSourceVid;
-    if (!id || !targetVid || !activeFile) return;
+    const nextVid = vid || '';
+    const scriptChanged = prevRouteIdRef.current !== id;
+    prevRouteIdRef.current = id;
+    if (scriptChanged) {
+      if (timerRef.current) {
+        clearTimeout(timerRef.current);
+        timerRef.current = null;
+      }
+      if (pendingEditRef.current) {
+        void flushSaveRef.current();
+      }
+      sessionVidRef.current = null;
+      forkedFromVidRef.current = null;
+      curVidRef.current = nextVid;
+      setCurVid(nextVid);
+      setVerNumber(null);
+      setFileSourceVid(nextVid);
+      return;
+    }
+    if (nextVid && nextVid !== curVidRef.current) {
+      if (timerRef.current) {
+        clearTimeout(timerRef.current);
+        timerRef.current = null;
+      }
+      if (pendingEditRef.current && nextVid !== sessionVidRef.current) {
+        void flushSaveRef.current();
+      }
+      curVidRef.current = nextVid;
+      setCurVid(nextVid);
+      if (nextVid !== sessionVidRef.current) {
+        sessionVidRef.current = null;
+        forkedFromVidRef.current = null;
+        setVerNumber(null);
+        setFileSourceVid(nextVid);
+      }
+    }
+  }, [id, vid]);
+
+  useEffect(() => {
+    if (verData?.version?.number != null && String(verData?.version?.id ?? '') === String(effectiveVid)) {
+      setVerNumber(verData.version.number);
+    }
+  }, [verData, effectiveVid]);
+
+  // Загрузка содержимого выбранного файла (строго ПОСЛЕ сброса таймера и сохранения предыдущего { vid, path })
+  useEffect(() => {
+    const requestedVid = curVidRef.current || fileSourceVid;
+    if (!id || !requestedVid || !activeFile) return;
     let cancelled = false;
     setFileLoading(true);
-    apiFetch(`/api/v1/scripts/${id}/versions/${targetVid}/file?path=${encodeURIComponent(activeFile)}`)
-      .then((res) => {
+
+    void (async () => {
+      if (timerRef.current) {
+        clearTimeout(timerRef.current);
+        timerRef.current = null;
+      }
+      if (pendingEditRef.current) {
+        try {
+          await flushSaveRef.current();
+        } catch {
+          // ошибка уже отражена в статусе
+        }
+      } else if (inFlightPromiseRef.current) {
+        try {
+          await inFlightPromiseRef.current;
+        } catch {
+          // ignore
+        }
+      }
+      if (cancelled) return;
+      const targetVid = curVidRef.current || requestedVid;
+      try {
+        const res = await apiFetch(
+          `/api/v1/scripts/${id}/versions/${targetVid}/file?path=${encodeURIComponent(activeFile)}`
+        );
         if (cancelled) return;
         const txt = res.content ?? '';
         savedTextRef.current = txt;
         latestTextRef.current = txt;
         setCode(txt);
-        setStatus('saved');
-      })
-      .catch((err: any) => {
+        if (!pendingEditRef.current) {
+          setStatus('saved');
+        }
+      } catch (err: any) {
         if (!cancelled) toast.error(err.message);
-      })
-      .finally(() => {
+      } finally {
         if (!cancelled) setFileLoading(false);
-      });
+      }
+    })();
+
     return () => {
       cancelled = true;
     };
@@ -238,11 +332,19 @@ export function ScriptEditorPage() {
   useEffect(() => {
     unmountedRef.current = false;
     const sendKeepalive = () => {
-      const path = activeFileRef.current;
-      const text = latestTextRef.current;
-      if (!id || !curVidRef.current || !path || text === savedTextRef.current) return;
-      const inPlace = sessionVidRef.current !== null && curVidRef.current === sessionVidRef.current;
-      const bodyStr = JSON.stringify({ file: path, content: text, inPlace });
+      const pending = pendingEditRef.current;
+      if (!pending || !pending.scriptId || !pending.vid || !pending.path) return;
+      const targetVid =
+        pending.scriptId === idRef.current &&
+        pending.vid === forkedFromVidRef.current &&
+        sessionVidRef.current !== null
+          ? sessionVidRef.current
+          : pending.vid;
+      const inPlace =
+        pending.scriptId === idRef.current &&
+        sessionVidRef.current !== null &&
+        targetVid === sessionVidRef.current;
+      const bodyStr = JSON.stringify({ file: pending.path, content: pending.text, inPlace });
       const byteLen = new TextEncoder().encode(bodyStr).length;
       if (byteLen >= 60 * 1024) return;
       const { token, header } = getCsrf();
@@ -251,7 +353,7 @@ export function ScriptEditorPage() {
         Accept: 'application/json',
       };
       if (token) headers[header] = token;
-      fetch(`/api/v1/scripts/${id}/versions/${curVidRef.current}/autosave`, {
+      fetch(`/api/v1/scripts/${pending.scriptId}/versions/${targetVid}/autosave`, {
         method: 'POST',
         credentials: 'same-origin',
         headers,
@@ -274,20 +376,36 @@ export function ScriptEditorPage() {
         clearTimeout(timerRef.current);
         timerRef.current = null;
       }
-      if (latestTextRef.current !== savedTextRef.current) {
+      if (pendingEditRef.current) {
         void flushSaveRef.current();
       }
     };
-  }, [id]);
+  }, []);
 
   const handleCodeChange = (next: string) => {
     setCode(next);
     latestTextRef.current = next;
-    if (timerRef.current) clearTimeout(timerRef.current);
+    if (timerRef.current) {
+      clearTimeout(timerRef.current);
+      timerRef.current = null;
+    }
     if (next === savedTextRef.current) {
-      if (!savingRef.current) setStatus('saved');
+      if (
+        pendingEditRef.current &&
+        pendingEditRef.current.scriptId === (id || '') &&
+        pendingEditRef.current.path === activeFile
+      ) {
+        pendingEditRef.current = null;
+      }
+      if (!savingRef.current && !pendingEditRef.current) setStatus('saved');
       return;
     }
+    pendingEditRef.current = {
+      scriptId: id || '',
+      vid: curVidRef.current || effectiveVid,
+      path: activeFile,
+      text: next,
+    };
     if (!savingRef.current) setStatus('pending');
     timerRef.current = setTimeout(() => {
       void flushSave();
@@ -296,11 +414,19 @@ export function ScriptEditorPage() {
 
   const handleSwitchFile = async (nextPath: string) => {
     if (nextPath === activeFile) return;
+    if (timerRef.current) {
+      clearTimeout(timerRef.current);
+      timerRef.current = null;
+    }
     await flushSave();
     setSearchParams({ file: nextPath }, { replace: true });
   };
 
   const handleBackToVersion = async () => {
+    if (timerRef.current) {
+      clearTimeout(timerRef.current);
+      timerRef.current = null;
+    }
     await flushSave();
     navigate(`/scripts/${id}/versions/${curVidRef.current}`);
   };

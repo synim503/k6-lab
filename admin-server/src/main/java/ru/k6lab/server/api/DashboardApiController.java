@@ -32,6 +32,7 @@ public class DashboardApiController {
     private final RunViewService runViews;
     private final ScriptService scripts;
     private final StorageHealth storageHealth;
+    private final org.springframework.jdbc.core.JdbcTemplate jdbc;
 
     public DashboardApiController(GeneratorViewService generatorViews,
                                   DeploymentRepository deployments,
@@ -39,12 +40,24 @@ public class DashboardApiController {
                                   RunViewService runViews,
                                   ScriptService scripts,
                                   StorageHealth storageHealth) {
+        this(generatorViews, deployments, runs, runViews, scripts, storageHealth, null);
+    }
+
+    @org.springframework.beans.factory.annotation.Autowired
+    public DashboardApiController(GeneratorViewService generatorViews,
+                                  DeploymentRepository deployments,
+                                  RunService runs,
+                                  RunViewService runViews,
+                                  ScriptService scripts,
+                                  StorageHealth storageHealth,
+                                  org.springframework.jdbc.core.JdbcTemplate jdbc) {
         this.generatorViews = generatorViews;
         this.deployments = deployments;
         this.runs = runs;
         this.runViews = runViews;
         this.scripts = scripts;
         this.storageHealth = storageHealth;
+        this.jdbc = jdbc;
     }
 
     @GetMapping
@@ -87,14 +100,24 @@ public class DashboardApiController {
         summary.put("problemsCount", problems.size());
         summary.put("hotCount", hot.size());
         summary.put("driftCount", drift.size());
-        List<ru.k6lab.server.script.Script> allScripts = scripts.list();
         java.util.Set<String> missingNames = new java.util.HashSet<>(storageHealth.scriptsWithoutFiles());
         summary.put("runsCount", runs.count());
-        summary.put("scriptsCount", allScripts.size());
-        summary.put("scriptsWithoutFiles", allScripts.stream()
-                .filter(s -> missingNames.contains(s.getName()))
-                .map(s -> Map.of("id", s.getId(), "name", s.getName()))
-                .toList());
+        if (jdbc != null) {
+            List<Map<String, Object>> scriptNames = jdbc.query(
+                    "select id, name from script order by name asc",
+                    (rs, rowNum) -> Map.of("id", rs.getLong(1), "name", rs.getString(2)));
+            summary.put("scriptsCount", scriptNames.size());
+            summary.put("scriptsWithoutFiles", scriptNames.stream()
+                    .filter(s -> missingNames.contains(String.valueOf(s.get("name"))))
+                    .toList());
+        } else {
+            List<ru.k6lab.server.script.Script> allScripts = scripts.list();
+            summary.put("scriptsCount", allScripts.size());
+            summary.put("scriptsWithoutFiles", allScripts.stream()
+                    .filter(s -> missingNames.contains(s.getName()))
+                    .map(s -> Map.of("id", s.getId(), "name", s.getName()))
+                    .toList());
+        }
         summary.put("storagePath", storageHealth.storagePath() != null ? storageHealth.storagePath() : "");
 
         Map<String, Object> out = new LinkedHashMap<>();
@@ -107,10 +130,60 @@ public class DashboardApiController {
         out.put("recentDeployments", deployments.findRecentSummaries(8).stream()
                 .map(DashboardApiController::toDeploymentDto)
                 .toList());
-        out.put("lastRuns", runs.search(null, null, 8).stream()
-                .map(DashboardApiController::toRunSummaryDto)
-                .toList());
+        out.put("lastRuns", jdbc != null
+                ? queryLastRunSummaries(8)
+                : runs.search(null, null, 8).stream().map(DashboardApiController::toRunSummaryDto).toList());
         return out;
+    }
+
+    private List<Map<String, Object>> queryLastRunSummaries(int limit) {
+        return jdbc.query("""
+                select id, script_id, script_name, script_version_id, status, baseline, degraded, thresholds_failed,
+                       conclusion, stop_reason, error, queued_at, started_at, finished_at, created_by,
+                       request->>'loadProfileId' as prof_id,
+                       request->>'loadProfileName' as prof_name,
+                       request->>'scheduleId' as sched_id
+                from run
+                order by id desc
+                limit ?
+                """, (rs, rowNum) -> {
+            Map<String, Object> m = new LinkedHashMap<>();
+            m.put("id", rs.getLong("id"));
+            long sid = rs.getLong("script_id");
+            m.put("scriptId", rs.wasNull() ? null : sid);
+            m.put("scriptName", rs.getString("script_name"));
+            long svid = rs.getLong("script_version_id");
+            m.put("scriptVersionId", rs.wasNull() ? null : svid);
+            m.put("status", rs.getString("status"));
+            m.put("baseline", rs.getBoolean("baseline"));
+            m.put("degraded", rs.getBoolean("degraded"));
+            m.put("thresholdsFailed", rs.getBoolean("thresholds_failed"));
+            m.put("conclusion", rs.getString("conclusion"));
+            m.put("stopReason", rs.getString("stop_reason"));
+            m.put("error", rs.getString("error"));
+            java.sql.Timestamp qa = rs.getTimestamp("queued_at");
+            java.sql.Timestamp sa = rs.getTimestamp("started_at");
+            java.sql.Timestamp fa = rs.getTimestamp("finished_at");
+            m.put("queuedAt", qa != null ? qa.toInstant() : null);
+            m.put("startedAt", sa != null ? sa.toInstant() : null);
+            m.put("finishedAt", fa != null ? fa.toInstant() : null);
+            m.put("createdBy", rs.getString("created_by"));
+            m.put("loadProfileId", parseLongOrString(rs.getString("prof_id")));
+            m.put("loadProfileName", rs.getString("prof_name"));
+            m.put("scheduleId", parseLongOrString(rs.getString("sched_id")));
+            return m;
+        }, Math.max(1, limit));
+    }
+
+    private static Object parseLongOrString(String s) {
+        if (s == null || s.isBlank()) {
+            return null;
+        }
+        try {
+            return Long.parseLong(s.strip());
+        } catch (NumberFormatException e) {
+            return s;
+        }
     }
 
     private static int priority(GeneratorView v) {

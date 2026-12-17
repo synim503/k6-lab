@@ -169,11 +169,32 @@ public class TlsApiController {
         return res;
     }
 
+    public static boolean isTrustedProxy(HttpServletRequest req) {
+        if (req == null) {
+            return false;
+        }
+        String addr = req.getRemoteAddr();
+        if (addr == null || addr.isBlank()) {
+            return false;
+        }
+        String clean = addr.strip();
+        if (clean.startsWith("[") && clean.endsWith("]")) {
+            clean = clean.substring(1, clean.length() - 1);
+        }
+        return "127.0.0.1".equals(clean)
+                || clean.startsWith("127.")
+                || "::1".equals(clean)
+                || "0:0:0:0:0:0:0:1".equals(clean)
+                || "0:0:0:0:0:0:0:0%0".equals(clean);
+    }
+
     public static String effectiveHostHeader(HttpServletRequest req) {
-        String forwarded = req.getHeader("X-Forwarded-Host");
-        if (forwarded != null && !forwarded.isBlank()) {
-            int comma = forwarded.indexOf(',');
-            return (comma > 0 ? forwarded.substring(0, comma) : forwarded).strip();
+        if (isTrustedProxy(req)) {
+            String forwarded = req.getHeader("X-Forwarded-Host");
+            if (forwarded != null && !forwarded.isBlank()) {
+                int comma = forwarded.indexOf(',');
+                return (comma > 0 ? forwarded.substring(0, comma) : forwarded).strip();
+            }
         }
         String host = req.getHeader("Host");
         if (host != null && !host.isBlank()) {

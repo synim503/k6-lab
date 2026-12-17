@@ -44,6 +44,7 @@ import java.util.zip.GZIPInputStream;
 @Component
 public class GrafanaDashboardImport {
 
+    public static final int MAX_DASHBOARD_BYTES = 20 * 1024 * 1024;
     private static final ObjectMapper MAPPER = new ObjectMapper();
     private static final Pattern VALID_VAR_NAME = Pattern.compile("^[A-Za-z_][A-Za-z0-9_]*$");
     private static final Set<String> RUN_VARS = Set.of(
@@ -241,10 +242,20 @@ public class GrafanaDashboardImport {
         if (cm.path("binaryData").isObject()) {
             cm.get("binaryData").fields().forEachRemaining(e -> {
                 if (e.getValue() != null && e.getValue().isTextual() && !e.getValue().asText().isBlank()) {
+                    String rawB64 = e.getValue().asText().strip();
+                    if (rawB64.length() > MAX_DASHBOARD_BYTES * 2) {
+                        throw new IllegalArgumentException("binaryData в ConfigMap превышает лимит 20 МБ");
+                    }
                     try {
-                        byte[] bytes = Base64.getDecoder().decode(e.getValue().asText().strip());
+                        byte[] bytes = Base64.getDecoder().decode(rawB64);
+                        if (bytes.length > MAX_DASHBOARD_BYTES) {
+                            throw new IllegalArgumentException("binaryData в ConfigMap превышает лимит 20 МБ");
+                        }
                         payloads.add(new String(bytes, StandardCharsets.UTF_8));
-                    } catch (IllegalArgumentException ignored) {
+                    } catch (IllegalArgumentException ex) {
+                        if (ex.getMessage() != null && ex.getMessage().contains("20 МБ")) {
+                            throw ex;
+                        }
                     }
                 }
             });
@@ -1255,20 +1266,33 @@ public class GrafanaDashboardImport {
         return sb.toString();
     }
 
+    private static final Pattern REGEX_CHAR_CLASS = Pattern.compile(
+            "\\[(?:\\^?[0-9A-Za-z]-[0-9A-Za-z][^\\]]*|[^\\]]+\\][*+?{])");
+
     /**
-     * Подстановка переменных и встроенных интервалов Grafana (до 2 проходов для вложенных переменных).
-     * Если значение переменной содержит regex-метасимволы ({@code .*+?[]()^$|}),
-     * автоматически повышает точное сравнение метки {@code label="$var"} до {@code label=~"$var"} (и {@code !=} до {@code !~}).
+     * Подстановка переменных и встроенных интервалов Grafana в PromQL (до 2 проходов для вложенных переменных).
+     * Автоматически повышает {@code label="$var"} до {@code label=~"$var"} (и {@code !=} до {@code !~})
+     * только для multi-select / {@code $__all} / явных regex-шаблонов ({@code |}, {@code .*}, {@code .+}, {@code ^...$}, {@code [0-9]+}),
+     * не ломая IPv4, FQDN, версии и URL с точками/знаками вопроса, а также экранирует {@code \} и {@code "} внутри двойных кавычек PromQL.
      */
     static String substitute(String s, Map<String, String> vars) {
+        return substituteInternal(s, vars, true);
+    }
+
+    /** Подстановка переменных в человекочитаемом тексте (заголовок графика/легенды) без PromQL-экранирования кавычек. */
+    static String substituteText(String s, Map<String, String> vars) {
+        return substituteInternal(s, vars, false);
+    }
+
+    private static String substituteInternal(String s, Map<String, String> vars, boolean promqlMode) {
         if (s == null || s.isEmpty()) {
             return "";
         }
         Map<String, String> safeVars = vars == null ? Map.of() : vars;
         Map<String, String> resolvedVars = resolveOneHopVars(safeVars);
-        String pass1 = substituteOnce(s, safeVars, resolvedVars);
+        String pass1 = substituteOnce(s, safeVars, resolvedVars, promqlMode);
         if (!safeVars.isEmpty() && !pass1.equals(s) && (pass1.indexOf('$') >= 0 || pass1.contains("[["))) {
-            return substituteOnce(pass1, safeVars, resolvedVars);
+            return substituteOnce(pass1, safeVars, resolvedVars, promqlMode);
         }
         return pass1;
     }
@@ -1303,14 +1327,17 @@ public class GrafanaDashboardImport {
         return out;
     }
 
-    private static String substituteOnce(String s, Map<String, String> rawVars, Map<String, String> resolvedVars) {
-        String upgraded = resolvedVars.isEmpty() ? s : upgradeRegexMatchers(s, resolvedVars);
+    private static String substituteOnce(String s, Map<String, String> rawVars, Map<String, String> resolvedVars, boolean promqlMode) {
+        String upgraded = (!promqlMode || resolvedVars.isEmpty()) ? s : upgradeRegexMatchers(s, resolvedVars);
         Matcher m = VAR.matcher(upgraded);
         StringBuilder sb = new StringBuilder();
         while (m.find()) {
             String name = m.group(1) != null ? m.group(1) : m.group(2) != null ? m.group(2) : m.group(3);
             String rep;
-            if (name.equals("__interval") || name.equals("__rate_interval")) {
+            boolean escapeForDoubleQuotes = false;
+            if (name.equals("__rate_interval")) {
+                rep = "{rate_range}";
+            } else if (name.equals("__interval")) {
                 rep = "{range}";
             } else if (name.equals("__interval_ms")) {
                 rep = "{range_ms}";
@@ -1325,8 +1352,13 @@ public class GrafanaDashboardImport {
             } else if (rawVars.containsKey(name)) {
                 String v = rawVars.get(name);
                 rep = v == null ? "" : ("$__all".equals(v) ? ".*" : v);
+                // Если переменная раскрывается ещё в другую переменную ($inner), не экранируем до второго прохода
+                escapeForDoubleQuotes = promqlMode && !containsVariableToken(rep) && isInsideDoubleQuotedLiteral(upgraded, m.start());
             } else {
                 rep = m.group(); // неизвестная переменная остаётся как есть
+            }
+            if (escapeForDoubleQuotes && !rep.isEmpty()) {
+                rep = escapePromqlDoubleQuotedValue(rep);
             }
             m.appendReplacement(sb, Matcher.quoteReplacement(rep));
         }
@@ -1334,16 +1366,76 @@ public class GrafanaDashboardImport {
         return sb.toString();
     }
 
-    private static boolean containsRegexMeta(String val) {
-        if (val == null || val.isEmpty()) {
-            return false;
-        }
-        for (int i = 0; i < val.length(); i++) {
-            if (".*+?[]()^$|".indexOf(val.charAt(i)) >= 0) {
-                return true;
+    private static boolean containsVariableToken(String val) {
+        return val != null && (val.indexOf('$') >= 0 || val.contains("[[")) && VAR.matcher(val).find();
+    }
+
+    /** Проверяет, находится ли позиция {@code pos} внутри открытого строкового литерала PromQL в двойных кавычках {@code "..."}. */
+    static boolean isInsideDoubleQuotedLiteral(String promql, int pos) {
+        char openQuote = 0;
+        int limit = Math.min(pos, promql.length());
+        for (int i = 0; i < limit; i++) {
+            char c = promql.charAt(i);
+            if (openQuote == 0) {
+                if (c == '#') {
+                    int nl = promql.indexOf('\n', i + 1);
+                    if (nl < 0 || nl >= limit) {
+                        return false;
+                    }
+                    i = nl;
+                } else if (c == '"' || c == '\'' || c == '`') {
+                    openQuote = c;
+                }
+            } else if (openQuote == '`') {
+                if (c == '`') {
+                    openQuote = 0;
+                }
+            } else {
+                if (c == '\\') {
+                    i++; // пропускаем экранированный символ внутри "..." или '...'
+                } else if (c == openQuote) {
+                    openQuote = 0;
+                }
             }
         }
-        return false;
+        return openQuote == '"';
+    }
+
+    static String escapePromqlDoubleQuotedValue(String val) {
+        StringBuilder sb = new StringBuilder(val.length() + 8);
+        for (int i = 0; i < val.length(); i++) {
+            char c = val.charAt(i);
+            switch (c) {
+                case '\\' -> sb.append("\\\\");
+                case '"' -> sb.append("\\\"");
+                case '\n' -> sb.append("\\n");
+                case '\r' -> sb.append("\\r");
+                default -> sb.append(c);
+            }
+        }
+        return sb.toString();
+    }
+
+    static boolean shouldUpgradeToRegex(String rawVal, String resolvedVal) {
+        if ("$__all".equals(rawVal)) {
+            return true;
+        }
+        if (resolvedVal == null || resolvedVal.isEmpty()) {
+            return false;
+        }
+        if (".*".equals(resolvedVal) || ".+".equals(resolvedVal)) {
+            return true;
+        }
+        if (resolvedVal.indexOf('|') >= 0) {
+            return true;
+        }
+        if (resolvedVal.contains(".*") || resolvedVal.contains(".+")) {
+            return true;
+        }
+        if (resolvedVal.startsWith("^") || resolvedVal.endsWith("$")) {
+            return true;
+        }
+        return REGEX_CHAR_CLASS.matcher(resolvedVal).find();
     }
 
     private static String upgradeRegexMatchers(String promql, Map<String, String> vars) {
@@ -1359,7 +1451,7 @@ public class GrafanaDashboardImport {
             if (name != null && vars.containsKey(name)) {
                 String rawVal = vars.get(name);
                 String val = "$__all".equals(rawVal) ? ".*" : (rawVal == null ? "" : rawVal);
-                if (containsRegexMeta(val)) {
+                if (shouldUpgradeToRegex(rawVal, val)) {
                     String op = "!".equals(bang) ? "!~" : "=~";
                     m.appendReplacement(sb, Matcher.quoteReplacement(lhs + op + sp + quote + varExpr + quote));
                     continue;
@@ -1372,6 +1464,9 @@ public class GrafanaDashboardImport {
     }
 
     private static JsonNode readRootNode(String raw) {
+        if (raw != null && raw.length() > MAX_DASHBOARD_BYTES) {
+            throw new IllegalArgumentException("Файл дашборда слишком большой (максимум 20 МБ)");
+        }
         String text = raw == null ? "" : raw;
         if (!text.isEmpty() && text.charAt(0) == '\uFEFF') {
             text = text.substring(1);
@@ -1410,11 +1505,23 @@ public class GrafanaDashboardImport {
     }
 
     private static String decodeGzipBase64(String b64) {
+        if (b64 == null || b64.length() > MAX_DASHBOARD_BYTES * 2) {
+            throw new IllegalArgumentException("Сжатый gzipJson превышает допустимый лимит 20 МБ");
+        }
         try {
             byte[] compressed = Base64.getDecoder().decode(b64.strip());
             try (GZIPInputStream gis = new GZIPInputStream(new ByteArrayInputStream(compressed))) {
-                return new String(gis.readAllBytes(), StandardCharsets.UTF_8);
+                byte[] unzipped = gis.readNBytes(MAX_DASHBOARD_BYTES + 1);
+                if (unzipped.length > MAX_DASHBOARD_BYTES) {
+                    throw new IllegalArgumentException("Распакованный дашборд превышает лимит 20 МБ");
+                }
+                return new String(unzipped, StandardCharsets.UTF_8);
             }
+        } catch (IllegalArgumentException e) {
+            if (e.getMessage() != null && e.getMessage().contains("20 МБ")) {
+                throw e;
+            }
+            throw new IllegalArgumentException("Не удалось распаковать gzipJson из GrafanaDashboard CRD: " + e.getMessage());
         } catch (Exception e) {
             throw new IllegalArgumentException("Не удалось распаковать gzipJson из GrafanaDashboard CRD: " + e.getMessage());
         }

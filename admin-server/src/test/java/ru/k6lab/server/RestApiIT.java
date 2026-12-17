@@ -83,7 +83,8 @@ class RestApiIT extends AbstractIT {
                 "/api/v1/schedule",
                 "/api/v1/generators",
                 "/api/v1/deployments",
-                "/api/v1/secrets"
+                "/api/v1/secrets",
+                "/api/v1/sandbox/init"
         }) {
             mvc.perform(get(okPath)).andExpect(status().isOk());
         }
@@ -95,7 +96,7 @@ class RestApiIT extends AbstractIT {
                 "/api/v1/settings",
                 "/api/v1/audit",
                 "/api/v1/tuning",
-                "/api/v1/sandbox/init"
+                "/api/v1/git-backup"
         }) {
             mvc.perform(get(adminOnly))
                     .andExpect(status().isForbidden())

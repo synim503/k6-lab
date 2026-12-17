@@ -98,7 +98,7 @@ interface GeneratorDetailResponse {
   k6s: DistOption[];
 }
 
-export function GeneratorDetailPage() {
+function GeneratorDetailPageInner() {
   const { id } = useParams<{ id: string }>();
   const navigate = useNavigate();
   const qc = useQueryClient();
@@ -150,6 +150,8 @@ export function GeneratorDetailPage() {
     onSuccess: () => {
       toast.success('Настройки сохранены');
       qc.invalidateQueries({ queryKey: ['generator', id] });
+      qc.invalidateQueries({ queryKey: ['generators'] });
+      qc.invalidateQueries({ queryKey: ['dashboard'] });
     },
     onError: (e: Error) => toast.error(e.message),
   });
@@ -621,4 +623,9 @@ export function GeneratorDetailPage() {
       </Modal>
     </div>
   );
+}
+
+export function GeneratorDetailPage() {
+  const { id } = useParams<{ id: string }>();
+  return <GeneratorDetailPageInner key={id} />;
 }

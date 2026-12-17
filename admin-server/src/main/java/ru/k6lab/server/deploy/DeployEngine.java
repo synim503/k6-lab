@@ -82,8 +82,6 @@ public class DeployEngine {
         final SshConnection ssh;
         final DeployLog log;
         final Target target;
-        /** Агент - бинарь Go (без JRE); задаётся после выбора артефактов. */
-        boolean nativeAgent;
 
         Remote(SshConnection ssh, DeployLog log, Target target) {
             this.ssh = ssh;
@@ -401,30 +399,26 @@ public class DeployEngine {
 
     // ================================================================== артефакты
 
-    record Artifacts(DistributionArtifact agent, DistributionArtifact k6, DistributionArtifact jre) {
+    record Artifacts(DistributionArtifact agent, DistributionArtifact k6) {
     }
 
-    private Artifacts pickArtifacts(Arch arch, Long agentId, Long k6Id, boolean needJre) {
-        // агент: явно выбранный, иначе бинарь Go под архитектуру хоста, иначе Java-агент (jar)
+    private Artifacts pickArtifacts(Arch arch, Long agentId, Long k6Id) {
         DistributionArtifact agent = agentId != null ? distributions.find(agentId).orElseThrow()
-                : distributions.defaultFor(Kind.AGENT, arch).or(() -> distributions.defaultFor(Kind.AGENT, Arch.ANY)).orElse(null);
+                : distributions.defaultFor(Kind.AGENT, arch).orElse(null);
         DistributionArtifact k6 = k6Id != null ? distributions.find(k6Id).orElseThrow()
                 : distributions.defaultK6For(arch).orElse(null);
-        boolean nativeAgent = agent != null && agent.isNativeAgent();
-        needJre = needJre && !nativeAgent; // бинарю Go JRE не нужна
-        DistributionArtifact jre = needJre ? distributions.defaultFor(Kind.JRE, arch).orElse(null) : null;
+        if (agent != null && !agent.isNativeAgent()) {
+            throw new SshFailure("Выбран устаревший Java-агент (.jar): загрузите нативный бинарь k6-agent (Go) для " + arch.getTitle());
+        }
         StringBuilder missing = new StringBuilder();
-        if (agent != null && agent.isNativeAgent() && agent.getArch() != arch && agent.getArch() != Arch.ANY) {
+        if (agent != null && agent.getArch() != arch && agent.getArch() != Arch.ANY) {
             throw new SshFailure("Выбранный агент собран для " + agent.getArch().getTitle() + ", а хост - " + arch.getTitle());
         }
         if (agent == null) {
-            missing.append("агент (бинарь Go или jar); ");
+            missing.append("агент k6-agent (Go) для ").append(arch.getTitle()).append("; ");
         }
         if (k6 == null) {
             missing.append("k6 для ").append(arch.getTitle()).append("; ");
-        }
-        if (needJre && jre == null) {
-            missing.append("JRE 21 (tar.gz) для ").append(arch.getTitle()).append("; ");
         }
         if (!missing.isEmpty()) {
             throw new SshFailure("Не загружены дистрибутивы: " + missing + "загрузите их в разделе «Дистрибутивы» и "
@@ -433,12 +427,11 @@ public class DeployEngine {
         if (k6.getArch() != arch && k6.getArch() != Arch.ANY) {
             throw new SshFailure("Выбранный k6 собран для " + k6.getArch().getTitle() + ", а хост - " + arch.getTitle());
         }
-        return new Artifacts(agent, k6, jre);
+        return new Artifacts(agent, k6);
     }
 
     private static long requiredKb(Artifacts a) {
-        long bytes = a.agent().getSizeBytes() + a.k6().getSizeBytes() * 2
-                + (a.jre() == null ? 0 : a.jre().getSizeBytes() * 3);
+        long bytes = a.agent().getSizeBytes() + a.k6().getSizeBytes() * 2;
         return bytes / 1024 + 100 * 1024;
     }
 
@@ -585,8 +578,7 @@ public class DeployEngine {
             final Remote r = remote;
             dir = target.dir();
             final String d = dir;
-            Artifacts arts = pickArtifacts(rep.arch, agentArtifactId, k6ArtifactId, true);
-            r.nativeAgent = arts.agent().isNativeAgent();
+            Artifacts arts = pickArtifacts(rep.arch, agentArtifactId, k6ArtifactId);
             if (requiredKb(arts) > rep.diskFreeKb && rep.diskFreeKb >= 0) {
                 throw new SshFailure("Недостаточно места для установки: нужно " + requiredKb(arts) / 1024 + " МБ");
             }
@@ -608,31 +600,13 @@ public class DeployEngine {
 
             run.stage("Доставка артефактов (SFTP + проверка sha256)", () -> {
                 String own = ownerOpts(target);
-                String agentFile = r.nativeAgent ? "k6-agent" : "agent.jar";
-                if (deliver(r, arts.agent(), d + "/" + agentFile, stg + "/" + agentFile)) {
-                    r.priv("install -m " + (r.nativeAgent ? "755" : "644") + " " + own + q(stg + "/" + agentFile) + " " + q(d + "/" + agentFile), SHORT);
+                if (deliver(r, arts.agent(), d + "/k6-agent", stg + "/k6-agent")) {
+                    r.priv("install -m 755 " + own + q(stg + "/k6-agent") + " " + q(d + "/k6-agent"), SHORT);
                 }
                 if (deliver(r, arts.k6(), d + "/bin/k6", stg + "/k6")) {
                     r.priv("install -m 755 " + own + q(stg + "/k6") + " " + q(d + "/bin/k6"), SHORT);
                 }
-                if (arts.jre() == null) {
-                    r.log.line("Агент - самостоятельный бинарь: JRE на генераторе не нужна");
-                } else {
-                String marker = r.tryExec("cat " + q(d + "/jre/.archive-sha256") + " 2>/dev/null", SHORT).stdoutTrim();
-                if (marker.equals(arts.jre().getSha256()) && r.tryExec("test -x " + q(d + "/jre/bin/java"), SHORT).ok()) {
-                    r.log.line("JRE: на хосте уже актуальная версия - пропускаем");
-                } else {
-                    upload(r, arts.jre(), stg + "/jre.tar.gz");
-                    r.priv("rm -rf " + q(d + "/jre.new") + " && mkdir -p " + q(d + "/jre.new")
-                            + " && tar -xzf " + q(stg + "/jre.tar.gz") + " -C " + q(d + "/jre.new") + " --strip-components=1"
-                            + " && echo " + arts.jre().getSha256() + " > " + q(d + "/jre.new/.archive-sha256")
-                            + " && rm -rf " + q(d + "/jre") + " && mv " + q(d + "/jre.new") + " " + q(d + "/jre")
-                            + (target.system() ? " && chown -R " + Units.SYSTEM_USER + ":" + Units.SYSTEM_USER + " " + q(d + "/jre") : ""),
-                            MEDIUM);
-                }
-                String ver = r.tryExec(q(d + "/jre/bin/java") + " -version 2>&1 | head -1", SHORT).stdoutTrim();
-                r.log.line("JRE на хосте: " + ver);
-                }
+                r.log.line("Агент - самостоятельный бинарь Go: JRE на генераторе не нужна");
                 String k6v = r.tryExec(q(d + "/bin/k6") + " version 2>&1 | head -1", SHORT).stdoutTrim();
                 r.log.line("k6 на хосте: " + k6v);
             });
@@ -698,7 +672,7 @@ public class DeployEngine {
         String d = t.dir();
         switch (t.supervisor()) {
             case SYSTEMD -> {
-                r.ssh.uploadText(Units.systemUnit(d, r.nativeAgent), stage + "/k6-agent.service");
+                r.ssh.uploadText(Units.systemUnit(d), stage + "/k6-agent.service");
                 r.priv("install -m 644 -o root -g root " + q(stage + "/k6-agent.service")
                         + " /etc/systemd/system/k6-agent.service", SHORT);
                 r.priv("systemctl daemon-reload && systemctl enable k6-agent && systemctl restart k6-agent", MEDIUM);
@@ -707,13 +681,13 @@ public class DeployEngine {
             case SYSTEMD_USER -> {
                 String xdg = "export XDG_RUNTIME_DIR=/run/user/$(id -u); ";
                 r.exec("mkdir -p \"$HOME/.config/systemd/user\"", SHORT);
-                r.ssh.uploadText(Units.userUnit(d, r.nativeAgent), stage + "/k6-agent.service");
+                r.ssh.uploadText(Units.userUnit(d), stage + "/k6-agent.service");
                 r.exec("install -m 644 " + q(stage + "/k6-agent.service") + " \"$HOME/.config/systemd/user/k6-agent.service\"", SHORT);
                 r.exec(xdg + "systemctl --user daemon-reload && systemctl --user enable k6-agent && systemctl --user restart k6-agent", MEDIUM);
                 r.exec(xdg + "sleep 2; systemctl --user is-active k6-agent", SHORT);
             }
             case CRON -> {
-                r.ssh.uploadText(Units.ctlScript(r.nativeAgent), stage + "/agent-ctl.sh");
+                r.ssh.uploadText(Units.ctlScript(), stage + "/agent-ctl.sh");
                 String ctl = d + "/bin/agent-ctl.sh";
                 r.exec("install -m 755 " + q(stage + "/agent-ctl.sh") + " " + q(ctl), SHORT);
                 ExecResult cr = r.tryExec("( crontab -l 2>/dev/null | grep -v " + q(Units.CRON_MARK) + "; "
@@ -728,7 +702,7 @@ public class DeployEngine {
                 r.exec("sleep 2; " + q(ctl) + " status", SHORT);
             }
             case DAEMON -> {
-                r.ssh.uploadText(Units.ctlScript(r.nativeAgent), stage + "/agent-ctl.sh");
+                r.ssh.uploadText(Units.ctlScript(), stage + "/agent-ctl.sh");
                 String ctl = d + "/bin/agent-ctl.sh";
                 r.exec("install -m 755 " + q(stage + "/agent-ctl.sh") + " " + q(ctl), SHORT);
                 r.exec(q(ctl) + " stop || true; " + q(ctl) + " daemon", MEDIUM);
@@ -822,39 +796,21 @@ public class DeployEngine {
             PreflightReport rep = preflight(run, t, true, t.system(), t.system(), c -> holder[0] = c, 600 * 1024);
             remote = new Remote(holder[0], log, t);
             final Remote r = remote;
-            Artifacts arts = pickArtifacts(rep.arch, agentArtifactId, k6ArtifactId, true);
-            r.nativeAgent = arts.agent().isNativeAgent();
-            final String agentFile = r.nativeAgent ? "k6-agent" : "agent.jar";
-            final String agentMode = r.nativeAgent ? "755" : "644";
+            Artifacts arts = pickArtifacts(rep.arch, agentArtifactId, k6ArtifactId);
             String d = t.dir().startsWith("~") ? rep.home + t.dir().substring(1) : t.dir();
             Target target = new Target(t.generatorId(), t.name(), t.host(), t.port(), t.credentialId(), t.mode(), d,
                     t.serverUrl(), t.tuneOs(), t.supervisor());
             stage = target.system() ? "/tmp/k6lab-stage-" + run.id() : d + "/.stage";
             final String stg = stage;
             String own = ownerOpts(target);
-            boolean[] changed = new boolean[3];
-            boolean wasNative = r.tryExec("test -f " + q(d + "/k6-agent"), SHORT).ok()
-                    && !r.tryExec("test -f " + q(d + "/agent.jar"), SHORT).ok();
-            boolean switchedType = r.tryExec("test -f " + q(d + "/k6-agent") + " || test -f " + q(d + "/agent.jar"), SHORT).ok()
-                    && (wasNative != r.nativeAgent);
+            boolean[] changed = new boolean[2];
+            boolean hadLegacyJar = r.tryExec("test -f " + q(d + "/agent.jar"), SHORT).ok();
 
             run.stage("Подготовка новых файлов", () -> {
                 r.exec("rm -rf " + q(stg) + " && mkdir -p " + q(stg) + " && chmod 700 " + q(stg), SHORT);
-                changed[0] = deliver(r, arts.agent(), d + "/" + agentFile, stg + "/" + agentFile);
+                changed[0] = deliver(r, arts.agent(), d + "/k6-agent", stg + "/k6-agent");
                 changed[1] = deliver(r, arts.k6(), d + "/bin/k6", stg + "/k6");
-                if (arts.jre() != null) {
-                    String marker = r.tryExec("cat " + q(d + "/jre/.archive-sha256") + " 2>/dev/null", SHORT).stdoutTrim();
-                    if (!marker.equals(arts.jre().getSha256()) || !r.tryExec("test -x " + q(d + "/jre/bin/java"), SHORT).ok()) {
-                        upload(r, arts.jre(), stg + "/jre.tar.gz");
-                        r.priv("rm -rf " + q(d + "/jre.new") + " && mkdir -p " + q(d + "/jre.new")
-                                + " && tar -xzf " + q(stg + "/jre.tar.gz") + " -C " + q(d + "/jre.new") + " --strip-components=1"
-                                + " && echo " + arts.jre().getSha256() + " > " + q(d + "/jre.new/.archive-sha256")
-                                + (target.system() ? " && chown -R " + Units.SYSTEM_USER + ":" + Units.SYSTEM_USER + " " + q(d + "/jre.new") : ""),
-                                MEDIUM);
-                        changed[2] = true;
-                    }
-                }
-                if (!changed[0] && !changed[1] && !changed[2] && !switchedType) {
+                if (!changed[0] && !changed[1] && !hadLegacyJar) {
                     log.line("Версии на хосте уже совпадают с выбранными - заменять нечего");
                 }
             });
@@ -867,51 +823,37 @@ public class DeployEngine {
                     // фиксируем границу регистрации ПОСЛЕ остановки, чтобы не принять старую сессию за новую
                     since[0] = Instant.now();
                     replaced[0] = true;
-                    if (changed[2]) {
-                        r.priv("rm -rf " + q(d + "/jre.bak")
-                                + " && ([ ! -d " + q(d + "/jre") + " ] || mv " + q(d + "/jre") + " " + q(d + "/jre.bak") + ")"
-                                + " && mv " + q(d + "/jre.new") + " " + q(d + "/jre"), MEDIUM);
-                    }
                     if (changed[0]) {
-                        r.priv("cp -a " + q(d + "/" + agentFile) + " " + q(d + "/" + agentFile + ".bak") + " 2>/dev/null; "
-                                + "install -m " + agentMode + " " + own + q(stg + "/" + agentFile) + " " + q(d + "/" + agentFile), SHORT);
+                        r.priv("cp -a " + q(d + "/k6-agent") + " " + q(d + "/k6-agent.bak") + " 2>/dev/null; "
+                                + "install -m 755 " + own + q(stg + "/k6-agent") + " " + q(d + "/k6-agent"), SHORT);
                     }
                     if (changed[1]) {
                         r.priv("cp -a " + q(d + "/bin/k6") + " " + q(d + "/bin/k6.bak") + " 2>/dev/null; "
                                 + "install -m 755 " + own + q(stg + "/k6") + " " + q(d + "/bin/k6"), SHORT);
                     }
-                    if (switchedType || changed[0]) {
+                    if (hadLegacyJar || changed[0]) {
                         startService(r, target, stg);
                     } else {
                         startOnly(r, target);
                     }
                 });
                 run.stage("Ожидание переподключения агента", () -> awaitRegistration(r, target, since[0]));
-                if (switchedType) {
-                    // После успешного перехода удаляем устаревший бинарь другого типа, чтобы последующие update не считали его активным
-                    String oldFile = r.nativeAgent ? "agent.jar" : "k6-agent";
-                    r.trySudo("rm -f " + q(d + "/" + oldFile) + " " + q(d + "/" + oldFile + ".bak"), SHORT);
+                if (hadLegacyJar) {
+                    // После успешного перехода с устаревшего Java-агента удаляем agent.jar и jre
+                    r.trySudo("rm -rf " + q(d + "/agent.jar") + " " + q(d + "/agent.jar.bak") + " " + q(d + "/jre") + " " + q(d + "/jre.bak"), SHORT);
                 }
             } catch (Exception e) {
                 if (replaced[0]) {
                     log.line("⟲ Откат: возвращаем предыдущие файлы");
                     try {
                         stopService(r, target);
-                        if (changed[2]) {
-                            r.trySudo("[ -d " + q(d + "/jre.bak") + " ] && rm -rf " + q(d + "/jre") + " && mv " + q(d + "/jre.bak") + " " + q(d + "/jre"), MEDIUM);
-                        }
                         if (changed[0]) {
-                            r.trySudo("[ -f " + q(d + "/" + agentFile + ".bak") + " ] && cp -a " + q(d + "/" + agentFile + ".bak") + " " + q(d + "/" + agentFile), SHORT);
+                            r.trySudo("[ -f " + q(d + "/k6-agent.bak") + " ] && cp -a " + q(d + "/k6-agent.bak") + " " + q(d + "/k6-agent"), SHORT);
                         }
                         if (changed[1]) {
                             r.trySudo("[ -f " + q(d + "/bin/k6.bak") + " ] && cp -a " + q(d + "/bin/k6.bak") + " " + q(d + "/bin/k6"), SHORT);
                         }
-                        if (switchedType) {
-                            r.nativeAgent = wasNative;
-                            startService(r, target, stg);
-                        } else {
-                            startOnly(r, target);
-                        }
+                        startOnly(r, target);
                         log.line("Предыдущая версия запущена");
                     } catch (Exception re) {
                         log.line("Откат не удался: " + re.getMessage());

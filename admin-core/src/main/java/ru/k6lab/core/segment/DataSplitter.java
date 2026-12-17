@@ -38,13 +38,16 @@ public final class DataSplitter {
     public static long countRows(Path file, boolean header) throws IOException {
         long lines = 0;
         int last = -1;
-        try (InputStream in = new BufferedInputStream(Files.newInputStream(file), 1 << 16)) {
-            int b;
-            while ((b = in.read()) >= 0) {
-                if (b == '\n') {
-                    lines++;
+        byte[] buf = new byte[1 << 16];
+        try (InputStream in = Files.newInputStream(file)) {
+            int n;
+            while ((n = in.read(buf)) > 0) {
+                for (int i = 0; i < n; i++) {
+                    if (buf[i] == '\n') {
+                        lines++;
+                    }
                 }
-                last = b;
+                last = buf[n - 1] & 0xFF;
             }
         }
         if (last >= 0 && last != '\n') {
@@ -55,7 +58,7 @@ public final class DataSplitter {
 
     /**
      * Записывает в {@code dst} заголовок (если есть) и строки данных своего сегмента. {@code dst} может совпадать
-     * с {@code src}: тогда файл подменяется атомарно. Потоковая запись без буферизации строк в памяти.
+     * с {@code src}: тогда файл подменяется атомарно. Потоковая запись блоками 64 КБ с ранним выходом после конца сегмента.
      */
     public static Result split(Path src, Path dst, Fraction start, Fraction end, boolean header) throws IOException {
         long rows = countRows(src, header);
@@ -63,24 +66,40 @@ public final class DataSplitter {
         Path parent = dst.toAbsolutePath().getParent();
         Path tmp = Files.createTempFile(parent, dst.getFileName().toString() + ".", ".split.tmp");
         try {
-            try (InputStream in = new BufferedInputStream(Files.newInputStream(src), 1 << 16);
+            byte[] buf = new byte[1 << 16];
+            try (InputStream in = Files.newInputStream(src);
                  OutputStream out = new BufferedOutputStream(Files.newOutputStream(tmp), 1 << 16)) {
+                boolean inHeader = header;
                 long dataIdx = 0;
-                boolean first = true;
-                boolean writing = header || (dataIdx >= range.from() && dataIdx < range.toExclusive());
-                int b;
-                while ((b = in.read()) >= 0) {
-                    if (writing) {
-                        out.write(b);
-                    }
-                    if (b == '\n') {
-                        if (first && header) {
-                            first = false;
-                        } else {
-                            first = false;
-                            dataIdx++;
+                boolean writing = inHeader || (dataIdx >= range.from() && dataIdx < range.toExclusive());
+                if (inHeader || dataIdx < range.toExclusive()) {
+                    int n;
+                    outer:
+                    while ((n = in.read(buf)) > 0) {
+                        int writeStart = writing ? 0 : -1;
+                        for (int i = 0; i < n; i++) {
+                            if (buf[i] == '\n') {
+                                if (inHeader) {
+                                    inHeader = false;
+                                } else {
+                                    dataIdx++;
+                                }
+                                boolean nextWriting = dataIdx >= range.from() && dataIdx < range.toExclusive();
+                                if (writing && !nextWriting) {
+                                    out.write(buf, writeStart, i - writeStart + 1);
+                                    writeStart = -1;
+                                } else if (!writing && nextWriting) {
+                                    writeStart = i + 1;
+                                }
+                                writing = nextWriting;
+                                if (!inHeader && dataIdx >= range.toExclusive()) {
+                                    break outer;
+                                }
+                            }
                         }
-                        writing = dataIdx >= range.from() && dataIdx < range.toExclusive();
+                        if (writing && writeStart >= 0 && writeStart < n) {
+                            out.write(buf, writeStart, n - writeStart);
+                        }
                     }
                 }
             }

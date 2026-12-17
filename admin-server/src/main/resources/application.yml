@@ -7,6 +7,7 @@ spring:
     password: ${K6LAB_DB_PASSWORD:k6lab}
     hikari:
       maximum-pool-size: 20
+      connection-init-sql: SET TIME ZONE 'UTC'
       data-source-properties:
         reWriteBatchedInserts: true
   jpa:

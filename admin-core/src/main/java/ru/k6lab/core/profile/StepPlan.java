@@ -7,8 +7,8 @@ package ru.k6lab.core.profile;
 public record StepPlan(int no, double levelPct, int rampSec, int holdSec, String label) {
 
     public StepPlan {
-        if (levelPct < 0) {
-            throw new IllegalArgumentException("Уровень ступени " + no + " не может быть отрицательным");
+        if (!Double.isFinite(levelPct) || levelPct < 0) {
+            throw new IllegalArgumentException("Уровень ступени " + no + " не может быть отрицательным или некорректным числом");
         }
         if (rampSec < 0 || holdSec < 0) {
             throw new IllegalArgumentException("Длительности ступени " + no + " не могут быть отрицательными");

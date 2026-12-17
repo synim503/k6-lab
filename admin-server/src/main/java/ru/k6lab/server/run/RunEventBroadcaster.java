@@ -3,6 +3,7 @@ package ru.k6lab.server.run;
 import com.fasterxml.jackson.databind.ObjectMapper;
 import com.fasterxml.jackson.databind.node.ArrayNode;
 import com.fasterxml.jackson.databind.node.ObjectNode;
+import jakarta.annotation.PreDestroy;
 import org.springframework.beans.factory.ObjectProvider;
 import org.springframework.beans.factory.annotation.Autowired;
 import org.springframework.scheduling.annotation.Scheduled;
@@ -18,12 +19,19 @@ import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
 import java.util.Set;
+import java.util.concurrent.ArrayBlockingQueue;
 import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.CopyOnWriteArrayList;
+import java.util.concurrent.ExecutorService;
+import java.util.concurrent.Executors;
+import java.util.concurrent.RejectedExecutionException;
+import java.util.concurrent.atomic.AtomicBoolean;
 
 /**
  * Live-данные run для SSE-подписчиков из памяти: ни одно событие не читается из БД. Для логов держится кольцевой буфер
  * (2000 строк) - новые подписчики получают недавнее прошлое сразу.
+ * Отправка в сокеты браузеров выполняется асинхронно через ограниченную очередь на подписчика, чтобы медленный или
+ * зависший клиент никогда не блокировал поток WebSocket агента или монитор прогона.
  */
 @Component
 public class RunEventBroadcaster {
@@ -34,15 +42,43 @@ public class RunEventBroadcaster {
     private static final long SSE_TIMEOUT_MS = 30 * 60_000L;
     private static final long IDLE_EMPTY_CHANNEL_TTL_MS = 60_000L;
     private static final int MAX_CLOSED_TRACKED = 4096;
+    private static final int SUB_QUEUE_CAPACITY = 256;
 
     public record Line(long ts, Long generatorId, String generator, String level, String text) {
     }
 
+    private record OutboundEvent(String name, String data, String comment, boolean complete) {
+        static OutboundEvent data(String name, String data) {
+            return new OutboundEvent(name, data, null, false);
+        }
+
+        static OutboundEvent keepAlive() {
+            return new OutboundEvent(null, null, "ka", false);
+        }
+
+        static OutboundEvent done(String data) {
+            return new OutboundEvent("done", data != null ? data : "{}", null, true);
+        }
+    }
+
+    private static final class Subscriber {
+        final SseEmitter emitter;
+        final List<Subscriber> owner;
+        final ArrayBlockingQueue<OutboundEvent> queue = new ArrayBlockingQueue<>(SUB_QUEUE_CAPACITY);
+        final AtomicBoolean draining = new AtomicBoolean(false);
+        volatile boolean closed;
+
+        Subscriber(SseEmitter emitter, List<Subscriber> owner) {
+            this.emitter = emitter;
+            this.owner = owner;
+        }
+    }
+
     private static final class Channel {
         final Deque<Line> logs = new ArrayDeque<>();
-        final List<SseEmitter> logSubs = new CopyOnWriteArrayList<>();
-        final List<SseEmitter> statusSubs = new CopyOnWriteArrayList<>();
-        final List<SseEmitter> metricSubs = new CopyOnWriteArrayList<>();
+        final List<Subscriber> logSubs = new CopyOnWriteArrayList<>();
+        final List<Subscriber> statusSubs = new CopyOnWriteArrayList<>();
+        final List<Subscriber> metricSubs = new CopyOnWriteArrayList<>();
         volatile String lastMetrics;
         volatile long lastActivityMs = System.currentTimeMillis();
 
@@ -71,7 +107,13 @@ public class RunEventBroadcaster {
     /** Сколько последних точек остаётся подробными при прореживании: старая часть истории редеет вдвое, но запуск виден целиком, сколько бы он ни шёл. */
     private static final int METRIC_KEEP_FULL = 1000;
     private static final int HISTORY_RUNS = 15;
+    private static final int MAX_ACTIVE_HISTORY_RUNS = 128;
     private final Map<Long, java.util.concurrent.ConcurrentLinkedDeque<String>> metricHistory = new ConcurrentHashMap<>();
+    private final ExecutorService ssePool = Executors.newFixedThreadPool(4, r -> {
+        Thread t = new Thread(r, "run-sse-sender");
+        t.setDaemon(true);
+        return t;
+    });
 
     public RunEventBroadcaster() {
         this.orchestratorProvider = null;
@@ -80,6 +122,11 @@ public class RunEventBroadcaster {
     @Autowired
     public RunEventBroadcaster(ObjectProvider<RunOrchestrator> orchestratorProvider) {
         this.orchestratorProvider = orchestratorProvider;
+    }
+
+    @PreDestroy
+    void shutdown() {
+        ssePool.shutdownNow();
     }
 
     private boolean canCreateChannelForPublish(long runId) {
@@ -162,9 +209,26 @@ public class RunEventBroadcaster {
                 thin(history);
             }
         }
-        // помним последние запуски, а не все: старые вытесняются
+        // Вытесняем в первую очередь завершённые прогоны; активные прогоны не вытесняются раньше завершённых
         while (metricHistory.size() > HISTORY_RUNS) {
-            metricHistory.keySet().stream().filter(id -> id != runId).min(Long::compare).ifPresent(metricHistory::remove);
+            Long inactiveVictim = metricHistory.keySet().stream()
+                    .filter(id -> id != runId && !isRunActive(id))
+                    .min(Long::compare)
+                    .orElse(null);
+            if (inactiveVictim != null) {
+                metricHistory.remove(inactiveVictim);
+            } else if (metricHistory.size() > MAX_ACTIVE_HISTORY_RUNS) {
+                Long fallback = metricHistory.keySet().stream()
+                        .filter(id -> id != runId)
+                        .min(Long::compare)
+                        .orElse(null);
+                if (fallback == null) {
+                    break;
+                }
+                metricHistory.remove(fallback);
+            } else {
+                break;
+            }
         }
         Channel c = chForPublish(runId);
         if (c == null) {
@@ -182,31 +246,25 @@ public class RunEventBroadcaster {
     /** Одноразовая выдача логов для завершённого run без регистрации в channels (без утечки памяти). */
     public SseEmitter snapshotLogs(List<Line> lines) {
         SseEmitter e = new SseEmitter(5_000L);
-        try {
-            if (lines != null && !lines.isEmpty()) {
-                e.send(SseEmitter.event().name("log").data(toJson(lines)));
-            }
-            e.send(SseEmitter.event().name("done").data("{}"));
-            e.complete();
-        } catch (IOException | IllegalStateException ex) {
-            e.completeWithError(ex);
+        Subscriber sub = new Subscriber(e, new CopyOnWriteArrayList<>());
+        if (lines != null && !lines.isEmpty()) {
+            sub.queue.offer(OutboundEvent.data("log", toJson(lines)));
         }
+        sub.queue.offer(OutboundEvent.done("{}"));
+        scheduleDrain(sub);
         return e;
     }
 
     /** Мгновенно завершённый SSE-поток для терминального run (не создаёт запись в channels). */
     public SseEmitter snapshotDone(String status) {
         SseEmitter e = new SseEmitter(5_000L);
-        try {
-            ObjectNode n = MAPPER.createObjectNode();
-            if (status != null) {
-                n.put("status", status);
-            }
-            e.send(SseEmitter.event().name("done").data(n.toString()));
-            e.complete();
-        } catch (IOException | IllegalStateException ex) {
-            e.completeWithError(ex);
+        ObjectNode n = MAPPER.createObjectNode();
+        if (status != null) {
+            n.put("status", status);
         }
+        Subscriber sub = new Subscriber(e, new CopyOnWriteArrayList<>());
+        sub.queue.offer(OutboundEvent.done(n.toString()));
+        scheduleDrain(sub);
         return e;
     }
 
@@ -224,18 +282,12 @@ public class RunEventBroadcaster {
         if (backlog.isEmpty()) {
             backlog = fallbackFromDb;
         }
-        // отправляем бэклог ДО регистрации в subs, чтобы избежать конкурентного e.send() и перепутывания порядка
-        try {
-            if (backlog != null && !backlog.isEmpty()) {
-                synchronized (e) {
-                    e.send(SseEmitter.event().name("log").data(toJson(backlog)));
-                }
-            }
-        } catch (IOException | IllegalStateException ex) {
-            e.completeWithError(ex);
-            return e;
+        Subscriber sub = new Subscriber(e, c.logSubs);
+        if (backlog != null && !backlog.isEmpty()) {
+            sub.queue.offer(OutboundEvent.data("log", toJson(backlog)));
         }
-        register(c.logSubs, e);
+        register(runId, c, c.logSubs, sub);
+        scheduleDrain(sub);
         return e;
     }
 
@@ -246,7 +298,8 @@ public class RunEventBroadcaster {
         Channel c = chForSubscribe(runId);
         c.touch();
         SseEmitter e = new SseEmitter(SSE_TIMEOUT_MS);
-        register(c.statusSubs, e);
+        Subscriber sub = new Subscriber(e, c.statusSubs);
+        register(runId, c, c.statusSubs, sub);
         return e;
     }
 
@@ -280,41 +333,26 @@ public class RunEventBroadcaster {
         Channel c = chForSubscribe(runId);
         c.touch();
         SseEmitter e = new SseEmitter(SSE_TIMEOUT_MS);
+        Subscriber sub = new Subscriber(e, c.metricSubs);
         String last = c.lastMetrics;
         if (last != null) {
-            try {
-                synchronized (e) {
-                    e.send(SseEmitter.event().name("metrics").data(last));
-                }
-            } catch (IOException | IllegalStateException ex) {
-                e.completeWithError(ex);
-                return e;
-            }
+            sub.queue.offer(OutboundEvent.data("metrics", last));
         }
-        register(c.metricSubs, e);
+        register(runId, c, c.metricSubs, sub);
+        scheduleDrain(sub);
         return e;
     }
 
-    /** Освобождает память завершённого run (подписчики уведомляются событием done и закрываются). */
+    /** Освобождает память завершённого run (подписчики уведомляются событием done и закрываются асинхронно). */
     public void close(long runId) {
         closedRuns.add(runId);
         Channel c = channels.remove(runId);
         if (c == null) {
             return;
         }
-        for (List<SseEmitter> subs : List.of(c.logSubs, c.statusSubs, c.metricSubs)) {
-            for (SseEmitter e : subs) {
-                try {
-                    synchronized (e) {
-                        e.send(SseEmitter.event().name("done").data("{}"));
-                        e.complete();
-                    }
-                } catch (IOException | IllegalStateException ignored) {
-                    try {
-                        e.complete();
-                    } catch (RuntimeException ignored2) {
-                    }
-                }
+        for (List<Subscriber> subs : List.of(c.logSubs, c.statusSubs, c.metricSubs)) {
+            for (Subscriber sub : subs) {
+                enqueueDone(sub);
             }
             subs.clear();
         }
@@ -327,15 +365,9 @@ public class RunEventBroadcaster {
         for (var entry : channels.entrySet()) {
             long runId = entry.getKey();
             Channel c = entry.getValue();
-            for (List<SseEmitter> subs : List.of(c.logSubs, c.statusSubs, c.metricSubs)) {
-                for (SseEmitter e : subs) {
-                    try {
-                        synchronized (e) {
-                            e.send(SseEmitter.event().comment("ka"));
-                        }
-                    } catch (IOException | IllegalStateException ex) {
-                        subs.remove(e);
-                    }
+            for (List<Subscriber> subs : List.of(c.logSubs, c.statusSubs, c.metricSubs)) {
+                for (Subscriber sub : subs) {
+                    enqueue(sub, OutboundEvent.keepAlive());
                 }
             }
             if (c.isEmptySubs() && !isRunActive(runId) && (closedRuns.contains(runId) || now - c.lastActivityMs > IDLE_EMPTY_CHANNEL_TTL_MS)) {
@@ -344,21 +376,121 @@ public class RunEventBroadcaster {
         }
     }
 
-    private void register(List<SseEmitter> subs, SseEmitter e) {
-        subs.add(e);
-        e.onCompletion(() -> subs.remove(e));
-        e.onTimeout(() -> subs.remove(e));
-        e.onError(t -> subs.remove(e));
+    private void register(long runId, Channel c, List<Subscriber> subs, Subscriber sub) {
+        subs.add(sub);
+        Runnable cleanup = () -> {
+            sub.closed = true;
+            subs.remove(sub);
+            sub.queue.clear();
+        };
+        sub.emitter.onCompletion(cleanup);
+        sub.emitter.onTimeout(cleanup);
+        sub.emitter.onError(t -> cleanup.run());
+        // Повторно проверяем closedRuns после регистрации, чтобы закрыть окно гонки с close(runId)
+        if (closedRuns.contains(runId)) {
+            subs.remove(sub);
+            enqueueDone(sub);
+            if (c.isEmptySubs()) {
+                channels.remove(runId, c);
+            }
+        }
     }
 
-    private void send(List<SseEmitter> subs, String event, String data) {
-        for (SseEmitter e : subs) {
-            try {
-                synchronized (e) {
-                    e.send(SseEmitter.event().name(event).data(data));
+    private void send(List<Subscriber> subs, String event, String data) {
+        OutboundEvent ev = OutboundEvent.data(event, data);
+        for (Subscriber sub : subs) {
+            enqueue(sub, ev);
+        }
+    }
+
+    private void enqueue(Subscriber sub, OutboundEvent ev) {
+        if (sub.closed) {
+            return;
+        }
+        if (!sub.queue.offer(ev)) {
+            evictStalled(sub);
+            return;
+        }
+        scheduleDrain(sub);
+    }
+
+    private void enqueueDone(Subscriber sub) {
+        if (sub.closed) {
+            return;
+        }
+        OutboundEvent done = OutboundEvent.done("{}");
+        if (!sub.queue.offer(done)) {
+            sub.queue.poll();
+            if (!sub.queue.offer(done)) {
+                evictStalled(sub);
+                return;
+            }
+        }
+        scheduleDrain(sub);
+    }
+
+    private void evictStalled(Subscriber sub) {
+        sub.closed = true;
+        sub.owner.remove(sub);
+        sub.queue.clear();
+        try {
+            ssePool.execute(() -> {
+                try {
+                    synchronized (sub.emitter) {
+                        sub.emitter.complete();
+                    }
+                } catch (RuntimeException ignored) {
                 }
-            } catch (IOException | IllegalStateException ex) {
-                subs.remove(e);
+            });
+        } catch (RejectedExecutionException ignored) {
+        }
+    }
+
+    private void scheduleDrain(Subscriber sub) {
+        if (sub.closed || sub.queue.isEmpty() || !sub.draining.compareAndSet(false, true)) {
+            return;
+        }
+        try {
+            ssePool.execute(() -> drain(sub));
+        } catch (RejectedExecutionException ex) {
+            sub.draining.set(false);
+        }
+    }
+
+    private void drain(Subscriber sub) {
+        try {
+            OutboundEvent ev;
+            while (!sub.closed && (ev = sub.queue.poll()) != null) {
+                try {
+                    synchronized (sub.emitter) {
+                        if (ev.comment() != null) {
+                            sub.emitter.send(SseEmitter.event().comment(ev.comment()));
+                        } else {
+                            sub.emitter.send(SseEmitter.event().name(ev.name()).data(ev.data()));
+                        }
+                        if (ev.complete()) {
+                            sub.closed = true;
+                            sub.owner.remove(sub);
+                            sub.queue.clear();
+                            sub.emitter.complete();
+                            return;
+                        }
+                    }
+                } catch (IOException | RuntimeException ex) {
+                    sub.closed = true;
+                    sub.owner.remove(sub);
+                    sub.queue.clear();
+                    try {
+                        sub.emitter.complete();
+                    } catch (RuntimeException ignored) {
+                    }
+                    return;
+                }
+            }
+        } finally {
+            sub.draining.set(false);
+            if (!sub.closed && !sub.queue.isEmpty()) {
+                scheduleDrain(sub);
             }
         }
     }

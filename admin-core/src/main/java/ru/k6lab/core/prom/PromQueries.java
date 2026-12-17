@@ -184,9 +184,9 @@ public final class PromQueries {
         return switch (source) {
             case HELPER -> {
                 String count = "sum by (scenario) (increase(" + selector(n.opCount(), runId, null) + "[" + r + "]))";
-                // при нуле ошибок серия opErrors отсутствует: fallback на count * 0 (как у HTTP), иначе «нет данных»
+                // при нуле ошибок серия opErrors отсутствует: fallback на 0% только если в окне реально были операции (> 0), иначе «нет данных»
                 yield "100 * (sum by (scenario) (increase(" + selector(n.opErrors(), runId, null) + "[" + r
-                        + "])) / (" + count + " > 0) or " + count + " * 0)";
+                        + "])) / (" + count + " > 0) or ((" + count + ") > 0) * 0)";
             }
             case HTTP -> {
                 // по счётчикам запросов за окно: http_req_failed в Prometheus - доля с начала теста отдельно по каждому набору меток
@@ -218,7 +218,7 @@ public final class PromQueries {
         String r = range(rangeSec);
         String all = httpCount(n, runId, scenarioFilter, regex, r, false);
         String iterZero = "(sum by (scenario) (increase(" + selector(n.iterations(), runId, scenarioFilter, regex) + "[" + r + "])) > 0) * 0";
-        return "(100 * (" + httpCount(n, runId, scenarioFilter, regex, r, true) + " / (" + all + " > 0) or " + all + " * 0)) or (" + iterZero + ")";
+        return "(100 * (" + httpCount(n, runId, scenarioFilter, regex, r, true) + " / (" + all + " > 0) or ((" + all + ") > 0) * 0)) or (" + iterZero + ")";
     }
 
     /** Число HTTP-запросов за окно по операциям (счётчик гистограммы http_req_duration); failedOnly - только неуспешные. */
@@ -271,6 +271,14 @@ public final class PromQueries {
      */
     public static String lastSampleTime(Names n, long runId) {
         return "max(timestamp(" + selector(n.iterations(), runId, null) + "))";
+    }
+
+    /**
+     * Время (unix, секунды) свежего сэмпла самого отстающего генератора run:
+     * для каждого генератора берётся его последний сэмпл {@code max by (generator)}, затем минимум среди генераторов.
+     */
+    public static String minGeneratorLastSampleTime(Names n, long runId) {
+        return "min(max by (generator) (timestamp(" + selector(n.iterations(), runId, null) + ")))";
     }
 
     /** Любой ряд run - проверка, что данные пришли. */

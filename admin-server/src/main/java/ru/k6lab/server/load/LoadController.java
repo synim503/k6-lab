@@ -93,7 +93,9 @@ public class LoadController {
                 model.addAttribute("error", "Профиль не найден");
             }
         }
-        fill(model, id, f, generators != null ? generators : scripts.get(id).getGeneratorCount(), loadedProfileId);
+        int effGens = generators != null ? generators
+                : (f.getGeneratorCount() != null && f.getGeneratorCount() >= 1 ? f.getGeneratorCount() : scripts.get(id).getGeneratorCount());
+        fill(model, id, f, effGens, loadedProfileId);
         return "scripts/load";
     }
 
@@ -114,7 +116,7 @@ public class LoadController {
         Long savedProfileId = currentProfileId;
         try {
             String name = profileName == null ? "" : profileName.strip();
-            var saved = load.saveProfile(id, name, null, f, user == null ? "system" : user.getName());
+            var saved = load.saveProfile(id, currentProfileId, name, null, f, user == null ? "system" : user.getName());
             savedProfileId = saved.id();
             String msg = saved.updated() ? "Профиль «" + name + "» обновлён" : "Профиль «" + name + "» сохранён";
             model.addAttribute("info", msg);
@@ -142,6 +144,16 @@ public class LoadController {
                                  @RequestParam(defaultValue = "false") boolean shift,
                                  java.security.Principal user, RedirectAttributes ra) {
         String by = user == null ? "system" : user.getName();
+        java.time.Instant firstAt = null;
+        if (scheduleSequential && runAt != null && !runAt.isBlank()) {
+            try {
+                firstAt = java.time.Instant.parse(runAt.trim());
+            } catch (java.time.format.DateTimeParseException e) {
+                ra.addFlashAttribute("error", "Импорт профилей не выполнен, ничего не сохранено. Некорректная дата и время старта");
+                ra.addFlashAttribute("importJson", json);
+                return "redirect:/scripts/" + id + "/load";
+            }
+        }
         List<ProfileImportService.Imported> done;
         try {
             String body = file != null && !file.isEmpty() ? new String(file.getBytes(), java.nio.charset.StandardCharsets.UTF_8) : json;
@@ -158,14 +170,6 @@ public class LoadController {
             return "redirect:/scripts/" + id + "/load";
         }
         try {
-            java.time.Instant firstAt = null;
-            if (runAt != null && !runAt.isBlank()) {
-                try {
-                    firstAt = java.time.Instant.parse(runAt.trim());
-                } catch (java.time.format.DateTimeParseException e) {
-                    throw new IllegalArgumentException("Некорректная дата и время старта");
-                }
-            }
             var specs = done.stream()
                     .map(x -> new ru.k6lab.server.schedule.ScheduledRunService.SequentialSpec(x.scriptId(), x.profileId()))
                     .toList();
@@ -279,10 +283,14 @@ public class LoadController {
             f.setBaseConfigSubmitted(true);
             f.setBaseProfileActive(false);
             load.save(id, f);
-            int updated = load.syncBaseToAllProfiles(id, user == null ? "system" : user.getName());
-            ra.addFlashAttribute("info", updated > 0
+            var syncRes = load.syncBaseToAllProfilesDetailed(id, user == null ? "system" : user.getName());
+            int updated = syncRes.updated();
+            String errSuffix = syncRes.errors().isEmpty()
+                    ? ""
+                    : " Пропущено из-за ошибок (" + syncRes.errors().size() + "): " + String.join("; ", syncRes.errors());
+            ra.addFlashAttribute("info", (updated > 0
                     ? "Выбранные параметры отправлены в остальные профили (" + updated + "). Профили остаются независимыми."
-                    : "Базовая нагрузка сохранена (других профилей у скрипта пока нет)");
+                    : "Базовая нагрузка сохранена (других профилей у скрипта пока нет)") + errSuffix);
             return "redirect:/scripts/" + id + "/load";
         } catch (IllegalArgumentException | IllegalStateException e) {
             model.addAttribute("error", e.getMessage());
@@ -339,7 +347,8 @@ public class LoadController {
             var overrides = K6ConfigOverrides.toMap(patch);
             // k6 сам проверяет, что конфиг допустим (maxVUs >= preAllocatedVUs, типы, названия executor-ов)
             if (!overrides.isEmpty() && k6.locate().isPresent() && base.version() != null) {
-                String err = validateWithK6(base, K6ConfigOverrides.apply(base.baseConfig(), overrides).config().toString());
+                String err = validateWithK6(base, K6ConfigOverrides.apply(base.baseConfig(), overrides).config().toString(),
+                        base.script() != null ? base.script().getEnv() : java.util.Map.of());
                 if (err != null) {
                     throw new IllegalArgumentException("k6 не принял конфиг: " + err);
                 }
@@ -371,14 +380,15 @@ public class LoadController {
     }
 
     /** null - k6 принял конфиг (или проверить не удалось из-за таймаута/окружения), иначе текст ошибки. */
-    private String validateWithK6(RunPlan plan, String configJson) {
+    private String validateWithK6(RunPlan plan, String configJson, java.util.Map<String, String> rawEnv) {
         Path dir = null;
         try {
             dir = Files.createTempDirectory("k6lab-cfg");
             ZipUtil.extract(new ByteArrayInputStream(scripts.zipBytes(plan.version())), dir);
             Files.createDirectories(dir.resolve("__admin"));
             Files.write(dir.resolve("__admin/admin.js"), helper.content());
-            K6Tool.Result r = k6.requirements(dir, plan.version().getEntrypoint(), configJson);
+            String entry = LoadService.prepareInspectEntrypoint(dir, plan.version(), rawEnv);
+            K6Tool.Result r = k6.requirements(dir, entry, configJson);
             if (r.timedOut()) {
                 return "Проверка конфигурации через k6 inspect превысила таймаут (60 с)";
             }
@@ -412,6 +422,10 @@ public class LoadController {
     }
 
     private void fill(Model model, Long id, LoadForm f, int generators, Long loadedProfileId) {
+        var s = scripts.get(id);
+        var latest = scripts.latest(id).orElse(null);
+        List<LoadOperation> baseActiveOps = load.activeOf(latest, load.operations(id)).stream()
+                .filter(LoadOperation::isEnabled).toList();
         var profList = profiles.list(id);
         int gens = Math.max(1, generators);
         model.addAttribute("profiles", profList);
@@ -423,16 +437,27 @@ public class LoadController {
             fJson = "{}";
         }
         model.addAttribute("formJson", fJson);
-        RunPlan plan = planFor(id, gens, loadedProfileId);
-        boolean baseDefined = load.isDefined(id);
+        LoadProfileStore.Profile loadedProfObj = null;
+        if (loadedProfileId != null) {
+            for (var p : profList) {
+                if (p.id() == loadedProfileId) {
+                    loadedProfObj = p;
+                    break;
+                }
+            }
+        }
+        RunPlan plan = planFor(s, latest, baseActiveOps, gens, loadedProfObj, loadedProfileId);
+        boolean baseDefined = !baseActiveOps.isEmpty();
         boolean hasReadyProfile = !baseDefined && profList.stream().anyMatch(p -> {
             try {
-                return planner.plan(id, gens, load.fromProfile(id, p.id())).ok();
+                Integer pg = LoadService.profileGeneratorCount(p);
+                int effGen = pg != null ? pg : gens;
+                return planner.plan(s, latest, baseActiveOps, effGen, load.fromProfile(s, latest, p)).ok();
             } catch (IllegalArgumentException e) {
                 return false;
             }
         });
-        model.addAttribute("script", scripts.get(id));
+        model.addAttribute("script", s);
         model.addAttribute("form", f);
         model.addAttribute("plan", plan);
         model.addAttribute("planFromProfile", loadedProfileId != null);
@@ -446,7 +471,7 @@ public class LoadController {
         model.addAttribute("scriptCharts", chartTemplates.list(id));
         model.addAttribute("modes", ScriptDataFile.Mode.values());
         model.addAttribute("executors", ru.k6lab.core.k6config.K6ConfigGenerator.executors());
-        model.addAttribute("operationNames", scripts.latest(id).map(v -> v.operationNames()).orElse(List.of()));
+        model.addAttribute("operationNames", latest != null ? latest.operationNames() : List.of());
         model.addAttribute("chart", plan.generated() == null ? "null" : chartJson(plan.generated()));
         model.addAttribute("overridePaths", plan.overridePaths());
         model.addAttribute("staleOps", List.of());
@@ -458,24 +483,35 @@ public class LoadController {
     }
 
     /** План запуска для базовой нагрузки скрипта или открытого профиля. */
-    private RunPlan planFor(Long id, int generators, Long profileId) {
+    private RunPlan planFor(ru.k6lab.server.script.Script s, ru.k6lab.server.script.ScriptVersion version,
+                            List<LoadOperation> baseActiveOps, int generators,
+                            LoadProfileStore.Profile loadedProfile, Long profileIdFallback) {
         int gens = Math.max(1, generators);
-        if (profileId == null) {
-            return planner.plan(id, gens);
+        if (loadedProfile == null && profileIdFallback == null) {
+            return planner.plan(s, version, baseActiveOps, gens, null);
         }
         try {
-            return planner.plan(id, gens, load.fromProfile(id, profileId));
+            LoadProfileStore.Profile p = loadedProfile != null
+                    ? loadedProfile
+                    : profiles.find(s.getId(), profileIdFallback)
+                    .orElseThrow(() -> new IllegalArgumentException("Профиль нагрузки не найден (возможно, удалён)"));
+            return planner.plan(s, version, baseActiveOps, gens, load.fromProfile(s, version, p));
         } catch (IllegalArgumentException e) {
-            var script = scripts.get(id);
-            var version = scripts.latest(id).orElse(null);
-            return new RunPlan(script, version, List.of(), List.of(), RunPlanner.GRACEFUL_STOP_SEC, RunPlanner.GRACEFUL_RAMP_DOWN_SEC,
+            return new RunPlan(s, version, List.of(), List.of(), RunPlanner.GRACEFUL_STOP_SEC, RunPlanner.GRACEFUL_RAMP_DOWN_SEC,
                     null, null, null, List.of(e.getMessage()), List.of(), gens, null, List.of());
         }
     }
 
     @GetMapping(value = {"/config.json", "/load/config.json"}, produces = MediaType.APPLICATION_JSON_VALUE)
     public ResponseEntity<String> configJson(@PathVariable Long id, @RequestParam(required = false) Long profile) {
-        RunPlan plan = planFor(id, scripts.get(id).getGeneratorCount(), profile);
+        var s = scripts.get(id);
+        var version = scripts.latest(id).orElse(null);
+        List<LoadOperation> baseActiveOps = load.activeOf(version, load.operations(id)).stream()
+                .filter(LoadOperation::isEnabled).toList();
+        LoadProfileStore.Profile profObj = profile == null ? null : profiles.find(id, profile).orElse(null);
+        Integer profGens = LoadService.profileGeneratorCount(profObj);
+        int effGens = profGens != null ? profGens : s.getGeneratorCount();
+        RunPlan plan = planFor(s, version, baseActiveOps, effGens, profObj, profile);
         if (plan.configJson() == null) {
             try {
                 String body = new com.fasterxml.jackson.databind.ObjectMapper()
@@ -494,7 +530,32 @@ public class LoadController {
     /** «Требования к ресурсам»: k6 inspect --execution-requirements с итоговым конфигом (htmx). */
     @PostMapping("/requirements")
     public String requirements(@PathVariable Long id, @RequestParam(required = false) Long profile, Model model) {
-        RunPlan plan = planFor(id, scripts.get(id).getGeneratorCount(), profile);
+        var s = scripts.get(id);
+        var version = scripts.latest(id).orElse(null);
+        List<LoadOperation> baseActiveOps = load.activeOf(version, load.operations(id)).stream()
+                .filter(LoadOperation::isEnabled).toList();
+        LoadService.BuiltLoad built = null;
+        int effGens = s.getGeneratorCount();
+        java.util.Map<String, String> inspectEnv = s.getEnv();
+        if (profile != null) {
+            var pOpt = profiles.find(id, profile);
+            if (pOpt.isEmpty()) {
+                model.addAttribute("error", "Профиль нагрузки не найден");
+                return "scripts/_requirements :: requirements";
+            }
+            Integer profGens = LoadService.profileGeneratorCount(pOpt.get());
+            if (profGens != null) {
+                effGens = profGens;
+            }
+            try {
+                built = load.fromProfile(s, version, pOpt.get());
+                inspectEnv = built.env();
+            } catch (IllegalArgumentException e) {
+                model.addAttribute("error", e.getMessage());
+                return "scripts/_requirements :: requirements";
+            }
+        }
+        RunPlan plan = planner.plan(s, version, baseActiveOps, Math.max(1, effGens), built);
         if (plan.configJson() == null || plan.version() == null) {
             model.addAttribute("error", String.join("; ", plan.errors()));
             return "scripts/_requirements :: requirements";
@@ -505,7 +566,8 @@ public class LoadController {
             ZipUtil.extract(new ByteArrayInputStream(scripts.zipBytes(plan.version())), dir);
             Files.createDirectories(dir.resolve("__admin"));
             Files.write(dir.resolve("__admin/admin.js"), helper.content());
-            K6Tool.Result r = k6.requirements(dir, plan.version().getEntrypoint(), plan.configJson());
+            String entry = LoadService.prepareInspectEntrypoint(dir, plan.version(), inspectEnv);
+            K6Tool.Result r = k6.requirements(dir, entry, plan.configJson());
             if (!r.ok()) {
                 model.addAttribute("error", r.timedOut() ? "k6 inspect не завершился за 60 с" : r.stderr().strip());
             } else {

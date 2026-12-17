@@ -114,6 +114,9 @@ public class Generator extends Auditable {
     @Column(name = "last_seq", nullable = false)
     private long lastSeq;
 
+    @Column(name = "journal_id")
+    private String journalId;
+
     @Column(name = "active_runs", nullable = false)
     private int activeRuns;
 

@@ -200,6 +200,9 @@ export function Switch({
   );
 }
 
+export const openModalStack: symbol[] = [];
+let savedBodyOverflow: string | null = null;
+
 export function Modal({
   open,
   onClose,
@@ -215,19 +218,43 @@ export function Modal({
   footer?: React.ReactNode;
   maxWidth?: string;
 }) {
+  const onCloseRef = React.useRef(onClose);
+  onCloseRef.current = onClose;
+
   React.useEffect(() => {
     if (!open) return;
+    const modalId = Symbol('k6-modal');
+    if (openModalStack.length === 0 && typeof document !== 'undefined') {
+      savedBodyOverflow = document.body.style.overflow;
+      document.body.style.overflow = 'hidden';
+    }
+    openModalStack.push(modalId);
+
     const onKey = (e: KeyboardEvent) => {
-      if (e.key === 'Escape') onClose();
+      if (e.key !== 'Escape' || e.defaultPrevented) return;
+      if (openModalStack[openModalStack.length - 1] !== modalId) return;
+      e.preventDefault();
+      e.stopImmediatePropagation();
+      onCloseRef.current();
     };
     window.addEventListener('keydown', onKey);
-    return () => window.removeEventListener('keydown', onKey);
-  }, [open, onClose]);
+    return () => {
+      window.removeEventListener('keydown', onKey);
+      const idx = openModalStack.lastIndexOf(modalId);
+      if (idx !== -1) openModalStack.splice(idx, 1);
+      if (openModalStack.length === 0 && typeof document !== 'undefined') {
+        document.body.style.overflow = savedBodyOverflow ?? '';
+        savedBodyOverflow = null;
+      }
+    };
+  }, [open]);
 
   if (!open) return null;
   return (
     <div className="fixed inset-0 z-50 flex items-center justify-center p-4 bg-slate-900/50 dark:bg-black/75 backdrop-blur-[2px]" onMouseDown={onClose}>
       <div
+        role="dialog"
+        aria-modal="true"
         className={cn(
           'w-full rounded-2xl bg-white dark:bg-[#161d2c] shadow-2xl border border-slate-200 dark:border-[#32405f] flex flex-col max-h-[90vh]',
           maxWidth

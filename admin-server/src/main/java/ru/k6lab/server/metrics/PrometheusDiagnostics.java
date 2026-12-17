@@ -111,11 +111,17 @@ public class PrometheusDiagnostics implements AgentEventListener {
         return progress;
     }
 
-    /** Отпечаток параметров Prometheus: при изменении URL/аутентификации прежний успех недействителен. */
+    /** Отпечаток параметров Prometheus: при изменении URL/аутентификации/режима гистограмм/имён метрик прежний успех недействителен. */
     public String fingerprint() {
         SettingsService.Prometheus p = settings.prometheus();
-        return Hashes.sha256Hex(String.join("|", String.valueOf(p.rwUrl()), String.valueOf(p.queryUrl()), String.valueOf(p.authType()),
-                String.valueOf(p.user()), p.secret() == null ? "" : Hashes.sha256Hex(p.secret()))).substring(0, 16);
+        return Hashes.sha256Hex(String.join("|",
+                String.valueOf(p.rwUrl()),
+                String.valueOf(p.queryUrl()),
+                String.valueOf(p.authType()),
+                String.valueOf(p.user()),
+                p.secret() == null ? "" : Hashes.sha256Hex(p.secret()),
+                settings.classicHistograms() ? "CLASSIC" : "NATIVE",
+                String.valueOf(names.json()))).substring(0, 16);
     }
 
     public Optional<Result> last() {
@@ -282,10 +288,18 @@ public class PrometheusDiagnostics implements AgentEventListener {
     private void runSmoke(List<Step> steps, AgentSession session, String runId, Pending pend, SettingsService.Prometheus p,
                           String target) throws Exception {
         // тот же хост:порт, что и у WebSocket агента, - гарантированно доступен с генератора
-        java.net.URI ws = java.net.URI.create(generators.findById(pend.generatorId).orElseThrow().getServerUrl());
-        String scheme = "wss".equals(ws.getScheme()) ? "https" : "http";
-        int port = ws.getPort() > 0 ? ws.getPort() : ("https".equals(scheme) ? 443 : 80);
-        String artifactUrl = scheme + "://" + ws.getHost() + ":" + port + "/agent/diag/" + pend.token;
+        String rawServerUrl = generators.findById(pend.generatorId).map(g -> g.getServerUrl()).orElse(null);
+        if (rawServerUrl == null || rawServerUrl.isBlank()) {
+            rawServerUrl = props.getPublicUrl();
+        }
+        ParsedAuthority ws = parseAuthority(rawServerUrl);
+        if (ws == null) {
+            step(steps, "Подготовка на генераторе", false, "У генератора не задан корректный serverUrl");
+            return;
+        }
+        String scheme = ("wss".equals(ws.scheme()) || "https".equals(ws.scheme())) ? "https" : "http";
+        int port = ws.port() > 0 ? ws.port() : ("https".equals(scheme) ? 443 : 80);
+        String artifactUrl = scheme + "://" + ws.host() + ":" + port + "/agent/diag/" + pend.token;
         ObjectNode cfg = MAPPER.createObjectNode();
         ObjectNode sc = cfg.putObject("scenarios").putObject("diag");
         sc.put("executor", "constant-arrival-rate");
@@ -417,15 +431,79 @@ public class PrometheusDiagnostics implements AgentEventListener {
         }
     }
 
+    record ParsedAuthority(String scheme, String host, int port) {
+    }
+
+    /** Безопасный разбор scheme/host/port (в т.ч. для Docker/K8s имён хостов с символом '_', где URI.getHost() == null). */
+    static ParsedAuthority parseAuthority(String rawUrl) {
+        if (rawUrl == null || rawUrl.isBlank()) {
+            return null;
+        }
+        String u = rawUrl.strip();
+        int sep = u.indexOf("://");
+        if (sep <= 0) {
+            return null;
+        }
+        String scheme = u.substring(0, sep).toLowerCase(java.util.Locale.ROOT);
+        String rest = u.substring(sep + 3);
+        int end = rest.length();
+        for (int i = 0; i < rest.length(); i++) {
+            char c = rest.charAt(i);
+            if (c == '/' || c == '?' || c == '#') {
+                end = i;
+                break;
+            }
+        }
+        String auth = rest.substring(0, end).strip();
+        int at = auth.lastIndexOf('@');
+        if (at >= 0) {
+            auth = auth.substring(at + 1);
+        }
+        if (auth.isEmpty()) {
+            return null;
+        }
+        String host;
+        int port = -1;
+        if (auth.startsWith("[")) {
+            int close = auth.indexOf(']');
+            if (close <= 1) {
+                return null;
+            }
+            host = auth.substring(0, close + 1);
+            if (close + 1 < auth.length() && auth.charAt(close + 1) == ':') {
+                try {
+                    port = Integer.parseInt(auth.substring(close + 2));
+                } catch (NumberFormatException e) {
+                    return null;
+                }
+            }
+        } else {
+            int colon = auth.lastIndexOf(':');
+            if (colon > 0 && auth.indexOf(':') == colon) {
+                host = auth.substring(0, colon);
+                try {
+                    port = Integer.parseInt(auth.substring(colon + 1));
+                } catch (NumberFormatException e) {
+                    return null;
+                }
+            } else {
+                host = auth;
+            }
+        }
+        return host.isBlank() ? null : new ParsedAuthority(scheme, host, port);
+    }
+
     /** Цель smoke-теста: K6LAB_PUBLIC_URL, иначе тот же хост, что в URL агента, и порт UI админки. */
     private String target(long generatorId) {
         String base = props.getPublicUrl();
         if (base == null || base.isBlank()) {
             String serverUrl = generators.findById(generatorId).map(g -> g.getServerUrl()).orElse(null);
-            if (serverUrl == null) {
+            ParsedAuthority parsed = parseAuthority(serverUrl);
+            if (parsed == null) {
                 return null;
             }
-            base = "http://" + java.net.URI.create(serverUrl).getHost() + ":" + httpPort;
+            String httpScheme = ("wss".equals(parsed.scheme()) || "https".equals(parsed.scheme())) ? "https://" : "http://";
+            base = httpScheme + parsed.host() + ":" + httpPort;
         }
         return base.replaceAll("/+$", "") + "/actuator/health";
     }

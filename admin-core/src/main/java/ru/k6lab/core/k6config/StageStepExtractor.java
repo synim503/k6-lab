@@ -33,7 +33,10 @@ public final class StageStepExtractor {
      * от неё (например, 40% -> 60% -> 80% -> 100% -> 120%), а не принудительно принимает 1-ю ступень за 100%.
      */
     public static List<StepPlan> extract(JsonNode config, int warmupEndSec, Map<String, Double> nominalRates) {
-        return extract(config, warmupEndSec, nominalRates, Map.of());
+        return extract(config, warmupEndSec, nominalRates, nominalRates);
+    }
+
+    private record Candidate(String name, boolean arrival, List<Plateau> plateaus, int coverageSec, double peakLoad) {
     }
 
     public static List<StepPlan> extract(JsonNode config, int warmupEndSec, Map<String, Double> nominalRates,
@@ -42,10 +45,8 @@ public final class StageStepExtractor {
         if (scenarios == null || !scenarios.isObject()) {
             return List.of();
         }
-        List<Plateau> best = List.of();
-        String bestName = null;
-        boolean bestArrival = true;
-        int bestSpan = 0;
+        List<Candidate> candidates = new ArrayList<>();
+        int maxCoverage = 0;
         for (var it = scenarios.fields(); it.hasNext(); ) {
             var entry = it.next();
             JsonNode sc = entry.getValue();
@@ -56,18 +57,45 @@ public final class StageStepExtractor {
             boolean arrival = "ramping-arrival-rate".equals(ex);
             List<Plateau> found = plateaus(sc, warmupEndSec, arrival);
             if (found.size() >= 2) {
-                int span = found.get(found.size() - 1).endSec();
-                if (found.size() > best.size() || (found.size() == best.size() && span > bestSpan)) {
-                    best = found;
-                    bestName = entry.getKey();
-                    bestArrival = arrival;
-                    bestSpan = span;
+                int coverage = 0;
+                double peakLoad = 0;
+                for (Plateau p : found) {
+                    coverage += Math.max(0, p.endSec() - p.startSec());
+                    peakLoad = Math.max(peakLoad, p.normalizedLoad());
                 }
+                maxCoverage = Math.max(maxCoverage, coverage);
+                candidates.add(new Candidate(entry.getKey(), arrival, found, coverage, peakLoad));
             }
         }
-        if (best.size() < 2) {
+        if (candidates.isEmpty()) {
             return List.of();
         }
+        // Короткие фоновые сценарии (покрывающие < 50% длительности полок основного сценария) не перехватывают роль ведущего
+        double minSubstantialCoverage = maxCoverage * 0.5;
+        Candidate winner = null;
+        for (Candidate c : candidates) {
+            boolean cMajor = c.coverageSec() >= minSubstantialCoverage;
+            if (winner == null) {
+                winner = c;
+                continue;
+            }
+            boolean wMajor = winner.coverageSec() >= minSubstantialCoverage;
+            if (cMajor != wMajor) {
+                if (cMajor) {
+                    winner = c;
+                }
+                continue;
+            }
+            if (c.plateaus().size() > winner.plateaus().size()
+                    || (c.plateaus().size() == winner.plateaus().size() && c.coverageSec() > winner.coverageSec())
+                    || (c.plateaus().size() == winner.plateaus().size() && c.coverageSec() == winner.coverageSec()
+                    && c.peakLoad() > winner.peakLoad())) {
+                winner = c;
+            }
+        }
+        List<Plateau> best = winner.plateaus();
+        String bestName = winner.name();
+        boolean bestArrival = winner.arrival();
         Double nominal = resolveNominal(bestName, bestArrival, nominalRates, nominalVus);
         boolean useNominal = nominal != null && Double.isFinite(nominal) && nominal > 0 && best.get(0).normalizedLoad() > 0;
         double baseTarget = useNominal ? nominal : best.get(0).target();
@@ -91,7 +119,7 @@ public final class StageStepExtractor {
      * выделяет время разгона отдельно от удержания, чтобы разгон не занижал среднюю интенсивность на полке.
      */
     public static List<StepPlan> extractSingleStepWithRamp(JsonNode config, int warmupEndSec, Map<String, Double> nominalRates) {
-        return extractSingleStepWithRamp(config, warmupEndSec, nominalRates, Map.of());
+        return extractSingleStepWithRamp(config, warmupEndSec, nominalRates, nominalRates);
     }
 
     public static List<StepPlan> extractSingleStepWithRamp(JsonNode config, int warmupEndSec, Map<String, Double> nominalRates,
@@ -137,8 +165,8 @@ public final class StageStepExtractor {
         if (name == null) {
             return null;
         }
-        if (!arrival && nominalVus != null && nominalVus.containsKey(name)) {
-            return nominalVus.get(name);
+        if (!arrival) {
+            return nominalVus != null ? nominalVus.get(name) : null;
         }
         return nominalRates != null ? nominalRates.get(name) : null;
     }

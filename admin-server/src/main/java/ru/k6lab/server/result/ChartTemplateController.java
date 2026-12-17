@@ -88,10 +88,12 @@ public class ChartTemplateController {
     private final PrometheusClient prom;
     private final SettingsService settings;
     private final ChartStyleService chartStyle;
+    private final org.springframework.transaction.support.TransactionTemplate tx;
 
     public ChartTemplateController(ScriptService scripts, ChartTemplateStore store, GrafanaDashboardImport grafana,
                                    ChartVariableStore variables, RunRepository runs, CustomChartService customCharts,
-                                   PrometheusClient prom, SettingsService settings, ChartStyleService chartStyle) {
+                                   PrometheusClient prom, SettingsService settings, ChartStyleService chartStyle,
+                                   org.springframework.transaction.PlatformTransactionManager txm) {
         this.scripts = scripts;
         this.store = store;
         this.grafana = grafana;
@@ -101,6 +103,7 @@ public class ChartTemplateController {
         this.prom = prom;
         this.settings = settings;
         this.chartStyle = chartStyle;
+        this.tx = new org.springframework.transaction.support.TransactionTemplate(txm);
     }
 
     @GetMapping("/scripts/{id}/charts")
@@ -118,6 +121,26 @@ public class ChartTemplateController {
         return "scripts/charts";
     }
 
+    /** Читает тело загруженного файла или JSON-текст дашборда с проверкой лимита 20 МБ. */
+    public static String readDashboardInput(String json, org.springframework.web.multipart.MultipartFile file) throws IOException {
+        if (file != null && !file.isEmpty()) {
+            if (file.getSize() > GrafanaDashboardImport.MAX_DASHBOARD_BYTES) {
+                throw new IllegalArgumentException("Файл дашборда слишком большой (максимум 20 МБ)");
+            }
+            try (var in = file.getInputStream()) {
+                byte[] bytes = in.readNBytes(GrafanaDashboardImport.MAX_DASHBOARD_BYTES + 1);
+                if (bytes.length > GrafanaDashboardImport.MAX_DASHBOARD_BYTES) {
+                    throw new IllegalArgumentException("Файл дашборда слишком большой (максимум 20 МБ)");
+                }
+                return new String(bytes, StandardCharsets.UTF_8);
+            }
+        }
+        if (json != null && json.length() > GrafanaDashboardImport.MAX_DASHBOARD_BYTES) {
+            throw new IllegalArgumentException("Текст дашборда слишком большой (максимум 20 МБ)");
+        }
+        return json;
+    }
+
     /** Импорт дашборда Grafana: каждая панель с запросами Prometheus становится графиком отчёта (график с тем же именем обновляется). */
     @PostMapping("/scripts/{id}/charts/import-grafana")
     public String importGrafana(@PathVariable Long id, @RequestParam(required = false) String json,
@@ -125,18 +148,21 @@ public class ChartTemplateController {
                                 Principal user, RedirectAttributes ra) {
         scripts.get(id);
         try {
-            String body = file != null && !file.isEmpty() ? new String(file.getBytes(), StandardCharsets.UTF_8) : json;
+            String body = readDashboardInput(json, file);
             var res = grafana.parse(body);
             if (res.panels().isEmpty()) {
                 throw new IllegalArgumentException("В дашборде нет панелей с запросами Prometheus"
                         + (res.skipped().isEmpty() ? "" : ". Пропущено: " + String.join("; ", res.skipped())));
             }
             String by = user == null ? "system" : user.getName();
-            for (var pn : res.panels()) {
-                Map<String, String> panelVars = panelVariables(pn, res.variables());
-                store.save(id, null, pn.name(), pn.queries(), pn.unit().isEmpty() ? null : pn.unit(), true, panelVars, by);
-            }
-            long newVars = res.variables().entrySet().stream().filter(e -> variables.addIfAbsent(id, e.getKey(), e.getValue())).count();
+            Long newVarsBox = tx.execute(st -> {
+                for (var pn : res.panels()) {
+                    Map<String, String> panelVars = panelVariables(pn, res.variables());
+                    store.save(id, null, pn.name(), pn.queries(), pn.unit().isEmpty() ? null : pn.unit(), true, panelVars, by);
+                }
+                return res.variables().entrySet().stream().filter(e -> variables.addIfAbsent(id, e.getKey(), e.getValue())).count();
+            });
+            long newVars = newVarsBox == null ? 0L : newVarsBox;
             ra.addFlashAttribute("info", "Из дашборда" + (res.dashboardTitle().isBlank() ? "" : " «" + res.dashboardTitle() + "»")
                     + " создано графиков: " + res.panels().size()
                     + (res.variables().isEmpty() ? "" : ", переменных: " + res.variables().size() + (newVars < res.variables().size() ? " (новых " + newVars + ", остальные уже были)" : ""))
@@ -152,7 +178,7 @@ public class ChartTemplateController {
             "\\$\\{([A-Za-z_][A-Za-z0-9_]*)(?::[^}]*)?}|\\$([A-Za-z_][A-Za-z0-9_]*)|\\[\\[([A-Za-z_][A-Za-z0-9_]*)(?::[^\\]]*)?]]");
 
     /** Отбирает из переменных дашборда Grafana те, что реально используются в имени или PromQL конкретной панели. */
-    private static Map<String, String> panelVariables(GrafanaDashboardImport.Panel pn, Map<String, String> dashVars) {
+    public static Map<String, String> panelVariables(GrafanaDashboardImport.Panel pn, Map<String, String> dashVars) {
         Map<String, String> out = new LinkedHashMap<>();
         if (dashVars == null || dashVars.isEmpty()) {
             return out;
@@ -292,7 +318,11 @@ public class ChartTemplateController {
         }
     }
 
-    private static Map<String, String> cleanChartVars(Map<String, String> raw) {
+    public static boolean isValidVariableName(String name) {
+        return name != null && VAR_NAME.matcher(name).matches();
+    }
+
+    public static Map<String, String> cleanChartVars(Map<String, String> raw) {
         Map<String, String> out = new LinkedHashMap<>();
         if (raw == null) {
             return out;
@@ -437,17 +467,27 @@ public class ChartTemplateController {
     @ResponseBody
     public Map<String, Object> apiOtherScripts(@PathVariable Long id) {
         scripts.get(id);
-        Map<Long, Integer> counts = store.chartCountsByScript(id);
+        return Map.of("ok", true, "scripts", buildOtherScriptsList(id, scripts, store, variables));
+    }
+
+    public static List<SourceScriptDto> buildOtherScriptsList(Long excludeId, ScriptService scripts,
+                                                              ChartTemplateStore store, ChartVariableStore variables) {
+        Map<Long, Integer> counts = store.chartCountsByScript(excludeId);
+        if (counts.isEmpty()) {
+            return List.of();
+        }
+        Map<Long, List<ChartTemplateStore.Template>> tplsByScript = store.listByScripts(counts.keySet());
+        Map<Long, List<ChartVariableStore.Variable>> varsByScript = variables.listByScripts(counts.keySet());
         List<SourceScriptDto> list = new ArrayList<>();
         for (var s : scripts.list()) {
-            if (s.getId().equals(id) || !counts.containsKey(s.getId())) {
+            if (s.getId().equals(excludeId) || !counts.containsKey(s.getId())) {
                 continue;
             }
-            List<ChartTemplateStore.Template> tpls = store.list(s.getId());
-            List<ChartVariableStore.Variable> vars = variables.list(s.getId());
+            List<ChartTemplateStore.Template> tpls = tplsByScript.getOrDefault(s.getId(), List.of());
+            List<ChartVariableStore.Variable> vars = varsByScript.getOrDefault(s.getId(), List.of());
             list.add(new SourceScriptDto(s.getId(), s.getName(), tpls.size(), vars.size(), tpls, vars));
         }
-        return Map.of("ok", true, "scripts", list);
+        return list;
     }
 
     /** Копирование выбранных (или всех) графиков отчёта и опционально общих переменных из другого скрипта. */
@@ -513,7 +553,7 @@ public class ChartTemplateController {
         return out;
     }
 
-    private static List<ChartTemplateStore.Query> toQueries(List<QueryDto> dtos) {
+    public static List<ChartTemplateStore.Query> toQueries(List<QueryDto> dtos) {
         List<ChartTemplateStore.Query> out = new ArrayList<>();
         if (dtos != null) {
             for (QueryDto d : dtos) {
@@ -530,7 +570,7 @@ public class ChartTemplateController {
         return out;
     }
 
-    private static String validateChart(String name, String unit, List<ChartTemplateStore.Query> queries) {
+    public static String validateChart(String name, String unit, List<ChartTemplateStore.Query> queries) {
         if (name.isEmpty() || name.length() > 120) {
             return "Имя графика: от 1 до 120 символов";
         }
@@ -546,7 +586,7 @@ public class ChartTemplateController {
         return null;
     }
 
-    private static String rootMessage(RuntimeException e) {
+    public static String rootMessage(RuntimeException e) {
         Throwable cur = e;
         while (cur.getCause() != null && cur.getCause() != cur) {
             cur = cur.getCause();

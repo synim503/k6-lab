@@ -99,8 +99,16 @@ class ScriptAnalyzerTest {
 
     @Test
     void exportListAndAliases() {
-        var a = ScriptAnalyzer.analyze("function a(){} function b(){} export { a, b as renamed, setup }; ");
+        var a = ScriptAnalyzer.analyze("""
+                const LIMIT = 123;
+                const CFG = { url: 'http://sut' };
+                function a(){}
+                const b = () => {};
+                export { a, b   as   renamed, LIMIT, CFG as EXPORTED_CFG, setup };
+                """);
         assertThat(a.operations()).extracting(ScriptAnalyzer.Operation::name).containsExactly("a", "renamed");
+        assertThat(ScriptAnalyzer.blockedOptionKeys("const opts = { vus: 10, duration: '1m' }; export { opts as options };"))
+                .containsExactlyInAnyOrder("vus", "duration");
     }
 
     @Test

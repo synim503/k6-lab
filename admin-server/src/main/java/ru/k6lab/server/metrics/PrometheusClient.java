@@ -40,6 +40,9 @@ public class PrometheusClient {
     private static final Logger log = LoggerFactory.getLogger(PrometheusClient.class);
     private static final ObjectMapper MAPPER = new ObjectMapper();
     static final int SCENARIO_CHUNK_SIZE = 8;
+    static final int MAX_RANGE_SERIES = 500;
+    static final int MAX_RESPONSE_BYTES = 64 * 1024 * 1024;
+    private static final long METADATA_LOOKBACK_SEC = 7L * 86_400L;
     private static final Pattern PROMQL_RANGE_VECTOR = Pattern.compile("\\[(\\d+)([smhd])]");
 
     private final HttpClient http = HttpClient.newBuilder().connectTimeout(Duration.ofSeconds(5)).build();
@@ -47,6 +50,14 @@ public class PrometheusClient {
     private final Set<String> highCardHttpHistScenarios = Collections.synchronizedSet(new LinkedHashSet<>());
     private final Set<Long> highCardHttpCountRuns = Collections.synchronizedSet(new LinkedHashSet<>());
     private final Set<String> highCardHttpCountScenarios = Collections.synchronizedSet(new LinkedHashSet<>());
+    private final Map<Long, Set<String>> knownHttpScenariosByRun = Collections.synchronizedMap(
+            new LinkedHashMap<>(256, 0.75f, true) {
+                @Override
+                protected boolean removeEldestEntry(Map.Entry<Long, Set<String>> eldest) {
+                    return size() > 256;
+                }
+            }
+    );
 
     /** Instant query на момент at. NaN и пустые значения отбрасываются. */
     public List<Sample> query(SettingsService.Prometheus p, String promql, Instant at) throws IOException {
@@ -181,6 +192,9 @@ public class PrometheusClient {
             }
             if (!pts.isEmpty()) {
                 out.add(new Series(labels, pts));
+                if (out.size() >= MAX_RANGE_SERIES) {
+                    break;
+                }
             }
         }
         return out;
@@ -207,25 +221,39 @@ public class PrometheusClient {
 
     /** Список имён доступных метрик Prometheus (для подсказок в конструкторе графиков). */
     public List<String> metricNames(SettingsService.Prometheus p) throws IOException {
-        JsonNode data = call(p, "/api/v1/label/__name__/values", "");
+        return metricNames(p, 0);
+    }
+
+    /** Список имён доступных метрик Prometheus за последние 7 суток с опциональным лимитом. */
+    public List<String> metricNames(SettingsService.Prometheus p, int limit) throws IOException {
+        long end = Instant.now().getEpochSecond();
+        long start = end - METADATA_LOOKBACK_SEC;
+        String q = "start=" + start + "&end=" + end + (limit > 0 ? "&limit=" + limit : "");
+        JsonNode data = call(p, "/api/v1/label/__name__/values", q);
         List<String> out = new ArrayList<>();
         if (data.isArray()) {
             for (JsonNode n : data) {
                 String s = n.asText("");
                 if (!s.isEmpty()) {
                     out.add(s);
+                    if (limit > 0 && out.size() >= limit) {
+                        break;
+                    }
                 }
             }
         }
         return out;
     }
 
-    /** Список имён меток Prometheus (опционально для конкретной метрики). */
+    /** Список имён меток Prometheus за последние 7 суток (опционально для конкретной метрики). */
     public List<String> labelNames(SettingsService.Prometheus p, String metric) throws IOException {
-        String q = (metric != null && !metric.isBlank() && metric.matches("^[a-zA-Z_:][a-zA-Z0-9_:]*$"))
-                ? "match[]=" + enc("{" + "__name__=\"" + metric.trim() + "\"}")
-                : "";
-        JsonNode data = call(p, "/api/v1/labels", q);
+        long end = Instant.now().getEpochSecond();
+        long start = end - METADATA_LOOKBACK_SEC;
+        StringBuilder q = new StringBuilder("start=").append(start).append("&end=").append(end);
+        if (metric != null && !metric.isBlank() && metric.matches("^[a-zA-Z_:][a-zA-Z0-9_:]*$")) {
+            q.append("&match[]=").append(enc("{" + "__name__=\"" + metric.trim() + "\"}"));
+        }
+        JsonNode data = call(p, "/api/v1/labels", q.toString());
         List<String> out = new ArrayList<>();
         if (data.isArray()) {
             for (JsonNode n : data) {
@@ -328,6 +356,63 @@ public class PrometheusClient {
         return queryPercentilesByScenario(p, n, helper, percentile, runId, rangeSec, scenarios, at, null);
     }
 
+    private Set<String> getOrCreateKnownHttpSet(long runId) {
+        synchronized (knownHttpScenariosByRun) {
+            return knownHttpScenariosByRun.computeIfAbsent(runId,
+                    k -> Collections.synchronizedSet(new LinkedHashSet<>()));
+        }
+    }
+
+    private Set<String> resolveKnownHttpScenarios(SettingsService.Prometheus p, PromQueries.Names n, long runId,
+                                                  Collection<String> observedHttpScenarios,
+                                                  Collection<String> fallbackCandidates, Instant probeAt) {
+        Set<String> known = getOrCreateKnownHttpSet(runId);
+        if (observedHttpScenarios != null) {
+            for (String sc : observedHttpScenarios) {
+                if (sc != null && !sc.isBlank()) {
+                    known.add(sc);
+                }
+            }
+        }
+        if (fallbackCandidates != null && !fallbackCandidates.isEmpty()) {
+            boolean needProbe = false;
+            for (String cand : fallbackCandidates) {
+                if (cand != null && !cand.isBlank() && !known.contains(cand)
+                        && (observedHttpScenarios == null || !observedHttpScenarios.contains(cand))) {
+                    needProbe = true;
+                    break;
+                }
+            }
+            if (needProbe) {
+                String metric = n.classic() ? (n.httpReqDuration() + "_count") : n.httpReqDuration();
+                String probeQl = "count by (scenario) (last_over_time(" + metric + "{test_run_id=\"" + runId + "\"}[1h]))";
+                try {
+                    Map<String, Double> present = queryByScenario(p, probeQl, probeAt);
+                    present.forEach((sc, cnt) -> {
+                        if (cnt != null && cnt > 0) {
+                            known.add(sc);
+                        }
+                    });
+                } catch (IOException e) {
+                    log.debug("Run {}: проверка наличия HTTP-серий ({}): {}", runId, metric, e.toString());
+                }
+            }
+        }
+        synchronized (known) {
+            return Set.copyOf(known);
+        }
+    }
+
+    private static String escapePromLabelValue(String v) {
+        return v == null ? "" : v.replace("\\", "\\\\").replace("\"", "\\\"").replace("\n", "\\n").replace("\r", "\\r");
+    }
+
+    static String httpReqFailedFallbackPromql(PromQueries.Names n, long runId, String scenario, long rangeSec) {
+        long r = Math.max(1L, rangeSec);
+        return "100 * avg by (scenario) (avg_over_time(" + n.httpReqFailed()
+                + "{test_run_id=\"" + runId + "\",scenario=\"" + escapePromLabelValue(scenario) + "\"}[" + r + "s]))";
+    }
+
     public Map<String, Double> queryPercentilesByScenario(SettingsService.Prometheus p, PromQueries.Names n, boolean helper,
                                                           int percentile, long runId, long rangeSec,
                                                           Collection<String> scenarios, Instant at,
@@ -339,8 +424,14 @@ public class PrometheusClient {
             try {
                 if (iterFallback != null) {
                     Map<String, Double> httpOnly = queryByScenario(p, PromQueries.httpPercentileMs(n, percentile, runId, null, rangeSec), at);
-                    Map<String, Double> merged = new LinkedHashMap<>(iterFallback);
-                    merged.putAll(httpOnly);
+                    Set<String> knownHttp = resolveKnownHttpScenarios(p, n, runId, httpOnly.keySet(), iterFallback.keySet(), at);
+                    Map<String, Double> merged = new LinkedHashMap<>(httpOnly);
+                    for (Map.Entry<String, Double> fb : iterFallback.entrySet()) {
+                        String sc = fb.getKey();
+                        if (!merged.containsKey(sc) && !knownHttp.contains(sc)) {
+                            merged.put(sc, fb.getValue());
+                        }
+                    }
                     return merged;
                 }
                 return queryByScenario(p, PromQueries.percentileMs(n, false, percentile, runId, rangeSec), at);
@@ -349,23 +440,20 @@ public class PrometheusClient {
                     throw e;
                 }
                 markBounded(highCardHttpHistRuns, runId, 512);
-                List<String> ops = cleanScenarios(scenarios);
-                if (ops.size() <= 1) {
-                    ops.forEach(sc -> markBounded(highCardHttpHistScenarios, runId + ":" + sc, 2048));
-                }
                 log.warn("Run {}: гистограмма {} превысила лимит числа серий Prometheus/VictoriaMetrics ({}) — переключение на пакетный запрос / iteration_duration",
                         runId, n.httpReqDuration(), e.getMessage());
             }
         }
-        Map<String, Double> out = new LinkedHashMap<>(iterFallback != null
+        Map<String, Double> baseIter = iterFallback != null
                 ? iterFallback
-                : queryByScenario(p, PromQueries.iterationPercentileMs(n, percentile, runId, rangeSec), at));
+                : queryByScenario(p, PromQueries.iterationPercentileMs(n, percentile, runId, rangeSec), at);
+        Map<String, Double> httpChunks = new LinkedHashMap<>();
         List<String> ops = cleanScenarios(scenarios).stream()
                 .filter(sc -> !highCardHttpHistScenarios.contains(runId + ":" + sc))
                 .toList();
         for (List<String> chunk : chunkScenarios(ops, SCENARIO_CHUNK_SIZE)) {
             try {
-                out.putAll(queryByScenario(p, PromQueries.httpPercentileMsForScenarios(n, percentile, runId, chunk, rangeSec), at));
+                httpChunks.putAll(queryByScenario(p, PromQueries.httpPercentileMsForScenarios(n, percentile, runId, chunk, rangeSec), at));
             } catch (IOException chunkEx) {
                 if (!isSeriesLimitError(chunkEx)) {
                     throw chunkEx;
@@ -379,7 +467,7 @@ public class PrometheusClient {
                             continue;
                         }
                         try {
-                            out.putAll(queryByScenario(p, PromQueries.httpPercentileMs(n, percentile, runId, sc, rangeSec), at));
+                            httpChunks.putAll(queryByScenario(p, PromQueries.httpPercentileMs(n, percentile, runId, sc, rangeSec), at));
                         } catch (IOException scEx) {
                             if (!isSeriesLimitError(scEx)) {
                                 throw scEx;
@@ -388,6 +476,16 @@ public class PrometheusClient {
                         }
                     }
                 }
+            }
+        }
+        Set<String> knownHttp = resolveKnownHttpScenarios(p, n, runId, httpChunks.keySet(), baseIter.keySet(), at);
+        Map<String, Double> out = new LinkedHashMap<>(httpChunks);
+        for (Map.Entry<String, Double> fb : baseIter.entrySet()) {
+            String sc = fb.getKey();
+            boolean useFallback = highCardHttpHistScenarios.contains(runId + ":" + sc)
+                    || (!out.containsKey(sc) && !knownHttp.contains(sc));
+            if (useFallback && !out.containsKey(sc)) {
+                out.put(sc, fb.getValue());
             }
         }
         return out;
@@ -414,7 +512,12 @@ public class PrometheusClient {
                 if (iterFallback != null) {
                     Map<String, List<Point>> httpOnly = rangeByScenario(
                             p, PromQueries.httpPercentileMs(n, percentile, runId, null, windowSec), start, end, stepSec);
-                    return mergeRangeSeriesWithFallback(iterFallback, httpOnly);
+                    List<String> nonEmptyHttp = httpOnly.entrySet().stream()
+                            .filter(e -> e.getValue() != null && !e.getValue().isEmpty())
+                            .map(Map.Entry::getKey)
+                            .toList();
+                    Set<String> knownHttp = resolveKnownHttpScenarios(p, n, runId, nonEmptyHttp, iterFallback.keySet(), end);
+                    return mergeRangeSeriesWithFallback(iterFallback, httpOnly, knownHttp, runId);
                 }
                 return rangeByScenario(p, PromQueries.percentileMs(n, false, percentile, runId, windowSec), start, end, stepSec);
             } catch (IOException e) {
@@ -422,10 +525,6 @@ public class PrometheusClient {
                     throw e;
                 }
                 markBounded(highCardHttpHistRuns, runId, 512);
-                List<String> ops = cleanScenarios(scenarios);
-                if (ops.size() <= 1) {
-                    ops.forEach(sc -> markBounded(highCardHttpHistScenarios, runId + ":" + sc, 2048));
-                }
                 log.warn("Run {}: range-запрос {} превысил лимит серий Prometheus/VictoriaMetrics ({}) — переключение на пакетный запрос / iteration_duration",
                         runId, n.httpReqDuration(), e.getMessage());
             }
@@ -464,36 +563,38 @@ public class PrometheusClient {
                 }
             }
         }
-        return mergeRangeSeriesWithFallback(baseIter, httpChunks);
+        List<String> nonEmptyHttp = httpChunks.entrySet().stream()
+                .filter(e -> e.getValue() != null && !e.getValue().isEmpty())
+                .map(Map.Entry::getKey)
+                .toList();
+        Set<String> knownHttp = resolveKnownHttpScenarios(p, n, runId, nonEmptyHttp, baseIter.keySet(), end);
+        return mergeRangeSeriesWithFallback(baseIter, httpChunks, knownHttp, runId);
     }
 
-    private static Map<String, List<Point>> mergeRangeSeriesWithFallback(Map<String, List<Point>> fallback,
-                                                                         Map<String, List<Point>> primary) {
-        Map<String, List<Point>> out = new LinkedHashMap<>(fallback);
+    private Map<String, List<Point>> mergeRangeSeriesWithFallback(Map<String, List<Point>> fallback,
+                                                                  Map<String, List<Point>> primary,
+                                                                  Set<String> knownHttp,
+                                                                  long runId) {
+        Map<String, List<Point>> out = new LinkedHashMap<>();
         for (Map.Entry<String, List<Point>> e : primary.entrySet()) {
-            String sc = e.getKey();
-            List<Point> primPts = e.getValue();
-            List<Point> fbPts = fallback.get(sc);
-            if (fbPts == null || fbPts.isEmpty()) {
-                out.put(sc, primPts);
+            if (e.getValue() != null && !e.getValue().isEmpty()) {
+                out.put(e.getKey(), e.getValue());
+            }
+        }
+        for (Map.Entry<String, List<Point>> fb : fallback.entrySet()) {
+            String sc = fb.getKey();
+            if (out.containsKey(sc)) {
                 continue;
             }
-            if (primPts == null || primPts.isEmpty()) {
-                continue;
+            boolean isHighCardFallback = highCardHttpHistScenarios.contains(runId + ":" + sc);
+            if (isHighCardFallback || !knownHttp.contains(sc)) {
+                out.put(sc, fb.getValue());
             }
-            Map<Long, Point> byTs = new java.util.TreeMap<>();
-            for (Point pt : fbPts) {
-                byTs.put((long) pt.ts(), pt);
-            }
-            for (Point pt : primPts) {
-                byTs.put((long) pt.ts(), pt);
-            }
-            out.put(sc, List.copyOf(byTs.values()));
         }
         return out;
     }
 
-    /** Процент ошибок HTTP по операциям (instant query) с пакетным обходом лимита серий на http_req_duration_count (без ложного http_req_failed_rate). */
+    /** Процент ошибок HTTP по операциям (instant query) с пакетным обходом лимита серий на http_req_duration_count и fallback на k6_http_req_failed_rate. */
     public Map<String, Double> queryHttpErrorPctByScenario(SettingsService.Prometheus p, PromQueries.Names n, long runId,
                                                            long rangeSec, Collection<String> scenarios, Instant at) throws IOException {
         if (!highCardHttpCountRuns.contains(runId)) {
@@ -504,16 +605,13 @@ public class PrometheusClient {
                     throw e;
                 }
                 markBounded(highCardHttpCountRuns, runId, 512);
-                List<String> ops = cleanScenarios(scenarios);
-                if (ops.size() <= 1) {
-                    ops.forEach(sc -> markBounded(highCardHttpCountScenarios, runId + ":" + sc, 2048));
-                }
-                log.warn("Run {}: счётчик ошибок {} превысил лимит серий Prometheus/VictoriaMetrics ({}) — переключение на пакетный запрос",
+                log.warn("Run {}: счётчик ошибок {} превысил лимит серий Prometheus/VictoriaMetrics ({}) — переключение на пакетный запрос по scenario",
                         runId, n.httpReqDuration(), e.getMessage());
             }
         }
         Map<String, Double> out = new LinkedHashMap<>();
-        List<String> ops = cleanScenarios(scenarios).stream()
+        List<String> allOps = cleanScenarios(scenarios);
+        List<String> ops = allOps.stream()
                 .filter(sc -> !highCardHttpCountScenarios.contains(runId + ":" + sc))
                 .toList();
         for (List<String> chunk : chunkScenarios(ops, SCENARIO_CHUNK_SIZE)) {
@@ -524,7 +622,10 @@ public class PrometheusClient {
                     throw chunkEx;
                 }
                 if (chunk.size() == 1) {
-                    markBounded(highCardHttpCountScenarios, runId + ":" + chunk.get(0), 2048);
+                    String sc = chunk.get(0);
+                    markBounded(highCardHttpCountScenarios, runId + ":" + sc, 2048);
+                    log.warn("Run {}, scenario {}: счётчик ошибок {} превысил лимит серий даже с фильтром scenario ({}) — fallback на {}",
+                            runId, sc, n.httpReqDuration(), chunkEx.getMessage(), n.httpReqFailed());
                 } else {
                     for (String sc : chunk) {
                         String scKey = runId + ":" + sc;
@@ -538,15 +639,30 @@ public class PrometheusClient {
                                 throw scEx;
                             }
                             markBounded(highCardHttpCountScenarios, scKey, 2048);
+                            log.warn("Run {}, scenario {}: счётчик ошибок {} превысил лимит серий даже с фильтром scenario ({}) — fallback на {}",
+                                    runId, sc, n.httpReqDuration(), scEx.getMessage(), n.httpReqFailed());
                         }
                     }
+                }
+            }
+        }
+        for (String sc : allOps) {
+            if (!out.containsKey(sc) && highCardHttpCountScenarios.contains(runId + ":" + sc)) {
+                try {
+                    out.putAll(queryByScenario(p, httpReqFailedFallbackPromql(n, runId, sc, rangeSec), at));
+                } catch (IOException fbEx) {
+                    if (!isSeriesLimitError(fbEx)) {
+                        throw fbEx;
+                    }
+                    log.warn("Run {}, scenario {}: fallback-метрика {} также превысила лимит серий: {}",
+                            runId, sc, n.httpReqFailed(), fbEx.getMessage());
                 }
             }
         }
         return out;
     }
 
-    /** Процент ошибок HTTP по операциям (range query) с пакетным обходом лимита серий на http_req_duration_count (без ложного http_req_failed_rate). */
+    /** Процент ошибок HTTP по операциям (range query) с пакетным обходом лимита серий на http_req_duration_count и fallback на k6_http_req_failed_rate. */
     public Map<String, List<Point>> rangeHttpErrorPctByScenario(SettingsService.Prometheus p, PromQueries.Names n, long runId,
                                                                 long windowSec, Collection<String> scenarios,
                                                                 Instant start, Instant end, int stepSec) throws IOException {
@@ -558,16 +674,13 @@ public class PrometheusClient {
                     throw e;
                 }
                 markBounded(highCardHttpCountRuns, runId, 512);
-                List<String> ops = cleanScenarios(scenarios);
-                if (ops.size() <= 1) {
-                    ops.forEach(sc -> markBounded(highCardHttpCountScenarios, runId + ":" + sc, 2048));
-                }
-                log.warn("Run {}: range-счётчик ошибок {} превысил лимит серий Prometheus/VictoriaMetrics ({}) — переключение на пакетный запрос",
+                log.warn("Run {}: range-счётчик ошибок {} превысил лимит серий Prometheus/VictoriaMetrics ({}) — переключение на пакетный запрос по scenario",
                         runId, n.httpReqDuration(), e.getMessage());
             }
         }
         Map<String, List<Point>> out = new LinkedHashMap<>();
-        List<String> ops = cleanScenarios(scenarios).stream()
+        List<String> allOps = cleanScenarios(scenarios);
+        List<String> ops = allOps.stream()
                 .filter(sc -> !highCardHttpCountScenarios.contains(runId + ":" + sc))
                 .toList();
         for (List<String> chunk : chunkScenarios(ops, SCENARIO_CHUNK_SIZE)) {
@@ -578,7 +691,10 @@ public class PrometheusClient {
                     throw chunkEx;
                 }
                 if (chunk.size() == 1) {
-                    markBounded(highCardHttpCountScenarios, runId + ":" + chunk.get(0), 2048);
+                    String sc = chunk.get(0);
+                    markBounded(highCardHttpCountScenarios, runId + ":" + sc, 2048);
+                    log.warn("Run {}, scenario {}: range-счётчик ошибок {} превысил лимит серий даже с фильтром scenario ({}) — fallback на {}",
+                            runId, sc, n.httpReqDuration(), chunkEx.getMessage(), n.httpReqFailed());
                 } else {
                     for (String sc : chunk) {
                         String scKey = runId + ":" + sc;
@@ -592,8 +708,23 @@ public class PrometheusClient {
                                 throw scEx;
                             }
                             markBounded(highCardHttpCountScenarios, scKey, 2048);
+                            log.warn("Run {}, scenario {}: range-счётчик ошибок {} превысил лимит серий даже с фильтром scenario ({}) — fallback на {}",
+                                    runId, sc, n.httpReqDuration(), scEx.getMessage(), n.httpReqFailed());
                         }
                     }
+                }
+            }
+        }
+        for (String sc : allOps) {
+            if (!out.containsKey(sc) && highCardHttpCountScenarios.contains(runId + ":" + sc)) {
+                try {
+                    out.putAll(rangeByScenario(p, httpReqFailedFallbackPromql(n, runId, sc, windowSec), start, end, stepSec));
+                } catch (IOException fbEx) {
+                    if (!isSeriesLimitError(fbEx)) {
+                        throw fbEx;
+                    }
+                    log.warn("Run {}, scenario {}: range-fallback {} также превысил лимит серий: {}",
+                            runId, sc, n.httpReqFailed(), fbEx.getMessage());
                 }
             }
         }
@@ -647,35 +778,48 @@ public class PrometheusClient {
         Duration reqTimeout = timeoutForWindowSec(windowSec);
         boolean usePost = query != null && !query.isEmpty() && (path.endsWith("/query") || path.endsWith("/query_range"));
         HttpRequest.Builder b;
-        if (usePost) {
-            // POST form-urlencoded не упирается в лимит длины URL (414 URI Too Long) на сложных Grafana/кастомных запросах
-            b = HttpRequest.newBuilder(URI.create(base + path))
-                    .timeout(reqTimeout)
-                    .header("Content-Type", "application/x-www-form-urlencoded")
-                    .POST(HttpRequest.BodyPublishers.ofString(query, StandardCharsets.UTF_8));
-        } else {
-            String uri = query == null || query.isEmpty() ? base + path : base + path + "?" + query;
-            b = HttpRequest.newBuilder(URI.create(uri)).timeout(reqTimeout).GET();
+        try {
+            if (usePost) {
+                // POST form-urlencoded не упирается в лимит длины URL (414 URI Too Long) на сложных Grafana/кастомных запросах
+                b = HttpRequest.newBuilder(URI.create(base + path))
+                        .timeout(reqTimeout)
+                        .header("Content-Type", "application/x-www-form-urlencoded")
+                        .POST(HttpRequest.BodyPublishers.ofString(query, StandardCharsets.UTF_8));
+            } else {
+                String uri = query == null || query.isEmpty() ? base + path : base + path + "?" + query;
+                b = HttpRequest.newBuilder(URI.create(uri)).timeout(reqTimeout).GET();
+            }
+        } catch (IllegalArgumentException badUri) {
+            throw new IOException("Некорректный URL Prometheus: " + badUri.getMessage(), badUri);
         }
         p.authHeaders().forEach(b::header);
         try {
-            HttpResponse<String> r = http.send(b.build(), HttpResponse.BodyHandlers.ofString(StandardCharsets.UTF_8));
+            HttpResponse<java.io.InputStream> r = http.send(b.build(), HttpResponse.BodyHandlers.ofInputStream());
+            byte[] bodyBytes;
+            try (java.io.InputStream in = r.body()) {
+                bodyBytes = in == null ? new byte[0] : in.readNBytes(MAX_RESPONSE_BYTES + 1);
+            }
+            if (bodyBytes.length > MAX_RESPONSE_BYTES) {
+                throw new IOException("Ответ Prometheus превышает допустимый лимит " + (MAX_RESPONSE_BYTES / (1024 * 1024)) + " МБ");
+            }
             if (r.statusCode() == 401 || r.statusCode() == 403) {
                 throw new IOException("Prometheus отклонил запрос (HTTP " + r.statusCode() + "): проверьте аутентификацию");
             }
-            String body = r.body() == null ? "" : r.body();
             JsonNode root;
             try {
-                root = MAPPER.readTree(body);
+                root = MAPPER.readTree(bodyBytes);
             } catch (IOException parseEx) {
-                String snippet = body.replaceAll("\\s+", " ").trim();
+                String snippet = new String(bodyBytes, 0, Math.min(bodyBytes.length, 512), StandardCharsets.UTF_8)
+                        .replaceAll("\\s+", " ").trim();
                 if (snippet.length() > 160) {
                     snippet = snippet.substring(0, 160) + "…";
                 }
                 throw new IOException("Prometheus вернул не-JSON (HTTP " + r.statusCode() + "): " + snippet, parseEx);
             }
-            if (!"success".equals(root.path("status").asText())) {
-                throw new IOException("Prometheus: " + root.path("errorType").asText() + " " + root.path("error").asText("HTTP " + r.statusCode()));
+            if (root == null || root.isMissingNode() || !"success".equals(root.path("status").asText())) {
+                String errType = root != null ? root.path("errorType").asText() : "";
+                String errMsg = root != null ? root.path("error").asText("HTTP " + r.statusCode()) : "HTTP " + r.statusCode();
+                throw new IOException("Prometheus: " + errType + " " + errMsg);
             }
             return root.path("data");
         } catch (InterruptedException e) {

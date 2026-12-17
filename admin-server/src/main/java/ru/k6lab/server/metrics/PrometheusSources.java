@@ -128,7 +128,11 @@ public class PrometheusSources {
                         + "values (?, ?, ?, ?, ?, ?) returning id", Long.class, n, url, t.name(), u, enc, actor);
             } else {
                 Row cur = row(id).orElseThrow(() -> new IllegalArgumentException("Источник #" + id + " не найден"));
-                byte[] keep = t == SettingsService.AuthType.NONE ? null : enc != null ? enc : cur.secret();
+                boolean canReuseStoredSecret = enc == null
+                        && sameOriginAndAuth(cur.source().queryUrl(), cur.source().authType(), url, t);
+                byte[] keep = t == SettingsService.AuthType.NONE ? null
+                        : enc != null ? enc
+                        : (canReuseStoredSecret ? cur.secret() : null);
                 if (t != SettingsService.AuthType.NONE && (keep == null || keep.length == 0)) {
                     throw new IllegalArgumentException(t == SettingsService.AuthType.BASIC ? "Укажите пароль" : "Укажите токен");
                 }
@@ -167,5 +171,94 @@ public class PrometheusSources {
 
     private Optional<Row> row(long id) {
         return jdbc.query("select * from prometheus_source where id = ?", ROWS, id).stream().findFirst();
+    }
+
+    /**
+     * Проверяет, что сохранённый секрет аутентификации безопасно переиспользовать для нового URL и типа auth:
+     * совпадают authType (не NONE) и нормализованный origin (scheme + host + port, без userinfo).
+     */
+    public static boolean sameOriginAndAuth(String storedUrl, SettingsService.AuthType storedAuth,
+                                            String candidateUrl, SettingsService.AuthType candidateAuth) {
+        if (storedAuth == null || candidateAuth == null
+                || storedAuth == SettingsService.AuthType.NONE
+                || storedAuth != candidateAuth) {
+            return false;
+        }
+        String a = normalizedOriginKey(storedUrl);
+        String b = normalizedOriginKey(candidateUrl);
+        return a != null && a.equals(b);
+    }
+
+    static String normalizedOriginKey(String rawUrl) {
+        if (rawUrl == null || rawUrl.isBlank()) {
+            return null;
+        }
+        String u = rawUrl.strip();
+        int schemeSep = u.indexOf("://");
+        if (schemeSep <= 0) {
+            return null;
+        }
+        String scheme = u.substring(0, schemeSep).toLowerCase(java.util.Locale.ROOT);
+        if (!"http".equals(scheme) && !"https".equals(scheme)) {
+            return null;
+        }
+        String rest = u.substring(schemeSep + 3);
+        int endAuth = rest.length();
+        for (int i = 0; i < rest.length(); i++) {
+            char c = rest.charAt(i);
+            if (c == '/' || c == '?' || c == '#') {
+                endAuth = i;
+                break;
+            }
+        }
+        String authority = rest.substring(0, endAuth).strip();
+        if (authority.isEmpty() || authority.indexOf('@') >= 0) {
+            return null;
+        }
+        String host;
+        int port = -1;
+        if (authority.startsWith("[")) {
+            int close = authority.indexOf(']');
+            if (close <= 1) {
+                return null;
+            }
+            host = authority.substring(0, close + 1).toLowerCase(java.util.Locale.ROOT);
+            if (close + 1 < authority.length()) {
+                if (authority.charAt(close + 1) != ':') {
+                    return null;
+                }
+                port = parsePort(authority.substring(close + 2));
+                if (port <= 0) {
+                    return null;
+                }
+            }
+        } else {
+            int colon = authority.lastIndexOf(':');
+            if (colon > 0 && authority.indexOf(':') == colon) {
+                host = authority.substring(0, colon).toLowerCase(java.util.Locale.ROOT);
+                port = parsePort(authority.substring(colon + 1));
+                if (port <= 0) {
+                    return null;
+                }
+            } else if (colon >= 0) {
+                return null;
+            } else {
+                host = authority.toLowerCase(java.util.Locale.ROOT);
+            }
+        }
+        if (host.isBlank()) {
+            return null;
+        }
+        int effectivePort = port > 0 ? port : ("https".equals(scheme) ? 443 : 80);
+        return scheme + "://" + host + ":" + effectivePort;
+    }
+
+    private static int parsePort(String s) {
+        try {
+            int p = Integer.parseInt(s);
+            return (p >= 1 && p <= 65535) ? p : -1;
+        } catch (NumberFormatException e) {
+            return -1;
+        }
     }
 }

@@ -1,4 +1,20 @@
-import type { ChartOptions, Plugin } from 'chart.js';
+import { Chart as ChartJS, type ChartOptions, type Plugin } from 'chart.js';
+
+function syncChartThemeDefaults(isDark: boolean) {
+  ChartJS.defaults.color = isDark ? '#94a3b8' : '#64748b';
+  ChartJS.defaults.borderColor = isDark ? 'rgba(148, 163, 184, 0.14)' : 'rgba(226, 232, 240, 0.85)';
+}
+
+if (typeof document !== 'undefined') {
+  const root = document.documentElement;
+  syncChartThemeDefaults(root.classList.contains('dark'));
+  if (typeof MutationObserver !== 'undefined') {
+    const observer = new MutationObserver(() => {
+      syncChartThemeDefaults(root.classList.contains('dark'));
+    });
+    observer.observe(root, { attributes: true, attributeFilter: ['class'] });
+  }
+}
 
 /** Единая палитра всех интерактивных графиков k6-lab (Нагрузка и Метрики прогона). */
 export const UNIFIED_CHART_COLORS = [

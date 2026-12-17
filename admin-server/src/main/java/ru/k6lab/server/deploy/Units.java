@@ -11,10 +11,18 @@ final class Units {
     private Units() {
     }
 
-    /** Команда запуска агента: бинарь Go (без JRE) либо Java-агент из jar. */
+    /** Команда запуска агента: нативный бинарь Go (без JRE); флаг оставлен для совместимости со старыми unit-тестами. */
+    static String agentCommand(String dir) {
+        return agentCommand(dir, true);
+    }
+
     static String agentCommand(String dir, boolean nativeAgent) {
         return nativeAgent ? dir + "/k6-agent --agent.home=" + dir
                 : dir + "/jre/bin/java -Xmx256m -XX:+ExitOnOutOfMemoryError -jar " + dir + "/agent.jar --agent.home=" + dir;
+    }
+
+    static String systemUnit(String dir) {
+        return systemUnit(dir, true);
     }
 
     static String systemUnit(String dir, boolean nativeAgent) {
@@ -38,6 +46,10 @@ final class Units {
                 [Install]
                 WantedBy=multi-user.target
                 """.formatted(SYSTEM_USER, dir, agentCommand(dir, nativeAgent));
+    }
+
+    static String userUnit(String dir) {
+        return userUnit(dir, true);
     }
 
     static String userUnit(String dir, boolean nativeAgent) {
@@ -73,6 +85,10 @@ final class Units {
     }
 
     /** Супервизор для пользовательского режима без systemd --user (cron или автономный daemon-loop). */
+    static String ctlScript() {
+        return ctlScript(true);
+    }
+
     static String ctlScript(boolean nativeAgent) {
         String marker = nativeAgent ? "k6-agent" : "agent.jar";
         return """

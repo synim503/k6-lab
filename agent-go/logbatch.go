@@ -7,25 +7,57 @@ import (
 	"time"
 )
 
-// Masker маскирует значения секретов в строках лога k6.
-type Masker struct{ secrets []string }
+const maxLogLineRunes = 8000
+
+// Masker маскирует значения секретов в строках лога k6 за один проход через strings.Replacer.
+type Masker struct {
+	secrets []string
+	rep     *strings.Replacer
+}
 
 func NewMasker(values []string) *Masker {
+	seen := make(map[string]struct{}, len(values))
 	var s []string
 	for _, v := range values {
 		if len(v) >= 3 {
-			s = append(s, v)
+			if _, ok := seen[v]; !ok {
+				seen[v] = struct{}{}
+				s = append(s, v)
+			}
 		}
 	}
 	sort.Slice(s, func(i, j int) bool { return len(s[i]) > len(s[j]) })
-	return &Masker{secrets: s}
+	var rep *strings.Replacer
+	if len(s) > 0 {
+		oldnew := make([]string, 0, len(s)*2)
+		for _, sec := range s {
+			oldnew = append(oldnew, sec, "******")
+		}
+		rep = strings.NewReplacer(oldnew...)
+	}
+	return &Masker{secrets: s, rep: rep}
 }
 
 func (m *Masker) Mask(line string) string {
-	for _, s := range m.secrets {
-		line = strings.ReplaceAll(line, s, "******")
+	if m == nil || m.rep == nil || line == "" {
+		return line
 	}
-	return line
+	return m.rep.Replace(line)
+}
+
+// truncateRunes усекает UTF-8 строку до maxRunes рун без аллокации []rune.
+func truncateRunes(s string, maxRunes int) string {
+	if len(s) <= maxRunes {
+		return s
+	}
+	runes := 0
+	for idx := range s {
+		if runes == maxRunes {
+			return s[:idx] + "…"
+		}
+		runes++
+	}
+	return s
 }
 
 // LogBatcher: батчи stdout/stderr k6, отправка раз в 500 мс, лимит строк в секунду - остальное отбрасывается, а число
@@ -88,11 +120,7 @@ func (b *LogBatcher) Add(stream, line string) {
 	if b.masker != nil {
 		masked = b.masker.Mask(line)
 	}
-	if len(masked) > 8000 {
-		if r := []rune(masked); len(r) > 8000 {
-			masked = string(r[:8000]) + "…"
-		}
-	}
+	masked = truncateRunes(masked, maxLogLineRunes)
 
 	b.mu.Lock()
 	b.buf = append(b.buf, LogLine{Ts: now.UnixMilli(), Stream: stream, Line: masked})

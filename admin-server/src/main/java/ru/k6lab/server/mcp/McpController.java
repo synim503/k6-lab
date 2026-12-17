@@ -123,18 +123,28 @@ public class McpController {
                     .body(McpProtocolService.jsonRpcError(null, -32700, "Невалидный JSON: " + e.getOriginalMessage()));
         }
 
+        Object rpcId = McpProtocolService.extractRpcId(parsed);
+        if (sessionId != null && !sessionId.isBlank() && !isInitializeRequest(parsed)) {
+            var optSession = protocol.getSession(sessionId);
+            if (optSession.isEmpty()) {
+                return ResponseEntity.status(HttpStatus.NOT_FOUND)
+                        .contentType(MediaType.APPLICATION_JSON)
+                        .body(McpProtocolService.jsonRpcError(rpcId, -32001, "Сессия MCP не найдена или истекла: " + sessionId.strip()));
+            }
+        }
+
         McpProtocolService.DispatchResult result;
         try {
             result = protocol.dispatch(parsed, sessionId, ctx);
         } catch (AccessDeniedException e) {
             return ResponseEntity.status(HttpStatus.FORBIDDEN)
                     .contentType(MediaType.APPLICATION_JSON)
-                    .body(McpProtocolService.jsonRpcError(null, -32001, e.getMessage()));
+                    .body(McpProtocolService.jsonRpcError(rpcId, -32001, e.getMessage()));
         } catch (Exception e) {
             log.error("Ошибка обработки MCP POST запроса", e);
             return ResponseEntity.status(HttpStatus.INTERNAL_SERVER_ERROR)
                     .contentType(MediaType.APPLICATION_JSON)
-                    .body(McpProtocolService.jsonRpcError(null, -32603, "Внутренняя ошибка MCP-сервера"));
+                    .body(McpProtocolService.jsonRpcError(rpcId, -32603, "Внутренняя ошибка MCP-сервера"));
         }
         HttpHeaders headers = new HttpHeaders();
         String outSession = result.assignedSessionId() != null ? result.assignedSessionId() : sessionId;
@@ -199,6 +209,16 @@ public class McpController {
             Authentication auth
     ) {
         CallContext ctx = contextFrom(auth);
+        if (sessionId == null || sessionId.isBlank()) {
+            return ResponseEntity.notFound().build();
+        }
+        var opt = protocol.getSession(sessionId);
+        if (opt.isEmpty()) {
+            return ResponseEntity.notFound().build();
+        }
+        if (!opt.get().username().equals(ctx.username())) {
+            return ResponseEntity.status(HttpStatus.FORBIDDEN).build();
+        }
         protocol.closeSession(sessionId, ctx.username());
         return ResponseEntity.noContent().build();
     }
@@ -263,29 +283,74 @@ public class McpController {
         }
 
         session.touch();
+        Object rpcId = McpProtocolService.extractRpcId(parsed);
+        boolean expectsReply = McpProtocolService.hasRpcReplyTarget(parsed);
         try {
             sseDispatchPool.execute(() -> {
+                SseEmitter emitter = session.emitter();
                 try {
                     McpProtocolService.DispatchResult result = protocol.dispatch(parsed, session.id(), ctx);
-                    SseEmitter emitter = session.emitter();
+                    emitter = session.emitter();
                     if (!result.notificationOnly() && result.responsePayload() != null && emitter != null) {
                         protocol.sendOverSse(emitter, result.responsePayload());
                     }
+                } catch (AccessDeniedException adEx) {
+                    log.warn("Отказ в доступе при обработке MCP SSE-сообщения (sessionId={}): {}", session.id(), adEx.getMessage());
+                    sendSseErrorSafely(session, emitter, expectsReply, rpcId, -32001,
+                            adEx.getMessage() != null ? adEx.getMessage() : "Недостаточно прав");
                 } catch (IOException ioEx) {
                     log.warn("Ошибка отправки ответа в SSE-сессию MCP {} ({}): закрываем сессию",
                             session.id(), ioEx.toString());
                     protocol.dropSession(session.id());
-                } catch (Exception ex) {
+                } catch (Throwable ex) {
                     log.error("Ошибка асинхронной обработки MCP SSE-сообщения (sessionId={})", session.id(), ex);
+                    sendSseErrorSafely(session, emitter, expectsReply, rpcId, -32603, "Внутренняя ошибка MCP-сервера");
                 }
             });
         } catch (RejectedExecutionException rex) {
             log.warn("Пул обработки MCP SSE-сообщений переполнен (sessionId={})", session.id());
             return ResponseEntity.status(HttpStatus.SERVICE_UNAVAILABLE)
                     .contentType(MediaType.APPLICATION_JSON)
-                    .body(McpProtocolService.jsonRpcError(null, -32000, "Сервер MCP перегружен, повторите запрос позже"));
+                    .body(McpProtocolService.jsonRpcError(rpcId, -32000, "Сервер MCP перегружен, повторите запрос позже"));
         }
         return ResponseEntity.accepted().build();
+    }
+
+    private void sendSseErrorSafely(McpProtocolService.McpSession session,
+                                    SseEmitter emitter,
+                                    boolean expectsReply,
+                                    Object rpcId,
+                                    int code,
+                                    String message) {
+        if (!expectsReply) {
+            return;
+        }
+        SseEmitter eff = emitter != null ? emitter : session.emitter();
+        if (eff == null) {
+            return;
+        }
+        try {
+            protocol.sendOverSse(eff, McpProtocolService.jsonRpcError(rpcId, code, message));
+        } catch (IOException | RuntimeException sendEx) {
+            protocol.dropSession(session.id());
+        }
+    }
+
+    private static boolean isInitializeRequest(JsonNode node) {
+        if (node == null) {
+            return false;
+        }
+        if (node.isObject()) {
+            return "initialize".equals(node.path("method").asText(""));
+        }
+        if (node.isArray()) {
+            for (JsonNode item : node) {
+                if (item != null && item.isObject() && "initialize".equals(item.path("method").asText(""))) {
+                    return true;
+                }
+            }
+        }
+        return false;
     }
 
     private static boolean isValidJsonRpcEnvelope(JsonNode node) {

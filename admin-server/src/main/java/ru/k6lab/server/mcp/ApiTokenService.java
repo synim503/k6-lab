@@ -1,5 +1,7 @@
 package ru.k6lab.server.mcp;
 
+import org.springframework.beans.factory.annotation.Autowired;
+import org.springframework.context.annotation.Lazy;
 import org.springframework.jdbc.core.JdbcTemplate;
 import org.springframework.jdbc.support.GeneratedKeyHolder;
 import org.springframework.stereotype.Service;
@@ -34,17 +36,29 @@ public class ApiTokenService {
 
     public static final String TOKEN_PREFIX = "k6lab_";
     private static final long TOUCH_DEBOUNCE_MS = 60_000L;
+    private static final long AUTH_CACHE_TTL_MS = 5_000L;
+    private static final int MAX_AUTH_CACHE_SIZE = 1024;
+
+    private record CachedAuth(AuthenticatedToken token, Instant expiresAt, long cachedAtMs) {
+    }
 
     private final JdbcTemplate jdbc;
     private final UserRepository users;
     private final AuditService audit;
     private final SecureRandom random = new SecureRandom();
     private final ConcurrentHashMap<Long, Long> lastTouchedMs = new ConcurrentHashMap<>();
+    private final ConcurrentHashMap<String, CachedAuth> authCache = new ConcurrentHashMap<>();
+    private McpProtocolService mcpProtocolService;
 
     public ApiTokenService(JdbcTemplate jdbc, UserRepository users, AuditService audit) {
         this.jdbc = jdbc;
         this.users = users;
         this.audit = audit;
+    }
+
+    @Autowired(required = false)
+    public void setMcpProtocolService(@Lazy McpProtocolService mcpProtocolService) {
+        this.mcpProtocolService = mcpProtocolService;
     }
 
     public record TokenInfo(
@@ -73,6 +87,11 @@ public class ApiTokenService {
 
     @Transactional
     public CreatedToken create(String username, String rawName, Role requestedMaxRole, Integer expiresInDays) {
+        return create(username, rawName, requestedMaxRole, expiresInDays, null);
+    }
+
+    @Transactional
+    public CreatedToken create(String username, String rawName, Role requestedMaxRole, Integer expiresInDays, Role callerEffectiveRole) {
         AppUser user = users.findByUsername(username)
                 .orElseThrow(() -> new IllegalArgumentException("Пользователь не найден: " + username));
         if (!user.isEnabled()) {
@@ -82,9 +101,10 @@ public class ApiTokenService {
         if (name.isEmpty() || name.length() > 120) {
             throw new IllegalArgumentException("Название токена должно быть от 1 до 120 символов");
         }
-        Role maxRole = requestedMaxRole != null ? requestedMaxRole : user.getRole();
-        if (roleRank(maxRole) > roleRank(user.getRole())) {
-            throw new IllegalArgumentException("Нельзя выпустить токен с правами выше вашей роли (" + user.getRole() + ")");
+        Role effectiveCap = callerEffectiveRole != null ? minRole(user.getRole(), callerEffectiveRole) : user.getRole();
+        Role maxRole = requestedMaxRole != null ? requestedMaxRole : effectiveCap;
+        if (roleRank(maxRole) > roleRank(effectiveCap)) {
+            throw new IllegalArgumentException("Нельзя выпустить токен с правами выше вашей роли (" + effectiveCap + ")");
         }
         Instant expiresAt = null;
         if (expiresInDays != null && expiresInDays > 0) {
@@ -193,25 +213,48 @@ public class ApiTokenService {
 
     @Transactional
     public boolean revoke(long tokenId, String callerUsername, boolean callerIsAdmin) {
-        int updated;
+        List<String> revokedOwners;
         if (callerIsAdmin) {
-            updated = jdbc.update(
-                    "update api_token set revoked_at = now() where id = ? and revoked_at is null",
+            revokedOwners = jdbc.queryForList(
+                    "update api_token t set revoked_at = now() from app_user u " +
+                            "where t.id = ? and t.user_id = u.id and t.revoked_at is null returning u.username",
+                    String.class,
                     tokenId
             );
         } else {
-            updated = jdbc.update(
+            revokedOwners = jdbc.queryForList(
                     "update api_token t set revoked_at = now() from app_user u " +
-                            "where t.id = ? and t.user_id = u.id and u.username = ? and t.revoked_at is null",
+                            "where t.id = ? and t.user_id = u.id and u.username = ? and t.revoked_at is null returning u.username",
+                    String.class,
                     tokenId, callerUsername
             );
         }
-        if (updated > 0) {
+        if (!revokedOwners.isEmpty()) {
             lastTouchedMs.remove(tokenId);
+            invalidateByTokenId(tokenId);
+            for (String owner : revokedOwners) {
+                if (owner != null && mcpProtocolService != null) {
+                    mcpProtocolService.dropSessionsForUser(owner);
+                }
+            }
             audit.record("API_TOKEN_REVOKE", "api_token", tokenId, Map.of("by", callerUsername));
             return true;
         }
         return false;
+    }
+
+    public void invalidateByTokenId(long tokenId) {
+        authCache.values().removeIf(c -> c.token().tokenId() == tokenId);
+    }
+
+    public void invalidateByUsername(String username) {
+        if (username == null || username.isBlank()) {
+            return;
+        }
+        authCache.values().removeIf(c -> username.equals(c.token().username()));
+        if (mcpProtocolService != null) {
+            mcpProtocolService.dropSessionsForUser(username);
+        }
     }
 
     public Optional<AuthenticatedToken> authenticate(String rawToken, String remoteIp) {
@@ -223,7 +266,20 @@ public class ApiTokenService {
             return Optional.empty();
         }
         String hash = sha256Hex(trimmed);
-        List<AuthenticatedToken> found = jdbc.query("""
+        long nowMs = System.currentTimeMillis();
+        Instant now = Instant.ofEpochMilli(nowMs);
+
+        CachedAuth cached = authCache.get(hash);
+        if (cached != null) {
+            if (nowMs - cached.cachedAtMs() < AUTH_CACHE_TTL_MS
+                    && (cached.expiresAt() == null || cached.expiresAt().isAfter(now))) {
+                touchUsageDebounced(cached.token().tokenId(), remoteIp);
+                return Optional.of(cached.token());
+            }
+            authCache.remove(hash, cached);
+        }
+
+        List<CachedAuth> found = jdbc.query("""
                 select t.id, t.user_id, t.name, t.max_role, t.expires_at, t.revoked_at,
                        u.username, u.role as user_role, u.enabled
                 from api_token t
@@ -233,27 +289,36 @@ public class ApiTokenService {
             if (!rs.getBoolean("enabled") || rs.getTimestamp("revoked_at") != null) {
                 return null;
             }
-            Timestamp exp = rs.getTimestamp("expires_at");
-            if (exp != null && !exp.toInstant().isAfter(Instant.now())) {
+            Timestamp expTs = rs.getTimestamp("expires_at");
+            Instant exp = expTs != null ? expTs.toInstant() : null;
+            if (exp != null && !exp.isAfter(now)) {
                 return null;
             }
             Role uRole = parseRole(rs.getString("user_role"), Role.VIEWER);
             Role mRole = parseRole(rs.getString("max_role"), Role.VIEWER);
-            return new AuthenticatedToken(
+            AuthenticatedToken tok = new AuthenticatedToken(
                     rs.getLong("id"),
                     rs.getLong("user_id"),
                     rs.getString("username"),
                     minRole(uRole, mRole),
                     rs.getString("name")
             );
+            return new CachedAuth(tok, exp, nowMs);
         }, hash);
 
         if (found.isEmpty() || found.get(0) == null) {
             return Optional.empty();
         }
-        AuthenticatedToken auth = found.get(0);
-        touchUsageDebounced(auth.tokenId(), remoteIp);
-        return Optional.of(auth);
+        CachedAuth fresh = found.get(0);
+        if (authCache.size() >= MAX_AUTH_CACHE_SIZE) {
+            authCache.values().removeIf(c -> nowMs - c.cachedAtMs() >= AUTH_CACHE_TTL_MS);
+            if (authCache.size() >= MAX_AUTH_CACHE_SIZE) {
+                authCache.clear();
+            }
+        }
+        authCache.put(hash, fresh);
+        touchUsageDebounced(fresh.token().tokenId(), remoteIp);
+        return Optional.of(fresh.token());
     }
 
     private void touchUsageDebounced(long tokenId, String remoteIp) {

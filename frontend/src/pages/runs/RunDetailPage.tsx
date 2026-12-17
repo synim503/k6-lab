@@ -1479,6 +1479,243 @@ const EMPTY_NUM_ARR: number[] = [];
 const EMPTY_STEP_SPANS: CategoryStepSpan[] = [];
 const EMPTY_SERIES_ARR: GrafanaChartSeries[] = [];
 
+interface ParsedSeriesSnapshot {
+  hasData: boolean;
+  lastPoint: any;
+  firstDataMs: number;
+  lastDataMs: number;
+  labels: string[];
+  pointTimesMs: number[];
+  phases: string[];
+  pointCount: number;
+  rateSeries: GrafanaChartSeries[];
+  pctSeries: GrafanaChartSeries[];
+  iterSeries: GrafanaChartSeries[];
+  errSeries: GrafanaChartSeries[];
+  vusSeries: GrafanaChartSeries[];
+  dropSeries: GrafanaChartSeries[];
+}
+
+const EMPTY_PARSED_SERIES: ParsedSeriesSnapshot = {
+  hasData: false,
+  lastPoint: null,
+  firstDataMs: 0,
+  lastDataMs: 0,
+  labels: EMPTY_STRING_ARR,
+  pointTimesMs: EMPTY_NUM_ARR,
+  phases: EMPTY_STRING_ARR,
+  pointCount: 0,
+  rateSeries: EMPTY_SERIES_ARR,
+  pctSeries: EMPTY_SERIES_ARR,
+  iterSeries: EMPTY_SERIES_ARR,
+  errSeries: EMPTY_SERIES_ARR,
+  vusSeries: EMPTY_SERIES_ARR,
+  dropSeries: EMPTY_SERIES_ARR,
+};
+
+function advanceAndSnapshotSeriesAccumulator(
+  currentAcc: ParsedSeriesAccumulator,
+  metricsPoints: any[],
+  runKey: string
+): { acc: ParsedSeriesAccumulator; snapshot: ParsedSeriesSnapshot | null } {
+  let acc = currentAcc;
+  let wasReset = false;
+  if (
+    acc.runId !== runKey ||
+    metricsPoints.length < acc.processedCount ||
+    (acc.processedCount > 0 && metricsPoints.length > 0 && metricsPoints[0] !== acc.firstPointRef)
+  ) {
+    acc = createEmptySeriesAccumulator(runKey);
+    wasReset = true;
+  }
+  if (!wasReset && acc.processedCount === metricsPoints.length) {
+    return { acc, snapshot: null };
+  }
+  if (acc.processedCount === 0 && metricsPoints.length > 0) {
+    acc.firstPointRef = metricsPoints[0];
+  }
+
+  for (let i = acc.processedCount; i < metricsPoints.length; i++) {
+    const m = metricsPoints[i];
+    if (!m) continue;
+    if (m.ts && m.ts <= acc.lastTs) continue;
+    if (m.ts) acc.lastTs = m.ts;
+    acc.lastPoint = m;
+
+    const curLen = acc.labels.length;
+    if (Array.isArray(m.rows)) {
+      for (const r of m.rows) {
+        if (r?.op && !acc.opSet.has(r.op)) {
+          acc.opSet.add(r.op);
+          acc.opOrder.push(r.op);
+          acc.rateActual.set(r.op, new Array<number | null>(curLen).fill(null));
+          acc.rateTarget.set(r.op, new Array<number | null>(curLen).fill(null));
+          acc.pctVal.set(r.op, new Array<number | null>(curLen).fill(null));
+          acc.pctSla.set(r.op, new Array<number | null>(curLen).fill(null));
+          acc.iterVal.set(r.op, new Array<number | null>(curLen).fill(null));
+          acc.errVal.set(r.op, new Array<number | null>(curLen).fill(null));
+          acc.errMax.set(r.op, new Array<number | null>(curLen).fill(null));
+          acc.dropRate.set(r.op, new Array<number | null>(curLen).fill(null));
+        }
+      }
+    }
+
+    if (m.phase === 'init') {
+      const ptMs = Number(m.ts) || 0;
+      if (ptMs > 0) {
+        if (acc.firstDataMs === 0) acc.firstDataMs = ptMs;
+        acc.lastDataMs = ptMs;
+      }
+      acc.labels.push(stampMs(m.ts));
+      acc.phases.push('init');
+      acc.pointTimesMs.push(ptMs);
+      acc.vusActual.push(null);
+      acc.vusMax.push(null);
+      for (const op of acc.opOrder) {
+        acc.rateActual.get(op)!.push(null);
+        acc.rateTarget.get(op)!.push(null);
+        acc.pctVal.get(op)!.push(null);
+        acc.pctSla.get(op)!.push(null);
+        acc.iterVal.get(op)!.push(null);
+        acc.errVal.get(op)!.push(null);
+        acc.errMax.get(op)!.push(null);
+        acc.dropRate.get(op)!.push(null);
+      }
+      continue;
+    }
+
+    acc.hasData = true;
+    const ptMs = Number(m.dataTs || m.ts) || 0;
+    if (ptMs > 0) {
+      if (acc.firstDataMs === 0) acc.firstDataMs = ptMs;
+      acc.lastDataMs = ptMs;
+    }
+    acc.labels.push(stampMs(m.dataTs || m.ts));
+    acc.phases.push(m.phase === 'warmup' ? 'warmup' : '');
+    acc.pointTimesMs.push(ptMs);
+    acc.vusActual.push(m.vus ?? null);
+    acc.vusMax.push(m.vusMax ?? null);
+
+    const byOp = new Map<string, any>();
+    if (Array.isArray(m.rows)) {
+      for (const r of m.rows) {
+        if (r?.op) {
+          byOp.set(r.op, r);
+          if (r.pctN) acc.pctNByOp.set(r.op, r.pctN);
+        }
+      }
+    }
+
+    for (const op of acc.opOrder) {
+      const r = byOp.get(op);
+      acc.rateActual.get(op)!.push(r?.actual ?? null);
+      acc.rateTarget.get(op)!.push(r?.target ?? null);
+      acc.pctVal.get(op)!.push(r?.pct ?? null);
+      acc.pctSla.get(op)!.push(r?.sla ?? null);
+      acc.iterVal.get(op)!.push(r?.iterPct ?? null);
+      acc.errVal.get(op)!.push(r?.err ?? null);
+      acc.errMax.get(op)!.push(r?.maxErr ?? null);
+      acc.dropRate
+        .get(op)!
+        .push(
+          r?.droppedPerSec != null
+            ? r.droppedPerSec
+            : r?.dropped != null
+              ? r.dropped / Math.max(1, m.windowSec || 1)
+              : null
+        );
+    }
+  }
+  acc.processedCount = metricsPoints.length;
+
+  if (acc.pointTimesMs.length === 0 && !acc.hasData) {
+    return { acc, snapshot: EMPTY_PARSED_SERIES };
+  }
+
+  const rateSeries: GrafanaChartSeries[] = [];
+  const pctSeries: GrafanaChartSeries[] = [];
+  const iterSeries: GrafanaChartSeries[] = [];
+  const errSeries: GrafanaChartSeries[] = [];
+  const dropSeries: GrafanaChartSeries[] = [];
+
+  acc.opOrder.forEach((op, i) => {
+    const col = PALETTE[i % PALETTE.length];
+    const pN = acc.pctNByOp.get(op) || 95;
+    rateSeries.push({ group: op, label: `${op} факт`, color: col, data: acc.rateActual.get(op)!.slice() });
+    rateSeries.push({
+      group: op,
+      label: `${op} план`,
+      color: col,
+      dashed: true,
+      data: acc.rateTarget.get(op)!.slice(),
+    });
+
+    pctSeries.push({ group: op, label: `${op} p${pN}`, color: col, data: acc.pctVal.get(op)!.slice() });
+    pctSeries.push({
+      group: op,
+      label: `${op} SLA`,
+      color: col,
+      dashed: true,
+      data: acc.pctSla.get(op)!.slice(),
+    });
+
+    iterSeries.push({ group: op, label: `${op} p${pN}`, color: col, data: acc.iterVal.get(op)!.slice() });
+
+    errSeries.push({ group: op, label: op, color: col, data: acc.errVal.get(op)!.slice() });
+    errSeries.push({
+      group: op,
+      label: `${op} порог`,
+      color: col,
+      dashed: true,
+      data: acc.errMax.get(op)!.slice(),
+    });
+
+    dropSeries.push({ group: op, label: op, color: col, data: acc.dropRate.get(op)!.slice() });
+  });
+
+  const vusSeries: GrafanaChartSeries[] = [
+    {
+      group: 'Задействовано',
+      label: 'Задействовано',
+      color: '#6366f1',
+      inLegend: true,
+      data: acc.vusActual.slice(),
+    },
+    {
+      group: 'Максимум',
+      label: 'Максимум',
+      color: '#10b981',
+      dashed: true,
+      inLegend: true,
+      data: acc.vusMax.slice(),
+    },
+  ];
+
+  const labelsCopy = acc.labels.slice();
+  const timesCopy = acc.pointTimesMs.slice();
+  const phasesCopy = acc.phases.slice();
+
+  return {
+    acc,
+    snapshot: {
+      hasData: acc.hasData,
+      lastPoint: acc.lastPoint,
+      firstDataMs: acc.firstDataMs,
+      lastDataMs: acc.lastDataMs,
+      labels: labelsCopy,
+      pointTimesMs: timesCopy,
+      phases: phasesCopy,
+      pointCount: timesCopy.length,
+      rateSeries,
+      pctSeries,
+      iterSeries,
+      errSeries,
+      vusSeries,
+      dropSeries,
+    },
+  };
+}
+
 const EMPTY_VIEW_METRICS = {
   axisLabels: EMPTY_STRING_ARR,
   fullLabels: EMPTY_STRING_ARR,
@@ -1507,7 +1744,7 @@ function parseTabHash(hash: string): RunTab {
   return ['metrics', 'system', 'results', 'logs', 'snapshot'].includes(h) ? h : 'metrics';
 }
 
-export function RunDetailPage() {
+function RunDetailPageInner() {
   const { id } = useParams<{ id: string }>();
   const { canEdit } = useAuth();
   const location = useLocation();
@@ -1582,11 +1819,14 @@ export function RunDetailPage() {
   const vuHydratedRunRef = useRef<string | null>(null);
   const [copyingMd, setCopyingMd] = useState(false);
   const metricsAccRef = useRef<{ runId: string; lastTs: number; points: any[] }>({
-    runId: '',
+    runId: id || '',
     lastTs: 0,
     points: [],
   });
-  const seriesAccRef = useRef<ParsedSeriesAccumulator>(createEmptySeriesAccumulator(''));
+  const seriesAccRef = useRef<ParsedSeriesAccumulator>(createEmptySeriesAccumulator(id || ''));
+  const [parsedSeries, setParsedSeries] = useState<ParsedSeriesSnapshot>(EMPTY_PARSED_SERIES);
+  const liveTempNegEndRef = useRef<boolean>(false);
+  const prevRunTerminalRef = useRef<boolean>(false);
   const frozenReportTrackRef = useRef<{ minSec: number; maxSec: number } | null>(null);
   const chartTimeRangeRef = useRef<ChartTimeRange>(chartTimeRange);
   chartTimeRangeRef.current = chartTimeRange;
@@ -1811,6 +2051,24 @@ export function RunDetailPage() {
     }
   }, [resData, id, hydrateReportConfigState]);
 
+  const detailStatus = detail?.run?.status;
+  const isRunLiveStatus =
+    Boolean(detail?.run?.live) ||
+    Boolean(detailStatus && ['QUEUED', 'PREPARING', 'RUNNING', 'STOPPING'].includes(detailStatus));
+  const isRunTerminal = Boolean(resData?.terminal) || (Boolean(detail?.run) && !isRunLiveStatus);
+
+  useEffect(() => {
+    if (!prevRunTerminalRef.current && isRunTerminal && liveTempNegEndRef.current) {
+      liveTempNegEndRef.current = false;
+      setRepEndOffsetSec(0);
+      setDraftEndOffsetSec(0);
+      setEndOffsetText('0s');
+    }
+    prevRunTerminalRef.current = isRunTerminal;
+  }, [isRunTerminal]);
+
+  const persistedEndOffsetSec = !isRunTerminal && repEndOffsetSec < 0 ? 0 : repEndOffsetSec;
+
   const currentReportConfigPayload = useMemo(
     () => ({
       customTitle: repCustomTitle.trim(),
@@ -1821,7 +2079,7 @@ export function RunDetailPage() {
       sortBy: repSortBy,
       sortDir: repSortDir,
       startOffsetSec: repStartOffsetSec,
-      endOffsetSec: repEndOffsetSec,
+      endOffsetSec: persistedEndOffsetSec,
     }),
     [
       repCustomTitle,
@@ -1832,7 +2090,7 @@ export function RunDetailPage() {
       repSortBy,
       repSortDir,
       repStartOffsetSec,
-      repEndOffsetSec,
+      persistedEndOffsetSec,
     ]
   );
 
@@ -1849,7 +2107,7 @@ export function RunDetailPage() {
         repSortBy,
         repSortDir,
         repStartOffsetSec,
-        repEndOffsetSec
+        persistedEndOffsetSec
       ),
     [
       conclusion,
@@ -1862,11 +2120,11 @@ export function RunDetailPage() {
       repSortBy,
       repSortDir,
       repStartOffsetSec,
-      repEndOffsetSec,
+      persistedEndOffsetSec,
     ]
   );
 
-  const isReportDirty = Boolean(savedReportSnap && currentReportSnap !== savedReportSnap);
+  const isReportDirty = Boolean(isRunTerminal && savedReportSnap && currentReportSnap !== savedReportSnap);
   useUnsavedChangesGuard(canEdit && isReportDirty);
 
   // Инкрементальная история и живые точки метрик Prometheus (/api/v1/runs/${id}/metrics/history?afterTs=...)
@@ -1923,29 +2181,52 @@ export function RunDetailPage() {
     refetchIntervalInBackground: false,
   });
 
-  // Логи запуска: быстрый поллинг (3с) только на вкладке «Логи», фоновый лёгкий опрос (15с) для бейджа ошибок
+  useEffect(() => {
+    if (!id || metricsPoints.length === 0) return;
+    if (metricsAccRef.current.runId !== id || metricsAccRef.current.points.length === 0) {
+      let maxTs = 0;
+      for (const pt of metricsPoints) {
+        const ts = Number(pt?.ts) || 0;
+        if (ts > maxTs) maxTs = ts;
+      }
+      metricsAccRef.current = { runId: id, lastTs: maxTs, points: metricsPoints };
+    }
+  }, [id, metricsPoints]);
+
+  // Логи запуска: опрашиваем только при открытой вкладке «Логи» (для завершённых — однократная загрузка при открытии)
   const { data: logsData } = useQuery({
     queryKey: ['run-logs', id, logGenFilter],
     queryFn: () =>
       apiFetch(
         `/api/v1/runs/${id}/logs?limit=800${logGenFilter ? `&generatorId=${encodeURIComponent(logGenFilter)}` : ''}`
       ),
-    enabled: !!id,
-    refetchInterval: detail?.run?.live && !logPaused ? (tab === 'logs' ? 3000 : 15000) : false,
+    enabled: Boolean(id) && tab === 'logs',
+    refetchInterval: detail?.run?.live && !logPaused && tab === 'logs' ? 3000 : false,
     refetchIntervalInBackground: false,
   });
+
+  const rawLinesForScroll = logsData?.lines;
+  const lastLogScrollKey =
+    Array.isArray(rawLinesForScroll) && rawLinesForScroll.length > 0
+      ? `${rawLinesForScroll.length}:${logLineSignature(rawLinesForScroll[rawLinesForScroll.length - 1])}`
+      : '0';
 
   useEffect(() => {
     if (tab === 'logs' && !logPaused && logBoxRef.current) {
       logBoxRef.current.scrollTop = logBoxRef.current.scrollHeight;
     }
-  }, [logsData?.lines?.length, tab, logPaused]);
+  }, [lastLogScrollKey, tab, logPaused]);
 
   const stopMut = useMutation({
     mutationFn: () => apiFetch(`/api/v1/runs/${id}/stop`, { method: 'POST' }),
     onSuccess: () => {
       toast.success('Команда мягкой остановки отправлена');
       qc.invalidateQueries({ queryKey: ['run', id] });
+      qc.invalidateQueries({ queryKey: ['runs'] });
+      qc.invalidateQueries({ queryKey: ['dashboard'] });
+      qc.invalidateQueries({ queryKey: ['script'] });
+      qc.invalidateQueries({ queryKey: ['scripts'] });
+      qc.invalidateQueries({ queryKey: ['generators'] });
     },
     onError: (err: any) => toast.error(err.message),
   });
@@ -1955,6 +2236,11 @@ export function RunDetailPage() {
     onSuccess: () => {
       toast.warning('Принудительное прерывание отправлено');
       qc.invalidateQueries({ queryKey: ['run', id] });
+      qc.invalidateQueries({ queryKey: ['runs'] });
+      qc.invalidateQueries({ queryKey: ['dashboard'] });
+      qc.invalidateQueries({ queryKey: ['script'] });
+      qc.invalidateQueries({ queryKey: ['scripts'] });
+      qc.invalidateQueries({ queryKey: ['generators'] });
     },
     onError: (err: any) => toast.error(err.message),
   });
@@ -1963,6 +2249,11 @@ export function RunDetailPage() {
     mutationFn: (position: 'front' | 'back') =>
       apiFetch(`/api/v1/runs/${id}/requeue`, { method: 'POST', body: { position } }),
     onSuccess: (res: any) => {
+      qc.invalidateQueries({ queryKey: ['schedule'] });
+      qc.invalidateQueries({ queryKey: ['schedule-timeline'] });
+      qc.invalidateQueries({ queryKey: ['runs'] });
+      qc.invalidateQueries({ queryKey: ['dashboard'] });
+      qc.invalidateQueries({ queryKey: ['script'] });
       toast.success(res?.message || 'Прогон снова добавлен в очередь', {
         action: { label: 'Расписание', onClick: () => navigate('/schedule') },
       });
@@ -2049,17 +2340,28 @@ export function RunDetailPage() {
   }, [detail]);
 
   const saveConclusionMut = useMutation({
-    mutationFn: (silent?: boolean) =>
-      apiFetch(`/api/v1/runs/${id}/conclusion`, {
+    mutationFn: (silent?: boolean) => {
+      if (!resData?.terminal && !isRunTerminal && repEndOffsetSec < 0) {
+        throw new Error(
+          'Пока тест выполняется, отрицательный сдвиг конца окна является временным предпросмотром и не сохраняется в настройки отчёта'
+        );
+      }
+      return apiFetch(`/api/v1/runs/${id}/conclusion`, {
         method: 'POST',
         body: {
           conclusion,
           comment,
           reportConfig: currentReportConfigPayload,
         },
-      }).then((res) => ({ res, silent })),
+      }).then((res) => ({ res, silent }));
+    },
     onSuccess: ({ silent }) => {
       setSavedReportSnap(currentReportSnap);
+      qc.invalidateQueries({ queryKey: ['run', id] });
+      qc.invalidateQueries({ queryKey: ['runs'] });
+      qc.invalidateQueries({ queryKey: ['script'] });
+      qc.invalidateQueries({ queryKey: ['script-trends'] });
+      qc.invalidateQueries({ queryKey: ['dashboard'] });
       if (!silent) {
         setEditingConclusion(false);
         toast.success('Вывод инженера и настройки отчёта сохранены');
@@ -2074,6 +2376,10 @@ export function RunDetailPage() {
     nextStartOff = repStartOffsetSec,
     nextEndOff = repEndOffsetSec
   ) => {
+    if (!resData?.terminal && !isRunTerminal && nextEndOff < 0) {
+      return;
+    }
+    const safeEndOff = !resData?.terminal && !isRunTerminal && nextEndOff < 0 ? 0 : nextEndOff;
     try {
       await apiFetch(`/api/v1/runs/${id}/report-config`, {
         method: 'POST',
@@ -2086,7 +2392,7 @@ export function RunDetailPage() {
           sortBy: repSortBy,
           sortDir: repSortDir,
           startOffsetSec: nextStartOff,
-          endOffsetSec: nextEndOff,
+          endOffsetSec: safeEndOff,
         },
       });
       setSavedReportSnap(
@@ -2101,9 +2407,10 @@ export function RunDetailPage() {
           repSortBy,
           repSortDir,
           nextStartOff,
-          nextEndOff
+          safeEndOff
         )
       );
+      qc.invalidateQueries({ queryKey: ['run', id] });
     } catch (err: any) {
       toast.error(err.message);
     }
@@ -2154,6 +2461,14 @@ export function RunDetailPage() {
     setDraftEndOffsetSec(eOff);
     setStartOffsetText(fmtSignedOffsetInput(sOff));
     setEndOffsetText(fmtSignedOffsetInput(eOff));
+    if (!resData?.terminal && !isRunTerminal) {
+      liveTempNegEndRef.current = eOff < 0;
+      if (eOff < 0) {
+        toast.info('Окно применено для живого предпросмотра (постоянное сохранение доступно после завершения теста)');
+      }
+      return;
+    }
+    liveTempNegEndRef.current = false;
     if (resData?.terminal && canEdit) {
       void saveReportConfigQuick(repSections, repExcludedCharts, sOff, eOff);
     }
@@ -2436,159 +2751,14 @@ export function RunDetailPage() {
     setSelectedOps(null);
   }, []);
 
-  // Инкрементальное построение временных рядов из истории метрик без полного перепарса на каждом рефетче
-  const parsedSeries = useMemo(() => {
+  // Инкрементальное построение временных рядов из истории метрик в useEffect (без мутации ref внутри render / useMemo)
+  useEffect(() => {
     const runKey = id || '';
-    let acc = seriesAccRef.current;
-    if (
-      acc.runId !== runKey ||
-      metricsPoints.length < acc.processedCount ||
-      (acc.processedCount > 0 && metricsPoints.length > 0 && metricsPoints[0] !== acc.firstPointRef)
-    ) {
-      acc = createEmptySeriesAccumulator(runKey);
-      seriesAccRef.current = acc;
+    const { acc, snapshot } = advanceAndSnapshotSeriesAccumulator(seriesAccRef.current, metricsPoints, runKey);
+    seriesAccRef.current = acc;
+    if (snapshot !== null) {
+      setParsedSeries(snapshot);
     }
-    if (acc.processedCount === 0 && metricsPoints.length > 0) {
-      acc.firstPointRef = metricsPoints[0];
-    }
-
-    for (let i = acc.processedCount; i < metricsPoints.length; i++) {
-      const m = metricsPoints[i];
-      if (!m) continue;
-      if (m.ts && m.ts <= acc.lastTs) continue;
-      if (m.ts) acc.lastTs = m.ts;
-      acc.lastPoint = m;
-
-      const curLen = acc.labels.length;
-      if (Array.isArray(m.rows)) {
-        for (const r of m.rows) {
-          if (r?.op && !acc.opSet.has(r.op)) {
-            acc.opSet.add(r.op);
-            acc.opOrder.push(r.op);
-            acc.rateActual.set(r.op, new Array<number | null>(curLen).fill(null));
-            acc.rateTarget.set(r.op, new Array<number | null>(curLen).fill(null));
-            acc.pctVal.set(r.op, new Array<number | null>(curLen).fill(null));
-            acc.pctSla.set(r.op, new Array<number | null>(curLen).fill(null));
-            acc.iterVal.set(r.op, new Array<number | null>(curLen).fill(null));
-            acc.errVal.set(r.op, new Array<number | null>(curLen).fill(null));
-            acc.errMax.set(r.op, new Array<number | null>(curLen).fill(null));
-            acc.dropRate.set(r.op, new Array<number | null>(curLen).fill(null));
-          }
-        }
-      }
-
-      if (m.phase === 'init') {
-        const ptMs = Number(m.ts) || 0;
-        if (ptMs > 0) {
-          if (acc.firstDataMs === 0) acc.firstDataMs = ptMs;
-          acc.lastDataMs = ptMs;
-        }
-        acc.labels.push(stampMs(m.ts));
-        acc.phases.push('init');
-        acc.pointTimesMs.push(ptMs);
-        acc.vusActual.push(null);
-        acc.vusMax.push(null);
-        for (const op of acc.opOrder) {
-          acc.rateActual.get(op)!.push(null);
-          acc.rateTarget.get(op)!.push(null);
-          acc.pctVal.get(op)!.push(null);
-          acc.pctSla.get(op)!.push(null);
-          acc.iterVal.get(op)!.push(null);
-          acc.errVal.get(op)!.push(null);
-          acc.errMax.get(op)!.push(null);
-          acc.dropRate.get(op)!.push(null);
-        }
-        continue;
-      }
-
-      acc.hasData = true;
-      const ptMs = Number(m.dataTs || m.ts) || 0;
-      if (ptMs > 0) {
-        if (acc.firstDataMs === 0) acc.firstDataMs = ptMs;
-        acc.lastDataMs = ptMs;
-      }
-      acc.labels.push(stampMs(m.dataTs || m.ts));
-      acc.phases.push(m.phase === 'warmup' ? 'warmup' : '');
-      acc.pointTimesMs.push(ptMs);
-      acc.vusActual.push(m.vus ?? null);
-      acc.vusMax.push(m.vusMax ?? null);
-
-      const byOp = new Map<string, any>();
-      if (Array.isArray(m.rows)) {
-        for (const r of m.rows) {
-          if (r?.op) {
-            byOp.set(r.op, r);
-            if (r.pctN) acc.pctNByOp.set(r.op, r.pctN);
-          }
-        }
-      }
-
-      for (const op of acc.opOrder) {
-        const r = byOp.get(op);
-        acc.rateActual.get(op)!.push(r?.actual ?? null);
-        acc.rateTarget.get(op)!.push(r?.target ?? null);
-        acc.pctVal.get(op)!.push(r?.pct ?? null);
-        acc.pctSla.get(op)!.push(r?.sla ?? null);
-        acc.iterVal.get(op)!.push(r?.iterPct ?? null);
-        acc.errVal.get(op)!.push(r?.err ?? null);
-        acc.errMax.get(op)!.push(r?.maxErr ?? null);
-        acc.dropRate
-          .get(op)!
-          .push(
-            r?.droppedPerSec != null
-              ? r.droppedPerSec
-              : r?.dropped != null
-                ? r.dropped / Math.max(1, m.windowSec || 1)
-                : null
-          );
-      }
-    }
-    acc.processedCount = metricsPoints.length;
-
-    const rateSeries: GrafanaChartSeries[] = [];
-    const pctSeries: GrafanaChartSeries[] = [];
-    const iterSeries: GrafanaChartSeries[] = [];
-    const errSeries: GrafanaChartSeries[] = [];
-    const dropSeries: GrafanaChartSeries[] = [];
-
-    acc.opOrder.forEach((op, i) => {
-      const col = PALETTE[i % PALETTE.length];
-      const pN = acc.pctNByOp.get(op) || 95;
-      rateSeries.push({ group: op, label: `${op} факт`, color: col, data: acc.rateActual.get(op)! });
-      rateSeries.push({ group: op, label: `${op} план`, color: col, dashed: true, data: acc.rateTarget.get(op)! });
-
-      pctSeries.push({ group: op, label: `${op} p${pN}`, color: col, data: acc.pctVal.get(op)! });
-      pctSeries.push({ group: op, label: `${op} SLA`, color: col, dashed: true, data: acc.pctSla.get(op)! });
-
-      iterSeries.push({ group: op, label: `${op} p${pN}`, color: col, data: acc.iterVal.get(op)! });
-
-      errSeries.push({ group: op, label: op, color: col, data: acc.errVal.get(op)! });
-      errSeries.push({ group: op, label: `${op} порог`, color: col, dashed: true, data: acc.errMax.get(op)! });
-
-      dropSeries.push({ group: op, label: op, color: col, data: acc.dropRate.get(op)! });
-    });
-
-    const vusSeries: GrafanaChartSeries[] = [
-      { group: 'Задействовано', label: 'Задействовано', color: '#6366f1', inLegend: true, data: acc.vusActual },
-      { group: 'Максимум', label: 'Максимум', color: '#10b981', dashed: true, inLegend: true, data: acc.vusMax },
-    ];
-
-    return {
-      hasData: acc.hasData,
-      lastPoint: acc.lastPoint,
-      firstDataMs: acc.firstDataMs,
-      lastDataMs: acc.lastDataMs,
-      labels: acc.labels,
-      pointTimesMs: acc.pointTimesMs,
-      phases: acc.phases,
-      pointCount: acc.pointTimesMs.length,
-      rateSeries,
-      pctSeries,
-      iterSeries,
-      errSeries,
-      vusSeries,
-      dropSeries,
-    };
   }, [metricsPoints, id]);
 
   // Пересчёт только stepSpans при обновлении detail?.steps (без повторного разбора всех точек метрик)
@@ -4457,6 +4627,14 @@ export function RunDetailPage() {
                             {repEndOffsetSec !== 0 ? `конец ${fmtSignedOffset(repEndOffsetSec)}` : ''})
                           </span>
                         </span>
+                        {!resData.terminal && repEndOffsetSec < 0 && (
+                          <Badge
+                            variant="warning"
+                            title="На выполняющемся тесте сдвиг конца отсчитывается от текущего момента и не сохраняется в постоянные настройки отчёта до завершения прогона"
+                          >
+                            временный live-предпросмотр
+                          </Badge>
+                        )}
                       </div>
                       <div className="flex items-center gap-1.5">
                         <Button variant="outline" size="xs" onClick={() => setReportWindowOpen(true)}>
@@ -4502,6 +4680,16 @@ export function RunDetailPage() {
                           </Button>
                         </div>
                       </div>
+
+                      {!resData.terminal && (
+                        <div className="rounded-lg border border-amber-200 dark:border-amber-500/40 bg-amber-50/80 dark:bg-amber-950/30 px-3 py-2 text-[11px] text-amber-900 dark:text-amber-200 flex items-center gap-2">
+                          <AlertTriangle className="h-3.5 w-3.5 text-amber-600 dark:text-amber-400 shrink-0" />
+                          <span>
+                            Пока тест выполняется, окно с отрицательным сдвигом конца (или пресет ступени) действует как{' '}
+                            <strong>временный предпросмотр</strong> и не сохраняется в постоянный конфиг отчёта до завершения прогона.
+                          </span>
+                        </div>
+                      )}
 
                       {/* Визуальная шкала прогона с двумя независимыми ползунками */}
                       <div className="px-2 pt-2 pb-1">
@@ -5828,11 +6016,13 @@ export function RunDetailPage() {
               className="h-7 w-44 text-xs"
             >
               <option value="">все генераторы</option>
-              {generators.map((g: any) => (
-                <option key={g.id} value={g.generatorId || ''}>
-                  {g.generatorName}
-                </option>
-              ))}
+              {generators
+                .filter((g: any) => g.generatorId != null)
+                .map((g: any) => (
+                  <option key={g.id ?? g.generatorId} value={String(g.generatorId)}>
+                    {g.generatorName}
+                  </option>
+                ))}
             </Select>
 
             <Input
@@ -6207,6 +6397,12 @@ export function RunDetailPage() {
             <Button
               size="sm"
               loading={saveConclusionMut.isPending}
+              disabled={!resData?.terminal && repEndOffsetSec < 0}
+              title={
+                !resData?.terminal && repEndOffsetSec < 0
+                  ? 'Временное окно предпросмотра с отрицательным сдвигом конца нельзя сохранить до завершения теста'
+                  : undefined
+              }
               onClick={async () => {
                 await saveConclusionMut.mutateAsync(false);
                 setReportSettingsOpen(false);
@@ -6413,4 +6609,9 @@ export function RunDetailPage() {
       )}
     </div>
   );
+}
+
+export function RunDetailPage() {
+  const { id } = useParams<{ id: string }>();
+  return <RunDetailPageInner key={id} />;
 }

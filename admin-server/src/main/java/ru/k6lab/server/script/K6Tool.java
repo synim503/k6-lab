@@ -48,15 +48,25 @@ public class K6Tool {
     private final StorageService storage;
     private volatile Path cached;
     private volatile long cachedAt;
+    private volatile boolean negativeCached;
+    private volatile long negativeCachedAt;
     private volatile String cachedVersion;
     private volatile Path cachedVersionPath;
+    private static final long POSITIVE_CACHE_TTL_MS = 60_000L;
+    private static final long NEGATIVE_CACHE_TTL_MS = 30_000L;
     private static final int MAX_OUTPUT_BYTES = 4 * 1024 * 1024;
     private static final java.util.concurrent.Semaphore INSPECT_SEMAPHORE = new java.util.concurrent.Semaphore(4);
-    private final java.util.concurrent.ExecutorService streamReader = java.util.concurrent.Executors.newCachedThreadPool(r -> {
-        Thread t = new Thread(r, "k6tool-io");
-        t.setDaemon(true);
-        return t;
-    });
+    private final java.util.concurrent.atomic.AtomicInteger readerThreadSeq = new java.util.concurrent.atomic.AtomicInteger(1);
+    private final java.util.concurrent.ExecutorService streamReader = new java.util.concurrent.ThreadPoolExecutor(
+            2, 16, 60L, TimeUnit.SECONDS,
+            new java.util.concurrent.LinkedBlockingQueue<>(128),
+            r -> {
+                Thread t = new Thread(r, "k6tool-io-" + readerThreadSeq.getAndIncrement());
+                t.setDaemon(true);
+                return t;
+            },
+            new java.util.concurrent.ThreadPoolExecutor.CallerRunsPolicy()
+    );
 
     @jakarta.annotation.PreDestroy
     void shutdown() {
@@ -69,32 +79,63 @@ public class K6Tool {
         this.storage = storage;
     }
 
-    public synchronized Optional<Path> locate() {
-        if (cached != null && System.currentTimeMillis() - cachedAt < 60_000
-                && (Files.isExecutable(cached) || "k6".equals(cached.toString()))) {
-            return Optional.of(cached);
-        }
+    public void invalidateCache() {
         cached = null;
-        if (props.getK6Path() != null && !props.getK6Path().isBlank()) {
-            Path p = Path.of(props.getK6Path());
-            if (Files.isExecutable(p)) {
-                return remember(p);
+        cachedAt = 0L;
+        negativeCached = false;
+        negativeCachedAt = 0L;
+        cachedVersion = null;
+        cachedVersionPath = null;
+    }
+
+    public Optional<Path> locate() {
+        long now = System.currentTimeMillis();
+        Path cur = cached;
+        if (cur != null && now - cachedAt < POSITIVE_CACHE_TTL_MS
+                && (Files.isExecutable(cur) || "k6".equals(cur.toString()))) {
+            return Optional.of(cur);
+        }
+        if (negativeCached && now - negativeCachedAt < NEGATIVE_CACHE_TTL_MS) {
+            return Optional.empty();
+        }
+        synchronized (this) {
+            now = System.currentTimeMillis();
+            cur = cached;
+            if (cur != null && now - cachedAt < POSITIVE_CACHE_TTL_MS
+                    && (Files.isExecutable(cur) || "k6".equals(cur.toString()))) {
+                return Optional.of(cur);
             }
+            if (negativeCached && now - negativeCachedAt < NEGATIVE_CACHE_TTL_MS) {
+                return Optional.empty();
+            }
+            cached = null;
+            if (props.getK6Path() != null && !props.getK6Path().isBlank()) {
+                Path p = Path.of(props.getK6Path());
+                if (Files.isExecutable(p)) {
+                    return remember(p);
+                }
+            }
+            Optional<Path> fromArtifact = fromArtifact();
+            if (fromArtifact.isPresent()) {
+                return remember(fromArtifact.get());
+            }
+            Optional<Path> fromDist = fromDistDir();
+            if (fromDist.isPresent()) {
+                return remember(fromDist.get());
+            }
+            Optional<Path> fromPath = fromPath();
+            if (fromPath.isPresent()) {
+                return remember(fromPath.get());
+            }
+            negativeCached = true;
+            negativeCachedAt = System.currentTimeMillis();
+            return Optional.empty();
         }
-        Optional<Path> fromArtifact = fromArtifact();
-        if (fromArtifact.isPresent()) {
-            return remember(fromArtifact.get());
-        }
-        Optional<Path> fromDist = fromDistDir();
-        if (fromDist.isPresent()) {
-            return remember(fromDist.get());
-        }
-        Optional<Path> fromPath = fromPath();
-        fromPath.ifPresent(this::remember);
-        return fromPath;
     }
 
     private Optional<Path> remember(Path p) {
+        negativeCached = false;
+        negativeCachedAt = 0L;
         cached = p;
         cachedAt = System.currentTimeMillis();
         return Optional.of(p);
@@ -338,11 +379,31 @@ public class K6Tool {
         if (p == null) {
             return;
         }
+        ProcessHandle handle = null;
         try {
-            p.toHandle().descendants().forEach(ProcessHandle::destroyForcibly);
+            handle = p.toHandle();
         } catch (Exception ignored) {
         }
         p.destroyForcibly();
+        if (handle != null) {
+            try {
+                handle.descendants().forEach(ProcessHandle::destroyForcibly);
+            } catch (Exception ignored) {
+            }
+        }
+        closeQuietly(p.getOutputStream());
+        closeQuietly(p.getInputStream());
+        closeQuietly(p.getErrorStream());
+    }
+
+    private static void closeQuietly(java.io.Closeable c) {
+        if (c == null) {
+            return;
+        }
+        try {
+            c.close();
+        } catch (IOException ignored) {
+        }
     }
 
     private static String read(InputStream in) {

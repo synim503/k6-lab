@@ -18,6 +18,7 @@ import java.io.IOException;
 import java.util.ArrayList;
 import java.util.Comparator;
 import java.util.List;
+import java.util.Map;
 
 /** Запуск и остановка скрипта: число генераторов задаётся числом, конкретные хосты выбираются по желанию. */
 @Controller
@@ -58,11 +59,12 @@ public class RunStartController {
         List<Generator> all = generators.findAll().stream().sorted(Comparator.comparing(Generator::getName)).toList();
         var script = scripts.get(id);
         RunPlan plan = planner.plan(id, script.getGeneratorCount());
+        Map<Long, Integer> usedSlots = runs.activeAndQueuedSlotsByGenerator();
         model.addAttribute("script", script);
         model.addAttribute("defaultCount", script.getGeneratorCount());
         model.addAttribute("k6Flags", java.util.Arrays.stream(K6Flag.values()).filter(f -> !f.isHttpDebug()).toList());
         model.addAttribute("generators", all);
-        model.addAttribute("freeCount", all.stream().filter(Generator::isAvailableForRuns).count());
+        model.addAttribute("freeCount", all.stream().filter(g -> runs.isGeneratorFreeNow(g, usedSlots)).count());
         model.addAttribute("ops", plan.operations());
         model.addAttribute("durationSec", totalDurationSec(plan));
         model.addAttribute("warnings", plan.warnings());
@@ -178,14 +180,16 @@ public class RunStartController {
             }
             List<K6Flag> flags = K6Flag.parse(ids);
             List<Long> chosen;
-            if (generatorIds != null && !generatorIds.isEmpty()) {
+            boolean poolMode = generatorIds == null || generatorIds.isEmpty();
+            if (!poolMode) {
                 chosen = generatorIds.stream().sorted().toList();
             } else {
                 int n = count == null ? scripts.get(id).getGeneratorCount() : count;
                 if (n < 1) {
                     throw new IllegalArgumentException("Число генераторов должно быть не меньше 1");
                 }
-                List<Long> free = generators.findAll().stream().filter(Generator::isAvailableForRuns)
+                java.util.Map<Long, Integer> usedSlots = runs.activeAndQueuedSlotsByGenerator();
+                List<Long> free = generators.findAll().stream().filter(g -> runs.isGeneratorFreeNow(g, usedSlots))
                         .sorted(Comparator.comparing(Generator::getName)).map(Generator::getId).toList();
                 if (free.size() < n) {
                     throw new IllegalArgumentException("Свободных генераторов: " + free.size() + ", а нужно " + n);
@@ -204,7 +208,7 @@ public class RunStartController {
             }
             Run run;
             try {
-                run = runs.create(new RunService.CreateRequest(id, sel, Run.FailurePolicy.CONTINUE, 120, flags, ov));
+                run = runs.create(new RunService.CreateRequest(id, sel, Run.FailurePolicy.CONTINUE, 120, flags, ov, null, poolMode));
             } catch (IOException e) {
                 throw new IllegalStateException(e.getMessage(), e);
             }
@@ -221,11 +225,11 @@ public class RunStartController {
         }
     }
 
-    /** Останавливает все запущенные прогоны скрипта. */
+    /** Останавливает все запущенные и ожидающие в очереди прогоны скрипта. */
     @PostMapping("/stop")
     public String stop(@PathVariable Long id, RedirectAttributes ra) {
         int stopped = 0;
-        for (Run r : runs.activeRuns()) {
+        for (Run r : runs.activeAndQueuedRuns()) {
             if (id.equals(r.getScriptId())) {
                 try {
                     orchestrator.stop(r.getId(), "остановлено пользователем");

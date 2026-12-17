@@ -204,4 +204,11 @@ class AnalysisTest {
         assertThat(RunStatus.RUNNING.isActive()).isTrue();
         assertThat(RunStatus.QUEUED.isActive()).isFalse();
     }
+
+    @Test
+    void customCheckFormatsSmallThresholdsWithSignificantDigits() {
+        var check = new StepAnalysis.CustomCheck("GC pause", "gc_pause_sec", "LTE", 0.05, "s", true, true);
+        assertThat(check.formatThreshold()).isEqualTo("≤ 0.05 s");
+        assertThat(check.formatViolation(0.084, "jvm-1")).isEqualTo("GC pause (jvm-1): 0.084 s > 0.05 s");
+    }
 }

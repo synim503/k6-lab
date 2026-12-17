@@ -164,7 +164,7 @@ public class ScheduleGuardService {
                 Map.of("name", g.name(), "by", String.valueOf(user)));
     }
 
-    private ScheduleGuardStore.GuardInput validate(ScheduleGuardStore.GuardInput in) {
+    public ScheduleGuardStore.GuardInput validate(ScheduleGuardStore.GuardInput in) {
         String name = in.name() == null ? "" : in.name().strip();
         if (name.isEmpty() || name.length() > 120) {
             throw new IllegalArgumentException("Название автопроверки: от 1 до 120 символов");

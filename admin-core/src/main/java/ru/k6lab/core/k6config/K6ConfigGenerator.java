@@ -83,6 +83,12 @@ public final class K6ConfigGenerator {
     }
 
     private static void validate(List<OperationSpec> ops, ConfigInput in) {
+        if (!Double.isFinite(in.preAllocFactor()) || in.preAllocFactor() <= 0) {
+            throw new IllegalArgumentException("Коэффициент preAllocatedVUs должен быть конечным положительным числом");
+        }
+        if (!Double.isFinite(in.maxVusFactor()) || in.maxVusFactor() <= 0) {
+            throw new IllegalArgumentException("Коэффициент maxVUs должен быть конечным положительным числом");
+        }
         java.util.Set<String> seen = new java.util.HashSet<>();
         for (OperationSpec op : ops) {
             if (!SAFE_NAME.matcher(op.name()).matches()) {
@@ -105,14 +111,26 @@ public final class K6ConfigGenerator {
                     throw new IllegalArgumentException("Операция «" + op.name() + "»: для закрытой модели нужен pacing > 0");
                 }
             }
-            if (op.ratePerSec() < 0) {
+            if (!Double.isFinite(op.ratePerSec()) || op.ratePerSec() < 0) {
                 throw new IllegalArgumentException("Операция «" + op.name() + "»: интенсивность не может быть отрицательной");
+            }
+            if (!Double.isFinite(op.expectedDurationSec()) || op.expectedDurationSec() < 0) {
+                throw new IllegalArgumentException("Операция «" + op.name() + "»: некорректная ожидаемая длительность");
             }
             if (op.profileDriven() && op.mode() == Mode.OPEN && op.expectedDurationSec() <= 0) {
                 throw new IllegalArgumentException("Операция «" + op.name() + "»: укажите ожидаемую длительность (нужна для расчёта VU)");
             }
             if (op.slaPercentile() != 90 && op.slaPercentile() != 95 && op.slaPercentile() != 99) {
                 throw new IllegalArgumentException("Операция «" + op.name() + "»: перцентиль SLA - 90, 95 или 99");
+            }
+            if (!Double.isFinite(op.slaThresholdMs()) || op.slaThresholdMs() <= 0) {
+                throw new IllegalArgumentException("Операция «" + op.name() + "»: порог SLA должен быть конечным числом больше 0");
+            }
+            if (!Double.isFinite(op.maxErrorPct()) || op.maxErrorPct() < 0 || op.maxErrorPct() > 100) {
+                throw new IllegalArgumentException("Операция «" + op.name() + "»: допустимая доля ошибок должна быть от 0 до 100%");
+            }
+            if (op.fixedLevelPct() != null && (!Double.isFinite(op.fixedLevelPct()) || op.fixedLevelPct() < 0)) {
+                throw new IllegalArgumentException("Операция «" + op.name() + "»: фиксированный уровень нагрузки должен быть конечным неотрицательным числом");
             }
         }
     }
@@ -225,6 +243,10 @@ public final class K6ConfigGenerator {
     /** Допустимые поля сценария для исполнителя (общие + свои). */
     public static java.util.Set<String> scenarioKeys(String executor) {
         java.util.Set<String> keys = new java.util.TreeSet<>(COMMON_KEYS);
+        if ("externally-controlled".equals(executor)) {
+            // k6 отвергает поле gracefulStop у externally-controlled фатальной ошибкой парсинга конфига
+            keys.remove("gracefulStop");
+        }
         keys.addAll(EXECUTOR_KEYS.getOrDefault(executor, java.util.Set.of()));
         return keys;
     }
@@ -235,6 +257,7 @@ public final class K6ConfigGenerator {
             throw new IllegalArgumentException("Операция «" + op.name() + "»: неизвестный исполнитель «" + op.executor()
                     + "». Допустимые: " + String.join(", ", executors()));
         }
+        validateFiniteScenarioNumbers(op.name(), op.scenario());
         if (op.profileDriven()) {
             // у сценария по профилю поверх расчёта можно менять только время старта/завершения, VU, env и теги
             java.util.Set<String> allowed = java.util.Set.of("startTime", "gracefulStop", "preAllocatedVUs", "maxVUs", "env", "tags");
@@ -256,6 +279,27 @@ public final class K6ConfigGenerator {
         }
         if (op.scenario().containsKey("warmup")) {
             validateWarmup(op);
+        }
+    }
+
+    private static void validateFiniteScenarioNumbers(String opName, Map<String, Object> map) {
+        if (map == null) {
+            return;
+        }
+        for (Map.Entry<String, Object> e : map.entrySet()) {
+            checkFiniteValue(opName, e.getKey(), e.getValue());
+        }
+    }
+
+    private static void checkFiniteValue(String opName, String field, Object val) {
+        if (val instanceof Number n && !Double.isFinite(n.doubleValue())) {
+            throw new IllegalArgumentException("Операция «" + opName + "»: некорректное числовое значение поля «" + field + "»");
+        } else if (val instanceof Map<?, ?> m) {
+            m.forEach((k, v) -> checkFiniteValue(opName, field + "." + k, v));
+        } else if (val instanceof List<?> list) {
+            for (int i = 0; i < list.size(); i++) {
+                checkFiniteValue(opName, field + "[" + i + "]", list.get(i));
+            }
         }
     }
 
@@ -290,7 +334,7 @@ public final class K6ConfigGenerator {
             return;
         }
         double sec = warmupDurationSec(m.get("duration"));
-        if (sec < WARMUP_MIN_SEC || sec > WARMUP_MAX_SEC) {
+        if (!Double.isFinite(sec) || sec < WARMUP_MIN_SEC || sec > WARMUP_MAX_SEC) {
             throw new IllegalArgumentException("Операция «" + op.name() + "»: длительность прогрева от 5 секунд до 1 часа, например 2m или 90s");
         }
         Object t = m.get("target");
@@ -298,9 +342,29 @@ public final class K6ConfigGenerator {
             throw new IllegalArgumentException("Операция «" + op.name() + "»: интенсивность прогрева задаётся только у ramping-* "
                     + "(у " + op.executor() + " прогрев - первые " + String.valueOf(m.get("duration")) + " сценария на заданной нагрузке)");
         }
-        if (t != null && (!(t instanceof Number n) || n.doubleValue() <= 0)) {
+        if (t != null && (!(t instanceof Number n) || !Double.isFinite(n.doubleValue()) || n.doubleValue() <= 0)) {
             throw new IllegalArgumentException("Операция «" + op.name() + "»: интенсивность прогрева должна быть больше 0 ("
                     + (op.executor().contains("arrival") ? "итераций за интервал" : "VU") + ")");
+        }
+        // У сценариев с фиксированной длительностью (constant-*) или ramping-* без собственного warmup.target прогрев не добавляет
+        // стадий, а отрезается от начала самого сценария: если прогрев >= длительности сценария, на основную фазу не останется времени
+        if (!ramping(op.executor()) && op.scenario().get("duration") != null) {
+            double durSec = ConfigDuration.seconds(op.scenario().get("duration"), 0);
+            if (durSec > 0 && sec >= durSec) {
+                throw new IllegalArgumentException("Операция «" + op.name() + "»: длительность прогрева (" + Math.round(sec)
+                        + " с) должна быть меньше длительности сценария (" + Math.round(durSec) + " с)");
+            }
+        } else if (ramping(op.executor()) && t == null && op.scenario().get("stages") instanceof List<?> stList && !stList.isEmpty()) {
+            double stagesDur = 0;
+            for (Object st : stList) {
+                if (st instanceof Map<?, ?> sm) {
+                    stagesDur += Math.max(0, ConfigDuration.seconds(sm.get("duration"), 0));
+                }
+            }
+            if (stagesDur > 0 && sec >= stagesDur) {
+                throw new IllegalArgumentException("Операция «" + op.name() + "»: длительность прогрева (" + Math.round(sec)
+                        + " с) должна быть меньше суммарной длительности стадий сценария (" + Math.round(stagesDur) + " с)");
+            }
         }
     }
 
@@ -382,6 +446,9 @@ public final class K6ConfigGenerator {
         ObjectNode sc = scenarios.putObject(op.name());
         sc.put("executor", op.executor());
         Map<String, Object> params = new LinkedHashMap<>(op.scenario());
+        if ("externally-controlled".equals(op.executor())) {
+            params.remove("gracefulStop");
+        }
         Object env = params.remove("env");
         Object tags = params.remove("tags");
         Map<?, ?> warm = warmOf(op);
@@ -405,11 +472,61 @@ public final class K6ConfigGenerator {
                 sc.put(k, total);
             }
         }
-        if (gens > 1) {
+        if ("shared-iterations".equals(op.executor())) {
+            long iterations = params.get("iterations") instanceof Number itN ? Math.max(1L, itN.longValue()) : 1L;
+            if (gens > 1) {
+                long curVus = params.get("vus") instanceof Number n ? Math.max(1L, n.longValue()) : 1L;
+                if (curVus < gens) {
+                    long raised = Math.min(iterations, (long) gens);
+                    if (raised > curVus) {
+                        params.put("vus", raised);
+                        sc.put("vus", raised);
+                    }
+                }
+                if (iterations < gens) {
+                    warnings.add(new Warning("LOW_ITERATIONS_PER_GENERATOR", op.name(),
+                            "У shared-iterations число итераций (" + iterations + ") меньше числа генераторов (" + gens
+                                    + "): часть генераторов не получит итераций"));
+                }
+            }
+            if (params.get("vus") instanceof Number n && n.longValue() > iterations) {
+                params.put("vus", iterations);
+                sc.put("vus", iterations);
+            }
+        } else if (gens > 1) {
             // vus - сама нагрузка (общая): меньше одного VU на генератор не делится, часть генераторов осталась бы без дела
             if (params.get("vus") instanceof Number n && n.longValue() < gens) {
                 params.put("vus", (long) gens);
                 sc.put("vus", (long) gens);
+            }
+        }
+        if (gens > 1 && "ramping-vus".equals(op.executor())) {
+            long origPeakVu = sc.path("startVUs").asLong(0);
+            boolean hasSubGenStage = origPeakVu > 0 && origPeakVu < gens;
+            for (var st : sc.path("stages")) {
+                long t = st.path("target").asLong(0);
+                origPeakVu = Math.max(origPeakVu, t);
+                if (t > 0 && t < gens) {
+                    hasSubGenStage = true;
+                }
+            }
+            if (origPeakVu > 0 && origPeakVu < gens) {
+                if (sc.path("startVUs").asLong(0) > 0 && sc.path("startVUs").asLong(0) < gens) {
+                    sc.put("startVUs", (long) gens);
+                }
+                if (sc.path("stages") instanceof ArrayNode stArr) {
+                    for (var st : stArr) {
+                        if (st instanceof ObjectNode stObj && stObj.path("target").asLong(0) > 0 && stObj.path("target").asLong(0) < gens) {
+                            stObj.put("target", (long) gens);
+                        }
+                    }
+                }
+                warnings.add(new Warning("LOW_VUS_PER_GENERATOR", op.name(),
+                        "Пиковое число VU сценария (" + origPeakVu + ") меньше числа генераторов (" + gens
+                                + ") - поднято до " + gens + " (по 1 VU на генератор)"));
+            } else if (hasSubGenStage) {
+                warnings.add(new Warning("LOW_VUS_PER_GENERATOR", op.name(),
+                        "На части стадий число VU меньше числа генераторов (" + gens + "): часть генераторов на этих стадиях будет простаивать"));
             }
         }
         if (params.get("maxVUs") instanceof Number mx && params.get("preAllocatedVUs") instanceof Number pr && mx.longValue() < pr.longValue()) {

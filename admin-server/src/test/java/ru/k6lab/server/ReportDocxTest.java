@@ -74,9 +74,9 @@ class ReportDocxTest {
                 .containsExactly("RPS", "CPU", "CPU (2)");
         var rps = res.panels().get(0);
         org.assertj.core.api.Assertions.assertThat(rps.unit()).isEqualTo("оп/с");
-        // переменные остаются в запросе как $имя, а их значения возвращаются отдельно; интервалы заменены на {range}
+        // переменные остаются в запросе как $имя, а их значения возвращаются отдельно; $__rate_interval заменён на {rate_range}, $__interval — на {range}
         org.assertj.core.api.Assertions.assertThat(rps.queries().get(0).promql())
-                .isEqualTo("sum(rate(k6_http_reqs_total{testid=\"$testid\"}[{range}]))");
+                .isEqualTo("sum(rate(k6_http_reqs_total{testid=\"$testid\"}[{rate_range}]))");
         org.assertj.core.api.Assertions.assertThat(res.variables()).containsEntry("testid", "{run_id}").containsEntry("inst", ".*")
                 .containsEntry("job", "app").hasSize(3);
         var cpu = res.panels().get(1);
@@ -101,7 +101,7 @@ class ReportDocxTest {
         String q = "rate(x{testid=\"$testid\",i=~\"${inst}\",j=\"$job\",k=\"$unknown\"}[$__rate_interval]) + y{a=\"[[job]]\"} and z{r=\"foo$\"}";
         String out = (String) m.invoke(null, q, 42L, 45L, Map.of("testid", "{run_id}", "inst", "a|b", "job", "app"));
         org.assertj.core.api.Assertions.assertThat(out).isEqualTo(
-                "rate(x{testid=\"42\",i=~\"a|b\",j=\"app\",k=\"$unknown\"}[45s]) + y{a=\"app\"} and z{r=\"foo$\"}");
+                "rate(x{testid=\"42\",i=~\"a|b\",j=\"app\",k=\"$unknown\"}[60s]) + y{a=\"app\"} and z{r=\"foo$\"}");
         org.assertj.core.api.Assertions.assertThat((String) m.invoke(null, "up{id=\"{run_id}\"}[{range}]", 7L, 30L, Map.of())).isEqualTo("up{id=\"7\"}[30s]");
     }
 

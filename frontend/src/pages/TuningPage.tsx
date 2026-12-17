@@ -153,7 +153,7 @@ export function TuningPage() {
   const [hostSearch, setHostSearch] = useState('');
   const [seconds, setSeconds] = useState('30');
   const [refHostId, setRefHostId] = useState('');
-  const [inspectRow, setInspectRow] = useState<TuningRow | null>(null);
+  const [inspectRowId, setInspectRowId] = useState<number | null>(null);
 
   // Unified Create / Edit Optimization Profile modal
   const [optEditorOpen, setOptEditorOpen] = useState(false);
@@ -183,6 +183,10 @@ export function TuningPage() {
   });
 
   const rows = data?.rows || [];
+  const inspectRow = useMemo(
+    () => (inspectRowId != null ? rows.find((r) => r.id === inspectRowId) ?? null : null),
+    [rows, inspectRowId]
+  );
   const allKeys = data?.allKeys || [];
   const keyDesc = data?.keyDescriptions || {};
 
@@ -676,7 +680,7 @@ export function TuningPage() {
                       </td>
                       <td className="px-4 py-3 text-right">
                         {(r.profile || r.tuning) && (
-                          <Button variant="outline" size="xs" onClick={() => setInspectRow(r)}>
+                          <Button variant="outline" size="xs" onClick={() => setInspectRowId(r.id)}>
                             <Eye className="h-3.5 w-3.5" />
                             Метрики и sysctl
                           </Button>
@@ -734,7 +738,7 @@ export function TuningPage() {
                         <Button
                           variant="secondary"
                           size="xs"
-                          loading={applyOptMut.isPending}
+                          loading={applyOptMut.isPending && applyOptMut.variables?.id === op.id}
                           onClick={async () => {
                             const targetLabel =
                               selectedIds.length > 0
@@ -762,6 +766,7 @@ export function TuningPage() {
                         <Button
                           variant="ghost"
                           size="xs"
+                          loading={deleteOptMut.isPending && deleteOptMut.variables === op.id}
                           onClick={async () => {
                             const ok = await confirm({
                               title: 'Удалить профиль оптимизации',
@@ -849,7 +854,7 @@ export function TuningPage() {
       {/* Полный отчёт профилирования хоста (метрики ОС + находки + sysctl) */}
       <Modal
         open={!!inspectRow}
-        onClose={() => setInspectRow(null)}
+        onClose={() => setInspectRowId(null)}
         title={`Профиль ОС генератора — ${inspectRow?.name || ''} (${inspectRow?.host || ''})`}
         maxWidth="max-w-4xl"
       >

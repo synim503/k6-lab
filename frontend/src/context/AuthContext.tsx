@@ -108,24 +108,36 @@ export function AuthProvider({ children }: { children: React.ReactNode }) {
       const data = await apiFetch('/api/v1/auth/me', { skipAuthRedirect: true });
       applyMe(data);
     } catch (err: any) {
-      const isNetworkOrTlsFailure = !(err instanceof ApiError) || err.status === 0;
-      setState((prev) => ({
-        ...prev,
-        loading: false,
-        authenticated: false,
-        username: null,
-        role: null,
-        isAdmin: false,
-        connectionError: isNetworkOrTlsFailure
-          ? err?.message || 'Не удалось установить соединение с сервером k6-lab'
-          : null,
-      }));
+      const isNetworkTlsOrGatewayFailure =
+        !(err instanceof ApiError) ||
+        err.status === 0 ||
+        err.status === 502 ||
+        err.status === 503 ||
+        err.status === 504;
+      setState((prev) =>
+        isNetworkTlsOrGatewayFailure
+          ? {
+              ...prev,
+              loading: false,
+              connectionError: err?.message || 'Не удалось установить соединение с сервером k6-lab',
+            }
+          : {
+              ...prev,
+              loading: false,
+              authenticated: false,
+              username: null,
+              role: null,
+              isAdmin: false,
+              connectionError: null,
+            }
+      );
     }
   }, [applyMe]);
 
   useEffect(() => {
     refreshAuth();
     const onUnauth = () => {
+      setCsrf(null);
       queryClient.clear();
       setState((prev) => ({
         ...prev,
@@ -161,6 +173,7 @@ export function AuthProvider({ children }: { children: React.ReactNode }) {
       queryClient.clear();
       applyMe(data);
     } catch {
+      setCsrf(null);
       queryClient.clear();
       setState((prev) => ({
         ...prev,

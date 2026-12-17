@@ -41,6 +41,10 @@ export function ScriptVersionPage() {
     onSuccess: () => {
       setNewOp('');
       qc.invalidateQueries({ queryKey: ['script-version', id, vid] });
+      qc.invalidateQueries({ queryKey: ['script-load', id] });
+      qc.invalidateQueries({ queryKey: ['script', id] });
+      qc.invalidateQueries({ queryKey: ['scripts'] });
+      qc.invalidateQueries({ queryKey: ['script-run-init', id] });
       toast.success('Операция добавлена');
     },
     onError: (err: any) => toast.error(err.message),
@@ -51,6 +55,10 @@ export function ScriptVersionPage() {
       apiFetch(`/api/v1/scripts/${id}/versions/${vid}/operations/delete`, { method: 'POST', body: { name } }),
     onSuccess: () => {
       qc.invalidateQueries({ queryKey: ['script-version', id, vid] });
+      qc.invalidateQueries({ queryKey: ['script-load', id] });
+      qc.invalidateQueries({ queryKey: ['script', id] });
+      qc.invalidateQueries({ queryKey: ['scripts'] });
+      qc.invalidateQueries({ queryKey: ['script-run-init', id] });
       toast.success('Ручная операция удалена');
     },
     onError: (err: any) => toast.error(err.message),
@@ -60,6 +68,9 @@ export function ScriptVersionPage() {
     mutationFn: () => apiFetch(`/api/v1/scripts/${id}/versions/${vid}/rollback`, { method: 'POST' }),
     onSuccess: (res) => {
       qc.invalidateQueries({ queryKey: ['script', id] });
+      qc.invalidateQueries({ queryKey: ['scripts'] });
+      qc.invalidateQueries({ queryKey: ['script-load', id] });
+      qc.invalidateQueries({ queryKey: ['script-run-init', id] });
       toast.success(`Создана версия v${res.version.number} из содержимого v${data?.version?.number}`);
       navigate(`/scripts/${id}/versions/${res.version.id}`);
     },
@@ -291,8 +302,9 @@ export function ScriptVersionPage() {
                       {isManual && canEdit && (
                         <button
                           type="button"
+                          disabled={delOpMut.isPending && delOpMut.variables === op.name}
                           onClick={() => delOpMut.mutate(op.name)}
-                          className="text-slate-400 hover:text-rose-600 cursor-pointer"
+                          className="text-slate-400 hover:text-rose-600 disabled:opacity-40 cursor-pointer"
                           title="Удалить ручную операцию"
                         >
                           <X className="h-3.5 w-3.5" />

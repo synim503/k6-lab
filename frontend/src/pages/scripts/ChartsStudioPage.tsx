@@ -21,6 +21,7 @@ import { useAuth } from '@/context/AuthContext';
 import { confirmDiscardIfDirty, useUnsavedChangesGuard } from '@/hooks/useUnsavedChangesGuard';
 import { PromqlEditor } from '@/components/ui/PromqlEditor';
 import { normalizeSourceId } from '@/components/ui/PromSourceSelect';
+import { extractVarRefs, resolveVarsInText } from '@/lib/promVariables';
 import { ScriptHead } from './ScriptHead';
 import {
   AlertTriangle,
@@ -50,43 +51,6 @@ import {
 } from 'lucide-react';
 import { toast } from 'sonner';
 
-const BUILTIN_VARS = new Set([
-  '__interval',
-  '__rate_interval',
-  '__range',
-  '__range_s',
-  '__interval_ms',
-  '__range_ms',
-  '__all',
-]);
-
-const VAR_RE = /\$\{([A-Za-z_][A-Za-z0-9_]*)(?::[^}]*)?}|\$([A-Za-z_][A-Za-z0-9_]*)|\[\[([A-Za-z_][A-Za-z0-9_]*)(?::\w+)?]]/g;
-
-function extractVarRefs(texts: string[]): string[] {
-  const found = new Set<string>();
-  texts.forEach((txt) => {
-    if (!txt) return;
-    VAR_RE.lastIndex = 0;
-    let m: RegExpExecArray | null;
-    while ((m = VAR_RE.exec(txt)) !== null) {
-      const name = m[1] || m[2] || m[3];
-      if (name && !BUILTIN_VARS.has(name)) found.add(name);
-    }
-  });
-  return Array.from(found);
-}
-
-function resolveVarsInText(text: string, varsMap: Record<string, string>): string {
-  if (!text) return '';
-  return text.replace(VAR_RE, (full, g1, g2, g3) => {
-    const k = g1 || g2 || g3;
-    if (k && Object.prototype.hasOwnProperty.call(varsMap, k)) {
-      return varsMap[k];
-    }
-    return full;
-  });
-}
-
 interface QueryDiag {
   index: number;
   expandedPromql?: string;
@@ -112,7 +76,7 @@ function mkChartQuery(promql = '', legend = '', sourceId: number | null = null):
   };
 }
 
-export function ChartsStudioPage() {
+function ChartsStudioPageInner() {
   const { id } = useParams<{ id: string }>();
   const confirm = useConfirm();
   const { canEdit, isAdmin } = useAuth();
@@ -203,7 +167,7 @@ export function ChartsStudioPage() {
       skipWarmup: String(stSkipWarmup),
       seriesCount: '6',
     });
-    return `/settings/report-charts/preview.png?${sp.toString()}`;
+    return `/api/v1/settings/report-charts/preview.png?${sp.toString()}`;
   }, [
     stTheme,
     stWidth,
@@ -230,7 +194,28 @@ export function ChartsStudioPage() {
   const invalidateScriptChartCaches = useCallback(() => {
     qc.invalidateQueries({ queryKey: ['script-charts', id] });
     qc.invalidateQueries({ queryKey: ['script-load', id] });
+    qc.invalidateQueries({ queryKey: ['script', id] });
+    qc.invalidateQueries({ queryKey: ['scripts'] });
   }, [qc, id]);
+
+  useEffect(() => {
+    return () => {
+      previewAbortRef.current?.abort();
+    };
+  }, []);
+
+  const syncSelectedBaselineEnabled = useCallback((en: boolean) => {
+    setEnabled(en);
+    setBaselineJson((prev) => {
+      if (!prev) return prev;
+      try {
+        const parsed = JSON.parse(prev);
+        return JSON.stringify({ ...parsed, en });
+      } catch {
+        return prev;
+      }
+    });
+  }, []);
 
   const { data, isLoading } = useQuery({
     queryKey: ['script-charts', id],
@@ -788,7 +773,7 @@ export function ChartsStudioPage() {
                   skipWarmup: String(nextSkipWarmup),
                   seriesCount: '6',
                 });
-                setDebouncedStylePreviewUrl(`/settings/report-charts/preview.png?${sp.toString()}`);
+                setDebouncedStylePreviewUrl(`/api/v1/settings/report-charts/preview.png?${sp.toString()}`);
                 setStyleOpen(true);
               }}
               className="inline-flex items-center gap-1 rounded-lg border border-slate-200 bg-slate-50 px-2.5 py-1 text-slate-600 hover:bg-indigo-50 hover:border-indigo-200 hover:text-indigo-700 cursor-pointer transition-colors"
@@ -900,7 +885,7 @@ export function ChartsStudioPage() {
                             body: { ids: Array.from(checkedIds), enabled: true },
                           });
                           setTemplates(res.templates || []);
-                          if (selectedId && checkedIds.has(selectedId)) setEnabled(true);
+                          if (selectedId && checkedIds.has(selectedId)) syncSelectedBaselineEnabled(true);
                           invalidateScriptChartCaches();
                           toast.success(`Включено: ${res.count}`);
                         }}
@@ -916,7 +901,7 @@ export function ChartsStudioPage() {
                             body: { ids: Array.from(checkedIds), enabled: false },
                           });
                           setTemplates(res.templates || []);
-                          if (selectedId && checkedIds.has(selectedId)) setEnabled(false);
+                          if (selectedId && checkedIds.has(selectedId)) syncSelectedBaselineEnabled(false);
                           invalidateScriptChartCaches();
                           toast.success(`Выключено: ${res.count}`);
                         }}
@@ -1056,7 +1041,7 @@ export function ChartsStudioPage() {
                           setTemplates((prev) =>
                             prev.map((item) => (item.id === t.id ? { ...item, enabled: en } : item))
                           );
-                          if (selectedId === t.id) setEnabled(en);
+                          if (selectedId === t.id) syncSelectedBaselineEnabled(en);
                           invalidateScriptChartCaches();
                         }}
                       />
@@ -2086,4 +2071,9 @@ export function ChartsStudioPage() {
       </Modal>
     </div>
   );
+}
+
+export function ChartsStudioPage() {
+  const { id } = useParams<{ id: string }>();
+  return <ChartsStudioPageInner key={id} />;
 }

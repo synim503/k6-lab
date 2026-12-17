@@ -137,10 +137,27 @@ public class TlsCertificateService {
     private final AuditService audit;
     private final SecureRandom random = new SecureRandom();
 
+    private static final long SNAPSHOT_TTL_MS = 300_000L;
+
+    private record CachedTlsSnapshot(
+            TlsMaterial material,
+            String rootCaPem,
+            String serverChainPem,
+            List<String> certDns,
+            List<String> certIps,
+            List<String> savedExtra,
+            SanBundle autoSans,
+            String serverSha256Fp,
+            String caSha256Fp,
+            long loadedAtMs
+    ) {
+    }
+
     private volatile Connector httpsConnector;
     private volatile boolean connectorStarted;
     private volatile int listeningHttpsPort;
     private volatile String connectorError;
+    private volatile CachedTlsSnapshot cachedSnapshot;
 
     public TlsCertificateService(AppProperties props, AuditService audit) {
         this.props = props;
@@ -232,6 +249,7 @@ public class TlsCertificateService {
      */
     public synchronized TlsMaterial ensureMaterial() {
         try {
+            cachedSnapshot = null;
             Path dir = tlsDir();
             Files.createDirectories(dir);
 
@@ -384,6 +402,7 @@ public class TlsCertificateService {
                                                            String currentRequestHost,
                                                            String actor) {
         try {
+            cachedSnapshot = null;
             KeyAndChain parsed = extractKeyAndChain(caCertPem, caKeyPem, null, keyPassword, p12Base64, p12Password, true);
             X509Certificate signingCa = parsed.primaryCert();
             if (signingCa.getBasicConstraints() < 0) {
@@ -464,6 +483,7 @@ public class TlsCertificateService {
                                                                    String currentRequestHost,
                                                                    String actor) {
         try {
+            cachedSnapshot = null;
             KeyAndChain parsed = extractKeyAndChain(certPem, keyPem, caChainPem, keyPassword, p12Base64, p12Password, false);
             X509Certificate serverCert = parsed.primaryCert();
             checkNotExpired(serverCert, "Сертификат сервера");
@@ -516,6 +536,7 @@ public class TlsCertificateService {
      * Возвращает режим встроенного автогенерируемого локального Root CA k6-lab (AUTO_CA) с горячей перезагрузкой SSL.
      */
     public synchronized Map<String, Object> resetToAutoCa(String currentRequestHost, String actor) {
+        cachedSnapshot = null;
         Path dir = tlsDir();
         try {
             Files.createDirectories(dir);
@@ -535,6 +556,7 @@ public class TlsCertificateService {
                                                        String currentRequestHost,
                                                        String actor) {
         try {
+            cachedSnapshot = null;
             Path dir = tlsDir();
             Files.createDirectories(dir);
 
@@ -616,6 +638,7 @@ public class TlsCertificateService {
     }
 
     public boolean reloadTomcatSsl() {
+        cachedSnapshot = null;
         Connector c = this.httpsConnector;
         if (c == null || c.getState() != LifecycleState.STARTED) {
             return false;
@@ -629,34 +652,82 @@ public class TlsCertificateService {
         return false;
     }
 
-    public synchronized String rootCaPem() {
-        TlsMaterial m = ensureMaterial();
-        try {
-            return Files.readString(m.rootCaCertPath(), StandardCharsets.UTF_8);
-        } catch (IOException e) {
-            return toPemEncoded("CERTIFICATE", getEncodedSafe(m.rootCaCert()));
+    private CachedTlsSnapshot getOrLoadSnapshot() {
+        CachedTlsSnapshot snap = this.cachedSnapshot;
+        long nowMs = System.currentTimeMillis();
+        if (isSnapshotValid(snap, nowMs)) {
+            return snap;
+        }
+        synchronized (this) {
+            snap = this.cachedSnapshot;
+            nowMs = System.currentTimeMillis();
+            if (isSnapshotValid(snap, nowMs)) {
+                return snap;
+            }
+            TlsMaterial mat = ensureMaterial();
+            String caPem;
+            try {
+                caPem = Files.readString(mat.rootCaCertPath(), StandardCharsets.UTF_8);
+            } catch (IOException e) {
+                caPem = toPemEncoded("CERTIFICATE", getEncodedSafe(mat.rootCaCert()));
+            }
+            String srvPem;
+            try {
+                srvPem = Files.readString(mat.serverCertPath(), StandardCharsets.UTF_8);
+            } catch (IOException e) {
+                srvPem = toPemEncoded("CERTIFICATE", getEncodedSafe(mat.serverCert()))
+                        + toPemEncoded("CERTIFICATE", getEncodedSafe(mat.rootCaCert()));
+            }
+            Path dir = mat.tlsDir();
+            List<String> savedExtra = List.copyOf(readSavedExtraSans(dir));
+            SanBundle currentAuto = collectSans(savedExtra, null);
+            List<String> dns = new ArrayList<>();
+            List<String> ips = new ArrayList<>();
+            extractCertSans(mat.serverCert(), dns, ips);
+            CachedTlsSnapshot loaded = new CachedTlsSnapshot(
+                    mat,
+                    caPem,
+                    srvPem,
+                    List.copyOf(dns),
+                    List.copyOf(ips),
+                    savedExtra,
+                    currentAuto,
+                    sha256Fingerprint(mat.serverCert()),
+                    sha256Fingerprint(mat.rootCaCert()),
+                    System.currentTimeMillis()
+            );
+            this.cachedSnapshot = loaded;
+            return loaded;
         }
     }
 
-    public synchronized String serverChainPem() {
-        TlsMaterial m = ensureMaterial();
-        try {
-            return Files.readString(m.serverCertPath(), StandardCharsets.UTF_8);
-        } catch (IOException e) {
-            return toPemEncoded("CERTIFICATE", getEncodedSafe(m.serverCert()))
-                    + toPemEncoded("CERTIFICATE", getEncodedSafe(m.rootCaCert()));
+    private boolean isSnapshotValid(CachedTlsSnapshot snap, long nowMs) {
+        if (snap == null || nowMs - snap.loadedAtMs() >= SNAPSHOT_TTL_MS) {
+            return false;
         }
+        if (!snap.material().tlsDir().equals(tlsDir())) {
+            return false;
+        }
+        Instant renewThreshold = Instant.ofEpochMilli(nowMs).plus(AUTO_RENEW_BEFORE_DAYS, ChronoUnit.DAYS);
+        return !snap.material().serverCert().getNotAfter().toInstant().isBefore(renewThreshold);
     }
 
-    public synchronized Map<String, Object> statusDto(String requestHostHeader) {
-        TlsMaterial mat = ensureMaterial();
+    public String rootCaPem() {
+        return getOrLoadSnapshot().rootCaPem();
+    }
+
+    public String serverChainPem() {
+        return getOrLoadSnapshot().serverChainPem();
+    }
+
+    public Map<String, Object> statusDto(String requestHostHeader) {
+        CachedTlsSnapshot snap = getOrLoadSnapshot();
+        TlsMaterial mat = snap.material();
         Path dir = mat.tlsDir();
-        List<String> savedExtra = readSavedExtraSans(dir);
-        SanBundle currentAuto = collectSans(savedExtra, null);
-
-        List<String> certDns = new ArrayList<>();
-        List<String> certIps = new ArrayList<>();
-        extractCertSans(mat.serverCert(), certDns, certIps);
+        List<String> savedExtra = snap.savedExtra();
+        SanBundle currentAuto = snap.autoSans();
+        List<String> certDns = snap.certDns();
+        List<String> certIps = snap.certIps();
 
         int port = effectiveHttpsPort();
         String hostForUrl = chooseDisplayHost(requestHostHeader, certDns, certIps, currentAuto.primaryHost());
@@ -693,12 +764,12 @@ public class TlsCertificateService {
         out.put("notBefore", srvNotBefore);
         out.put("notAfter", srvNotAfter);
         out.put("daysRemaining", daysRemaining);
-        out.put("sha256Fingerprint", sha256Fingerprint(mat.serverCert()));
+        out.put("sha256Fingerprint", snap.serverSha256Fp());
 
         out.put("caSubject", mat.rootCaCert().getSubjectX500Principal().getName());
         out.put("caKeyAlgorithm", mat.rootCaCert().getPublicKey().getAlgorithm());
         out.put("caNotAfter", mat.rootCaCert().getNotAfter().toInstant());
-        out.put("caSha256Fingerprint", sha256Fingerprint(mat.rootCaCert()));
+        out.put("caSha256Fingerprint", snap.caSha256Fp());
 
         out.put("dnsSans", certDns);
         out.put("ipSans", certIps);

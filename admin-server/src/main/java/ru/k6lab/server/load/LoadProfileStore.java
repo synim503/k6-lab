@@ -86,6 +86,7 @@ public class LoadProfileStore {
                        count(*) as cnt
                 from run
                 where script_id = ?
+                  and (request ->> 'loadProfileId') is not null
                   and (request ->> 'loadProfileId') ~ '^[0-9]+$'
                 group by (request ->> 'loadProfileId')
                 """, rs -> {
@@ -94,6 +95,27 @@ public class LoadProfileStore {
             out.put(pid, new ProfileRunStats(ts != null ? ts.toInstant() : null, rs.getLong("cnt")));
         }, scriptId);
         return out;
+    }
+
+    /** Пакетная загрузка всех профилей указанных скриптов одним SQL-запросом (без N+1 в каталоге расписания). */
+    public Map<Long, List<Profile>> listByScripts(java.util.Collection<Long> scriptIds) {
+        if (scriptIds == null || scriptIds.isEmpty()) {
+            return Map.of();
+        }
+        List<Long> clean = scriptIds.stream().filter(java.util.Objects::nonNull).distinct().toList();
+        if (clean.isEmpty()) {
+            return Map.of();
+        }
+        String placeholders = String.join(",", java.util.Collections.nCopies(clean.size(), "?"));
+        List<Profile> rows = jdbc.query(
+                "select * from load_profile where script_id in (" + placeholders + ")",
+                ROWS, clean.toArray());
+        Map<Long, List<Profile>> grouped = new HashMap<>();
+        for (Profile p : rows) {
+            grouped.computeIfAbsent(p.scriptId(), k -> new ArrayList<>()).add(p);
+        }
+        grouped.values().forEach(list -> list.sort(SMART_ORDER));
+        return grouped;
     }
 
     /** Число сохранённых профилей нагрузки по каждому скрипту. */
@@ -133,6 +155,38 @@ public class LoadProfileStore {
                         + "returning id, (xmax <> 0) as updated",
                 (rs, n) -> new Saved(rs.getLong("id"), rs.getBoolean("updated")),
                 scriptId, name, normFolder, data, user, user);
+    }
+
+    /**
+     * Обновляет существующий профиль по его {@code id} (с возможностью одновременного переименования и смены папки;
+     * {@code folder == null} сохраняет текущую папку, а {@code folder.isEmpty()} перемещает профиль в корень).
+     */
+    public Saved updateById(long scriptId, long id, String name, String folder, String data, String user) {
+        Integer clash = jdbc.queryForObject(
+                "select count(*) from load_profile where script_id = ? and name = ? and id <> ?",
+                Integer.class, scriptId, name, id);
+        if (clash != null && clash > 0) {
+            throw new IllegalArgumentException("Профиль с именем «" + name + "» уже существует");
+        }
+        try {
+            int upd;
+            if (folder == null) {
+                upd = jdbc.update(
+                        "update load_profile set name = ?, data = ?, updated_at = now(), updated_by = ? where script_id = ? and id = ?",
+                        name, data, user, scriptId, id);
+            } else {
+                String normFolder = normalizeFolder(folder);
+                upd = jdbc.update(
+                        "update load_profile set name = ?, folder = ?, data = ?, updated_at = now(), updated_by = ? where script_id = ? and id = ?",
+                        name, normFolder, data, user, scriptId, id);
+            }
+            if (upd == 0) {
+                return save(scriptId, name, folder, data, user);
+            }
+            return new Saved(id, true);
+        } catch (org.springframework.dao.DataIntegrityViolationException e) {
+            throw new IllegalArgumentException("Профиль с именем «" + name + "» уже существует");
+        }
     }
 
     public boolean delete(long scriptId, long id) {

@@ -21,6 +21,7 @@ public class DistributionService {
     private final StorageService storage;
     private final AuditService audit;
     private final org.springframework.transaction.support.TransactionTemplate tx;
+    private ru.k6lab.server.script.K6Tool k6Tool;
 
     public DistributionService(DistributionRepository repo, StorageService storage, AuditService audit,
                                org.springframework.transaction.PlatformTransactionManager txm) {
@@ -28,6 +29,11 @@ public class DistributionService {
         this.storage = storage;
         this.audit = audit;
         this.tx = new org.springframework.transaction.support.TransactionTemplate(txm);
+    }
+
+    @org.springframework.beans.factory.annotation.Autowired(required = false)
+    public void setK6Tool(@org.springframework.context.annotation.Lazy ru.k6lab.server.script.K6Tool k6Tool) {
+        this.k6Tool = k6Tool;
     }
 
     @Transactional(readOnly = true)
@@ -51,10 +57,10 @@ public class DistributionService {
             throw new IllegalArgumentException("Для xk6-сборки укажите метку");
         }
         boolean jar = filename != null && filename.toLowerCase().endsWith(".jar");
-        if (kind == Kind.AGENT && jar && arch != Arch.ANY) {
-            throw new IllegalArgumentException("Агент (jar) не зависит от архитектуры - выберите «любая»");
+        if (kind == Kind.AGENT && jar) {
+            throw new IllegalArgumentException("Java-агент (.jar) больше не поддерживается: загрузите нативный бинарь k6-agent (Go) для linux-amd64 или linux-arm64");
         }
-        if (kind == Kind.AGENT && !jar && arch == Arch.ANY) {
+        if (kind == Kind.AGENT && arch == Arch.ANY) {
             throw new IllegalArgumentException("Агент-бинарь (Go) собран под конкретную архитектуру - укажите linux-amd64 или linux-arm64");
         }
         if ((kind == Kind.K6 || kind == Kind.XK6 || kind == Kind.JRE) && arch == Arch.ANY) {
@@ -96,6 +102,9 @@ public class DistributionService {
                 }
                 audit.record("distribution.upload", "distribution", saved.getId(),
                         Map.of("kind", kind, "version", saved.getVersion(), "arch", arch, "sha256", saved.getSha256()));
+                if (isK6Family) {
+                    invalidateK6CacheAfterCommit();
+                }
                 return saved;
             });
         } catch (RuntimeException e) {
@@ -115,6 +124,7 @@ public class DistributionService {
     @Transactional
     public int pruneAgents() throws IOException {
         int removed = 0;
+        List<String> keysToDelete = new java.util.ArrayList<>();
         for (Arch arch : Arch.values()) {
             List<DistributionArtifact> all = repo.findByKindOrderByCreatedAtDesc(Kind.AGENT).stream()
                     .filter(a -> a.getArch() == arch).toList();
@@ -125,14 +135,16 @@ public class DistributionService {
             keep.setDefault(true);
             for (DistributionArtifact a : all) {
                 if (!a.getId().equals(keep.getId())) {
+                    String storageKey = a.getStorageKey();
                     repo.delete(a);
                     repo.flush();
-                    storage.delete(a.getStorageKey());
+                    keysToDelete.add(storageKey);
                     audit.record("distribution.prune", "distribution", a.getId(), Map.of("version", a.getVersion()));
                     removed++;
                 }
             }
         }
+        deleteStorageAfterCommit(keysToDelete);
         return removed;
     }
 
@@ -141,6 +153,9 @@ public class DistributionService {
         DistributionArtifact a = repo.findById(id).orElseThrow();
         markDefault(a);
         audit.record("distribution.default", "distribution", id, null);
+        if (a.getKind() == Kind.K6 || a.getKind() == Kind.XK6) {
+            invalidateK6CacheAfterCommit();
+        }
     }
 
     private void markDefault(DistributionArtifact a) {
@@ -160,10 +175,59 @@ public class DistributionService {
     @Transactional
     public void delete(Long id) throws IOException {
         DistributionArtifact a = repo.findById(id).orElseThrow();
+        String storageKey = a.getStorageKey();
+        boolean isK6Family = a.getKind() == Kind.K6 || a.getKind() == Kind.XK6;
         repo.delete(a);
         repo.flush();
-        storage.delete(a.getStorageKey());
         audit.record("distribution.delete", "distribution", id, Map.of("version", a.getVersion()));
+        deleteStorageAfterCommit(List.of(storageKey));
+        if (isK6Family) {
+            invalidateK6CacheAfterCommit();
+        }
+    }
+
+    private void deleteStorageAfterCommit(List<String> storageKeys) throws IOException {
+        if (storageKeys == null || storageKeys.isEmpty()) {
+            return;
+        }
+        if (org.springframework.transaction.support.TransactionSynchronizationManager.isSynchronizationActive()) {
+            List<String> copy = List.copyOf(storageKeys);
+            org.springframework.transaction.support.TransactionSynchronizationManager.registerSynchronization(
+                    new org.springframework.transaction.support.TransactionSynchronization() {
+                        @Override
+                        public void afterCommit() {
+                            for (String key : copy) {
+                                try {
+                                    storage.delete(key);
+                                } catch (IOException ignored) {
+                                }
+                            }
+                        }
+                    }
+            );
+        } else {
+            for (String key : storageKeys) {
+                storage.delete(key);
+            }
+        }
+    }
+
+    private void invalidateK6CacheAfterCommit() {
+        if (k6Tool == null) {
+            return;
+        }
+        if (org.springframework.transaction.support.TransactionSynchronizationManager.isSynchronizationActive()) {
+            org.springframework.transaction.support.TransactionSynchronizationManager.registerSynchronization(
+                    new org.springframework.transaction.support.TransactionSynchronization() {
+                        @Override
+                        public void afterCommit() {
+                            k6Tool.invalidateCache();
+                        }
+                    }
+            );
+        } else {
+            k6Tool.invalidateCache();
+        }
     }
 
     @Transactional(readOnly = true)

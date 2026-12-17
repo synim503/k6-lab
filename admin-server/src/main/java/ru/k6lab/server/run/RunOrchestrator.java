@@ -101,6 +101,7 @@ public class RunOrchestrator implements AgentEventListener {
         volatile List<LiveGen> liveGenSnapshot = List.of();
         final Map<String, Double> liveOpRates = new LinkedHashMap<>();
         boolean liveCustomMix;
+        boolean liveStepsModified;
         int lastTargetVus;
         boolean softPaused;
         ScheduledFuture<?> prepareTimeout;
@@ -201,6 +202,7 @@ public class RunOrchestrator implements AgentEventListener {
         }
         refreshLiveSnapshot(ctx);
 
+        boolean publishPreparing = false;
         List<OutboundCmd> toSend = new ArrayList<>();
         // Захватываем монитор ctx ДО публикации в contexts, чтобы stop/abort/onEvent не вклинились до PREPARE
         synchronized (ctx) {
@@ -227,9 +229,10 @@ public class RunOrchestrator implements AgentEventListener {
             } finally {
                 MDC.remove("run_id");
             }
-            if (!ctx.finalized) {
-                broadcaster.publishStatus(runId, RunStatus.PREPARING.name());
-            }
+            publishPreparing = !ctx.finalized;
+        }
+        if (publishPreparing) {
+            broadcaster.publishStatus(runId, RunStatus.PREPARING.name());
         }
 
         for (OutboundCmd cmd : toSend) {
@@ -319,7 +322,7 @@ public class RunOrchestrator implements AgentEventListener {
         if (generatorId <= 0) {
             return null;
         }
-        AgentSession session = registry.get(generatorId).orElse(null);
+        AgentSession session = registry.getReady(generatorId).orElse(null);
         if (session == null) {
             return null;
         }
@@ -342,7 +345,7 @@ public class RunOrchestrator implements AgentEventListener {
         if (gen == null) {
             throw new IllegalStateException("Генератор " + rg.getGeneratorName() + " удалён");
         }
-        AgentSession session = registry.get(rg.getGeneratorId()).orElseThrow(
+        AgentSession session = registry.getReady(rg.getGeneratorId()).orElseThrow(
                 () -> new IllegalStateException("Генератор " + rg.getGeneratorName() + " не подключён"));
         String token = Hashes.randomToken();
         runService.updateGenerator(rg.getId(), g -> {
@@ -412,13 +415,40 @@ public class RunOrchestrator implements AgentEventListener {
         return base.stream().distinct().toList();
     }
 
-    /** ws://host:port/agent/ws -> http://host:port/agent/artifact/{run}/{token}: агент качает архив с тем же сервером. */
+    /** ws://host:port[/prefix]/agent/ws -> http://host:port[/prefix]/agent/artifact/{run}/{token} (поддерживает `_` в Docker-хостах и IPv6). */
     static String artifactUrl(String serverUrl, long runId, String token) {
-        URI u = URI.create(serverUrl);
-        String scheme = "wss".equals(u.getScheme()) ? "https" : "http";
-        // порт в адресе сервера может быть не указан (ws://host/agent/ws за балансировщиком): тогда порт по умолчанию для схемы
-        int port = u.getPort() > 0 ? u.getPort() : "https".equals(scheme) ? 443 : 80;
-        return scheme + "://" + u.getHost() + ":" + port + "/agent/artifact/" + runId + "/" + token;
+        if (serverUrl == null || serverUrl.isBlank()) {
+            throw new IllegalArgumentException("Не задан serverUrl генератора");
+        }
+        URI u = URI.create(serverUrl.trim());
+        String rawScheme = u.getScheme() == null ? "ws" : u.getScheme().toLowerCase(java.util.Locale.ROOT);
+        String scheme = ("wss".equals(rawScheme) || "https".equals(rawScheme)) ? "https" : "http";
+        String authority = u.getRawAuthority();
+        if (authority == null || authority.isBlank()) {
+            throw new IllegalArgumentException("Некорректный serverUrl генератора: " + serverUrl);
+        }
+        int atIdx = authority.lastIndexOf('@');
+        String hostPort = atIdx >= 0 ? authority.substring(atIdx + 1) : authority;
+        boolean hasPort;
+        if (hostPort.startsWith("[")) {
+            int closeBracket = hostPort.indexOf(']');
+            hasPort = closeBracket > 0 && closeBracket + 1 < hostPort.length() && hostPort.charAt(closeBracket + 1) == ':';
+        } else {
+            int colon = hostPort.lastIndexOf(':');
+            hasPort = colon > 0 && colon == hostPort.indexOf(':');
+        }
+        if (!hasPort) {
+            hostPort = hostPort + ("https".equals(scheme) ? ":443" : ":80");
+        }
+        String rawPath = u.getRawPath() == null ? "" : u.getRawPath();
+        String prefix = "";
+        int wsIdx = rawPath.indexOf("/agent/ws");
+        if (wsIdx > 0) {
+            prefix = rawPath.substring(0, wsIdx);
+        } else if (!rawPath.isEmpty() && !"/".equals(rawPath) && !rawPath.startsWith("/agent/")) {
+            prefix = rawPath.endsWith("/") ? rawPath.substring(0, rawPath.length() - 1) : rawPath;
+        }
+        return scheme + "://" + hostPort + prefix + "/agent/artifact/" + runId + "/" + token;
     }
 
     private void onPrepareTimeout(long runId) {
@@ -467,6 +497,26 @@ public class RunOrchestrator implements AgentEventListener {
         void apply(Ctx ctx, GenCtx gen);
     }
 
+    private static final ThreadLocal<List<Runnable>> AFTER_CTX_LOCK = new ThreadLocal<>();
+
+    private void deferPublishStatus(long runId, String status) {
+        List<Runnable> deferred = AFTER_CTX_LOCK.get();
+        if (deferred != null) {
+            deferred.add(() -> broadcaster.publishStatus(runId, status));
+        } else {
+            broadcaster.publishStatus(runId, status);
+        }
+    }
+
+    private void deferPublishLog(long runId, List<RunEventBroadcaster.Line> lines) {
+        List<Runnable> deferred = AFTER_CTX_LOCK.get();
+        if (deferred != null) {
+            deferred.add(() -> broadcaster.publishLog(runId, lines));
+        } else {
+            broadcaster.publishLog(runId, lines);
+        }
+    }
+
     private void withCtx(String runIdText, long generatorId, GenAction action) {
         long runId;
         try {
@@ -485,16 +535,27 @@ public class RunOrchestrator implements AgentEventListener {
         if (gen == null) {
             return;
         }
+        List<Runnable> postLock = new ArrayList<>(2);
         synchronized (ctx) {
             if (ctx.finalized) {
                 return;
             }
+            List<Runnable> prev = AFTER_CTX_LOCK.get();
+            AFTER_CTX_LOCK.set(postLock);
             MDC.put("run_id", String.valueOf(runId));
             try {
                 action.apply(ctx, gen);
             } finally {
                 MDC.remove("run_id");
+                if (prev != null) {
+                    AFTER_CTX_LOCK.set(prev);
+                } else {
+                    AFTER_CTX_LOCK.remove();
+                }
             }
+        }
+        for (Runnable r : postLock) {
+            r.run();
         }
     }
 
@@ -533,12 +594,12 @@ public class RunOrchestrator implements AgentEventListener {
             }
         });
         logs.addSystem(ctx.runId, "INFO", "Генератор " + g.name + " подготовлен");
-        broadcaster.publishStatus(ctx.runId, RunStatus.PREPARING.name());
+        deferPublishStatus(ctx.runId, RunStatus.PREPARING.name());
         if (!ctx.startSent && !ctx.starting && !ctx.stopRequested
                 && ctx.gens.values().stream().allMatch(x -> x.status == RunGenerator.Status.PREPARED)) {
-            // не в потоке WebSocket этого генератора: перемер часов ждёт PONG, а поток, занятый здесь, не смог бы его принять
+            // не в потоке WebSocket этого генератора и не в 4-поточном scheduler: замер часов выполняется на clockPool
             ctx.starting = true;
-            scheduler.execute(() -> startAll(ctx));
+            clockPool.execute(() -> startAll(ctx));
         }
     }
 
@@ -600,17 +661,18 @@ public class RunOrchestrator implements AgentEventListener {
             }
             Map<Long, Long> offsets = new HashMap<>();
             String problem = null;
-            // Замеряем расхождение часов по всем генераторам параллельно, не блокируя 4-поточный scheduler последовательно
+            // Замеряем расхождение часов по всем генераторам параллельно с single-flight координацией на сессии агента
             record ClockResult(GenCtx gen, boolean disconnected, Long offset) {
             }
             List<java.util.concurrent.CompletableFuture<ClockResult>> futs = gens.stream()
-                    .map(g -> java.util.concurrent.CompletableFuture.supplyAsync(() -> {
-                        AgentSession s = registry.get(g.genId).orElse(null);
+                    .map(g -> {
+                        AgentSession s = registry.getReady(g.genId).orElse(null);
                         if (s == null) {
-                            return new ClockResult(g, true, null);
+                            return java.util.concurrent.CompletableFuture.completedFuture(new ClockResult(g, true, null));
                         }
-                        return new ClockResult(g, false, freshClockOffset(s));
-                    }, clockPool))
+                        return s.measureClockOffsetAsync(clockPool, MAX_CLOCK_SKEW_MS)
+                                .handle((off, err) -> new ClockResult(g, false, err == null ? off : null));
+                    })
                     .toList();
             for (var fut : futs) {
                 ClockResult r = fut.join();
@@ -630,6 +692,7 @@ public class RunOrchestrator implements AgentEventListener {
                 offsets.put(r.gen().genId, r.offset());
             }
             List<OutboundCmd> startCmds;
+            boolean publishPreparing = false;
             synchronized (ctx) {
                 if (ctx.finalized || ctx.startSent || ctx.stopRequested) {
                     return;
@@ -639,6 +702,10 @@ public class RunOrchestrator implements AgentEventListener {
                     return;
                 }
                 startCmds = prepareStart(ctx, offsets);
+                publishPreparing = !startCmds.isEmpty() && !ctx.finalized;
+            }
+            if (publishPreparing) {
+                broadcaster.publishStatus(ctx.runId, RunStatus.PREPARING.name());
             }
             for (OutboundCmd cmd : startCmds) {
                 try {
@@ -666,7 +733,7 @@ public class RunOrchestrator implements AgentEventListener {
         ctx.plannedStart = Instant.ofEpochMilli(startAt);
         List<OutboundCmd> cmds = new ArrayList<>(ctx.gens.size());
         for (GenCtx g : ctx.gens.values()) {
-            AgentSession session = registry.get(g.genId).orElse(null);
+            AgentSession session = registry.getReady(g.genId).orElse(null);
             if (session == null) {
                 fail(ctx, "Не удалось отправить START генератору " + g.name + ": генератор не подключён");
                 return List.of();
@@ -713,7 +780,6 @@ public class RunOrchestrator implements AgentEventListener {
         runService.updatePlannedStartAndSteps(ctx.runId, ctx.plannedStart, null, steps);
         logs.addSystem(ctx.runId, "INFO", "START отправлен всем генераторам, общий старт через " + (START_DELAY_MS / 1000) + " с");
         ctx.startTimer = scheduler.schedule(() -> onStartTime(ctx.runId), START_DELAY_MS, TimeUnit.MILLISECONDS);
-        broadcaster.publishStatus(ctx.runId, RunStatus.PREPARING.name());
         return cmds;
     }
 
@@ -722,6 +788,7 @@ public class RunOrchestrator implements AgentEventListener {
         if (ctx == null) {
             return;
         }
+        boolean publishRunning = false;
         synchronized (ctx) {
             if (ctx.finalized || ctx.stopRequested) {
                 return;
@@ -734,8 +801,11 @@ public class RunOrchestrator implements AgentEventListener {
                 });
                 ctx.status = RunStatus.RUNNING;
                 logs.addSystem(runId, "INFO", "Тест запущен");
-                broadcaster.publishStatus(runId, RunStatus.RUNNING.name());
+                publishRunning = true;
             }
+        }
+        if (publishRunning) {
+            broadcaster.publishStatus(runId, RunStatus.RUNNING.name());
         }
     }
 
@@ -753,7 +823,7 @@ public class RunOrchestrator implements AgentEventListener {
         g.status = st;
         refreshLiveSnapshot(ctx);
         runService.updateGenerator(g.rgId, x -> x.setStatus(st));
-        broadcaster.publishStatus(ctx.runId, runStatusName(ctx));
+        deferPublishStatus(ctx.runId, runStatusName(ctx));
     }
 
     private void onK6Status(Ctx ctx, GenCtx g, Messages.K6Status k) {
@@ -772,7 +842,7 @@ public class RunOrchestrator implements AgentEventListener {
                 x.setLastDropped(k.droppedIterations());
             });
         }
-        broadcaster.publishStatus(ctx.runId, runStatusName(ctx));
+        deferPublishStatus(ctx.runId, runStatusName(ctx));
     }
 
     private void onLogBatch(Ctx ctx, GenCtx g, Messages.LogBatch b) {
@@ -787,7 +857,7 @@ public class RunOrchestrator implements AgentEventListener {
             logs.addSystem(ctx.runId, "WARN", g.name + ": " + msg);
             runService.updateGenerator(g.rgId, x -> x.setDroppedLogLines(x.getDroppedLogLines() + b.dropped()));
         }
-        broadcaster.publishLog(ctx.runId, live);
+        deferPublishLog(ctx.runId, live);
     }
 
     private void onSummary(Ctx ctx, GenCtx g, Messages.Summary s) {
@@ -814,7 +884,7 @@ public class RunOrchestrator implements AgentEventListener {
         if (ctx.gens.values().stream().allMatch(x -> x.status.isDone())) {
             finalizeRun(ctx);
         } else {
-            broadcaster.publishStatus(ctx.runId, runStatusName(ctx));
+            deferPublishStatus(ctx.runId, runStatusName(ctx));
         }
     }
 
@@ -867,12 +937,13 @@ public class RunOrchestrator implements AgentEventListener {
                 r.setStopReason(ctx.stopReason);
             }
         });
+        syncStepsReliability(ctx.runId, Instant.now());
         reservation.releaseRun(ctx.runId);
         logs.addSystem(ctx.runId, target == RunStatus.FAILED ? "ERROR" : "INFO", "Run завершён: " + target
                 + (ctx.stopReason != null ? " (" + ctx.stopReason + ")" : "") + (thresholds ? ", thresholds k6 не выполнены" : ""));
         contexts.remove(ctx.runId);
         pendingCmds.values().removeIf(c -> c.runId() == ctx.runId);
-        broadcaster.publishStatus(ctx.runId, target.name());
+        deferPublishStatus(ctx.runId, target.name());
         scheduler.schedule(() -> broadcaster.close(ctx.runId), 30, TimeUnit.SECONDS);
         publisher.publishEvent(new RunFinished(ctx.runId, target));
     }
@@ -913,7 +984,7 @@ public class RunOrchestrator implements AgentEventListener {
         reservation.releaseRun(ctx.runId);
         contexts.remove(ctx.runId);
         pendingCmds.values().removeIf(c -> c.runId() == ctx.runId);
-        broadcaster.publishStatus(ctx.runId, RunStatus.FAILED.name());
+        deferPublishStatus(ctx.runId, RunStatus.FAILED.name());
         scheduler.schedule(() -> broadcaster.close(ctx.runId), 30, TimeUnit.SECONDS);
         publisher.publishEvent(new RunFinished(ctx.runId, RunStatus.FAILED));
     }
@@ -1001,6 +1072,7 @@ public class RunOrchestrator implements AgentEventListener {
         }
         List<OutboundCmd> toSend = new ArrayList<>();
         boolean cleanPendingAfterSend = false;
+        String statusToPublish = null;
         synchronized (ctx) {
             if (ctx.finalized || ctx.stopRequested) {
                 return;
@@ -1029,14 +1101,17 @@ public class RunOrchestrator implements AgentEventListener {
                 ctx.status = RunStatus.ABORTED;
                 ctx.finalized = true;
                 cancel(ctx.prepareTimeout);
+                cancel(ctx.startTimer);
                 reservation.releaseRun(runId);
                 contexts.remove(runId);
                 pendingCmds.values().removeIf(c -> c.runId() == runId);
                 cleanPendingAfterSend = true;
-                broadcaster.publishStatus(runId, RunStatus.ABORTED.name());
+                statusToPublish = RunStatus.ABORTED.name();
                 scheduler.schedule(() -> broadcaster.close(runId), 30, TimeUnit.SECONDS);
                 publisher.publishEvent(new RunFinished(runId, RunStatus.ABORTED));
             } else {
+                cancel(ctx.prepareTimeout);
+                cancel(ctx.startTimer);
                 runService.update(runId, r -> {
                     r.setStopReason(reason);
                     if (r.getStatus() == RunStatus.PREPARING || r.getStatus() == RunStatus.RUNNING) {
@@ -1052,8 +1127,11 @@ public class RunOrchestrator implements AgentEventListener {
                 }
                 // если генераторы не уложились в graceful stop + запас - убиваем
                 ctx.escalation = scheduler.schedule(() -> escalate(runId), ctx.gracefulStopSec + 60L, TimeUnit.SECONDS);
-                broadcaster.publishStatus(runId, RunStatus.STOPPING.name());
+                statusToPublish = RunStatus.STOPPING.name();
             }
+        }
+        if (statusToPublish != null) {
+            broadcaster.publishStatus(runId, statusToPublish);
         }
         dispatchAllQuietly(toSend);
         if (cleanPendingAfterSend) {
@@ -1113,18 +1191,25 @@ public class RunOrchestrator implements AgentEventListener {
     public void abort(Long runId) {
         Ctx ctx = contexts.get(runId);
         if (ctx == null) {
-            stop(runId, "прервано пользователем");
+            stop(runId, "прервано пользователем (Abort)");
             return;
         }
         List<OutboundCmd> toSend = new ArrayList<>();
+        List<Runnable> postLock = new ArrayList<>(2);
         synchronized (ctx) {
             if (ctx.finalized) {
                 return;
             }
+            ctx.stopRequested = true;
             ctx.abortRequested = true;
+            if (ctx.stopRequestedAt == null) {
+                ctx.stopRequestedAt = Instant.now();
+            }
             if (ctx.stopReason == null) {
                 ctx.stopReason = "прервано пользователем (Abort)";
             }
+            cancel(ctx.prepareTimeout);
+            cancel(ctx.startTimer);
             logs.addSystem(runId, "ERROR", "ABORT: принудительное завершение (SIGKILL)");
             runService.update(runId, r -> {
                 r.setStopReason(ctx.stopReason);
@@ -1132,6 +1217,7 @@ public class RunOrchestrator implements AgentEventListener {
                     r.transitionTo(RunStatus.STOPPING);
                 }
             });
+            ctx.status = RunStatus.STOPPING;
             for (GenCtx g : ctx.gens.values()) {
                 if (!g.status.isDone()) {
                     boolean preStart = (g.status == RunGenerator.Status.PREPARED || g.status == RunGenerator.Status.PREPARING)
@@ -1140,14 +1226,30 @@ public class RunOrchestrator implements AgentEventListener {
                     if (q != null) toSend.add(q);
                     if (preStart) {
                         g.status = RunGenerator.Status.EXITED;
-                        runService.updateGenerator(g.rgId, x -> x.setStatus(RunGenerator.Status.EXITED));
+                        runService.updateGenerator(g.rgId, x -> {
+                            x.setStatus(RunGenerator.Status.EXITED);
+                            x.setArtifactTokenHash(null);
+                        });
                     }
                 }
             }
             refreshLiveSnapshot(ctx);
             cancel(ctx.escalation);
             ctx.escalation = scheduler.schedule(() -> markLost(runId), 15, TimeUnit.SECONDS);
-            checkDone(ctx);
+            List<Runnable> prev = AFTER_CTX_LOCK.get();
+            AFTER_CTX_LOCK.set(postLock);
+            try {
+                checkDone(ctx);
+            } finally {
+                if (prev != null) {
+                    AFTER_CTX_LOCK.set(prev);
+                } else {
+                    AFTER_CTX_LOCK.remove();
+                }
+            }
+        }
+        for (Runnable r : postLock) {
+            r.run();
         }
         dispatchAllQuietly(toSend);
     }
@@ -1158,11 +1260,12 @@ public class RunOrchestrator implements AgentEventListener {
         if (action.equals("SCALE") || action.equals("VUS")) {
             action = "SCALE_VUS";
         }
+        Run initialRun = runService.get(runId);
         if ("SCALE_VUS".equals(action)) {
             if (vus == null || vus < 0) {
                 throw new IllegalArgumentException("Целевое число VU должно быть неотрицательным целым числом");
             }
-            long maxCap = maxExternallyControlledVus(runService.get(runId).getK6Config());
+            long maxCap = maxExternallyControlledVus(initialRun.getK6Config());
             if (maxCap > 0 && vus > maxCap) {
                 throw new IllegalArgumentException("Целевое число VU (" + vus + ") превышает потолок maxVUs (" + maxCap + ") сценария externally-controlled");
             }
@@ -1172,48 +1275,100 @@ public class RunOrchestrator implements AgentEventListener {
             throw new IllegalStateException("Run не выполняется");
         }
         List<OutboundCmd> cmds;
+        String statusToPublish;
         synchronized (ctx) {
-            if (ctx.finalized) {
-                throw new IllegalStateException("Run уже завершён");
+            if (ctx.finalized || ctx.stopRequested) {
+                throw new IllegalStateException("Run уже завершён или останавливается");
             }
             if (!ctx.externallyControlled) {
                 throw new IllegalStateException("k6 поддерживает pause/resume и смену VU только для executor externally-controlled "
                         + "(в экспертном режиме) или для запуска с живым управлением интенсивностью; для arrival-rate и ramping-vus - нет");
             }
+            Run run = runService.get(runId);
+            int nextTargetVus = ctx.lastTargetVus;
+            boolean nextSoftPaused = ctx.softPaused;
+            int effectiveStepVus;
+
+            // Сначала валидируем и собираем команды для онлайн-генераторов; мутации ctx и запись RunStep выполняются только при успехе
             if ("SCALE_VUS".equals(action)) {
-                ctx.lastTargetVus = vus;
-                ctx.softPaused = false;
                 cmds = buildRunningCmds(ctx, runId, "SCALE_VUS", vus);
-                refreshLiveSnapshot(ctx);
-            } else if (ctx.gens.size() > 1 && "PAUSE".equals(action)) {
-                // Обход бага upstream k6 (panic index out of range в externally_controlled.go при paused=true + --execution-segment):
-                // на мультигенераторном запуске пауза выполняется через SCALE_VUS 0 с сохранением целевого уровня кластера.
-                if (!ctx.softPaused) {
-                    int liveSum = (int) ctx.gens.values().stream().mapToLong(g -> Math.max(0, g.vus)).sum();
-                    if (ctx.lastTargetVus <= 0 && liveSum > 0) {
-                        ctx.lastTargetVus = liveSum;
-                    }
-                    ctx.softPaused = true;
+                nextTargetVus = vus;
+                nextSoftPaused = false;
+                effectiveStepVus = vus;
+            } else if ("PAUSE".equals(action)) {
+                int liveSum = (int) ctx.gens.values().stream().mapToLong(g -> Math.max(0, g.vus)).sum();
+                if (!ctx.softPaused && nextTargetVus <= 0 && liveSum > 0) {
+                    nextTargetVus = liveSum;
                 }
-                cmds = buildRunningCmds(ctx, runId, "SCALE_VUS", 0);
-                refreshLiveSnapshot(ctx);
-            } else if (ctx.gens.size() > 1 && "RESUME".equals(action)) {
-                int restore = ctx.lastTargetVus > 0
-                        ? ctx.lastTargetVus
-                        : Math.max(1, (int) initialExternallyControlledVus(runService.get(runId).getK6Config()));
-                ctx.softPaused = false;
-                cmds = buildRunningCmds(ctx, runId, "SCALE_VUS", restore);
-                refreshLiveSnapshot(ctx);
+                nextSoftPaused = true;
+                effectiveStepVus = 0;
+                // На мультигенераторном запуске обходим панику upstream k6 (paused=true + --execution-segment) через SCALE_VUS 0
+                cmds = ctx.gens.size() > 1
+                        ? buildRunningCmds(ctx, runId, "SCALE_VUS", 0)
+                        : buildRunningCmds(ctx, runId, "PAUSE", null);
+            } else if ("RESUME".equals(action)) {
+                int restore = nextTargetVus > 0
+                        ? nextTargetVus
+                        : Math.max(1, (int) initialExternallyControlledVus(run.getK6Config()));
+                nextTargetVus = restore;
+                nextSoftPaused = false;
+                effectiveStepVus = restore;
+                cmds = ctx.gens.size() > 1
+                        ? buildRunningCmds(ctx, runId, "SCALE_VUS", restore)
+                        : buildRunningCmds(ctx, runId, "RESUME", null);
             } else {
-                ctx.softPaused = "PAUSE".equals(action);
                 cmds = buildRunningCmds(ctx, runId, action, vus);
-                refreshLiveSnapshot(ctx);
+                effectiveStepVus = nextTargetVus;
             }
+
+            ctx.lastTargetVus = nextTargetVus;
+            ctx.softPaused = nextSoftPaused;
+            refreshLiveSnapshot(ctx);
+
+            // Фиксируем новую ступень RunStep при ручном PAUSE / RESUME / SCALE_VUS (и для liveControl, и для raw externally-controlled)
+            if (run.getStatus() == RunStatus.RUNNING && ctx.plannedStart != null) {
+                var livePlan = RunService.livePlan(run);
+                if (livePlan != null) {
+                    double applied = livePlan.levelFor(effectiveStepVus);
+                    Map<String, Double> stepRates = new LinkedHashMap<>();
+                    if (effectiveStepVus == 0) {
+                        for (var op : livePlan.ops()) {
+                            stepRates.put(op.name(), 0.0);
+                        }
+                    } else if (ctx.liveCustomMix && !ctx.liveOpRates.isEmpty()) {
+                        double prevSum = ctx.liveOpRates.values().stream().mapToDouble(Double::doubleValue).sum();
+                        double newTotal = livePlan.totalRatePerSec() * applied / 100.0;
+                        double factor = ("RESUME".equals(action) || prevSum <= 0) ? 1.0 : (newTotal / prevSum);
+                        for (var op : livePlan.ops()) {
+                            stepRates.put(op.name(), roundRate(ctx.liveOpRates.getOrDefault(op.name(), 0.0) * factor));
+                        }
+                        ctx.liveOpRates.clear();
+                        ctx.liveOpRates.putAll(stepRates);
+                    } else {
+                        for (var op : livePlan.ops()) {
+                            stepRates.put(op.name(), roundRate(op.ratePerSec() * applied / 100.0));
+                        }
+                        ctx.liveOpRates.clear();
+                        ctx.liveOpRates.putAll(stepRates);
+                    }
+                    String stepLabel = "PAUSE".equals(action) ? "0% (пауза)" : RunService.fmtPct(applied) + "%";
+                    recordLiveStep(runId, livePlan, applied, stepLabel, stepRates, ctx);
+                } else {
+                    long initVus = initialExternallyControlledVus(run.getK6Config());
+                    long baseVus = initVus > 0 ? initVus : Math.max(1L, maxExternallyControlledVus(run.getK6Config()));
+                    double appliedPct = Math.round((effectiveStepVus * 100.0 / baseVus) * 10.0) / 10.0;
+                    String stepLabel = "PAUSE".equals(action)
+                            ? "0% (пауза)"
+                            : (effectiveStepVus + " VU (" + RunService.fmtPct(appliedPct) + "%)");
+                    recordDynamicStep(runId, 5L, appliedPct, stepLabel, null, ctx);
+                }
+            }
+            persistControlState(runId, ctx);
+            statusToPublish = runStatusName(ctx);
         }
-        for (OutboundCmd cmd : cmds) {
-            dispatchOutbound(cmd);
-        }
-        logs.addSystem(runId, "INFO", "Команда " + action + (vus != null ? " " + vus : "") + " отправлена (" + cmds.size() + " ген.)");
+        int sent = dispatchControlCmds(cmds);
+        broadcaster.publishStatus(runId, statusToPublish);
+        logs.addSystem(runId, "INFO", "Команда " + action + (vus != null ? " " + vus : "") + " отправлена (" + sent + " ген.)");
     }
 
     private static long initialExternallyControlledVus(com.fasterxml.jackson.databind.JsonNode k6Config) {
@@ -1252,10 +1407,48 @@ public class RunOrchestrator implements AgentEventListener {
         return maxCap;
     }
 
+    private int dispatchControlCmds(List<OutboundCmd> cmds) {
+        int sent = 0;
+        RuntimeException lastErr = null;
+        for (OutboundCmd cmd : cmds) {
+            try {
+                dispatchOutbound(cmd);
+                sent++;
+            } catch (RuntimeException e) {
+                lastErr = e;
+                log.warn("Run {}: не удалось отправить {} генератору {}: {}",
+                        cmd.runId(), cmd.kind(), cmd.generatorName(), e.getMessage());
+            }
+        }
+        if (sent == 0 && lastErr != null) {
+            throw lastErr;
+        }
+        return sent;
+    }
+
+    private void persistControlState(Long runId, Ctx ctx) {
+        final int targetVus = ctx.lastTargetVus;
+        final boolean paused = ctx.softPaused;
+        final boolean customMix = ctx.liveCustomMix;
+        runService.update(runId, r -> {
+            Map<String, Object> reqCopy = r.getRequest() != null
+                    ? new LinkedHashMap<>(r.getRequest())
+                    : new LinkedHashMap<>();
+            reqCopy.put("lastTargetVus", targetVus);
+            reqCopy.put("softPaused", paused);
+            reqCopy.put("liveCustomMix", customMix);
+            r.setRequest(reqCopy);
+        });
+    }
+
     private List<OutboundCmd> buildRunningCmds(Ctx ctx, Long runId, String action, Integer vus) {
         List<OutboundCmd> cmds = new ArrayList<>();
         for (GenCtx g : ctx.gens.values()) {
-            if (g.status != RunGenerator.Status.RUNNING) {
+            if (g.status != RunGenerator.Status.RUNNING || g.offline || g.genId <= 0) {
+                continue;
+            }
+            AgentSession session = registry.getReady(g.genId).orElse(null);
+            if (session == null) {
                 continue;
             }
             String cmdId = UUID.randomUUID().toString();
@@ -1266,16 +1459,10 @@ public class RunOrchestrator implements AgentEventListener {
                 case "SCALE_VUS" -> new Messages.ScaleVus(cmdId, String.valueOf(runId), vus == null ? 1 : Math.max(0, vus));
                 default -> throw new IllegalArgumentException("Неизвестное действие " + action);
             };
-            AgentSession session = g.genId > 0
-                    ? registry.get(g.genId).orElseThrow(() -> new IllegalStateException("Генератор " + g.name + " не подключён"))
-                    : null;
-            if (session == null) {
-                throw new IllegalStateException("Генератор " + g.name + " не подключён");
-            }
             cmds.add(new OutboundCmd(session, runId, g.genId, g.name, cmdId, action, cmd, false));
         }
         if (cmds.isEmpty()) {
-            throw new IllegalStateException("Нет генераторов в состоянии RUNNING: дождитесь фактического старта нагрузки");
+            throw new IllegalStateException("Нет доступных онлайн-генераторов в состоянии RUNNING: дождитесь фактического старта нагрузки");
         }
         return cmds;
     }
@@ -1283,21 +1470,19 @@ public class RunOrchestrator implements AgentEventListener {
     private List<OutboundCmd> buildLivePlanCmds(Ctx ctx, Long runId, String planJson, int vus) {
         List<OutboundCmd> cmds = new ArrayList<>();
         for (GenCtx g : ctx.gens.values()) {
-            if (g.status != RunGenerator.Status.RUNNING) {
+            if (g.status != RunGenerator.Status.RUNNING || g.offline || g.genId <= 0) {
+                continue;
+            }
+            AgentSession session = registry.getReady(g.genId).orElse(null);
+            if (session == null) {
                 continue;
             }
             String cmdId = UUID.randomUUID().toString();
             Message cmd = new Messages.LivePlan(cmdId, String.valueOf(runId), planJson, Math.max(0, vus));
-            AgentSession session = g.genId > 0
-                    ? registry.get(g.genId).orElseThrow(() -> new IllegalStateException("Генератор " + g.name + " не подключён"))
-                    : null;
-            if (session == null) {
-                throw new IllegalStateException("Генератор " + g.name + " не подключён");
-            }
             cmds.add(new OutboundCmd(session, runId, g.genId, g.name, cmdId, "LIVE_PLAN", cmd, false));
         }
         if (cmds.isEmpty()) {
-            throw new IllegalStateException("Нет генераторов в состоянии RUNNING: дождитесь фактического старта нагрузки");
+            throw new IllegalStateException("Нет доступных онлайн-генераторов в состоянии RUNNING: дождитесь фактического старта нагрузки");
         }
         return cmds;
     }
@@ -1333,6 +1518,7 @@ public class RunOrchestrator implements AgentEventListener {
         }
         List<OutboundCmd> cmds;
         LevelChange result;
+        String statusToPublish;
         synchronized (ctx) {
             var plan = requireLiveRunning(ctx, runId);
             if (!Double.isFinite(levelPct) || levelPct < 0 || levelPct > plan.maxPct()) {
@@ -1341,14 +1527,15 @@ public class RunOrchestrator implements AgentEventListener {
             }
             int vus = plan.vusFor(levelPct);
             double applied = plan.levelFor(vus);
+            cmds = ctx.liveCustomMix
+                    ? buildLivePlanCmds(ctx, runId, plan.planJson(), vus)
+                    : buildRunningCmds(ctx, runId, "SCALE_VUS", vus);
+
             ctx.lastTargetVus = vus;
             ctx.softPaused = false;
-            if (ctx.liveCustomMix) {
-                cmds = buildLivePlanCmds(ctx, runId, plan.planJson(), vus);
-                ctx.liveCustomMix = false;
-            } else {
-                cmds = buildRunningCmds(ctx, runId, "SCALE_VUS", vus);
-            }
+            ctx.liveCustomMix = false;
+            refreshLiveSnapshot(ctx);
+
             Map<String, Double> rates = new LinkedHashMap<>();
             for (var op : plan.ops()) {
                 rates.put(op.name(), roundRate(op.ratePerSec() * applied / 100.0));
@@ -1356,17 +1543,17 @@ public class RunOrchestrator implements AgentEventListener {
             ctx.liveOpRates.clear();
             ctx.liveOpRates.putAll(rates);
 
-            int no = recordLiveStep(runId, plan, applied, RunService.fmtPct(applied) + "%", rates);
+            int no = recordLiveStep(runId, plan, applied, RunService.fmtPct(applied) + "%", rates, ctx);
+            persistControlState(runId, ctx);
             double target = plan.totalRatePerSec() * applied / 100.0;
             logs.addSystem(runId, "INFO", String.format(java.util.Locale.ROOT,
                     "Живое управление: уровень %s%% (%d VU, план %.2f оп/с), ступень %d, задал %s",
                     RunService.fmtPct(applied), vus, target, no, who == null ? "system" : who));
-            broadcaster.publishStatus(runId, runStatusName(ctx));
+            statusToPublish = runStatusName(ctx);
             result = new LevelChange(levelPct, applied, vus, no, target, rates);
         }
-        for (OutboundCmd cmd : cmds) {
-            dispatchOutbound(cmd);
-        }
+        dispatchControlCmds(cmds);
+        broadcaster.publishStatus(runId, statusToPublish);
         return result;
     }
 
@@ -1386,6 +1573,7 @@ public class RunOrchestrator implements AgentEventListener {
         }
         List<OutboundCmd> cmds;
         LevelChange result;
+        String statusToPublish;
         synchronized (ctx) {
             var plan = requireLiveRunning(ctx, runId);
             Map<String, Double> baseMap = new LinkedHashMap<>();
@@ -1443,31 +1631,32 @@ public class RunOrchestrator implements AgentEventListener {
                         totalRate, maxRate, RunService.fmtPct(plan.maxPct())));
             }
             int vus = totalRate > 0 ? Math.max(1, plan.vusForRate(totalRate)) : 0;
-            ctx.lastTargetVus = vus;
-            ctx.softPaused = false;
             double requestedPct = plan.totalRatePerSec() > 0 ? totalRate / plan.totalRatePerSec() * 100.0 : 0;
             double applied = plan.levelFor(vus);
             String planJson = plan.planJson(next);
             cmds = buildLivePlanCmds(ctx, runId, planJson, vus);
 
+            ctx.lastTargetVus = vus;
+            ctx.softPaused = false;
             ctx.liveOpRates.clear();
             ctx.liveOpRates.putAll(next);
             ctx.liveCustomMix = true;
+            refreshLiveSnapshot(ctx);
 
             String suffix = changed.size() == 1 ? " (" + changed.get(0) + ")"
                     : (changed.size() <= 2 ? " (" + String.join(", ", changed) + ")" : " (изм. " + changed.size() + " оп.)");
             String label = totalRate <= 0 ? "0% (пауза)" : RunService.fmtPct(applied) + "%" + suffix;
-            int no = recordLiveStep(runId, plan, applied, label, next);
+            int no = recordLiveStep(runId, plan, applied, label, next, ctx);
+            persistControlState(runId, ctx);
             double target = plan.totalRatePerSec() * applied / 100.0;
             logs.addSystem(runId, "INFO", String.format(java.util.Locale.ROOT,
                     "Живое управление (по операциям): %s · %d VU, план %.2f оп/с (%s%%), ступень %d, задал %s",
                     String.join(", ", changed), vus, target, RunService.fmtPct(applied), no, who == null ? "system" : who));
-            broadcaster.publishStatus(runId, runStatusName(ctx));
+            statusToPublish = runStatusName(ctx);
             result = new LevelChange(requestedPct, applied, vus, no, target, new LinkedHashMap<>(next));
         }
-        for (OutboundCmd cmd : cmds) {
-            dispatchOutbound(cmd);
-        }
+        dispatchControlCmds(cmds);
+        broadcaster.publishStatus(runId, statusToPublish);
         return result;
     }
 
@@ -1495,7 +1684,13 @@ public class RunOrchestrator implements AgentEventListener {
     }
 
     private int recordLiveStep(Long runId, ru.k6lab.core.k6config.LiveControlPlan plan, double applied, String label,
-                               Map<String, Double> opRates) {
+                               Map<String, Double> opRates, Ctx ctx) {
+        long settleSec = Math.max(5, Math.min(60, (long) Math.ceil(plan.pacingMs() / 1000.0)));
+        return recordDynamicStep(runId, settleSec, applied, label, opRates, ctx);
+    }
+
+    private int recordDynamicStep(Long runId, long settleSec, double applied, String label,
+                                  Map<String, Double> opRates, Ctx ctx) {
         Instant now = Instant.now();
         List<RunStep> steps = new ArrayList<>(runService.stepsOf(runId));
         steps.sort(java.util.Comparator.comparingInt(RunStep::getStepNo));
@@ -1503,7 +1698,6 @@ public class RunOrchestrator implements AgentEventListener {
         if (!end.isAfter(now)) {
             end = now.plusSeconds(1);
         }
-        long settleSec = Math.max(5, Math.min(60, (long) Math.ceil(plan.pacingMs() / 1000.0)));
         RunStep last = steps.isEmpty() ? null : steps.get(steps.size() - 1);
         List<RunStep> out = new ArrayList<>();
         int no;
@@ -1527,6 +1721,8 @@ public class RunOrchestrator implements AgentEventListener {
             }
             no = last == null ? 1 : last.getStepNo() + 1;
         }
+        boolean anyOfflineNow = ctx != null && ctx.gens.values().stream()
+                .anyMatch(g -> g.offline || g.status == RunGenerator.Status.LOST);
         RunStep n = new RunStep();
         n.setRunId(runId);
         n.setStepNo(no);
@@ -1536,10 +1732,67 @@ public class RunOrchestrator implements AgentEventListener {
         Instant holdStart = now.plusSeconds(settleSec);
         n.setHoldStartAt(holdStart.isAfter(end) ? end : holdStart);
         n.setHoldEndAt(end);
+        n.setReliable(!anyOfflineNow);
         n.setOpRates(opRates != null ? new LinkedHashMap<>(opRates) : null);
         out.add(n);
+        if (ctx != null) {
+            ctx.liveStepsModified = true;
+        }
         runService.replaceSteps(runId, out);
+        syncStepsReliability(runId, now);
         return no;
+    }
+
+    /** Синхронизирует флаг reliable в run_step по интервалам отключения генераторов (offlineIntervals) и статусам LOST. */
+    private void syncStepsReliability(long runId, Instant evalUntil) {
+        List<RunStep> steps = runService.stepsOf(runId);
+        if (steps == null || steps.isEmpty()) {
+            return;
+        }
+        List<RunGenerator> rgs = runService.generatorsOf(runId);
+        if (rgs == null || rgs.isEmpty()) {
+            return;
+        }
+        boolean changed = false;
+        List<RunStep> updated = new ArrayList<>(steps.size());
+        for (RunStep s : steps) {
+            RunStep copy = copyStep(s);
+            Instant stepStart = s.getHoldStartAt();
+            Instant stepEnd = s.getHoldEndAt();
+            if (copy.isReliable() && stepStart != null && stepEnd != null && evalUntil.isAfter(stepStart)) {
+                Instant checkEnd = stepEnd.isAfter(evalUntil) ? evalUntil : stepEnd;
+                boolean overlapsOffline = false;
+                for (RunGenerator rg : rgs) {
+                    if (rg.getOfflineIntervals() != null) {
+                        for (RunGenerator.Interval iv : rg.getOfflineIntervals()) {
+                            if (iv == null || iv.from() == null) {
+                                continue;
+                            }
+                            Instant ivTo = iv.to() != null ? iv.to() : evalUntil;
+                            if (iv.from().isBefore(checkEnd) && ivTo.isAfter(stepStart)) {
+                                overlapsOffline = true;
+                                break;
+                            }
+                        }
+                    }
+                    if (!overlapsOffline && rg.getStatus() == RunGenerator.Status.LOST
+                            && (rg.getOfflineIntervals() == null || rg.getOfflineIntervals().isEmpty())) {
+                        overlapsOffline = true;
+                    }
+                    if (overlapsOffline) {
+                        break;
+                    }
+                }
+                if (overlapsOffline) {
+                    copy.setReliable(false);
+                    changed = true;
+                }
+            }
+            updated.add(copy);
+        }
+        if (changed) {
+            runService.replaceSteps(runId, updated);
+        }
     }
 
     private static double roundRate(double v) {
@@ -1586,10 +1839,16 @@ public class RunOrchestrator implements AgentEventListener {
             if (g == null) {
                 continue;
             }
+            String statusToPublish = null;
+            boolean triggerStopAll = false;
+            String stopReason = null;
+            List<Runnable> postLock = new ArrayList<>(2);
             synchronized (ctx) {
                 if (ctx.finalized || g.status.isDone()) {
                     continue;
                 }
+                List<Runnable> prev = AFTER_CTX_LOCK.get();
+                AFTER_CTX_LOCK.set(postLock);
                 MDC.put("run_id", String.valueOf(ctx.runId));
                 try {
                     if (!ctx.startSent) {
@@ -1605,15 +1864,31 @@ public class RunOrchestrator implements AgentEventListener {
                         l.add(new RunGenerator.Interval(g.offlineSince, null));
                         x.setOfflineIntervals(l);
                     });
+                    syncStepsReliability(ctx.runId, g.offlineSince.plusMillis(1));
                     logs.addSystem(ctx.runId, "ERROR", "Генератор " + g.name + " отвалился (DEGRADED). Политика: " + ctx.policy.getTitle()
                             + ". Ступени без этого генератора будут помечены недостоверными.");
-                    broadcaster.publishStatus(ctx.runId, runStatusName(ctx));
+                    statusToPublish = runStatusName(ctx);
                     if (ctx.policy == Run.FailurePolicy.STOP_ALL && !ctx.stopRequested) {
-                        stop(ctx.runId, "отвал генератора " + g.name + " (политика: остановить все)");
+                        triggerStopAll = true;
+                        stopReason = "отвал генератора " + g.name + " (политика: остановить все)";
                     }
                 } finally {
                     MDC.remove("run_id");
+                    if (prev != null) {
+                        AFTER_CTX_LOCK.set(prev);
+                    } else {
+                        AFTER_CTX_LOCK.remove();
+                    }
                 }
+            }
+            for (Runnable r : postLock) {
+                r.run();
+            }
+            if (statusToPublish != null) {
+                broadcaster.publishStatus(ctx.runId, statusToPublish);
+            }
+            if (triggerStopAll) {
+                stop(ctx.runId, stopReason);
             }
         }
     }
@@ -1625,58 +1900,130 @@ public class RunOrchestrator implements AgentEventListener {
             if (g == null) {
                 continue;
             }
+            List<OutboundCmd> toSend = new ArrayList<>();
+            List<Runnable> postLock = new ArrayList<>(2);
+            String statusToPublish = null;
+            boolean triggerStopAll = false;
+            String stopReason = null;
             synchronized (ctx) {
                 if (ctx.finalized || g.status.isDone()) {
                     continue;
                 }
-                if (g.offline) {
-                    g.offline = false;
-                    Instant since = g.offlineSince;
-                    runService.updateGenerator(g.rgId, x -> {
-                        List<RunGenerator.Interval> l = new ArrayList<>(x.getOfflineIntervals());
-                        if (!l.isEmpty() && l.get(l.size() - 1).to() == null) {
-                            l.set(l.size() - 1, new RunGenerator.Interval(l.get(l.size() - 1).from(), Instant.now()));
+                List<Runnable> prev = AFTER_CTX_LOCK.get();
+                AFTER_CTX_LOCK.set(postLock);
+                try {
+                    Instant now = Instant.now();
+                    if (g.offline) {
+                        g.offline = false;
+                        Instant since = g.offlineSince;
+                        runService.updateGenerator(g.rgId, x -> {
+                            List<RunGenerator.Interval> l = new ArrayList<>(x.getOfflineIntervals());
+                            if (!l.isEmpty() && l.get(l.size() - 1).to() == null) {
+                                l.set(l.size() - 1, new RunGenerator.Interval(l.get(l.size() - 1).from(), now));
+                            }
+                            x.setOfflineIntervals(l);
+                        });
+                        syncStepsReliability(ctx.runId, now);
+                        logs.addSystem(ctx.runId, "WARN", "Генератор " + g.name + " вернулся (был недоступен с " + since + ")");
+                    }
+                    // сверка: агент должен знать этот run, иначе k6 погиб вместе с ним (рестарт агента)
+                    Messages.AgentRun agentRun = ev.hello().runs() == null ? null : ev.hello().runs().stream()
+                            .filter(r -> r.runId().equals(String.valueOf(ctx.runId)))
+                            .findFirst().orElse(null);
+                    boolean known = agentRun != null;
+                    if (known && !g.status.isDone()) {
+                        if (agentRun.state() == Messages.AgentRunState.STARTING || agentRun.state() == Messages.AgentRunState.RUNNING) {
+                            g.status = RunGenerator.Status.RUNNING;
+                            runService.updateGenerator(g.rgId, x -> x.setStatus(RunGenerator.Status.RUNNING));
+                        } else if (agentRun.state() == Messages.AgentRunState.STOPPING) {
+                            g.status = RunGenerator.Status.STOPPING;
+                            runService.updateGenerator(g.rgId, x -> x.setStatus(RunGenerator.Status.STOPPING));
+                        } else if (agentRun.state() == Messages.AgentRunState.PREPARED && !ctx.startSent) {
+                            g.status = RunGenerator.Status.PREPARED;
+                            runService.updateGenerator(g.rgId, x -> x.setStatus(RunGenerator.Status.PREPARED));
                         }
-                        x.setOfflineIntervals(l);
-                    });
-                    logs.addSystem(ctx.runId, "WARN", "Генератор " + g.name + " вернулся (был недоступен с " + since + ")");
-                    if (ctx.stopRequested && !g.status.isDone()) {
-                        // остановка была запрошена, пока генератор не отвечал: повторяем команду
-                        sendQuietly(g.genId, ctx.runId, ctx.abortRequested ? "ABORT" : "STOP");
+                    }
+                    if (!known && (g.status == RunGenerator.Status.RUNNING || g.status == RunGenerator.Status.STOPPING
+                            || g.status == RunGenerator.Status.PREPARED || g.status == RunGenerator.Status.PREPARING)) {
+                        g.status = RunGenerator.Status.LOST;
+                        runService.updateGenerator(g.rgId, x -> x.setStatus(RunGenerator.Status.LOST));
+                        syncStepsReliability(ctx.runId, now);
+                        logs.addSystem(ctx.runId, "ERROR", "Агент " + g.name + " не знает этот run (был перезапущен?): генератор потерян");
+                        runService.update(ctx.runId, r -> r.setDegraded(true));
+                        boolean othersActive = ctx.gens.values().stream().anyMatch(x -> !x.status.isDone());
+                        if (othersActive && ctx.policy == Run.FailurePolicy.STOP_ALL && !ctx.stopRequested) {
+                            triggerStopAll = true;
+                            stopReason = "потеря генератора " + g.name + " (политика: остановить все)";
+                        }
+                        refreshLiveSnapshot(ctx);
+                        checkDone(ctx);
+                    } else {
+                        if (ctx.stopRequested && !g.status.isDone()) {
+                            boolean preStart = !ctx.startSent && !g.startSent
+                                    && (g.status == RunGenerator.Status.PREPARING || g.status == RunGenerator.Status.PREPARED);
+                            String stopKind = preStart ? "CANCEL_PREPARE" : (ctx.abortRequested ? "ABORT" : "STOP");
+                            OutboundCmd q = buildQuietCmd(g.genId, g.name, ctx.runId, stopKind);
+                            if (q != null) {
+                                toSend.add(q);
+                            }
+                        } else if (!ctx.stopRequested && g.status == RunGenerator.Status.RUNNING && g.genId > 0) {
+                            // Досылаем актуальное состояние живого управления / VU / паузы вернувшемуся RUNNING-агенту
+                            AgentSession session = registry.getReady(g.genId).orElse(null);
+                            if (session != null) {
+                                Run run = runService.get(ctx.runId);
+                                var livePlan = RunService.livePlan(run);
+                                String rid = String.valueOf(ctx.runId);
+                                if (livePlan != null) {
+                                    String planJson = (ctx.liveCustomMix && !ctx.liveOpRates.isEmpty())
+                                            ? livePlan.planJson(ctx.liveOpRates)
+                                            : livePlan.planJson();
+                                    int effVus = ctx.softPaused ? 0 : Math.max(0, ctx.lastTargetVus);
+                                    String cmdId = UUID.randomUUID().toString();
+                                    toSend.add(new OutboundCmd(session, ctx.runId, g.genId, g.name, cmdId, "LIVE_PLAN",
+                                            new Messages.LivePlan(cmdId, rid, planJson, effVus), true));
+                                } else if (ctx.externallyControlled) {
+                                    if (ctx.softPaused) {
+                                        String cmdId = UUID.randomUUID().toString();
+                                        Message msg = ctx.gens.size() > 1
+                                                ? new Messages.ScaleVus(cmdId, rid, 0)
+                                                : new Messages.Pause(cmdId, rid);
+                                        toSend.add(new OutboundCmd(session, ctx.runId, g.genId, g.name, cmdId,
+                                                ctx.gens.size() > 1 ? "SCALE_VUS" : "PAUSE", msg, true));
+                                    } else {
+                                        if (ctx.gens.size() == 1) {
+                                            String resumeId = UUID.randomUUID().toString();
+                                            toSend.add(new OutboundCmd(session, ctx.runId, g.genId, g.name, resumeId, "RESUME",
+                                                    new Messages.Resume(resumeId, rid), true));
+                                        }
+                                        if (ctx.lastTargetVus >= 0) {
+                                            String scaleId = UUID.randomUUID().toString();
+                                            toSend.add(new OutboundCmd(session, ctx.runId, g.genId, g.name, scaleId, "SCALE_VUS",
+                                                    new Messages.ScaleVus(scaleId, rid, Math.max(0, ctx.lastTargetVus)), true));
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                        refreshLiveSnapshot(ctx);
+                        statusToPublish = runStatusName(ctx);
+                    }
+                } finally {
+                    if (prev != null) {
+                        AFTER_CTX_LOCK.set(prev);
+                    } else {
+                        AFTER_CTX_LOCK.remove();
                     }
                 }
-                // сверка: агент должен знать этот run, иначе k6 погиб вместе с ним (рестарт агента)
-                Messages.AgentRun agentRun = ev.hello().runs() == null ? null : ev.hello().runs().stream()
-                        .filter(r -> r.runId().equals(String.valueOf(ctx.runId)))
-                        .findFirst().orElse(null);
-                boolean known = agentRun != null;
-                if (known && !g.status.isDone()) {
-                    if (agentRun.state() == Messages.AgentRunState.STARTING || agentRun.state() == Messages.AgentRunState.RUNNING) {
-                        g.status = RunGenerator.Status.RUNNING;
-                        runService.updateGenerator(g.rgId, x -> x.setStatus(RunGenerator.Status.RUNNING));
-                    } else if (agentRun.state() == Messages.AgentRunState.STOPPING) {
-                        g.status = RunGenerator.Status.STOPPING;
-                        runService.updateGenerator(g.rgId, x -> x.setStatus(RunGenerator.Status.STOPPING));
-                    } else if (agentRun.state() == Messages.AgentRunState.PREPARED && !ctx.startSent) {
-                        g.status = RunGenerator.Status.PREPARED;
-                        runService.updateGenerator(g.rgId, x -> x.setStatus(RunGenerator.Status.PREPARED));
-                    }
-                }
-                if (!known && (g.status == RunGenerator.Status.RUNNING || g.status == RunGenerator.Status.STOPPING
-                        || g.status == RunGenerator.Status.PREPARED || g.status == RunGenerator.Status.PREPARING)) {
-                    g.status = RunGenerator.Status.LOST;
-                    runService.updateGenerator(g.rgId, x -> x.setStatus(RunGenerator.Status.LOST));
-                    logs.addSystem(ctx.runId, "ERROR", "Агент " + g.name + " не знает этот run (был перезапущен?): генератор потерян");
-                    runService.update(ctx.runId, r -> r.setDegraded(true));
-                    boolean othersActive = ctx.gens.values().stream().anyMatch(x -> !x.status.isDone());
-                    if (othersActive && ctx.policy == Run.FailurePolicy.STOP_ALL && !ctx.stopRequested) {
-                        stop(ctx.runId, "потеря генератора " + g.name + " (политика: остановить все)");
-                    }
-                    refreshLiveSnapshot(ctx);
-                    checkDone(ctx);
-                    continue;
-                }
-                refreshLiveSnapshot(ctx);
+            }
+            for (Runnable r : postLock) {
+                r.run();
+            }
+            dispatchAllQuietly(toSend);
+            if (statusToPublish != null) {
+                broadcaster.publishStatus(ctx.runId, statusToPublish);
+            }
+            if (triggerStopAll) {
+                stop(ctx.runId, stopReason);
             }
         }
     }
@@ -1750,31 +2097,56 @@ public class RunOrchestrator implements AgentEventListener {
         if (ctx == null) {
             return;
         }
+        String statusToPublish = null;
         synchronized (ctx) {
             Run run = runService.get(runId);
             if (run.getInitSec() != null || ctx.plannedStart == null) {
                 return;
             }
-            long delta = Math.max(0, Duration.between(ctx.plannedStart, actualStart).getSeconds());
+            Instant oldPlannedStart = ctx.plannedStart;
+            long delta = Math.max(0, Duration.between(oldPlannedStart, actualStart).getSeconds());
             if (delta < REANCHOR_MIN_SEC) {
                 runService.update(runId, r -> r.setInitSec((int) delta));
                 ctx.anchored = true;
                 return;
             }
-            Instant newStart = ctx.plannedStart.plusSeconds(delta);
-            List<RunStep> shifted = new ArrayList<>();
-            for (RunStep s : runService.stepsOf(runId)) {
+            Instant newStart = oldPlannedStart.plusSeconds(delta);
+            List<RunStep> existing = new ArrayList<>(runService.stepsOf(runId));
+            existing.sort(java.util.Comparator.comparingInt(RunStep::getStepNo));
+            boolean dynamicControl = ctx.externallyControlled || RunService.livePlan(run) != null || ctx.liveStepsModified;
+            List<RunStep> shifted = new ArrayList<>(existing.size());
+            for (int i = 0; i < existing.size(); i++) {
+                RunStep s = existing.get(i);
                 RunStep n = copyStep(s);
-                n.setRampStartAt(s.getRampStartAt().plusSeconds(delta));
-                n.setHoldStartAt(s.getHoldStartAt().plusSeconds(delta));
-                n.setHoldEndAt(s.getHoldEndAt().plusSeconds(delta));
+                if (!dynamicControl) {
+                    // Статический многоступенчатый сценарий k6: все ступени рассчитаны от plannedStart
+                    n.setRampStartAt(s.getRampStartAt().plusSeconds(delta));
+                    n.setHoldStartAt(s.getHoldStartAt().plusSeconds(delta));
+                    n.setHoldEndAt(s.getHoldEndAt().plusSeconds(delta));
+                } else {
+                    // В живом / externally-controlled режиме уже записанные wall-clock переходы не сдвигаем в будущее:
+                    // двигаем только старт 1-й ступени (если он производный от plannedStart) и открытый конец прогона у последней ступени.
+                    boolean isFirst = (i == 0);
+                    boolean isLast = (i == existing.size() - 1);
+                    Instant updatedEnd = isLast ? s.getHoldEndAt().plusSeconds(delta) : s.getHoldEndAt();
+                    n.setHoldEndAt(updatedEnd);
+                    if (isFirst && !s.getRampStartAt().isAfter(oldPlannedStart)) {
+                        Instant shiftedRamp = s.getRampStartAt().plusSeconds(delta);
+                        Instant shiftedHold = s.getHoldStartAt().plusSeconds(delta);
+                        n.setRampStartAt(shiftedRamp.isAfter(updatedEnd) ? updatedEnd : shiftedRamp);
+                        n.setHoldStartAt(shiftedHold.isAfter(updatedEnd) ? updatedEnd : shiftedHold);
+                    }
+                }
                 shifted.add(n);
             }
             runService.updatePlannedStartAndSteps(runId, newStart, (int) delta, shifted);
             ctx.plannedStart = newStart;
             ctx.anchored = true;
             logs.addSystem(runId, "INFO", "Инициализация скрипта k6 заняла " + delta + " с: шкала запуска сдвинута на реальное начало нагрузки");
-            broadcaster.publishStatus(runId, runStatusName(ctx));
+            statusToPublish = runStatusName(ctx);
+        }
+        if (statusToPublish != null) {
+            broadcaster.publishStatus(runId, statusToPublish);
         }
     }
 
@@ -1817,16 +2189,67 @@ public class RunOrchestrator implements AgentEventListener {
                 return null;
             }
             Ctx ctx = newCtx(run, runService.snapshot(run));
+            Map<String, Object> req = run.getRequest() != null ? run.getRequest() : Map.of();
+            var livePlan = RunService.livePlan(run);
+            List<RunGenerator> dbGens = runService.generatorsOf(runId);
             List<RunStep> existingSteps = runService.stepsOf(runId);
+            RunStep lastStep = null;
             if (existingSteps != null && !existingSteps.isEmpty()) {
-                RunStep lastStep = existingSteps.stream().max(java.util.Comparator.comparingInt(RunStep::getStepNo)).orElse(null);
+                if (existingSteps.size() > 1) {
+                    ctx.liveStepsModified = true;
+                }
+                lastStep = existingSteps.stream().max(java.util.Comparator.comparingInt(RunStep::getStepNo)).orElse(null);
                 if (lastStep != null && lastStep.getOpRates() != null && !lastStep.getOpRates().isEmpty()) {
                     ctx.liveOpRates.putAll(lastStep.getOpRates());
                 }
             }
+            // Восстанавливаем softPaused, liveCustomMix и lastTargetVus из run.request либо по последним ступеням и счётчикам генераторов
+            if (req.get("softPaused") instanceof Boolean sp) {
+                ctx.softPaused = sp;
+            } else if (lastStep != null && lastStep.getLevelPct() == 0.0
+                    && lastStep.getLabel() != null && lastStep.getLabel().contains("пауза")) {
+                ctx.softPaused = true;
+            }
+            if (req.get("liveCustomMix") instanceof Boolean lcm) {
+                ctx.liveCustomMix = lcm;
+            } else if (livePlan != null && lastStep != null && !ctx.liveOpRates.isEmpty() && lastStep.getLevelPct() > 0) {
+                double stepPct = lastStep.getLevelPct();
+                for (var op : livePlan.ops()) {
+                    double expectedProp = roundRate(op.ratePerSec() * stepPct / 100.0);
+                    double actualRate = ctx.liveOpRates.getOrDefault(op.name(), expectedProp);
+                    if (Math.abs(actualRate - expectedProp) > 1e-2) {
+                        ctx.liveCustomMix = true;
+                        break;
+                    }
+                }
+            }
+            if (req.get("lastTargetVus") instanceof Number tv && tv.intValue() >= 0) {
+                ctx.lastTargetVus = tv.intValue();
+            } else if (livePlan != null && lastStep != null) {
+                if (!ctx.softPaused) {
+                    ctx.lastTargetVus = livePlan.vusFor(lastStep.getLevelPct());
+                } else if (existingSteps != null) {
+                    RunStep prevActive = existingSteps.stream()
+                            .filter(s -> s.getLevelPct() > 0)
+                            .max(java.util.Comparator.comparingInt(RunStep::getStepNo))
+                            .orElse(null);
+                    if (prevActive != null) {
+                        ctx.lastTargetVus = livePlan.vusFor(prevActive.getLevelPct());
+                    } else if (req.get(RunService.LIVE_KEY) instanceof Map<?, ?> lm && lm.get("startPct") instanceof Number sn) {
+                        ctx.lastTargetVus = livePlan.vusFor(sn.doubleValue());
+                    }
+                }
+            } else if (ctx.externallyControlled) {
+                long lastVusSum = dbGens.stream()
+                        .mapToLong(rg -> rg.getLastVus() != null ? Math.max(0L, rg.getLastVus()) : 0L)
+                        .sum();
+                if (lastVusSum > 0) {
+                    ctx.lastTargetVus = (int) lastVusSum;
+                }
+            }
             Instant recoveredAt = Instant.now();
             boolean missingGeneratorDetected = false;
-            for (RunGenerator rg : runService.generatorsOf(runId)) {
+            for (RunGenerator rg : dbGens) {
                 GenCtx g = genCtx(rg);
                 if (rg.getGeneratorId() == null) {
                     g.offline = true;
@@ -1867,10 +2290,11 @@ public class RunOrchestrator implements AgentEventListener {
                     ctx.startTimer = scheduler.schedule(() -> onStartTime(runId), Math.max(0, Duration.between(Instant.now(), run.getPlannedStartAt()).toMillis()), TimeUnit.MILLISECONDS);
                 } else if (run.getStatus() == RunStatus.STOPPING) {
                     ctx.stopRequested = true;
+                    ctx.abortRequested = run.getStopReason() != null && run.getStopReason().contains("(Abort)");
                     ctx.stopRequestedAt = Instant.now();
                     for (GenCtx g : ctx.gens.values()) {
                         if (!g.status.isDone() && !g.offline && g.genId > 0) {
-                            sendQuietly(g.genId, runId, "STOP");
+                            sendQuietly(g.genId, runId, ctx.abortRequested ? "ABORT" : "STOP");
                         }
                     }
                     ctx.escalation = scheduler.schedule(() -> escalate(runId), ctx.gracefulStopSec + 60L, TimeUnit.SECONDS);
@@ -1882,7 +2306,7 @@ public class RunOrchestrator implements AgentEventListener {
                         if (g.status.isDone() || g.genId <= 0) {
                             continue;
                         }
-                        var sOpt = registry.get(g.genId);
+                        var sOpt = registry.getReady(g.genId);
                         if (sOpt.isPresent() && sOpt.get().lastHello() != null) {
                             Messages.Hello hello = sOpt.get().lastHello();
                             Messages.AgentRun agentRun = hello.runs() == null ? null : hello.runs().stream()

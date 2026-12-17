@@ -128,7 +128,9 @@ public final class DocxBuilder {
             }
             body.append("</w:tcPr><w:p><w:pPr><w:spacing w:after=\"0\"/></w:pPr><w:r><w:rPr><w:sz w:val=\"17\"/>")
                     .append(bold ? "<w:b/>" : "").append(color != null ? "<w:color w:val=\"" + color + "\"/>" : "")
-                    .append("</w:rPr><w:t xml:space=\"preserve\">").append(esc(c)).append("</w:t></w:r></w:p></w:tc>");
+                    .append("</w:rPr>");
+            appendTextRuns(body, c);
+            body.append("</w:r></w:p></w:tc>");
         }
         body.append("</w:tr>");
     }

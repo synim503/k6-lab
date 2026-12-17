@@ -55,6 +55,11 @@ import {
   parseStepsFromStages,
   stepUnitShort,
 } from '@/components/load/StageConstructor';
+import {
+  buildMergedChartVars,
+  expandChartPromqlWithValues,
+  expandChartTitleWithValues,
+} from '@/lib/promVariables';
 import { ScriptHead } from './ScriptHead';
 import { fmtDurationSec, fmtShortDate, naturalCompare, parseDurationToSec, sortProfilesSmart } from '@/lib/utils';
 import {
@@ -106,91 +111,6 @@ const EXECUTORS = [
   { value: 'shared-iterations', short: 'Общие итерации', label: 'shared-iterations — общее число итераций' },
   { value: 'externally-controlled', short: 'REST API k6', label: 'externally-controlled — через REST API' },
 ];
-
-const CHART_VAR_TOKEN_RE =
-  /\$\{([A-Za-z_][A-Za-z0-9_]*)(?::[^}]*)?\}|\$([A-Za-z_][A-Za-z0-9_]*)|\[\[([A-Za-z_][A-Za-z0-9_]*)(?::\w+)?\]\]/g;
-
-function buildMergedChartVars(
-  globalVars: Record<string, string>,
-  chartLocalVars?: Record<string, unknown> | null
-): Record<string, string> {
-  const out: Record<string, string> = {};
-  for (const [k, v] of Object.entries(globalVars)) {
-    const clean = k.trim().replace(/^\$/, '');
-    if (clean) out[clean] = v ?? '';
-  }
-  if (chartLocalVars && typeof chartLocalVars === 'object') {
-    for (const [k, v] of Object.entries(chartLocalVars)) {
-      const clean = k.trim().replace(/^\$/, '');
-      if (clean && v !== undefined && v !== null) {
-        out[clean] = String(v);
-      }
-    }
-  }
-  return out;
-}
-
-function expandChartPromqlWithValues(
-  promql: string,
-  vars: Record<string, string>
-): { promql: string; unresolvedVars: string[] } {
-  if (!promql) return { promql: '', unresolvedVars: [] };
-
-  const matcherUpgraded = promql.replace(
-    /([a-zA-Z_][a-zA-Z0-9_]*\s*)(!?)=(?!~)(\s*)(["'])(\$\{([A-Za-z_][A-Za-z0-9_]*)(?::[^}]*)?\}|\$([A-Za-z_][A-Za-z0-9_]*)|\[\[([A-Za-z_][A-Za-z0-9_]*)(?::\w+)?\]\])\4/g,
-    (full, lhs, bang, sp, quote, varExpr, g1, g2, g3) => {
-      const name = g1 || g2 || g3;
-      if (name && Object.prototype.hasOwnProperty.call(vars, name)) {
-        const rawVal = vars[name] ?? '';
-        const val = rawVal === '$__all' ? '.*' : rawVal;
-        if (val === '.*' || val === '.+' || val.includes('|')) {
-          return `${lhs}${bang}=~${sp}${quote}${varExpr}${quote}`;
-        }
-      }
-      return full;
-    }
-  );
-
-  const unresolved = new Set<string>();
-  const expanded = matcherUpgraded.replace(CHART_VAR_TOKEN_RE, (full, g1, g2, g3) => {
-    const name: string = g1 || g2 || g3;
-    if (name === '__interval' || name === '__rate_interval' || name === '__range') {
-      return '{range}';
-    }
-    if (name === '__range_s') {
-      return '{range_s}';
-    }
-    if (name === '__interval_ms' || name === '__range_ms') {
-      return '{range_ms}';
-    }
-    if (name === '__all') {
-      return '.*';
-    }
-    if (Object.prototype.hasOwnProperty.call(vars, name)) {
-      const val = vars[name] ?? '';
-      return val === '$__all' ? '.*' : val;
-    }
-    unresolved.add(name);
-    return full;
-  });
-
-  return { promql: expanded, unresolvedVars: Array.from(unresolved) };
-}
-
-function expandChartTitleWithValues(title: string, vars: Record<string, string>): string {
-  if (!title) return '';
-  return title.replace(CHART_VAR_TOKEN_RE, (full, g1, g2, g3) => {
-    const name: string = g1 || g2 || g3;
-    if (Object.prototype.hasOwnProperty.call(vars, name)) {
-      const rawVal = vars[name];
-      if (rawVal !== undefined && rawVal !== null && !rawVal.includes('{')) {
-        const val = rawVal === '$__all' ? '.*' : rawVal;
-        return val === '.*' ? 'все' : val;
-      }
-    }
-    return full;
-  });
-}
 
 const EXAMPLE_IMPORT_JSON = JSON.stringify(
   {
@@ -336,7 +256,10 @@ function applyWarmupTransitionToOp(
           break;
         }
       }
-      const warmTarget = Math.max(1, Math.round(firstMainTarget));
+      const warmTarget =
+        firstMainTarget > 0 && firstMainTarget < 1
+          ? Number(firstMainTarget.toFixed(3))
+          : Math.max(1, Math.round(firstMainTarget));
       if (hadWarmStage && stages.length > 0) {
         const keepDur = !forceGlobalDur && stages[0]?.duration ? stages[0].duration : dur;
         stages[0] = { duration: keepDur, target: warmTarget };
@@ -346,8 +269,8 @@ function applyWarmupTransitionToOp(
       // Если 1-я ступень идёт парой (переход -> полка) на том же уровне warmTarget, обнуляем лишний переход после прогрева
       if (
         stages.length >= 3 &&
-        Math.round(Number(stages[1]?.target) || 0) === warmTarget &&
-        Math.round(Number(stages[2]?.target) || 0) === warmTarget
+        Math.abs((Number(stages[1]?.target) || 0) - warmTarget) < 1e-6 &&
+        Math.abs((Number(stages[2]?.target) || 0) - warmTarget) < 1e-6
       ) {
         stages[1] = { ...stages[1], duration: '0s' };
       }
@@ -382,6 +305,7 @@ interface TrajectoryPoint {
 function sampleTrajectoryLeft(pts: TrajectoryPoint[], tSec: number): number {
   if (!pts.length) return 0;
   if (tSec < pts[0].t - 1e-6) return 0;
+  if (pts[0].t > 1e-6 && tSec <= pts[0].t + 1e-6) return 0;
   if (tSec > pts[pts.length - 1].t + 1e-6) return 0;
 
   for (let i = 0; i < pts.length; i++) {
@@ -534,6 +458,71 @@ function buildOpSummary(op: any, globalWarmDur: string) {
   };
 }
 
+interface TimelineSamplePoint {
+  xMin: number;
+  sec: number;
+  side: 'left' | 'right';
+}
+
+function buildTimelineSamplePoints(
+  breakpointsSec: Set<number>,
+  cliffSec: Set<number>,
+  maxDurSec: number
+): TimelineSamplePoint[] {
+  const sortedSec = Array.from(breakpointsSec).sort((a, b) => a - b);
+  const samples: TimelineSamplePoint[] = [];
+  for (const sec of sortedSec) {
+    const isGlobalEnd = Math.abs(sec - maxDurSec) <= 1e-3;
+    if (isGlobalEnd && sec > 0) {
+      samples.push({
+        xMin: Math.round((sec / 60) * 100000) / 100000,
+        sec,
+        side: 'left',
+      });
+    } else if (cliffSec.has(sec) && sec > 0) {
+      samples.push({
+        xMin: Math.round(((sec - 0.001) / 60) * 100000) / 100000,
+        sec,
+        side: 'left',
+      });
+      samples.push({
+        xMin: Math.round((sec / 60) * 100000) / 100000,
+        sec,
+        side: 'right',
+      });
+    } else {
+      samples.push({
+        xMin: Math.round((sec / 60) * 100000) / 100000,
+        sec,
+        side: 'right',
+      });
+    }
+  }
+  return samples;
+}
+
+function computePeakSumAcrossSamples(
+  trajectories: TrajectoryPoint[][],
+  samples: TimelineSamplePoint[],
+  maxDurSec: number
+): number {
+  if (trajectories.length === 0 || samples.length === 0) return 0;
+  let peak = 0;
+  for (let s = 0; s < samples.length; s++) {
+    const smp = samples[s];
+    let sum = 0;
+    for (let i = 0; i < trajectories.length; i++) {
+      const pts = trajectories[i];
+      sum +=
+        smp.side === 'left'
+          ? sampleTrajectoryLeft(pts, smp.sec)
+          : sampleTrajectoryRight(pts, smp.sec, maxDurSec);
+    }
+    if (sum > peak) peak = sum;
+  }
+  return peak;
+}
+
 function summarizeProfileData(data: any, activeFnSet?: Set<string> | null) {
   const ops = (data?.operations || data?.ops || []).filter(
     (o: any) =>
@@ -541,60 +530,104 @@ function summarizeProfileData(data: any, activeFnSet?: Set<string> | null) {
       (!activeFnSet || activeFnSet.size === 0 || !o.execFn || activeFnSet.has(String(o.execFn).trim()))
   );
   const gens = Math.max(1, Number(data?.generatorCount) || 1);
-  let peakRate = 0;
-  let peakVu = 0;
   let maxDurSec = 0;
   let warmup = data?.baseWarmupDuration || '';
+  const breakpointsSec = new Set<number>([0]);
+  const cliffSec = new Set<number>();
+  const rateTrajectories: TrajectoryPoint[][] = [];
+  const vuTrajectories: TrajectoryPoint[][] = [];
+
+  const addBp = (sec: number, isCliff = false) => {
+    if (!Number.isFinite(sec) || sec < 0) return;
+    const rounded = Math.round(sec * 1000) / 1000;
+    breakpointsSec.add(rounded);
+    if (isCliff && rounded > 0) cliffSec.add(rounded);
+  };
 
   ops.forEach((o: any) => {
     const ex = o.executor || 'ramping-arrival-rate';
     const sc = o.scenario || {};
     const startSec = parseDurationToSec(sc.startTime);
+    addBp(startSec, startSec > 0);
     if (!warmup) {
       if (sc.warmup?.duration) warmup = sc.warmup.duration;
       else if (sc.warmup?.stages && sc.stages?.[0]?.duration) warmup = sc.stages[0].duration;
     }
     if (ex === 'constant-arrival-rate') {
       const tu = Math.max(1, parseDurationToSec(sc.timeUnit || '1s'));
-      peakRate += (Number(sc.rate) || 0) / tu;
+      const r = (Number(sc.rate) || 0) / tu;
       const pre = (Number(sc.preAllocatedVUs) || 0) * gens;
-      peakVu += Math.max(pre, (Number(sc.maxVUs || sc.preAllocatedVUs) || 0) * gens);
-      maxDurSec = Math.max(maxDurSec, startSec + parseDurationToSec(sc.duration) + parseDurationToSec(sc.warmup?.duration));
+      const mx = Math.max(pre, (Number(sc.maxVUs || sc.preAllocatedVUs) || 0) * gens);
+      const dur = Math.max(0, parseDurationToSec(sc.duration || '5m'));
+      const endSec = startSec + dur;
+      addBp(endSec, true);
+      maxDurSec = Math.max(maxDurSec, endSec);
+      rateTrajectories.push([{ t: startSec, v: r }, { t: endSec, v: r }]);
+      vuTrajectories.push([{ t: startSec, v: mx }, { t: endSec, v: mx }]);
     } else if (ex === 'ramping-arrival-rate') {
       const tu = Math.max(1, parseDurationToSec(sc.timeUnit || '1s'));
-      let opPeak = (Number(sc.startRate) || 0) / tu;
-      let dur = startSec;
+      let curT = startSec;
+      const pts: TrajectoryPoint[] = [{ t: curT, v: (Number(sc.startRate) || 0) / tu }];
       (sc.stages || []).forEach((st: any) => {
-        dur += parseDurationToSec(st.duration);
+        const d = parseDurationToSec(st.duration);
         const r = (Number(st.target) || 0) / tu;
-        if (r > opPeak) opPeak = r;
+        if (d <= 0) {
+          addBp(curT, true);
+          pts.push({ t: curT, v: r });
+        } else {
+          curT += d;
+          addBp(curT);
+          pts.push({ t: curT, v: r });
+        }
       });
-      peakRate += opPeak;
+      addBp(curT, true);
       const pre = (Number(sc.preAllocatedVUs) || 0) * gens;
-      peakVu += Math.max(pre, (Number(sc.maxVUs || sc.preAllocatedVUs) || 0) * gens);
-      maxDurSec = Math.max(maxDurSec, dur);
+      const mx = Math.max(pre, (Number(sc.maxVUs || sc.preAllocatedVUs) || 0) * gens);
+      maxDurSec = Math.max(maxDurSec, curT);
+      rateTrajectories.push(pts);
+      vuTrajectories.push([{ t: startSec, v: mx }, { t: curT, v: mx }]);
     } else if (ex === 'ramping-vus') {
-      let opPeak = Number(sc.startVUs) || 0;
-      let dur = startSec;
+      let curT = startSec;
+      const pts: TrajectoryPoint[] = [{ t: curT, v: Number(sc.startVUs) || 0 }];
       (sc.stages || []).forEach((st: any) => {
-        dur += parseDurationToSec(st.duration);
-        if ((Number(st.target) || 0) > opPeak) opPeak = Number(st.target) || 0;
+        const d = parseDurationToSec(st.duration);
+        const v = Number(st.target) || 0;
+        if (d <= 0) {
+          addBp(curT, true);
+          pts.push({ t: curT, v });
+        } else {
+          curT += d;
+          addBp(curT);
+          pts.push({ t: curT, v });
+        }
       });
-      peakVu += opPeak;
-      maxDurSec = Math.max(maxDurSec, dur);
+      addBp(curT, true);
+      maxDurSec = Math.max(maxDurSec, curT);
+      vuTrajectories.push(pts);
     } else if (ex === 'externally-controlled') {
       const rawV = Number(sc.vus) || 0;
       const v = gens > 1 && rawV > 0 ? Math.max(gens, rawV) : rawV;
       const mx = sc.maxVUs != null ? (Number(sc.maxVUs) || 0) * gens : v;
-      peakVu += Math.max(v, mx);
-      maxDurSec = Math.max(maxDurSec, startSec + parseDurationToSec(sc.duration || sc.maxDuration) + parseDurationToSec(sc.warmup?.duration));
+      const opVu = Math.max(v, mx);
+      const dur = Math.max(0, parseDurationToSec(sc.duration || sc.maxDuration || '5m'));
+      const endSec = startSec + dur;
+      addBp(endSec, true);
+      maxDurSec = Math.max(maxDurSec, endSec);
+      vuTrajectories.push([{ t: startSec, v: opVu }, { t: endSec, v: opVu }]);
     } else {
       const rawV = Number(sc.vus) || 0;
       const v = gens > 1 && rawV > 0 ? Math.max(gens, rawV) : rawV;
-      peakVu += v;
-      maxDurSec = Math.max(maxDurSec, startSec + parseDurationToSec(sc.duration || sc.maxDuration) + parseDurationToSec(sc.warmup?.duration));
+      const dur = Math.max(0, parseDurationToSec(sc.duration || sc.maxDuration || '5m'));
+      const endSec = startSec + dur;
+      addBp(endSec, true);
+      maxDurSec = Math.max(maxDurSec, endSec);
+      vuTrajectories.push([{ t: startSec, v }, { t: endSec, v }]);
     }
   });
+
+  const samples = buildTimelineSamplePoints(breakpointsSec, cliffSec, maxDurSec);
+  const peakRate = computePeakSumAcrossSamples(rateTrajectories, samples, maxDurSec);
+  const peakVu = Math.round(computePeakSumAcrossSamples(vuTrajectories, samples, maxDurSec));
 
   const envCnt = data?.env ? Object.keys(data.env).length : 0;
   return {
@@ -629,7 +662,547 @@ function formatEnvRows(rows: { k: string; v: string }[]): string {
     .join('\n');
 }
 
-export function LoadStudioPage() {
+let nextLoadOpUid = 0;
+function mkLoadOpUid(): string {
+  return `op-${++nextLoadOpUid}`;
+}
+
+function buildOpsLoadFingerprint(ops: any[]): string {
+  return JSON.stringify(
+    ops.map((o) => {
+      const sc = o?.scenario || {};
+      return [
+        !!o?.enabled,
+        o?.name || '',
+        o?.execFn || '',
+        o?.executor || 'ramping-arrival-rate',
+        sc.startTime || '',
+        sc.timeUnit || '',
+        sc.rate ?? null,
+        sc.startRate ?? null,
+        sc.duration || '',
+        sc.maxDuration || '',
+        sc.preAllocatedVUs ?? null,
+        sc.maxVUs ?? null,
+        sc.vus ?? null,
+        sc.startVUs ?? null,
+        sc.iterations ?? null,
+        sc.warmup ?? null,
+        sc.stages ?? null,
+      ];
+    })
+  );
+}
+
+interface LoadOperationCardProps {
+  op: any;
+  idx: number;
+  stageKey: string;
+  collapsed: boolean;
+  advOpen: boolean;
+  warmupOn: boolean;
+  warmupDur: string;
+  generatorCount: number;
+  hasCopiedScenario: boolean;
+  canPushSlaToProfiles: boolean;
+  canRemove: boolean;
+  onToggleCollapse: (idx: number) => void;
+  onToggleAdv: (idx: number) => void;
+  onUpdateOp: (idx: number, patch: any) => void;
+  onUpdateScenario: (idx: number, patch: any) => void;
+  onUpdateScenarioKvRows: (idx: number, kvField: 'env' | 'tags', nextRows: { k: string; v: string }[]) => void;
+  onSwitchExecutor: (idx: number, nextEx: string) => void;
+  onCopyScenario: (idx: number) => void;
+  onPasteScenario: (idx: number) => void;
+  onDuplicateOp: (idx: number) => void;
+  onRemoveOp: (idx: number) => void;
+  onOpenPushSla: () => void;
+}
+
+const LoadOperationCard = React.memo(function LoadOperationCard({
+  op,
+  idx,
+  stageKey,
+  collapsed,
+  advOpen,
+  warmupDur,
+  generatorCount,
+  hasCopiedScenario,
+  canPushSlaToProfiles,
+  canRemove,
+  onToggleCollapse,
+  onToggleAdv,
+  onUpdateOp,
+  onUpdateScenario,
+  onUpdateScenarioKvRows,
+  onSwitchExecutor,
+  onCopyScenario,
+  onPasteScenario,
+  onDuplicateOp,
+  onRemoveOp,
+  onOpenPushSla,
+}: LoadOperationCardProps) {
+  const ex = op.executor || 'ramping-arrival-rate';
+  const sc = op.scenario || {};
+  const isRamping = isRampingExecutor(ex);
+  const isArrival = ex.includes('arrival');
+  const summary = useMemo(() => (collapsed ? buildOpSummary(op, warmupDur) : null), [collapsed, op, warmupDur]);
+
+  const envList: { k: string; v: string }[] = Array.isArray(op._envRows)
+    ? op._envRows
+    : Object.entries(sc.env || {}).map(([k, v]) => ({ k, v: String(v ?? '') }));
+  const tagsList: { k: string; v: string }[] = Array.isArray(op._tagsRows)
+    ? op._tagsRows
+    : Object.entries(sc.tags || {}).map(([k, v]) => ({ k, v: String(v ?? '') }));
+
+  const advCount =
+    (sc.startTime ? 1 : 0) +
+    (sc.gracefulStop ? 1 : 0) +
+    (sc.gracefulRampDown ? 1 : 0) +
+    envList.filter((r) => r.k.trim()).length +
+    tagsList.filter((r) => r.k.trim()).length;
+
+  return (
+    <Card className={`overflow-hidden ${!op.enabled ? 'opacity-65' : ''}`}>
+      <div className="flex flex-wrap items-center gap-2 bg-slate-50/80 px-3.5 py-2.5 border-b border-slate-100">
+        <button
+          type="button"
+          onClick={() => onToggleCollapse(idx)}
+          className="rounded p-1 text-slate-500 hover:bg-slate-200/60 cursor-pointer"
+        >
+          {collapsed ? <ChevronRight className="h-4 w-4" /> : <ChevronDown className="h-4 w-4" />}
+        </button>
+        <Switch checked={!!op.enabled} onChange={(v) => onUpdateOp(idx, { enabled: v })} />
+        <span
+          className="h-2.5 w-2.5 rounded-full shrink-0"
+          style={{ backgroundColor: COLORS[idx % COLORS.length] }}
+        />
+        <code className="text-xs font-semibold text-indigo-700 bg-indigo-50 px-2 py-0.5 rounded">
+          {op.execFn}()
+        </code>
+        <Input
+          value={op.name || ''}
+          onChange={(e) => onUpdateOp(idx, { name: e.target.value })}
+          placeholder="Название сценария"
+          className="h-8 w-44 text-xs font-medium bg-white"
+        />
+        {!collapsed ? (
+          <Select
+            value={ex}
+            onChange={(e) => onSwitchExecutor(idx, e.target.value)}
+            className="h-8 text-xs w-72 bg-white"
+          >
+            {EXECUTORS.map((eItem) => (
+              <option key={eItem.value} value={eItem.value}>
+                {eItem.label}
+              </option>
+            ))}
+          </Select>
+        ) : (
+          summary && (
+            <div
+              onClick={() => onToggleCollapse(idx)}
+              className="flex flex-wrap items-center gap-1.5 text-[11px] cursor-pointer"
+            >
+              <Badge variant="neutral">{summary.shortExec}</Badge>
+              <span className="rounded-md bg-white border border-slate-200 px-2 py-0.5 font-mono font-semibold text-slate-800">
+                {summary.trajectory}
+              </span>
+              <span className="text-slate-500">⏱ {summary.durText}</span>
+              {(sc.warmup?.duration || sc.warmup?.stages) && (
+                <Badge variant="warning">
+                  🔥 {sc.warmup?.duration || sc.stages?.[0]?.duration || warmupDur}
+                </Badge>
+              )}
+              <span className="text-slate-400">
+                SLA p{op.slaPercentile || 95} ≤ {op.slaThresholdMs ?? 1000}мс · ош. ≤ {op.maxErrorPct ?? 1}%
+              </span>
+            </div>
+          )
+        )}
+
+        <div className="ml-auto flex items-center gap-1">
+          <Button
+            variant="ghost"
+            size="xs"
+            title="Скопировать настройки сценария в буфер"
+            onClick={() => onCopyScenario(idx)}
+          >
+            <ClipboardCopy className="h-3.5 w-3.5" />
+          </Button>
+          {hasCopiedScenario && (
+            <Button
+              variant="ghost"
+              size="xs"
+              title="Вставить скопированный сценарий"
+              onClick={() => onPasteScenario(idx)}
+            >
+              <ClipboardPaste className="h-3.5 w-3.5 text-indigo-600" />
+            </Button>
+          )}
+          <Button
+            variant="ghost"
+            size="xs"
+            title="Добавить ещё один сценарий для этой функции"
+            onClick={() => onDuplicateOp(idx)}
+          >
+            <Copy className="h-3.5 w-3.5" />
+            Дублировать
+          </Button>
+          {canRemove && (
+            <Button variant="ghost" size="icon" onClick={() => onRemoveOp(idx)}>
+              <Trash2 className="h-3.5 w-3.5 text-rose-500" />
+            </Button>
+          )}
+        </div>
+      </div>
+
+      {!collapsed && (
+        <CardBody className="space-y-3 text-xs">
+          <div className="grid grid-cols-2 sm:grid-cols-3 lg:grid-cols-6 gap-2.5">
+            {ex === 'constant-arrival-rate' && (
+              <>
+                <div>
+                  <label className="block text-slate-500 mb-1">Интенсивность (rate, всего на кластер)</label>
+                  <FormulaInput
+                    value={sc.rate ?? 50}
+                    onChange={(v) => onUpdateScenario(idx, { rate: v })}
+                    className="w-full"
+                  />
+                </div>
+                <div>
+                  <label className="block text-slate-500 mb-1">Интервал (timeUnit)</label>
+                  <Input
+                    value={sc.timeUnit ?? '1s'}
+                    onChange={(e) => onUpdateScenario(idx, { timeUnit: e.target.value })}
+                    className="h-7 text-xs font-mono"
+                  />
+                </div>
+                <div>
+                  <label className="block text-slate-500 mb-1">Длительность</label>
+                  <Input
+                    value={sc.duration ?? '5m'}
+                    onChange={(e) => onUpdateScenario(idx, { duration: e.target.value })}
+                    className="h-7 text-xs font-mono"
+                  />
+                </div>
+              </>
+            )}
+
+            {ex === 'ramping-arrival-rate' && (
+              <>
+                <div>
+                  <label className="block text-slate-500 mb-1">Старт (startRate, всего на кластер)</label>
+                  <FormulaInput
+                    value={sc.startRate ?? 0}
+                    onChange={(v) => onUpdateScenario(idx, { startRate: v })}
+                    className="w-full"
+                  />
+                </div>
+                <div>
+                  <label className="block text-slate-500 mb-1">Интервал (timeUnit)</label>
+                  <Input
+                    value={sc.timeUnit ?? '1s'}
+                    onChange={(e) => onUpdateScenario(idx, { timeUnit: e.target.value })}
+                    className="h-7 text-xs font-mono"
+                  />
+                </div>
+              </>
+            )}
+
+            {isArrival && (
+              <>
+                <div>
+                  <label className="block text-slate-500 mb-1">preAllocatedVUs / ген.</label>
+                  <FormulaInput
+                    value={sc.preAllocatedVUs ?? 20}
+                    integer
+                    min={1}
+                    onChange={(v) => onUpdateScenario(idx, { preAllocatedVUs: v })}
+                    className="w-full"
+                  />
+                </div>
+                <div>
+                  <label className="block text-slate-500 mb-1">maxVUs / ген.</label>
+                  <FormulaInput
+                    value={sc.maxVUs ?? 100}
+                    integer
+                    min={1}
+                    onChange={(v) => onUpdateScenario(idx, { maxVUs: v })}
+                    className="w-full"
+                  />
+                </div>
+              </>
+            )}
+
+            {(ex === 'constant-vus' ||
+              ex === 'per-vu-iterations' ||
+              ex === 'shared-iterations' ||
+              ex === 'externally-controlled') && (
+              <div>
+                <label className="block text-slate-500 mb-1">VU (всего на кластер)</label>
+                <FormulaInput
+                  value={sc.vus ?? 10}
+                  integer
+                  min={1}
+                  onChange={(v) => onUpdateScenario(idx, { vus: v })}
+                  className="w-full"
+                />
+              </div>
+            )}
+
+            {ex === 'externally-controlled' && (
+              <div>
+                <label className="block text-slate-500 mb-1">Максимум VU (maxVUs / ген.)</label>
+                <FormulaInput
+                  value={sc.maxVUs ?? 50}
+                  integer
+                  min={1}
+                  onChange={(v) => onUpdateScenario(idx, { maxVUs: v })}
+                  className="w-full"
+                />
+                {generatorCount > 1 && (
+                  <p className="mt-1 text-[11px] text-slate-400">
+                    Суммарный потолок на {generatorCount} ген.:{' '}
+                    <b>{Math.max(Number(sc.vus ?? 10) || 0, (Number(sc.maxVUs ?? 50) || 0) * generatorCount)}</b> VU
+                  </p>
+                )}
+              </div>
+            )}
+
+            {ex === 'ramping-vus' && (
+              <div>
+                <label className="block text-slate-500 mb-1">Стартовые VU (startVUs)</label>
+                <FormulaInput
+                  value={sc.startVUs ?? 0}
+                  integer
+                  min={0}
+                  onChange={(v) => onUpdateScenario(idx, { startVUs: v })}
+                  className="w-full"
+                />
+              </div>
+            )}
+
+            {(ex === 'constant-vus' || ex === 'externally-controlled') && (
+              <div>
+                <label className="block text-slate-500 mb-1">Длительность</label>
+                <Input
+                  value={sc.duration ?? '5m'}
+                  onChange={(e) => onUpdateScenario(idx, { duration: e.target.value })}
+                  className="h-7 text-xs font-mono"
+                />
+              </div>
+            )}
+
+            {(ex === 'per-vu-iterations' || ex === 'shared-iterations') && (
+              <>
+                <div>
+                  <label className="block text-slate-500 mb-1">Итераций</label>
+                  <FormulaInput
+                    value={sc.iterations ?? 100}
+                    integer
+                    min={1}
+                    onChange={(v) => onUpdateScenario(idx, { iterations: v })}
+                    className="w-full"
+                  />
+                </div>
+                <div>
+                  <label className="block text-slate-500 mb-1">Макс. длительность</label>
+                  <Input
+                    value={sc.maxDuration ?? '10m'}
+                    onChange={(e) => onUpdateScenario(idx, { maxDuration: e.target.value })}
+                    className="h-7 text-xs font-mono"
+                  />
+                </div>
+              </>
+            )}
+          </div>
+
+          {isRamping && (
+            <StageConstructor
+              key={stageKey}
+              executor={ex}
+              timeUnit={sc.timeUnit || '1s'}
+              startVal={Number(isArrival ? sc.startRate : sc.startVUs) || 0}
+              stages={sc.stages || []}
+              warmupStagesCount={Number(sc.warmup?.stages) > 0 ? 1 : 0}
+              globalWarmupDur={warmupDur}
+              onChangeStages={(nextStages) => onUpdateScenario(idx, { stages: nextStages })}
+            />
+          )}
+
+          <div className="flex flex-wrap items-center gap-3 pt-2 border-t border-slate-100">
+            <span className="text-slate-500 font-medium">SLA операции:</span>
+            <div className="flex items-center gap-1.5">
+              <Select
+                value={String(op.slaPercentile || 95)}
+                onChange={(e) => onUpdateOp(idx, { slaPercentile: Number(e.target.value) })}
+                className="h-7 w-20 text-xs"
+              >
+                <option value="90">p90</option>
+                <option value="95">p95</option>
+                <option value="99">p99</option>
+              </Select>
+              <span>≤</span>
+              <FormulaInput
+                value={op.slaThresholdMs ?? 1000}
+                min={1}
+                onChange={(v) => onUpdateOp(idx, { slaThresholdMs: v })}
+                className="w-24"
+              />
+              <span className="text-slate-500">мс</span>
+            </div>
+            <div className="flex items-center gap-1.5">
+              <span className="text-slate-500">Ошибки ≤</span>
+              <FormulaInput
+                value={op.maxErrorPct ?? 1}
+                min={0}
+                onChange={(v) => onUpdateOp(idx, { maxErrorPct: v })}
+                className="w-20"
+              />
+              <span className="text-slate-500">%</span>
+            </div>
+            <Select
+              value={op.failureSource || 'HTTP'}
+              onChange={(e) => onUpdateOp(idx, { failureSource: e.target.value })}
+              className="h-7 w-40 text-xs"
+            >
+              <option value="HTTP">Ошибки HTTP</option>
+              <option value="CHECKS">Провалы check()</option>
+            </Select>
+            {canPushSlaToProfiles && (
+              <button
+                type="button"
+                onClick={onOpenPushSla}
+                title="Разослать SLA операций во все или выбранные профили"
+                className="inline-flex items-center gap-1 rounded-md border border-indigo-200 dark:border-indigo-500/40 bg-indigo-50/70 dark:bg-indigo-500/15 px-2 py-1 text-[11px] font-medium text-indigo-700 dark:text-indigo-200 hover:bg-indigo-100 dark:hover:bg-indigo-500/25 cursor-pointer"
+              >
+                <Send className="h-3 w-3" />
+                В профили…
+              </button>
+            )}
+
+            <button
+              type="button"
+              onClick={() => onToggleAdv(idx)}
+              className="ml-auto inline-flex items-center gap-1 rounded-lg border border-slate-200 bg-slate-50 px-2.5 py-1 text-[11px] font-medium text-slate-600 hover:bg-slate-100 cursor-pointer"
+            >
+              <Settings2 className="h-3.5 w-3.5 text-slate-500" />
+              Доп. параметры k6
+              {advCount > 0 && <Badge variant="info">{advCount}</Badge>}
+            </button>
+          </div>
+
+          {advOpen && (
+            <div className="rounded-xl border border-slate-200 bg-slate-50/60 p-3 space-y-3">
+              <div className="grid grid-cols-1 sm:grid-cols-3 gap-2.5">
+                <div>
+                  <label className="block text-[11px] text-slate-500 mb-0.5">
+                    Задержка старта (startTime)
+                  </label>
+                  <Input
+                    value={sc.startTime ?? ''}
+                    onChange={(e) => onUpdateScenario(idx, { startTime: e.target.value })}
+                    placeholder="0s (сразу)"
+                    className="h-7 text-xs font-mono bg-white"
+                  />
+                </div>
+                <div>
+                  <label className="block text-[11px] text-slate-500 mb-0.5">
+                    Ожидание завершения (gracefulStop)
+                  </label>
+                  <Input
+                    value={sc.gracefulStop ?? ''}
+                    onChange={(e) => onUpdateScenario(idx, { gracefulStop: e.target.value })}
+                    placeholder="30s"
+                    className="h-7 text-xs font-mono bg-white"
+                  />
+                </div>
+                {ex === 'ramping-vus' && (
+                  <div>
+                    <label className="block text-[11px] text-slate-500 mb-0.5">
+                      Плавное снижение VU (gracefulRampDown)
+                    </label>
+                    <Input
+                      value={sc.gracefulRampDown ?? ''}
+                      onChange={(e) => onUpdateScenario(idx, { gracefulRampDown: e.target.value })}
+                      placeholder="30s"
+                      className="h-7 text-xs font-mono bg-white"
+                    />
+                  </div>
+                )}
+              </div>
+
+              <div className="grid grid-cols-1 md:grid-cols-2 gap-3 pt-1 border-t border-slate-200/70">
+                {(['env', 'tags'] as const).map((kvField) => {
+                  const rows = kvField === 'env' ? envList : tagsList;
+                  return (
+                    <div key={kvField} className="space-y-1.5">
+                      <div className="flex items-center justify-between">
+                        <span className="text-[11px] font-semibold text-slate-600">
+                          {kvField === 'env'
+                            ? 'Локальные переменные сценария (env)'
+                            : 'Теги метрик сценария (tags)'}
+                        </span>
+                        <button
+                          type="button"
+                          onClick={() => {
+                            onUpdateScenarioKvRows(idx, kvField, [...rows, { k: '', v: '' }]);
+                          }}
+                          className="text-[11px] font-medium text-indigo-600 hover:underline cursor-pointer"
+                        >
+                          + Добавить
+                        </button>
+                      </div>
+                      {rows.map((row, pIdx) => (
+                        <div key={pIdx} className="flex items-center gap-1.5">
+                          <Input
+                            value={row.k}
+                            onChange={(e) => {
+                              const nextRows = rows.map((r, rIdx) =>
+                                rIdx === pIdx ? { ...r, k: e.target.value } : r
+                              );
+                              onUpdateScenarioKvRows(idx, kvField, nextRows);
+                            }}
+                            placeholder={kvField === 'env' ? 'KEY' : 'tag'}
+                            className="h-7 w-36 font-mono text-xs bg-white"
+                          />
+                          <Input
+                            value={row.v}
+                            onChange={(e) => {
+                              const nextRows = rows.map((r, rIdx) =>
+                                rIdx === pIdx ? { ...r, v: e.target.value } : r
+                              );
+                              onUpdateScenarioKvRows(idx, kvField, nextRows);
+                            }}
+                            placeholder="значение"
+                            className="h-7 flex-1 font-mono text-xs bg-white"
+                          />
+                          <button
+                            type="button"
+                            onClick={() => {
+                              const nextRows = rows.filter((_, rIdx) => rIdx !== pIdx);
+                              onUpdateScenarioKvRows(idx, kvField, nextRows);
+                            }}
+                            className="text-slate-400 hover:text-rose-600 cursor-pointer"
+                          >
+                            <X className="h-3.5 w-3.5" />
+                          </button>
+                        </div>
+                      ))}
+                    </div>
+                  );
+                })}
+              </div>
+            </div>
+          )}
+        </CardBody>
+      )}
+    </Card>
+  );
+});
+
+function LoadStudioPageInner() {
   const { id } = useParams<{ id: string }>();
   const { canEdit } = useAuth();
   const { resolvedTheme } = useTheme();
@@ -749,6 +1322,7 @@ export function LoadStudioPage() {
           : defaultScenarioFor(o.executor || 'ramping-arrival-rate');
       return {
         ...o,
+        _uid: o._uid || mkLoadOpUid(),
         scenario: sc,
         _envRows: Object.entries(sc.env || {}).map(([k, v]) => ({ k, v: String(v ?? '') })),
         _tagsRows: Object.entries(sc.tags || {}).map(([k, v]) => ({ k, v: String(v ?? '') })),
@@ -868,7 +1442,8 @@ export function LoadStudioPage() {
     });
 
     const preparedOps = ops.map((o) => {
-      const { _envRows, _tagsRows, ...cleanOp } = o;
+      const { _uid, _envRows, _tagsRows, ...cleanOp } = o;
+      void _uid;
       const nextSc = { ...(cleanOp.scenario || {}) };
       if (Array.isArray(_envRows)) {
         const rebuiltEnv: Record<string, string> = {};
@@ -915,12 +1490,15 @@ export function LoadStudioPage() {
       toast.success(res.message || 'Нагрузка сохранена');
       dirtyRef.current = false;
       setDirty(false);
+      hydratedTargetKeyRef.current = `${id ?? ''}:base`;
+      qc.setQueryData(['script-load', id, null], res);
       if (profileParam) {
         setSearchParams({});
-      } else {
-        qc.setQueryData(['script-load', id, profileParam], res);
       }
       invalidateScheduleCatalogCaches();
+      qc.invalidateQueries({ queryKey: ['script', id] });
+      qc.invalidateQueries({ queryKey: ['scripts'] });
+      qc.invalidateQueries({ queryKey: ['script-run-init', id] });
       qc.invalidateQueries({ queryKey: ['run'] });
       qc.invalidateQueries({ queryKey: ['run-results'] });
       qc.invalidateQueries({ queryKey: ['run-metrics-history'] });
@@ -991,6 +1569,9 @@ export function LoadStudioPage() {
           q.queryKey[2] !== pidStr,
       });
       invalidateScheduleCatalogCaches();
+      qc.invalidateQueries({ queryKey: ['script', id] });
+      qc.invalidateQueries({ queryKey: ['scripts'] });
+      qc.invalidateQueries({ queryKey: ['script-run-init', id] });
       qc.invalidateQueries({ queryKey: ['run'] });
       qc.invalidateQueries({ queryKey: ['run-results'] });
       qc.invalidateQueries({ queryKey: ['run-metrics-history'] });
@@ -1089,6 +1670,9 @@ export function LoadStudioPage() {
       });
       qc.invalidateQueries({ queryKey: ['schedule'] });
       qc.invalidateQueries({ queryKey: ['schedule-catalog-for-batch'] });
+      qc.invalidateQueries({ queryKey: ['script', id] });
+      qc.invalidateQueries({ queryKey: ['scripts'] });
+      qc.invalidateQueries({ queryKey: ['script-run-init', id] });
       qc.invalidateQueries({ queryKey: ['run'] });
       qc.invalidateQueries({ queryKey: ['run-results'] });
       qc.invalidateQueries({ queryKey: ['run-metrics-history'] });
@@ -1099,14 +1683,18 @@ export function LoadStudioPage() {
     }
   };
 
-  // Accurate Piecewise-Linear Live Chart & KPI computation
+  // Memoize load-only projection of ops so editing SLA / env / tags / profileName does not recompute Chart.js
+  const opsRef = useRef(ops);
+  opsRef.current = ops;
+  const opsLoadFingerprint = useMemo(() => buildOpsLoadFingerprint(ops), [ops]);
+  const stableLoadOps = useMemo(() => opsRef.current, [opsLoadFingerprint]);
+
+  // Accurate Piecewise-Linear Live Chart & KPI computation (with concurrent cluster peaks across timelineSamples)
   const kpiAndChart = useMemo(() => {
-    const active = ops.filter((o) => o.enabled);
-    let peakRate = 0;
+    const active = stableLoadOps.filter((o) => o.enabled);
     let maxDurSec = 0;
-    let totalMaxVus = 0;
-    let totalPreVus = 0;
     let maxWarmupSec = warmupOn ? parseDurationToSec(warmupDur) : 0;
+    const gens = Math.max(1, generatorCount);
 
     interface BuiltSeries {
       name: string;
@@ -1117,6 +1705,9 @@ export function LoadStudioPage() {
 
     const rateSeries: BuiltSeries[] = [];
     const vuSeries: BuiltSeries[] = [];
+    const rateTrajectories: TrajectoryPoint[][] = [];
+    const maxVuTrajectories: TrajectoryPoint[][] = [];
+    const preVuTrajectories: TrajectoryPoint[][] = [];
     const breakpointsSec = new Set<number>([0]);
     const cliffSec = new Set<number>();
 
@@ -1143,23 +1734,22 @@ export function LoadStudioPage() {
         const tu = Math.max(1, parseDurationToSec(sc.timeUnit || '1s'));
         const r = (Number(sc.rate) || 0) / tu;
         const mainDur = parseDurationToSec(sc.duration || '5m');
+        const endSec = startSec + mainDur;
         const wSec = sc.warmup?.duration ? Math.min(mainDur, parseDurationToSec(sc.warmup.duration)) : 0;
         if (wSec > 0) maxWarmupSec = Math.max(maxWarmupSec, startSec + wSec);
-        peakRate += r;
-        maxDurSec = Math.max(maxDurSec, startSec + mainDur);
-        const gens = Math.max(1, generatorCount);
+        maxDurSec = Math.max(maxDurSec, endSec);
         const pre = (Number(sc.preAllocatedVUs) || 0) * gens;
         const mx = Math.max(pre, (Number(sc.maxVUs || sc.preAllocatedVUs) || 0) * gens);
-        totalPreVus += pre;
-        totalMaxVus += mx;
-        pts.push({ t: startSec, v: r }, { t: startSec + mainDur, v: r });
-        addBreakpoint(startSec + mainDur, true);
+        pts.push({ t: startSec, v: r }, { t: endSec, v: r });
+        addBreakpoint(endSec, true);
         rateSeries.push({ name: label, color, kind: 'rate', pts });
+        rateTrajectories.push(pts);
+        preVuTrajectories.push([{ t: startSec, v: pre }, { t: endSec, v: pre }]);
+        maxVuTrajectories.push([{ t: startSec, v: mx }, { t: endSec, v: mx }]);
       } else if (ex === 'ramping-arrival-rate') {
         const tu = Math.max(1, parseDurationToSec(sc.timeUnit || '1s'));
         let curT = startSec;
         const curR = (Number(sc.startRate) || 0) / tu;
-        let opPeak = curR;
         pts.push({ t: curT, v: curR });
         if (sc.warmup?.stages && sc.stages?.[0]) {
           maxWarmupSec = Math.max(maxWarmupSec, startSec + parseDurationToSec(sc.stages[0].duration));
@@ -1175,21 +1765,18 @@ export function LoadStudioPage() {
             addBreakpoint(curT);
             pts.push({ t: curT, v: target });
           }
-          if (target > opPeak) opPeak = target;
         });
         addBreakpoint(curT, true);
-        peakRate += opPeak;
         maxDurSec = Math.max(maxDurSec, curT);
-        const gens = Math.max(1, generatorCount);
         const pre = (Number(sc.preAllocatedVUs) || 0) * gens;
         const mx = Math.max(pre, (Number(sc.maxVUs || sc.preAllocatedVUs) || 0) * gens);
-        totalPreVus += pre;
-        totalMaxVus += mx;
         rateSeries.push({ name: label, color, kind: 'rate', pts });
+        rateTrajectories.push(pts);
+        preVuTrajectories.push([{ t: startSec, v: pre }, { t: curT, v: pre }]);
+        maxVuTrajectories.push([{ t: startSec, v: mx }, { t: curT, v: mx }]);
       } else if (ex === 'ramping-vus') {
         let curT = startSec;
         const startVu = Number(sc.startVUs) || 0;
-        let opPeakV = startVu;
         pts.push({ t: curT, v: startVu });
         if (sc.warmup?.stages && sc.stages?.[0]) {
           maxWarmupSec = Math.max(maxWarmupSec, startSec + parseDurationToSec(sc.stages[0].duration));
@@ -1205,29 +1792,27 @@ export function LoadStudioPage() {
             addBreakpoint(curT);
             pts.push({ t: curT, v: target });
           }
-          if (target > opPeakV) opPeakV = target;
         });
         addBreakpoint(curT, true);
-        totalMaxVus += opPeakV;
         maxDurSec = Math.max(maxDurSec, curT);
         vuSeries.push({ name: label, color, kind: 'vu', pts });
+        maxVuTrajectories.push(pts);
       } else {
-        const gens = Math.max(1, generatorCount);
         const rawV = Number(sc.vus) || 0;
         const v = gens > 1 && rawV > 0 ? Math.max(gens, rawV) : rawV;
         const d = parseDurationToSec(sc.duration || sc.maxDuration || '5m');
+        const endSec = startSec + d;
         const wSec = sc.warmup?.duration ? Math.min(d, parseDurationToSec(sc.warmup.duration)) : 0;
         if (wSec > 0) maxWarmupSec = Math.max(maxWarmupSec, startSec + wSec);
-        if (ex === 'externally-controlled') {
-          const mx = sc.maxVUs != null ? (Number(sc.maxVUs) || 0) * gens : v;
-          totalMaxVus += Math.max(v, mx);
-        } else {
-          totalMaxVus += v;
-        }
-        maxDurSec = Math.max(maxDurSec, startSec + d);
-        pts.push({ t: startSec, v }, { t: startSec + d, v });
-        addBreakpoint(startSec + d, true);
+        const opMaxV =
+          ex === 'externally-controlled'
+            ? Math.max(v, sc.maxVUs != null ? (Number(sc.maxVUs) || 0) * gens : v)
+            : v;
+        maxDurSec = Math.max(maxDurSec, endSec);
+        pts.push({ t: startSec, v }, { t: endSec, v });
+        addBreakpoint(endSec, true);
         vuSeries.push({ name: label, color, kind: 'vu', pts });
+        maxVuTrajectories.push([{ t: startSec, v: opMaxV }, { t: endSec, v: opMaxV }]);
       }
     });
 
@@ -1239,35 +1824,10 @@ export function LoadStudioPage() {
       : 'vu';
     const targetSeries = effectiveMode === 'rate' ? rateSeries : vuSeries;
 
-    const sortedSec = Array.from(breakpointsSec).sort((a, b) => a - b);
-    const timelineSamples: { xMin: number; sec: number; side: 'left' | 'right' }[] = [];
-    for (const sec of sortedSec) {
-      const isGlobalEnd = Math.abs(sec - maxDurSec) <= 1e-3;
-      if (isGlobalEnd && sec > 0) {
-        timelineSamples.push({
-          xMin: Math.round((sec / 60) * 100000) / 100000,
-          sec,
-          side: 'left',
-        });
-      } else if (cliffSec.has(sec) && sec > 0) {
-        timelineSamples.push({
-          xMin: Math.round(((sec - 0.001) / 60) * 100000) / 100000,
-          sec,
-          side: 'left',
-        });
-        timelineSamples.push({
-          xMin: Math.round((sec / 60) * 100000) / 100000,
-          sec,
-          side: 'right',
-        });
-      } else {
-        timelineSamples.push({
-          xMin: Math.round((sec / 60) * 100000) / 100000,
-          sec,
-          side: 'right',
-        });
-      }
-    }
+    const timelineSamples = buildTimelineSamplePoints(breakpointsSec, cliffSec, maxDurSec);
+    const peakRate = computePeakSumAcrossSamples(rateTrajectories, timelineSamples, maxDurSec);
+    const totalMaxVus = Math.round(computePeakSumAcrossSamples(maxVuTrajectories, timelineSamples, maxDurSec));
+    const totalPreVus = Math.round(computePeakSumAcrossSamples(preVuTrajectories, timelineSamples, maxDurSec));
 
     const fillAlpha = chartStacked ? (isDark ? 0.24 : 0.18) : isDark ? 0.14 : 0.10;
     const datasets = targetSeries.map((sr) => ({
@@ -1320,7 +1880,173 @@ export function LoadStudioPage() {
       effectiveMode,
       datasets,
     };
-  }, [ops, chartStacked, chartUnitMode, warmupOn, warmupDur, generatorCount, isDark]);
+  }, [stableLoadOps, chartStacked, chartUnitMode, warmupOn, warmupDur, generatorCount, isDark]);
+
+  const warmupStateRef = useRef({ warmupOn, warmupDur });
+  warmupStateRef.current = { warmupOn, warmupDur };
+  const copiedScenarioRef = useRef(copiedScenario);
+  copiedScenarioRef.current = copiedScenario;
+
+  const updateOp = useCallback((idx: number, patch: any) => {
+    setOps((prev) => prev.map((item, i) => (i === idx ? { ...item, ...patch } : item)));
+    setDirty(true);
+  }, []);
+
+  const updateScenario = useCallback((idx: number, patch: any) => {
+    setOps((prev) =>
+      prev.map((item, i) => {
+        if (i !== idx) return item;
+        const nextSc = { ...(item.scenario || {}), ...patch };
+        Object.keys(nextSc).forEach((k) => {
+          if (nextSc[k] === undefined || nextSc[k] === '') delete nextSc[k];
+        });
+        return { ...item, scenario: nextSc };
+      })
+    );
+    setDirty(true);
+  }, []);
+
+  const updateScenarioKvRows = useCallback(
+    (idx: number, kvField: 'env' | 'tags', nextRows: { k: string; v: string }[]) => {
+      setOps((prev) =>
+        prev.map((item, i) => {
+          if (i !== idx) return item;
+          const rebuilt: Record<string, string> = {};
+          nextRows.forEach((r) => {
+            if (r.k.trim()) rebuilt[r.k.trim()] = r.v;
+          });
+          const nextSc = { ...(item.scenario || {}) };
+          if (Object.keys(rebuilt).length > 0) nextSc[kvField] = rebuilt;
+          else delete nextSc[kvField];
+          const rowProp = kvField === 'env' ? '_envRows' : '_tagsRows';
+          return { ...item, scenario: nextSc, [rowProp]: nextRows };
+        })
+      );
+      setDirty(true);
+    },
+    []
+  );
+
+  const switchExecutor = useCallback((idx: number, nextEx: string) => {
+    const { warmupOn: wOn, warmupDur: wDur } = warmupStateRef.current;
+    setOps((prev) =>
+      prev.map((item, i) => {
+        if (i !== idx) return item;
+        const oldSc = item.scenario || {};
+        const def = defaultScenarioFor(nextEx);
+        const allowed = new Set(allowedKeysForExecutor(nextEx));
+        const merged: Record<string, any> = { ...def };
+        Object.keys(oldSc).forEach((k) => {
+          if (!allowed.has(k)) return;
+          if (k === 'warmup') return;
+          if (k === 'stages' && (!Array.isArray(oldSc.stages) || oldSc.stages.length === 0)) return;
+          if (oldSc[k] !== undefined) merged[k] = oldSc[k];
+        });
+        return applyWarmupTransitionToOp({ ...item, executor: nextEx, scenario: merged }, wOn, wDur);
+      })
+    );
+    setDirty(true);
+  }, []);
+
+  const toggleCollapseOp = useCallback((idx: number) => {
+    setCollapsedOps((p) => ({ ...p, [idx]: !p[idx] }));
+  }, []);
+
+  const toggleAdvScenarioOp = useCallback((idx: number) => {
+    setAdvScenarioOpen((p) => ({ ...p, [idx]: !p[idx] }));
+  }, []);
+
+  const copyOpScenario = useCallback((idx: number) => {
+    const op = opsRef.current[idx];
+    if (!op) return;
+    const clip = {
+      executor: op.executor || 'ramping-arrival-rate',
+      scenario: JSON.parse(JSON.stringify(op.scenario || {})),
+    };
+    try {
+      sessionStorage.setItem('k6lab-scenario', JSON.stringify(clip));
+    } catch {}
+    setCopiedScenario(clip);
+    toast.success(`Сценарий «${op.name || op.execFn}» скопирован`);
+  }, []);
+
+  const pasteOpScenario = useCallback((idx: number) => {
+    const clip = copiedScenarioRef.current;
+    if (!clip) return;
+    const { warmupOn: wOn, warmupDur: wDur } = warmupStateRef.current;
+    setOps((prev) =>
+      prev.map((op, i) => {
+        if (i !== idx) return op;
+        const pastedSc = JSON.parse(JSON.stringify(clip.scenario || {}));
+        const pasted = applyWarmupTransitionToOp(
+          {
+            ...op,
+            executor: clip.executor,
+            scenario: pastedSc,
+          },
+          wOn,
+          wDur
+        );
+        return {
+          ...op,
+          executor: pasted.executor,
+          scenario: pasted.scenario,
+          _envRows: Object.entries(pasted.scenario?.env || {}).map(([k, v]) => ({
+            k,
+            v: String(v ?? ''),
+          })),
+          _tagsRows: Object.entries(pasted.scenario?.tags || {}).map(([k, v]) => ({
+            k,
+            v: String(v ?? ''),
+          })),
+        };
+      })
+    );
+    setDirty(true);
+    toast.success('Настройки сценария вставлены');
+  }, []);
+
+  const duplicateOp = useCallback((idx: number) => {
+    setOps((prev) => {
+      const src = prev[idx];
+      if (!src) return prev;
+      const taken = new Set(prev.map((o) => String(o.name || '').trim()));
+      const baseFn = src.name || src.execFn;
+      let n = 2;
+      while (taken.has(`${baseFn}_${n}`)) n++;
+      const copy = JSON.parse(JSON.stringify(src));
+      copy.name = `${baseFn}_${n}`;
+      copy._uid = mkLoadOpUid();
+      return [...prev.slice(0, idx + 1), copy, ...prev.slice(idx + 1)];
+    });
+    setDirty(true);
+  }, []);
+
+  const removeOp = useCallback((idx: number) => {
+    setOps((prev) => prev.filter((_, i) => i !== idx));
+    setDirty(true);
+  }, []);
+
+  const openPushSla = useCallback(() => {
+    setBasePushInitialSections({
+      sla: true,
+      env: false,
+      stop: false,
+      warmup: false,
+      data: false,
+      generators: false,
+    });
+    setBasePushModalOpen(true);
+  }, []);
+
+  const execFnCounts = useMemo(() => {
+    const counts: Record<string, number> = {};
+    ops.forEach((o) => {
+      const fn = String(o.execFn || '');
+      counts[fn] = (counts[fn] || 0) + 1;
+    });
+    return counts;
+  }, [ops]);
 
   // Единый стабильный плагин зон прогрева и разметки ступеней (С1, С2, С3...) через ref без пересоздания canvas
   const chartZonesDelegateRef = useRef(
@@ -1426,70 +2152,6 @@ export function LoadStudioPage() {
       : Math.min(...enabledOpsErrorLimits) === Math.max(...enabledOpsErrorLimits)
       ? `порог из SLA: ≤ ${enabledOpsErrorLimits[0]}%`
       : `пороги из SLA: ${Math.min(...enabledOpsErrorLimits)}–${Math.max(...enabledOpsErrorLimits)}%`;
-
-  const updateOp = (idx: number, patch: any) => {
-    setOps((prev) => prev.map((item, i) => (i === idx ? { ...item, ...patch } : item)));
-    setDirty(true);
-  };
-
-  const updateScenario = (idx: number, patch: any) => {
-    setOps((prev) =>
-      prev.map((item, i) => {
-        if (i !== idx) return item;
-        const nextSc = { ...(item.scenario || {}), ...patch };
-        Object.keys(nextSc).forEach((k) => {
-          if (nextSc[k] === undefined || nextSc[k] === '') delete nextSc[k];
-        });
-        return { ...item, scenario: nextSc };
-      })
-    );
-    setDirty(true);
-  };
-
-  const updateScenarioKvRows = (idx: number, kvField: 'env' | 'tags', nextRows: { k: string; v: string }[]) => {
-    setOps((prev) =>
-      prev.map((item, i) => {
-        if (i !== idx) return item;
-        const rebuilt: Record<string, string> = {};
-        nextRows.forEach((r) => {
-          if (r.k.trim()) rebuilt[r.k.trim()] = r.v;
-        });
-        const nextSc = { ...(item.scenario || {}) };
-        if (Object.keys(rebuilt).length > 0) nextSc[kvField] = rebuilt;
-        else delete nextSc[kvField];
-        const rowProp = kvField === 'env' ? '_envRows' : '_tagsRows';
-        return { ...item, scenario: nextSc, [rowProp]: nextRows };
-      })
-    );
-    setDirty(true);
-  };
-
-  const switchExecutor = (idx: number, nextEx: string) => {
-    setOps((prev) =>
-      prev.map((item, i) => {
-        if (i !== idx) return item;
-        const oldSc = item.scenario || {};
-        const def = defaultScenarioFor(nextEx);
-        const allowed = new Set(allowedKeysForExecutor(nextEx));
-        const merged: Record<string, any> = { ...def };
-        Object.keys(oldSc).forEach((k) => {
-          if (!allowed.has(k)) return;
-          if (k === 'warmup') return;
-          if (k === 'stages' && (!Array.isArray(oldSc.stages) || oldSc.stages.length === 0)) return;
-          if (oldSc[k] !== undefined) merged[k] = oldSc[k];
-        });
-        return applyWarmupTransitionToOp({ ...item, executor: nextEx, scenario: merged }, warmupOn, warmupDur);
-      })
-    );
-    setDirty(true);
-  };
-
-  const nextUniqueOpName = (baseFn: string): string => {
-    const taken = new Set(ops.map((o) => String(o.name || '').trim()));
-    let n = 2;
-    while (taken.has(`${baseFn}_${n}`)) n++;
-    return `${baseFn}_${n}`;
-  };
 
   const anyExpandedOp = ops.some((o, idx) => o.enabled && !collapsedOps[idx]);
 
@@ -1985,513 +2647,33 @@ export function LoadStudioPage() {
             ) {
               return null;
             }
-            const collapsed = !!collapsedOps[idx];
-            const ex = op.executor || 'ramping-arrival-rate';
-            const sc = op.scenario || {};
-            const isRamping = isRampingExecutor(ex);
-            const isArrival = ex.includes('arrival');
-            const summary = buildOpSummary(op, warmupDur);
-
-            const envList: { k: string; v: string }[] = Array.isArray(op._envRows)
-              ? op._envRows
-              : Object.entries(sc.env || {}).map(([k, v]) => ({ k, v: String(v ?? '') }));
-            const tagsList: { k: string; v: string }[] = Array.isArray(op._tagsRows)
-              ? op._tagsRows
-              : Object.entries(sc.tags || {}).map(([k, v]) => ({ k, v: String(v ?? '') }));
-
-            const advCount =
-              (sc.startTime ? 1 : 0) +
-              (sc.gracefulStop ? 1 : 0) +
-              (sc.gracefulRampDown ? 1 : 0) +
-              envList.filter((r) => r.k.trim()).length +
-              tagsList.filter((r) => r.k.trim()).length;
-
+            const opIdentity = `${profileParam || 'base'}:${op.exec || op.execFn || idx}:${op._uid || idx}`;
             return (
-              <Card key={idx} className={`overflow-hidden ${!op.enabled ? 'opacity-65' : ''}`}>
-                <div className="flex flex-wrap items-center gap-2 bg-slate-50/80 px-3.5 py-2.5 border-b border-slate-100">
-                  <button
-                    type="button"
-                    onClick={() => setCollapsedOps((p) => ({ ...p, [idx]: !collapsed }))}
-                    className="rounded p-1 text-slate-500 hover:bg-slate-200/60 cursor-pointer"
-                  >
-                    {collapsed ? <ChevronRight className="h-4 w-4" /> : <ChevronDown className="h-4 w-4" />}
-                  </button>
-                  <Switch checked={!!op.enabled} onChange={(v) => updateOp(idx, { enabled: v })} />
-                  <span
-                    className="h-2.5 w-2.5 rounded-full shrink-0"
-                    style={{ backgroundColor: COLORS[idx % COLORS.length] }}
-                  />
-                  <code className="text-xs font-semibold text-indigo-700 bg-indigo-50 px-2 py-0.5 rounded">
-                    {op.execFn}()
-                  </code>
-                  <Input
-                    value={op.name || ''}
-                    onChange={(e) => updateOp(idx, { name: e.target.value })}
-                    placeholder="Название сценария"
-                    className="h-8 w-44 text-xs font-medium bg-white"
-                  />
-                  {!collapsed ? (
-                    <Select
-                      value={ex}
-                      onChange={(e) => switchExecutor(idx, e.target.value)}
-                      className="h-8 text-xs w-72 bg-white"
-                    >
-                      {EXECUTORS.map((eItem) => (
-                        <option key={eItem.value} value={eItem.value}>
-                          {eItem.label}
-                        </option>
-                      ))}
-                    </Select>
-                  ) : (
-                    /* Компактная информационная сводка на свёрнутой карточке */
-                    <div
-                      onClick={() => setCollapsedOps((p) => ({ ...p, [idx]: false }))}
-                      className="flex flex-wrap items-center gap-1.5 text-[11px] cursor-pointer"
-                    >
-                      <Badge variant="neutral">{summary.shortExec}</Badge>
-                      <span className="rounded-md bg-white border border-slate-200 px-2 py-0.5 font-mono font-semibold text-slate-800">
-                        {summary.trajectory}
-                      </span>
-                      <span className="text-slate-500">⏱ {summary.durText}</span>
-                      {(sc.warmup?.duration || sc.warmup?.stages) && (
-                        <Badge variant="warning">
-                          🔥 {sc.warmup?.duration || sc.stages?.[0]?.duration || warmupDur}
-                        </Badge>
-                      )}
-                      <span className="text-slate-400">
-                        SLA p{op.slaPercentile || 95} ≤ {op.slaThresholdMs ?? 1000}мс · ош. ≤ {op.maxErrorPct ?? 1}%
-                      </span>
-                    </div>
-                  )}
-
-                  <div className="ml-auto flex items-center gap-1">
-                    <Button
-                      variant="ghost"
-                      size="xs"
-                      title="Скопировать настройки сценария в буфер"
-                      onClick={() => {
-                        const clip = {
-                          executor: ex,
-                          scenario: JSON.parse(JSON.stringify(sc)),
-                        };
-                        try {
-                          sessionStorage.setItem('k6lab-scenario', JSON.stringify(clip));
-                        } catch {}
-                        setCopiedScenario(clip);
-                        toast.success(`Сценарий «${op.name || op.execFn}» скопирован`);
-                      }}
-                    >
-                      <ClipboardCopy className="h-3.5 w-3.5" />
-                    </Button>
-                    {copiedScenario && (
-                      <Button
-                        variant="ghost"
-                        size="xs"
-                        title="Вставить скопированный сценарий"
-                        onClick={() => {
-                          const pastedSc = JSON.parse(JSON.stringify(copiedScenario.scenario || {}));
-                          const pasted = applyWarmupTransitionToOp(
-                            {
-                              ...op,
-                              executor: copiedScenario.executor,
-                              scenario: pastedSc,
-                            },
-                            warmupOn,
-                            warmupDur
-                          );
-                          updateOp(idx, {
-                            executor: pasted.executor,
-                            scenario: pasted.scenario,
-                            _envRows: Object.entries(pasted.scenario?.env || {}).map(([k, v]) => ({
-                              k,
-                              v: String(v ?? ''),
-                            })),
-                            _tagsRows: Object.entries(pasted.scenario?.tags || {}).map(([k, v]) => ({
-                              k,
-                              v: String(v ?? ''),
-                            })),
-                          });
-                          toast.success('Настройки сценария вставлены');
-                        }}
-                      >
-                        <ClipboardPaste className="h-3.5 w-3.5 text-indigo-600" />
-                      </Button>
-                    )}
-                    <Button
-                      variant="ghost"
-                      size="xs"
-                      title="Добавить ещё один сценарий для этой функции"
-                      onClick={() => {
-                        const copy = JSON.parse(JSON.stringify(op));
-                        copy.name = nextUniqueOpName(op.name || op.execFn);
-                        setOps((prev) => [...prev.slice(0, idx + 1), copy, ...prev.slice(idx + 1)]);
-                        setDirty(true);
-                      }}
-                    >
-                      <Copy className="h-3.5 w-3.5" />
-                      Дублировать
-                    </Button>
-                    {ops.filter((x) => x.execFn === op.execFn).length > 1 && (
-                      <Button
-                        variant="ghost"
-                        size="icon"
-                        onClick={() => {
-                          setOps((prev) => prev.filter((_, i) => i !== idx));
-                          setDirty(true);
-                        }}
-                      >
-                        <Trash2 className="h-3.5 w-3.5 text-rose-500" />
-                      </Button>
-                    )}
-                  </div>
-                </div>
-
-                {!collapsed && (
-                  <CardBody className="space-y-3 text-xs">
-                    {/* Поля исполнителя с поддержкой формул */}
-                    <div className="grid grid-cols-2 sm:grid-cols-3 lg:grid-cols-6 gap-2.5">
-                      {ex === 'constant-arrival-rate' && (
-                        <>
-                          <div>
-                            <label className="block text-slate-500 mb-1">Интенсивность (rate, всего на кластер)</label>
-                            <FormulaInput
-                              value={sc.rate ?? 50}
-                              onChange={(v) => updateScenario(idx, { rate: v })}
-                              className="w-full"
-                            />
-                          </div>
-                          <div>
-                            <label className="block text-slate-500 mb-1">Интервал (timeUnit)</label>
-                            <Input
-                              value={sc.timeUnit ?? '1s'}
-                              onChange={(e) => updateScenario(idx, { timeUnit: e.target.value })}
-                              className="h-7 text-xs font-mono"
-                            />
-                          </div>
-                          <div>
-                            <label className="block text-slate-500 mb-1">Длительность</label>
-                            <Input
-                              value={sc.duration ?? '5m'}
-                              onChange={(e) => updateScenario(idx, { duration: e.target.value })}
-                              className="h-7 text-xs font-mono"
-                            />
-                          </div>
-                        </>
-                      )}
-
-                      {ex === 'ramping-arrival-rate' && (
-                        <>
-                          <div>
-                            <label className="block text-slate-500 mb-1">Старт (startRate, всего на кластер)</label>
-                            <FormulaInput
-                              value={sc.startRate ?? 0}
-                              onChange={(v) => updateScenario(idx, { startRate: v })}
-                              className="w-full"
-                            />
-                          </div>
-                          <div>
-                            <label className="block text-slate-500 mb-1">Интервал (timeUnit)</label>
-                            <Input
-                              value={sc.timeUnit ?? '1s'}
-                              onChange={(e) => updateScenario(idx, { timeUnit: e.target.value })}
-                              className="h-7 text-xs font-mono"
-                            />
-                          </div>
-                        </>
-                      )}
-
-                      {isArrival && (
-                        <>
-                          <div>
-                            <label className="block text-slate-500 mb-1">preAllocatedVUs / ген.</label>
-                            <FormulaInput
-                              value={sc.preAllocatedVUs ?? 20}
-                              integer
-                              min={1}
-                              onChange={(v) => updateScenario(idx, { preAllocatedVUs: v })}
-                              className="w-full"
-                            />
-                          </div>
-                          <div>
-                            <label className="block text-slate-500 mb-1">maxVUs / ген.</label>
-                            <FormulaInput
-                              value={sc.maxVUs ?? 100}
-                              integer
-                              min={1}
-                              onChange={(v) => updateScenario(idx, { maxVUs: v })}
-                              className="w-full"
-                            />
-                          </div>
-                        </>
-                      )}
-
-                      {(ex === 'constant-vus' ||
-                        ex === 'per-vu-iterations' ||
-                        ex === 'shared-iterations' ||
-                        ex === 'externally-controlled') && (
-                        <div>
-                          <label className="block text-slate-500 mb-1">VU (всего на кластер)</label>
-                          <FormulaInput
-                            value={sc.vus ?? 10}
-                            integer
-                            min={1}
-                            onChange={(v) => updateScenario(idx, { vus: v })}
-                            className="w-full"
-                          />
-                        </div>
-                      )}
-
-                      {ex === 'externally-controlled' && (
-                        <div>
-                          <label className="block text-slate-500 mb-1">Максимум VU (maxVUs / ген.)</label>
-                          <FormulaInput
-                            value={sc.maxVUs ?? 50}
-                            integer
-                            min={1}
-                            onChange={(v) => updateScenario(idx, { maxVUs: v })}
-                            className="w-full"
-                          />
-                          {generatorCount > 1 && (
-                            <p className="mt-1 text-[11px] text-slate-400">
-                              Суммарный потолок на {generatorCount} ген.:{' '}
-                              <b>{Math.max(Number(sc.vus ?? 10) || 0, (Number(sc.maxVUs ?? 50) || 0) * generatorCount)}</b> VU
-                            </p>
-                          )}
-                        </div>
-                      )}
-
-                      {ex === 'ramping-vus' && (
-                        <div>
-                          <label className="block text-slate-500 mb-1">Стартовые VU (startVUs)</label>
-                          <FormulaInput
-                            value={sc.startVUs ?? 0}
-                            integer
-                            min={0}
-                            onChange={(v) => updateScenario(idx, { startVUs: v })}
-                            className="w-full"
-                          />
-                        </div>
-                      )}
-
-                      {(ex === 'constant-vus' || ex === 'externally-controlled') && (
-                        <div>
-                          <label className="block text-slate-500 mb-1">Длительность</label>
-                          <Input
-                            value={sc.duration ?? '5m'}
-                            onChange={(e) => updateScenario(idx, { duration: e.target.value })}
-                            className="h-7 text-xs font-mono"
-                          />
-                        </div>
-                      )}
-
-                      {(ex === 'per-vu-iterations' || ex === 'shared-iterations') && (
-                        <>
-                          <div>
-                            <label className="block text-slate-500 mb-1">Итераций</label>
-                            <FormulaInput
-                              value={sc.iterations ?? 100}
-                              integer
-                              min={1}
-                              onChange={(v) => updateScenario(idx, { iterations: v })}
-                              className="w-full"
-                            />
-                          </div>
-                          <div>
-                            <label className="block text-slate-500 mb-1">Макс. длительность</label>
-                            <Input
-                              value={sc.maxDuration ?? '10m'}
-                              onChange={(e) => updateScenario(idx, { maxDuration: e.target.value })}
-                              className="h-7 text-xs font-mono"
-                            />
-                          </div>
-                        </>
-                      )}
-                    </div>
-
-                    {/* Двухрежимный конструктор ступеней и стадий для ramping-* */}
-                    {isRamping && (
-                      <StageConstructor
-                        executor={ex}
-                        timeUnit={sc.timeUnit || '1s'}
-                        startVal={Number(isArrival ? sc.startRate : sc.startVUs) || 0}
-                        stages={sc.stages || []}
-                        warmupStagesCount={Number(sc.warmup?.stages) > 0 ? 1 : 0}
-                        globalWarmupDur={warmupDur}
-                        onChangeStages={(nextStages) => updateScenario(idx, { stages: nextStages })}
-                      />
-                    )}
-
-                    {/* SLA операции + кнопка Доп. параметров k6 */}
-                    <div className="flex flex-wrap items-center gap-3 pt-2 border-t border-slate-100">
-                      <span className="text-slate-500 font-medium">SLA операции:</span>
-                      <div className="flex items-center gap-1.5">
-                        <Select
-                          value={String(op.slaPercentile || 95)}
-                          onChange={(e) => updateOp(idx, { slaPercentile: Number(e.target.value) })}
-                          className="h-7 w-20 text-xs"
-                        >
-                          <option value="90">p90</option>
-                          <option value="95">p95</option>
-                          <option value="99">p99</option>
-                        </Select>
-                        <span>≤</span>
-                        <FormulaInput
-                          value={op.slaThresholdMs ?? 1000}
-                          min={1}
-                          onChange={(v) => updateOp(idx, { slaThresholdMs: v })}
-                          className="w-24"
-                        />
-                        <span className="text-slate-500">мс</span>
-                      </div>
-                      <div className="flex items-center gap-1.5">
-                        <span className="text-slate-500">Ошибки ≤</span>
-                        <FormulaInput
-                          value={op.maxErrorPct ?? 1}
-                          min={0}
-                          onChange={(v) => updateOp(idx, { maxErrorPct: v })}
-                          className="w-20"
-                        />
-                        <span className="text-slate-500">%</span>
-                      </div>
-                      <Select
-                        value={op.failureSource || 'HTTP'}
-                        onChange={(e) => updateOp(idx, { failureSource: e.target.value })}
-                        className="h-7 w-40 text-xs"
-                      >
-                        <option value="HTTP">Ошибки HTTP</option>
-                        <option value="CHECKS">Провалы check()</option>
-                      </Select>
-                      {loadedProfileId == null && profiles.length > 0 && (
-                        <button
-                          type="button"
-                          onClick={() => openPushFor('sla')}
-                          title="Разослать SLA операций во все или выбранные профили"
-                          className="inline-flex items-center gap-1 rounded-md border border-indigo-200 dark:border-indigo-500/40 bg-indigo-50/70 dark:bg-indigo-500/15 px-2 py-1 text-[11px] font-medium text-indigo-700 dark:text-indigo-200 hover:bg-indigo-100 dark:hover:bg-indigo-500/25 cursor-pointer"
-                        >
-                          <Send className="h-3 w-3" />
-                          В профили…
-                        </button>
-                      )}
-
-                      <button
-                        type="button"
-                        onClick={() => setAdvScenarioOpen((p) => ({ ...p, [idx]: !p[idx] }))}
-                        className="ml-auto inline-flex items-center gap-1 rounded-lg border border-slate-200 bg-slate-50 px-2.5 py-1 text-[11px] font-medium text-slate-600 hover:bg-slate-100 cursor-pointer"
-                      >
-                        <Settings2 className="h-3.5 w-3.5 text-slate-500" />
-                        Доп. параметры k6
-                        {advCount > 0 && <Badge variant="info">{advCount}</Badge>}
-                      </button>
-                    </div>
-
-                    {/* Доп. параметры сценария k6: startTime, gracefulStop, gracefulRampDown, env, tags */}
-                    {advScenarioOpen[idx] && (
-                      <div className="rounded-xl border border-slate-200 bg-slate-50/60 p-3 space-y-3">
-                        <div className="grid grid-cols-1 sm:grid-cols-3 gap-2.5">
-                          <div>
-                            <label className="block text-[11px] text-slate-500 mb-0.5">
-                              Задержка старта (startTime)
-                            </label>
-                            <Input
-                              value={sc.startTime ?? ''}
-                              onChange={(e) => updateScenario(idx, { startTime: e.target.value })}
-                              placeholder="0s (сразу)"
-                              className="h-7 text-xs font-mono bg-white"
-                            />
-                          </div>
-                          <div>
-                            <label className="block text-[11px] text-slate-500 mb-0.5">
-                              Ожидание завершения (gracefulStop)
-                            </label>
-                            <Input
-                              value={sc.gracefulStop ?? ''}
-                              onChange={(e) => updateScenario(idx, { gracefulStop: e.target.value })}
-                              placeholder="30s"
-                              className="h-7 text-xs font-mono bg-white"
-                            />
-                          </div>
-                          {ex === 'ramping-vus' && (
-                            <div>
-                              <label className="block text-[11px] text-slate-500 mb-0.5">
-                                Плавное снижение VU (gracefulRampDown)
-                              </label>
-                              <Input
-                                value={sc.gracefulRampDown ?? ''}
-                                onChange={(e) => updateScenario(idx, { gracefulRampDown: e.target.value })}
-                                placeholder="30s"
-                                className="h-7 text-xs font-mono bg-white"
-                              />
-                            </div>
-                          )}
-                        </div>
-
-                        {/* Локальные env и tags сценария */}
-                        <div className="grid grid-cols-1 md:grid-cols-2 gap-3 pt-1 border-t border-slate-200/70">
-                          {(['env', 'tags'] as const).map((kvField) => {
-                            const rows = kvField === 'env' ? envList : tagsList;
-                            return (
-                              <div key={kvField} className="space-y-1.5">
-                                <div className="flex items-center justify-between">
-                                  <span className="text-[11px] font-semibold text-slate-600">
-                                    {kvField === 'env'
-                                      ? 'Локальные переменные сценария (env)'
-                                      : 'Теги метрик сценария (tags)'}
-                                  </span>
-                                  <button
-                                    type="button"
-                                    onClick={() => {
-                                      updateScenarioKvRows(idx, kvField, [...rows, { k: '', v: '' }]);
-                                    }}
-                                    className="text-[11px] font-medium text-indigo-600 hover:underline cursor-pointer"
-                                  >
-                                    + Добавить
-                                  </button>
-                                </div>
-                                {rows.map((row, pIdx) => (
-                                  <div key={pIdx} className="flex items-center gap-1.5">
-                                    <Input
-                                      value={row.k}
-                                      onChange={(e) => {
-                                        const nextRows = rows.map((r, rIdx) =>
-                                          rIdx === pIdx ? { ...r, k: e.target.value } : r
-                                        );
-                                        updateScenarioKvRows(idx, kvField, nextRows);
-                                      }}
-                                      placeholder={kvField === 'env' ? 'KEY' : 'tag'}
-                                      className="h-7 w-36 font-mono text-xs bg-white"
-                                    />
-                                    <Input
-                                      value={row.v}
-                                      onChange={(e) => {
-                                        const nextRows = rows.map((r, rIdx) =>
-                                          rIdx === pIdx ? { ...r, v: e.target.value } : r
-                                        );
-                                        updateScenarioKvRows(idx, kvField, nextRows);
-                                      }}
-                                      placeholder="значение"
-                                      className="h-7 flex-1 font-mono text-xs bg-white"
-                                    />
-                                    <button
-                                      type="button"
-                                      onClick={() => {
-                                        const nextRows = rows.filter((_, rIdx) => rIdx !== pIdx);
-                                        updateScenarioKvRows(idx, kvField, nextRows);
-                                      }}
-                                      className="text-slate-400 hover:text-rose-600 cursor-pointer"
-                                    >
-                                      <X className="h-3.5 w-3.5" />
-                                    </button>
-                                  </div>
-                                ))}
-                              </div>
-                            );
-                          })}
-                        </div>
-                      </div>
-                    )}
-                  </CardBody>
-                )}
-              </Card>
+              <LoadOperationCard
+                key={opIdentity}
+                stageKey={opIdentity}
+                op={op}
+                idx={idx}
+                collapsed={!!collapsedOps[idx]}
+                advOpen={!!advScenarioOpen[idx]}
+                warmupOn={warmupOn}
+                warmupDur={warmupDur}
+                generatorCount={generatorCount}
+                hasCopiedScenario={!!copiedScenario}
+                canPushSlaToProfiles={loadedProfileId == null && profiles.length > 0}
+                canRemove={(execFnCounts[String(op.execFn || '')] || 0) > 1}
+                onToggleCollapse={toggleCollapseOp}
+                onToggleAdv={toggleAdvScenarioOp}
+                onUpdateOp={updateOp}
+                onUpdateScenario={updateScenario}
+                onUpdateScenarioKvRows={updateScenarioKvRows}
+                onSwitchExecutor={switchExecutor}
+                onCopyScenario={copyOpScenario}
+                onPasteScenario={pasteOpScenario}
+                onDuplicateOp={duplicateOp}
+                onRemoveOp={removeOp}
+                onOpenPushSla={openPushSla}
+              />
             );
           })}
         </div>
@@ -4247,4 +4429,9 @@ export function LoadStudioPage() {
       />
     </div>
   );
+}
+
+export function LoadStudioPage() {
+  const { id } = useParams<{ id: string }>();
+  return <LoadStudioPageInner key={id} />;
 }

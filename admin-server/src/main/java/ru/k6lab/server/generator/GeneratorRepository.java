@@ -31,6 +31,16 @@ public interface GeneratorRepository extends JpaRepository<Generator, Long> {
             + "and active_runs < max_concurrent_runs for update skip locked", nativeQuery = true)
     List<Generator> lockAvailable(java.util.Collection<Long> ids);
 
+    /** Захват явно выбранных генераторов в детерминированном порядке id (FOR UPDATE без ложного пропуска из-за 1-мс пульса). */
+    @Query(value = "select * from generator where id in (:ids) and status = 'ONLINE' and maintenance = false "
+            + "and active_runs < max_concurrent_runs order by id asc for update", nativeQuery = true)
+    List<Generator> lockExplicit(java.util.Collection<Long> ids);
+
+    /** Захват любых доступных генераторов пула (FOR UPDATE SKIP LOCKED). */
+    @Query(value = "select * from generator where status = 'ONLINE' and maintenance = false "
+            + "and active_runs < max_concurrent_runs order by name asc for update skip locked", nativeQuery = true)
+    List<Generator> lockPoolAvailable();
+
     /** Точечные обновления из потока heartbeat без загрузки сущности и без конфликтов версий (заодно чинит рассинхрон OFFLINE -> ONLINE). */
     @Modifying
     @Query("update Generator g set g.lastHeartbeatAt = :ts, g.k6Version = :k6, g.agentVersion = :agent, "

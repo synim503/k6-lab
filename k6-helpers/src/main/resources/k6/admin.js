@@ -51,7 +51,7 @@ function phase() {
     return warmEndMs > 0 && exec.instance.currentTestRunDuration < warmEndMs ? 'warmup' : 'main';
 }
 
-function recordOpOutcome(started, checksBefore, failed, error, pacing) {
+function recordOpMetrics(started, checksBefore, failed) {
     const elapsed = Date.now() - started;
     if (failedChecks > checksBefore) {
         failed = true;
@@ -66,14 +66,33 @@ function recordOpOutcome(started, checksBefore, failed, error, pacing) {
     if (failed) {
         opErrors.add(1, tags);
     }
+    return elapsed;
+}
+
+function recordOpOutcome(started, checksBefore, failed, hasError, error, pacing) {
+    const elapsed = recordOpMetrics(started, checksBefore, failed);
 
     if (pacing > 0 && elapsed < pacing) {
         sleep((pacing - elapsed) / 1000);
     }
 
-    if (error !== undefined) {
+    if (hasError) {
         throw error;
     }
+}
+
+function paceOpAsync(elapsed, pacing) {
+    if (!(pacing > 0 && elapsed < pacing)) {
+        return Promise.resolve();
+    }
+    const left = pacing - elapsed;
+    if (typeof setTimeout === 'function') {
+        return new Promise(function (resolve) {
+            setTimeout(resolve, left);
+        });
+    }
+    sleep(left / 1000);
+    return Promise.resolve();
 }
 
 export function op(fn) {
@@ -84,7 +103,7 @@ export function op(fn) {
     try {
         result = fn();
     } catch (e) {
-        recordOpOutcome(started, checksBefore, true, e, pacing);
+        recordOpOutcome(started, checksBefore, true, true, e, pacing);
         return undefined;
     }
 
@@ -92,15 +111,20 @@ export function op(fn) {
     if (result && typeof result.then === 'function') {
         return result.then(
             function (val) {
-                recordOpOutcome(started, checksBefore, false, undefined, pacing);
-                return val;
+                const elapsed = recordOpMetrics(started, checksBefore, false);
+                return paceOpAsync(elapsed, pacing).then(function () {
+                    return val;
+                });
             },
             function (err) {
-                recordOpOutcome(started, checksBefore, true, err !== undefined ? err : new Error('async op rejected'), pacing);
+                const elapsed = recordOpMetrics(started, checksBefore, true);
+                return paceOpAsync(elapsed, pacing).then(function () {
+                    throw err;
+                });
             }
         );
     }
 
-    recordOpOutcome(started, checksBefore, false, undefined, pacing);
+    recordOpOutcome(started, checksBefore, false, false, undefined, pacing);
     return result;
 }

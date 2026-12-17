@@ -21,7 +21,7 @@ import java.time.Instant;
 public class DistributionArtifact {
 
     public enum Kind {
-        AGENT("Агент (бинарь Go или jar)"), K6("k6"), JRE("JRE 21 (tar.gz)"), XK6("k6 (xk6-сборка)");
+        AGENT("Агент (бинарь Go)"), K6("k6"), JRE("JRE 21 (tar.gz)"), XK6("k6 (xk6-сборка)");
 
         private final String title;
 

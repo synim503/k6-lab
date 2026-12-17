@@ -73,6 +73,16 @@ public class ScheduleController {
                                  @RequestParam(defaultValue = "false") boolean shift,
                                  Principal user, RedirectAttributes ra) {
         String by = user == null ? "system" : user.getName();
+        Instant firstAt = null;
+        if (scheduleSequential && runAt != null && !runAt.isBlank()) {
+            try {
+                firstAt = Instant.parse(runAt.trim());
+            } catch (DateTimeParseException e) {
+                ra.addFlashAttribute("error", "Импорт профилей не выполнен, ничего не сохранено. Некорректная дата и время старта");
+                ra.addFlashAttribute("importProfilesJson", json);
+                return "redirect:/schedule";
+            }
+        }
         List<ru.k6lab.server.load.ProfileImportService.Imported> done;
         try {
             String body = file != null && !file.isEmpty() ? new String(file.getBytes(), java.nio.charset.StandardCharsets.UTF_8) : json;
@@ -88,14 +98,6 @@ public class ScheduleController {
             return "redirect:/schedule";
         }
         try {
-            Instant firstAt = null;
-            if (runAt != null && !runAt.isBlank()) {
-                try {
-                    firstAt = Instant.parse(runAt.trim());
-                } catch (DateTimeParseException e) {
-                    throw new IllegalArgumentException("Некорректная дата и время старта");
-                }
-            }
             var specs = done.stream()
                     .map(x -> new ScheduledRunService.SequentialSpec(x.scriptId(), x.profileId()))
                     .toList();

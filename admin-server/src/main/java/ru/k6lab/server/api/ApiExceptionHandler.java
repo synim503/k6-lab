@@ -83,7 +83,11 @@ public class ApiExceptionHandler {
 
     @ExceptionHandler(AccessDeniedException.class)
     public ResponseEntity<Map<String, Object>> forbidden(AccessDeniedException e) {
-        return error(HttpStatus.FORBIDDEN, "Недостаточно прав");
+        String msg = e.getMessage();
+        boolean customMsg = msg != null && !msg.isBlank()
+                && !"Access Denied".equalsIgnoreCase(msg.strip())
+                && !"Access is denied".equalsIgnoreCase(msg.strip());
+        return error(HttpStatus.FORBIDDEN, customMsg ? msg : "Недостаточно прав");
     }
 
     @ExceptionHandler(IOException.class)

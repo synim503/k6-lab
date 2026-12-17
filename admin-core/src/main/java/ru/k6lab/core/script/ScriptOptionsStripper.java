@@ -23,7 +23,13 @@ public final class ScriptOptionsStripper {
 
     private static final Pattern OPTIONS_DECL = Pattern.compile(
             "\\bexport\\s+(?:const|let|var)\\s+options\\s*(?::[^=;{]+)?=\\s*\\{");
+    private static final Pattern EXPORT_LIST = Pattern.compile("\\bexport\\s*\\{([^}]*)\\}");
+    private static final Pattern AS_SPLIT = Pattern.compile("\\s+as\\s+");
+    private static final Pattern IDENT = Pattern.compile("^[A-Za-z_$][\\w$]*$");
     private static final Pattern KEY = Pattern.compile("^\\s*(?:(['\"])(.*?)\\1|([A-Za-z_$][\\w$]*))\\s*(?::|,|$)", Pattern.DOTALL);
+
+    record OptionsDecl(int declStart, int openBrace, int closeBrace, boolean directExport, String localName) {
+    }
 
     private ScriptOptionsStripper() {
     }
@@ -44,12 +50,13 @@ public final class ScriptOptionsStripper {
             return new Result(src == null ? "" : src, List.of());
         }
         String masked = mask(src);
-        Matcher m = OPTIONS_DECL.matcher(masked);
-        if (!m.find()) {
+        List<OptionsDecl> decls = findOptionsDeclarations(masked);
+        if (decls.isEmpty()) {
             return new Result(src, List.of());
         }
-        int open = m.end() - 1;
-        int close = matching(masked, open);
+        OptionsDecl decl = decls.get(0);
+        int open = decl.openBrace();
+        int close = decl.closeBrace();
         if (close < 0) {
             return new Result(src, List.of());
         }
@@ -101,13 +108,57 @@ public final class ScriptOptionsStripper {
         }
         String replacement;
         if (kept.isEmpty()) {
-            // сохраняем биндинг options и используем блочный комментарий, чтобы не закомментировать код на той же строке
-            replacement = "export const options = {}; /* options (сценарии, пороги, теги) заданы в админке и подставляются при запуске */";
+            // сохраняем биндинг options (без дублирования export при отдельном export { options }) и блочный комментарий
+            String binding = decl.directExport() ? "export const options" : "const " + decl.localName();
+            replacement = binding + " = {}; /* options (сценарии, пороги, теги) заданы в админке и подставляются при запуске */";
         } else {
-            replacement = src.substring(m.start(), open + 1) + String.join(",", kept) + (kept.get(kept.size() - 1).endsWith("\n") ? "" : "\n") + "}"
+            replacement = src.substring(decl.declStart(), open + 1) + String.join(",", kept)
+                    + (kept.get(kept.size() - 1).endsWith("\n") ? "" : "\n") + "}"
                     + src.substring(close + 1, stmtEnd);
         }
-        return new Result(src.substring(0, m.start()) + replacement + src.substring(stmtEnd), List.copyOf(removed));
+        return new Result(src.substring(0, decl.declStart()) + replacement + src.substring(stmtEnd), List.copyOf(removed));
+    }
+
+    static List<OptionsDecl> findOptionsDeclarations(String masked) {
+        List<OptionsDecl> out = new ArrayList<>();
+        Matcher direct = OPTIONS_DECL.matcher(masked);
+        while (direct.find()) {
+            int open = direct.end() - 1;
+            int close = matching(masked, open);
+            if (close > open) {
+                out.add(new OptionsDecl(direct.start(), open, close, true, "options"));
+            }
+        }
+        // Поддержка паттерна `const options = { ... }; export { options }` и `const opts = { ... }; export { opts as options }`
+        Matcher list = EXPORT_LIST.matcher(masked);
+        while (list.find()) {
+            for (String rawPart : list.group(1).split(",")) {
+                String p = rawPart.trim();
+                if (p.isEmpty()) {
+                    continue;
+                }
+                String[] tokens = AS_SPLIT.split(p, 2);
+                String local = tokens[0].trim();
+                String exported = tokens.length == 2 ? tokens[1].trim() : local;
+                if (!"options".equals(exported) || !IDENT.matcher(local).matches()) {
+                    continue;
+                }
+                Pattern localDecl = Pattern.compile("\\b(?:const|let|var)\\s+" + Pattern.quote(local) + "\\s*(?::[^=;{]+)?=\\s*\\{");
+                Matcher lm = localDecl.matcher(masked);
+                while (lm.find()) {
+                    int open = lm.end() - 1;
+                    boolean alreadyDirect = out.stream().anyMatch(d -> d.openBrace() == open);
+                    if (alreadyDirect) {
+                        continue;
+                    }
+                    int close = matching(masked, open);
+                    if (close > open) {
+                        out.add(new OptionsDecl(lm.start(), open, close, false, local));
+                    }
+                }
+            }
+        }
+        return out;
     }
 
     /** Текст сегмента без ведущих комментариев (они в masked уже пробелы) - по исходнику, но с ключом на том же месте. */
@@ -205,7 +256,8 @@ public final class ScriptOptionsStripper {
             } else if (c == '`') {
                 out.append('`');
                 i = scanTemplatePart(s, i + 1, out, tplBraces, maskLiterals);
-                lastSigIdx = out.length() - 1;
+                // Если scanTemplatePart остановился на `${`, впереди начало выражения (может начинаться RegExp), иначе закрылся `
+                lastSigIdx = (!out.isEmpty() && out.charAt(out.length() - 1) == '`') ? out.length() - 1 : -1;
             } else if (c == '/' && canStartRegex(s, out, lastSigIdx)) {
                 out.append('/');
                 i++;
@@ -252,7 +304,7 @@ public final class ScriptOptionsStripper {
                         // конец выражения ${ ... } — возвращаемся в тело шаблонного литерала
                         out.append(maskLiterals ? ' ' : '}');
                         i = scanTemplatePart(s, i + 1, out, tplBraces, maskLiterals);
-                        lastSigIdx = out.length() - 1;
+                        lastSigIdx = (!out.isEmpty() && out.charAt(out.length() - 1) == '`') ? out.length() - 1 : -1;
                         continue;
                     }
                     tplBraces.push(depth - 1);
@@ -295,6 +347,13 @@ public final class ScriptOptionsStripper {
         return i;
     }
 
+    private static boolean isRegexPrefixKeyword(String word) {
+        return word.equals("return") || word.equals("case") || word.equals("throw")
+                || word.equals("in") || word.equals("of") || word.equals("typeof")
+                || word.equals("void") || word.equals("delete") || word.equals("yield")
+                || word.equals("await") || word.equals("else");
+    }
+
     private static boolean canStartRegex(String s, StringBuilder out, int lastSigIdx) {
         if (lastSigIdx < 0) {
             return true;
@@ -303,6 +362,30 @@ public final class ScriptOptionsStripper {
         // после постфиксных ++ и -- символ '/' — всегда деление, а не RegExp-литерал
         if ((prev == '+' || prev == '-') && lastSigIdx > 0 && out.charAt(lastSigIdx - 1) == prev) {
             return false;
+        }
+        // В TypeScript `!` после выражения на той же строке (`count! / 2`, `arr[0]! / 2`, `fn()! / 2`) — постфиксный non-null assertion
+        if (prev == '!') {
+            int j = lastSigIdx - 1;
+            while (j >= 0 && (out.charAt(j) == '!' || out.charAt(j) == ' ' || out.charAt(j) == '\t')) {
+                j--;
+            }
+            if (j >= 0 && out.charAt(j) != '\n' && out.charAt(j) != '\r') {
+                char b = out.charAt(j);
+                if (b == ')' || b == ']' || b == '\'' || b == '"' || b == '`') {
+                    return false;
+                }
+                if (Character.isJavaIdentifierPart(b)) {
+                    int start = j;
+                    while (start > 0 && Character.isJavaIdentifierPart(out.charAt(start - 1))) {
+                        start--;
+                    }
+                    String word = out.substring(start, j + 1);
+                    if (!isRegexPrefixKeyword(word)) {
+                        return false;
+                    }
+                }
+            }
+            return true;
         }
         if ("([{:;,=!?&|+-*%^~<>".indexOf(prev) >= 0) {
             return true;
@@ -314,10 +397,7 @@ public final class ScriptOptionsStripper {
                 start--;
             }
             String word = out.substring(start, lastSigIdx + 1);
-            return word.equals("return") || word.equals("case") || word.equals("throw")
-                    || word.equals("in") || word.equals("of") || word.equals("typeof")
-                    || word.equals("void") || word.equals("delete") || word.equals("yield")
-                    || word.equals("await") || word.equals("else");
+            return isRegexPrefixKeyword(word);
         }
         return false;
     }

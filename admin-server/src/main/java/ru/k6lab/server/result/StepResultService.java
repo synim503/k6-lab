@@ -137,7 +137,17 @@ public class StepResultService {
                 Instant finished = run.getFinishedAt();
                 if (finished != null) {
                     try {
-                        List<PrometheusClient.Sample> s = prom.query(p, PromQueries.lastSampleTime(names.names(), runId), Instant.now());
+                        PromQueries.Names n = names.names();
+                        List<RunGenerator> gens = runService.generatorsOf(runId);
+                        boolean multiGen = gens != null && gens.size() > 1;
+                        Instant checkAt = Instant.now();
+                        List<PrometheusClient.Sample> s = List.of();
+                        if (multiGen) {
+                            s = prom.query(p, PromQueries.minGeneratorLastSampleTime(n, runId), checkAt);
+                        }
+                        if (s.isEmpty() || !Double.isFinite(s.get(0).value())) {
+                            s = prom.query(p, PromQueries.lastSampleTime(n, runId), checkAt);
+                        }
                         boolean ready = !s.isEmpty() && Double.isFinite(s.get(0).value())
                                 && s.get(0).value() >= finished.getEpochSecond() - settings.pushIntervalSec();
                         int nextEmpty = s.isEmpty() ? emptyCount + 1 : 0;
@@ -219,7 +229,8 @@ public class StepResultService {
             return d;
         }
         Map<String, String> vars = expected.isEmpty() ? Map.of() : varsForRun(run, snap);
-        if (d.prometheusOk() && !needsCustomChecksRecompute(d, expected, vars)) {
+        boolean hasEffectiveSteps = !effectiveSteps(run, snap == null ? RunSnapshot.EMPTY : snap).isEmpty();
+        if (d.prometheusOk() && !needsCustomChecksRecompute(d, expected, vars, hasEffectiveSteps)) {
             return d;
         }
         ResultData rebuilt = build(run, snap);
@@ -269,6 +280,14 @@ public class StepResultService {
         return new ResultData(cleaned, d.prometheusOk(), d.error(), d.computedAt(), d.generators());
     }
 
+    private ReportService reportService;
+
+    @org.springframework.context.annotation.Lazy
+    @Autowired(required = false)
+    void setReportService(ReportService reportService) {
+        this.reportService = reportService;
+    }
+
     private void saveResultData(long runId, ResultData data) {
         previewCache.remove(runId);
         String prefix = runId + "|";
@@ -279,20 +298,28 @@ public class StepResultService {
         } catch (JsonProcessingException e) {
             throw new IllegalStateException(e);
         }
+        if (reportService != null) {
+            reportService.invalidateRun(runId);
+        }
     }
 
-    private static boolean needsCustomChecksRecompute(ResultData d, List<StepAnalysis.CustomCheck> expected, Map<String, String> vars) {
+    private static long normSourceId(Long sourceId) {
+        return sourceId != null && sourceId > 0 ? sourceId : 0L;
+    }
+
+    static boolean needsCustomChecksRecompute(ResultData d, List<StepAnalysis.CustomCheck> expected,
+                                              Map<String, String> vars, boolean hasEffectiveSteps) {
         if (expected.isEmpty()) {
             // если ранее были сохранённые кастомные проверки, а теперь их удалили — пересчитываем
             return d.steps() != null && d.steps().stream().anyMatch(s -> s.customChecks() != null && !s.customChecks().isEmpty());
         }
         if (d.steps() == null || d.steps().isEmpty()) {
-            return true;
+            return hasEffectiveSteps;
         }
         List<String> expSig = expected.stream()
                 .map(c -> CustomChartService.title(c.name(), vars) + "|" + c.promql() + "|" + c.normalizedCmp() + "|"
                         + c.threshold() + "|" + (c.unit() == null ? "" : c.unit()) + "|" + c.stepSla() + "|" + c.autoStop()
-                        + "|" + c.normalizedAgg())
+                        + "|" + c.normalizedAgg() + "|" + normSourceId(c.sourceId()))
                 .toList();
         for (ResultData.StepRow s : d.steps()) {
             List<ResultData.CustomMetricRow> actual = s.customChecks();
@@ -303,7 +330,7 @@ public class StepResultService {
                 ResultData.CustomMetricRow a = actual.get(i);
                 String actSig = a.name() + "|" + a.promql() + "|" + a.cmp() + "|" + a.threshold()
                         + "|" + (a.unit() == null ? "" : a.unit()) + "|" + a.stepSla() + "|" + a.autoStop()
-                        + "|" + a.normalizedAgg();
+                        + "|" + a.normalizedAgg() + "|" + normSourceId(a.sourceId());
                 if (!expSig.get(i).equals(actSig)) {
                     return true;
                 }
@@ -434,10 +461,11 @@ public class StepResultService {
         Run run = runService.get(runId);
         RunSnapshot snap = runService.snapshot(run);
         ResultData data = build(run, snap);
-        if (run.getStatus().isTerminal() && !hasAnyActualRate(data)) {
+        if (run.getStatus().isTerminal() && (!data.prometheusOk() || !hasAnyActualRate(data))) {
             Optional<ResultData> existing = load(runId);
-            if (existing.isPresent() && hasAnyActualRate(existing.get())) {
-                log.info("Run {}: пропуск перезаписи run_result — метрики k6 уже отсутствуют в Prometheus (retention), сохранены прежние итоги", runId);
+            if (existing.isPresent() && existing.get().prometheusOk() && hasAnyActualRate(existing.get())) {
+                log.info("Run {}: пропуск перезаписи run_result — Prometheus вернул ошибку или пустые данные ({}), сохранены прежние валидные итоги",
+                        runId, data.error());
                 return existing.get();
             }
         }
@@ -484,11 +512,14 @@ public class StepResultService {
             return base;
         }
         List<StepAnalysis.CustomCheck> customRules = getEffectiveCustomChecks(run, snap);
+        Map<String, String> winVars = varsForRun(run, snap);
         String rulesSig = customRules.stream()
-                .map(c -> c.name() + "|" + c.promql() + "|" + c.normalizedCmp() + "|" + c.threshold() + "|" + c.stepSla() + "|" + c.normalizedAgg())
+                .map(c -> c.name() + "|" + c.promql() + "|" + c.normalizedCmp() + "|" + c.threshold()
+                        + "|" + (c.unit() == null ? "" : c.unit()) + "|" + c.stepSla() + "|" + c.autoStop()
+                        + "|" + c.normalizedAgg() + "|" + normSourceId(c.sourceId()))
                 .reduce("", (a, b) -> a + ";" + b);
         String cacheKey = runId + "|" + (clipStart != null ? clipStart.getEpochSecond() : "min")
-                + "|" + (clipEnd != null ? clipEnd.getEpochSecond() : "max") + "|" + rulesSig.hashCode();
+                + "|" + (clipEnd != null ? clipEnd.getEpochSecond() : "max") + "|" + rulesSig.hashCode() + "|" + winVars.hashCode();
         long nowMs = System.currentTimeMillis();
         if (!forceRefresh) {
             PreviewEntry cached = windowCache.get(cacheKey);
@@ -541,15 +572,12 @@ public class StepResultService {
         }
         Instant now = Instant.now();
         List<RunGenerator> gens = runService.generatorsOf(run.getId());
-        List<ResultData.GenRow> genRows = genRows(run, gens);
+        List<RunStep> runSteps = effectiveSteps(run, snap);
+        List<GenCpuSample> cpuSamples = loadCpuSamples(run, gens, runSteps, now);
+        List<ResultData.GenRow> genRows = genRows(run, gens, cpuSamples, now);
         SettingsService.Prometheus p = settings.prometheus();
         if (!p.configured()) {
             return new ResultData(List.of(), false, "Prometheus не настроен: итоги по ступеням недоступны", now, genRows);
-        }
-        try {
-            prom.ping(p);
-        } catch (IOException e) {
-            return new ResultData(List.of(), false, "Prometheus недоступен: " + e.getMessage(), now, genRows);
         }
         StepAnalysis.SuccessCriteria criteria = LoadCriteria.success(snap.successCriteria());
         var stopCfg = LoadCriteria.stop(snap.stopCriteria());
@@ -572,7 +600,6 @@ public class StepResultService {
         Instant finished = run.getFinishedAt() != null ? run.getFinishedAt() : now.minusSeconds(lagTrim);
         String error = null;
         boolean hasClip = clipStart != null || clipEnd != null;
-        List<RunStep> runSteps = effectiveSteps(run, snap);
         for (RunStep step : runSteps) {
             levels.put(step.getStepNo(), step.getLevelPct());
             String label = step.getLabel();
@@ -584,7 +611,7 @@ public class StepResultService {
                         .map(cr -> new ResultData.CustomMetricRow(
                                 CustomChartService.title(cr.name(), vars), cr.promql(), cr.normalizedCmp(),
                                 cr.threshold(), cr.unit(), cr.stepSla(), cr.autoStop(),
-                                null, "", true, true, cr.normalizedAgg()))
+                                null, "", true, true, cr.normalizedAgg(), cr.sourceId()))
                         .toList();
                 rows.add(new ResultData.StepRow(step.getStepNo(), label, step.getLevelPct(), "NOT_RUN", step.getHoldStartAt(),
                         step.getHoldEndAt(), step.getHoldStartAt(), step.getHoldEndAt(), true, null, false,
@@ -611,7 +638,7 @@ public class StepResultService {
             if (clipStart != null && clipStart.isAfter(winStart)) {
                 winStart = clipStart;
             }
-            if (clipEnd != null && clipEnd.isBefore(naturalUncutEnd)) {
+            if (clipEnd != null && clipEnd.isBefore(winEnd)) {
                 winEnd = clipEnd;
             }
             long winSec = Duration.between(winStart, winEnd).getSeconds();
@@ -631,7 +658,7 @@ public class StepResultService {
                         .map(cr -> new ResultData.CustomMetricRow(
                                 CustomChartService.title(cr.name(), vars), cr.promql(), cr.normalizedCmp(),
                                 cr.threshold(), cr.unit(), cr.stepSla(), cr.autoStop(),
-                                null, "", true, true, cr.normalizedAgg()))
+                                null, "", true, true, cr.normalizedAgg(), cr.sourceId()))
                         .toList();
                 String pendingReason;
                 if (terminal) {
@@ -648,7 +675,7 @@ public class StepResultService {
             }
             try {
                 boolean reliable = reliable(gens, step.getHoldStartAt(), winEnd);
-                Double cpuMax = cpuMax(gens, winStart, winEnd);
+                Double cpuMax = cpuMaxInWindow(cpuSamples, winStart, winEnd);
                 boolean overloaded = cpuMax != null && cpuMax > criteria.maxCpuPct();
                 List<StepAnalysis.OpMetrics> metrics = opMetrics(snap, n, run, step, winSec, winEnd, p);
                 List<StepAnalysis.CustomCheckResult> evaluatedCustom = evaluateCustomChecks(
@@ -670,7 +697,7 @@ public class StepResultService {
                         .map(cr -> new ResultData.CustomMetricRow(
                                 cr.check().name(), cr.check().promql(), cr.check().normalizedCmp(),
                                 cr.check().threshold(), cr.check().unit(), cr.check().stepSla(), cr.check().autoStop(),
-                                cr.value(), cr.worstSeries(), cr.ok(), cr.dataMissing(), cr.check().normalizedAgg()))
+                                cr.value(), cr.worstSeries(), cr.ok(), cr.dataMissing(), cr.check().normalizedAgg(), cr.check().sourceId()))
                         .toList();
                 rows.add(new ResultData.StepRow(step.getStepNo(), label, step.getLevelPct(), v.status().name(), step.getHoldStartAt(),
                         step.getHoldEndAt(), winStart, winEnd, reliable, cpuMax, overloaded, v.reasons(), ops, customRows));
@@ -797,54 +824,83 @@ public class StepResultService {
         return true;
     }
 
-    private Double cpuMax(List<RunGenerator> gens, Instant from, Instant to) {
-        List<Long> ids = gens.stream().map(RunGenerator::getGeneratorId).filter(java.util.Objects::nonNull).distinct().toList();
-        if (ids.isEmpty()) {
-            return null;
-        }
-        String placeholders = String.join(",", java.util.Collections.nCopies(ids.size(), "?"));
-        Object[] args = new Object[ids.size() + 2];
-        for (int i = 0; i < ids.size(); i++) {
-            args[i] = ids.get(i);
-        }
-        args[ids.size()] = Timestamp.from(from);
-        args[ids.size() + 1] = Timestamp.from(to);
-        return jdbc.queryForObject("select max(cpu) from generator_metrics where generator_id in (" + placeholders
-                + ") and ts between ? and ?", Double.class, args);
+    private record GenCpuSample(long generatorId, long tsMs, double cpu) {
     }
 
-    private Map<Long, Double> cpuMaxByGenerator(List<RunGenerator> gens, Instant from, Instant to) {
-        if (from == null || to == null || gens == null || gens.isEmpty()) {
-            return Map.of();
+    /** Загружает сэмплы CPU генераторов за весь диапазон запуска и ступеней одним SQL-запросом вместо 1 + N. */
+    private List<GenCpuSample> loadCpuSamples(Run run, List<RunGenerator> gens, List<RunStep> steps, Instant now) {
+        if (gens == null || gens.isEmpty()) {
+            return List.of();
         }
         List<Long> ids = gens.stream().map(RunGenerator::getGeneratorId).filter(java.util.Objects::nonNull).distinct().toList();
         if (ids.isEmpty()) {
-            return Map.of();
+            return List.of();
+        }
+        Instant minFrom = run.getStartedAt() != null ? run.getStartedAt() : run.getQueuedAt();
+        Instant maxTo = run.getFinishedAt() != null ? run.getFinishedAt() : now;
+        if (steps != null) {
+            for (RunStep st : steps) {
+                if (st.getHoldStartAt() != null && (minFrom == null || st.getHoldStartAt().isBefore(minFrom))) {
+                    minFrom = st.getHoldStartAt();
+                }
+                if (st.getHoldEndAt() != null && (maxTo == null || st.getHoldEndAt().isAfter(maxTo))) {
+                    maxTo = st.getHoldEndAt();
+                }
+            }
+        }
+        if (minFrom == null || maxTo == null || maxTo.isBefore(minFrom)) {
+            return List.of();
         }
         String placeholders = String.join(",", java.util.Collections.nCopies(ids.size(), "?"));
         Object[] args = new Object[ids.size() + 2];
         for (int i = 0; i < ids.size(); i++) {
             args[i] = ids.get(i);
         }
-        args[ids.size()] = Timestamp.from(from);
-        args[ids.size() + 1] = Timestamp.from(to);
-        Map<Long, Double> out = new HashMap<>();
-        jdbc.query("select generator_id, max(cpu) from generator_metrics where generator_id in (" + placeholders
-                + ") and ts between ? and ? group by generator_id", rs -> {
-            long gid = rs.getLong(1);
-            double val = rs.getDouble(2);
-            if (!rs.wasNull()) {
-                out.put(gid, val);
+        args[ids.size()] = Timestamp.from(minFrom);
+        args[ids.size() + 1] = Timestamp.from(maxTo);
+        List<GenCpuSample> out = new ArrayList<>();
+        jdbc.query("select generator_id, ts, cpu from generator_metrics where generator_id in (" + placeholders
+                + ") and ts between ? and ? and cpu is not null", rs -> {
+            Timestamp ts = rs.getTimestamp(2);
+            double cpu = rs.getDouble(3);
+            if (ts != null && !rs.wasNull() && Double.isFinite(cpu)) {
+                out.add(new GenCpuSample(rs.getLong(1), ts.getTime(), cpu));
             }
         }, args);
         return out;
     }
 
-    private List<ResultData.GenRow> genRows(Run run, List<RunGenerator> gens) {
+    private static Double cpuMaxInWindow(List<GenCpuSample> samples, Instant from, Instant to) {
+        if (samples == null || samples.isEmpty() || from == null || to == null) {
+            return null;
+        }
+        long fromMs = from.toEpochMilli();
+        long toMs = to.toEpochMilli();
+        Double best = null;
+        for (GenCpuSample s : samples) {
+            if (s.tsMs() >= fromMs && s.tsMs() <= toMs) {
+                if (best == null || s.cpu() > best) {
+                    best = s.cpu();
+                }
+            }
+        }
+        return best;
+    }
+
+    private static List<ResultData.GenRow> genRows(Run run, List<RunGenerator> gens, List<GenCpuSample> cpuSamples, Instant now) {
         List<ResultData.GenRow> out = new ArrayList<>();
         Instant from = run.getStartedAt() != null ? run.getStartedAt() : run.getQueuedAt();
-        Instant to = run.getFinishedAt() != null ? run.getFinishedAt() : Instant.now();
-        Map<Long, Double> cpuByGen = from == null ? Map.of() : cpuMaxByGenerator(gens, from, to);
+        Instant to = run.getFinishedAt() != null ? run.getFinishedAt() : now;
+        Map<Long, Double> cpuByGen = new HashMap<>();
+        if (from != null && to != null && cpuSamples != null && !cpuSamples.isEmpty()) {
+            long fromMs = from.toEpochMilli();
+            long toMs = to.toEpochMilli();
+            for (GenCpuSample s : cpuSamples) {
+                if (s.tsMs() >= fromMs && s.tsMs() <= toMs) {
+                    cpuByGen.merge(s.generatorId(), s.cpu(), Math::max);
+                }
+            }
+        }
         for (RunGenerator g : gens) {
             JsonNode s = g.getSummary();
             Double cpu = g.getGeneratorId() == null ? null : cpuByGen.get(g.getGeneratorId());
@@ -1184,16 +1240,17 @@ public class StepResultService {
             return List.of();
         }
         long cleanStepRange = Math.max(1L, winSec);
-        int step = (int) Math.max(CHECK_INTERVAL_SEC, Math.max(1L, winSec / 500L));
+        int step = (int) Math.max(CHECK_INTERVAL_SEC, Math.max(1L, winSec / 240L));
         long baseEvalWindow = Math.max(15L, Math.min(Math.max(15L, stopWindowSec), Math.max(15L, winSec)));
         long evalWindow = Math.max(baseEvalWindow, step);
+        long rateWindow = Math.max(evalWindow, Math.max(60L, 4L * step));
         boolean canRange = winStart != null && winEnd != null && winEnd.isAfter(winStart);
 
         List<StepAnalysis.CustomCheckResult> out = new ArrayList<>(rules.size());
         for (StepAnalysis.CustomCheck rule : rules) {
             String varExpanded = CustomChartService.substituteVariables(rule.promql(), runId, vars);
             boolean usesStepRangeOnly = usesStepRangeWithoutSlidingRange(varExpanded);
-            String q = CustomChartService.expand(rule.promql(), runId, evalWindow, cleanStepRange, vars);
+            String q = CustomChartService.expand(rule.promql(), runId, evalWindow, rateWindow, cleanStepRange, vars);
             String renderedName = CustomChartService.title(rule.name(), vars);
             StepAnalysis.CustomCheck effectiveRule = new StepAnalysis.CustomCheck(
                     renderedName, rule.promql(), rule.normalizedCmp(), rule.threshold(), rule.unit(),
@@ -1252,7 +1309,8 @@ public class StepResultService {
         if (!hasStepRange) {
             return false;
         }
-        boolean hasSlidingRange = s.contains("{range}") || s.contains("{range_s}") || s.contains("{range_ms}");
+        boolean hasSlidingRange = s.contains("{range}") || s.contains("{range_s}") || s.contains("{range_ms}")
+                || s.contains("{rate_range}") || s.contains("{rate_range_s}") || s.contains("{rate_range_ms}");
         return !hasSlidingRange;
     }
 

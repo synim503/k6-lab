@@ -122,15 +122,16 @@ setup_maven() {
       if [ ! -f .m2-vendor/.ready ]; then
         rm -rf .m2-vendor
         mkdir -p .m2-vendor && tar -xzf "$vm_repo" -C .m2-vendor
+        find .m2-vendor \( -name "_remote.repositories" -o -name "resolver-status.properties" \) -delete 2>/dev/null || true
+        while IFS= read -r -d '' f; do
+          dir="${f%/*}"
+          [ -f "$dir/maven-metadata-central.xml" ] || cp "$f" "$dir/maven-metadata-central.xml"
+          [ -f "$dir/maven-metadata-local.xml" ] || cp "$f" "$dir/maven-metadata-local.xml"
+        done < <(find .m2-vendor -name "maven-metadata-central-https.xml" -print0 2>/dev/null)
+        printf '<settings/>\n' > .m2-vendor/empty-settings.xml
         touch .m2-vendor/.ready
       fi
-      find .m2-vendor \( -name "_remote.repositories" -o -name "resolver-status.properties" \) -delete 2>/dev/null || true
-      while IFS= read -r -d '' f; do
-        dir="${f%/*}"
-        [ -f "$dir/maven-metadata-central.xml" ] || cp "$f" "$dir/maven-metadata-central.xml"
-        [ -f "$dir/maven-metadata-local.xml" ] || cp "$f" "$dir/maven-metadata-local.xml"
-      done < <(find .m2-vendor -name "maven-metadata-central-https.xml" -print0 2>/dev/null)
-      printf '<settings/>\n' > .m2-vendor/empty-settings.xml
+      [ -f .m2-vendor/empty-settings.xml ] || printf '<settings/>\n' > .m2-vendor/empty-settings.xml
       local host_pwd
       host_pwd="$(pwd -W 2>/dev/null || pwd)"
       MVN=(bash .tools/apache-maven-3.9.11/bin/mvn -o -Dmaven.legacyLocalRepo=true -s "$host_pwd/.m2-vendor/empty-settings.xml" "-Dmaven.repo.local=$host_pwd/.m2-vendor")
@@ -240,7 +241,7 @@ fi
 OUT="portable/k6-lab"
 DIST="$OUT/dist"
 rm -rf portable
-mkdir -p "$DIST/agent/linux-amd64" "$DIST/agent/linux-arm64" "$DIST/k6/linux-amd64" "$DIST/k6/linux-arm64" "$DIST/jre"
+mkdir -p "$DIST/agent/linux-amd64" "$DIST/agent/linux-arm64" "$DIST/k6/linux-amd64" "$DIST/k6/linux-arm64"
 cp "admin-server/target/k6-lab-admin.jar" "$OUT/"
 
 echo "== Сборка Go-агента (статический бинарь из agent-go/vendor)"

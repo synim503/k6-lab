@@ -87,12 +87,21 @@ public class GitClient {
     }
 
     private static final int TRANSPORT_TIMEOUT_SEC = 60;
+    private static final int LOCK_STRIPES = 64;
+    private final java.util.concurrent.locks.ReentrantReadWriteLock[] rwLocks = initStripedRwLocks();
 
-    private java.util.concurrent.locks.ReentrantReadWriteLock rwLock(Long repoId) {
-        return rwLocks.computeIfAbsent(repoId, k -> new java.util.concurrent.locks.ReentrantReadWriteLock());
+    private static java.util.concurrent.locks.ReentrantReadWriteLock[] initStripedRwLocks() {
+        var arr = new java.util.concurrent.locks.ReentrantReadWriteLock[LOCK_STRIPES];
+        for (int i = 0; i < LOCK_STRIPES; i++) {
+            arr[i] = new java.util.concurrent.locks.ReentrantReadWriteLock();
+        }
+        return arr;
     }
 
-    private final java.util.concurrent.ConcurrentHashMap<Long, java.util.concurrent.locks.ReentrantReadWriteLock> rwLocks = new java.util.concurrent.ConcurrentHashMap<>();
+    private java.util.concurrent.locks.ReentrantReadWriteLock rwLock(Long repoId) {
+        int idx = ((repoId == null ? 0 : Long.hashCode(repoId)) & 0x7fffffff) & (LOCK_STRIPES - 1);
+        return rwLocks[idx];
+    }
 
     /** Обновляет кеш (clone при первом обращении, иначе fetch). */
     public void sync(Long repoId, String url, Auth auth) throws IOException {
@@ -561,15 +570,20 @@ public class GitClient {
         if (subdir == null) {
             return "";
         }
-        String s = subdir.trim().replace('\\', '/');
+        String s = subdir.trim().replace('\\', '/').replaceAll("/+", "/");
         while (s.startsWith("/")) {
             s = s.substring(1);
         }
         while (s.endsWith("/")) {
             s = s.substring(0, s.length() - 1);
         }
-        if (s.contains("..")) {
-            throw new IllegalArgumentException("Недопустимый подкаталог");
+        if (s.isEmpty()) {
+            return "";
+        }
+        for (String seg : s.split("/")) {
+            if (seg.isEmpty() || ".".equals(seg) || "..".equals(seg)) {
+                throw new IllegalArgumentException("Недопустимый подкаталог");
+            }
         }
         return s;
     }

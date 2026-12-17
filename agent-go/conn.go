@@ -413,14 +413,20 @@ func (c *Conn) sendHelloLocked(ws *websocket.Conn) (int64, error) {
 	k6Ver := c.k6Version()
 	c.emitMu.Lock()
 	defer c.emitMu.Unlock()
-	ackedSeq := c.journal.AckedSeq()
-	lastSeq := c.journal.LastSeq()
+	var ackedSeq, lastSeq int64
+	var journalID string
+	if c.journal != nil {
+		journalID = c.journal.ID()
+		ackedSeq = c.journal.AckedSeq()
+		lastSeq = c.journal.LastSeq()
+	}
 	helloBytes, err := json.Marshal(Hello{
 		Type:            "HELLO",
 		ProtocolVersion: protocolVersion,
 		AgentVersion:    version,
 		K6Version:       k6Ver,
 		AgentTime:       time.Now().UnixMilli(),
+		JournalID:       journalID,
 		LastAckedSeq:    ackedSeq,
 		LastSeq:         lastSeq,
 		Runs:            c.runs.AgentRuns(),

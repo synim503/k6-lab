@@ -31,6 +31,13 @@ export function SecretsPage() {
     queryFn: () => apiFetch('/api/v1/secrets'),
   });
 
+  const invalidateSecretDependents = () => {
+    qc.invalidateQueries({ queryKey: ['secrets'] });
+    qc.invalidateQueries({ queryKey: ['script-load'] });
+    qc.invalidateQueries({ queryKey: ['script-run-init'] });
+    qc.invalidateQueries({ queryKey: ['sandbox-init'] });
+  };
+
   const saveMut = useMutation({
     mutationFn: () =>
       apiFetch('/api/v1/secrets', {
@@ -45,7 +52,7 @@ export function SecretsPage() {
     onSuccess: () => {
       toast.success('Секрет сохранён');
       setModalOpen(false);
-      qc.invalidateQueries({ queryKey: ['secrets'] });
+      invalidateSecretDependents();
     },
     onError: (e: Error) => toast.error(e.message),
   });
@@ -54,7 +61,7 @@ export function SecretsPage() {
     mutationFn: (id: number) => apiFetch(`/api/v1/secrets/${id}/delete`, { method: 'POST' }),
     onSuccess: () => {
       toast.success('Секрет удалён');
-      qc.invalidateQueries({ queryKey: ['secrets'] });
+      invalidateSecretDependents();
     },
     onError: (e: Error) => toast.error(e.message),
   });
@@ -137,6 +144,7 @@ export function SecretsPage() {
                         <Button
                           variant="ghost"
                           size="xs"
+                          loading={deleteMut.isPending && deleteMut.variables === s.id}
                           onClick={async () => {
                             const ok = await confirm({
                               title: 'Удалить секрет',

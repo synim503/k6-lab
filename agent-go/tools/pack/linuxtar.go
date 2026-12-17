@@ -2,6 +2,7 @@ package main
 
 import (
 	"archive/tar"
+	"bytes"
 	"compress/gzip"
 	"encoding/json"
 	"fmt"
@@ -11,6 +12,47 @@ import (
 	"strings"
 	"time"
 )
+
+func writeTarFile(tw *tar.Writer, p, name string, info os.FileInfo, mode int64) error {
+	if strings.HasSuffix(name, ".sh") {
+		data, err := os.ReadFile(p)
+		if err != nil {
+			return err
+		}
+		data = bytes.ReplaceAll(data, []byte("\r\n"), []byte("\n"))
+		if err := tw.WriteHeader(&tar.Header{
+			Name:     name,
+			Mode:     mode,
+			Size:     int64(len(data)),
+			ModTime:  info.ModTime(),
+			Typeflag: tar.TypeReg,
+		}); err != nil {
+			return err
+		}
+		_, err = tw.Write(data)
+		return err
+	}
+	in, err := os.Open(p)
+	if err != nil {
+		return err
+	}
+	if err := tw.WriteHeader(&tar.Header{
+		Name:     name,
+		Mode:     mode,
+		Size:     info.Size(),
+		ModTime:  info.ModTime(),
+		Typeflag: tar.TypeReg,
+	}); err != nil {
+		_ = in.Close()
+		return err
+	}
+	_, copyErr := io.Copy(tw, in)
+	closeErr := in.Close()
+	if copyErr != nil {
+		return copyErr
+	}
+	return closeErr
+}
 
 // buildLinuxSlimTar собирает облегчённый готовый tar.gz для Linux БЕЗ встроенной JRE и БЕЗ чужих архитектур:
 // подходит для серверов, где Java 17+ уже установлена; при этом k6-lab-admin.jar, Go-агент и k6 уже полностью собраны.
@@ -52,18 +94,7 @@ func buildLinuxSlimTar(root, arch string, archItems []item, out string) (retErr 
 		if strings.HasSuffix(name, ".sh") || strings.Contains(name, "/dist/agent/") || strings.HasSuffix(name, "/k6") {
 			mode = 0o755
 		}
-		data, err := os.ReadFile(p)
-		if err != nil {
-			return err
-		}
-		if strings.HasSuffix(name, ".sh") {
-			data = []byte(strings.ReplaceAll(string(data), "\r\n", "\n"))
-		}
-		if err := tw.WriteHeader(&tar.Header{Name: name, Mode: mode, Size: int64(len(data)), ModTime: info.ModTime(), Typeflag: tar.TypeReg}); err != nil {
-			return err
-		}
-		_, err = tw.Write(data)
-		return err
+		return writeTarFile(tw, p, name, info, mode)
 	})
 	if err != nil {
 		return err
@@ -122,22 +153,14 @@ func buildLinuxTar(root, jreTgz, out string) (retErr error) {
 		}
 		rel, _ := filepath.Rel(root, p)
 		name := filepath.ToSlash(rel)
+		if strings.HasSuffix(name, ".bat") {
+			return nil
+		}
 		mode := int64(0o644)
 		if strings.HasSuffix(name, ".sh") || strings.Contains(name, "/dist/agent/") || strings.HasSuffix(name, "/k6") {
 			mode = 0o755
 		}
-		data, err := os.ReadFile(p)
-		if err != nil {
-			return err
-		}
-		if strings.HasSuffix(name, ".sh") { // скрипты Linux - только с LF
-			data = []byte(strings.ReplaceAll(string(data), "\r\n", "\n"))
-		}
-		if err := tw.WriteHeader(&tar.Header{Name: name, Mode: mode, Size: int64(len(data)), ModTime: info.ModTime(), Typeflag: tar.TypeReg}); err != nil {
-			return err
-		}
-		_, err = tw.Write(data)
-		return err
+		return writeTarFile(tw, p, name, info, mode)
 	})
 	if err != nil {
 		return err

@@ -109,7 +109,7 @@ public class RunSeriesService {
         SettingsService.Prometheus p = settings.prometheus();
         if (p.configured()) {
             try {
-                out = fromPrometheus(run.getId(), snap, p, baseStart, baseEnd, qStart, qEnd, liveSteps);
+                out = fromPrometheus(run.getId(), run.getInitSec() != null, snap, p, baseStart, baseEnd, qStart, qEnd, liveSteps);
             } catch (IOException | RuntimeException e) {
                 log.debug("Run {}: графики отчёта из Prometheus не получены: {}", run.getId(), e.toString());
             }
@@ -208,7 +208,7 @@ public class RunSeriesService {
 
     // ------------------------------------------------------------------ Prometheus
 
-    private List<OpSeries> fromPrometheus(long runId, RunSnapshot snap, SettingsService.Prometheus p,
+    private List<OpSeries> fromPrometheus(long runId, boolean reanchored, RunSnapshot snap, SettingsService.Prometheus p,
                                           Instant baseStart, Instant baseEnd, Instant qStart, Instant qEnd,
                                           List<RunStep> liveSteps)
             throws IOException {
@@ -249,7 +249,8 @@ public class RunSeriesService {
                 if (elapsed <= 0 || !Double.isFinite(pt.value())) {
                     continue;
                 }
-                actual.add(new Pt(elapsed / 60.0, elapsed < window ? pt.value() * window / elapsed : pt.value()));
+                double effectiveElapsed = reanchored ? Math.min(window, elapsed + push) : elapsed;
+                actual.add(new Pt(elapsed / 60.0, effectiveElapsed < window ? pt.value() * window / effectiveElapsed : pt.value()));
             }
             out.add(new OpSeries(o.name(), o.slaPercentile(), o.slaThresholdMs(), o.maxErrorPct(), actual,
                     planOf(snap, o, liveSteps, baseStart, baseEnd),

@@ -147,7 +147,7 @@ export function UsersPage() {
                       <td className="px-3 py-3 w-52">
                         <Select
                           value={u.role}
-                          disabled={isSelf || updateMut.isPending}
+                          disabled={isSelf || (updateMut.isPending && updateMut.variables?.id === u.id)}
                           onChange={(e) =>
                             updateMut.mutate({
                               id: u.id,
@@ -165,7 +165,7 @@ export function UsersPage() {
                       <td className="px-3 py-3">
                         <Switch
                           checked={u.enabled}
-                          disabled={isSelf || updateMut.isPending}
+                          disabled={isSelf || (updateMut.isPending && updateMut.variables?.id === u.id)}
                           onChange={(next) => updateMut.mutate({ id: u.id, role: u.role, enabled: next })}
                         />
                       </td>
@@ -186,6 +186,7 @@ export function UsersPage() {
                           <Button
                             variant="ghost"
                             size="xs"
+                            loading={deleteMut.isPending && deleteMut.variables === u.id}
                             onClick={async () => {
                               const ok = await confirm({
                                 title: 'Удалить пользователя',

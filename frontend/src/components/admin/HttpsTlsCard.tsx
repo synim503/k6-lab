@@ -21,6 +21,7 @@ import { apiFetch } from '@/lib/api';
 import { useAuth } from '@/context/AuthContext';
 import { useConfirm } from '@/components/ui/ConfirmContext';
 import { Badge, Button, Card, CardBody, CardHeader, Input, Spinner, Switch, Textarea } from '@/components/ui/primitives';
+import { formatUrlHost } from '@/lib/utils';
 
 export type TlsMode = 'AUTO_CA' | 'CUSTOM_CA' | 'CUSTOM_SERVER_CERT';
 
@@ -430,7 +431,7 @@ export function HttpsTlsCard() {
                   Переподключить HTTPS-вкладку
                 </Button>
                 <a
-                  href={`http://${window.location.hostname}${(httpPort || 8080) === 80 ? '' : ':' + (httpPort || 8080)}/app/settings?tab=https`}
+                  href={`http://${formatUrlHost(window.location.hostname)}${(httpPort || 8080) === 80 ? '' : ':' + (httpPort || 8080)}/app/settings?tab=https`}
                   className="inline-flex items-center gap-1 rounded-lg border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-800 px-2.5 py-1.5 text-xs font-medium text-slate-700 dark:text-slate-200 hover:bg-slate-50"
                 >
                   <ExternalLink className="h-3.5 w-3.5" />

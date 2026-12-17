@@ -5,6 +5,13 @@ export function cn(...inputs: ClassValue[]) {
   return twMerge(clsx(inputs));
 }
 
+/** Оборачивает голый IPv6-адрес в квадратные скобки для безопасной подстановки в URL origin. */
+export function formatUrlHost(host: string): string {
+  const clean = (host || '').trim();
+  if (!clean) return 'localhost';
+  return clean.includes(':') && !clean.startsWith('[') ? `[${clean}]` : clean;
+}
+
 export function fmtDateTime(val?: string | number | null): string {
   if (!val) return '—';
   const d = new Date(val);

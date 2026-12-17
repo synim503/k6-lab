@@ -43,8 +43,8 @@ import static org.awaitility.Awaitility.await;
  * установка в системном (sudo с паролем) и пользовательском (cron, linger выключен) режимах, перезапуск,
  * идемпотентное обновление, удаление, защита от подмены ключа хоста, маскирование секретов.
  * <p>
- * Нужны: Docker, собранный агент (admin-agent/target/k6-agent.jar) и интернет для скачивания JRE 21 (кешируется
- * в target/it-cache). Если чего-то нет - тест пропускается, а не падает.
+ * Нужны: Docker и компилятор Go для сборки статического Linux-бинаря агента из ../agent-go (без JRE и без интернета).
+ * Если чего-то нет - тест пропускается, а не падает.
  */
 @TestMethodOrder(MethodOrderer.OrderAnnotation.class)
 class SshDeployIT extends AbstractIT {
@@ -53,8 +53,7 @@ class SshDeployIT extends AbstractIT {
     private static final String CONTAINER_HOST = "host.docker.internal";
 
     static Gen gen;
-    static Path agentJar;
-    static Path jreTar;
+    static Path agentBin;
 
     @Autowired
     DeployService deploy;
@@ -77,11 +76,9 @@ class SshDeployIT extends AbstractIT {
 
     @BeforeAll
     static void startContainer() throws Exception {
-        agentJar = Path.of("../admin-agent/target/k6-agent.jar").toAbsolutePath().normalize();
         Assumptions.assumeTrue(org.testcontainers.DockerClientFactory.instance().isDockerAvailable(), "Docker недоступен: SSH-деплой проверяется на контейнерах Debian с systemd");
-        Assumptions.assumeTrue(Files.isRegularFile(agentJar), "Не собран агент: " + agentJar);
-        jreTar = downloadJre();
-        Assumptions.assumeTrue(jreTar != null, "Не удалось получить JRE 21 (нужен интернет)");
+        agentBin = buildLinuxGoAgent();
+        Assumptions.assumeTrue(agentBin != null && Files.isRegularFile(agentBin), "Не удалось собрать статический Linux-бинарь k6-agent из ../agent-go (нужен Go)");
 
         String mirror = System.getenv().getOrDefault("DEBIAN_MIRROR", "deb.debian.org");
         ImageFromDockerfile image = new ImageFromDockerfile("k6lab-sshd-systemd-it", false)
@@ -98,19 +95,32 @@ class SshDeployIT extends AbstractIT {
         }
     }
 
-    private static Path downloadJre() {
+    private static Path buildLinuxGoAgent() {
         try {
-            Path cache = Path.of("target/it-cache/temurin-jre21-linux-x64.tar.gz").toAbsolutePath();
-            if (Files.isRegularFile(cache) && Files.size(cache) > 20_000_000) {
-                return cache;
+            Path agentGoDir = Path.of("../agent-go").toAbsolutePath().normalize();
+            if (!Files.isDirectory(agentGoDir)) {
+                return null;
             }
-            Files.createDirectories(cache.getParent());
-            HttpClient http = HttpClient.newBuilder().followRedirects(HttpClient.Redirect.ALWAYS)
-                    .connectTimeout(Duration.ofSeconds(20)).build();
-            HttpResponse<Path> r = http.send(HttpRequest.newBuilder(URI.create(
-                            "https://api.adoptium.net/v3/binary/latest/21/ga/linux/x64/jre/hotspot/normal/eclipse"))
-                    .timeout(Duration.ofMinutes(5)).build(), HttpResponse.BodyHandlers.ofFile(cache));
-            return r.statusCode() == 200 && Files.size(cache) > 20_000_000 ? cache : null;
+            Path outBin = Path.of("target/k6-agent-linux-amd64").toAbsolutePath().normalize();
+            Files.createDirectories(outBin.getParent());
+            List<String> cmd = Files.isDirectory(agentGoDir.resolve("vendor"))
+                    ? List.of("go", "build", "-mod=vendor", "-o", outBin.toString(), ".")
+                    : List.of("go", "build", "-o", outBin.toString(), ".");
+            ProcessBuilder pb = new ProcessBuilder(cmd)
+                    .directory(agentGoDir.toFile())
+                    .redirectErrorStream(true);
+            pb.environment().put("GOOS", "linux");
+            pb.environment().put("GOARCH", "amd64");
+            pb.environment().put("CGO_ENABLED", "0");
+            Process p = pb.start();
+            p.getOutputStream().close();
+            byte[] out = p.getInputStream().readAllBytes();
+            if (!p.waitFor(120, java.util.concurrent.TimeUnit.SECONDS) || p.exitValue() != 0) {
+                p.destroyForcibly();
+                System.err.println("go build k6-agent failed: " + new String(out, StandardCharsets.UTF_8));
+                return null;
+            }
+            return Files.isRegularFile(outBin) && Files.size(outBin) > 100_000 ? outBin : null;
         } catch (Exception e) {
             return null;
         }
@@ -149,18 +159,15 @@ class SshDeployIT extends AbstractIT {
     @Test
     @Order(1)
     void prepareDistributionsAndCredentials() throws IOException {
-        try (InputStream in = Files.newInputStream(agentJar)) {
-            distributions.upload(Kind.AGENT, "", "0.1.0-it", Arch.ANY, "k6-agent.jar", in, true);
+        try (InputStream in = Files.newInputStream(agentBin)) {
+            distributions.upload(Kind.AGENT, "", "0.1.101-it", Arch.LINUX_AMD64, "k6-agent", in, true);
         }
         distributions.upload(Kind.K6, "", "1.7.1", Arch.LINUX_AMD64, "k6", fakeK6(), true);
-        try (InputStream in = Files.newInputStream(jreTar)) {
-            distributions.upload(Kind.JRE, "", "21", Arch.LINUX_AMD64, "jre21.tar.gz", in, true);
-        }
         systemCred = credentials.save(new SshCredentialService.Form(null, "it-system", "deploy",
                 SshCredential.AuthType.PASSWORD, SUDO_PASSWORD, null, SUDO_PASSWORD, null, null, null, false, false)).getId();
         userCred = credentials.save(new SshCredentialService.Form(null, "it-user", "k6user",
                 SshCredential.AuthType.PASSWORD, "k6user", null, null, null, null, null, false, false)).getId();
-        assertThat(distributions.list()).hasSize(3).allMatch(a -> a.isDefault());
+        assertThat(distributions.list()).hasSize(2).allMatch(a -> a.isDefault());
     }
 
     @Test
@@ -207,7 +214,7 @@ class SshDeployIT extends AbstractIT {
         assertThat(exec("systemctl", "is-enabled", "k6-agent")).isEqualTo("enabled");
         assertThat(exec("stat", "-c", "%a %U", "/opt/k6-agent/agent.properties")).isEqualTo("600 k6agent");
         assertThat(exec("sh", "-c", "grep -c agent.token /opt/k6-agent/agent.properties")).isEqualTo("1");
-        assertThat(exec("sh", "-c", "ps -o args= -u k6agent | grep -o Xmx256m | head -1")).isEqualTo("Xmx256m");
+        assertThat(exec("sh", "-c", "ps -o args= -u k6agent | grep -o k6-agent | head -1")).isEqualTo("k6-agent");
         assertThat(exec("cat", "/etc/systemd/system/k6-agent.service")).contains("LimitNOFILE=1048576", "Restart=always", "User=k6agent");
         assertThat(exec("cat", "/etc/sysctl.d/99-k6.conf")).contains("ip_local_port_range");
 

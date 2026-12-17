@@ -60,9 +60,14 @@ public final class Messages {
 
     /** Первое сообщение после handshake: что у агента на руках. */
     public record Hello(int protocolVersion, String agentVersion, String k6Version, long agentTime,
-                        long lastAckedSeq, long lastSeq, List<AgentRun> runs) implements Message {
+                        long lastAckedSeq, long lastSeq, List<AgentRun> runs, String journalId) implements Message {
         public Hello {
             runs = runs == null ? List.of() : List.copyOf(runs);
+        }
+
+        public Hello(int protocolVersion, String agentVersion, String k6Version, long agentTime,
+                     long lastAckedSeq, long lastSeq, List<AgentRun> runs) {
+            this(protocolVersion, agentVersion, k6Version, agentTime, lastAckedSeq, lastSeq, runs, null);
         }
     }
 

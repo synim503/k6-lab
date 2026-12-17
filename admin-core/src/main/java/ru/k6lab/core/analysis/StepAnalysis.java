@@ -173,9 +173,7 @@ public final class StepAnalysis {
         }
 
         public String formatThreshold() {
-            String num = threshold == Math.rint(threshold)
-                    ? String.format(java.util.Locale.ROOT, "%.0f", threshold)
-                    : String.format(java.util.Locale.ROOT, "%.2f", threshold);
+            String num = formatMetricNumber(threshold);
             String u = unit == null || unit.isBlank() ? "" : " " + unit.trim();
             return cmpSymbol() + " " + num + u;
         }
@@ -189,16 +187,53 @@ public final class StepAnalysis {
         }
 
         private String formatViolationWithAgg(double actual, String seriesLabel, boolean includeAgg) {
-            String actStr = actual == Math.rint(actual)
-                    ? String.format(java.util.Locale.ROOT, "%.0f", actual)
-                    : String.format(java.util.Locale.ROOT, "%.1f", actual);
-            String thrStr = threshold == Math.rint(threshold)
-                    ? String.format(java.util.Locale.ROOT, "%.0f", threshold)
-                    : String.format(java.util.Locale.ROOT, "%.1f", threshold);
+            String actStr = formatMetricNumber(actual);
+            String thrStr = formatMetricNumber(threshold);
+            if (actStr.equals(thrStr) && Double.compare(actual, threshold) != 0
+                    && Double.isFinite(actual) && Double.isFinite(threshold)) {
+                actStr = formatHighPrecision(actual);
+                thrStr = formatHighPrecision(threshold);
+            }
             String u = unit == null || unit.isBlank() ? "" : " " + unit.trim();
             String aggSuffix = includeAgg ? " [" + aggShortTitle() + "]" : "";
             String labelSuffix = seriesLabel == null || seriesLabel.isBlank() ? "" : " (" + seriesLabel + ")";
             return name + aggSuffix + labelSuffix + ": " + actStr + u + " " + violationSymbol() + " " + thrStr + u;
+        }
+
+        private static String formatMetricNumber(double v) {
+            if (!Double.isFinite(v)) {
+                return String.valueOf(v);
+            }
+            if (v == Math.rint(v) && Math.abs(v) < 1e15) {
+                return Long.toString((long) v);
+            }
+            double abs = Math.abs(v);
+            if (abs >= 10.0) {
+                return java.math.BigDecimal.valueOf(v)
+                        .setScale(2, java.math.RoundingMode.HALF_UP)
+                        .stripTrailingZeros()
+                        .toPlainString();
+            }
+            if (abs >= 1.0) {
+                return java.math.BigDecimal.valueOf(v)
+                        .setScale(2, java.math.RoundingMode.HALF_UP)
+                        .stripTrailingZeros()
+                        .toPlainString();
+            }
+            return new java.math.BigDecimal(Double.toString(v))
+                    .round(new java.math.MathContext(3, java.math.RoundingMode.HALF_UP))
+                    .stripTrailingZeros()
+                    .toPlainString();
+        }
+
+        private static String formatHighPrecision(double v) {
+            if (v == Math.rint(v) && Math.abs(v) < 1e15) {
+                return Long.toString((long) v);
+            }
+            return new java.math.BigDecimal(Double.toString(v))
+                    .round(new java.math.MathContext(6, java.math.RoundingMode.HALF_UP))
+                    .stripTrailingZeros()
+                    .toPlainString();
         }
     }
 

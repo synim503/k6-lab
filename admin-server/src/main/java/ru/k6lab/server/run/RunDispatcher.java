@@ -3,10 +3,13 @@ package ru.k6lab.server.run;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 import org.slf4j.MDC;
+import org.springframework.beans.factory.annotation.Value;
 import org.springframework.scheduling.annotation.Scheduled;
 import org.springframework.stereotype.Component;
 import ru.k6lab.core.runstate.RunStatus;
 
+import java.time.Duration;
+import java.time.Instant;
 import java.util.List;
 
 /**
@@ -17,6 +20,9 @@ import java.util.List;
 public class RunDispatcher {
 
     private static final Logger log = LoggerFactory.getLogger(RunDispatcher.class);
+
+    @Value("${k6lab.run.unreservable-timeout-sec:180}")
+    private long unreservableTimeoutSec = 180;
 
     private final RunRepository runs;
     private final RunReservation reservation;
@@ -31,6 +37,7 @@ public class RunDispatcher {
     @Scheduled(fixedDelay = 2000, initialDelay = 5000)
     public void dispatch() {
         List<Run> queued = runs.findByStatusOrderByQueuedAtAsc(RunStatus.QUEUED);
+        Instant now = Instant.now();
         for (Run r : queued) {
             MDC.put("run_id", String.valueOf(r.getId()));
             try {
@@ -41,6 +48,10 @@ public class RunDispatcher {
                 } else if (!reservation.missingGenerators(r.getId()).isEmpty()) {
                     // генератор удалён, пока run ждал: очередь не дождётся его никогда
                     orchestrator.failQuietly(r.getId(), "Выбранный генератор удалён, пока запуск ждал в очереди");
+                } else if (unreservableTimeoutSec > 0 && r.getQueuedAt() != null
+                        && Duration.between(r.getQueuedAt(), now).getSeconds() >= unreservableTimeoutSec) {
+                    reservation.unreservableReason(r.getId())
+                            .ifPresent(reason -> orchestrator.failQuietly(r.getId(), reason));
                 }
             } catch (RuntimeException e) {
                 log.error("Не удалось запустить run {}", r.getId(), e);

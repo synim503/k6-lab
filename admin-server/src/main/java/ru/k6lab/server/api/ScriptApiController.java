@@ -43,6 +43,7 @@ public class ScriptApiController {
     private static final com.fasterxml.jackson.databind.ObjectMapper PRETTY_MAPPER = new com.fasterxml.jackson.databind.ObjectMapper();
 
     private final ScriptService scripts;
+    private final ru.k6lab.server.script.AdminHelper helper;
     private final GitRepoService gitRepos;
     private final ru.k6lab.server.git.GitBackupService gitBackup;
     private final LoadService load;
@@ -51,12 +52,15 @@ public class ScriptApiController {
     private final ru.k6lab.server.run.RunOrchestrator orchestrator;
     private final ru.k6lab.server.result.RunComparisonService comparison;
 
-    public ScriptApiController(ScriptService scripts, GitRepoService gitRepos,
+    public ScriptApiController(ScriptService scripts,
+                               ru.k6lab.server.script.AdminHelper helper,
+                               GitRepoService gitRepos,
                                ru.k6lab.server.git.GitBackupService gitBackup,
                                LoadService load, LoadProfileStore profiles, RunService runs,
                                ru.k6lab.server.run.RunOrchestrator orchestrator,
                                ru.k6lab.server.result.RunComparisonService comparison) {
         this.scripts = scripts;
+        this.helper = helper;
         this.gitRepos = gitRepos;
         this.gitBackup = gitBackup;
         this.load = load;
@@ -127,6 +131,15 @@ public class ScriptApiController {
             ScriptVersion v = scripts.createFromUpload(name, description, file.getOriginalFilename(), in, entrypoint, comment);
             return Map.of("ok", true, "scriptId", v.getScriptId(), "versionId", v.getId(), "versionNumber", v.getNumber());
         }
+    }
+
+    @GetMapping("/admin-helper")
+    public ResponseEntity<byte[]> adminHelper() {
+        return ResponseEntity.ok()
+                .contentType(org.springframework.http.MediaType.parseMediaType("text/javascript;charset=UTF-8"))
+                .header(org.springframework.http.HttpHeaders.CONTENT_DISPOSITION,
+                        org.springframework.http.ContentDisposition.attachment().filename("admin.js").build().toString())
+                .body(helper.content());
     }
 
     @PostMapping("/git")
@@ -305,6 +318,7 @@ public class ScriptApiController {
     }
 
     @PostMapping("/{id}/push-git")
+    @org.springframework.security.access.prepost.PreAuthorize("hasRole('ADMIN')")
     public ResponseEntity<Map<String, Object>> pushGit(@PathVariable Long id,
                                                        @RequestBody GitPushScriptRequest req,
                                                        org.springframework.security.core.Authentication auth) throws IOException {
@@ -363,9 +377,12 @@ public class ScriptApiController {
     @GetMapping("/{id}/versions/{vid}/file")
     public Map<String, Object> readFile(@PathVariable Long id, @PathVariable Long vid, @RequestParam String path) throws IOException {
         ScriptVersion v = scripts.version(id, vid);
-        byte[] data = ZipUtil.read(new ByteArrayInputStream(scripts.zipBytes(v)), path);
+        byte[] data = scripts.readVersionFile(v, path);
         if (data == null) {
             throw new IllegalArgumentException("Файл не найден: " + path);
+        }
+        if (data.length > 5 * 1024 * 1024) {
+            throw new IllegalArgumentException("Файл слишком большой для веб-редактора (> 5 МБ)");
         }
         return Map.of("path", path, "content", new String(data, StandardCharsets.UTF_8));
     }

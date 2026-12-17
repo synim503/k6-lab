@@ -49,6 +49,7 @@ public class ScriptService {
 
     private static final Logger log = LoggerFactory.getLogger(ScriptService.class);
     private static final long MAX_UPLOAD = 512L * 1024 * 1024;
+    private static final java.util.concurrent.Semaphore UPLOAD_SEMAPHORE = new java.util.concurrent.Semaphore(4);
     private static final List<String> DEFAULT_ENTRYPOINTS = List.of("main.js", "script.js", "index.js", "test.js");
     private static final Set<String> SCRIPT_EXT = Set.of("js", "mjs", "cjs", "ts");
 
@@ -151,6 +152,13 @@ public class ScriptService {
         }
     }
 
+    /** Потоковое чтение одного файла из архива версии без выгрузки всего ZIP в Heap. */
+    public byte[] readVersionFile(ScriptVersion v, String path) throws IOException {
+        try (InputStream in = storage.open(v.getStorageKey())) {
+            return ZipUtil.read(in, path);
+        }
+    }
+
     // ------------------------------------------------------------------ создание версий
 
     public ScriptVersion createFromUpload(String name, String description, String filename, InputStream content,
@@ -209,18 +217,32 @@ public class ScriptService {
     public ScriptVersion addVersionFromUpload(Long scriptId, String filename, InputStream content, String entrypoint,
                                               String comment) throws IOException {
         Script s = get(scriptId);
-        byte[] data = readLimited(content);
-        List<String> notes = new ArrayList<>();
-        NormalizedUpload norm = normalizeUploadWithPrefix(filename, data, notes);
-        String effectiveEntry = entrypoint;
-        if (effectiveEntry != null && !effectiveEntry.isBlank() && norm.strippedPrefix() != null) {
-            String safeReq = ZipUtil.safePath(effectiveEntry.trim());
-            if (safeReq != null && !norm.files().containsKey(safeReq) && safeReq.startsWith(norm.strippedPrefix())) {
-                effectiveEntry = safeReq.substring(norm.strippedPrefix().length());
+        boolean acquired = false;
+        try {
+            acquired = UPLOAD_SEMAPHORE.tryAcquire(60, java.util.concurrent.TimeUnit.SECONDS);
+            if (!acquired) {
+                throw new IllegalStateException("Сервер занят обработкой других загружаемых архивов скриптов, повторите через несколько секунд");
+            }
+            byte[] data = readLimited(content);
+            List<String> notes = new ArrayList<>();
+            NormalizedUpload norm = normalizeUploadWithPrefix(filename, data, notes);
+            String effectiveEntry = entrypoint;
+            if (effectiveEntry != null && !effectiveEntry.isBlank() && norm.strippedPrefix() != null) {
+                String safeReq = ZipUtil.safePath(effectiveEntry.trim());
+                if (safeReq != null && !norm.files().containsKey(safeReq) && safeReq.startsWith(norm.strippedPrefix())) {
+                    effectiveEntry = safeReq.substring(norm.strippedPrefix().length());
+                }
+            }
+            String entry = chooseEntrypoint(norm.files(), effectiveEntry, filename);
+            return finalizeVersion(s, norm.files(), entry, Source.UPLOAD, comment, null, null, null, null, null, notes);
+        } catch (InterruptedException e) {
+            Thread.currentThread().interrupt();
+            throw new IOException("Загрузка архива скрипта прервана", e);
+        } finally {
+            if (acquired) {
+                UPLOAD_SEMAPHORE.release();
             }
         }
-        String entry = chooseEntrypoint(norm.files(), effectiveEntry, filename);
-        return finalizeVersion(s, norm.files(), entry, Source.UPLOAD, comment, null, null, null, null, null, notes);
     }
 
     /** Сохранение из редактора = новая версия. */
@@ -378,18 +400,33 @@ public class ScriptService {
                 });
             }
         }
+        boolean acquired = false;
         try {
+            acquired = UPLOAD_SEMAPHORE.tryAcquire(60, java.util.concurrent.TimeUnit.SECONDS);
+            if (!acquired) {
+                throw new IllegalStateException("Сервер занят обработкой других архивов скриптов, повторите через несколько секунд");
+            }
             byte[] zip = git.exportZip(repo.getId(), commit, repo.getSubdir());
             Map<String, byte[]> files = ZipUtil.readAll(new ByteArrayInputStream(zip));
             List<String> notes = new ArrayList<>();
             String entry = chooseEntrypoint(files, entrypoint.trim(), null);
             return finalizeVersion(s, files, entry, Source.GIT, blankToNull(comment), null, repo.getId(), ref.trim(),
                     isBranch ? ref.trim() : null, commit, notes);
+        } catch (InterruptedException e) {
+            Thread.currentThread().interrupt();
+            if (scriptId == null && versions.countByScriptId(s.getId()) == 0) {
+                tx.executeWithoutResult(st -> scripts.deleteById(s.getId()));
+            }
+            throw new IOException("Импорт из Git прерван", e);
         } catch (IOException | RuntimeException e) {
             if (scriptId == null && versions.countByScriptId(s.getId()) == 0) {
                 tx.executeWithoutResult(st -> scripts.deleteById(s.getId()));
             }
             throw e;
+        } finally {
+            if (acquired) {
+                UPLOAD_SEMAPHORE.release();
+            }
         }
     }
 
@@ -863,8 +900,9 @@ public class ScriptService {
                 int n;
                 while ((n = tar.read(buf)) > 0) {
                     total += n;
-                    if (total > ZipUtil.MAX_TOTAL_BYTES) {
-                        throw new IllegalArgumentException("Архив слишком большой");
+                    if (total > ZipUtil.MAX_IN_MEMORY_BYTES) {
+                        throw new IllegalArgumentException("Архив слишком большой (максимум распакованных файлов в памяти "
+                                + (ZipUtil.MAX_IN_MEMORY_BYTES / 1024 / 1024) + " МБ)");
                     }
                     bos.write(buf, 0, n);
                 }

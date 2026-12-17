@@ -22,11 +22,11 @@ import java.time.ZoneOffset;
 import java.time.format.DateTimeFormatter;
 import java.util.ArrayList;
 import java.util.Collections;
+import java.util.Deque;
 import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
-import java.util.Queue;
-import java.util.concurrent.ConcurrentLinkedQueue;
+import java.util.concurrent.ConcurrentLinkedDeque;
 import java.util.concurrent.atomic.AtomicInteger;
 import java.util.concurrent.atomic.AtomicLong;
 import java.util.concurrent.locks.ReentrantLock;
@@ -65,7 +65,7 @@ public class RunLogService {
     private final RunRepository runs;
     private final TransactionTemplate readOnlyTx;
     private final TransactionTemplate writeTx;
-    private final Queue<Row> queue = new ConcurrentLinkedQueue<>();
+    private final Deque<Row> queue = new ConcurrentLinkedDeque<>();
     private final AtomicInteger queueSize = new AtomicInteger();
     private final AtomicLong droppedOnOverflow = new AtomicLong();
     private final ReentrantLock flushLock = new ReentrantLock();
@@ -133,8 +133,22 @@ public class RunLogService {
                 log.warn("Буфер run_log переполнен (>{}), отброшено {} старых строк", MAX_QUEUED, dropped);
             }
         }
-        queue.add(r);
+        queue.addLast(r);
         queueSize.incrementAndGet();
+    }
+
+    private void requeueFront(List<Row> batch) {
+        for (int i = batch.size() - 1; i >= 0; i--) {
+            if (queueSize.get() >= MAX_QUEUED) {
+                long dropped = droppedOnOverflow.incrementAndGet();
+                if (dropped == 1 || dropped % 5000 == 0) {
+                    log.warn("Буфер run_log переполнен (>{}), отброшено {} старых строк", MAX_QUEUED, dropped);
+                }
+                continue;
+            }
+            queue.offerFirst(batch.get(i));
+            queueSize.incrementAndGet();
+        }
     }
 
     /** Преобразует строки агента в записи лога (уровень определяется по k6-формату level=... до msg=). */
@@ -237,10 +251,8 @@ public class RunLogService {
                 );
                 return true;
             } catch (RuntimeException e) {
-                log.warn("Не удалось записать {} строк лога (вернём в буфер для повтора): {}", batch.size(), e.toString());
-                for (Row row : batch) {
-                    enqueue(row);
-                }
+                log.warn("Не удалось записать {} строк лога (вернём в голову буфера для повтора): {}", batch.size(), e.toString());
+                requeueFront(batch);
                 return false;
             }
         } finally {
@@ -372,17 +384,25 @@ public class RunLogService {
 
     // ------------------------------------------------------------------ партиции и retention
 
-    /** Создаёт партиции на ближайшие дни и удаляет старше retention (под advisory lock, чтобы не пересекаться с onStart). */
+    /** Создаёт партиции на ближайшие дни и удаляет старше retention (под изолированными транзакциями и advisory lock). */
     @Scheduled(cron = "0 5 0 * * *")
     public void maintainPartitions() {
-        writeTx.executeWithoutResult(st -> {
-            Boolean locked = jdbc.queryForObject("select pg_try_advisory_xact_lock(73819201)", Boolean.class);
-            if (!Boolean.TRUE.equals(locked)) {
-                return;
-            }
+        try {
             ensurePartitions(LocalDate.now(ZoneOffset.UTC).minusDays(1), 14);
-            dropOld(settings.logRetentionDays());
-        });
+        } catch (RuntimeException e) {
+            log.warn("Ошибка создания дневных партиций run_log: {}", e.toString());
+        }
+        try {
+            int retention = Math.max(1, settings.logRetentionDays());
+            writeTx.executeWithoutResult(st -> {
+                Boolean locked = jdbc.queryForObject("select pg_try_advisory_xact_lock(73819201)", Boolean.class);
+                if (Boolean.TRUE.equals(locked)) {
+                    dropOld(retention);
+                }
+            });
+        } catch (RuntimeException e) {
+            log.warn("Ошибка очистки устаревших партиций run_log: {}", e.toString());
+        }
     }
 
     @org.springframework.context.event.EventListener(org.springframework.boot.context.event.ApplicationReadyEvent.class)
@@ -397,8 +417,53 @@ public class RunLogService {
     void ensurePartitions(LocalDate from, int days) {
         for (int i = 0; i <= days + 1; i++) {
             LocalDate d = from.plusDays(i);
-            jdbc.execute("create table if not exists run_log_" + d.format(PART) + " partition of run_log for values from ('"
-                    + d + "') to ('" + d.plusDays(1) + "')");
+            String partName = "run_log_" + d.format(PART);
+            String fromUtc = d + " 00:00:00+00";
+            String toUtc = d.plusDays(1) + " 00:00:00+00";
+            Instant dayStart = d.atStartOfDay(ZoneOffset.UTC).toInstant();
+            Instant dayEnd = d.plusDays(1).atStartOfDay(ZoneOffset.UTC).toInstant();
+            try {
+                writeTx.executeWithoutResult(st -> {
+                    Boolean locked = jdbc.queryForObject("select pg_try_advisory_xact_lock(73819201)", Boolean.class);
+                    if (!Boolean.TRUE.equals(locked)) {
+                        return;
+                    }
+                    Boolean exists = jdbc.queryForObject(
+                            "select exists (select 1 from pg_class c join pg_namespace n on n.oid = c.relnamespace "
+                                    + "where n.nspname = current_schema() and c.relname = ?)",
+                            Boolean.class, partName);
+                    if (Boolean.TRUE.equals(exists)) {
+                        return;
+                    }
+                    // Если в run_log_default уже успели попасть строки за этот день, временно извлекаем их,
+                    // создаём партицию с явными UTC-границами и возвращаем строки уже в новую партицию в той же транзакции.
+                    List<Row> displaced = jdbc.query(
+                            "delete from only run_log_default where ts >= ? and ts < ? "
+                                    + "returning id, run_id, generator_id, ts, level, line",
+                            ROW_MAPPER, Timestamp.from(dayStart), Timestamp.from(dayEnd));
+                    jdbc.execute("create table if not exists " + partName
+                            + " partition of run_log for values from ('" + fromUtc + "') to ('" + toUtc + "')");
+                    if (!displaced.isEmpty()) {
+                        jdbc.batchUpdate(
+                                "insert into run_log (run_id, generator_id, ts, level, line) values (?, ?, ?, ?, ?)",
+                                displaced, displaced.size(),
+                                (ps, row) -> {
+                                    ps.setLong(1, row.runId());
+                                    if (row.generatorId() == null) {
+                                        ps.setNull(2, java.sql.Types.BIGINT);
+                                    } else {
+                                        ps.setLong(2, row.generatorId());
+                                    }
+                                    ps.setTimestamp(3, Timestamp.from(row.ts()));
+                                    ps.setString(4, row.level());
+                                    ps.setString(5, row.line().replace("\u0000", ""));
+                                });
+                        log.info("Партиция {}: перенесено {} строк из run_log_default", partName, displaced.size());
+                    }
+                });
+            } catch (RuntimeException e) {
+                log.warn("Не удалось создать партицию {} ({} .. {}): {}", partName, fromUtc, toUtc, e.toString());
+            }
         }
     }
 

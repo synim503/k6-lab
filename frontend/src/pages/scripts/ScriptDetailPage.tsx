@@ -75,7 +75,7 @@ function hasActiveScriptRuns(d: any): boolean {
   );
 }
 
-export function ScriptDetailPage() {
+function ScriptDetailPageInner() {
   const { id } = useParams<{ id: string }>();
   const { canEdit } = useAuth();
   const { resolvedTheme } = useTheme();
@@ -148,6 +148,9 @@ export function ScriptDetailPage() {
       toast.success(`Импортирована версия v${res.version.number}`);
       setGitCommits(null);
       qc.invalidateQueries({ queryKey: ['script', id] });
+      qc.invalidateQueries({ queryKey: ['script-load', id] });
+      qc.invalidateQueries({ queryKey: ['script-run-init', id] });
+      qc.invalidateQueries({ queryKey: ['scripts'] });
     },
     onError: (err: any) => {
       if (err?.data?.hostKeyRequired) setHostKeyPrompt(err.data);
@@ -172,6 +175,8 @@ export function ScriptDetailPage() {
     onSuccess: (res) => {
       toast.info(`Остановлено активных запусков: ${res.stopped}`);
       qc.invalidateQueries({ queryKey: ['script', id] });
+      qc.invalidateQueries({ queryKey: ['runs'] });
+      qc.invalidateQueries({ queryKey: ['dashboard'] });
     },
     onError: (err: any) => toast.error(err.message),
   });
@@ -185,6 +190,9 @@ export function ScriptDetailPage() {
     onSuccess: (res) => {
       toast.success(res.message || 'Прогон добавлен в очередь');
       qc.invalidateQueries({ queryKey: ['script', id] });
+      qc.invalidateQueries({ queryKey: ['runs'] });
+      qc.invalidateQueries({ queryKey: ['schedule'] });
+      qc.invalidateQueries({ queryKey: ['dashboard'] });
     },
     onError: (err: any) => toast.error(err.message),
     onSettled: (_data, _err, vars) => {
@@ -201,6 +209,8 @@ export function ScriptDetailPage() {
     onSuccess: () => {
       toast.success('Скрипт удалён');
       qc.invalidateQueries({ queryKey: ['scripts'] });
+      qc.invalidateQueries({ queryKey: ['dashboard'] });
+      qc.invalidateQueries({ queryKey: ['schedule'] });
       navigate('/scripts');
     },
     onError: (err: any) => toast.error(err.message),
@@ -1146,6 +1156,9 @@ export function ScriptDetailPage() {
               setUpFile(null);
               setUpComment('');
               qc.invalidateQueries({ queryKey: ['script', id] });
+              qc.invalidateQueries({ queryKey: ['script-load', id] });
+              qc.invalidateQueries({ queryKey: ['script-run-init', id] });
+              qc.invalidateQueries({ queryKey: ['scripts'] });
             } catch (err: any) {
               toast.error(err.message);
             } finally {
@@ -1231,6 +1244,9 @@ export function ScriptDetailPage() {
               toast.success(`Импортирована версия v${res.version.number}`);
               setGitOpen(false);
               qc.invalidateQueries({ queryKey: ['script', id] });
+              qc.invalidateQueries({ queryKey: ['script-load', id] });
+              qc.invalidateQueries({ queryKey: ['script-run-init', id] });
+              qc.invalidateQueries({ queryKey: ['scripts'] });
             } catch (err: any) {
               if (err?.data?.hostKeyRequired) setHostKeyPrompt(err.data);
               else toast.error(err.message);
@@ -1323,4 +1339,9 @@ export function ScriptDetailPage() {
       />
     </div>
   );
+}
+
+export function ScriptDetailPage() {
+  const { id } = useParams<{ id: string }>();
+  return <ScriptDetailPageInner key={id} />;
 }

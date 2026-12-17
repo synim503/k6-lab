@@ -97,6 +97,12 @@ export function SettingsPage() {
   );
   const hydratedRef = useRef(false);
 
+  useEffect(() => {
+    const rawTab = searchParams.get('tab') as 'prom' | 'https' | 'charts' | 'limits' | 'names' | null;
+    const nextTab = rawTab && ['prom', 'https', 'charts', 'limits', 'names'].includes(rawTab) ? rawTab : 'prom';
+    setTab((prev) => (prev === nextTab ? prev : nextTab));
+  }, [searchParams]);
+
   // Prometheus state
   const [rwUrl, setRwUrl] = useState('');
   const [queryUrl, setQueryUrl] = useState('');
@@ -335,7 +341,7 @@ export function SettingsPage() {
       skipWarmup: String(skipWarmup),
       seriesCount: String(seriesCount),
     });
-    return `/settings/report-charts/preview.png?${sp.toString()}`;
+    return `/api/v1/settings/report-charts/preview.png?${sp.toString()}`;
   }, [
     theme,
     width,

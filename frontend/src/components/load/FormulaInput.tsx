@@ -147,12 +147,12 @@ export function FormulaInput({
             (e.target as HTMLInputElement).blur();
           }
         }}
-        className={`w-full rounded-lg border px-2.5 py-1 text-xs font-mono text-slate-900 transition-colors focus:outline-none focus:ring-2 ${
+        className={`w-full rounded-lg border px-2.5 py-1 text-xs font-mono text-slate-900 dark:text-slate-100 placeholder:text-slate-400 dark:placeholder:text-slate-500 transition-colors focus:outline-none focus:ring-2 ${
           raw.trim() !== '' && !valid
-            ? 'border-rose-300 bg-rose-50/40 focus:ring-rose-500/30'
+            ? 'border-rose-300 bg-rose-50/40 dark:bg-rose-950/30 dark:border-rose-700 focus:ring-rose-500/30'
             : hasFormula && valid
-            ? 'border-indigo-300 bg-indigo-50/30 focus:ring-indigo-500/30'
-            : 'border-slate-300 bg-white focus:border-indigo-500 focus:ring-indigo-500/20'
+            ? 'border-indigo-300 bg-indigo-50/30 dark:bg-indigo-950/30 dark:border-indigo-700 focus:ring-indigo-500/30'
+            : 'border-slate-300 bg-white dark:bg-[#0a0e16] dark:border-[#354261] focus:border-indigo-500 dark:focus:border-indigo-400 focus:ring-indigo-500/20'
         } ${suffix ? 'pr-12' : ''} disabled:opacity-50`}
       />
       {hasFormula && valid && normalized !== null && (

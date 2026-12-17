@@ -13,8 +13,9 @@ WD_PIDFILE="$RUN_DIR/watchdog.pid"
 STOPFILE="$RUN_DIR/stopped"
 LOCKFILE="$RUN_DIR/ctl.lock"
 LOGFILE="$LOG_DIR/k6-lab.log"
-SERVICE_NAME="k6-lab"
+SERVICE_NAME="${K6LAB_SERVICE_NAME:-k6-lab}"
 MY_UID="$(id -u)"
+SELF_PID="$$"
 CMD="${1:-status}"
 
 systemd_escape_wd() {
@@ -56,11 +57,11 @@ if [ "$MY_UID" -ne 0 ] && [ "${K6LAB_NO_SUDO:-0}" != "1" ] && [ "${K6LAB_SUDO_TR
   fi
   if [ "$_need_sudo" -eq 1 ]; then
     if LC_ALL=C sudo -n true >/dev/null 2>&1; then
-      exec sudo K6LAB_SUDO_TRIED=1 K6LAB_TARGET_DIR="$DIR" K6LAB_ORIG_USER="${K6LAB_ORIG_USER:-$(id -un)}" \
+      exec sudo K6LAB_SUDO_TRIED=1 K6LAB_SERVICE_NAME="$SERVICE_NAME" K6LAB_TARGET_DIR="$DIR" K6LAB_ORIG_USER="${K6LAB_ORIG_USER:-$(id -un)}" \
         K6LAB_ORIG_UID="${K6LAB_ORIG_UID:-$MY_UID}" K6LAB_ORIG_HOME="${K6LAB_ORIG_HOME:-${HOME:-}}" "$0" "$@"
     elif [ -t 0 ] && [ -t 1 ] && [ "$CMD" != "ensure" ] && [ "$CMD" != "status" ] && user_has_sudo_group; then
       if sudo -v; then
-        exec sudo K6LAB_SUDO_TRIED=1 K6LAB_TARGET_DIR="$DIR" K6LAB_ORIG_USER="${K6LAB_ORIG_USER:-$(id -un)}" \
+        exec sudo K6LAB_SUDO_TRIED=1 K6LAB_SERVICE_NAME="$SERVICE_NAME" K6LAB_TARGET_DIR="$DIR" K6LAB_ORIG_USER="${K6LAB_ORIG_USER:-$(id -un)}" \
           K6LAB_ORIG_UID="${K6LAB_ORIG_UID:-$MY_UID}" K6LAB_ORIG_HOME="${K6LAB_ORIG_HOME:-${HOME:-}}" "$0" "$@"
       fi
     fi
@@ -70,12 +71,12 @@ fi
 HAVE_PID_NS=0
 HAVE_TEST_EF=0
 MY_PID_NS=""
-if [ -e /proc/1/ns/pid ]; then
+if [ -e "/proc/$SELF_PID/ns/pid" ]; then
   HAVE_PID_NS=1
-  if [ /proc/1/ns/pid -ef /proc/1/ns/pid ] 2>/dev/null; then
+  if [ "/proc/$SELF_PID/ns/pid" -ef "/proc/$SELF_PID/ns/pid" ] 2>/dev/null; then
     HAVE_TEST_EF=1
   elif command -v readlink >/dev/null 2>&1; then
-    MY_PID_NS="$(readlink /proc/1/ns/pid 2>/dev/null || true)"
+    MY_PID_NS="$(readlink "/proc/$SELF_PID/ns/pid" 2>/dev/null || true)"
   fi
 fi
 
@@ -84,7 +85,7 @@ proc_same_pid_ns() {
   [ "$HAVE_PID_NS" -eq 1 ] || return 0
   [ -e "/proc/$_p/ns/pid" ] || return 0
   if [ "$HAVE_TEST_EF" -eq 1 ]; then
-    [ /proc/1/ns/pid -ef "/proc/$_p/ns/pid" ] 2>/dev/null
+    [ "/proc/$SELF_PID/ns/pid" -ef "/proc/$_p/ns/pid" ] 2>/dev/null
     return $?
   fi
   if [ -n "$MY_PID_NS" ]; then
@@ -119,12 +120,46 @@ if [ -f "$DIR/config/env.conf" ]; then
   set +a
 fi
 
+SERVICE_NAME="${K6LAB_SERVICE_NAME:-$SERVICE_NAME}"
 HTTP_PORT="${K6LAB_HTTP_PORT:-8080}"
 HTTPS_PORT="${K6LAB_HTTPS_PORT:-8443}"
 HTTPS_ENABLED="${K6LAB_HTTPS_ENABLED:-true}"
+if [ -f "$DIR/config/k6lab.properties" ]; then
+  _prop_port="$(awk '
+    {
+      sub(/\r$/, "")
+      line = $0
+      sub(/^[[:space:]]+/, "", line)
+      if (line ~ /^[#!]/) next
+      pos = index(line, "=")
+      cpos = index(line, ":")
+      if (pos == 0 || (cpos > 0 && cpos < pos)) pos = cpos
+      if (pos > 0) {
+        key = substr(line, 1, pos - 1)
+        sub(/[[:space:]]+$/, "", key)
+        if (key == "server.port") {
+          val = substr(line, pos + 1)
+          sub(/^[[:space:]]+/, "", val)
+          sub(/[[:space:]]+$/, "", val)
+          gsub(/^["'\'']|["'\'']$/, "", val)
+          last = val
+        }
+      }
+    }
+    END { if (last != "") printf "%s", last }
+  ' "$DIR/config/k6lab.properties" 2>/dev/null || true)"
+  [ -n "$_prop_port" ] && HTTP_PORT="$_prop_port"
+fi
 PORT_SUMMARY="http $HTTP_PORT"
+if [ "$HTTP_PORT" = "0" ] || [ "$HTTP_PORT" = "-1" ]; then
+  PORT_SUMMARY="http off"
+fi
 if [ "$HTTPS_ENABLED" != "false" ] && [ "$HTTPS_ENABLED" != "0" ]; then
-  PORT_SUMMARY="http $HTTP_PORT, https $HTTPS_PORT"
+  if [ "$PORT_SUMMARY" = "http off" ]; then
+    PORT_SUMMARY="https $HTTPS_PORT"
+  else
+    PORT_SUMMARY="http $HTTP_PORT, https $HTTPS_PORT"
+  fi
 fi
 JAVA_OPTS_EFF="-Djava.awt.headless=true ${JAVA_OPTS:--Xmx1g}"
 FONT_PROP=""
@@ -488,7 +523,7 @@ kill_tree_by_prefix() {
   rm -f "$_prefix/run/k6-lab.pid" "$_prefix/run/supervisor.pid" "$_prefix/run/watchdog.pid" 2>/dev/null || true
 }
 
-# Останавливает экземпляры k6-lab ТОЛЬКО текущего каталога $DIR / ${DIR}.prev и ТОЛЬКО в текущем PID namespace (/proc/1/ns/pid).
+# Останавливает экземпляры k6-lab ТОЛЬКО текущего каталога $DIR / ${DIR}.prev и ТОЛЬКО в текущем PID namespace (/proc/$$/ns/pid).
 stop_all_my_instances() {
   if ! has_system_unit; then
     [ -d "$RUN_DIR" ] && safe_mark_stopped "$STOPFILE"

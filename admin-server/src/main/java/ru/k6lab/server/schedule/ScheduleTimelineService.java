@@ -104,6 +104,11 @@ public class ScheduleTimelineService {
         return out;
     }
 
+    /** Таймлайн занятости генераторов плюс плановая длительность конкретного скрипта/профиля (для REST API /api/v1/schedule/scripts/{id}/timeline). */
+    public Map<String, Object> forScript(long scriptId, Long profileId, Integer count) {
+        return build(scriptId, profileId, count);
+    }
+
     /** Для страницы расписания: только занятость, без нового запуска. */
     public Map<String, Object> overview() {
         return overview(null, null);
@@ -145,9 +150,10 @@ public class ScheduleTimelineService {
             seenRuns.add(r.getId());
             long from = (r.getPlannedStartAt() != null ? r.getPlannedStartAt() : r.getStartedAt() != null ? r.getStartedAt() : r.getQueuedAt())
                     .toEpochMilli();
+            long effectiveStart = (r.getPlannedStartAt() == null && r.getStartedAt() == null) ? Math.max(now, from) : from;
             long span = ConfigDuration.of(r.getK6Config()).totalSec();
-            long runEnd = Math.max(now + 15_000, from + Math.max(15L, span) * 1000L);
-            long busyTo = Math.max(now + 30_000, from + (span + TAIL_SEC) * 1000L);
+            long runEnd = Math.max(now + 15_000, effectiveStart + Math.max(15L, span) * 1000L);
+            long busyTo = Math.max(now + 30_000, effectiveStart + (span + TAIL_SEC) * 1000L);
             Object pn = r.getRequest() == null ? null : r.getRequest().get("loadProfileName");
             String profile = pn == null ? null : String.valueOf(pn);
             List<Long> genIds = activeGeneratorIdsOf(r, gensByRun.getOrDefault(r.getId(), List.of()));
@@ -261,8 +267,9 @@ public class ScheduleTimelineService {
             activeRunIds.add(r.getId());
             long from = (r.getPlannedStartAt() != null ? r.getPlannedStartAt() : r.getStartedAt() != null ? r.getStartedAt() : r.getQueuedAt())
                     .toEpochMilli();
+            long effectiveStart = (r.getPlannedStartAt() == null && r.getStartedAt() == null) ? Math.max(now, from) : from;
             long span = ConfigDuration.of(r.getK6Config()).totalSec();
-            long to = Math.max(now + 30_000, from + (span + TAIL_SEC) * 1000L);
+            long to = Math.max(now + 30_000, effectiveStart + (span + TAIL_SEC) * 1000L);
             for (Long gid : activeGeneratorIdsOf(r, gensByRun.getOrDefault(r.getId(), List.of()))) {
                 bars.add(new Snapshot.SlotBar(from, to, gid, null, 1));
             }
@@ -319,8 +326,9 @@ public class ScheduleTimelineService {
         for (Run r : activeList) {
             long from = (r.getPlannedStartAt() != null ? r.getPlannedStartAt() : r.getStartedAt() != null ? r.getStartedAt() : r.getQueuedAt())
                     .toEpochMilli();
+            long effectiveStart = (r.getPlannedStartAt() == null && r.getStartedAt() == null) ? Math.max(now, from) : from;
             long span = ConfigDuration.of(r.getK6Config()).totalSec();
-            long to = Math.max(now + 30_000, from + (span + TAIL_SEC) * 1000L);
+            long to = Math.max(now + 30_000, effectiveStart + (span + TAIL_SEC) * 1000L);
             for (Long gid : activeGeneratorIdsOf(r, gensByRun.getOrDefault(r.getId(), List.of()))) {
                 bars.add(new Snapshot.SlotBar(from, to, gid, null, 1));
             }
@@ -333,7 +341,7 @@ public class ScheduleTimelineService {
         return activeGeneratorIdsOf(r, runs.generatorsOf(r.getId()));
     }
 
-    private List<Long> activeGeneratorIdsOf(Run r, List<RunGenerator> assigned) {
+    List<Long> activeGeneratorIdsOf(Run r, List<RunGenerator> assigned) {
         List<Long> out = new ArrayList<>();
         for (RunGenerator rg : assigned) {
             if (rg.getGeneratorId() != null && !rg.getStatus().isDone()) {
@@ -462,12 +470,36 @@ public class ScheduleTimelineService {
     private static List<String> busyNames(Snapshot snap, List<Long> ids, long start, int durationSec) {
         long end = start + (long) (Math.max(1, durationSec) + TAIL_SEC) * 1000L;
         List<String> busy = new ArrayList<>();
+        int freeOnlineOutsideIds = 0;
+        Map<Long, Snapshot.GenSlot> byId = new HashMap<>();
         for (Snapshot.GenSlot g : snap.generators) {
+            byId.put(g.id(), g);
             if (!ids.contains(g.id())) {
+                if (g.online() && peakOverlap(snap.bars, g.id(), start, end) < g.slots()) {
+                    freeOnlineOutsideIds++;
+                }
                 continue;
             }
-            if (peakOverlap(snap.bars, g.id(), start, end) >= g.slots()) {
+            if (!g.online()) {
+                busy.add(g.name() + " (недоступен)");
+            } else if (peakOverlap(snap.bars, g.id(), start, end) >= g.slots()) {
                 busy.add(g.name());
+            }
+        }
+        for (Long reqId : ids) {
+            if (!byId.containsKey(reqId)) {
+                busy.add("#" + reqId + " (не найден)");
+            }
+        }
+        if (busy.isEmpty()) {
+            int reservedByPool = peakPoolDemand(snap.bars, start, end);
+            if (reservedByPool > freeOnlineOutsideIds) {
+                for (Long reqId : ids) {
+                    Snapshot.GenSlot g = byId.get(reqId);
+                    if (g != null) {
+                        busy.add(g.name());
+                    }
+                }
             }
         }
         return busy;
@@ -588,19 +620,26 @@ public class ScheduleTimelineService {
             }
             return null;
         }
-        long span = (durationSec(it.scriptId(), it.profileId(), it.generatorIds().size()) + TAIL_SEC) * 1000L;
-        Map<Long, Integer> slots = new HashMap<>();
+        int dur = durationSec(it.scriptId(), it.profileId(), it.generatorIds().size());
+        Map<Long, Snapshot.GenSlot> genById = new HashMap<>();
         for (Snapshot.GenSlot g : snap.generators) {
-            slots.put(g.id(), g.slots());
+            genById.put(g.id(), g);
         }
-        List<Snapshot.SlotBar> bars = snap.bars.stream()
-                .filter(b -> b.generatorId() != null && it.generatorIds().contains(b.generatorId())
-                        && !(b.scheduleId() != null && b.scheduleId() == it.id()))
+        // Если хотя бы один целевой генератор сейчас OFFLINE или в maintenance — автосдвиг очереди не должен переносить тест на текущий момент
+        for (Long gid : it.generatorIds()) {
+            Snapshot.GenSlot gs = genById.get(gid);
+            if (gs == null || !gs.online()) {
+                return null;
+            }
+        }
+        List<Snapshot.SlotBar> otherBars = snap.bars.stream()
+                .filter(b -> !(b.scheduleId() != null && b.scheduleId() == it.id()))
                 .toList();
+        Snapshot filtered = new Snapshot(snap.generators, otherBars);
         TreeSet<Long> candidates = new TreeSet<>();
         candidates.add(minMs);
-        for (Snapshot.SlotBar b : bars) {
-            if (b.toMs() > minMs) {
+        for (Snapshot.SlotBar b : otherBars) {
+            if ((b.generatorId() == null || it.generatorIds().contains(b.generatorId())) && b.toMs() > minMs) {
                 candidates.add(b.toMs());
             }
         }
@@ -608,14 +647,7 @@ public class ScheduleTimelineService {
             if (onlyBeforeRunAt && t >= it.runAt().toEpochMilli()) {
                 return null;
             }
-            boolean ok = true;
-            for (Long gid : it.generatorIds()) {
-                if (peakOverlap(bars, gid, t, t + span) >= slots.getOrDefault(gid, 1)) {
-                    ok = false;
-                    break;
-                }
-            }
-            if (ok) {
+            if (busyNames(filtered, it.generatorIds(), t, dur).isEmpty()) {
                 return Instant.ofEpochMilli(t);
             }
         }

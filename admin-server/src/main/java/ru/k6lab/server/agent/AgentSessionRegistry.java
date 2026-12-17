@@ -29,6 +29,12 @@ public class AgentSessionRegistry {
         return Optional.ofNullable(byGenerator.get(generatorId));
     }
 
+    /** Возвращает активную сессию агента только после успешного завершения рукопожатия HELLO. */
+    public Optional<AgentSession> getReady(long generatorId) {
+        AgentSession s = byGenerator.get(generatorId);
+        return s != null && s.helloReceived() ? Optional.of(s) : Optional.empty();
+    }
+
     public boolean isConnected(long generatorId) {
         AgentSession s = byGenerator.get(generatorId);
         return s != null && s.helloReceived();

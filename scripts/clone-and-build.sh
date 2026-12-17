@@ -99,15 +99,17 @@ if [ "$JAR_ONLY" -eq 1 ]; then
       echo "   Использую офлайн Maven из vendor/maven"
       if [ ! -f .tools/apache-maven-3.9.11/bin/mvn ]; then mkdir -p .tools && (cd .tools && jar xf "../$VM_ZIP"); fi
       if [ ! -f .m2-vendor/.ready ]; then
-        rm -rf .m2-vendor && mkdir -p .m2-vendor && tar -xzf "$VM_REPO" -C .m2-vendor && touch .m2-vendor/.ready
+        rm -rf .m2-vendor && mkdir -p .m2-vendor && tar -xzf "$VM_REPO" -C .m2-vendor
+        find .m2-vendor \( -name "_remote.repositories" -o -name "resolver-status.properties" \) -delete 2>/dev/null || true
+        while IFS= read -r -d '' f; do
+          dir="${f%/*}"
+          [ -f "$dir/maven-metadata-central.xml" ] || cp "$f" "$dir/maven-metadata-central.xml"
+          [ -f "$dir/maven-metadata-local.xml" ] || cp "$f" "$dir/maven-metadata-local.xml"
+        done < <(find .m2-vendor -name "maven-metadata-central-https.xml" -print0 2>/dev/null)
+        printf '<settings/>\n' > .m2-vendor/empty-settings.xml
+        touch .m2-vendor/.ready
       fi
-      find .m2-vendor \( -name "_remote.repositories" -o -name "resolver-status.properties" \) -delete 2>/dev/null || true
-      while IFS= read -r -d '' f; do
-        dir="${f%/*}"
-        [ -f "$dir/maven-metadata-central.xml" ] || cp "$f" "$dir/maven-metadata-central.xml"
-        [ -f "$dir/maven-metadata-local.xml" ] || cp "$f" "$dir/maven-metadata-local.xml"
-      done < <(find .m2-vendor -name "maven-metadata-central-https.xml" -print0 2>/dev/null)
-      printf '<settings/>\n' > .m2-vendor/empty-settings.xml
+      [ -f .m2-vendor/empty-settings.xml ] || printf '<settings/>\n' > .m2-vendor/empty-settings.xml
       HOST_PWD="$(pwd -W 2>/dev/null || pwd)"
       MVN=(bash .tools/apache-maven-3.9.11/bin/mvn -o -Dmaven.legacyLocalRepo=true -s "$HOST_PWD/.m2-vendor/empty-settings.xml" "-Dmaven.repo.local=$HOST_PWD/.m2-vendor" -DskipTests "-Dapp.build=$APP_BUILD")
     fi

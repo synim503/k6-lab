@@ -156,8 +156,10 @@ public class ScheduleApiController {
         }).toList();
 
         List<Script> allScripts = scripts.list();
-        Map<Long, ScriptVersion> latestByScript = scripts.latestByScriptIds(
-                allScripts.stream().map(Script::getId).toList());
+        List<Long> allScriptIds = allScripts.stream().map(Script::getId).toList();
+        Map<Long, ScriptVersion> latestByScript = scripts.latestByScriptIds(allScriptIds);
+        Map<Long, List<LoadProfileStore.Profile>> profilesByScript = profiles.listByScripts(allScriptIds);
+        Map<Long, Integer> usedSlots = runService.activeAndQueuedSlotsByGenerator();
 
         Map<String, Object> out = new LinkedHashMap<>();
         out.put("paused", schedule.paused());
@@ -166,16 +168,21 @@ public class ScheduleApiController {
         out.put("items", items);
         out.put("timeline", timeline.overview());
         out.put("guards", guards.list().stream().map(g -> toGuardDto(g, isAdmin)).toList());
-        out.put("scripts", allScripts.stream().map(s -> toScriptScheduleDto(s, latestByScript.get(s.getId()))).toList());
-        out.put("generators", allGens.stream().map(g -> Map.of(
-                "id", g.getId(),
-                "name", g.getName(),
-                "host", g.getHost(),
-                "sshPort", g.getSshPort(),
-                "status", g.getStatus().name(),
-                "busy", g.isBusy(),
-                "availableForRuns", g.isAvailableForRuns()
-        )).toList());
+        out.put("scripts", allScripts.stream()
+                .map(s -> toScriptScheduleDto(s, latestByScript.get(s.getId()), profilesByScript.getOrDefault(s.getId(), List.of())))
+                .toList());
+        out.put("generators", allGens.stream().map(g -> {
+            boolean free = runService.isGeneratorFreeNow(g, usedSlots);
+            return Map.<String, Object>of(
+                    "id", g.getId(),
+                    "name", g.getName(),
+                    "host", g.getHost(),
+                    "sshPort", g.getSshPort(),
+                    "status", g.getStatus().name(),
+                    "busy", g.isBusy() || usedSlots.getOrDefault(g.getId(), 0) > 0,
+                    "availableForRuns", free
+            );
+        }).toList());
         out.put("sshCredentials", !isAdmin ? List.of() : sshCreds.list().stream().map(c -> Map.of(
                 "id", c.getId(),
                 "name", c.getName(),
@@ -289,6 +296,13 @@ public class ScheduleApiController {
         return timeline.overview(from, to);
     }
 
+    @GetMapping("/scripts/{id}/timeline")
+    public Map<String, Object> getScriptTimeline(@PathVariable Long id,
+                                                 @RequestParam(required = false) Long profile,
+                                                 @RequestParam(required = false) Integer count) {
+        return timeline.forScript(id, profile, count);
+    }
+
     @PostMapping("/import-profiles")
     public Map<String, Object> importProfiles(@RequestParam(required = false) String json,
                                               @RequestParam(required = false) MultipartFile file,
@@ -299,13 +313,20 @@ public class ScheduleApiController {
                                               @RequestParam(defaultValue = "true") boolean shift,
                                               Principal user) throws IOException {
         String by = user != null ? user.getName() : "system";
+        Instant firstAt = null;
+        if (scheduleSequential && runAt != null && !runAt.isBlank()) {
+            try {
+                firstAt = Instant.parse(runAt.trim());
+            } catch (java.time.format.DateTimeParseException e) {
+                throw new IllegalArgumentException("Некорректная дата и время старта: " + runAt);
+            }
+        }
         String body = file != null && !file.isEmpty() ? new String(file.getBytes(), StandardCharsets.UTF_8) : json;
         var done = profileImport.importProfiles(null, body, by);
         long upd = done.stream().filter(ProfileImportService.Imported::updated).count();
         String msg = "Импортировано профилей: " + done.size() + (upd > 0 ? " (обновлено: " + upd + ")" : "");
         int scheduledCount = 0;
         if (scheduleSequential && !done.isEmpty()) {
-            java.time.Instant firstAt = (runAt != null && !runAt.isBlank()) ? java.time.Instant.parse(runAt.trim()) : null;
             var specs = done.stream()
                     .map(x -> new ScheduledRunService.SequentialSpec(x.scriptId(), x.profileId()))
                     .toList();
@@ -389,37 +410,34 @@ public class ScheduleApiController {
         return out;
     }
 
-    private Map<String, Object> toScriptScheduleDto(Script s, ScriptVersion latest) {
+    private Map<String, Object> toScriptScheduleDto(Script s, ScriptVersion latest, List<LoadProfileStore.Profile> scriptProfiles) {
         long sid = s.getId();
         long versionId = latest != null ? latest.getId() : 0L;
         long scriptUpdMs = s.getUpdatedAt() != null ? s.getUpdatedAt().toEpochMilli() : 0L;
         int defaultGens = Math.max(1, s.getGeneratorCount());
-        CachedBaseMeta baseMeta = baseMetaCache.compute(sid, (k, prev) -> {
-            if (prev != null && prev.scriptUpdatedMs() == scriptUpdMs && prev.versionId() == versionId) {
-                return prev;
-            }
+        CachedBaseMeta baseMeta = baseMetaCache.get(sid);
+        if (baseMeta == null || baseMeta.scriptUpdatedMs() != scriptUpdMs || baseMeta.versionId() != versionId) {
             try {
                 RunPlan bp = planner.plan(sid, defaultGens);
-                return new CachedBaseMeta(scriptUpdMs, versionId, bp.ok(), bp.totalSec() > 0 ? bp.totalSec() : 0);
+                baseMeta = new CachedBaseMeta(scriptUpdMs, versionId, bp.ok(), bp.totalSec() > 0 ? bp.totalSec() : 0);
             } catch (RuntimeException e) {
-                return new CachedBaseMeta(scriptUpdMs, versionId, false, 0);
+                baseMeta = new CachedBaseMeta(scriptUpdMs, versionId, false, 0);
             }
-        });
+            baseMetaCache.put(sid, baseMeta);
+        }
         boolean baseOk = baseMeta.baseOk();
         int baseDurSec = baseMeta.baseDurSec();
 
-        List<Map<String, Object>> profDtos = profiles.list(sid).stream().map(p -> {
+        List<Map<String, Object>> profDtos = scriptProfiles.stream().map(p -> {
             long updMs = p.updatedAt() != null ? p.updatedAt().toEpochMilli() : 0L;
-            CachedProfileMeta meta = profileMetaCache.compute(p.id(), (pid, prev) -> {
-                if (prev != null && prev.profileUpdatedMs() == updMs && prev.versionId() == versionId) {
-                    return prev;
-                }
+            CachedProfileMeta meta = profileMetaCache.get(p.id());
+            if (meta == null || meta.profileUpdatedMs() != updMs || meta.versionId() != versionId) {
                 Integer pgc = LoadService.profileGeneratorCount(p);
                 int gens = pgc != null && pgc >= 1 ? pgc : defaultGens;
                 try {
                     var built = load.fromProfile(sid, p);
                     RunPlan pp = planner.plan(sid, gens, built);
-                    return new CachedProfileMeta(
+                    meta = new CachedProfileMeta(
                             updMs,
                             versionId,
                             pp.totalSec() > 0 ? pp.totalSec() : 0,
@@ -428,9 +446,10 @@ public class ScheduleApiController {
                             pp.operations() != null ? pp.operations().size() : 0
                     );
                 } catch (RuntimeException e) {
-                    return new CachedProfileMeta(updMs, versionId, 0, pgc, false, 0);
+                    meta = new CachedProfileMeta(updMs, versionId, 0, pgc, false, 0);
                 }
-            });
+                profileMetaCache.put(p.id(), meta);
+            }
             Map<String, Object> pm = new LinkedHashMap<>();
             pm.put("id", p.id());
             pm.put("name", p.name());
@@ -457,25 +476,34 @@ public class ScheduleApiController {
     @PostMapping("/guards")
     @PreAuthorize("hasRole('ADMIN')")
     public Map<String, Object> saveGuard(@RequestBody GuardReq req, Principal user) {
+        if (req == null) {
+            throw new IllegalArgumentException("Не переданы параметры автопроверки");
+        }
+        if (req.threshold() == null || !Double.isFinite(req.threshold())) {
+            throw new IllegalArgumentException("Порог срабатывания должен быть числом");
+        }
         String by = user != null ? user.getName() : "admin";
-        ScheduleGuardStore.GuardInput in = new ScheduleGuardStore.GuardInput(
+        Long effSourceId = req.promSourceId() != null
+                ? req.promSourceId()
+                : (req.id() != null ? guards.get(req.id()).promSourceId() : null);
+        ScheduleGuardStore.GuardInput in = guards.validate(new ScheduleGuardStore.GuardInput(
                 req.name(),
                 req.enabled() == null || req.enabled(),
                 req.promql(),
                 ScheduleGuardStore.Cmp.parse(req.cmp()),
-                req.threshold() != null ? req.threshold() : 80.0,
-                req.unit() != null ? req.unit() : "%",
+                req.threshold(),
+                req.unit() != null ? req.unit() : "",
                 ScheduleGuardStore.RunWhen.parse(req.runWhen()),
                 req.sshHost(),
                 req.sshPort() != null ? req.sshPort() : 22,
                 req.sshCredentialId(),
                 Boolean.TRUE.equals(req.useSudo()),
                 req.script(),
-                req.timeoutSec() != null ? req.timeoutSec() : 60,
+                req.timeoutSec() != null ? req.timeoutSec() : 120,
                 req.cooldownSec() != null ? req.cooldownSec() : 60,
-                req.blockOnFail() == null || req.blockOnFail(),
-                req.promSourceId()
-        );
+                Boolean.TRUE.equals(req.blockOnFail()),
+                effSourceId
+        ));
         if (req.id() != null) {
             guards.update(req.id(), in, by);
             return Map.of("ok", true, "id", req.id());

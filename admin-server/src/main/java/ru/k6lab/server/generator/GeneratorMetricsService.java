@@ -3,9 +3,12 @@ package ru.k6lab.server.generator;
 import jakarta.annotation.PreDestroy;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
+import org.springframework.beans.factory.annotation.Autowired;
 import org.springframework.jdbc.core.JdbcTemplate;
 import org.springframework.scheduling.annotation.Scheduled;
 import org.springframework.stereotype.Service;
+import org.springframework.transaction.PlatformTransactionManager;
+import org.springframework.transaction.support.TransactionTemplate;
 import ru.k6lab.core.protocol.Messages;
 
 import java.sql.Timestamp;
@@ -36,14 +39,23 @@ public class GeneratorMetricsService {
     private static final int MAX_BUFFERED = 50_000;
     private final JdbcTemplate jdbc;
     private final ru.k6lab.server.settings.SettingsService settings;
+    private final TransactionTemplate writeTx;
     private final Queue<Row> buffer = new ConcurrentLinkedQueue<>();
     private final java.util.concurrent.atomic.AtomicInteger bufferSize = new java.util.concurrent.atomic.AtomicInteger();
     private final Map<Long, Row> latest = new ConcurrentHashMap<>();
     private final ReentrantLock flushLock = new ReentrantLock();
 
     public GeneratorMetricsService(JdbcTemplate jdbc, ru.k6lab.server.settings.SettingsService settings) {
+        this(jdbc, settings, null);
+    }
+
+    @Autowired
+    public GeneratorMetricsService(JdbcTemplate jdbc,
+                                   ru.k6lab.server.settings.SettingsService settings,
+                                   PlatformTransactionManager txm) {
         this.jdbc = jdbc;
         this.settings = settings;
+        this.writeTx = txm != null ? new TransactionTemplate(txm) : null;
     }
 
     public void record(long generatorId, Messages.Heartbeat hb, int activeRuns) {
@@ -62,6 +74,23 @@ public class GeneratorMetricsService {
 
     public void forget(long generatorId) {
         latest.remove(generatorId);
+        flushLock.lock();
+        try {
+            int removed = 0;
+            var it = buffer.iterator();
+            while (it.hasNext()) {
+                Row r = it.next();
+                if (r.generatorId() == generatorId) {
+                    it.remove();
+                    removed++;
+                }
+            }
+            if (removed > 0) {
+                bufferSize.addAndGet(-removed);
+            }
+        } finally {
+            flushLock.unlock();
+        }
     }
 
     @PreDestroy
@@ -95,8 +124,10 @@ public class GeneratorMetricsService {
                 return false;
             }
             try {
-                jdbc.batchUpdate("insert into generator_metrics (generator_id, ts, cpu, mem_used, mem_total, net_rx, net_tx,"
-                                + " load1, disk_free, sockets, active_runs) values (?,?,?,?,?,?,?,?,?,?,?)",
+                Runnable doInsert = () -> jdbc.batchUpdate(
+                        "insert into generator_metrics (generator_id, ts, cpu, mem_used, mem_total, net_rx, net_tx,"
+                                + " load1, disk_free, sockets, active_runs) "
+                                + "select ?,?,?,?,?,?,?,?,?,?,? where exists (select 1 from generator where id = ?)",
                         batch, batch.size(), (ps, row) -> {
                             Messages.Heartbeat hb = row.hb();
                             ps.setLong(1, row.generatorId());
@@ -110,7 +141,13 @@ public class GeneratorMetricsService {
                             ps.setLong(9, hb.diskFreeBytes());
                             ps.setInt(10, hb.openSockets());
                             ps.setInt(11, row.activeRuns());
+                            ps.setLong(12, row.generatorId());
                         });
+                if (writeTx != null) {
+                    writeTx.executeWithoutResult(st -> doInsert.run());
+                } else {
+                    doInsert.run();
+                }
                 return true;
             } catch (RuntimeException e) {
                 log.warn("Не удалось записать метрики генераторов ({} строк): {}", batch.size(), e.toString());

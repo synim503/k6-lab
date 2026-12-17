@@ -153,10 +153,20 @@ public class DeployService {
         return d;
     }
 
-    private final java.util.concurrent.ConcurrentHashMap<Long, Object> genOpLocks = new java.util.concurrent.ConcurrentHashMap<>();
+    private static final int GEN_LOCK_STRIPES = 64;
+    private final Object[] genOpLocks = initGenLockStripes();
+
+    private static Object[] initGenLockStripes() {
+        Object[] arr = new Object[GEN_LOCK_STRIPES];
+        for (int i = 0; i < GEN_LOCK_STRIPES; i++) {
+            arr[i] = new Object();
+        }
+        return arr;
+    }
 
     private Object lockForGen(Long generatorId) {
-        return genOpLocks.computeIfAbsent(generatorId, k -> new Object());
+        int idx = ((generatorId == null ? 0 : Long.hashCode(generatorId)) & 0x7fffffff) & (GEN_LOCK_STRIPES - 1);
+        return genOpLocks[idx];
     }
 
     public Deployment startUpdate(Long generatorId, Long agentArtifactId, Long k6ArtifactId) {

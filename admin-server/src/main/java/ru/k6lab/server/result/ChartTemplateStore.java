@@ -113,6 +113,20 @@ public class ChartTemplateStore {
         return jdbc.query("select * from chart_template where script_id = ? order by position, id", ROWS, scriptId);
     }
 
+    /** Пакетная загрузка шаблонов графиков для набора скриптов одним SQL-запросом (без N+1). */
+    public Map<Long, List<Template>> listByScripts(java.util.Collection<Long> scriptIds) {
+        if (scriptIds == null || scriptIds.isEmpty()) {
+            return Map.of();
+        }
+        String marks = String.join(",", java.util.Collections.nCopies(scriptIds.size(), "?"));
+        Map<Long, List<Template>> out = new LinkedHashMap<>();
+        for (Template t : jdbc.query("select * from chart_template where script_id in (" + marks + ") order by script_id, position, id",
+                ROWS, scriptIds.toArray())) {
+            out.computeIfAbsent(t.scriptId(), k -> new ArrayList<>()).add(t);
+        }
+        return out;
+    }
+
     public List<Template> enabled(long scriptId) {
         return jdbc.query("select * from chart_template where script_id = ? and enabled order by position, id", ROWS, scriptId);
     }
@@ -184,6 +198,9 @@ public class ChartTemplateStore {
     @org.springframework.transaction.annotation.Transactional
     public Template save(long scriptId, Long id, String name, List<Query> queries, String unit, Boolean enabled,
                          Map<String, String> variables, String user) {
+        if (queries == null || queries.isEmpty()) {
+            throw new IllegalArgumentException("Введите хотя бы один PromQL-запрос");
+        }
         String first = queries.get(0).promql();
         String json = toJson(queries);
         String varsJson = variables == null ? null : toVariablesJson(variables);
@@ -277,10 +294,12 @@ public class ChartTemplateStore {
                 finalOrder.add(t.id());
             }
         }
+        List<Object[]> batch = new ArrayList<>(finalOrder.size());
         int pos = 1;
         for (Long id : finalOrder) {
-            jdbc.update("update chart_template set position = ? where script_id = ? and id = ?", pos++, scriptId, id);
+            batch.add(new Object[]{pos++, scriptId, id});
         }
+        jdbc.batchUpdate("update chart_template set position = ? where script_id = ? and id = ?", batch);
     }
 
     public void setEnabled(long scriptId, long id, boolean enabled) {

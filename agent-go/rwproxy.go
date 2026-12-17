@@ -3,12 +3,14 @@ package main
 import (
 	"bytes"
 	"context"
+	"errors"
 	"fmt"
 	"io"
 	"math"
 	"net"
 	"net/http"
 	"net/url"
+	"os"
 	"path"
 	"sort"
 	"strconv"
@@ -29,12 +31,15 @@ import (
 // схема 3, фактор ~1.09), поэтому пересчёт точный, без размазывания счётчиков между корзинами.
 
 const (
-	gridMin            = -112 // 2^-14 ~ 61 мкс (значения меньше попадают в первую корзину)
-	gridMax            = 56   // 2^7 = 128 с (больше - только в +Inf)
-	numLeBounds        = gridMax - gridMin + 1
-	rwProxyConcurrency = 4
-	rawPrevSweepEvery  = time.Minute
-	rawPrevTTL         = 3 * time.Minute
+	gridMin              = -112 // 2^-14 ~ 61 мкс (значения меньше попадают в первую корзину)
+	gridMax              = 56   // 2^7 = 128 с (больше - только в +Inf)
+	numLeBounds          = gridMax - gridMin + 1
+	rwProxyConcurrency   = 4
+	rwBodyReadTimeout    = 15 * time.Second
+	maxRWCompressedBytes = 64 << 20
+	maxRWDecodedBytes    = 128 << 20
+	maxRawPrevSeries     = 250_000
+	evictWarnMinInterval = time.Minute
 )
 
 var leBounds = func() []float64 {
@@ -70,14 +75,20 @@ func fillBucketsPerCell(h NativeHistogram, per *[numLeBounds]float64) {
 			pos++
 			// верхняя граница корзины idx: 2^(idx/2^schema) = 2^(m/8), m = idx*8/2^schema
 			m := float64(idx) * scale
-			cell := int(math.Ceil(m-1e-9)) - gridMin
 			switch {
-			case cell < 0:
+			case math.IsNaN(m):
+				// некорректная схема / переполнение: пропускаем корзину
+			case m <= float64(gridMin):
 				per[0] += c
-			case cell >= numLeBounds:
+			case m > float64(gridMax):
 				// выше сетки: учитывается только в +Inf (через общий count)
 			default:
-				per[cell] += c
+				cell := int(math.Ceil(m-1e-9)) - gridMin
+				if cell <= 0 {
+					per[0] += c
+				} else if cell < numLeBounds {
+					per[cell] += c
+				}
 			}
 			idx++
 		}
@@ -198,34 +209,97 @@ func filterSeriesNative(in []TimeSeries, keep map[string]bool, allow []string) [
 	return out
 }
 
+type cellCount struct {
+	idx uint8
+	val float64
+}
+
 type rawHistState struct {
-	per      [numLeBounds]float64
+	cells    []cellCount
 	count    float64
 	sum      float64
 	lastTs   int64
 	lastSeen time.Time
+	seenSeq  uint64
+}
+
+func packSparseCells(per *[numLeBounds]float64) []cellCount {
+	nz := 0
+	for _, v := range per {
+		if v != 0 {
+			nz++
+		}
+	}
+	if nz == 0 {
+		return nil
+	}
+	cells := make([]cellCount, 0, nz)
+	for i, v := range per {
+		if v != 0 {
+			cells = append(cells, cellCount{idx: uint8(i), val: v})
+		}
+	}
+	return cells
+}
+
+type aggHistLabels struct {
+	buckets [numLeBounds][]Label
+	inf     []Label
+	count   []Label
+	sum     []Label
+}
+
+func newAggHistLabels(metric string, base []Label) *aggHistLabels {
+	lbls := &aggHistLabels{}
+	nameBucketLbl := Label{"__name__", metric + "_bucket"}
+	for i := 0; i < numLeBounds; i++ {
+		lbls.buckets[i] = buildSortedLabels2(base, nameBucketLbl, Label{"le", leLabels[i]})
+	}
+	lbls.inf = buildSortedLabels2(base, nameBucketLbl, Label{"le", "+Inf"})
+	lbls.count = buildSortedLabels1(base, Label{"__name__", metric + "_count"})
+	lbls.sum = buildSortedLabels1(base, Label{"__name__", metric + "_sum"})
+	return lbls
 }
 
 type aggHistState struct {
 	metric string
 	base   []Label
+	labels *aggHistLabels
 	per    [numLeBounds]float64
 	count  float64
 	sum    float64
 	lastTs int64
 }
 
-// keepK6ClassicHistLabel оставляет на классических корзинах _bucket/_count/_sum гистограмм k6 только метки,
-// нужные для расчёта перцентилей и ошибок по сценариям. Высококардинальные метки запросов (name, url, tenant, status и др.)
-// остаются на обычных счётчиках (k6_http_reqs_total), но не умножаются на 172 серии корзин le (иначе при 600 тенантах × 7 генераторах
-// число серий _bucket превышает лимит 300 000 в VictoriaMetrics).
+// keepK6ClassicHistLabel оставляет на классических корзинах _bucket/_count/_sum гистограмм k6 только структурные низкокардинальные метки,
+// нужные для расчёта перцентилей и ошибок по сценариям/группам/методам/сервисам. Высококардинальные метки запросов (name, url, tenant, status и др.)
+// остаются на обычных счётчиках (k6_http_reqs_total), но не умножаются на 172 серии корзин le.
 func keepK6ClassicHistLabel(k string) bool {
 	switch k {
-	case "test_run_id", "test_script", "generator", "scenario", "expected_response", "op":
+	case "test_run_id", "test_script", "generator", "scenario", "expected_response", "op",
+		"group", "method", "proto", "subproto", "service":
 		return true
 	default:
 		return false
 	}
+}
+
+func buildExtraLabelSet(keys []string) map[string]bool {
+	if len(keys) == 0 {
+		return nil
+	}
+	m := make(map[string]bool, len(keys))
+	for _, raw := range keys {
+		k := strings.TrimSpace(raw)
+		if k == "" || k == "__name__" || k == "le" {
+			continue
+		}
+		m[k] = true
+	}
+	if len(m) == 0 {
+		return nil
+	}
+	return m
 }
 
 func sortedLabelsKey(metric string, sorted []Label) string {
@@ -241,44 +315,68 @@ func sortedLabelsKey(metric string, sorted []Label) string {
 	return b.String()
 }
 
+type rwTicket struct {
+	ready    chan struct{}
+	signaled bool
+	released bool
+}
+
+type classicStageTx struct {
+	rawUpdates map[string]*rawHistState
+	rawTouched map[string]time.Time
+	aggUpdates map[string]*aggHistState
+	converted  int
+	now        time.Time
+}
+
 // RWProxy - локальный приёмник remote write на время одного run.
 type RWProxy struct {
-	URL       string // куда k6 должен отправлять метрики
-	classic   bool
-	keep      map[string]bool
-	allow     []string
-	upstream  string
-	headers   map[string]string
-	srv       *http.Server
-	tr        *http.Transport
-	client    *http.Client
-	sem       chan struct{}
-	sendMu    sync.Mutex // сериализует конвертацию и отправку батчей в upstream (исключает HTTP 400 out of order sample)
-	mu        sync.Mutex
-	rawPrev   map[string]*rawHistState
-	aggState  map[string]*aggHistState
-	lastSweep time.Time
+	URL         string // куда k6 должен отправлять метрики
+	classic     bool
+	keep        map[string]bool
+	allow       []string
+	extraLabels map[string]bool
+	upstream    string
+	headers     map[string]string
+	srv         *http.Server
+	tr          *http.Transport
+	client      *http.Client
+	sem         chan struct{}
+
+	gateMu      sync.Mutex
+	ticketQueue []*rwTicket
+
+	sendMu        sync.Mutex // сериализует конвертацию и отправку батчей в upstream (исключает HTTP 400 out of order sample)
+	mu            sync.Mutex
+	rawPrev       map[string]*rawHistState
+	aggState      map[string]*aggHistState
+	maxRawPrev    int
+	seenCounter   uint64
+	lastEvictWarn time.Time
+
 	Converted atomic.Int64
 	Forwarded atomic.Int64
 	Failed    atomic.Int64
 }
 
-func newRWProxyState(keep map[string]bool, allow []string) *RWProxy {
+func newRWProxyState(keep map[string]bool, allow []string, keepLabels ...string) *RWProxy {
 	var allowCopy []string
 	if len(allow) > 0 {
 		allowCopy = append([]string(nil), allow...)
 	}
 	return &RWProxy{
-		classic:  true,
-		keep:     keep,
-		allow:    allowCopy,
-		rawPrev:  make(map[string]*rawHistState),
-		aggState: make(map[string]*aggHistState),
+		classic:     true,
+		keep:        keep,
+		allow:       allowCopy,
+		extraLabels: buildExtraLabelSet(keepLabels),
+		rawPrev:     make(map[string]*rawHistState),
+		aggState:    make(map[string]*aggHistState),
+		maxRawPrev:  maxRawPrevSeries,
 	}
 }
 
 // StartRWProxyWithOpts запускает локальный приёмник remote write с заданными настройками до старта приёма запросов.
-func StartRWProxyWithOpts(upstream string, headers map[string]string, classic bool, allow []string, keepHistograms []string) (*RWProxy, error) {
+func StartRWProxyWithOpts(upstream string, headers map[string]string, classic bool, allow []string, keepHistograms []string, keepLabels ...string) (*RWProxy, error) {
 	u, err := url.Parse(upstream)
 	if err != nil || (u.Scheme != "http" && u.Scheme != "https") || u.Host == "" {
 		return nil, fmt.Errorf("некорректный URL Prometheus remote write: %q", upstream)
@@ -304,16 +402,18 @@ func StartRWProxyWithOpts(upstream string, headers map[string]string, classic bo
 		allowCopy = append([]string(nil), allow...)
 	}
 	p := &RWProxy{
-		upstream: upstream,
-		classic:  classic,
-		keep:     keep,
-		allow:    allowCopy,
-		headers:  headers,
-		tr:       tr,
-		client:   &http.Client{Timeout: 20 * time.Second, Transport: tr},
-		sem:      make(chan struct{}, rwProxyConcurrency),
-		rawPrev:  make(map[string]*rawHistState),
-		aggState: make(map[string]*aggHistState),
+		upstream:    upstream,
+		classic:     classic,
+		keep:        keep,
+		allow:       allowCopy,
+		extraLabels: buildExtraLabelSet(keepLabels),
+		headers:     headers,
+		tr:          tr,
+		client:      &http.Client{Timeout: 20 * time.Second, Transport: tr},
+		sem:         make(chan struct{}, rwProxyConcurrency),
+		rawPrev:     make(map[string]*rawHistState),
+		aggState:    make(map[string]*aggHistState),
+		maxRawPrev:  maxRawPrevSeries,
 	}
 	p.URL = fmt.Sprintf("http://%s/api/v1/write", ln.Addr().String())
 	mux := http.NewServeMux()
@@ -321,7 +421,6 @@ func StartRWProxyWithOpts(upstream string, headers map[string]string, classic bo
 	p.srv = &http.Server{
 		Handler:           mux,
 		ReadHeaderTimeout: 10 * time.Second,
-		ReadTimeout:       15 * time.Second,
 		IdleTimeout:       60 * time.Second,
 	}
 	go func() { _ = p.srv.Serve(ln) }()
@@ -355,6 +454,16 @@ func (p *RWProxy) SetAllow(patterns []string) {
 	p.sendMu.Unlock()
 }
 
+// SetKeepLabels задаёт дополнительные имена тегов запуска (Prepare.Tags), сохраняемых на классических гистограммах.
+func (p *RWProxy) SetKeepLabels(keys []string) {
+	extra := buildExtraLabelSet(keys)
+	p.sendMu.Lock()
+	p.mu.Lock()
+	p.extraLabels = extra
+	p.mu.Unlock()
+	p.sendMu.Unlock()
+}
+
 func (p *RWProxy) Close() {
 	if p == nil {
 		return
@@ -369,6 +478,52 @@ func (p *RWProxy) Close() {
 	}
 }
 
+func (p *RWProxy) acquireTicket() *rwTicket {
+	t := &rwTicket{ready: make(chan struct{})}
+	p.gateMu.Lock()
+	p.ticketQueue = append(p.ticketQueue, t)
+	if p.ticketQueue[0] == t {
+		t.signaled = true
+		close(t.ready)
+	}
+	p.gateMu.Unlock()
+	return t
+}
+
+func (p *RWProxy) releaseTicket(t *rwTicket) {
+	p.gateMu.Lock()
+	t.released = true
+	for len(p.ticketQueue) > 0 && p.ticketQueue[0].released {
+		p.ticketQueue[0] = nil
+		p.ticketQueue = p.ticketQueue[1:]
+	}
+	if len(p.ticketQueue) == 0 {
+		p.ticketQueue = nil
+	} else if head := p.ticketQueue[0]; !head.signaled {
+		head.signaled = true
+		close(head.ready)
+	}
+	p.gateMu.Unlock()
+}
+
+func isTimeoutError(err error) bool {
+	if err == nil {
+		return false
+	}
+	if errors.Is(err, os.ErrDeadlineExceeded) || errors.Is(err, context.DeadlineExceeded) {
+		return true
+	}
+	var ne net.Error
+	return errors.As(err, &ne) && ne.Timeout()
+}
+
+func shouldCommitUpstreamStatus(code int) bool {
+	if code/100 == 2 {
+		return true
+	}
+	return code >= 400 && code < 500 && code != http.StatusTooManyRequests && code != http.StatusRequestTimeout
+}
+
 func (p *RWProxy) handle(w http.ResponseWriter, r *http.Request) {
 	if r.Method != http.MethodPost {
 		http.Error(w, "method not allowed", http.StatusMethodNotAllowed)
@@ -381,9 +536,38 @@ func (p *RWProxy) handle(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	raw, err := io.ReadAll(io.LimitReader(r.Body, 64<<20))
+	// Захватываем FIFO-билет ДО чтения тела и распаковки snappy, чтобы конкурентные запросы входили в p.sendMu строго в порядке прихода.
+	ticket := p.acquireTicket()
+	defer p.releaseTicket(ticket)
+
+	_ = http.NewResponseController(w).SetReadDeadline(time.Now().Add(rwBodyReadTimeout))
+
+	raw, err := io.ReadAll(io.LimitReader(r.Body, maxRWCompressedBytes+1))
 	if err != nil {
+		if isTimeoutError(err) || errors.Is(r.Context().Err(), context.DeadlineExceeded) {
+			p.Failed.Add(1)
+			http.Error(w, "read timeout: "+err.Error(), http.StatusServiceUnavailable)
+			return
+		}
 		http.Error(w, err.Error(), http.StatusBadRequest)
+		return
+	}
+	if len(raw) > maxRWCompressedBytes {
+		http.Error(w, "request body too large", http.StatusRequestEntityTooLarge)
+		return
+	}
+
+	dLen, err := snappy.DecodedLen(raw)
+	if err != nil || dLen < 0 || dLen > maxRWDecodedBytes {
+		if err == nil && dLen > maxRWDecodedBytes {
+			http.Error(w, "snappy decoded payload too large", http.StatusRequestEntityTooLarge)
+		} else {
+			msg := "corrupt input"
+			if err != nil {
+				msg = err.Error()
+			}
+			http.Error(w, "snappy: "+msg, http.StatusBadRequest)
+		}
 		return
 	}
 	body, err := snappy.Decode(nil, raw)
@@ -392,29 +576,48 @@ func (p *RWProxy) handle(w http.ResponseWriter, r *http.Request) {
 		http.Error(w, "snappy: "+err.Error(), http.StatusBadRequest)
 		return
 	}
-	series, err := parseWriteRequest(body)
+	if len(body) > maxRWDecodedBytes {
+		http.Error(w, "snappy decoded payload too large", http.StatusRequestEntityTooLarge)
+		return
+	}
+
+	p.mu.Lock()
+	classicHint := p.classic
+	p.mu.Unlock()
+
+	series, err := parseWriteRequestOpts(body, !classicHint)
 	body = nil
 	if err != nil {
 		http.Error(w, err.Error(), http.StatusBadRequest)
 		return
 	}
 
+	select {
+	case <-ticket.ready:
+	case <-r.Context().Done():
+		return
+	}
+
 	p.sendMu.Lock()
 	defer p.sendMu.Unlock()
 
+	p.mu.Lock()
+	classic := p.classic
+	keep, allow := p.keep, p.allow
+	p.mu.Unlock()
+
 	var out []TimeSeries
-	if p.classic {
-		var conv int
-		out, conv = p.convertClassicAggregated(series)
-		p.Converted.Add(int64(conv))
+	var stageTx *classicStageTx
+	if classic {
+		out, stageTx = p.stageClassicAggregated(series)
 	} else {
-		p.mu.Lock()
-		keep, allow := p.keep, p.allow
-		p.mu.Unlock()
 		out = filterSeriesNative(series, keep, allow)
 	}
 	series = nil
 	if len(out) == 0 {
+		if stageTx != nil {
+			p.commitClassicStage(stageTx)
+		}
 		w.WriteHeader(http.StatusNoContent)
 		return
 	}
@@ -435,16 +638,21 @@ func (p *RWProxy) handle(w http.ResponseWriter, r *http.Request) {
 	}
 	resp, err := p.client.Do(req)
 	if err != nil {
+		// Сетевая ошибка / таймаут: p.rawPrev и p.aggState НЕ изменялись, поэтому ретрай k6 не потеряет гистограммы.
 		p.Failed.Add(1)
 		http.Error(w, "upstream: "+err.Error(), http.StatusBadGateway)
 		return
 	}
 	defer resp.Body.Close()
 	msg, _ := io.ReadAll(io.LimitReader(resp.Body, 2048))
+	if shouldCommitUpstreamStatus(resp.StatusCode) && stageTx != nil {
+		p.commitClassicStage(stageTx)
+		p.Converted.Add(int64(stageTx.converted))
+	}
 	if resp.StatusCode/100 != 2 {
 		p.Failed.Add(1)
 		logf("remote write в Prometheus отклонён: HTTP %d %s", resp.StatusCode, string(bytes.TrimSpace(msg)))
-		// 4xx - данные некорректны (повтор бессмыслен), 5xx - пусть k6 повторит
+		// Неретраибельные 4xx (кроме 408/429) зафиксированы выше; на 5xx/429/408 состояние не коммитится, чтобы ретрай k6 прошёл без потерь.
 		w.WriteHeader(resp.StatusCode)
 		_, _ = w.Write(msg)
 		return
@@ -453,28 +661,78 @@ func (p *RWProxy) handle(w http.ResponseWriter, r *http.Request) {
 	w.WriteHeader(http.StatusNoContent)
 }
 
-// convertClassicAggregated преобразует native histograms в классические серии _bucket{le}/_count/_sum,
-// предварительно суммируя накопительные дельты гистограмм k6_* по сценариям (схлопывая высококардинальные метки
-// name/url/tenant/status, которые иначе умножаются на 172 серии корзин le). Обычные счётчики проходят со всеми метками.
+func (p *RWProxy) keepHistLabelLocked(k string) bool {
+	if keepK6ClassicHistLabel(k) {
+		return true
+	}
+	return p.extraLabels != nil && p.extraLabels[k]
+}
+
+// convertClassicAggregated преобразует native histograms в классические серии и сразу фиксирует состояние (используется в прямых unit-тестах).
 func (p *RWProxy) convertClassicAggregated(in []TimeSeries) (out []TimeSeries, converted int) {
+	out, tx := p.stageClassicAggregated(in)
+	p.commitClassicStage(tx)
+	return out, tx.converted
+}
+
+// stageClassicAggregated вычисляет выходные классические серии _bucket{le}/_count/_sum и подготавливает дельту состояния
+// БЕЗ мутации p.rawPrev и p.aggState до успешного ответа upstream.
+func (p *RWProxy) stageClassicAggregated(in []TimeSeries) (out []TimeSeries, tx *classicStageTx) {
 	p.mu.Lock()
 	defer p.mu.Unlock()
 
 	now := time.Now()
-	if p.lastSweep.IsZero() {
-		p.lastSweep = now
-	} else if now.Sub(p.lastSweep) >= rawPrevSweepEvery {
-		for k, st := range p.rawPrev {
-			if time.Since(st.lastSeen) > rawPrevTTL {
-				delete(p.rawPrev, k)
-			}
-		}
-		p.lastSweep = now
-	}
+	tx = &classicStageTx{now: now}
 
 	var touchedKeys []string
 	var touchedMaxTs map[string]int64
 	var curPer [numLeBounds]float64
+
+	lookupRaw := func(key string) (*rawHistState, bool) {
+		if tx.rawUpdates != nil {
+			if st, ok := tx.rawUpdates[key]; ok {
+				return st, true
+			}
+		}
+		st, ok := p.rawPrev[key]
+		return st, ok
+	}
+
+	touchRawSeen := func(key string) {
+		if tx.rawUpdates != nil {
+			if st, ok := tx.rawUpdates[key]; ok {
+				st.lastSeen = now
+				return
+			}
+		}
+		if tx.rawTouched == nil {
+			tx.rawTouched = make(map[string]time.Time)
+		}
+		tx.rawTouched[key] = now
+	}
+
+	stageAgg := func(aggKey, name string, aggBase []Label) *aggHistState {
+		if tx.aggUpdates != nil {
+			if st, ok := tx.aggUpdates[aggKey]; ok {
+				return st
+			}
+		} else {
+			tx.aggUpdates = make(map[string]*aggHistState)
+		}
+		if orig, ok := p.aggState[aggKey]; ok {
+			cp := *orig
+			tx.aggUpdates[aggKey] = &cp
+			return &cp
+		}
+		baseCopy := append([]Label(nil), aggBase...)
+		st := &aggHistState{
+			metric: name,
+			base:   baseCopy,
+			labels: newAggHistLabels(name, baseCopy),
+		}
+		tx.aggUpdates[aggKey] = st
+		return st
+	}
 
 	for _, ts := range in {
 		if isInternalSeries(ts.Labels) {
@@ -535,7 +793,7 @@ func (p *RWProxy) convertClassicAggregated(in []TimeSeries) (out []TimeSeries, c
 				out = append(out, TimeSeries{Labels: inf, Samples: []Sample{{h.Count, t}}})
 				out = append(out, TimeSeries{Labels: buildSortedLabels1(rawBase, Label{"__name__", countName}), Samples: []Sample{{h.Count, t}}})
 				out = append(out, TimeSeries{Labels: buildSortedLabels1(rawBase, Label{"__name__", sumName}), Samples: []Sample{{h.Sum, t}}})
-				converted++
+				tx.converted++
 			}
 			continue
 		}
@@ -543,35 +801,31 @@ func (p *RWProxy) convertClassicAggregated(in []TimeSeries) (out []TimeSeries, c
 		rawKey := sortedLabelsKey(name, rawBase)
 		var aggBase []Label
 		for _, l := range rawBase {
-			if keepK6ClassicHistLabel(l.Name) {
+			if p.keepHistLabelLocked(l.Name) {
 				aggBase = append(aggBase, l)
 			}
 		}
 		aggKey := sortedLabelsKey(name, aggBase)
-		agg, ok := p.aggState[aggKey]
-		if !ok {
-			agg = &aggHistState{
-				metric: name,
-				base:   aggBase,
-			}
-			p.aggState[aggKey] = agg
-		}
+		var agg *aggHistState
 
 		for _, h := range ts.Histograms {
 			t := h.Ts
 			if t == 0 && len(ts.Samples) > 0 {
 				t = ts.Samples[0].Ts
 			}
-			prev, hasPrev := p.rawPrev[rawKey]
+			prev, hasPrev := lookupRaw(rawKey)
 			if hasPrev {
 				if t > 0 && prev.lastTs > 0 && t < prev.lastTs {
-					prev.lastSeen = now
+					touchRawSeen(rawKey)
 					continue
 				}
 				if t == prev.lastTs && h.Count == prev.count {
-					prev.lastSeen = now
+					touchRawSeen(rawKey)
 					continue
 				}
+			}
+			if agg == nil {
+				agg = stageAgg(aggKey, name, aggBase)
 			}
 			fillBucketsPerCell(h, &curPer)
 			if !hasPrev || h.Count < prev.count-1e-9 {
@@ -581,8 +835,14 @@ func (p *RWProxy) convertClassicAggregated(in []TimeSeries) (out []TimeSeries, c
 				agg.count += h.Count
 				agg.sum += h.Sum
 			} else {
+				pi := 0
 				for j, v := range curPer {
-					if d := v - prev.per[j]; d > 0 {
+					pv := 0.0
+					if pi < len(prev.cells) && int(prev.cells[pi].idx) == j {
+						pv = prev.cells[pi].val
+						pi++
+					}
+					if d := v - pv; d > 0 {
 						agg.per[j] += d
 					}
 				}
@@ -593,20 +853,15 @@ func (p *RWProxy) convertClassicAggregated(in []TimeSeries) (out []TimeSeries, c
 					agg.sum += d
 				}
 			}
-			if hasPrev {
-				prev.per = curPer
-				prev.count = h.Count
-				prev.sum = h.Sum
-				prev.lastTs = t
-				prev.lastSeen = now
-			} else {
-				p.rawPrev[rawKey] = &rawHistState{
-					per:      curPer,
-					count:    h.Count,
-					sum:      h.Sum,
-					lastTs:   t,
-					lastSeen: now,
-				}
+			if tx.rawUpdates == nil {
+				tx.rawUpdates = make(map[string]*rawHistState)
+			}
+			tx.rawUpdates[rawKey] = &rawHistState{
+				cells:    packSparseCells(&curPer),
+				count:    h.Count,
+				sum:      h.Sum,
+				lastTs:   t,
+				lastSeen: now,
 			}
 			if touchedMaxTs == nil {
 				touchedMaxTs = make(map[string]int64)
@@ -617,7 +872,7 @@ func (p *RWProxy) convertClassicAggregated(in []TimeSeries) (out []TimeSeries, c
 			} else if t > prevMax {
 				touchedMaxTs[aggKey] = t
 			}
-			converted++
+			tx.converted++
 		}
 	}
 
@@ -631,27 +886,94 @@ func (p *RWProxy) convertClassicAggregated(in []TimeSeries) (out []TimeSeries, c
 	}
 
 	for _, aggKey := range touchedKeys {
-		agg := p.aggState[aggKey]
+		agg := tx.aggUpdates[aggKey]
 		t := touchedMaxTs[aggKey]
 		if agg.lastTs > 0 && t <= agg.lastTs {
 			t = agg.lastTs + 1
 		}
 		agg.lastTs = t
-		bucketName := agg.metric + "_bucket"
-		countName := agg.metric + "_count"
-		sumName := agg.metric + "_sum"
-		nameBucketLbl := Label{"__name__", bucketName}
+		lbls := agg.labels
+		if lbls == nil {
+			lbls = newAggHistLabels(agg.metric, agg.base)
+			agg.labels = lbls
+		}
 		cum := 0.0
 		for i, v := range agg.per {
 			cum += v
-			lbl := buildSortedLabels2(agg.base, nameBucketLbl, Label{"le", leLabels[i]})
-			out = append(out, TimeSeries{Labels: lbl, Samples: []Sample{{cum, t}}})
+			out = append(out, TimeSeries{Labels: lbls.buckets[i], Samples: []Sample{{cum, t}}})
 		}
 		infCount := math.Max(agg.count, cum)
-		inf := buildSortedLabels2(agg.base, nameBucketLbl, Label{"le", "+Inf"})
-		out = append(out, TimeSeries{Labels: inf, Samples: []Sample{{infCount, t}}})
-		out = append(out, TimeSeries{Labels: buildSortedLabels1(agg.base, Label{"__name__", countName}), Samples: []Sample{{infCount, t}}})
-		out = append(out, TimeSeries{Labels: buildSortedLabels1(agg.base, Label{"__name__", sumName}), Samples: []Sample{{agg.sum, t}}})
+		out = append(out, TimeSeries{Labels: lbls.inf, Samples: []Sample{{infCount, t}}})
+		out = append(out, TimeSeries{Labels: lbls.count, Samples: []Sample{{infCount, t}}})
+		out = append(out, TimeSeries{Labels: lbls.sum, Samples: []Sample{{agg.sum, t}}})
 	}
-	return out, converted
+	return out, tx
+}
+
+func (p *RWProxy) commitClassicStage(tx *classicStageTx) {
+	if tx == nil || (len(tx.rawUpdates) == 0 && len(tx.rawTouched) == 0 && len(tx.aggUpdates) == 0) {
+		return
+	}
+	p.mu.Lock()
+	defer p.mu.Unlock()
+
+	for k, seenAt := range tx.rawTouched {
+		if st, ok := p.rawPrev[k]; ok {
+			st.lastSeen = seenAt
+			p.seenCounter++
+			st.seenSeq = p.seenCounter
+		}
+	}
+	for k, st := range tx.rawUpdates {
+		p.seenCounter++
+		st.seenSeq = p.seenCounter
+		p.rawPrev[k] = st
+	}
+	for k, agg := range tx.aggUpdates {
+		p.aggState[k] = agg
+	}
+
+	limit := p.maxRawPrev
+	if limit <= 0 {
+		limit = maxRawPrevSeries
+	}
+	if len(p.rawPrev) > limit {
+		p.evictOldestRawPrevLocked(limit, tx.now)
+	}
+}
+
+func (p *RWProxy) evictOldestRawPrevLocked(limit int, now time.Time) {
+	target := limit - limit/16
+	if target < 0 {
+		target = 0
+	}
+	dropCount := len(p.rawPrev) - target
+	if dropCount <= 0 {
+		return
+	}
+	type cand struct {
+		key      string
+		lastSeen time.Time
+		seenSeq  uint64
+	}
+	all := make([]cand, 0, len(p.rawPrev))
+	for k, st := range p.rawPrev {
+		all = append(all, cand{key: k, lastSeen: st.lastSeen, seenSeq: st.seenSeq})
+	}
+	sort.Slice(all, func(i, j int) bool {
+		if !all[i].lastSeen.Equal(all[j].lastSeen) {
+			return all[i].lastSeen.Before(all[j].lastSeen)
+		}
+		return all[i].seenSeq < all[j].seenSeq
+	})
+	for i := 0; i < dropCount && i < len(all); i++ {
+		delete(p.rawPrev, all[i].key)
+	}
+	if now.IsZero() {
+		now = time.Now()
+	}
+	if p.lastEvictWarn.IsZero() || now.Sub(p.lastEvictWarn) >= evictWarnMinInterval {
+		p.lastEvictWarn = now
+		logf("RWProxy: число уникальных серий гистограмм превысило аварийный потолок %d, вытеснено %d старейших записей", limit, dropCount)
+	}
 }

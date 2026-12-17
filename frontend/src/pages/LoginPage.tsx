@@ -2,6 +2,7 @@ import React, { useState } from 'react';
 import { useAuth } from '@/context/AuthContext';
 import { useTheme } from '@/context/ThemeContext';
 import { Button, Card, Input } from '@/components/ui/primitives';
+import { formatUrlHost } from '@/lib/utils';
 import { Download, Lock, Monitor, Moon, Sun, Zap } from 'lucide-react';
 
 export function LoginPage() {
@@ -9,7 +10,7 @@ export function LoginPage() {
   const isHttp = typeof window !== 'undefined' && window.location.protocol === 'http:';
   const httpsTargetUrl =
     httpsActive && httpsPort && typeof window !== 'undefined'
-      ? `https://${window.location.hostname}${httpsPort === 443 ? '' : ':' + httpsPort}${window.location.pathname}${window.location.search}`
+      ? `https://${formatUrlHost(window.location.hostname)}${httpsPort === 443 ? '' : ':' + httpsPort}${window.location.pathname}${window.location.search}${window.location.hash}`
       : null;
   const { mode: themeMode, setMode: setThemeMode } = useTheme();
   const [username, setUsername] = useState('');

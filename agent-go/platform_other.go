@@ -37,3 +37,5 @@ func killProcessGroup(cmd *exec.Cmd) error {
 	}
 	return nil
 }
+
+func cleanupOrphanRunProcess(runDir string) {}

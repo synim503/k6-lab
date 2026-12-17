@@ -71,7 +71,12 @@ class LiveControlPlanTest {
                 .contains("import * as __m from '../main.js';")
                 .contains("export * from '../main.js';")
                 .contains("export function k6labLive(data)")
-                .contains("exec.vu.metrics.tags.scenario = op.name;");
+                .contains("exec.vu.metrics.tags.scenario = op.name;")
+                .contains("let t0 = Date.now();\n  syncPlan(false);")
+                .contains("cur = PLAN.map(() => 0);")
+                .contains("d.v !== ctrlVer")
+                .contains("while (PLAN.length === 0)")
+                .doesNotContain("return undefined;");
         assertThat(LiveControlPlan.entrypointSource("tests/pvv.js")).contains("from '../tests/pvv.js'");
     }
 }

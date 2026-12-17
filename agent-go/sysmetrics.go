@@ -186,49 +186,42 @@ func sockets() int {
 	return parseSockstat(readSmallFile("/proc/net/sockstat"), readSmallFile("/proc/net/sockstat6"))
 }
 
-// parseSockstat суммирует активные сокеты (sockets: used) и TCP TIME_WAIT (tw) из /proc/net/sockstat и /proc/net/sockstat6.
+// parseSockstat суммирует сетевые IP-сокеты (TCP: inuse+tw, TCP6: inuse, UDP: inuse, UDP6: inuse)
+// из /proc/net/sockstat и /proc/net/sockstat6, исключая локальные UNIX/netlink-сокеты из "sockets: used".
 func parseSockstat(sockstat, sockstat6 string) int {
-	used := 0
-	tw := 0
+	total := 0
+	addFields := func(fields []string, keys ...string) {
+		for i := 1; i+1 < len(fields); i += 2 {
+			for _, k := range keys {
+				if fields[i] == k {
+					if n, err := strconv.Atoi(fields[i+1]); err == nil && n > 0 {
+						total += n
+					}
+				}
+			}
+		}
+	}
 	for _, rawLine := range strings.Split(sockstat, "\n") {
 		l := strings.TrimSpace(rawLine)
 		switch {
-		case strings.HasPrefix(l, "sockets:"):
-			f := strings.Fields(l)
-			for i := 1; i+1 < len(f); i += 2 {
-				if f[i] == "used" {
-					if n, err := strconv.Atoi(f[i+1]); err == nil && n > 0 {
-						used += n
-					}
-				}
-			}
 		case strings.HasPrefix(l, "TCP:"):
-			f := strings.Fields(l)
-			for i := 1; i+1 < len(f); i += 2 {
-				if f[i] == "tw" {
-					if n, err := strconv.Atoi(f[i+1]); err == nil && n > 0 {
-						tw += n
-					}
-				}
-			}
+			addFields(strings.Fields(l), "inuse", "tw")
+		case strings.HasPrefix(l, "UDP:"):
+			addFields(strings.Fields(l), "inuse")
 		}
 	}
 	if sockstat6 != "" {
 		for _, rawLine := range strings.Split(sockstat6, "\n") {
 			l := strings.TrimSpace(rawLine)
-			if strings.HasPrefix(l, "TCP6:") || strings.HasPrefix(l, "TCP:") {
-				f := strings.Fields(l)
-				for i := 1; i+1 < len(f); i += 2 {
-					if f[i] == "tw" {
-						if n, err := strconv.Atoi(f[i+1]); err == nil && n > 0 {
-							tw += n
-						}
-					}
-				}
+			switch {
+			case strings.HasPrefix(l, "TCP6:"):
+				addFields(strings.Fields(l), "inuse")
+			case strings.HasPrefix(l, "UDP6:"):
+				addFields(strings.Fields(l), "inuse")
 			}
 		}
 	}
-	return used + tw
+	return total
 }
 
 func max64(a, b int64) int64 {

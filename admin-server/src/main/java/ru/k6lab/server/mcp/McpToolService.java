@@ -1105,6 +1105,7 @@ public class McpToolService {
                 Map.of(),
                 (args, ctx) -> {
                     List<Script> all = scripts.list();
+                    List<Long> scriptIds = all.stream().map(Script::getId).toList();
                     Map<Long, Integer> profCounts = profileStore.countsByScript();
                     Map<Long, Run> activeByScript = new HashMap<>();
                     for (Run r : runs.activeRuns()) {
@@ -1112,15 +1113,18 @@ public class McpToolService {
                     }
                     Map<Long, GitRepo> repoMap = new HashMap<>();
                     for (GitRepo r : gitRepos.list()) repoMap.put(r.getId(), r);
-                    Map<Long, Run> lastByScript = runs.latestByScriptIds(all.stream().map(Script::getId).toList());
+                    Map<Long, ScriptVersion> latestByScript = scripts.latestByScriptIds(scriptIds);
+                    Set<Long> definedScripts = load.definedScriptIds(scriptIds, latestByScript);
+                    Map<Long, Run> lastByScript = runs.latestByScriptIds(scriptIds);
 
                     List<Map<String, Object>> items = new ArrayList<>(all.size());
                     for (Script s : all) {
+                        ScriptVersion latestVer = latestByScript.get(s.getId());
                         Map<String, Object> dto = ScriptApiController.toScriptDto(s, repoMap.get(s.getGitRepoId()));
-                        dto.put("latestVersion", scripts.latest(s.getId())
-                                .map(v -> ScriptApiController.toVersionSummaryDto(v, scripts.hasFiles(v)))
-                                .orElse(null));
-                        dto.put("loadDefined", load.isDefined(s.getId()));
+                        dto.put("latestVersion", latestVer != null
+                                ? ScriptApiController.toVersionSummaryDto(latestVer, scripts.hasFiles(latestVer))
+                                : null);
+                        dto.put("loadDefined", definedScripts.contains(s.getId()));
                         dto.put("profilesCount", profCounts.getOrDefault(s.getId(), 0));
                         Run act = activeByScript.get(s.getId());
                         dto.put("activeRun", act != null ? DashboardApiController.toRunSummaryDto(act) : null);
@@ -1859,11 +1863,7 @@ public class McpToolService {
             byte[] zipBytes = scripts.zipBytes(ver);
             Map<String, byte[]> extracted = ZipUtil.readAll(new ByteArrayInputStream(zipBytes));
             for (var e : extracted.entrySet()) {
-                mergedFiles.put(e.getKey(), new SandboxService.FileIn(
-                        e.getKey(),
-                        null,
-                        Base64.getEncoder().encodeToString(e.getValue())
-                ));
+                mergedFiles.put(e.getKey(), SandboxService.FileIn.ofBytes(e.getKey(), e.getValue()));
             }
         } else if (profileId != null) {
             throw new IllegalArgumentException("Для использования profileId укажите также scriptId");
@@ -1928,15 +1928,11 @@ public class McpToolService {
                 maxDurationSec,
                 env,
                 flags
-        ));
+        ), ctx.role() == Role.ADMIN);
         String sessionId = started.id();
 
-        long deadline = System.currentTimeMillis() + waitSec * 1000L;
+        sandbox.awaitDone(sessionId, waitSec, java.util.concurrent.TimeUnit.SECONDS);
         SandboxService.Chunk latest = sandbox.read(sessionId, 0);
-        while (!latest.done() && System.currentTimeMillis() < deadline) {
-            Thread.sleep(200L);
-            latest = sandbox.read(sessionId, 0);
-        }
         boolean timedOutWaiting = false;
         if (!latest.done()) {
             timedOutWaiting = true;
@@ -2051,6 +2047,8 @@ public class McpToolService {
         String src;
         if (file.text() != null) {
             src = file.text();
+        } else if (file.rawBytes() != null) {
+            src = tryDecodeUtf8(file.rawBytes());
         } else if (file.base64() != null && !file.base64().isEmpty()) {
             src = tryDecodeUtf8(Base64.getDecoder().decode(file.base64()));
         } else {

@@ -8,6 +8,7 @@ import { ThemeProvider, useTheme } from '@/context/ThemeContext';
 import { ConfirmProvider } from '@/components/ui/ConfirmContext';
 import { AppLayout } from '@/components/layout/AppLayout';
 import { Button, Card, Spinner } from '@/components/ui/primitives';
+import { formatUrlHost } from '@/lib/utils';
 import { LoginPage } from '@/pages/LoginPage';
 
 function lazyPage<T extends React.ComponentType<any>>(loader: () => Promise<{ default: T }>) {
@@ -82,6 +83,7 @@ const queryClient = new QueryClient({
     queries: {
       retry: 1,
       refetchOnWindowFocus: false,
+      refetchIntervalInBackground: false,
     },
   },
 });
@@ -101,8 +103,13 @@ function CanEditRoute({ children }: { children: React.ReactElement }) {
 function resolveFallbackHttpOrigin(httpPort?: number | null): string {
   const port = httpPort && httpPort > 0 ? httpPort : 8080;
   const host = typeof window !== 'undefined' ? window.location.hostname : 'localhost';
-  const formattedHost = host.includes(':') && !host.startsWith('[') ? `[${host}]` : host;
-  return `http://${formattedHost}${port === 80 ? '' : ':' + port}`;
+  return `http://${formatUrlHost(host)}${port === 80 ? '' : ':' + port}`;
+}
+
+function buildHardReconnectUrl(): string {
+  const url = new URL(window.location.href);
+  url.searchParams.set('_tls', String(Date.now()));
+  return url.toString();
 }
 
 function ConnectionRecoveryCard({
@@ -122,8 +129,7 @@ function ConnectionRecoveryCard({
   const httpCaUrl = `${httpOrigin}/api/v1/tls/root-ca.crt`;
 
   const hardReconnect = () => {
-    const base = `${window.location.origin}${window.location.pathname}`;
-    window.location.assign(`${base}?_tls=${Date.now()}`);
+    window.location.assign(buildHardReconnectUrl());
   };
 
   return (
@@ -230,7 +236,7 @@ function AuthenticatedRoutes() {
         httpPort={httpPort}
         onRetry={() => {
           if (typeof window !== 'undefined' && window.location.protocol === 'https:') {
-            window.location.assign(`${window.location.origin}${window.location.pathname}?_tls=${Date.now()}`);
+            window.location.assign(buildHardReconnectUrl());
           } else {
             void refreshAuth();
           }

@@ -60,6 +60,7 @@ type Hello struct {
 	AgentVersion    string     `json:"agentVersion"`
 	K6Version       *string    `json:"k6Version"`
 	AgentTime       int64      `json:"agentTime"`
+	JournalID       string     `json:"journalId,omitempty"`
 	LastAckedSeq    int64      `json:"lastAckedSeq"`
 	LastSeq         int64      `json:"lastSeq"`
 	Runs            []AgentRun `json:"runs"`

@@ -429,6 +429,25 @@ public class AdminApiController {
         return csMap;
     }
 
+    @GetMapping(value = "/settings/report-charts/preview.png", produces = org.springframework.http.MediaType.IMAGE_PNG_VALUE)
+    public org.springframework.http.ResponseEntity<byte[]> previewReportChart(
+            @RequestParam(required = false) String theme,
+            @RequestParam(required = false) Integer width,
+            @RequestParam(required = false) Integer height,
+            @RequestParam(required = false) String legend,
+            @RequestParam(required = false) Boolean stats,
+            @RequestParam(required = false) Integer maxLegend,
+            @RequestParam(required = false) String timeAxis,
+            @RequestParam(required = false) Boolean autoWidth,
+            @RequestParam(required = false) String sortBy,
+            @RequestParam(required = false) String sortDir,
+            @RequestParam(required = false) Boolean skipWarmup,
+            @RequestParam(required = false) Integer seriesCount) {
+        return ru.k6lab.server.settings.SettingsController.renderPreviewReportChart(
+                chartStyle, theme, width, height, legend, stats, maxLegend,
+                timeAxis, autoWidth, sortBy, sortDir, skipWarmup, seriesCount);
+    }
+
     @PostMapping("/settings/report-charts")
     @PreAuthorize("hasRole('ADMIN')")
     public Map<String, Object> saveChartStyle(@RequestBody ChartStylePayload req) {

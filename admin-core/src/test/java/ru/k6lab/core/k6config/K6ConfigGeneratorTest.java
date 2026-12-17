@@ -542,5 +542,73 @@ class K6ConfigGeneratorTest {
         JsonNode sc2 = out2.config().path("scenarios").path("ec2");
         assertThat(sc2.path("vus").asLong()).isEqualTo(3L);
         assertThat(sc2.path("maxVUs").asLong()).isEqualTo(75L);
+        assertThat(sc2.has("gracefulStop")).isFalse();
+        assertThat(ConfigDuration.of(out2.config()).gracefulStopSec()).isZero();
+        assertThat(K6ConfigGenerator.scenarioKeys("externally-controlled")).doesNotContain("gracefulStop");
+
+        var ecWithGraceful = custom("ecBad", "work", "externally-controlled",
+                Map.of("vus", 5, "maxVUs", 10, "duration", "1m", "gracefulStop", "10s"));
+        assertThatThrownBy(() -> K6ConfigGenerator.generate(new ConfigInput(List.of(ecWithGraceful), steps(100), 30, 30, 1, 1.5, 3, false)))
+                .hasMessageContaining("gracefulStop").hasMessageContaining("externally-controlled");
+    }
+
+    @Test
+    void sharedIterationsAndCustomRampingVusHandleMultiGeneratorSafely() {
+        var once = custom("once", "setupOnce", "shared-iterations", Map.of("vus", 1, "iterations", 1, "maxDuration", "1m"));
+        var twoIters = custom("twice", "setupTwice", "shared-iterations", Map.of("vus", 1, "iterations", 2, "maxDuration", "1m"));
+        var tenIters = custom("ten", "setupTen", "shared-iterations", Map.of("vus", 1, "iterations", 10, "maxDuration", "1m"));
+        var customRv = custom("rv", "work", "ramping-vus",
+                Map.of("startVUs", 0, "stages", List.of(Map.of("duration", "30s", "target", 2), Map.of("duration", "10s", "target", 0))));
+        var out = K6ConfigGenerator.generate(new ConfigInput(List.of(once, twoIters, tenIters, customRv), steps(100), 30, 30, 4, 1.5, 3, false));
+        JsonNode sc = out.config().path("scenarios");
+        // vus никогда не превышает iterations у shared-iterations
+        assertThat(sc.path("once").path("vus").asLong()).isEqualTo(1L);
+        assertThat(sc.path("twice").path("vus").asLong()).isEqualTo(2L);
+        assertThat(sc.path("ten").path("vus").asLong()).isEqualTo(4L);
+        assertThat(out.warnings()).extracting(GeneratedConfig.Warning::code)
+                .contains("LOW_ITERATIONS_PER_GENERATOR", "LOW_VUS_PER_GENERATOR");
+        // кастомный ramping-vus: пиковый target=2 < 4 генераторов -> поднят до 4, а спад в 0 сохранён
+        assertThat(sc.path("rv").path("stages").get(0).path("target").asLong()).isEqualTo(4L);
+        assertThat(sc.path("rv").path("stages").get(1).path("target").asLong()).isZero();
+    }
+
+    @Test
+    void rejectsWarmupEqualOrLongerThanFixedScenarioAndNonFiniteNumbers() {
+        var tooLongWarm = custom("soak", "work", "constant-vus",
+                Map.of("vus", 5, "duration", "1m", "warmup", Map.of("duration", "1m")));
+        assertThatThrownBy(() -> K6ConfigGenerator.generate(new ConfigInput(List.of(tooLongWarm), steps(100), 30, 30, 1, 1.5, 3, true)))
+                .hasMessageContaining("меньше длительности сценария");
+
+        var nanRate = openPerSec("bad", Double.NaN, 0.5);
+        assertThatThrownBy(() -> K6ConfigGenerator.generate(ConfigInput.of(List.of(nanRate), steps(100), true)))
+                .isInstanceOf(IllegalArgumentException.class);
+        assertThatThrownBy(() -> new StepPlan(1, Double.NaN, 10, 60, "nan"))
+                .isInstanceOf(IllegalArgumentException.class);
+    }
+
+    @Test
+    void stageStepExtractorSeparatesNominalVusAndWeightsLeaderByCoverageAndEstimatorIntegratesVuStages() throws Exception {
+        var mapper = new com.fasterxml.jackson.databind.ObjectMapper();
+        JsonNode cfg = mapper.readTree("""
+                {"scenarios": {
+                  "shortProbe": {"executor": "ramping-arrival-rate", "startRate": 0, "timeUnit": "1s",
+                    "stages": [{"duration": "5s", "target": 1}, {"duration": "15s", "target": 1},
+                               {"duration": "5s", "target": 2}, {"duration": "15s", "target": 2},
+                               {"duration": "5s", "target": 3}, {"duration": "15s", "target": 3}]},
+                  "mainVu": {"executor": "ramping-vus", "startVUs": 0, "env": {"PACING_MS": "2000"},
+                    "stages": [{"duration": "30s", "target": 20}, {"duration": "600s", "target": 20},
+                               {"duration": "30s", "target": 40}, {"duration": "600s", "target": 40}]}
+                }}""");
+        // nominalRates содержит оп/с (5.0), а nominalVus пуст — ramping-vus не должен делить 20 VU на 5.0 оп/с!
+        List<StepPlan> stepsWithoutVuNominal = StageStepExtractor.extract(cfg, 0, Map.of("mainVu", 5.0), Map.of());
+        assertThat(stepsWithoutVuNominal).hasSize(2);
+        assertThat(stepsWithoutVuNominal).extracting(StepPlan::levelPct).containsExactly(100.0, 200.0);
+
+        List<StepPlan> stepsWithVuNominal = StageStepExtractor.extract(cfg, 0, Map.of("mainVu", 5.0), Map.of("mainVu", 40.0));
+        assertThat(stepsWithVuNominal).extracting(StepPlan::levelPct).containsExactly(50.0, 100.0);
+
+        // Оценка итераций интегрирует все стадии mainVu (а не только короткий базовый fallback)
+        double est = IterationEstimator.totalFromConfig(cfg, null, List.of(new StepPlan(1, 100, 0, 60, "base")));
+        assertThat(est).isGreaterThan(18_000.0);
     }
 }
