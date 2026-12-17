@@ -698,6 +698,8 @@ class RunE2EIT extends AbstractIT {
             var none = diagnostics.runSync(a.id());
             assertThat(none.ok()).isFalse();
             assertThat(none.summary()).contains("Ни одной серии");
+        } finally {
+            settings.savePrometheus("", "", ru.k6lab.server.settings.SettingsService.AuthType.NONE, null, null, "");
         }
     }
 
@@ -727,6 +729,8 @@ class RunE2EIT extends AbstractIT {
                     assertThat(logLines(id)).anyMatch(l -> l.contains("Инициализация скрипта k6 заняла")));
             Run finished = awaitStatus(id, Duration.ofSeconds(120), RunStatus.FINISHED, RunStatus.FAILED, RunStatus.ABORTED);
             assertThat(finished.getStatus()).as(dump(id)).isEqualTo(RunStatus.FINISHED);
+        } finally {
+            settings.savePrometheus("", "", ru.k6lab.server.settings.SettingsService.AuthType.NONE, null, null, "");
         }
     }
 }

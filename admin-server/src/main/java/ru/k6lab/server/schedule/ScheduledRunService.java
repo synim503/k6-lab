@@ -233,9 +233,8 @@ public class ScheduledRunService {
                 storedGenIds = ids;
                 storedGenCount = null;
             } else {
-                // Пуловый режим: проверяем наличие свободных слотов в окне, но конкретные генераторы подбираем динамически в startOne()
-                timeline.pickFree(snap, runAt, dur, n);
-                storedGenIds = List.of();
+                // Пуловый режим: бронируем свободные генераторы на таймлайне, сохраняя storedGenCount для динамической замены при старте
+                storedGenIds = timeline.pickFree(snap, runAt, dur, n);
                 storedGenCount = n;
             }
             long id = store.create(scriptId, script.getName(), runAt, user, storedGenIds, storedGenCount, cleanEnv, pct, profileId,
@@ -288,8 +287,7 @@ public class ScheduledRunService {
             storedIds = ids;
             storedCount = null;
         } else {
-            timeline.pickFree(snap, slot, dur, n);
-            storedIds = List.of();
+            storedIds = timeline.pickFree(snap, slot, dur, n);
             storedCount = n;
         }
         long id = store.create(script.getId(), script.getName(), slot, user, storedIds, storedCount, cleanEnv, Map.of(), profileId,
@@ -517,10 +515,9 @@ public class ScheduledRunService {
                     Integer bookedCount;
                     if (!targetIds.isEmpty()) {
                         bookedIds = targetIds;
-                        bookedCount = null;
+                        bookedCount = explicitGenIds.isEmpty() ? n : null;
                     } else {
-                        timeline.pickFree(snap, slot, dur, n);
-                        bookedIds = List.of();
+                        bookedIds = timeline.pickFree(snap, slot, dur, n);
                         bookedCount = n;
                     }
 
@@ -615,7 +612,11 @@ public class ScheduledRunService {
     public EnqueueResult requeueScheduleItem(long sourceScheduleId, QueuePosition position, String user) {
         ScheduledRunStore.Item src = store.find(sourceScheduleId)
                 .orElseThrow(() -> new IllegalArgumentException("Запись расписания #" + sourceScheduleId + " не найдена"));
-        return enqueueParams(src.scriptId(), src.profileId(), src.generatorIds(), src.generatorCount(),
+        if (src.profileId() == null && src.profileName() != null && !src.profileName().isBlank()) {
+            throw new IllegalArgumentException("Профиль нагрузки не найден: «" + src.profileName() + "» (был удалён)");
+        }
+        List<Long> reqGenIds = src.generatorCount() != null ? List.of() : src.generatorIds();
+        return enqueueParams(src.scriptId(), src.profileId(), reqGenIds, src.generatorCount(),
                 src.env(), src.intensity(), position, user, src.liveControl(), src.k6Flags());
     }
 
@@ -635,7 +636,11 @@ public class ScheduledRunService {
             var fromSched = store.find(scheduleId);
             if (fromSched.isPresent()) {
                 ScheduledRunStore.Item s = fromSched.get();
-                return enqueueParams(run.getScriptId(), s.profileId(), s.generatorIds(), s.generatorCount(),
+                if (s.profileId() == null && s.profileName() != null && !s.profileName().isBlank()) {
+                    throw new IllegalArgumentException("Профиль нагрузки не найден: «" + s.profileName() + "» (был удалён)");
+                }
+                List<Long> reqGenIds = s.generatorCount() != null ? List.of() : s.generatorIds();
+                return enqueueParams(run.getScriptId(), s.profileId(), reqGenIds, s.generatorCount(),
                         s.env(), s.intensity(), position, user, s.liveControl(), s.k6Flags());
             }
         }
@@ -789,8 +794,7 @@ public class ScheduledRunService {
                     storedIds = validGenIds;
                     storedCount = null;
                 } else {
-                    timeline.pickFree(snap, slot, dur, n);
-                    storedIds = List.of();
+                    storedIds = timeline.pickFree(snap, slot, dur, n);
                     storedCount = n;
                 }
                 long id = store.create(scriptId, script.getName(), slot, user, storedIds, storedCount, cleanEnv, pct,
@@ -813,8 +817,7 @@ public class ScheduledRunService {
                 storedIds = validGenIds;
                 storedCount = null;
             } else {
-                timeline.pickFree(snap, firstSlot, dur, n);
-                storedIds = List.of();
+                storedIds = timeline.pickFree(snap, firstSlot, dur, n);
                 storedCount = n;
             }
             long newId = store.create(scriptId, script.getName(), firstSlot, user, storedIds, storedCount, cleanEnv, pct,
@@ -1270,7 +1273,7 @@ public class ScheduledRunService {
         Map<Long, Integer> activeByGen = activeSlotsByGenerator(null);
         java.util.function.Predicate<Generator> freeNow = g -> g.isAvailableForRuns()
                 && activeByGen.getOrDefault(g.getId(), 0) < Math.max(1, g.getMaxConcurrentRuns());
-        if (!item.generatorIds().isEmpty()) {
+        if (item.generatorCount() == null && !item.generatorIds().isEmpty()) {
             for (Long id : item.generatorIds()) {
                 Generator g = all.stream().filter(x -> x.getId().equals(id)).findFirst().orElse(null);
                 if (g == null || !freeNow.test(g)) {
@@ -1279,7 +1282,7 @@ public class ScheduledRunService {
             }
             return true;
         }
-        int n = item.generatorCount() == null ? 1 : Math.max(1, item.generatorCount());
+        int n = item.generatorCount() == null ? Math.max(1, item.generatorIds().size()) : Math.max(1, item.generatorCount());
         long free = all.stream().filter(freeNow).count();
         return free >= n;
     }
@@ -1420,12 +1423,16 @@ public class ScheduledRunService {
                     return;
                 }
             }
+            if (item.profileId() == null && item.profileName() != null && !item.profileName().isBlank()) {
+                store.failed(item.id(), "Профиль нагрузки не найден: «" + item.profileName() + "» (был удалён)");
+                return;
+            }
             List<Generator> all = generators.findAll();
             Map<Long, Integer> usedSlots = activeSlotsByGenerator(reservedInTick);
             java.util.function.Predicate<Generator> freeNow = g -> g.isAvailableForRuns()
                     && usedSlots.getOrDefault(g.getId(), 0) < Math.max(1, g.getMaxConcurrentRuns());
             List<Long> chosen;
-            if (!item.generatorIds().isEmpty()) {
+            if (item.generatorCount() == null && !item.generatorIds().isEmpty()) {
                 List<String> busy = new ArrayList<>();
                 for (Long id : item.generatorIds()) {
                     Generator g = all.stream().filter(x -> x.getId().equals(id)).findFirst().orElse(null);
@@ -1441,14 +1448,36 @@ public class ScheduledRunService {
                 }
                 chosen = item.generatorIds();
             } else {
-                int n = item.generatorCount() == null ? 1 : item.generatorCount();
-                List<Long> free = all.stream().filter(freeNow).sorted(Comparator.comparing(Generator::getName))
-                        .map(Generator::getId).toList();
-                if (free.size() < n) {
-                    store.failed(item.id(), "Пропущено: свободных генераторов " + free.size() + ", а нужно " + n);
+                int n = item.generatorCount() == null ? Math.max(1, item.generatorIds().size()) : Math.max(1, item.generatorCount());
+                List<Long> preferred = new ArrayList<>(n);
+                for (Long id : item.generatorIds()) {
+                    if (preferred.size() >= n) {
+                        break;
+                    }
+                    Generator g = all.stream().filter(x -> x.getId().equals(id)).findFirst().orElse(null);
+                    if (g != null && freeNow.test(g) && !preferred.contains(id)) {
+                        preferred.add(id);
+                    }
+                }
+                if (preferred.size() < n) {
+                    List<Long> otherFree = all.stream()
+                            .filter(freeNow)
+                            .sorted(Comparator.comparing(Generator::getName))
+                            .map(Generator::getId)
+                            .filter(id -> !preferred.contains(id))
+                            .toList();
+                    for (Long id : otherFree) {
+                        if (preferred.size() >= n) {
+                            break;
+                        }
+                        preferred.add(id);
+                    }
+                }
+                if (preferred.size() < n) {
+                    store.failed(item.id(), "Пропущено: свободных генераторов " + preferred.size() + ", а нужно " + n);
                     return;
                 }
-                chosen = free.subList(0, n);
+                chosen = List.copyOf(preferred);
             }
             List<RunService.GeneratorSel> sel = chosen.stream().map(g -> new RunService.GeneratorSel(g, 1)).toList();
             List<K6Flag> flags = K6Flag.parse(item.k6Flags() == null ? List.of() : item.k6Flags());
