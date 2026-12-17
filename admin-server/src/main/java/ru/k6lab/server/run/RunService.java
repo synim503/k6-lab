@@ -246,10 +246,6 @@ public class RunService {
         if (!plan.ok()) {
             throw new IllegalArgumentException("Скрипт нельзя запустить: " + String.join("; ", plan.errors()));
         }
-        if (count > 1 && hasExecutor(plan.config(), "externally-controlled") && req.live() == null) {
-            throw new IllegalArgumentException("Executor externally-controlled не поддерживает деление на execution segments: "
-                    + "запускайте такую нагрузку на одном генераторе");
-        }
 
         Run run = new Run();
         run.setScriptId(script.getId());

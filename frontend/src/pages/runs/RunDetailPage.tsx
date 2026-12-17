@@ -2982,13 +2982,21 @@ export function RunDetailPage() {
   useEffect(() => {
     if (!id || !detail?.run?.live || !isExternallyControlled) return;
     if (vuHydratedRunRef.current === id) return;
+    const genList: any[] = detail.generators || [];
+    let hasGenVus = false;
+    let genVusSum = 0;
+    for (const g of genList) {
+      if (g?.vus != null && Number.isFinite(Number(g.vus))) {
+        hasGenVus = true;
+        genVusSum += Number(g.vus);
+      }
+    }
     const fromMetric = parsedMetrics.lastPoint?.vus;
-    const fromGen = detail.generators?.[0]?.vus;
-    if (fromMetric != null && Number.isFinite(Number(fromMetric))) {
-      setVuInput(Math.max(0, Math.round(Number(fromMetric))));
+    if (hasGenVus) {
+      setVuInput(Math.max(0, Math.round(genVusSum)));
       vuHydratedRunRef.current = id;
-    } else if (fromGen != null && Number.isFinite(Number(fromGen))) {
-      setVuInput(Math.max(0, Math.round(Number(fromGen))));
+    } else if (fromMetric != null && Number.isFinite(Number(fromMetric))) {
+      setVuInput(Math.max(0, Math.round(Number(fromMetric))));
       vuHydratedRunRef.current = id;
     }
   }, [id, detail?.run?.live, detail?.generators, isExternallyControlled, parsedMetrics.lastPoint?.vus]);
@@ -3384,7 +3392,11 @@ export function RunDetailPage() {
           <LiveIntensityControlCard
             runId={id}
             liveCtl={liveCtl}
-            activeVus={lastM?.vus ?? null}
+            activeVus={
+              generators.some((g: any) => g?.vus != null && Number.isFinite(Number(g.vus)))
+                ? generators.reduce((acc: number, g: any) => acc + (Number(g?.vus) || 0), 0)
+                : (lastM?.vus ?? null)
+            }
             isControlPending={controlMut.isPending}
             isLevelPending={levelMut.isPending}
             onControlAction={handleLiveControlAction}
@@ -3393,51 +3405,59 @@ export function RunDetailPage() {
         )}
 
         {/* Интерактивная панель управления VU в реальном времени для externally-controlled */}
-        {run.live && isExternallyControlled && !liveCtl && canEdit && (
-          <Card className="p-3.5 border-indigo-300 dark:border-indigo-500/45 bg-indigo-50/55 dark:bg-indigo-950/25">
-            <div className="flex flex-wrap items-center justify-between gap-3">
-              <div className="flex flex-wrap items-center gap-2.5">
-                <span className="inline-flex items-center gap-1.5 text-xs font-bold text-indigo-950 dark:text-indigo-100">
-                  <Gauge className="h-4 w-4 text-indigo-600 dark:text-indigo-400" />
-                  Управление нагрузкой (VU)
-                </span>
-                <Badge variant="info">externally-controlled</Badge>
-                {(lastM?.vus != null || generators[0]?.vus != null) && (
-                  <span className="text-xs font-mono text-slate-700 dark:text-slate-300">
-                    сейчас: <b>{lastM?.vus ?? generators[0]?.vus ?? 0}</b>
-                    {(lastM?.vusMax ?? generators[0]?.vusMax) != null
-                      ? ` / макс. ${lastM?.vusMax ?? generators[0]?.vusMax} VU`
-                      : ' VU'}
+        {run.live && isExternallyControlled && !liveCtl && canEdit && (() => {
+          const hasGenVus = generators.some((g: any) => g?.vus != null && Number.isFinite(Number(g.vus)));
+          const hasGenVusMax = generators.some((g: any) => g?.vusMax != null && Number.isFinite(Number(g.vusMax)));
+          const clusterVus = hasGenVus
+            ? generators.reduce((acc: number, g: any) => acc + (Number(g?.vus) || 0), 0)
+            : (lastM?.vus ?? null);
+          const clusterVusMax = hasGenVusMax
+            ? generators.reduce((acc: number, g: any) => acc + (Number(g?.vusMax) || 0), 0)
+            : (lastM?.vusMax ?? null);
+          return (
+            <Card className="p-3.5 border-indigo-300 dark:border-indigo-500/45 bg-indigo-50/55 dark:bg-indigo-950/25">
+              <div className="flex flex-wrap items-center justify-between gap-3">
+                <div className="flex flex-wrap items-center gap-2.5">
+                  <span className="inline-flex items-center gap-1.5 text-xs font-bold text-indigo-950 dark:text-indigo-100">
+                    <Gauge className="h-4 w-4 text-indigo-600 dark:text-indigo-400" />
+                    Управление нагрузкой (VU)
                   </span>
-                )}
-              </div>
+                  <Badge variant="info">externally-controlled</Badge>
+                  {generators.length > 1 && (
+                    <Badge variant="neutral">{generators.length} ген. (суммарно)</Badge>
+                  )}
+                  {clusterVus != null && (
+                    <span className="text-xs font-mono text-slate-700 dark:text-slate-300">
+                      сейчас: <b>{clusterVus}</b>
+                      {clusterVusMax != null ? ` / макс. ${clusterVusMax} VU` : ' VU'}
+                    </span>
+                  )}
+                </div>
 
-              <div className="flex flex-wrap items-center gap-2">
-                <Button
-                  variant="outline"
-                  size="xs"
-                  loading={controlMut.isPending}
-                  onClick={() => controlMut.mutate({ action: 'pause' })}
-                >
-                  <Pause className="h-3.5 w-3.5 text-amber-600" />
-                  Пауза
-                </Button>
-                <Button
-                  variant="outline"
-                  size="xs"
-                  loading={controlMut.isPending}
-                  onClick={() => controlMut.mutate({ action: 'resume' })}
-                >
-                  <Play className="h-3.5 w-3.5 text-emerald-600 fill-emerald-600" />
-                  Продолжить
-                </Button>
+                <div className="flex flex-wrap items-center gap-2">
+                  <Button
+                    variant="outline"
+                    size="xs"
+                    loading={controlMut.isPending}
+                    onClick={() => controlMut.mutate({ action: 'pause' })}
+                  >
+                    <Pause className="h-3.5 w-3.5 text-amber-600" />
+                    Пауза
+                  </Button>
+                  <Button
+                    variant="outline"
+                    size="xs"
+                    loading={controlMut.isPending}
+                    onClick={() => controlMut.mutate({ action: 'resume' })}
+                  >
+                    <Play className="h-3.5 w-3.5 text-emerald-600 fill-emerald-600" />
+                    Продолжить
+                  </Button>
 
-                <div className="h-4 w-px bg-indigo-200 dark:bg-indigo-500/30 mx-0.5 hidden sm:block" />
+                  <div className="h-4 w-px bg-indigo-200 dark:bg-indigo-500/30 mx-0.5 hidden sm:block" />
 
-                <div className="inline-flex items-center gap-1">
-                  {([-50, -10, 10, 50] as const).map((delta) => {
-                    const maxCap = lastM?.vusMax ?? generators[0]?.vusMax;
-                    return (
+                  <div className="inline-flex items-center gap-1">
+                    {([-50, -10, 10, 50] as const).map((delta) => (
                       <button
                         key={delta}
                         type="button"
@@ -3445,47 +3465,49 @@ export function RunDetailPage() {
                         onClick={() => {
                           setVuInput((prev) => {
                             const next = Math.max(0, (Number(prev) || 0) + delta);
-                            return maxCap != null && maxCap > 0 ? Math.min(Number(maxCap), next) : next;
+                            return clusterVusMax != null && clusterVusMax > 0
+                              ? Math.min(Number(clusterVusMax), next)
+                              : next;
                           });
                         }}
                         className="rounded-md border border-indigo-200 dark:border-indigo-500/40 bg-white dark:bg-[#192236] px-2 py-1 text-xs font-mono font-semibold text-indigo-800 dark:text-indigo-200 hover:bg-indigo-100 dark:hover:bg-indigo-500/25 cursor-pointer disabled:opacity-50"
                       >
                         {delta > 0 ? `+${delta}` : delta}
                       </button>
-                    );
-                  })}
-                </div>
+                    ))}
+                  </div>
 
-                <div className="flex items-center gap-1.5">
-                  <Input
-                    type="number"
-                    min={0}
-                    max={lastM?.vusMax ?? generators[0]?.vusMax ?? undefined}
-                    value={vuInput}
-                    onChange={(e) => setVuInput(Math.max(0, Math.round(Number(e.target.value) || 0)))}
-                    onKeyDown={(e) => {
-                      if (e.key === 'Enter') {
-                        e.preventDefault();
-                        controlMut.mutate({ action: 'scale', vus: Math.max(0, Math.round(Number(vuInput) || 0)) });
+                  <div className="flex items-center gap-1.5">
+                    <Input
+                      type="number"
+                      min={0}
+                      max={clusterVusMax ?? undefined}
+                      value={vuInput}
+                      onChange={(e) => setVuInput(Math.max(0, Math.round(Number(e.target.value) || 0)))}
+                      onKeyDown={(e) => {
+                        if (e.key === 'Enter') {
+                          e.preventDefault();
+                          controlMut.mutate({ action: 'scale', vus: Math.max(0, Math.round(Number(vuInput) || 0)) });
+                        }
+                      }}
+                      className="h-8 w-24 font-mono text-xs bg-white dark:bg-[#0f1523]"
+                    />
+                    <Button
+                      variant="primary"
+                      size="xs"
+                      loading={controlMut.isPending}
+                      onClick={() =>
+                        controlMut.mutate({ action: 'scale', vus: Math.max(0, Math.round(Number(vuInput) || 0)) })
                       }
-                    }}
-                    className="h-8 w-24 font-mono text-xs bg-white dark:bg-[#0f1523]"
-                  />
-                  <Button
-                    variant="primary"
-                    size="xs"
-                    loading={controlMut.isPending}
-                    onClick={() =>
-                      controlMut.mutate({ action: 'scale', vus: Math.max(0, Math.round(Number(vuInput) || 0)) })
-                    }
-                  >
-                    Применить VU
-                  </Button>
+                    >
+                      Применить VU
+                    </Button>
+                  </div>
                 </div>
               </div>
-            </div>
-          </Card>
-        )}
+            </Card>
+          );
+        })()}
 
         {(run.status === 'RUNNING' || run.status === 'STOPPING' || run.status === 'FINISHED') && (
           <div className="h-2 rounded-full bg-slate-200 overflow-hidden">

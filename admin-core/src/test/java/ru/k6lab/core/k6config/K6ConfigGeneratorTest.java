@@ -522,4 +522,25 @@ class K6ConfigGeneratorTest {
         assertThat(row.holdStartSec()).isEqualTo(180);
         assertThat(out.totalPeakRatePerSec()).isEqualTo(30.0);
     }
+
+    @Test
+    void externallyControlledMultiGeneratorScalesMaxVusAndClampsAboveVus() {
+        var ec = new OperationSpec("ec", "work", Mode.CLOSED, 0, 0.1, null, null, null, null, 95, 500, 1.0, FailureSource.HTTP,
+                Map.of(), Map.of(), true, null, "externally-controlled",
+                Map.of("vus", 120, "maxVUs", 50, "duration", "5m"));
+        var out = K6ConfigGenerator.generate(new ConfigInput(List.of(ec), steps(100), 30, 30, 2, 1.5, 3, false));
+        JsonNode sc = out.config().path("scenarios").path("ec");
+        assertThat(sc.path("executor").asText()).isEqualTo("externally-controlled");
+        assertThat(sc.path("vus").asLong()).isEqualTo(120L);
+        // 50 * 2 = 100 < 120 -> maxVUs автоматически поднимается до vus (120)
+        assertThat(sc.path("maxVUs").asLong()).isEqualTo(120L);
+
+        var ecHeadroom = new OperationSpec("ec2", "work", Mode.CLOSED, 0, 0.1, null, null, null, null, 95, 500, 1.0, FailureSource.HTTP,
+                Map.of(), Map.of(), true, null, "externally-controlled",
+                Map.of("vus", 1, "maxVUs", 25, "duration", "5m"));
+        var out2 = K6ConfigGenerator.generate(new ConfigInput(List.of(ecHeadroom), steps(100), 30, 30, 3, 1.5, 3, false));
+        JsonNode sc2 = out2.config().path("scenarios").path("ec2");
+        assertThat(sc2.path("vus").asLong()).isEqualTo(3L);
+        assertThat(sc2.path("maxVUs").asLong()).isEqualTo(75L);
+    }
 }

@@ -382,6 +382,58 @@ class RunE2EIT extends AbstractIT {
     }
 
     @Test
+    @Order(41)
+    void rawExternallyControlledRunsAndScalesAcrossTwoGenerators() throws Exception {
+        Agent a = startAgent("e2eec1", 1);
+        Agent b = startAgent("e2eec2", 1);
+        Script s = scriptWithLoad("raw-ec", 20, false, "work");
+        LoadForm f = load.toForm(s.getId());
+        LoadForm.OpForm ec = new LoadForm.OpForm();
+        ec.setName("manual");
+        ec.setExecFn("work");
+        ec.setExecutor("externally-controlled");
+        // vus = 6 (суммарно на кластер -> по 3 VU на ген.), maxVUs = 20 / ген. -> 40 суммарно на 2 генератора
+        ec.setScenarioJson("{\"vus\": 6, \"maxVUs\": 20, \"duration\": \"18s\"}");
+        ec.setSlaThresholdMs(500.0);
+        f.getOps().clear();
+        f.getOps().add(ec);
+        load.save(s.getId(), f);
+
+        Run run = startRun(s, Run.FailurePolicy.CONTINUE,
+                new RunService.GeneratorSel(a.id(), 1),
+                new RunService.GeneratorSel(b.id(), 1));
+        long id = run.getId();
+        var sc = run.getK6Config().path("scenarios").path("manual");
+        assertThat(sc.path("executor").asText()).isEqualTo("externally-controlled");
+        assertThat(sc.path("vus").asInt()).isEqualTo(6);
+        assertThat(sc.path("maxVUs").asInt()).isEqualTo(40);
+
+        awaitStatus(id, Duration.ofSeconds(60), RunStatus.RUNNING);
+        await().atMost(Duration.ofSeconds(40)).pollInterval(Duration.ofMillis(500)).until(() ->
+                orchestrator.liveGenerators(id).stream().mapToLong(RunOrchestrator.LiveGen::vus).sum() == 6
+                        && orchestrator.liveGenerators(id).stream().mapToLong(RunOrchestrator.LiveGen::vusMax).sum() == 40
+                        && runService.generatorsOf(id).stream().allMatch(g -> g.getStatus() == RunGenerator.Status.RUNNING));
+
+        // Масштабируем до 24 VU на кластер (k6 поделит по 12 VU на каждый из 2 генераторов)
+        orchestrator.control(id, "SCALE", 24);
+        await().atMost(Duration.ofSeconds(20)).pollInterval(Duration.ofMillis(500)).until(() ->
+                orchestrator.liveGenerators(id).stream().mapToLong(RunOrchestrator.LiveGen::vus).sum() == 24);
+
+        // Превышение потолка maxVUs отклоняется с понятным сообщением
+        org.assertj.core.api.Assertions.assertThatThrownBy(() -> orchestrator.control(id, "SCALE", 50))
+                .hasMessageContaining("потолок maxVUs");
+
+        // Пауза и возобновление на обоих генераторах
+        orchestrator.control(id, "PAUSE", null);
+        orchestrator.control(id, "RESUME", null);
+
+        Run finished = awaitStatus(id, Duration.ofSeconds(90), RunStatus.FINISHED, RunStatus.FAILED);
+        assertThat(finished.getStatus()).as(dump(id)).isEqualTo(RunStatus.FINISHED);
+        assertThat(runService.generatorsOf(id)).allMatch(g -> g.getExitCode() != null && g.getExitCode() == 0);
+        assertThat(logLines(id)).noneMatch(l -> l.contains("level=error"));
+    }
+
+    @Test
     @Order(9)
     void k6FlagsFromRunRequestReachK6OnTheAgent() throws Exception {
         Agent a = startAgent("e2eflags", 1);

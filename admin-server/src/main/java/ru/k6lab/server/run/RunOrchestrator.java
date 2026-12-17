@@ -1148,11 +1148,20 @@ public class RunOrchestrator implements AgentEventListener {
         dispatchAllQuietly(toSend);
     }
 
-    /** Pause/Resume/Scale: k6 поддерживает их только для externally-controlled (на одном генераторе). */
+    /** Pause/Resume/Scale: k6 поддерживает их для externally-controlled на любом числе генераторов (сам делит общее число VU по execution segments). */
     public void control(Long runId, String rawAction, Integer vus) {
         String action = rawAction == null ? "" : rawAction.trim().toUpperCase(java.util.Locale.ROOT);
         if (action.equals("SCALE") || action.equals("VUS")) {
             action = "SCALE_VUS";
+        }
+        if ("SCALE_VUS".equals(action)) {
+            if (vus == null || vus < 0) {
+                throw new IllegalArgumentException("Целевое число VU должно быть неотрицательным целым числом");
+            }
+            long maxCap = maxExternallyControlledVus(runService.get(runId).getK6Config());
+            if (maxCap > 0 && vus > maxCap) {
+                throw new IllegalArgumentException("Целевое число VU (" + vus + ") превышает потолок maxVUs (" + maxCap + ") сценария externally-controlled");
+            }
         }
         Ctx ctx = contexts.get(runId);
         if (ctx == null) {
@@ -1172,7 +1181,25 @@ public class RunOrchestrator implements AgentEventListener {
         for (OutboundCmd cmd : cmds) {
             dispatchOutbound(cmd);
         }
-        logs.addSystem(runId, "INFO", "Команда " + action + (vus != null ? " " + vus : "") + " отправлена");
+        logs.addSystem(runId, "INFO", "Команда " + action + (vus != null ? " " + vus : "") + " отправлена (" + cmds.size() + " ген.)");
+    }
+
+    private static long maxExternallyControlledVus(com.fasterxml.jackson.databind.JsonNode k6Config) {
+        if (k6Config == null || !k6Config.path("scenarios").isObject()) {
+            return 0L;
+        }
+        long maxCap = 0L;
+        var fields = k6Config.path("scenarios").fields();
+        while (fields.hasNext()) {
+            var sc = fields.next().getValue();
+            if ("externally-controlled".equals(sc.path("executor").asText(""))) {
+                long m = sc.path("maxVUs").asLong(sc.path("vus").asLong(0L));
+                if (m > maxCap) {
+                    maxCap = m;
+                }
+            }
+        }
+        return maxCap;
     }
 
     private List<OutboundCmd> buildRunningCmds(Ctx ctx, Long runId, String action, Integer vus) {

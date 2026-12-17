@@ -2230,7 +2230,7 @@ export function LoadStudioPage() {
                         ex === 'shared-iterations' ||
                         ex === 'externally-controlled') && (
                         <div>
-                          <label className="block text-slate-500 mb-1">VU (всего)</label>
+                          <label className="block text-slate-500 mb-1">VU (всего на кластер)</label>
                           <FormulaInput
                             value={sc.vus ?? 10}
                             integer
@@ -2251,6 +2251,12 @@ export function LoadStudioPage() {
                             onChange={(v) => updateScenario(idx, { maxVUs: v })}
                             className="w-full"
                           />
+                          {generatorCount > 1 && (
+                            <p className="mt-1 text-[11px] text-slate-400">
+                              Суммарный потолок на {generatorCount} ген.:{' '}
+                              <b>{Math.max(Number(sc.vus ?? 10) || 0, (Number(sc.maxVUs ?? 50) || 0) * generatorCount)}</b> VU
+                            </p>
+                          )}
                         </div>
                       )}
 

@@ -416,6 +416,10 @@ public final class K6ConfigGenerator {
             params.put("maxVUs", pr.longValue());
             sc.put("maxVUs", pr.longValue());
         }
+        if (params.get("maxVUs") instanceof Number mx && params.get("vus") instanceof Number vu && mx.longValue() < vu.longValue()) {
+            params.put("maxVUs", vu.longValue());
+            sc.put("maxVUs", vu.longValue());
+        }
         putExec(sc, op);
         Map<String, String> envMap = new java.util.TreeMap<>(op.env());
         envMap.putAll(stringMap(env));

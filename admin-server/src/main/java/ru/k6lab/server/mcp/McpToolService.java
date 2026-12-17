@@ -963,12 +963,12 @@ public class McpToolService {
                 "k6lab_control_run_vus",
                 CAT_RUNS,
                 "Управление VU на лету (externally-controlled)",
-                "Позволяет ставить нагрузку на паузу (pause), возобновлять (resume) или менять целевое число виртуальных пользователей (scale) на лету для запусков с исполнителем externally-controlled.",
+                "Позволяет ставить нагрузку на паузу (pause), возобновлять (resume) или менять целевое суммарное число виртуальных пользователей (scale) на лету для запусков с исполнителем externally-controlled (на одном или нескольких генераторах).",
                 Role.USER, false, false, true,
                 schema()
                         .integer("runId", "ID активного запуска", true)
                         .strEnum("action", "Действие: pause, resume или scale", List.of("pause", "resume", "scale"), true)
-                        .integer("vus", "Целевое число VU (обязательно для action='scale')", false)
+                        .integer("vus", "Целевое суммарное число VU на кластер (обязательно для action='scale'; k6 сам делит VU между генераторами)", false)
                         .build(),
                 Map.of("runId", 1, "action", "scale", "vus", 50),
                 (args, ctx) -> {
