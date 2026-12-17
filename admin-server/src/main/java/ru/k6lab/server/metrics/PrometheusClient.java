@@ -363,7 +363,12 @@ public class PrometheusClient {
         }
     }
 
+    static String probeLookback(long rangeSec) {
+        return Math.max(3600L, Math.min(Math.max(0L, rangeSec) + 300L, 7L * 86_400L)) + "s";
+    }
+
     private Set<String> resolveKnownHttpScenarios(SettingsService.Prometheus p, PromQueries.Names n, long runId,
+                                                  long rangeSec,
                                                   Collection<String> observedHttpScenarios,
                                                   Collection<String> fallbackCandidates, Instant probeAt) {
         Set<String> known = getOrCreateKnownHttpSet(runId);
@@ -386,7 +391,8 @@ public class PrometheusClient {
             }
             if (needProbe && !highCardHttpHistRuns.contains(runId) && !highCardHttpCountRuns.contains(runId)) {
                 String metric = n.classic() ? (n.httpReqDuration() + "_count") : n.httpReqDuration();
-                String probeQl = "count by (scenario) (last_over_time(" + metric + "{test_run_id=\"" + runId + "\"}[1h]))";
+                String lookback = probeLookback(rangeSec);
+                String probeQl = "count by (scenario) (last_over_time(" + metric + "{test_run_id=\"" + runId + "\"}[" + lookback + "]))";
                 try {
                     Map<String, Double> present = queryByScenario(p, probeQl, probeAt);
                     present.forEach((sc, cnt) -> {
@@ -429,7 +435,7 @@ public class PrometheusClient {
             try {
                 Map<String, Double> httpOnly = queryByScenario(p, PromQueries.httpPercentileMs(n, percentile, runId, null, rangeSec), at);
                 if (iterFallback != null) {
-                    Set<String> knownHttp = resolveKnownHttpScenarios(p, n, runId, httpOnly.keySet(), iterFallback.keySet(), at);
+                    Set<String> knownHttp = resolveKnownHttpScenarios(p, n, runId, rangeSec, httpOnly.keySet(), iterFallback.keySet(), at);
                     Map<String, Double> merged = new LinkedHashMap<>(httpOnly);
                     for (Map.Entry<String, Double> fb : iterFallback.entrySet()) {
                         String sc = fb.getKey();
@@ -455,7 +461,7 @@ public class PrometheusClient {
                 if (iterOnly.isEmpty()) {
                     return httpOnly;
                 }
-                Set<String> knownHttp = resolveKnownHttpScenarios(p, n, runId, httpOnly.keySet(), iterOnly.keySet(), at);
+                Set<String> knownHttp = resolveKnownHttpScenarios(p, n, runId, rangeSec, httpOnly.keySet(), iterOnly.keySet(), at);
                 Map<String, Double> merged = new LinkedHashMap<>(httpOnly);
                 for (Map.Entry<String, Double> fb : iterOnly.entrySet()) {
                     String sc = fb.getKey();
@@ -510,7 +516,7 @@ public class PrometheusClient {
                 }
             }
         }
-        Set<String> knownHttp = resolveKnownHttpScenarios(p, n, runId, httpChunks.keySet(), baseIter.keySet(), at);
+        Set<String> knownHttp = resolveKnownHttpScenarios(p, n, runId, rangeSec, httpChunks.keySet(), baseIter.keySet(), at);
         Map<String, Double> out = new LinkedHashMap<>(httpChunks);
         for (Map.Entry<String, Double> fb : baseIter.entrySet()) {
             String sc = fb.getKey();
@@ -539,6 +545,7 @@ public class PrometheusClient {
         if (helper) {
             return rangeByScenario(p, PromQueries.percentileMs(n, true, percentile, runId, windowSec), start, end, stepSec);
         }
+        long rangeSec = (start != null && end != null) ? Duration.between(start, end).getSeconds() : windowSec;
         List<String> allOps = cleanScenarios(scenarios);
         if (!highCardHttpHistRuns.contains(runId)) {
             try {
@@ -549,7 +556,7 @@ public class PrometheusClient {
                         .map(Map.Entry::getKey)
                         .toList();
                 if (iterFallback != null) {
-                    Set<String> knownHttp = resolveKnownHttpScenarios(p, n, runId, nonEmptyHttp, iterFallback.keySet(), end);
+                    Set<String> knownHttp = resolveKnownHttpScenarios(p, n, runId, rangeSec, nonEmptyHttp, iterFallback.keySet(), end);
                     return mergeRangeSeriesWithFallback(iterFallback, httpOnly, knownHttp, runId);
                 }
                 Set<String> nonEmptyHttpSet = new LinkedHashSet<>(nonEmptyHttp);
@@ -570,7 +577,7 @@ public class PrometheusClient {
                 if (iterOnly.isEmpty()) {
                     return httpOnly;
                 }
-                Set<String> knownHttp = resolveKnownHttpScenarios(p, n, runId, nonEmptyHttp, iterOnly.keySet(), end);
+                Set<String> knownHttp = resolveKnownHttpScenarios(p, n, runId, rangeSec, nonEmptyHttp, iterOnly.keySet(), end);
                 return mergeRangeSeriesWithFallback(iterOnly, httpOnly, knownHttp, runId);
             } catch (IOException e) {
                 if (!isSeriesLimitError(e)) {
@@ -622,7 +629,7 @@ public class PrometheusClient {
                 .filter(e -> e.getValue() != null && !e.getValue().isEmpty())
                 .map(Map.Entry::getKey)
                 .toList();
-        Set<String> knownHttp = resolveKnownHttpScenarios(p, n, runId, nonEmptyHttp, baseIter.keySet(), end);
+        Set<String> knownHttp = resolveKnownHttpScenarios(p, n, runId, rangeSec, nonEmptyHttp, baseIter.keySet(), end);
         return mergeRangeSeriesWithFallback(baseIter, httpChunks, knownHttp, runId);
     }
 

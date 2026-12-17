@@ -1327,6 +1327,7 @@ export function SandboxPage() {
   // Глобальные горячие клавиши Ctrl+Enter (прогнать) и Ctrl+S (сохранить)
   useEffect(() => {
     const onKeyDown = (e: KeyboardEvent) => {
+      if (e.defaultPrevented || openModalStack.length > 0) return;
       if ((e.ctrlKey || e.metaKey) && e.key === 'Enter') {
         e.preventDefault();
         handleRun();

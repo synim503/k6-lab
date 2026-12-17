@@ -320,3 +320,15 @@ func TestBuildLinuxTarRejectsJrePathTraversal(t *testing.T) {
 		}
 	}
 }
+
+func TestBuildPortableZipCleansUpOnError(t *testing.T) {
+	// Каталог root/k6-lab отсутствует -> filepath.Walk вернёт ошибку; созданный zip-файл обязан закрыться и удалиться.
+	root := t.TempDir()
+	out := filepath.Join(root, "k6-lab-portable.zip")
+	if err := buildPortableZip(root, out, nil); err == nil {
+		t.Fatal("ожидалась ошибка при отсутствии каталога k6-lab")
+	}
+	if _, err := os.Stat(out); !os.IsNotExist(err) {
+		t.Fatalf("частичный zip-файл должен быть закрыт и удалён при ошибке: err=%v", err)
+	}
+}

@@ -1,4 +1,4 @@
-import React, { useCallback, useMemo, useRef, useState } from 'react';
+import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { Link, useNavigate } from 'react-router-dom';
 import { keepPreviousData, useMutation, useQuery, useQueryClient } from '@tanstack/react-query';
 import { apiFetch, apiUpload } from '@/lib/api';
@@ -147,7 +147,6 @@ export function SchedulePage() {
   const actionMut = useMutation({
     mutationFn: ({ url, body }: { url: string; body?: any }) => apiFetch(url, { method: 'POST', body }),
     onSuccess: (res: any) => {
-      refresh();
       if (res?.message) toast.success(res.message);
       if (res?.startedRunId) {
         qc.invalidateQueries({ queryKey: ['runs'] });
@@ -159,8 +158,28 @@ export function SchedulePage() {
         });
       }
     },
-    onError: (err: any) => toast.error(err.message),
+    onError: (err: any) => {
+      toast.error(err.message);
+    },
+    onSettled: () => {
+      refresh();
+    },
   });
+
+  useEffect(() => {
+    if (!Array.isArray(data?.items)) return;
+    const validIds = new Set<number>(data.items.map((it: any) => it.id));
+    setSelectedIds((prev) => {
+      if (prev.size === 0) return prev;
+      let changed = false;
+      const next = new Set<number>();
+      for (const sid of prev) {
+        if (validIds.has(sid)) next.add(sid);
+        else changed = true;
+      }
+      return changed ? next : prev;
+    });
+  }, [data?.items]);
 
   const items: any[] = data?.items || [];
   const activeRuns: any[] = data?.activeRuns || [];
@@ -279,6 +298,7 @@ export function SchedulePage() {
       const thrVal = Number.isFinite(Number(gm.threshold)) ? Number(gm.threshold) : 0;
       const r = await apiFetch('/api/v1/schedule/guards/test-promql', {
         method: 'POST',
+        allowOkFalse: true,
         body: {
           promql: gm.promql,
           cmp: gm.cmp,
@@ -303,9 +323,26 @@ export function SchedulePage() {
     if (!gm) return;
     setSshTestRes(null);
     setTestingGuard(true);
+    const tryOpenHostKeyPrompt = (payload: any): boolean => {
+      const hk = payload?.hostKey || payload?.hostKeys?.[0];
+      if (hk && hk.host && hk.fingerprint) {
+        setHostKeyPrompt({
+          ...hk,
+          host: String(hk.host),
+          port: Number(hk.port || gm.sshPort || 22),
+          keyType: hk.keyType ?? null,
+          fingerprint: String(hk.fingerprint),
+          mismatch: Boolean(hk.mismatch),
+          expectedFingerprint: hk.expectedFingerprint ?? null,
+        });
+        return true;
+      }
+      return false;
+    };
     try {
       const r = await apiFetch('/api/v1/schedule/guards/test-ssh', {
         method: 'POST',
+        allowOkFalse: true,
         body: {
           sshHost: gm.sshHost,
           sshPort: Number(gm.sshPort || 22),
@@ -316,21 +353,14 @@ export function SchedulePage() {
         },
       });
       setSshTestRes(r);
+      if (r && r.ok === false) {
+        tryOpenHostKeyPrompt(r);
+      }
     } catch (err: any) {
       const errData = err?.data && typeof err.data === 'object' ? err.data : null;
       if (errData) {
         setSshTestRes(errData);
-        const hk = errData.hostKey || errData.hostKeys?.[0];
-        if (hk && hk.host && hk.fingerprint) {
-          setHostKeyPrompt({
-            ...hk,
-            host: String(hk.host),
-            port: Number(hk.port || gm.sshPort || 22),
-            keyType: hk.keyType ?? null,
-            fingerprint: String(hk.fingerprint),
-            mismatch: Boolean(hk.mismatch),
-            expectedFingerprint: hk.expectedFingerprint ?? null,
-          });
+        if (tryOpenHostKeyPrompt(errData)) {
           return;
         }
       }

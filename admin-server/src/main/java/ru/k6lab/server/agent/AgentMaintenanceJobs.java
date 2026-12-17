@@ -38,9 +38,10 @@ public class AgentMaintenanceJobs {
             long seq = s.lastSeq();
             if (seq > s.lastAckedToAgent()) {
                 try {
-                    state.saveLastSeq(s.generatorId(), seq);
-                    s.send(new Messages.Ack(seq, System.currentTimeMillis()));
-                    s.lastAckedToAgent(seq);
+                    if (state.saveLastSeq(s, seq)) {
+                        s.send(new Messages.Ack(seq, System.currentTimeMillis()));
+                        s.lastAckedToAgent(seq);
+                    }
                 } catch (RuntimeException e) {
                     log.debug("ACK не отправлен: {}", e.getMessage());
                 }

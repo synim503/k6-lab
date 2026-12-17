@@ -88,10 +88,14 @@ function ScriptRunPageInner() {
     setPctAllChip(100);
   }, [data, id, initialProf]);
 
+  useEffect(() => {
+    setMode(location.hash === '#schedule' ? 'schedule' : 'now');
+  }, [location.hash]);
+
   const switchMode = (nextMode: 'now' | 'schedule') => {
     setMode(nextMode);
-    const nextUrl = `${location.pathname}${location.search}${nextMode === 'schedule' ? '#schedule' : ''}`;
-    window.history.replaceState(null, '', nextUrl);
+    const hash = nextMode === 'schedule' ? '#schedule' : '';
+    navigate({ pathname: location.pathname, search: location.search, hash }, { replace: true });
   };
 
   const handleProfileChange = (nextPid: string) => {

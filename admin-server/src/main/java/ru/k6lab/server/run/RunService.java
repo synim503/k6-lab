@@ -143,6 +143,62 @@ public class RunService {
         return false;
     }
 
+    /**
+     * Единое построение и валидация {@link ru.k6lab.core.k6config.LiveControlPlan} для планирования и фактического создания запуска:
+     * учитывает масштабирование {@code intensityPct}, ручные правки сценариев ({@code K6ConfigOverrides}) и {@code expectedDurationSec} операций.
+     */
+    public static ru.k6lab.core.k6config.LiveControlPlan buildLiveControlPlan(RunPlan plan, Map<String, Double> intensityPct,
+                                                                              int genCount, double startPct, double maxPct) {
+        ru.k6lab.core.k6config.LiveControlPlan.validateBounds(startPct, maxPct);
+        if (plan == null || plan.config() == null) {
+            throw new IllegalArgumentException("План запуска не сформирован");
+        }
+        int gens = Math.max(1, genCount);
+        boolean scales = intensityPct != null && intensityPct.values().stream()
+                .anyMatch(v -> v != null && Math.abs(v - 100.0) > 1e-9);
+        JsonNode effectiveConfig = scales ? scaledConfig(plan.config(), intensityPct, gens) : plan.config();
+        if (effectiveConfig != null && effectiveConfig.path("scenarios").isEmpty()) {
+            throw new IllegalArgumentException("Все операции имеют нулевую интенсивность — нагрузки не будет");
+        }
+        if (plan.operations() == null || plan.operations().isEmpty()) {
+            return ru.k6lab.core.k6config.LiveControlPlan.of(effectiveConfig, Map.of(), gens, startPct, maxPct);
+        }
+        List<ru.k6lab.core.k6config.LiveControlPlan.Op> liveOps = new ArrayList<>();
+        for (LoadOperation o : plan.operations()) {
+            if (o == null || !o.isEnabled()) {
+                continue;
+            }
+            Double pctVal = intensityPct != null ? intensityPct.get(o.getName()) : null;
+            double pf = pctVal == null ? 1.0 : pctVal / 100.0;
+            if (pf <= 0) {
+                continue;
+            }
+            JsonNode sc = effectiveConfig == null ? null : effectiveConfig.path("scenarios").path(o.getName());
+            if (sc == null || !sc.isObject()) {
+                continue;
+            }
+            String execFn = sc.hasNonNull("exec") ? sc.get("exec").asText()
+                    : (o.getExecFn() == null || o.getExecFn().isBlank() ? "default" : o.getExecFn());
+            boolean scenarioOverridden = plan.baseConfig() == null
+                    || !plan.baseConfig().path("scenarios").path(o.getName())
+                    .equals(plan.config().path("scenarios").path(o.getName()));
+            double rate;
+            if (o.profileDriven() && !scenarioOverridden && o.getRatePerSec() > 0) {
+                double levelFactor = (plan.script() != null && !plan.fromProfile() && plan.script().getLevelPct() > 0)
+                        ? plan.script().getLevelPct() / 100.0 : 1.0;
+                rate = o.getRatePerSec() * levelFactor * pf;
+            } else {
+                rate = ru.k6lab.core.k6config.LiveControlPlan.scenarioArrivalRatePerSec(sc);
+            }
+            if (Double.isFinite(rate) && rate > 0) {
+                liveOps.add(new ru.k6lab.core.k6config.LiveControlPlan.Op(
+                        o.getName(), execFn, rate, o.getExpectedDurationSec()));
+            }
+        }
+        int durationSec = (int) Math.max(60, ru.k6lab.core.k6config.ConfigDuration.of(effectiveConfig).totalSec());
+        return ru.k6lab.core.k6config.LiveControlPlan.of(liveOps, maxPct, durationSec, gens);
+    }
+
     /** Конфиг k6 с интенсивностью, умноженной по операциям на заданные проценты (исходный конфиг плана не меняется). */
     static com.fasterxml.jackson.databind.JsonNode scaledConfig(com.fasterxml.jackson.databind.JsonNode config, Map<String, Double> pct) {
         return scaledConfig(config, pct, 1);
@@ -308,32 +364,17 @@ public class RunService {
                 }
             }
         }
-        JsonNode effectiveConfig = ov != null && ov.scalesLoad() ? scaledConfig(plan.config(), ov.intensityPct(), count) : plan.config();
+        JsonNode scaledEffectiveConfig = ov != null && ov.scalesLoad() ? scaledConfig(plan.config(), ov.intensityPct(), count) : plan.config();
+        JsonNode effectiveConfig = scaledEffectiveConfig;
         if (effectiveConfig != null && effectiveConfig.path("scenarios").isEmpty()) {
             throw new IllegalArgumentException("Все операции имеют нулевую интенсивность — нагрузки не будет");
         }
         ru.k6lab.core.k6config.LiveControlPlan live = null;
         if (req.live() != null) {
             // живой режим: интенсивность меняется числом VU одного управляемого сценария (k6 не меняет rate сценариев на лету)
-            double f = 1.0;
-            List<ru.k6lab.core.k6config.LiveControlPlan.Op> liveOps = new ArrayList<>();
-            for (LoadOperation o : plan.operations()) {
-                if (!o.isEnabled()) {
-                    continue;
-                }
-                double pf = ov == null || ov.intensityPct() == null || ov.intensityPct().get(o.getName()) == null
-                        ? f : ov.intensityPct().get(o.getName()) / 100.0;
-                double rate = o.getRatePerSec() * pf;
-                if (rate > 0) {
-                    liveOps.add(new ru.k6lab.core.k6config.LiveControlPlan.Op(o.getName(), o.getExecFn(), rate, o.getExpectedDurationSec()));
-                }
-            }
-            int durationSec = (int) Math.max(60, ru.k6lab.core.k6config.ConfigDuration.of(effectiveConfig).totalSec());
-            live = ru.k6lab.core.k6config.LiveControlPlan.of(liveOps, req.live().maxPct(), durationSec, count);
             double startPct = req.live().startPct();
-            if (!Double.isFinite(startPct) || startPct < 1 || startPct > live.maxPct()) {
-                throw new IllegalArgumentException("Стартовый уровень живого прогона: от 1 до " + (int) live.maxPct() + " %");
-            }
+            live = buildLiveControlPlan(plan, ov == null ? null : ov.intensityPct(), count, startPct, req.live().maxPct());
+            int durationSec = live.durationSec();
             JsonNode prevConfig = effectiveConfig;
             com.fasterxml.jackson.databind.node.ObjectNode liveCfg = live.config(startPct);
             if (settings != null && !settings.urlNameTag()) {
@@ -418,7 +459,7 @@ public class RunService {
         }
         run.setK6Config(effectiveConfig);
         run.setScriptVersionId(plan.version().getId());
-        RunSnapshot snapshot = buildSnapshot(plan, ov, built);
+        RunSnapshot snapshot = buildSnapshot(plan, scaledEffectiveConfig, ov, built);
         if (live != null) {
             double startLevel = live.levelFor(live.vusFor(req.live().startPct()));
             List<String> warn = new ArrayList<>(snapshot.warnings() == null ? List.of() : snapshot.warnings());
@@ -436,7 +477,7 @@ public class RunService {
         return saved;
     }
 
-    private RunSnapshot buildSnapshot(RunPlan plan, RunService.Overrides ov, LoadService.BuiltLoad built) {
+    private RunSnapshot buildSnapshot(RunPlan plan, JsonNode effectiveConfig, RunService.Overrides ov, LoadService.BuiltLoad built) {
         ScriptVersion v = plan.version();
         Script script = plan.script();
         List<RunSnapshot.OpInfo> ops = new ArrayList<>();
@@ -447,7 +488,10 @@ public class RunService {
                     o.getSlaPercentile(), o.getSlaThresholdMs(), o.getMaxErrorPct(), o.getFailureSource().name(), o.isEnabled() && f > 0,
                     ru.k6lab.core.k6config.K6ConfigGenerator.warmupRatePerSec(o.toSpec()) * f));
         }
-        List<RunSnapshot.StepInfo> steps = plan.steps().stream()
+        List<ru.k6lab.core.profile.StepPlan> effectiveSteps = (ov != null && ov.scalesLoad() && effectiveConfig != null)
+                ? planner.extractSteps(script, v, plan.operations(), effectiveConfig, true)
+                : plan.steps();
+        List<RunSnapshot.StepInfo> steps = effectiveSteps.stream()
                 .map(st -> new RunSnapshot.StepInfo(st.no(), st.label(), st.levelPct(), st.rampSec(), st.holdSec())).toList();
         List<RunSnapshot.DataFileInfo> data = (built != null ? built.dataFiles() : load.dataFiles(script.getId())).stream()
                 .map(d -> new RunSnapshot.DataFileInfo(d.getPath(), d.getMode().name(), d.isHasHeader(), d.isConsumed())).toList();
@@ -511,18 +555,39 @@ public class RunService {
     }
 
     public List<Run> search(Long scriptId, RunStatus status, int limit) {
-        return runs.search(scriptId, status, PageRequest.of(0, Math.max(1, Math.min(limit, 500))));
+        var pr = PageRequest.of(0, Math.max(1, Math.min(limit, 500)));
+        if (scriptId == null) {
+            return status == null ? runs.searchAll(pr) : runs.searchAllByStatus(status, pr);
+        }
+        return status == null ? runs.searchByScriptId(scriptId, pr) : runs.searchByScriptIdAndStatus(scriptId, status, pr);
     }
 
     /** Постраничный список запусков (для пагинации запусков на странице скрипта). */
     public org.springframework.data.domain.Page<Run> searchPage(Long scriptId, RunStatus status, int page, int size) {
-        return searchFiltered(scriptId, status, null, null, page, size);
+        int safeSize = Math.max(5, Math.min(size, 100));
+        int safePage = Math.max(0, page);
+        var res = querySearchPage(scriptId, status, PageRequest.of(safePage, safeSize));
+        if (res.getTotalPages() > 0 && safePage >= res.getTotalPages()) {
+            res = querySearchPage(scriptId, status, PageRequest.of(res.getTotalPages() - 1, safeSize));
+        }
+        return res;
+    }
+
+    private org.springframework.data.domain.Page<Run> querySearchPage(Long scriptId, RunStatus status,
+                                                                      org.springframework.data.domain.Pageable pr) {
+        if (scriptId == null) {
+            return status == null ? runs.searchPageAll(pr) : runs.searchPageAllByStatus(status, pr);
+        }
+        return status == null ? runs.searchPageByScriptId(scriptId, pr) : runs.searchPageByScriptIdAndStatus(scriptId, status, pr);
     }
 
     /** Расширенный поиск запусков с группировкой по итогам (ACTIVE / OK / ISSUES / STOPPED) и текстовым поиском. */
     public org.springframework.data.domain.Page<Run> searchFiltered(Long scriptId, RunStatus status,
                                                                      String group, String query,
                                                                      int page, int size) {
+        if ((group == null || group.isBlank()) && (query == null || query.isBlank())) {
+            return searchPage(scriptId, status, page, size);
+        }
         int safeSize = Math.max(5, Math.min(size, 100));
         int safePage = Math.max(0, page);
         org.springframework.data.jpa.domain.Specification<Run> spec = (root, cq, cb) -> {
@@ -593,7 +658,9 @@ public class RunService {
 
     /** Быстрая агрегация счётчиков статусов одним SQL-запросом без чтения тяжёлых JSON-колонок. */
     public Map<String, Long> groupCounts(Long scriptId) {
-        RunRepository.GroupCountsProjection p = runs.aggregateGroupCounts(scriptId);
+        RunRepository.GroupCountsProjection p = scriptId == null
+                ? runs.aggregateGroupCountsAll()
+                : runs.aggregateGroupCountsByScriptId(scriptId);
         Map<String, Long> m = new LinkedHashMap<>();
         m.put("all", p == null ? 0L : p.getAllCount());
         m.put("active", p == null ? 0L : p.getActiveCount());

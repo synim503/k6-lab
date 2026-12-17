@@ -11,6 +11,7 @@ import {
   CardHeader,
   Input,
   Modal,
+  openModalStack,
   Select,
   Spinner,
   Switch,
@@ -297,6 +298,7 @@ function ChartsStudioPageInner() {
         const res = await apiFetch(`/api/v1/scripts/${id}/charts/preview`, {
           method: 'POST',
           signal: ac.signal,
+          allowOkFalse: true,
           body: {
             name: targetName || 'Предпросмотр',
             unit: targetUnit,
@@ -412,10 +414,36 @@ function ChartsStudioPageInner() {
   const hydratedScriptIdRef = useRef<string | null>(null);
 
   useEffect(() => {
+    const validIds = new Set<number>(templates.map((t: any) => t.id));
+    setCheckedIds((prev) => {
+      if (prev.size === 0) return prev;
+      let changed = false;
+      const next = new Set<number>();
+      for (const cid of prev) {
+        if (validIds.has(cid)) next.add(cid);
+        else changed = true;
+      }
+      return changed ? next : prev;
+    });
+  }, [templates]);
+
+  useEffect(() => {
     if (!data) return;
     const scriptKey = String(id ?? '');
     if (data.script?.id != null && String(data.script.id) !== scriptKey) return;
-    setTemplates(data.templates || []);
+    const nextTemplates = data.templates || [];
+    setTemplates(nextTemplates);
+    const validIds = new Set<number>(nextTemplates.map((t: any) => t.id));
+    setCheckedIds((prev) => {
+      if (prev.size === 0) return prev;
+      let changed = false;
+      const next = new Set<number>();
+      for (const cid of prev) {
+        if (validIds.has(cid)) next.add(cid);
+        else changed = true;
+      }
+      return changed ? next : prev;
+    });
     setVariables(data.variables || []);
     if (hydratedScriptIdRef.current !== scriptKey) {
       hydratedScriptIdRef.current = scriptKey;
@@ -475,10 +503,11 @@ function ChartsStudioPageInner() {
 
   useEffect(() => {
     const onKeyDown = (e: KeyboardEvent) => {
+      if (e.defaultPrevented || openModalStack.length > 0) return;
       if ((e.ctrlKey || e.metaKey) && e.key === 'Enter') {
         e.preventDefault();
         shortcutRef.current.preview();
-      } else if ((e.ctrlKey || e.metaKey) && e.key.toLowerCase() === 's') {
+      } else if ((e.ctrlKey || e.metaKey) && (e.key.toLowerCase() === 's' || e.key === 'ы' || e.key === 'Ы')) {
         e.preventDefault();
         shortcutRef.current.save();
       }
@@ -1128,6 +1157,7 @@ function ChartsStudioPageInner() {
                     variant="outline"
                     size="xs"
                     onClick={async () => {
+                      if (!(await confirmDiscardIfDirty(isDirty, confirm))) return;
                       const res = await apiFetch(`/api/v1/scripts/${id}/charts/${selectedId}/duplicate`, {
                         method: 'POST',
                       });
@@ -1149,11 +1179,21 @@ function ChartsStudioPageInner() {
                         message: `График «${name}» будет удалён безвозвратно.`,
                       });
                       if (!ok) return;
+                      const deletedId = selectedId;
                       const res = await apiFetch(`/api/v1/scripts/${id}/charts/${selectedId}/delete`, {
                         method: 'POST',
                       });
-                      setTemplates(res.templates || []);
-                      loadIntoEditor(res.templates?.[0] || null, false);
+                      const nextTemplates = res.templates || [];
+                      setTemplates(nextTemplates);
+                      if (deletedId != null) {
+                        setCheckedIds((prev) => {
+                          if (!prev.has(deletedId)) return prev;
+                          const next = new Set(prev);
+                          next.delete(deletedId);
+                          return next;
+                        });
+                      }
+                      loadIntoEditor(nextTemplates[0] || null, false);
                       invalidateScriptChartCaches();
                     }}
                   >

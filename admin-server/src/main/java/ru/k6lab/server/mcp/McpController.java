@@ -14,6 +14,8 @@ import org.springframework.http.MediaType;
 import org.springframework.http.ResponseEntity;
 import org.springframework.security.access.AccessDeniedException;
 import org.springframework.security.core.Authentication;
+import org.springframework.security.core.context.SecurityContext;
+import org.springframework.security.core.context.SecurityContextHolder;
 import org.springframework.web.bind.annotation.DeleteMapping;
 import org.springframework.web.bind.annotation.GetMapping;
 import org.springframework.web.bind.annotation.PostMapping;
@@ -285,8 +287,13 @@ public class McpController {
         session.touch();
         Object rpcId = McpProtocolService.extractRpcId(parsed);
         boolean expectsReply = McpProtocolService.hasRpcReplyTarget(parsed);
+        Authentication reqAuth = SecurityContextHolder.getContext().getAuthentication();
+        final Authentication workerAuth = reqAuth != null ? reqAuth : auth;
         try {
             sseDispatchPool.execute(() -> {
+                SecurityContext secCtx = SecurityContextHolder.createEmptyContext();
+                secCtx.setAuthentication(workerAuth);
+                SecurityContextHolder.setContext(secCtx);
                 SseEmitter emitter = session.emitter();
                 try {
                     McpProtocolService.DispatchResult result = protocol.dispatch(parsed, session.id(), ctx);
@@ -305,6 +312,8 @@ public class McpController {
                 } catch (Throwable ex) {
                     log.error("Ошибка асинхронной обработки MCP SSE-сообщения (sessionId={})", session.id(), ex);
                     sendSseErrorSafely(session, emitter, expectsReply, rpcId, -32603, "Внутренняя ошибка MCP-сервера");
+                } finally {
+                    SecurityContextHolder.clearContext();
                 }
             });
         } catch (RejectedExecutionException rex) {

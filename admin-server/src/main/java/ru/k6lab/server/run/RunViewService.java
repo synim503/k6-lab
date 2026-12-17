@@ -79,12 +79,22 @@ public class RunViewService {
         Long runId = run.getId();
         RunSnapshot snap = runService.snapshot(run);
         var live = orchestrator.liveGenerators(runId);
+        Instant viewNow = Instant.now();
+        boolean showLiveTelemetry = !run.getStatus().isTerminal() && run.getStatus() != RunStatus.QUEUED;
+        double cpuHotThreshold = 80.0;
+        Object rawMaxCpu = snap.stopCriteria() == null ? null : snap.stopCriteria().get("maxCpuPct");
+        if (rawMaxCpu instanceof Number n && n.doubleValue() > 0) {
+            cpuHotThreshold = n.doubleValue();
+        }
+        final double hotThreshold = cpuHotThreshold;
         List<GenView> gens = assignedGens.stream().map(rg -> {
             var lg = live.stream().filter(l -> l.generatorId() == (rg.getGeneratorId() == null ? -1 : rg.getGeneratorId())).findFirst().orElse(null);
-            var m = rg.getGeneratorId() == null ? null : metrics.latest(rg.getGeneratorId());
-            Double cpu = m == null ? null : m.hb().cpuPct();
-            Double mem = m == null || m.hb().ramTotalBytes() == 0 ? null : 100.0 * m.hb().ramUsedBytes() / m.hb().ramTotalBytes();
-            return new GenView(rg, lg, cpu, mem, cpu != null && cpu > 80.0, lg != null && lg.offline());
+            boolean genOffline = lg != null && lg.offline();
+            var m = (showLiveTelemetry && !genOffline && rg.getGeneratorId() != null) ? metrics.latest(rg.getGeneratorId()) : null;
+            boolean fresh = m != null && m.ts() != null && Math.abs(Duration.between(m.ts(), viewNow).getSeconds()) <= 45;
+            Double cpu = fresh ? m.hb().cpuPct() : null;
+            Double mem = (!fresh || m.hb().ramTotalBytes() == 0) ? null : 100.0 * m.hb().ramUsedBytes() / m.hb().ramTotalBytes();
+            return new GenView(rg, lg, cpu, mem, cpu != null && cpu > hotThreshold, genOffline);
         }).toList();
 
         // длительность - по самому долгому сценарию конфига: у сценариев не по профилю она своя

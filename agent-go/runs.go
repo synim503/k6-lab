@@ -27,7 +27,7 @@ import (
 	"unicode/utf8"
 )
 
-const maxSummaryBytes = 16 << 20
+const maxSummaryBytes = 3 << 20
 
 // RunManager - жизненный цикл run на агенте: PREPARE (скачать и проверить архив, нарезать данные, собрать окружение),
 // START в заданное время, логи, статус k6, STOP (SIGINT с эскалацией в SIGKILL через 60 с), ABORT (SIGKILL),
@@ -70,6 +70,7 @@ type Run struct {
 	stopTimer     *time.Timer
 	pollStop      chan struct{}
 	pollDone      chan struct{}
+	prepActive    bool
 	cancelled     bool
 	stopRequested bool
 	aborted       bool
@@ -211,6 +212,12 @@ func (r *Run) getState() string {
 	r.mu.Lock()
 	defer r.mu.Unlock()
 	return r.state
+}
+
+func (r *Run) isPrepActive() bool {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	return r.prepActive
 }
 
 func (r *Run) setState(s string) {
@@ -391,17 +398,21 @@ func (m *RunManager) HandleCommand(typ string, raw []byte) CmdAck {
 			return ackErr(base.CmdID, err.Error())
 		}
 		if r := m.get(c.RunID); r != nil && r.getState() == stExited {
-			if r.dir != "" {
-				_ = os.RemoveAll(r.dir)
-			}
 			m.mu.Lock()
 			j := m.journal
 			retryDelay := m.cleanupRetryDelay
 			m.mu.Unlock()
-			if !m.hasUnackedEvents(r, j) {
-				m.remove(r)
-			} else {
+			if r.isPrepActive() {
 				m.scheduleCleanupAfter(r, retryDelay, false)
+			} else {
+				if r.dir != "" {
+					_ = os.RemoveAll(r.dir)
+				}
+				if !m.hasUnackedEvents(r, j) {
+					m.remove(r)
+				} else {
+					m.scheduleCleanupAfter(r, retryDelay, false)
+				}
 			}
 		}
 		return ackOK(c.CmdID)
@@ -596,7 +607,7 @@ func (m *RunManager) prepare(p Prepare) CmdAck {
 	}
 	ctx, cancel := context.WithCancel(context.Background())
 	r := &Run{id: p.RunID, prep: p, dir: filepath.Join(m.cfg.Home, "runs", p.RunID),
-		ctx: ctx, cancel: cancel, state: stPreparing,
+		ctx: ctx, cancel: cancel, state: stPreparing, prepActive: true,
 		env: map[string]string{}, masker: NewMasker(nil)}
 	m.runs[p.RunID] = r
 	m.wg.Add(1)
@@ -709,6 +720,11 @@ func (m *RunManager) cancelPrepare(c RunCmd) CmdAck {
 
 func (m *RunManager) doPrepare(r *Run) {
 	defer m.wg.Done()
+	defer func() {
+		r.mu.Lock()
+		r.prepActive = false
+		r.mu.Unlock()
+	}()
 	r.mu.Lock()
 	p := r.prep
 	r.mu.Unlock()
@@ -820,22 +836,42 @@ func (m *RunManager) prepareSteps(r *Run, p Prepare) error {
 
 	var notes []string
 	if len(p.DataRules) > 0 {
+		seenSplit := make(map[string]bool, len(p.DataRules))
 		for _, rule := range p.DataRules {
 			if !strings.EqualFold(rule.Mode, "SPLIT") {
 				continue
 			}
 			file := filepath.Join(work, filepath.FromSlash(rule.Path))
-			if rel, e := filepath.Rel(work, file); e != nil || strings.HasPrefix(rel, "..") {
+			rel, e := filepath.Rel(work, file)
+			if e != nil || rel == "." || rel == ".." || strings.HasPrefix(rel, ".."+string(filepath.Separator)) || strings.HasPrefix(rel, "..") {
 				return fmt.Errorf("Файл данных %s не найден в архиве", rule.Path)
+			}
+			cleanRel := filepath.ToSlash(filepath.Clean(rel))
+			if isWindows() {
+				cleanRel = strings.ToLower(cleanRel)
+			}
+			if seenSplit[cleanRel] {
+				continue
 			}
 			if st, e := os.Stat(file); e != nil || st.IsDir() {
 				return fmt.Errorf("Файл данных %s не найден в архиве", rule.Path)
 			}
-			total, from, to, e := splitData(r.ctx, file, segStart, segEnd, rule.HasHeader)
+			seenSplit[cleanRel] = true
+			var total, from, to int64
+			if !segmented {
+				total, e = countRows(r.ctx, file, rule.HasHeader)
+				from, to = 0, total
+			} else {
+				total, from, to, e = splitData(r.ctx, file, segStart, segEnd, rule.HasHeader)
+			}
 			if e != nil {
 				return e
 			}
-			notes = append(notes, fmt.Sprintf("Данные %s: SPLIT, строки %d..%d из %d", rule.Path, from, to-1, total))
+			if from >= to {
+				notes = append(notes, fmt.Sprintf("Данные %s: SPLIT, 0 строк из %d", rule.Path, total))
+			} else {
+				notes = append(notes, fmt.Sprintf("Данные %s: SPLIT, строки %d..%d из %d", rule.Path, from, to-1, total))
+			}
 		}
 	}
 
@@ -969,6 +1005,7 @@ func (m *RunManager) launch(r *Run) {
 	var outR, outW, errR, errW *os.File
 	var err error
 	hasLiveSrv := false
+	usingProxy := false
 
 	if strings.EqualFold(filepath.ToSlash(p.Entrypoint), "__admin/k6lab-live.js") {
 		liveSrv, lerr := StartLivePlanServer(extractInitialLivePlan(p.K6Config))
@@ -1016,6 +1053,7 @@ func (m *RunManager) launch(r *Run) {
 			m.finishCancelledBeforeStart(r)
 			return
 		}
+		usingProxy = true
 		env = withProxyEnv(env, proxy.URL, pr.ClassicHistograms)
 		if pr.ClassicHistograms {
 			notes = append(notes, "Метрики k6 идут через локальный приёмник агента: native histograms -> классические (_bucket{le}) для Prometheus")
@@ -1079,10 +1117,7 @@ func (m *RunManager) launch(r *Run) {
 		args := buildArgs(p, filepath.Join(r.dir, "config.json"), summary, port)
 		cmd := exec.Command(m.cfg.K6Path, args...)
 		cmd.Dir = work
-		cmd.Env = os.Environ()
-		for k, v := range env {
-			cmd.Env = append(cmd.Env, k+"="+v)
-		}
+		cmd.Env = buildCmdEnv(os.Environ(), env, usingProxy)
 		configureCmd(cmd)
 		cmd.Stdout = outW
 		cmd.Stderr = errW
@@ -1490,7 +1525,7 @@ func (m *RunManager) awaitExit(r *Run, cmd *exec.Cmd, wg *sync.WaitGroup, outR, 
 			logf("run %s: отброшено %d строк лога по лимиту", r.id, d)
 		}
 	}
-	// summary (--summary-export): кумулятивные перцентили, только справочно (ограничено <= 16 МБ)
+	// summary (--summary-export): кумулятивные перцентили, только справочно (ограничено <= 3 МБ)
 	var validSummary json.RawMessage
 	if b, serr := readSummaryBounded(summaryFile, maxSummaryBytes); serr == nil && json.Valid(b) {
 		validSummary = json.RawMessage(b)
@@ -1557,9 +1592,6 @@ func (m *RunManager) scheduleCleanupAfter(r *Run, delay time.Duration, removeDir
 	}
 	var t *time.Timer
 	t = time.AfterFunc(delay, func() {
-		if removeDir && r.dir != "" {
-			_ = os.RemoveAll(r.dir)
-		}
 		m.mu.Lock()
 		j := m.journal
 		shuttingDown := m.shuttingDown
@@ -1571,6 +1603,13 @@ func (m *RunManager) scheduleCleanupAfter(r *Run, delay time.Duration, removeDir
 		m.mu.Unlock()
 		if shuttingDown || !stillTracked {
 			return
+		}
+		if r.isPrepActive() {
+			m.scheduleCleanupAfter(r, retryDelay, false)
+			return
+		}
+		if removeDir && r.dir != "" {
+			_ = os.RemoveAll(r.dir)
 		}
 		if m.hasUnackedEvents(r, j) {
 			// Пока события этого run (включая EXIT) не подтверждены ACK, сохраняем его в m.runs для HELLO при реконнекте
@@ -2013,4 +2052,59 @@ func withProxyEnv(env map[string]string, url string, classicHistograms bool) map
 		out["K6_PROMETHEUS_RW_TREND_AS_NATIVE_HISTOGRAM"] = "true"
 	}
 	return out
+}
+
+// buildCmdEnv формирует окружение процесса k6 без дубликатов ключей (регистронезависимо на Windows, точно на Unix),
+// при работе через локальный RWProxy вычищает унаследованные от хоста K6_PROMETHEUS_RW_HEADERS_* и добавляет overrides в отсортированном порядке.
+func buildCmdEnv(base []string, overrides map[string]string, usingProxy bool) []string {
+	return buildCmdEnvForOS(base, overrides, usingProxy, isWindows())
+}
+
+func buildCmdEnvForOS(base []string, overrides map[string]string, usingProxy, caseInsensitive bool) []string {
+	normKey := func(k string) string {
+		if caseInsensitive {
+			return strings.ToUpper(k)
+		}
+		return k
+	}
+	overridden := make(map[string]bool, len(overrides))
+	for k := range overrides {
+		overridden[normKey(k)] = true
+	}
+	out := make([]string, 0, len(base)+len(overrides))
+	for _, entry := range base {
+		key := envEntryKey(entry)
+		nk := normKey(key)
+		if usingProxy && strings.HasPrefix(nk, "K6_PROMETHEUS_RW_HEADERS_") {
+			continue
+		}
+		if overridden[nk] {
+			continue
+		}
+		out = append(out, entry)
+	}
+	if len(overrides) > 0 {
+		keys := make([]string, 0, len(overrides))
+		for k := range overrides {
+			keys = append(keys, k)
+		}
+		sort.Strings(keys)
+		for _, k := range keys {
+			out = append(out, k+"="+overrides[k])
+		}
+	}
+	return out
+}
+
+func envEntryKey(entry string) string {
+	if strings.HasPrefix(entry, "=") {
+		if idx := strings.IndexByte(entry[1:], '='); idx >= 0 {
+			return entry[:1+idx]
+		}
+		return entry
+	}
+	if idx := strings.IndexByte(entry, '='); idx >= 0 {
+		return entry[:idx]
+	}
+	return entry
 }

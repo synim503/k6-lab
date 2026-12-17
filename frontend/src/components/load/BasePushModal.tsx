@@ -533,12 +533,18 @@ export function BasePushModal({
                 ) : (
                   visibleProfiles.map((p, idx) => {
                     const checked = selectedIds.has(p.id);
-                    const opsCnt = Array.isArray(p.data?.ops)
-                      ? p.data.ops.filter((o: any) => o?.enabled !== false).length
-                      : 0;
-                    const envLines = String(p.data?.envText || '')
-                      .split(/\r?\n/)
-                      .filter((l) => l.trim() && !l.trim().startsWith('#')).length;
+                    const rawOps = Array.isArray(p.data?.operations)
+                      ? p.data.operations
+                      : Array.isArray(p.data?.ops)
+                        ? p.data.ops
+                        : [];
+                    const opsCnt = rawOps.filter((o: any) => o?.enabled !== false).length;
+                    const envLines =
+                      p.data?.env && typeof p.data.env === 'object' && !Array.isArray(p.data.env)
+                        ? Object.keys(p.data.env).length
+                        : String(p.data?.envText || '')
+                            .split(/\r?\n/)
+                            .filter((l) => l.trim() && !l.trim().startsWith('#')).length;
 
                     return (
                       <div

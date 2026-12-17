@@ -70,7 +70,7 @@ import { Badge, Button, Card, CardBody, CardHeader, Input, Modal, Select, Spinne
 import { useConfirm } from '@/components/ui/ConfirmContext';
 import { useAuth } from '@/context/AuthContext';
 import { useTheme } from '@/context/ThemeContext';
-import { useUnsavedChangesGuard } from '@/hooks/useUnsavedChangesGuard';
+import { requestGuardedNavigate, useUnsavedChangesGuard } from '@/hooks/useUnsavedChangesGuard';
 import {
   buildUnifiedLineOptions,
   type CategoryStepSpan,
@@ -1862,7 +1862,9 @@ function RunDetailPageInner() {
   }, [chartCatFilter, id]);
 
   useEffect(() => {
-    metricsAccRef.current = { runId: id || '', lastTs: 0, points: [] };
+    if (metricsAccRef.current.runId !== (id || '')) {
+      metricsAccRef.current = { runId: id || '', lastTs: 0, points: [] };
+    }
     seriesAccRef.current = createEmptySeriesAccumulator(id || '');
     frozenReportTrackRef.current = null;
     reportInitRunRef.current = undefined;
@@ -1886,8 +1888,8 @@ function RunDetailPageInner() {
 
   const switchTab = (next: RunTab) => {
     setTab(next);
-    const suffix = next === 'metrics' ? '' : `#${next}`;
-    window.history.replaceState(null, '', `${location.pathname}${location.search}${suffix}`);
+    const hash = next === 'metrics' ? '' : `#${next}`;
+    navigate({ pathname: location.pathname, search: location.search, hash }, { replace: true });
   };
 
   const { data: detail, isLoading } = useQuery({
@@ -2173,8 +2175,18 @@ function RunDetailPageInner() {
     structuralSharing: false,
     queryFn: async () => {
       if (!id) return EMPTY_STEPS;
-      if (metricsAccRef.current.runId !== id) {
-        metricsAccRef.current = { runId: id, lastTs: 0, points: [] };
+      if (
+        metricsAccRef.current.runId !== id ||
+        (metricsAccRef.current.lastTs === 0 && metricsAccRef.current.points.length === 0)
+      ) {
+        const cached = qc.getQueryData<any[]>(['run-metrics-history', id]);
+        const cachedPoints = Array.isArray(cached) ? cached : [];
+        let cachedMaxTs = 0;
+        for (const pt of cachedPoints) {
+          const ts = Number(pt?.ts) || 0;
+          if (ts > cachedMaxTs) cachedMaxTs = ts;
+        }
+        metricsAccRef.current = { runId: id, lastTs: cachedMaxTs, points: cachedPoints };
       }
       const afterTs = metricsAccRef.current.lastTs;
       const url = `/api/v1/runs/${id}/metrics/history${afterTs > 0 ? `?afterTs=${afterTs}` : ''}`;
@@ -2349,7 +2361,7 @@ function RunDetailPageInner() {
       qc.invalidateQueries({ queryKey: ['dashboard'] });
       qc.invalidateQueries({ queryKey: ['script'] });
       toast.success(res?.message || 'Прогон снова добавлен в очередь', {
-        action: { label: 'Расписание', onClick: () => navigate('/schedule') },
+        action: { label: 'Расписание', onClick: () => void requestGuardedNavigate('/schedule', navigate) },
       });
     },
     onError: (err: any) => toast.error(err.message),
@@ -3542,7 +3554,7 @@ function RunDetailPageInner() {
             <Button
               variant="outline"
               size="sm"
-              onClick={() => navigate(`/runs/compare?ids=${run.baselineRunId},${run.id}`)}
+              onClick={() => void requestGuardedNavigate(`/runs/compare?ids=${run.baselineRunId},${run.id}`, navigate)}
               className="border-amber-300 text-amber-900 hover:bg-amber-50 dark:border-amber-500/45 dark:text-amber-200 dark:hover:bg-amber-500/15"
             >
               <ArrowLeftRight className="h-3.5 w-3.5 text-amber-600 dark:text-amber-400" />

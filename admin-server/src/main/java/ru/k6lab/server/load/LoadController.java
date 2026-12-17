@@ -26,7 +26,6 @@ import ru.k6lab.server.secret.Secret;
 import ru.k6lab.server.secret.SecretService;
 import ru.k6lab.server.testdata.ScriptDataFile;
 
-import java.io.ByteArrayInputStream;
 import java.io.IOException;
 import java.nio.file.Files;
 import java.nio.file.Path;
@@ -386,7 +385,9 @@ public class LoadController {
         Path dir = null;
         try {
             dir = Files.createTempDirectory("k6lab-cfg");
-            ZipUtil.extract(new ByteArrayInputStream(scripts.zipBytes(plan.version())), dir);
+            try (var zipIn = scripts.openZipStream(plan.version())) {
+                ZipUtil.extract(zipIn, dir);
+            }
             Files.createDirectories(dir.resolve("__admin"));
             Files.write(dir.resolve("__admin/admin.js"), helper.content());
             String entry = LoadService.prepareInspectEntrypoint(dir, plan.version(), rawEnv);
@@ -565,7 +566,9 @@ public class LoadController {
         Path dir = null;
         try {
             dir = Files.createTempDirectory("k6lab-req");
-            ZipUtil.extract(new ByteArrayInputStream(scripts.zipBytes(plan.version())), dir);
+            try (var zipIn = scripts.openZipStream(plan.version())) {
+                ZipUtil.extract(zipIn, dir);
+            }
             Files.createDirectories(dir.resolve("__admin"));
             Files.write(dir.resolve("__admin/admin.js"), helper.content());
             String entry = LoadService.prepareInspectEntrypoint(dir, plan.version(), inspectEnv);

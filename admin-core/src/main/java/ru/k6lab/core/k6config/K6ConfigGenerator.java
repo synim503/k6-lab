@@ -280,6 +280,153 @@ public final class K6ConfigGenerator {
         if (op.scenario().containsKey("warmup")) {
             validateWarmup(op);
         }
+        validateCustomRequiredAndTypes(op);
+    }
+
+    private static void validateCustomRequiredAndTypes(OperationSpec op) {
+        Map<String, Object> sc = op.scenario();
+        String ex = op.executor();
+        for (String k : List.of("startTime", "gracefulStop", "gracefulRampDown")) {
+            if (sc.get(k) != null) {
+                double sec = validTimingSec(sc.get(k));
+                if (!Double.isFinite(sec) || sec < 0) {
+                    throw new IllegalArgumentException("Операция «" + op.name() + "»: некорректное значение длительности «" + k + "»");
+                }
+            }
+        }
+        for (String k : List.of("timeUnit", "maxDuration")) {
+            if (sc.get(k) != null) {
+                double sec = validTimingSec(sc.get(k));
+                if (!Double.isFinite(sec) || sec <= 0) {
+                    throw new IllegalArgumentException("Операция «" + op.name() + "»: поле «" + k + "» должно быть положительной длительностью");
+                }
+            }
+        }
+        if (sc.get("vus") != null) {
+            double v = parseScenarioDouble(sc.get("vus"));
+            double minVus = "externally-controlled".equals(ex) ? 0.0 : 1.0;
+            if (!Double.isFinite(v) || v < minVus) {
+                throw new IllegalArgumentException("Операция «" + op.name() + "»: поле «vus» должно быть числом >= " + (int) minVus);
+            }
+        }
+        for (String k : List.of("startVUs", "startRate")) {
+            if (sc.get(k) != null) {
+                double v = parseScenarioDouble(sc.get(k));
+                if (!Double.isFinite(v) || v < 0) {
+                    throw new IllegalArgumentException("Операция «" + op.name() + "»: поле «" + k + "» должно быть неотрицательным числом");
+                }
+            }
+        }
+        for (String k : List.of("preAllocatedVUs", "maxVUs")) {
+            if (sc.get(k) != null) {
+                double v = parseScenarioDouble(sc.get(k));
+                double min = ("maxVUs".equals(k) && "externally-controlled".equals(ex)) ? 0.0 : 1.0;
+                if (!Double.isFinite(v) || v < min) {
+                    throw new IllegalArgumentException("Операция «" + op.name() + "»: поле «" + k + "» должно быть числом >= " + (int) min);
+                }
+            }
+        }
+        switch (ex) {
+            case "constant-vus", "externally-controlled" -> {
+                double dur = validTimingSec(sc.get("duration"));
+                if (!Double.isFinite(dur) || dur <= 0) {
+                    throw new IllegalArgumentException("Операция «" + op.name() + "»: для исполнителя " + ex
+                            + " укажите положительную длительность (duration)");
+                }
+            }
+            case "constant-arrival-rate" -> {
+                double dur = validTimingSec(sc.get("duration"));
+                if (!Double.isFinite(dur) || dur <= 0) {
+                    throw new IllegalArgumentException("Операция «" + op.name()
+                            + "»: для исполнителя constant-arrival-rate укажите положительную длительность (duration)");
+                }
+                double rate = parseScenarioDouble(sc.get("rate"));
+                if (!Double.isFinite(rate) || rate <= 0) {
+                    throw new IllegalArgumentException("Операция «" + op.name()
+                            + "»: для исполнителя constant-arrival-rate укажите положительную интенсивность (rate)");
+                }
+            }
+            case "ramping-vus", "ramping-arrival-rate" -> {
+                if (!(sc.get("stages") instanceof List<?> stages) || stages.isEmpty()) {
+                    throw new IllegalArgumentException("Операция «" + op.name() + "»: для исполнителя " + ex
+                            + " укажите непустой список стадий (stages)");
+                }
+                double totalSec = 0;
+                for (int i = 0; i < stages.size(); i++) {
+                    if (!(stages.get(i) instanceof Map<?, ?> st)) {
+                        throw new IllegalArgumentException("Операция «" + op.name() + "»: стадия #" + (i + 1) + " должна быть объектом {duration, target}");
+                    }
+                    double stDur = validTimingSec(st.get("duration"));
+                    if (!Double.isFinite(stDur) || stDur < 0) {
+                        throw new IllegalArgumentException("Операция «" + op.name() + "»: у стадии #" + (i + 1)
+                                + " укажите корректную длительность (duration)");
+                    }
+                    double target = parseScenarioDouble(st.get("target"));
+                    if (!Double.isFinite(target) || target < 0) {
+                        throw new IllegalArgumentException("Операция «" + op.name() + "»: у стадии #" + (i + 1)
+                                + " укажите неотрицательный target");
+                    }
+                    totalSec += stDur;
+                }
+                if (totalSec <= 0) {
+                    throw new IllegalArgumentException("Операция «" + op.name()
+                            + "»: суммарная длительность стадий (stages) должна быть больше 0");
+                }
+            }
+            case "per-vu-iterations", "shared-iterations" -> {
+                double iters = parseScenarioDouble(sc.get("iterations"));
+                if (!Double.isFinite(iters) || iters < 1) {
+                    throw new IllegalArgumentException("Операция «" + op.name() + "»: для исполнителя " + ex
+                            + " укажите iterations >= 1");
+                }
+            }
+            default -> {
+            }
+        }
+    }
+
+    private static double parseScenarioDouble(Object v) {
+        if (v instanceof Number n) {
+            return Double.isFinite(n.doubleValue()) ? n.doubleValue() : Double.NaN;
+        }
+        if (v instanceof String s && !s.isBlank()) {
+            try {
+                double parsed = Double.parseDouble(s.trim());
+                return Double.isFinite(parsed) ? parsed : Double.NaN;
+            } catch (NumberFormatException e) {
+                return Double.NaN;
+            }
+        }
+        return Double.NaN;
+    }
+
+    private static double validTimingSec(Object v) {
+        if (v == null) {
+            return Double.NaN;
+        }
+        if (v instanceof Number n) {
+            return Double.isFinite(n.doubleValue()) ? n.doubleValue() / 1000.0 : Double.NaN;
+        }
+        if (v instanceof String s) {
+            String trimmed = s.trim();
+            if (trimmed.isEmpty()) {
+                return Double.NaN;
+            }
+            if (trimmed.matches("[0-9]*\\.?[0-9]+")) {
+                try {
+                    double ms = Double.parseDouble(trimmed);
+                    return Double.isFinite(ms) ? ms / 1000.0 : Double.NaN;
+                } catch (NumberFormatException e) {
+                    return Double.NaN;
+                }
+            }
+            return ConfigDuration.parse(trimmed, Double.NaN);
+        }
+        return Double.NaN;
+    }
+
+    private static boolean isFractionalPositiveOrNonInteger(double v) {
+        return (v > 0 && Math.round(v) == 0) || Math.abs(v - Math.rint(v)) > 1e-9;
     }
 
     private static void validateFiniteScenarioNumbers(String opName, Map<String, Object> map) {
@@ -434,6 +581,13 @@ public final class K6ConfigGenerator {
         long sec = Math.round(warmupDurationSec(warm.get("duration")));
         double wt = num.doubleValue();
         boolean vu = op.executor().endsWith("vus");
+        if (!vu) {
+            double origUnit = ConfigDuration.seconds(formatTimingValue(op.scenario().getOrDefault("timeUnit", "1s")), 1.0);
+            double scUnit = ConfigDuration.seconds(sc.path("timeUnit"), origUnit);
+            if (origUnit > 0 && scUnit > 0 && Math.abs(scUnit - origUnit) > 1e-9) {
+                wt = wt * (scUnit / origUnit);
+            }
+        }
         // k6 анмаршалит startVUs/startRate и stages[].target как int64 — всегда пишем целое число
         long target = vu ? Math.max(gens, Math.max(1L, Math.round(wt))) : Math.max(1L, Math.round(wt));
         String startField = vu ? "startVUs" : "startRate";
@@ -458,9 +612,12 @@ public final class K6ConfigGenerator {
         sc.set("stages", stages);
         sc.put(startField, target);
     }
+    private static final java.util.Set<String> TIMING_KEYS = java.util.Set.of(
+            "startTime", "gracefulStop", "duration", "maxDuration", "timeUnit", "gracefulRampDown");
+
     /**
      * Сценарий целиком из параметров операции (executor и поля как в options.scenarios): без ступеней профиля.
-     * Всё, что задал пользователь, попадает в конфиг как есть - проверку значений делает k6.
+     * Все числовые длительности форматируются с единицами, а целочисленные поля k6 (int64) нормализуются в long.
      */
     private static OpPlan customScenario(OperationSpec op, ConfigInput in, ObjectNode scenarios, List<Warning> warnings) {
         ObjectNode sc = scenarios.putObject(op.name());
@@ -473,23 +630,182 @@ public final class K6ConfigGenerator {
         Object tags = params.remove("tags");
         Map<?, ?> warm = warmOf(op);
         params.remove("warmup"); // не поле k6: становится первой стадией сценария
-        for (Map.Entry<String, Object> e : params.entrySet()) {
+        for (Map.Entry<String, Object> e : new ArrayList<>(params.entrySet())) {
             String k = e.getKey();
             Object val = e.getValue();
-            if (("startTime".equals(k) || "gracefulStop".equals(k)) && val != null) {
-                sc.put(k, formatTimingValue(val));
+            if (TIMING_KEYS.contains(k) && val != null) {
+                String formatted = formatTimingValue(val);
+                params.put(k, formatted);
+                sc.put(k, formatted);
             } else {
                 sc.set(k, MAPPER.valueToTree(val));
             }
         }
+        // Нормализация целочисленных полей k6 (Go int64 — дробные значения и X.0 вызывали бы exit code 255 при парсинге конфига)
+        if (params.get("vus") != null) {
+            double rawVus = parseScenarioDouble(params.get("vus"));
+            long normVus = "externally-controlled".equals(op.executor())
+                    ? Math.max(0L, Math.round(rawVus))
+                    : Math.max(1L, Math.round(rawVus));
+            params.put("vus", normVus);
+            sc.put("vus", normVus);
+        }
+        if (params.get("startVUs") != null) {
+            long normStartVus = Math.max(0L, Math.round(parseScenarioDouble(params.get("startVUs"))));
+            params.put("startVUs", normStartVus);
+            sc.put("startVUs", normStartVus);
+        }
+        if (params.get("iterations") != null) {
+            long normIters = Math.max(1L, Math.round(parseScenarioDouble(params.get("iterations"))));
+            params.put("iterations", normIters);
+            sc.put("iterations", normIters);
+        }
+        if ("constant-arrival-rate".equals(op.executor()) && params.get("rate") != null) {
+            double rawRate = parseScenarioDouble(params.get("rate"));
+            double baseUnitSec = Math.max(1e-9, ConfigDuration.seconds(params.getOrDefault("timeUnit", "1s"), 1.0));
+            if (isFractionalPositiveOrNonInteger(rawRate)) {
+                double rps = rawRate / baseUnitSec;
+                TimeUnitSelector.Selection sel = TimeUnitSelector.select(new double[]{rps});
+                long normRate = Math.max(1L, sel.targets()[0]);
+                String normUnit = sel.unitSec() + "s";
+                params.put("rate", normRate);
+                sc.put("rate", normRate);
+                params.put("timeUnit", normUnit);
+                sc.put("timeUnit", normUnit);
+                if (!sel.withinTolerance()) {
+                    warnings.add(new Warning("ROUNDING", op.name(), String.format(java.util.Locale.ROOT,
+                            "Интенсивность нельзя выразить целым rate с ошибкой не более 1%% (максимальная ошибка %.2f%%). "
+                                    + "Заданная %.4f оп/сек, фактическая %.4f оп/сек",
+                            sel.maxErrorPct(), rps, sel.actualPerSec(0))));
+                }
+            } else {
+                long normRate = Math.max(1L, Math.round(rawRate));
+                params.put("rate", normRate);
+                sc.put("rate", normRate);
+            }
+        } else if ("ramping-arrival-rate".equals(op.executor()) && params.get("stages") instanceof List<?> rawStages) {
+            boolean hasStartRate = params.get("startRate") != null;
+            double rawStartRate = hasStartRate ? parseScenarioDouble(params.get("startRate")) : 0.0;
+            double baseUnitSec = Math.max(1e-9, ConfigDuration.seconds(params.getOrDefault("timeUnit", "1s"), 1.0));
+            boolean anyFractional = hasStartRate && isFractionalPositiveOrNonInteger(rawStartRate);
+            double[] stageTargets = new double[rawStages.size()];
+            for (int i = 0; i < rawStages.size(); i++) {
+                Map<?, ?> st = (Map<?, ?>) rawStages.get(i);
+                stageTargets[i] = parseScenarioDouble(st.get("target"));
+                if (isFractionalPositiveOrNonInteger(stageTargets[i])) {
+                    anyFractional = true;
+                }
+            }
+            if (warm != null && warm.get("target") != null) {
+                double wt = parseScenarioDouble(warm.get("target"));
+                if (Double.isFinite(wt) && isFractionalPositiveOrNonInteger(wt)) {
+                    anyFractional = true;
+                }
+            }
+            ArrayNode stagesNode = sc.putArray("stages");
+            if (anyFractional) {
+                boolean hasWarmTarget = warm != null && warm.get("target") != null
+                        && Double.isFinite(parseScenarioDouble(warm.get("target")));
+                double[] rpsArr = new double[1 + stageTargets.length + (hasWarmTarget ? 1 : 0)];
+                rpsArr[0] = rawStartRate / baseUnitSec;
+                double peakRps = rpsArr[0];
+                for (int i = 0; i < stageTargets.length; i++) {
+                    rpsArr[i + 1] = stageTargets[i] / baseUnitSec;
+                    peakRps = Math.max(peakRps, rpsArr[i + 1]);
+                }
+                if (hasWarmTarget) {
+                    rpsArr[rpsArr.length - 1] = parseScenarioDouble(warm.get("target")) / baseUnitSec;
+                }
+                TimeUnitSelector.Selection sel = TimeUnitSelector.select(rpsArr);
+                String normUnit = sel.unitSec() + "s";
+                params.put("timeUnit", normUnit);
+                sc.put("timeUnit", normUnit);
+                if (hasStartRate) {
+                    long sr = Math.max(0L, sel.targets()[0]);
+                    params.put("startRate", sr);
+                    sc.put("startRate", sr);
+                }
+                for (int i = 0; i < rawStages.size(); i++) {
+                    Map<?, ?> st = (Map<?, ?>) rawStages.get(i);
+                    stagesNode.addObject()
+                            .put("duration", formatTimingValue(st.get("duration")))
+                            .put("target", Math.max(0L, sel.targets()[i + 1]));
+                }
+                if (!sel.withinTolerance()) {
+                    double actualPeak = 0;
+                    for (int i = 0; i < 1 + stageTargets.length; i++) {
+                        actualPeak = Math.max(actualPeak, sel.actualPerSec(i));
+                    }
+                    warnings.add(new Warning("ROUNDING", op.name(), String.format(java.util.Locale.ROOT,
+                            "Интенсивность нельзя выразить целым rate с ошибкой не более 1%% (максимальная ошибка %.2f%%). "
+                                    + "Заданная на пике %.4f оп/сек, фактическая %.4f оп/сек",
+                            sel.maxErrorPct(), peakRps, actualPeak)));
+                }
+            } else {
+                if (hasStartRate) {
+                    long sr = Math.max(0L, Math.round(rawStartRate));
+                    params.put("startRate", sr);
+                    sc.put("startRate", sr);
+                }
+                for (Object item : rawStages) {
+                    Map<?, ?> st = (Map<?, ?>) item;
+                    long tgt = Math.max(0L, Math.round(parseScenarioDouble(st.get("target"))));
+                    stagesNode.addObject()
+                            .put("duration", formatTimingValue(st.get("duration")))
+                            .put("target", tgt);
+                }
+            }
+        } else if ("ramping-vus".equals(op.executor()) && params.get("stages") instanceof List<?> rawStages) {
+            ArrayNode stagesNode = sc.putArray("stages");
+            for (Object item : rawStages) {
+                Map<?, ?> st = (Map<?, ?>) item;
+                double rawT = parseScenarioDouble(st.get("target"));
+                long tgt = rawT <= 0 ? 0L : Math.max(1L, Math.round(rawT));
+                stagesNode.addObject()
+                        .put("duration", formatTimingValue(st.get("duration")))
+                        .put("target", tgt);
+            }
+        }
+
         int gens = Math.max(1, in.generatorCount());
         // preAllocatedVUs и maxVUs задаются на ОДИН генератор: k6 делит VU между генераторами по сегментам, поэтому в общий конфиг
         // идёт значение, умноженное на число генераторов (так на каждом генераторе остаётся ровно заданный запас VU)
         for (String k : List.of("preAllocatedVUs", "maxVUs")) {
-            if (params.get(k) instanceof Number n) {
-                long total = Math.max(1, Math.round(n.doubleValue())) * gens;
-                params.put(k, total);
-                sc.put(k, total);
+            if (params.get(k) != null) {
+                double rawVal = parseScenarioDouble(params.get(k));
+                if (Double.isFinite(rawVal)) {
+                    long minPerGen = ("maxVUs".equals(k) && "externally-controlled".equals(op.executor()) && rawVal == 0) ? 0L : 1L;
+                    long total = Math.max(minPerGen, Math.round(rawVal)) * gens;
+                    params.put(k, total);
+                    sc.put(k, total);
+                }
+            }
+        }
+        // Если у *-arrival-rate не заданы preAllocatedVUs / maxVUs — автоматически рассчитываем их, чтобы k6 не падал
+        if ("constant-arrival-rate".equals(op.executor()) || "ramping-arrival-rate".equals(op.executor())) {
+            double peakRps = LiveControlPlan.scenarioArrivalRatePerSec(sc);
+            if (warm != null && warm.get("target") != null) {
+                double wt = parseScenarioDouble(warm.get("target"));
+                if (Double.isFinite(wt) && wt > 0) {
+                    double origUnitSec = Math.max(1e-9, ConfigDuration.seconds(
+                            formatTimingValue(op.scenario().getOrDefault("timeUnit", "1s")), 1.0));
+                    peakRps = Math.max(peakRps, wt / origUnitSec);
+                }
+            }
+            double expDur = op.expectedDurationSec() > 0 ? op.expectedDurationSec() : 0.3;
+            if (params.get("preAllocatedVUs") == null) {
+                long derivedPre = Math.max(gens, Math.max(1L, ceil(peakRps * expDur * in.preAllocFactor())));
+                if (params.get("maxVUs") instanceof Number explicitMax) {
+                    derivedPre = Math.max(gens, Math.min(derivedPre, explicitMax.longValue()));
+                }
+                params.put("preAllocatedVUs", derivedPre);
+                sc.put("preAllocatedVUs", derivedPre);
+            }
+            if (params.get("maxVUs") == null) {
+                long preTotal = ((Number) params.get("preAllocatedVUs")).longValue();
+                long derivedMax = Math.max(preTotal, ceil(preTotal * in.maxVusFactor()));
+                params.put("maxVUs", derivedMax);
+                sc.put("maxVUs", derivedMax);
             }
         }
         if ("shared-iterations".equals(op.executor())) {

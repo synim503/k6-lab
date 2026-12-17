@@ -361,7 +361,37 @@ else
     $SUDO mv "$PREV" "$DIR"
     $SUDO chmod +x "$DIR"/*.sh 2>/dev/null || true
     $SUDO rm -f "$DIR/run/stopped" 2>/dev/null || true
+    start_app || true
+  else
+    if [ -d /run/systemd/system ] && command -v systemctl >/dev/null 2>&1 && unit_matches_dir "/etc/systemd/system/$SERVICE.service" "$DIR"; then
+      $SUDO systemctl disable --now "$SERVICE" 2>/dev/null || true
+      $SUDO rm -f "/etc/systemd/system/$SERVICE.service"
+      $SUDO systemctl daemon-reload 2>/dev/null || true
+      $SUDO systemctl reset-failed "$SERVICE" 2>/dev/null || true
+    fi
+    if [ "$MY_UID" -ne 0 ] && [ -n "${HOME:-}" ] && unit_matches_dir "$HOME/.config/systemd/user/$SERVICE.service" "$DIR"; then
+      if command -v systemctl >/dev/null 2>&1; then
+        XDG_RUNTIME_DIR="${XDG_RUNTIME_DIR:-/run/user/$MY_UID}" \
+        DBUS_SESSION_BUS_ADDRESS="${DBUS_SESSION_BUS_ADDRESS:-unix:path=/run/user/$MY_UID/bus}" \
+        systemctl --user disable --now "$SERVICE" 2>/dev/null || true
+      fi
+      rm -f "$HOME/.config/systemd/user/$SERVICE.service" \
+            "$HOME/.config/systemd/user/default.target.wants/$SERVICE.service" 2>/dev/null || true
+      if command -v systemctl >/dev/null 2>&1; then
+        XDG_RUNTIME_DIR="${XDG_RUNTIME_DIR:-/run/user/$MY_UID}" \
+        DBUS_SESSION_BUS_ADDRESS="${DBUS_SESSION_BUS_ADDRESS:-unix:path=/run/user/$MY_UID/bus}" \
+        systemctl --user daemon-reload 2>/dev/null || true
+        XDG_RUNTIME_DIR="${XDG_RUNTIME_DIR:-/run/user/$MY_UID}" \
+        DBUS_SESSION_BUS_ADDRESS="${DBUS_SESSION_BUS_ADDRESS:-unix:path=/run/user/$MY_UID/bus}" \
+        systemctl --user reset-failed "$SERVICE" 2>/dev/null || true
+      fi
+    fi
+    if [ "$MY_UID" -ne 0 ] && command -v crontab >/dev/null 2>&1; then
+      if crontab -l 2>/dev/null | grep -Fq "$DIR/ctl.sh"; then
+        _esc_ctl="$(printf '%s/ctl.sh' "$DIR" | sed 's/\\/\\\\/g; s/"/\\"/g; s/%/\\%/g')"
+        (crontab -l 2>/dev/null | { grep -Fv "$DIR/ctl.sh" | grep -Fv "$_esc_ctl" || true; }) | crontab - 2>/dev/null || true
+      fi
+    fi
   fi
-  start_app || true
   exit 1
 fi

@@ -175,4 +175,51 @@ class TuningAnalyzerTest {
         assertThat(TuningAnalyzer.valid(TuningAnalyzer.GOVERNOR, "performance; x")).isFalse();
         TuningAnalyzer.allKeys().forEach(k -> assertThat(TuningAnalyzer.describe(k)).as(k).isNotBlank());
     }
+
+    @Test
+    void rollbackValidationSupportsKernelMaxValuesAndEmptyReservedPortsWithoutShellInjection() {
+        // На 64-битных ядрах Linux исходный fs.file-max часто равен Long.MAX_VALUE (9223372036854775807)
+        assertThat(TuningAnalyzer.valid("fs.file-max", String.valueOf(Long.MAX_VALUE))).isFalse();
+        assertThat(TuningAnalyzer.validForRollback("fs.file-max", String.valueOf(Long.MAX_VALUE))).isTrue();
+        assertThat(TuningAnalyzer.validForRollback("fs.file-max", "1")).isTrue();
+        assertThat(TuningAnalyzer.validForRollback("fs.file-max", "0")).isFalse();
+        assertThat(TuningAnalyzer.validForRollback("fs.file-max", "9223372036854775808")).isFalse();
+
+        // 0..Integer.MAX_VALUE для vm.swappiness и net.ipv4.tcp_tw_reuse
+        assertThat(TuningAnalyzer.validForRollback("vm.swappiness", "0")).isTrue();
+        assertThat(TuningAnalyzer.validForRollback("vm.swappiness", String.valueOf(Integer.MAX_VALUE))).isTrue();
+        assertThat(TuningAnalyzer.validForRollback("net.ipv4.tcp_tw_reuse", "0")).isTrue();
+        assertThat(TuningAnalyzer.validForRollback("net.ipv4.tcp_tw_reuse", "2")).isTrue();
+
+        // Любой валидный диапазон портов 1..65535 (lo <= hi), даже узкий
+        assertThat(TuningAnalyzer.validForRollback("net.ipv4.ip_local_port_range", "32768\t32800")).isTrue();
+        assertThat(TuningAnalyzer.validForRollback("net.ipv4.ip_local_port_range", "1 65535")).isTrue();
+        assertThat(TuningAnalyzer.validForRollback("net.ipv4.ip_local_port_range", "50000 40000")).isFalse();
+        assertThat(TuningAnalyzer.validForRollback("net.ipv4.ip_local_port_range", "0 65535")).isFalse();
+
+        // Пустой список зарезервированных портов разрешён для отката, а для остальных параметров пустая строка отклоняется
+        assertThat(TuningAnalyzer.validForRollback("net.ipv4.ip_local_reserved_ports", "")).isTrue();
+        assertThat(TuningAnalyzer.validForRollback("net.ipv4.ip_local_reserved_ports", "   ")).isTrue();
+        assertThat(TuningAnalyzer.validForRollback("net.ipv4.ip_local_reserved_ports", "6565-6800,8080")).isTrue();
+        assertThat(TuningAnalyzer.validForRollback("net.core.somaxconn", "")).isFalse();
+
+        // Метасимволы оболочки, переводы строк и неразрешённые ключи строго отклоняются
+        assertThat(TuningAnalyzer.validForRollback("fs.file-max", "1048576\nrm -rf /")).isFalse();
+        assertThat(TuningAnalyzer.validForRollback("net.ipv4.ip_local_port_range", "1024\n65535")).isFalse();
+        assertThat(TuningAnalyzer.validForRollback("net.ipv4.ip_local_reserved_ports", "6565;id")).isFalse();
+        assertThat(TuningAnalyzer.validForRollback("kernel.panic", "1")).isFalse();
+    }
+
+    @Test
+    void rollbackVerificationRequiresEmptyReservedPortsToActuallyClear() {
+        assertThat(HostTuningService.isRestoredValue("net.ipv4.ip_local_reserved_ports", "", "")).isTrue();
+        assertThat(HostTuningService.isRestoredValue("net.ipv4.ip_local_reserved_ports", "", "   ")).isTrue();
+        assertThat(HostTuningService.isRestoredValue("net.ipv4.ip_local_reserved_ports", "", "6565-6800")).isFalse();
+        assertThat(HostTuningService.isRestoredValue("net.ipv4.ip_local_reserved_ports", "8080", "8080")).isTrue();
+
+        assertThat(HostTuningService.isRestoredValue("fs.file-max", "9223372036854775807", "9223372036854775807")).isTrue();
+        assertThat(HostTuningService.isRestoredValue("fs.file-max", "9223372036854775807", "1048576")).isFalse();
+        // Непрочитанный при применении параметр (например, sys.cpu_governor на ВМ без cpufreq) не блокирует откат
+        assertThat(HostTuningService.isRestoredValue(TuningAnalyzer.GOVERNOR, "", "")).isTrue();
+    }
 }

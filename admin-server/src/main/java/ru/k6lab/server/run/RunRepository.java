@@ -46,15 +46,33 @@ public interface RunRepository extends JpaRepository<Run, Long>, JpaSpecificatio
     @Query("select r from Run r where r.finishedAt is not null and r.finishedAt >= :cutoff order by r.finishedAt desc")
     List<Run> findFinishedSince(java.time.Instant cutoff, org.springframework.data.domain.Pageable page);
 
-    @Query("select r from Run r where (:scriptId is null or r.scriptId = :scriptId) "
-            + "and (:status is null or r.status = :status) order by r.id desc")
-    List<Run> search(Long scriptId, RunStatus status, org.springframework.data.domain.Pageable page);
+    @Query("select r from Run r order by r.id desc")
+    List<Run> searchAll(org.springframework.data.domain.Pageable page);
 
-    @Query(value = "select r from Run r where (:scriptId is null or r.scriptId = :scriptId) "
-            + "and (:status is null or r.status = :status) order by r.id desc",
-            countQuery = "select count(r) from Run r where (:scriptId is null or r.scriptId = :scriptId) "
-            + "and (:status is null or r.status = :status)")
-    org.springframework.data.domain.Page<Run> searchPage(Long scriptId, RunStatus status, org.springframework.data.domain.Pageable page);
+    @Query("select r from Run r where r.status = :status order by r.id desc")
+    List<Run> searchAllByStatus(RunStatus status, org.springframework.data.domain.Pageable page);
+
+    @Query("select r from Run r where r.scriptId = :scriptId order by r.id desc")
+    List<Run> searchByScriptId(Long scriptId, org.springframework.data.domain.Pageable page);
+
+    @Query("select r from Run r where r.scriptId = :scriptId and r.status = :status order by r.id desc")
+    List<Run> searchByScriptIdAndStatus(Long scriptId, RunStatus status, org.springframework.data.domain.Pageable page);
+
+    @Query(value = "select r from Run r order by r.id desc",
+            countQuery = "select count(r) from Run r")
+    org.springframework.data.domain.Page<Run> searchPageAll(org.springframework.data.domain.Pageable page);
+
+    @Query(value = "select r from Run r where r.status = :status order by r.id desc",
+            countQuery = "select count(r) from Run r where r.status = :status")
+    org.springframework.data.domain.Page<Run> searchPageAllByStatus(RunStatus status, org.springframework.data.domain.Pageable page);
+
+    @Query(value = "select r from Run r where r.scriptId = :scriptId order by r.id desc",
+            countQuery = "select count(r) from Run r where r.scriptId = :scriptId")
+    org.springframework.data.domain.Page<Run> searchPageByScriptId(Long scriptId, org.springframework.data.domain.Pageable page);
+
+    @Query(value = "select r from Run r where r.scriptId = :scriptId and r.status = :status order by r.id desc",
+            countQuery = "select count(r) from Run r where r.scriptId = :scriptId and r.status = :status")
+    org.springframework.data.domain.Page<Run> searchPageByScriptIdAndStatus(Long scriptId, RunStatus status, org.springframework.data.domain.Pageable page);
 
     @Query("""
             select count(r) as allCount,
@@ -75,9 +93,31 @@ public interface RunRepository extends JpaRepository<Run, Long>, JpaSpecificatio
                         and (r.status = ru.k6lab.core.runstate.RunStatus.ABORTED
                              or r.stopReason is not null) then 1 else 0 end), 0) as stoppedCount
             from Run r
-            where (:scriptId is null or r.scriptId = :scriptId)
             """)
-    GroupCountsProjection aggregateGroupCounts(Long scriptId);
+    GroupCountsProjection aggregateGroupCountsAll();
+
+    @Query("""
+            select count(r) as allCount,
+                   coalesce(sum(case when r.status in (ru.k6lab.core.runstate.RunStatus.QUEUED,
+                        ru.k6lab.core.runstate.RunStatus.PREPARING,
+                        ru.k6lab.core.runstate.RunStatus.RUNNING,
+                        ru.k6lab.core.runstate.RunStatus.STOPPING) then 1 else 0 end), 0) as activeCount,
+                   coalesce(sum(case when r.status = ru.k6lab.core.runstate.RunStatus.FINISHED
+                        and r.thresholdsFailed = false and r.degraded = false and r.stopReason is null then 1 else 0 end), 0) as okCount,
+                   coalesce(sum(case when r.status in (ru.k6lab.core.runstate.RunStatus.FINISHED,
+                        ru.k6lab.core.runstate.RunStatus.FAILED,
+                        ru.k6lab.core.runstate.RunStatus.ABORTED)
+                        and (r.status = ru.k6lab.core.runstate.RunStatus.FAILED
+                             or r.thresholdsFailed = true or r.degraded = true) then 1 else 0 end), 0) as issuesCount,
+                   coalesce(sum(case when r.status in (ru.k6lab.core.runstate.RunStatus.FINISHED,
+                        ru.k6lab.core.runstate.RunStatus.FAILED,
+                        ru.k6lab.core.runstate.RunStatus.ABORTED)
+                        and (r.status = ru.k6lab.core.runstate.RunStatus.ABORTED
+                             or r.stopReason is not null) then 1 else 0 end), 0) as stoppedCount
+            from Run r
+            where r.scriptId = :scriptId
+            """)
+    GroupCountsProjection aggregateGroupCountsByScriptId(Long scriptId);
 
     @Query(value = "select distinct on (script_id) * from run where script_id in (:scriptIds) order by script_id, id desc", nativeQuery = true)
     List<Run> findLatestByScriptIds(Collection<Long> scriptIds);

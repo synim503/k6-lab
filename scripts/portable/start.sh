@@ -4,6 +4,7 @@
 set -eu
 DIR="$(cd "$(dirname "$0")" && pwd)"
 cd "$DIR"
+rm -f "$DIR/run/stopped" 2>/dev/null || true
 if [ -f "$DIR/config/env.conf" ]; then
   set -a
   # shellcheck disable=SC1091

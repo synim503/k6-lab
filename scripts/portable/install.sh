@@ -280,7 +280,7 @@ if ! is_writable_target "$TARGET_DIR"; then
   exit 1
 fi
 
-mkdir -p "$(dirname "$TARGET_DIR")"
+[ -d "$(dirname "$TARGET_DIR")" ] || mkdir -p "$(dirname "$TARGET_DIR")"
 if [ -d "$TARGET_DIR" ]; then
   TARGET_ABS="$(cd "$TARGET_DIR" && pwd)"
 else
@@ -334,30 +334,69 @@ if [ "$SRC_DIR" != "$TARGET_ABS" ]; then
 fi
 
 if [ "$SRC_DIR" != "$TARGET_ABS" ]; then
-  NEW_DIR="${TARGET_ABS}.new"
-  PREV_DIR="${TARGET_ABS}.prev"
-  rm -rf "$NEW_DIR"
-  mkdir -p "$NEW_DIR"
-  cp -a "$SRC_DIR/." "$NEW_DIR/"
-
-  if [ -d "$TARGET_ABS" ]; then
-    echo "== Перенос настроек (config/) и данных (data/) из прежней установки"
-    for keep in config data logs; do
-      if [ -d "$TARGET_ABS/$keep" ]; then
-        mkdir -p "$NEW_DIR/$keep"
-        cp -a "$TARGET_ABS/$keep/." "$NEW_DIR/$keep/"
-      fi
-    done
-    rm -rf "$PREV_DIR"
-    mv "$TARGET_ABS" "$PREV_DIR"
-    rm -rf "$PREV_DIR/run" 2>/dev/null || true
-    mkdir -p "$PREV_DIR/run" 2>/dev/null || true
-    ( umask 002; printf '' > "$PREV_DIR/run/stopped" ) 2>/dev/null || true
-    chmod -x "$PREV_DIR/ctl.sh" "$PREV_DIR/start.sh" 2>/dev/null || true
-    echo "   Резервная копия данных сохранена в $PREV_DIR (запуск из .prev заблокирован)"
+  TARGET_PARENT="$(dirname "$TARGET_ABS")"
+  CAN_SIBLING_SWAP=0
+  if [ -w "$TARGET_PARENT" ] && { ! command -v mountpoint >/dev/null 2>&1 || ! mountpoint -q "$TARGET_ABS" 2>/dev/null; }; then
+    CAN_SIBLING_SWAP=1
   fi
-  rm -rf "$NEW_DIR/run"
-  mv "$NEW_DIR" "$TARGET_ABS"
+  if [ "$CAN_SIBLING_SWAP" -eq 1 ]; then
+    NEW_DIR="${TARGET_ABS}.new"
+    PREV_DIR="${TARGET_ABS}.prev"
+    rm -rf "$NEW_DIR"
+    mkdir -p "$NEW_DIR"
+    cp -a "$SRC_DIR/." "$NEW_DIR/"
+
+    if [ -d "$TARGET_ABS" ]; then
+      echo "== Перенос настроек (config/) и данных (data/) из прежней установки"
+      for keep in config data logs; do
+        if [ -d "$TARGET_ABS/$keep" ]; then
+          mkdir -p "$NEW_DIR/$keep"
+          cp -a "$TARGET_ABS/$keep/." "$NEW_DIR/$keep/"
+        fi
+      done
+      rm -rf "$PREV_DIR"
+      mv "$TARGET_ABS" "$PREV_DIR"
+      rm -rf "$PREV_DIR/run" 2>/dev/null || true
+      mkdir -p "$PREV_DIR/run" 2>/dev/null || true
+      ( umask 002; printf '' > "$PREV_DIR/run/stopped" ) 2>/dev/null || true
+      chmod -x "$PREV_DIR/ctl.sh" "$PREV_DIR/start.sh" 2>/dev/null || true
+      echo "   Резервная копия данных сохранена в $PREV_DIR (запуск из .prev заблокирован)"
+    fi
+    rm -rf "$NEW_DIR/run"
+    mv "$NEW_DIR" "$TARGET_ABS"
+  else
+    echo "== Безопасное обновление на месте в $TARGET_ABS (сохраняются config/, data/, logs/, run/)"
+    mkdir -p "$TARGET_ABS"
+    STAGE_DIR="$TARGET_ABS/.stage.new"
+    rm -rf "$STAGE_DIR"
+    mkdir -p "$STAGE_DIR"
+    for _src_item in "$SRC_DIR"/*; do
+      [ -e "$_src_item" ] || continue
+      _base="$(basename "$_src_item")"
+      case "$_base" in
+        config|config.prev|data|logs|run|.stage.new) continue ;;
+      esac
+      cp -a "$_src_item" "$STAGE_DIR/$_base"
+    done
+    if [ -d "$TARGET_ABS/config" ]; then
+      rm -rf "$TARGET_ABS/config.prev"
+      cp -a "$TARGET_ABS/config" "$TARGET_ABS/config.prev"
+      echo "   Резервная копия настроек сохранена в $TARGET_ABS/config.prev"
+    fi
+    rm -rf "$TARGET_ABS/dist" "$TARGET_ABS/fonts" "$TARGET_ABS/k6-lab-admin.jar" "$TARGET_ABS/README-PORTABLE.txt"
+    rm -f "$TARGET_ABS"/*.sh "$TARGET_ABS"/*.bat 2>/dev/null || true
+    [ -d "$STAGE_DIR/jre" ] && rm -rf "$TARGET_ABS/jre"
+    [ -d "$STAGE_DIR/examples" ] && rm -rf "$TARGET_ABS/examples"
+    for _staged_item in "$STAGE_DIR"/*; do
+      [ -e "$_staged_item" ] || continue
+      _base="$(basename "$_staged_item")"
+      [ -n "$_base" ] || continue
+      rm -rf "$TARGET_ABS/$_base"
+      mv "$_staged_item" "$TARGET_ABS/$_base"
+    done
+    rm -rf "$STAGE_DIR"
+    rm -f "$TARGET_ABS/run/k6-lab.pid" "$TARGET_ABS/run/supervisor.pid" "$TARGET_ABS/run/watchdog.pid" "$TARGET_ABS/run/stopped" 2>/dev/null || true
+  fi
 else
   # НИКОГДА не удаляем ctl.lock
   rm -f "$TARGET_ABS/run/k6-lab.pid" "$TARGET_ABS/run/supervisor.pid" "$TARGET_ABS/run/watchdog.pid" "$TARGET_ABS/run/stopped" 2>/dev/null || true

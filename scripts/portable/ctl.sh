@@ -260,17 +260,16 @@ proc_cmdline() {
 descendants_of() {
   _root="$1"
   [ -d /proc ] || return 0
-  awk -v root="$_root" -v me="$$" '
+  cat /proc/[0-9]*/stat 2>/dev/null | awk -v root="$_root" -v me="$$" '
     {
       s = $0
-      sub(/^[^)]*\) [^ ]* /, "", s)
-      split(s, f, " ")
-      pid = FILENAME
-      sub(/^\/proc\//, "", pid)
-      sub(/\/stat$/, "", pid)
-      if (pid != me && f[1] ~ /^[0-9]+$/) {
-        ppid[pid] = f[1]
-        pids[++n] = pid
+      pid = $1
+      if (pid ~ /^[0-9]+$/ && sub(/^.*\) [^ ]* /, "", s)) {
+        split(s, f, " ")
+        if (pid != me && f[1] ~ /^[0-9]+$/) {
+          ppid[pid] = f[1]
+          pids[++n] = pid
+        }
       }
     }
     END {
@@ -294,7 +293,7 @@ descendants_of() {
         }
       }
     }
-  ' /proc/[0-9]*/stat 2>/dev/null || true
+  ' 2>/dev/null || true
 }
 
 kill_with_children() {
@@ -449,7 +448,9 @@ run_watchdog_loop() {
 
 kill_tree_by_prefix() {
   _prefix="$1"
-  [ -d "$_prefix/run" ] && safe_mark_stopped "$_prefix/run/stopped"
+  if [ "$_prefix" != "$DIR" ] || { ! has_system_unit && ! has_user_unit; }; then
+    [ -d "$_prefix/run" ] && safe_mark_stopped "$_prefix/run/stopped"
+  fi
 
   _sup_pids="$(
     {
@@ -525,7 +526,7 @@ kill_tree_by_prefix() {
 
 # Останавливает экземпляры k6-lab ТОЛЬКО текущего каталога $DIR / ${DIR}.prev и ТОЛЬКО в текущем PID namespace (/proc/$$/ns/pid).
 stop_all_my_instances() {
-  if ! has_system_unit; then
+  if ! has_system_unit && ! has_user_unit; then
     [ -d "$RUN_DIR" ] && safe_mark_stopped "$STOPFILE"
   fi
   [ -d "${DIR}.prev/run" ] && safe_mark_stopped "${DIR}.prev/run/stopped"
@@ -546,6 +547,16 @@ stop_all_my_instances() {
   kill_tree_by_prefix "$DIR"
   if [ -d "${DIR}.prev" ]; then
     kill_tree_by_prefix "${DIR}.prev"
+  fi
+}
+
+spawn_watchdog_bg() {
+  if ! is_watchdog_running; then
+    if command -v setsid >/dev/null 2>&1; then
+      ( exec 9>&- 2>/dev/null || true; nohup setsid "$SCRIPT_SELF_DIR/ctl.sh" watchdog-loop >/dev/null 2>&1 < /dev/null & )
+    else
+      ( exec 9>&- 2>/dev/null || true; nohup "$SCRIPT_SELF_DIR/ctl.sh" watchdog-loop >/dev/null 2>&1 < /dev/null & )
+    fi
   fi
 }
 
@@ -572,18 +583,16 @@ start_direct() {
   [ -f "$DIR/k6-lab-admin.jar" ] || { echo "✖ Не найден $DIR/k6-lab-admin.jar" >&2; exit 1; }
 
   if is_app_running; then
+    if [ "$_with_watchdog" = "1" ]; then
+      cd "$DIR" || exit 1
+      spawn_watchdog_bg
+    fi
     return 0
   fi
 
   cd "$DIR" || exit 1
   if [ "$_with_watchdog" = "1" ]; then
-    if ! is_watchdog_running; then
-      if command -v setsid >/dev/null 2>&1; then
-        ( exec 9>&- 2>/dev/null || true; nohup setsid "$SCRIPT_SELF_DIR/ctl.sh" watchdog-loop >/dev/null 2>&1 < /dev/null & )
-      else
-        ( exec 9>&- 2>/dev/null || true; nohup "$SCRIPT_SELF_DIR/ctl.sh" watchdog-loop >/dev/null 2>&1 < /dev/null & )
-      fi
-    fi
+    spawn_watchdog_bg
   else
     prepare_fonts
     if command -v setsid >/dev/null 2>&1; then

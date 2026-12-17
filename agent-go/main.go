@@ -153,6 +153,23 @@ func main() {
 	runs.Shutdown()
 }
 
+// dualLogWriter пишет в оба назначения независимо: ошибка записи в stderr (EPIPE/EBADF при закрытом терминале)
+// не прерывает запись в ротируемый лог-файл агента.
+type dualLogWriter struct {
+	stderr io.Writer
+	file   io.Writer
+}
+
+func (d *dualLogWriter) Write(p []byte) (int, error) {
+	if d.stderr != nil {
+		_, _ = d.stderr.Write(p)
+	}
+	if d.file != nil {
+		return d.file.Write(p)
+	}
+	return len(p), nil
+}
+
 // setupLogging: в stderr (journald под systemd) и, если задан logging.file.name, в файл с runtime-ротацией при > 10 МБ.
 func setupLogging(cfg *Config) io.Closer {
 	verbose = os.Getenv("AGENT_DEBUG") != ""
@@ -161,8 +178,10 @@ func setupLogging(cfg *Config) io.Closer {
 	}
 	rw, err := newRotatingWriter(cfg.LogFile, defaultMaxLogBytes)
 	if err != nil {
+		logger.SetOutput(os.Stderr)
+		logf("Не удалось открыть лог-файл %s: %v", cfg.LogFile, err)
 		return nil
 	}
-	logger.SetOutput(io.MultiWriter(os.Stderr, rw))
+	logger.SetOutput(&dualLogWriter{stderr: os.Stderr, file: rw})
 	return rw
 }

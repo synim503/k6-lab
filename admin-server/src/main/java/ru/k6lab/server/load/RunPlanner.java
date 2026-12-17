@@ -42,8 +42,13 @@ public class RunPlanner {
     private record DataRowCacheKey(long versionId, String sha256, String path, boolean hasHeader) {
     }
 
-    private final java.util.concurrent.ConcurrentHashMap<DataRowCacheKey, Long> dataRowCountCache =
-            new java.util.concurrent.ConcurrentHashMap<>();
+    private final java.util.Map<DataRowCacheKey, Long> dataRowCountCache = java.util.Collections.synchronizedMap(
+            new java.util.LinkedHashMap<>(128, 0.75f, true) {
+                @Override
+                protected boolean removeEldestEntry(java.util.Map.Entry<DataRowCacheKey, Long> eldest) {
+                    return size() > MAX_DATA_ROW_CACHE_SIZE;
+                }
+            });
 
     private final ScriptService scripts;
     private final LoadService load;
@@ -141,35 +146,7 @@ public class RunPlanner {
                 finalConfig = applied.config();
                 // ступени запуска: если в стадиях сценария ≥2 полок (поиск максимума), каждая полка становится ступенью отчёта;
                 // если 1 полка с разгоном (подтверждение/стабильность) — разгон отделяется от удержания; иначе единственная ступень — весь тест
-                long spanSec = ru.k6lab.core.k6config.ConfigDuration.of(finalConfig).totalSec();
-                if (spanSec > 0) {
-                    int warmEnd = specs.stream().mapToInt(K6ConfigGenerator::warmupEndSec).max().orElse(0);
-                    if (warmEnd == 0 && built == null && script.getWarmupSec() > 0) {
-                        warmEnd = script.getWarmupSec();
-                    }
-                    java.util.Map<String, Double> nominalRates = resolveNominalRates(safeBaseOps, ops);
-                    java.util.Map<String, Double> nominalVus = resolveNominalVus(safeBaseOps, ops);
-                    List<StepPlan> extracted = ru.k6lab.core.k6config.StageStepExtractor.extract(
-                            finalConfig, warmEnd, nominalRates, nominalVus);
-                    if (extracted.size() >= 2) {
-                        steps = extracted;
-                    } else {
-                        List<StepPlan> singleWithRamp = ru.k6lab.core.k6config.StageStepExtractor.extractSingleStepWithRamp(
-                                finalConfig, warmEnd, nominalRates, nominalVus);
-                        if (!singleWithRamp.isEmpty()) {
-                            steps = singleWithRamp;
-                        } else {
-                            int minStartSec = minScenarioStartSec(finalConfig);
-                            int preHoldSec = Math.max(warmEnd, minStartSec);
-                            int ramp = (int) Math.min(preHoldSec, Math.max(0, spanSec - 1));
-                            double pct = built != null ? singleLevelPct(finalConfig, nominalRates, nominalVus) : 100.0;
-                            String lbl = pct == Math.rint(pct)
-                                    ? String.format(Locale.ROOT, "%.0f%%", pct)
-                                    : String.format(Locale.ROOT, "%.1f%%", pct);
-                            steps = List.of(new StepPlan(1, pct, ramp, (int) Math.max(1, Math.min(Integer.MAX_VALUE, spanSec - ramp)), lbl));
-                        }
-                    }
-                }
+                steps = extractSteps(script, safeBaseOps, ops, finalConfig, built != null, steps);
                 overridePaths = K6ConfigOverrides.paths(effectiveOverrides);
                 if (!overridePaths.isEmpty()) {
                     json = OVERRIDE_WRITER.writeValueAsString(finalConfig);
@@ -202,6 +179,58 @@ public class RunPlanner {
     }
 
     /**
+     * Извлекает ступени запуска из итогового (в т.ч. масштабированного по intensityPct) конфига k6 относительно 100% номинала скрипта.
+     */
+    public List<StepPlan> extractSteps(Script script, ScriptVersion version, List<LoadOperation> currentOps,
+                                       JsonNode effectiveConfig, boolean computeSinglePct) {
+        List<LoadOperation> baseActiveOps = (script == null || script.getId() == null) ? List.of()
+                : load.activeOf(version, load.operations(script.getId())).stream().filter(LoadOperation::isEnabled).toList();
+        return extractSteps(script, baseActiveOps, currentOps == null ? List.of() : currentOps,
+                effectiveConfig, computeSinglePct, List.of());
+    }
+
+    List<StepPlan> extractSteps(Script script, List<LoadOperation> baseActiveOps, List<LoadOperation> currentOps,
+                                JsonNode effectiveConfig, boolean computeSinglePct, List<StepPlan> fallbackSteps) {
+        long spanSec = ru.k6lab.core.k6config.ConfigDuration.of(effectiveConfig).totalSec();
+        if (spanSec <= 0) {
+            return fallbackSteps;
+        }
+        List<LoadOperation> safeCurrent = currentOps == null ? List.of() : currentOps;
+        int warmEnd = safeCurrent.stream()
+                .filter(LoadOperation::isEnabled)
+                .map(LoadOperation::toSpec)
+                .mapToInt(K6ConfigGenerator::warmupEndSec)
+                .max()
+                .orElse(0);
+        if (warmEnd == 0 && !computeSinglePct && script != null && script.getWarmupSec() > 0) {
+            warmEnd = script.getWarmupSec();
+        }
+        List<LoadOperation> nominalSource = (baseActiveOps != null && !baseActiveOps.isEmpty())
+                ? baseActiveOps
+                : (computeSinglePct ? safeCurrent : List.of());
+        java.util.Map<String, Double> nominalRates = resolveNominalRates(nominalSource, safeCurrent);
+        java.util.Map<String, Double> nominalVus = resolveNominalVus(nominalSource, safeCurrent);
+        List<StepPlan> extracted = ru.k6lab.core.k6config.StageStepExtractor.extract(
+                effectiveConfig, warmEnd, nominalRates, nominalVus);
+        if (extracted.size() >= 2) {
+            return extracted;
+        }
+        List<StepPlan> singleWithRamp = ru.k6lab.core.k6config.StageStepExtractor.extractSingleStepWithRamp(
+                effectiveConfig, warmEnd, nominalRates, nominalVus);
+        if (!singleWithRamp.isEmpty()) {
+            return singleWithRamp;
+        }
+        int minStartSec = minScenarioStartSec(effectiveConfig);
+        int preHoldSec = Math.max(warmEnd, minStartSec);
+        int ramp = (int) Math.min(preHoldSec, Math.max(0, spanSec - 1));
+        double pct = computeSinglePct ? singleLevelPct(effectiveConfig, nominalRates, nominalVus) : 100.0;
+        String lbl = pct == Math.rint(pct)
+                ? String.format(Locale.ROOT, "%.0f%%", pct)
+                : String.format(Locale.ROOT, "%.1f%%", pct);
+        return List.of(new StepPlan(1, pct, ramp, (int) Math.max(1, Math.min(Integer.MAX_VALUE, spanSec - ramp)), lbl));
+    }
+
+    /**
      * Номинальная интенсивность 100% из базовой модели нагрузки скрипта (load_operation):
      * учитываются операции с постоянным или однополочным целевым уровнем, чтобы многоступенчатый профиль
      * масштабировал проценты ступеней относительно 100% номинала, а не первой ступени.
@@ -214,15 +243,19 @@ public class RunPlanner {
         java.util.Map<String, Double> byExecFn = new java.util.LinkedHashMap<>();
         java.util.Set<String> ambiguousExecFns = new java.util.HashSet<>();
         for (LoadOperation bo : baseOps) {
-            if (!bo.isEnabled() || bo.getRatePerSec() <= 0 || !isSingleLevelBaseOp(bo)) {
+            if (!bo.isEnabled() || !isSingleLevelBaseOp(bo)) {
                 continue;
             }
-            out.put(bo.getName(), bo.getRatePerSec());
+            Double baseRate = singleLevelBaseRate(bo);
+            if (baseRate == null || baseRate <= 0) {
+                continue;
+            }
+            out.put(bo.getName(), baseRate);
             if (bo.getExecFn() != null) {
                 if (byExecFn.containsKey(bo.getExecFn())) {
                     ambiguousExecFns.add(bo.getExecFn());
                 } else {
-                    byExecFn.put(bo.getExecFn(), bo.getRatePerSec());
+                    byExecFn.put(bo.getExecFn(), baseRate);
                 }
             }
         }
@@ -235,6 +268,33 @@ public class RunPlanner {
             }
         }
         return out;
+    }
+
+    private static Double singleLevelBaseRate(LoadOperation bo) {
+        if (bo.getRatePerSec() > 0) {
+            return bo.getRatePerSec();
+        }
+        if (bo.getScenario() == null) {
+            return null;
+        }
+        String ex = bo.getExecutor();
+        if ("constant-arrival-rate".equals(ex)) {
+            Object rObj = bo.getScenario().get("rate");
+            double r = rObj instanceof Number n ? n.doubleValue() : 0;
+            double unit = Math.max(1e-9, ru.k6lab.core.k6config.ConfigDuration.seconds(
+                    bo.getScenario().getOrDefault("timeUnit", "1s"), 1.0));
+            return r > 0 ? r / unit : null;
+        }
+        if ("ramping-arrival-rate".equals(ex) && bo.getScenario().get("stages") instanceof Iterable<?> stages) {
+            double start = bo.getScenario().get("startRate") instanceof Number sr ? sr.doubleValue() : 0.0;
+            Double plateau = singleStagePlateauTarget(stages, start);
+            if (plateau != null && plateau > 0) {
+                double unit = Math.max(1e-9, ru.k6lab.core.k6config.ConfigDuration.seconds(
+                        bo.getScenario().getOrDefault("timeUnit", "1s"), 1.0));
+                return plateau / unit;
+            }
+        }
+        return null;
     }
 
     private static java.util.Map<String, Double> resolveNominalVus(List<LoadOperation> baseOps, List<LoadOperation> currentOps) {
@@ -302,16 +362,15 @@ public class RunPlanner {
             String name = e.getKey();
             JsonNode sc = e.getValue();
             String ex = sc.path("executor").asText("");
-            if ("constant-arrival-rate".equals(ex) && nominalRates.containsKey(name)) {
-                double unit = Math.max(1e-9, ru.k6lab.core.k6config.ConfigDuration.seconds(sc.path("timeUnit"), 1));
-                double rps = sc.path("rate").asDouble(0) / unit;
+            if (("constant-arrival-rate".equals(ex) || "ramping-arrival-rate".equals(ex)) && nominalRates.containsKey(name)) {
+                double rps = ru.k6lab.core.k6config.LiveControlPlan.scenarioArrivalRatePerSec(sc);
                 double nom = nominalRates.get(name);
                 if (rps > 0 && nom > 0) {
                     sumActualRps += rps;
                     sumNominalRps += nom;
                 }
-            } else if (("constant-vus".equals(ex) || "externally-controlled".equals(ex)) && nominalVus.containsKey(name)) {
-                double vus = sc.path("vus").asDouble(0);
+            } else if (("constant-vus".equals(ex) || "externally-controlled".equals(ex) || "ramping-vus".equals(ex)) && nominalVus.containsKey(name)) {
+                double vus = "ramping-vus".equals(ex) ? peakRampingVus(sc) : sc.path("vus").asDouble(0);
                 double nom = nominalVus.get(name);
                 if (vus > 0 && nom > 0) {
                     sumActualVus += vus;
@@ -326,6 +385,14 @@ public class RunPlanner {
             return Math.round((sumActualVus / sumNominalVus) * 1000.0) / 10.0;
         }
         return 100.0;
+    }
+
+    private static double peakRampingVus(JsonNode sc) {
+        double peak = sc.path("startVUs").asDouble(0);
+        for (JsonNode st : sc.path("stages")) {
+            peak = Math.max(peak, st.path("target").asDouble(0));
+        }
+        return peak;
     }
 
     private static Double singleLevelBaseVus(LoadOperation bo) {
@@ -391,44 +458,60 @@ public class RunPlanner {
     private void dataWarnings(Script script, ScriptVersion v, com.fasterxml.jackson.databind.JsonNode finalConfig,
                               GeneratedConfig gen, List<StepPlan> steps, int generators,
                               List<String> warnings, List<ScriptDataFile> files) {
-        if (v == null || files.stream().noneMatch(f -> f.getMode() == ScriptDataFile.Mode.SPLIT && f.isConsumed())) {
+        if (v == null || files == null) {
+            return;
+        }
+        List<ScriptDataFile> splitFiles = files.stream()
+                .filter(f -> f.getMode() == ScriptDataFile.Mode.SPLIT && f.isConsumed())
+                .toList();
+        if (splitFiles.isEmpty()) {
             return;
         }
         double total = IterationEstimator.totalFromConfig(finalConfig, gen, steps);
         double perGenerator = total / Math.max(1, generators);
-        byte[] zip = null;
         String sha = v.getSha256() == null ? "" : v.getSha256();
         long versionId = v.getId() == null ? 0L : v.getId();
-        for (ScriptDataFile f : files) {
-            if (f.getMode() != ScriptDataFile.Mode.SPLIT || !f.isConsumed()) {
-                continue;
-            }
+        java.util.Map<String, Long> rowsByPath = new java.util.LinkedHashMap<>();
+        java.util.Map<String, Boolean> uncachedTargets = new java.util.LinkedHashMap<>();
+        for (ScriptDataFile f : splitFiles) {
             DataRowCacheKey key = new DataRowCacheKey(versionId, sha, f.getPath(), f.isHasHeader());
             Long cached = versionId > 0 ? dataRowCountCache.get(key) : null;
-            long rows;
             if (cached != null) {
-                rows = cached;
+                rowsByPath.put(f.getPath(), cached);
             } else {
-                try {
-                    if (zip == null) {
-                        zip = scripts.zipBytes(v);
-                    }
-                } catch (IOException e) {
-                    return;
-                }
-                try {
-                    rows = DataFileStats.countRows(zip, f.getPath(), f.isHasHeader());
-                    if (versionId > 0) {
-                        if (dataRowCountCache.size() >= MAX_DATA_ROW_CACHE_SIZE) {
-                            dataRowCountCache.clear();
+                uncachedTargets.put(f.getPath(), f.isHasHeader());
+            }
+        }
+        if (!uncachedTargets.isEmpty()) {
+            java.io.InputStream zipStream;
+            try {
+                zipStream = scripts.openZipStream(v);
+            } catch (IOException e) {
+                return;
+            }
+            try (java.io.InputStream in = zipStream) {
+                java.util.Map<String, Long> counted = DataFileStats.countRowsBatch(in, uncachedTargets);
+                for (ScriptDataFile f : splitFiles) {
+                    if (uncachedTargets.containsKey(f.getPath())) {
+                        long rows = counted.getOrDefault(f.getPath(), -1L);
+                        rowsByPath.put(f.getPath(), rows);
+                        if (versionId > 0) {
+                            dataRowCountCache.put(new DataRowCacheKey(versionId, sha, f.getPath(), f.isHasHeader()), rows);
                         }
-                        dataRowCountCache.put(key, rows);
                     }
-                } catch (IOException e) {
-                    warnings.add("Не удалось прочитать файл данных " + f.getPath());
-                    continue;
+                }
+            } catch (IOException e) {
+                for (String path : uncachedTargets.keySet()) {
+                    warnings.add("Не удалось прочитать файл данных " + path);
                 }
             }
+        }
+        for (ScriptDataFile f : splitFiles) {
+            Long rowsObj = rowsByPath.get(f.getPath());
+            if (rowsObj == null) {
+                continue;
+            }
+            long rows = rowsObj;
             if (rows < 0) {
                 warnings.add("Файл данных " + f.getPath() + " отсутствует в версии v" + v.getNumber());
                 continue;

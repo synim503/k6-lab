@@ -230,7 +230,7 @@ public class StepResultService {
         }
         Map<String, String> vars = expected.isEmpty() ? Map.of() : varsForRun(run, snap);
         boolean hasEffectiveSteps = !effectiveSteps(run, snap == null ? RunSnapshot.EMPTY : snap).isEmpty();
-        if (d.prometheusOk() && !needsCustomChecksRecompute(d, expected, vars, hasEffectiveSteps)) {
+        if (d.prometheusOk() && !needsCustomChecksRecompute(d, expected, runId, vars, hasEffectiveSteps)) {
             return d;
         }
         ResultData rebuilt = build(run, snap);
@@ -309,6 +309,11 @@ public class StepResultService {
 
     static boolean needsCustomChecksRecompute(ResultData d, List<StepAnalysis.CustomCheck> expected,
                                               Map<String, String> vars, boolean hasEffectiveSteps) {
+        return needsCustomChecksRecompute(d, expected, 0L, vars, hasEffectiveSteps);
+    }
+
+    static boolean needsCustomChecksRecompute(ResultData d, List<StepAnalysis.CustomCheck> expected,
+                                              long runId, Map<String, String> vars, boolean hasEffectiveSteps) {
         if (expected.isEmpty()) {
             // если ранее были сохранённые кастомные проверки, а теперь их удалили — пересчитываем
             return d.steps() != null && d.steps().stream().anyMatch(s -> s.customChecks() != null && !s.customChecks().isEmpty());
@@ -317,7 +322,9 @@ public class StepResultService {
             return hasEffectiveSteps;
         }
         List<String> expSig = expected.stream()
-                .map(c -> CustomChartService.title(c.name(), vars) + "|" + c.promql() + "|" + c.normalizedCmp() + "|"
+                .map(c -> CustomChartService.title(c.name(), vars) + "|"
+                        + CustomChartService.substituteVariables(c.promql(), runId, vars) + "|"
+                        + c.normalizedCmp() + "|"
                         + c.threshold() + "|" + (c.unit() == null ? "" : c.unit()) + "|" + c.stepSla() + "|" + c.autoStop()
                         + "|" + c.normalizedAgg() + "|" + normSourceId(c.sourceId()))
                 .toList();
@@ -514,7 +521,9 @@ public class StepResultService {
         List<StepAnalysis.CustomCheck> customRules = getEffectiveCustomChecks(run, snap);
         Map<String, String> winVars = varsForRun(run, snap);
         String rulesSig = customRules.stream()
-                .map(c -> c.name() + "|" + c.promql() + "|" + c.normalizedCmp() + "|" + c.threshold()
+                .map(c -> CustomChartService.title(c.name(), winVars) + "|"
+                        + CustomChartService.substituteVariables(c.promql(), runId, winVars) + "|"
+                        + c.normalizedCmp() + "|" + c.threshold()
                         + "|" + (c.unit() == null ? "" : c.unit()) + "|" + c.stepSla() + "|" + c.autoStop()
                         + "|" + c.normalizedAgg() + "|" + normSourceId(c.sourceId()))
                 .reduce("", (a, b) -> a + ";" + b);
@@ -609,7 +618,9 @@ public class StepResultService {
                 }
                 List<ResultData.CustomMetricRow> notRunCustom = customRules.stream()
                         .map(cr -> new ResultData.CustomMetricRow(
-                                CustomChartService.title(cr.name(), vars), cr.promql(), cr.normalizedCmp(),
+                                CustomChartService.title(cr.name(), vars),
+                                CustomChartService.substituteVariables(cr.promql(), run.getId(), vars),
+                                cr.normalizedCmp(),
                                 cr.threshold(), cr.unit(), cr.stepSla(), cr.autoStop(),
                                 null, "", true, true, cr.normalizedAgg(), cr.sourceId()))
                         .toList();
@@ -656,7 +667,9 @@ public class StepResultService {
             if (winSec < MIN_WINDOW_SEC) {
                 List<ResultData.CustomMetricRow> notRunCustom = customRules.stream()
                         .map(cr -> new ResultData.CustomMetricRow(
-                                CustomChartService.title(cr.name(), vars), cr.promql(), cr.normalizedCmp(),
+                                CustomChartService.title(cr.name(), vars),
+                                CustomChartService.substituteVariables(cr.promql(), run.getId(), vars),
+                                cr.normalizedCmp(),
                                 cr.threshold(), cr.unit(), cr.stepSla(), cr.autoStop(),
                                 null, "", true, true, cr.normalizedAgg(), cr.sourceId()))
                         .toList();
@@ -1177,10 +1190,11 @@ public class StepResultService {
         List<StepAnalysis.CustomCheckResult> out = new ArrayList<>(rules.size());
         for (StepAnalysis.CustomCheck rule : rules) {
             long liveWin = Math.max(15, windowSec);
+            String varExpanded = CustomChartService.substituteVariables(rule.promql(), runId, vars);
             String q = CustomChartService.expand(rule.promql(), runId, liveWin, liveWin, vars);
             String renderedName = CustomChartService.title(rule.name(), vars);
             StepAnalysis.CustomCheck effectiveRule = new StepAnalysis.CustomCheck(
-                    renderedName, rule.promql(), rule.normalizedCmp(), rule.threshold(), rule.unit(),
+                    renderedName, varExpanded, rule.normalizedCmp(), rule.threshold(), rule.unit(),
                     rule.stepSla(), rule.autoStop(), rule.sourceId(), rule.normalizedAgg());
             boolean upperBound = "LTE".equals(effectiveRule.normalizedCmp()) || "LT".equals(effectiveRule.normalizedCmp());
             Double worstVal = null;
@@ -1253,7 +1267,7 @@ public class StepResultService {
             String q = CustomChartService.expand(rule.promql(), runId, evalWindow, rateWindow, cleanStepRange, vars);
             String renderedName = CustomChartService.title(rule.name(), vars);
             StepAnalysis.CustomCheck effectiveRule = new StepAnalysis.CustomCheck(
-                    renderedName, rule.promql(), rule.normalizedCmp(), rule.threshold(), rule.unit(),
+                    renderedName, varExpanded, rule.normalizedCmp(), rule.threshold(), rule.unit(),
                     rule.stepSla(), rule.autoStop(), rule.sourceId(), rule.normalizedAgg());
             boolean upperBound = effectiveRule.upperBound();
             Double resultVal = null;

@@ -73,13 +73,20 @@ public final class PromQueries {
     public enum FailureSource { HELPER, HTTP, CHECKS }
 
     private static String selector(String metric, long runId, String scenarioFilter) {
-        return selector(metric, runId, scenarioFilter, false);
+        return selector(metric, runId, scenarioFilter, false, false);
     }
 
     private static String selector(String metric, long runId, String scenarioFilter, boolean regex) {
+        return selector(metric, runId, scenarioFilter, regex, false);
+    }
+
+    private static String selector(String metric, long runId, String scenarioFilter, boolean regex, boolean excludeWarmup) {
         StringBuilder sb = new StringBuilder(metric).append("{test_run_id=\"").append(runId).append('"');
         if (scenarioFilter != null) {
             sb.append(regex ? ",scenario=~\"" : ",scenario=\"").append(escape(scenarioFilter)).append('"');
+        }
+        if (excludeWarmup) {
+            sb.append(",phase!=\"warmup\"");
         }
         return sb.append('}').toString();
     }
@@ -128,7 +135,7 @@ public final class PromQueries {
      */
     public static String percentileMs(Names n, boolean helper, int percentile, long runId, long rangeSec) {
         if (helper) {
-            return quantile(n.opDuration(), n.classic(), percentile, runId, null, false, rangeSec);
+            return quantile(n.opDuration(), n.classic(), percentile, runId, null, false, true, rangeSec);
         }
         // у сценариев без HTTP-запросов (gRPC, брокеры, SQL) http_req_duration нет: для них берётся время итерации, иначе SLA было бы «нет данных»
         return "(" + quantile(n.httpReqDuration(), n.classic(), percentile, runId, null, false, rangeSec) + ") or ("
@@ -163,13 +170,18 @@ public final class PromQueries {
 
     private static String quantile(String metric, boolean classicHistogram, int percentile, long runId,
                                    String scenarioFilter, boolean regex, long rangeSec) {
+        return quantile(metric, classicHistogram, percentile, runId, scenarioFilter, regex, false, rangeSec);
+    }
+
+    private static String quantile(String metric, boolean classicHistogram, int percentile, long runId,
+                                   String scenarioFilter, boolean regex, boolean excludeWarmup, long rangeSec) {
         if (classicHistogram) {
             // классические корзины: суммируем по всем генераторам с сохранением le, затем квантиль
             return "histogram_quantile(" + (percentile / 100.0) + ", sum by (scenario, le) (increase("
-                    + selector(metric + "_bucket", runId, scenarioFilter, regex) + "[" + range(rangeSec) + "]))) * 1000";
+                    + selector(metric + "_bucket", runId, scenarioFilter, regex, excludeWarmup) + "[" + range(rangeSec) + "]))) * 1000";
         }
         return "histogram_quantile(" + (percentile / 100.0) + ", sum by (scenario) (increase("
-                + selector(metric, runId, scenarioFilter, regex) + "[" + range(rangeSec) + "]))) * 1000";
+                + selector(metric, runId, scenarioFilter, regex, excludeWarmup) + "[" + range(rangeSec) + "]))) * 1000";
     }
 
     /** Фактическая интенсивность, оп/с, по операциям. */
@@ -183,9 +195,9 @@ public final class PromQueries {
         String r = range(rangeSec);
         return switch (source) {
             case HELPER -> {
-                String count = "sum by (scenario) (increase(" + selector(n.opCount(), runId, null) + "[" + r + "]))";
+                String count = "sum by (scenario) (increase(" + selector(n.opCount(), runId, null, false, true) + "[" + r + "]))";
                 // при нуле ошибок серия opErrors отсутствует: fallback на 0% только если в окне реально были операции (> 0), иначе «нет данных»
-                yield "100 * (sum by (scenario) (increase(" + selector(n.opErrors(), runId, null) + "[" + r
+                yield "100 * (sum by (scenario) (increase(" + selector(n.opErrors(), runId, null, false, true) + "[" + r
                         + "])) / (" + count + " > 0) or ((" + count + ") > 0) * 0)";
             }
             case HTTP -> {

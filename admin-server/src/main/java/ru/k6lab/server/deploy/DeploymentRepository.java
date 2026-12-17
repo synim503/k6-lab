@@ -42,10 +42,18 @@ public interface DeploymentRepository extends JpaRepository<Deployment, Long> {
 
     Optional<Deployment> findFirstByGeneratorIdAndStatusIn(Long generatorId, List<Deployment.Status> statuses);
 
+    List<Deployment> findByGeneratorIdAndStatus(Long generatorId, Deployment.Status status);
+
     List<Deployment> findByStatusIn(List<Deployment.Status> statuses);
 
     @Modifying
     @Query("update Deployment d set d.status = ru.k6lab.server.deploy.Deployment.Status.PENDING "
             + "where d.id = :id and d.status = ru.k6lab.server.deploy.Deployment.Status.WAITING_HOST_KEY")
     int claimHostKeyConfirm(@Param("id") Long id);
+
+    @Modifying
+    @Query("update Deployment d set d.status = ru.k6lab.server.deploy.Deployment.Status.FAILED, "
+            + "d.error = :error, d.finishedAt = :now "
+            + "where d.id = :id and d.status = ru.k6lab.server.deploy.Deployment.Status.WAITING_HOST_KEY")
+    int claimHostKeyCancel(@Param("id") Long id, @Param("error") String error, @Param("now") java.time.Instant now);
 }

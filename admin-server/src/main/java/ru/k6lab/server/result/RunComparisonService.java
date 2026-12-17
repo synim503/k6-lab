@@ -1,6 +1,8 @@
 package ru.k6lab.server.result;
 
+import org.springframework.beans.factory.annotation.Autowired;
 import org.springframework.data.domain.PageRequest;
+import org.springframework.jdbc.core.JdbcTemplate;
 import org.springframework.stereotype.Service;
 import ru.k6lab.core.runstate.RunStatus;
 import ru.k6lab.server.run.Run;
@@ -8,6 +10,7 @@ import ru.k6lab.server.run.RunRepository;
 import ru.k6lab.server.run.RunService;
 import ru.k6lab.server.run.RunSnapshot;
 
+import java.sql.Timestamp;
 import java.time.Duration;
 import java.time.Instant;
 import java.util.ArrayList;
@@ -30,11 +33,23 @@ public class RunComparisonService {
     private final RunRepository runRepo;
     private final RunService runService;
     private final StepResultService stepResults;
+    private final JdbcTemplate jdbc;
 
     public RunComparisonService(RunRepository runRepo, RunService runService, StepResultService stepResults) {
+        this(runRepo, runService, stepResults, null);
+    }
+
+    @Autowired
+    public RunComparisonService(RunRepository runRepo, RunService runService, StepResultService stepResults,
+                                JdbcTemplate jdbc) {
         this.runRepo = runRepo;
         this.runService = runService;
         this.stepResults = stepResults;
+        this.jdbc = jdbc;
+    }
+
+    private record TrendRunRow(long id, Instant startedAt, Instant queuedAt, String status,
+                               String conclusion, boolean baseline, String profileName, Integer versionNumber) {
     }
 
     /** Сравнение выбранных прогонов (до 10 за раз) в порядке переданных {@code ids}. */
@@ -79,7 +94,121 @@ public class RunComparisonService {
 
     /** Исторические тренды завершённых запусков скрипта с фильтрацией по профилю нагрузки. */
     public Map<String, Object> trends(Long scriptId, String profileName, int limit) {
-        int safeLimit = Math.max(5, Math.min(100, limit));
+        int safeLimit = Math.max(2, Math.min(100, limit));
+        if (jdbc == null) {
+            return trendsLegacy(scriptId, profileName, safeLimit);
+        }
+
+        Set<String> profileNames = new LinkedHashSet<>();
+        boolean[] hasBaseRuns = {false};
+        jdbc.query("""
+                select nullif(btrim(request ->> 'loadProfileName'), '') as prof_name,
+                       max(id) as last_id
+                from run
+                where script_id = ?
+                  and status in ('FINISHED', 'FAILED', 'ABORTED')
+                group by nullif(btrim(request ->> 'loadProfileName'), '')
+                order by last_id desc
+                """, rs -> {
+            String pName = rs.getString("prof_name");
+            if (pName == null) {
+                hasBaseRuns[0] = true;
+            } else {
+                profileNames.add(pName);
+            }
+        }, scriptId);
+
+        List<String> profiles = new ArrayList<>();
+        if (hasBaseRuns[0]) {
+            profiles.add(BASE_LOAD_LABEL);
+        }
+        profiles.addAll(profileNames);
+
+        String filter = profileName == null ? "" : profileName.trim();
+        StringBuilder sql = new StringBuilder("""
+                select id,
+                       started_at,
+                       queued_at,
+                       status,
+                       conclusion,
+                       baseline,
+                       nullif(btrim(request ->> 'loadProfileName'), '') as profile_name,
+                       snapshot -> 'script' ->> 'versionNumber' as version_number
+                from run
+                where script_id = ?
+                  and status in ('FINISHED', 'FAILED', 'ABORTED')
+                """);
+        List<Object> sqlArgs = new ArrayList<>(3);
+        sqlArgs.add(scriptId);
+        if (!filter.isEmpty()) {
+            if (BASE_LOAD_LABEL.equalsIgnoreCase(filter) || "__base__".equalsIgnoreCase(filter)) {
+                sql.append(" and nullif(btrim(request ->> 'loadProfileName'), '') is null");
+            } else {
+                sql.append(" and lower(btrim(request ->> 'loadProfileName')) = lower(?)");
+                sqlArgs.add(filter);
+            }
+        }
+        sql.append(" order by id desc limit ?");
+        sqlArgs.add(safeLimit);
+
+        List<TrendRunRow> rows = jdbc.query(sql.toString(), (rs, rowNum) -> {
+            Timestamp sa = rs.getTimestamp("started_at");
+            Timestamp qa = rs.getTimestamp("queued_at");
+            return new TrendRunRow(
+                    rs.getLong("id"),
+                    sa != null ? sa.toInstant() : null,
+                    qa != null ? qa.toInstant() : null,
+                    rs.getString("status"),
+                    rs.getString("conclusion"),
+                    rs.getBoolean("baseline"),
+                    rs.getString("profile_name"),
+                    parseVersionNumber(rs.getString("version_number"))
+            );
+        }, sqlArgs.toArray());
+        rows.sort(Comparator.comparingLong(TrendRunRow::id));
+
+        Map<Long, ResultData> resultById = stepResults.loadMany(rows.stream().map(TrendRunRow::id).toList());
+
+        List<Map<String, Object>> points = new ArrayList<>(rows.size());
+        for (TrendRunRow r : rows) {
+            ResultData data = resultById.get(r.id());
+            SummaryMetrics sm = summarize(data);
+
+            Map<String, Object> pt = new LinkedHashMap<>();
+            pt.put("runId", r.id());
+            pt.put("startedAt", r.startedAt() != null ? r.startedAt().toString()
+                    : (r.queuedAt() != null ? r.queuedAt().toString() : null));
+            pt.put("versionNumber", r.versionNumber());
+            pt.put("profileName", r.profileName() != null ? r.profileName() : BASE_LOAD_LABEL);
+            pt.put("status", r.status());
+            pt.put("conclusion", r.conclusion());
+            pt.put("baseline", r.baseline());
+            pt.put("maxOkRps", sm.maxOkRps());
+            pt.put("avgRps", sm.avgRps());
+            pt.put("p95Ms", sm.p95Ms());
+            pt.put("p99Ms", sm.p99Ms());
+            pt.put("errorPct", sm.errorPct());
+            points.add(pt);
+        }
+
+        Map<String, Object> resp = new LinkedHashMap<>();
+        resp.put("profiles", profiles);
+        resp.put("points", points);
+        return resp;
+    }
+
+    private static Integer parseVersionNumber(String raw) {
+        if (raw == null || raw.isBlank()) {
+            return null;
+        }
+        try {
+            return Integer.parseInt(raw.strip());
+        } catch (NumberFormatException e) {
+            return null;
+        }
+    }
+
+    private Map<String, Object> trendsLegacy(Long scriptId, String profileName, int safeLimit) {
         List<Run> candidates = runRepo.findByScriptIdAndStatusInOrderByIdDesc(
                 scriptId,
                 List.of(RunStatus.FINISHED, RunStatus.FAILED, RunStatus.ABORTED),

@@ -1,18 +1,26 @@
 package ru.k6lab.server.ssh;
 
+import jakarta.annotation.PreDestroy;
 import org.apache.sshd.client.SshClient;
+import org.apache.sshd.client.auth.password.UserAuthPasswordFactory;
+import org.apache.sshd.client.auth.pubkey.UserAuthPublicKeyFactory;
+import org.apache.sshd.client.future.ConnectFuture;
 import org.apache.sshd.client.keyverifier.ServerKeyVerifier;
 import org.apache.sshd.client.session.ClientSession;
-import org.apache.sshd.core.CoreModuleProperties;
+import org.apache.sshd.common.AttributeRepository;
 import org.apache.sshd.common.NamedResource;
 import org.apache.sshd.common.config.keys.KeyUtils;
-import org.apache.sshd.common.keyprovider.KeyIdentityProvider;
 import org.apache.sshd.common.config.keys.PublicKeyEntry;
+import org.apache.sshd.common.keyprovider.KeyIdentityProvider;
+import org.apache.sshd.common.session.Session;
 import org.apache.sshd.common.session.SessionContext;
+import org.apache.sshd.common.session.SessionListener;
 import org.apache.sshd.common.util.net.SshdSocketAddress;
 import org.apache.sshd.common.util.security.SecurityUtils;
+import org.apache.sshd.core.CoreModuleProperties;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
+import org.springframework.beans.factory.DisposableBean;
 import org.springframework.stereotype.Service;
 import ru.k6lab.server.ssh.SshExceptions.HostKeyMismatch;
 import ru.k6lab.server.ssh.SshExceptions.HostKeyUnconfirmed;
@@ -34,14 +42,89 @@ import java.util.concurrent.atomic.AtomicReference;
  * несовпадение с подтверждённым -> {@link HostKeyMismatch} (операция прерывается).
  */
 @Service
-public class SshConnector {
+public class SshConnector implements DisposableBean, AutoCloseable {
 
     private static final Logger log = LoggerFactory.getLogger(SshConnector.class);
+    private static final AttributeRepository.AttributeKey<ServerKeyVerifier> VERIFIER_KEY =
+            new AttributeRepository.AttributeKey<>();
+    private static final ThreadLocal<ServerKeyVerifier> PENDING_VERIFIER = new ThreadLocal<>();
 
     private final KnownHostService knownHosts;
+    private volatile SshClient client;
 
     public SshConnector(KnownHostService knownHosts) {
         this.knownHosts = knownHosts;
+    }
+
+    private SshClient ensureClient() {
+        SshClient cur = this.client;
+        if (cur != null && cur.isStarted()) {
+            return cur;
+        }
+        synchronized (this) {
+            cur = this.client;
+            if (cur != null && cur.isStarted()) {
+                return cur;
+            }
+            SshClient c = SshClient.setUpDefaultClient();
+            CoreModuleProperties.IO_CONNECT_TIMEOUT.set(c, Duration.ofSeconds(60));
+            CoreModuleProperties.AUTH_TIMEOUT.set(c, Duration.ofSeconds(60));
+            CoreModuleProperties.IDLE_TIMEOUT.set(c, Duration.ofMinutes(35));
+            CoreModuleProperties.HEARTBEAT_INTERVAL.set(c, Duration.ofSeconds(20));
+            c.addSessionListener(new SessionListener() {
+                @Override
+                public void sessionCreated(Session session) {
+                    if (session instanceof ClientSession cs) {
+                        ServerKeyVerifier v = cs.getConnectionContext() != null
+                                ? cs.getConnectionContext().getAttribute(VERIFIER_KEY)
+                                : null;
+                        if (v == null) {
+                            v = PENDING_VERIFIER.get();
+                        }
+                        if (v != null) {
+                            cs.setAttribute(VERIFIER_KEY, v);
+                        }
+                    }
+                }
+            });
+            c.setServerKeyVerifier((clientSession, remoteAddress, serverKey) -> {
+                ServerKeyVerifier v = clientSession.getAttribute(VERIFIER_KEY);
+                if (v == null && clientSession.getConnectionContext() != null) {
+                    v = clientSession.getConnectionContext().getAttribute(VERIFIER_KEY);
+                }
+                return v != null && v.verifyServerKey(clientSession, remoteAddress, serverKey);
+            });
+            // По умолчанию MINA пробует ключи из ~/.ssh пользователя ОС, под которым работает админка: это и утечка чужих
+            // идентичностей на целевые хосты, и исчерпание MaxAuthTries до проверки пароля. Используем только учётку из БД.
+            c.setKeyIdentityProvider(KeyIdentityProvider.EMPTY_KEYS_PROVIDER);
+            c.setUserAuthFactories(List.of(
+                    UserAuthPublicKeyFactory.INSTANCE,
+                    UserAuthPasswordFactory.INSTANCE));
+            c.start();
+            this.client = c;
+            return c;
+        }
+    }
+
+    @PreDestroy
+    @Override
+    public synchronized void close() {
+        SshClient c = this.client;
+        this.client = null;
+        if (c != null) {
+            try {
+                c.close(true).await(2000L);
+            } catch (Exception ignored) {
+                // best-effort
+            } finally {
+                c.stop();
+            }
+        }
+    }
+
+    @Override
+    public void destroy() {
+        close();
     }
 
     private static final int MAX_JUMP_DEPTH = 4;
@@ -83,30 +166,30 @@ public class SshConnector {
                                          ResolvedCredential cred, Duration timeout, List<AutoCloseable> closers)
             throws Exception {
         HostKeyVerifier verifier = new HostKeyVerifier(identityHost, identityPort);
-        SshClient client = SshClient.setUpDefaultClient();
-        CoreModuleProperties.IO_CONNECT_TIMEOUT.set(client, timeout);
-        CoreModuleProperties.AUTH_TIMEOUT.set(client, timeout);
-        CoreModuleProperties.IDLE_TIMEOUT.set(client, Duration.ofMinutes(35));
-        CoreModuleProperties.HEARTBEAT_INTERVAL.set(client, Duration.ofSeconds(20));
-        client.setServerKeyVerifier(verifier);
-        // По умолчанию MINA пробует ключи из ~/.ssh пользователя ОС, под которым работает админка: это и утечка чужих
-        // идентичностей на целевые хосты, и исчерпание MaxAuthTries до проверки пароля. Используем только учётку из БД.
-        client.setKeyIdentityProvider(KeyIdentityProvider.EMPTY_KEYS_PROVIDER);
-        client.setUserAuthFactories(java.util.List.of(
-                org.apache.sshd.client.auth.pubkey.UserAuthPublicKeyFactory.INSTANCE,
-                org.apache.sshd.client.auth.password.UserAuthPasswordFactory.INSTANCE));
-        client.start();
-        closers.add(() -> {
-            try {
-                client.close(true).await(2000L);
-            } finally {
-                client.stop();
-            }
-        });
+        SshClient sshClient = ensureClient();
+        AttributeRepository connCtx = AttributeRepository.ofKeyValuePair(VERIFIER_KEY, verifier);
         try {
-            ClientSession session = client.connect(cred.username(), connectHost, connectPort)
-                    .verify(timeout).getClientSession();
+            ConnectFuture cf;
+            PENDING_VERIFIER.set(verifier);
+            try {
+                cf = sshClient.connect(cred.username(), connectHost, connectPort, connCtx);
+            } finally {
+                PENDING_VERIFIER.remove();
+            }
+            ClientSession session;
+            try {
+                session = cf.verify(timeout).getClientSession();
+            } catch (Exception connectEx) {
+                cf.cancel();
+                ClientSession partial = cf.getSession();
+                if (partial != null) {
+                    partial.close(true);
+                }
+                throw connectEx;
+            }
             closers.add(() -> session.close(true).await(1500L));
+            session.setAttribute(VERIFIER_KEY, verifier);
+            CoreModuleProperties.AUTH_TIMEOUT.set(session, timeout);
             if (cred.authType() == SshCredential.AuthType.KEY) {
                 for (KeyPair kp : loadKeys(cred)) {
                     session.addPublicKeyIdentity(kp);

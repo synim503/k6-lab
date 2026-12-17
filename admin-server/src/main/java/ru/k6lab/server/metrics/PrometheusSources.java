@@ -13,6 +13,7 @@ import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
 import java.util.Optional;
+import java.util.concurrent.ConcurrentHashMap;
 
 /**
  * Источники Prometheus для PromQL. Основной (id = null) - из настроек, туда же k6 пишет метрики (remote write);
@@ -35,6 +36,17 @@ public class PrometheusSources {
     private record Row(Source source, byte[] secret) {
     }
 
+    private record CachedSource(String name, SettingsService.Prometheus resolved) {
+        static CachedSource missing(long id) {
+            return new CachedSource(
+                    "удалённый источник #" + id,
+                    new SettingsService.Prometheus(null, null, SettingsService.AuthType.NONE, null, null)
+            );
+        }
+    }
+
+    private static final int MAX_CACHE_ENTRIES = 1024;
+
     private static final RowMapper<Row> ROWS = (rs, n) -> {
         SettingsService.AuthType t;
         try {
@@ -51,6 +63,7 @@ public class PrometheusSources {
     private final SecretCipher cipher;
     private final SettingsService settings;
     private final AuditService audit;
+    private final ConcurrentHashMap<Long, CachedSource> resolvedCache = new ConcurrentHashMap<>();
 
     public PrometheusSources(JdbcTemplate jdbc, SecretCipher cipher, SettingsService settings, AuditService audit) {
         this.jdbc = jdbc;
@@ -86,9 +99,7 @@ public class PrometheusSources {
         if (sourceId == null || sourceId <= 0) {
             return settings.prometheus();
         }
-        return row(sourceId).map(r -> new SettingsService.Prometheus(null, r.source().queryUrl(), r.source().authType(), r.source().user(),
-                r.secret() == null || r.secret().length == 0 ? null : cipher.decrypt(r.secret())))
-                .orElseGet(() -> new SettingsService.Prometheus(null, null, SettingsService.AuthType.NONE, null, null));
+        return cached(sourceId).resolved();
     }
 
     /** Имя источника для подписей; null/0 - «Основной». */
@@ -96,7 +107,36 @@ public class PrometheusSources {
         if (sourceId == null || sourceId <= 0) {
             return MAIN_NAME;
         }
-        return find(sourceId).map(Source::name).orElse("удалённый источник #" + sourceId);
+        return cached(sourceId).name();
+    }
+
+    public void invalidateCache() {
+        resolvedCache.clear();
+    }
+
+    private CachedSource cached(long id) {
+        CachedSource hit = resolvedCache.get(id);
+        if (hit != null) {
+            return hit;
+        }
+        if (resolvedCache.size() >= MAX_CACHE_ENTRIES) {
+            resolvedCache.clear();
+        }
+        return resolvedCache.computeIfAbsent(id, this::loadCached);
+    }
+
+    private CachedSource loadCached(long id) {
+        return row(id)
+                .map(r -> new CachedSource(
+                        r.source().name(),
+                        new SettingsService.Prometheus(
+                                null,
+                                r.source().queryUrl(),
+                                r.source().authType(),
+                                r.source().user(),
+                                r.secret() == null || r.secret().length == 0 ? null : cipher.decrypt(r.secret())
+                        )))
+                .orElseGet(() -> CachedSource.missing(id));
     }
 
     /** Создаёт (id = null) или обновляет источник; пустой секрет при обновлении = не менять. */
@@ -140,6 +180,7 @@ public class PrometheusSources {
                         + "where id = ?", n, url, t.name(), t == SettingsService.AuthType.NONE ? null : u, keep, id);
                 savedId = id;
             }
+            resolvedCache.clear();
             audit.record(id == null ? "prometheus.source.create" : "prometheus.source.update", "prometheus_source", String.valueOf(savedId),
                     Map.of("name", n, "url", url));
             return find(savedId).orElseThrow();
@@ -151,6 +192,7 @@ public class PrometheusSources {
     public boolean delete(long id) {
         Optional<Source> s = find(id);
         int n = jdbc.update("delete from prometheus_source where id = ?", id);
+        resolvedCache.clear();
         if (n > 0) {
             audit.record("prometheus.source.delete", "prometheus_source", String.valueOf(id), Map.of("name", s.map(Source::name).orElse("")));
         }

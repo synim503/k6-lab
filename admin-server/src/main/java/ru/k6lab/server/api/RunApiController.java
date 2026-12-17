@@ -495,12 +495,17 @@ public class RunApiController {
         );
     }
 
+    public Map<String, Object> runLogs(Long id, int limit, Long generatorId, Long afterId) {
+        return runLogs(id, limit, generatorId, afterId, null);
+    }
+
     @GetMapping("/runs/{id}/logs")
     public Map<String, Object> runLogs(@PathVariable Long id,
                                        @RequestParam(defaultValue = "400") int limit,
                                        @RequestParam(required = false) Long generatorId,
-                                       @RequestParam(required = false) Long afterId) {
-        List<RunLogService.Row> rows = runLogs.tail(id, Math.min(2000, Math.max(50, limit)), generatorId, afterId);
+                                       @RequestParam(required = false) Long afterId,
+                                       @RequestParam(required = false) String level) {
+        List<RunLogService.Row> rows = runLogs.tail(id, Math.min(2000, Math.max(50, limit)), generatorId, afterId, level);
         var mapped = rows.stream()
                 .map(r -> {
                     Map<String, Object> lm = new LinkedHashMap<>();

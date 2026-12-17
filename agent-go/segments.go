@@ -247,6 +247,9 @@ func splitData(ctx context.Context, path string, start, end Fraction, header boo
 	if err = ctx.Err(); err != nil {
 		return
 	}
+	if from == 0 && to == total {
+		return total, from, to, nil
+	}
 	in, err := os.Open(path)
 	if err != nil {
 		return

@@ -31,6 +31,7 @@ import {
   CardHeader,
   Input,
   Modal,
+  openModalStack,
   Select,
   Spinner,
   Switch,
@@ -38,7 +39,7 @@ import {
 } from '@/components/ui/primitives';
 import { useConfirm } from '@/components/ui/ConfirmContext';
 import { useAuth } from '@/context/AuthContext';
-import { confirmDiscardIfDirty, useUnsavedChangesGuard } from '@/hooks/useUnsavedChangesGuard';
+import { confirmDiscardIfDirty, requestGuardedNavigate, useUnsavedChangesGuard } from '@/hooks/useUnsavedChangesGuard';
 import { MonacoEditor } from '@/components/ui/MonacoEditor';
 import { PromqlEditor } from '@/components/ui/PromqlEditor';
 import { normalizeSourceId } from '@/components/ui/PromSourceSelect';
@@ -1262,8 +1263,7 @@ function LoadStudioPageInner() {
   const dirtyRef = useRef(false);
   dirtyRef.current = dirty;
   const hydratedTargetKeyRef = useRef<string>('');
-
-  useUnsavedChangesGuard(canEdit && dirty);
+  const [hydratedTargetKey, setHydratedTargetKey] = useState<string>('');
 
   const invalidateScheduleCatalogCaches = useCallback(() => {
     qc.invalidateQueries({ queryKey: ['schedule-catalog-for-batch'] });
@@ -1337,7 +1337,34 @@ function LoadStudioPageInner() {
   const [reqInfo, setReqInfo] = useState<{ maxVus: string; totalDuration: string } | null>(null);
   const [reqLoading, setReqLoading] = useState(false);
 
-  const hydrateFromServer = useCallback((st: any) => {
+  const currentTargetKey = `${id ?? ''}:${loadState?.loadedProfileId ?? 'base'}`;
+  const isRawConfigDirty =
+    hydratedTargetKey === currentTargetKey &&
+    !loadState?.loadedProfileId &&
+    loadState?.plan != null &&
+    editedConfig !== (loadState.plan.configJson || '');
+  const isRawConfigDirtyRef = useRef(false);
+  isRawConfigDirtyRef.current = isRawConfigDirty;
+
+  const hasUnsavedChanges = dirty || isRawConfigDirty;
+  useUnsavedChangesGuard(canEdit && hasUnsavedChanges);
+
+  useEffect(() => {
+    if (!Array.isArray(loadState?.profiles)) return;
+    const validIds = new Set<number>(loadState.profiles.map((p: any) => p.id));
+    setSelectedProfIds((prev) => {
+      if (prev.size === 0) return prev;
+      let changed = false;
+      const next = new Set<number>();
+      for (const pid of prev) {
+        if (validIds.has(pid)) next.add(pid);
+        else changed = true;
+      }
+      return changed ? next : prev;
+    });
+  }, [loadState?.profiles]);
+
+  const hydrateFromServer = useCallback((st: any, preserveEditedConfig = false) => {
     const f = st.form || {};
     const nextOps = (f.ops || []).map((o: any) => {
       const sc =
@@ -1406,7 +1433,9 @@ function LoadStudioPageInner() {
       setWarmupOn(false);
     }
 
-    setEditedConfig(st.plan?.configJson || '');
+    if (!preserveEditedConfig) {
+      setEditedConfig(st.plan?.configJson || '');
+    }
     setReqInfo(null);
     dirtyRef.current = false;
     setDirty(false);
@@ -1425,11 +1454,16 @@ function LoadStudioPageInner() {
   useEffect(() => {
     if (!loadState) return;
     const nextTargetKey = `${id ?? ''}:${loadState.loadedProfileId ?? 'base'}`;
-    if (dirtyRef.current && hydratedTargetKeyRef.current === nextTargetKey) {
+    const sameTarget = hydratedTargetKeyRef.current === nextTargetKey;
+    if (dirtyRef.current && sameTarget) {
+      if (!isRawConfigDirtyRef.current) {
+        setEditedConfig(loadState.plan?.configJson || '');
+      }
       return;
     }
     hydratedTargetKeyRef.current = nextTargetKey;
-    hydrateFromServer(loadState);
+    setHydratedTargetKey(nextTargetKey);
+    hydrateFromServer(loadState, sameTarget && isRawConfigDirtyRef.current);
   }, [loadState, id, hydrateFromServer]);
 
   const toggleGlobalWarmup = (nextOn: boolean) => {
@@ -1514,8 +1548,12 @@ function LoadStudioPageInner() {
       });
       toast.success(res.message || 'Нагрузка сохранена');
       dirtyRef.current = false;
+      isRawConfigDirtyRef.current = false;
       setDirty(false);
-      hydratedTargetKeyRef.current = `${id ?? ''}:base`;
+      setEditedConfig(res.plan?.configJson || '');
+      const baseKey = `${id ?? ''}:base`;
+      hydratedTargetKeyRef.current = baseKey;
+      setHydratedTargetKey(baseKey);
       qc.setQueryData(['script-load', id, null], res);
       if (profileParam) {
         setSearchParams({});
@@ -1543,9 +1581,11 @@ function LoadStudioPageInner() {
       toast.error('Введите название профиля');
       return null;
     }
+    const profilesList: any[] = loadState?.profiles || [];
+    const currentPid = loadState?.loadedProfileId ?? null;
     if (asNew) {
       const existingNames = new Set(
-        (loadState?.profiles || []).map((p: any) => String(p.name || '').trim().toLowerCase())
+        profilesList.map((p: any) => String(p.name || '').trim().toLowerCase())
       );
       const curLoadedName = String(loadState?.loadedProfileName || '').trim();
       if (curLoadedName && name.toLowerCase() === curLoadedName.toLowerCase()) {
@@ -1557,16 +1597,27 @@ function LoadStudioPageInner() {
         }
         name = candidate;
         setProfileName(name);
-      } else if (existingNames.has(name.toLowerCase())) {
-        const ok = await confirm({
-          title: 'Профиль с таким именем уже существует',
-          message: `Профиль «${name}» уже есть у этого скрипта. Перезаписать его текущими настройками?`,
-          confirmText: 'Перезаписать',
-          variant: 'warning',
-        });
-        if (!ok) return null;
       }
     }
+
+    const colliding = profilesList.find(
+      (p: any) =>
+        String(p.name || '').trim().toLowerCase() === name.toLowerCase() &&
+        (asNew || currentPid == null || String(p.id) !== String(currentPid))
+    );
+
+    let targetProfileId: number | null = asNew ? null : currentPid;
+    if (colliding) {
+      const ok = await confirm({
+        title: 'Профиль с таким именем уже существует',
+        message: `Профиль «${colliding.name || name}» уже есть у этого скрипта. Перезаписать его текущими настройками?`,
+        confirmText: 'Перезаписать',
+        variant: 'warning',
+      });
+      if (!ok) return null;
+      targetProfileId = colliding.id ?? null;
+    }
+
     setSaving(true);
     try {
       const payload = buildPayloadForm();
@@ -1575,15 +1626,19 @@ function LoadStudioPageInner() {
         body: {
           profileName: name,
           folder: profileFolder.trim(),
-          profileId: asNew ? null : (loadState?.loadedProfileId ?? null),
+          profileId: targetProfileId,
           ...payload,
         },
       });
       toast.success(res.message || (asNew ? 'Новый профиль создан' : 'Профиль сохранён'));
       dirtyRef.current = false;
+      isRawConfigDirtyRef.current = false;
       setDirty(false);
+      setEditedConfig(res.plan?.configJson || '');
       const pidStr = String(res.savedProfileId);
-      hydratedTargetKeyRef.current = `${id ?? ''}:${res.savedProfileId ?? 'base'}`;
+      const nextKey = `${id ?? ''}:${res.savedProfileId ?? 'base'}`;
+      hydratedTargetKeyRef.current = nextKey;
+      setHydratedTargetKey(nextKey);
       setSearchParams({ profile: pidStr });
       qc.setQueryData(['script-load', id, pidStr], res);
       qc.invalidateQueries({
@@ -1609,17 +1664,35 @@ function LoadStudioPageInner() {
     }
   };
 
+  const handleSaveRawConfig = async () => {
+    if (loadState?.loadedProfileId != null) return;
+    try {
+      const res = await apiFetch(`/api/v1/scripts/${id}/load/k6-config`, {
+        method: 'POST',
+        body: { config: editedConfig },
+      });
+      toast.success(res.message);
+      isRawConfigDirtyRef.current = false;
+      setEditedConfig(res.plan?.configJson || '');
+      qc.setQueryData(['script-load', id, profileParam], res);
+    } catch (err: any) {
+      toast.error(err.message);
+    }
+  };
+
   // Ctrl+S / Cmd+S shortcut
   const saveActionRef = useRef<() => void>(() => {});
   saveActionRef.current = () => {
     if (saving || !canEdit) return;
     if (loadState?.loadedProfileId) void handleSaveProfile();
+    else if (!dirty && isRawConfigDirty && loadState?.plan?.configJson) void handleSaveRawConfig();
     else void handleSaveBase();
   };
 
   useEffect(() => {
     const onKeyDown = (e: KeyboardEvent) => {
-      if ((e.ctrlKey || e.metaKey) && e.key.toLowerCase() === 's') {
+      if (e.defaultPrevented || openModalStack.length > 0) return;
+      if ((e.ctrlKey || e.metaKey) && (e.key.toLowerCase() === 's' || e.key === 'ы' || e.key === 'Ы')) {
         e.preventDefault();
         saveActionRef.current();
       }
@@ -1684,7 +1757,9 @@ function LoadStudioPageInner() {
       setBasePushModalOpen(false);
       toast.success(res.message);
       dirtyRef.current = false;
+      isRawConfigDirtyRef.current = false;
       setDirty(false);
+      setEditedConfig(res.plan?.configJson || '');
       qc.setQueryData(['script-load', id, profileParam], res);
       qc.invalidateQueries({
         predicate: (q) =>
@@ -2245,7 +2320,7 @@ function LoadStudioPageInner() {
       ? `/scripts/${script.id}/run?profile=${loadedProfileId}`
       : `/scripts/${script.id}/run`;
     if (!dirty) {
-      navigate(targetUrl);
+      void requestGuardedNavigate(targetUrl, navigate);
       return;
     }
     const saveFirst = await confirm({
@@ -2422,7 +2497,7 @@ function LoadStudioPageInner() {
               {nav.label}
             </a>
           ))}
-          {canEdit && dirty && (
+          {canEdit && hasUnsavedChanges && (
             <span className="ml-auto inline-flex items-center gap-1 rounded-full bg-amber-100 px-2.5 py-0.5 text-[11px] font-semibold text-amber-800">
               ● Есть несохранённые правки (Ctrl+S)
             </span>
@@ -3541,19 +3616,7 @@ function LoadStudioPageInner() {
                         ? 'Переключитесь на базовый профиль, чтобы редактировать сырой JSON k6'
                         : undefined
                     }
-                    onClick={async () => {
-                      if (loadedProfileId != null) return;
-                      try {
-                        const res = await apiFetch(`/api/v1/scripts/${id}/load/k6-config`, {
-                          method: 'POST',
-                          body: { config: editedConfig },
-                        });
-                        toast.success(res.message);
-                        qc.setQueryData(['script-load', id, profileParam], res);
-                      } catch (err: any) {
-                        toast.error(err.message);
-                      }
-                    }}
+                    onClick={() => void handleSaveRawConfig()}
                   >
                     Сохранить правки JSON
                   </Button>
@@ -3563,9 +3626,15 @@ function LoadStudioPageInner() {
                     variant="outline"
                     size="xs"
                     onClick={async () => {
-                      const res = await apiFetch(`/api/v1/scripts/${id}/load/k6-config/reset`, { method: 'POST' });
-                      toast.success(res.message);
-                      qc.setQueryData(['script-load', id, profileParam], res);
+                      try {
+                        const res = await apiFetch(`/api/v1/scripts/${id}/load/k6-config/reset`, { method: 'POST' });
+                        toast.success(res.message);
+                        isRawConfigDirtyRef.current = false;
+                        setEditedConfig(res.plan?.configJson || '');
+                        qc.setQueryData(['script-load', id, profileParam], res);
+                      } catch (err: any) {
+                        toast.error(err.message);
+                      }
                     }}
                   >
                     Сбросить к расчётному
@@ -3635,13 +3704,24 @@ function LoadStudioPageInner() {
               </div>
             )}
 
-            <MonacoEditor
-              value={editedConfig || '// Сохраните нагрузку, чтобы увидеть расчётный JSON конфиг k6'}
-              onChange={setEditedConfig}
-              language="json"
-              readOnly={!!loadedProfileId || !canEdit}
-              height="340px"
-            />
+            {!plan?.configJson && !editedConfig ? (
+              <div className="rounded-xl border border-dashed border-slate-300 dark:border-[#32405f] bg-slate-50/70 dark:bg-[#101624] px-4 py-8 text-center text-xs text-slate-500 dark:text-slate-400">
+                Сохраните нагрузку, чтобы увидеть расчётный JSON конфиг k6
+              </div>
+            ) : (
+              <MonacoEditor
+                value={editedConfig}
+                onChange={setEditedConfig}
+                language="json"
+                readOnly={!!loadedProfileId || !canEdit || !plan?.configJson}
+                height="340px"
+                onSaveShortcut={() => {
+                  if (!loadedProfileId && canEdit && plan?.configJson) {
+                    void handleSaveRawConfig();
+                  }
+                }}
+              />
+            )}
           </CardBody>
         )}
       </Card>
@@ -3678,7 +3758,7 @@ function LoadStudioPageInner() {
                 </Button>
               )}
               <span className="text-xs text-slate-400 hidden sm:inline">
-                {dirty ? 'Есть несохранённые изменения · Ctrl+S' : 'Все изменения сохранены'}
+                {hasUnsavedChanges ? 'Есть несохранённые изменения · Ctrl+S' : 'Все изменения сохранены'}
               </span>
             </div>
             <Link to={`/scripts/${script.id}`}>
@@ -3990,7 +4070,7 @@ function LoadStudioPageInner() {
               <div
                 onClick={async () => {
                   if (loadedProfileId != null) {
-                    const ok = await confirmDiscardIfDirty(dirty, confirm);
+                    const ok = await confirmDiscardIfDirty(canEdit && hasUnsavedChanges, confirm);
                     if (!ok) return;
                   }
                   setSearchParams({});
@@ -4073,7 +4153,7 @@ function LoadStudioPageInner() {
                               type="button"
                               onClick={async () => {
                                 if (!isCur) {
-                                  const ok = await confirmDiscardIfDirty(dirty, confirm);
+                                  const ok = await confirmDiscardIfDirty(canEdit && hasUnsavedChanges, confirm);
                                   if (!ok) return;
                                 }
                                 setSearchParams({ profile: String(p.id) });
@@ -4115,7 +4195,7 @@ function LoadStudioPageInner() {
                           size="xs"
                           onClick={async () => {
                             if (!isCur) {
-                              const ok = await confirmDiscardIfDirty(canEdit && dirty, confirm);
+                              const ok = await confirmDiscardIfDirty(canEdit && hasUnsavedChanges, confirm);
                               if (!ok) return;
                             }
                             setSearchParams({ profile: String(p.id) });
@@ -4172,6 +4252,12 @@ function LoadStudioPageInner() {
                                 });
                                 if (!ok) return;
                                 await apiFetch(`/api/v1/scripts/${id}/load/profile/${p.id}/delete`, { method: 'POST' });
+                                setSelectedProfIds((prev) => {
+                                  if (!prev.has(p.id)) return prev;
+                                  const next = new Set(prev);
+                                  next.delete(p.id);
+                                  return next;
+                                });
                                 if (loadedProfileId === p.id) setSearchParams({});
                                 qc.invalidateQueries({ queryKey: ['script-load', id] });
                                 invalidateScheduleCatalogCaches();
@@ -4335,7 +4421,7 @@ function LoadStudioPageInner() {
               setImportFile(null);
               qc.invalidateQueries({ queryKey: ['script-load', id] });
               invalidateScheduleCatalogCaches();
-              if (res.scheduledCount > 0) navigate('/schedule');
+              if (res.scheduledCount > 0) void requestGuardedNavigate('/schedule', navigate);
             } catch (err: any) {
               toast.error(err.message);
             } finally {

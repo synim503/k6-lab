@@ -57,16 +57,22 @@ public class K6Tool {
     private static final int MAX_OUTPUT_BYTES = 4 * 1024 * 1024;
     private static final java.util.concurrent.Semaphore INSPECT_SEMAPHORE = new java.util.concurrent.Semaphore(4);
     private final java.util.concurrent.atomic.AtomicInteger readerThreadSeq = new java.util.concurrent.atomic.AtomicInteger(1);
-    private final java.util.concurrent.ExecutorService streamReader = new java.util.concurrent.ThreadPoolExecutor(
-            2, 16, 60L, TimeUnit.SECONDS,
-            new java.util.concurrent.LinkedBlockingQueue<>(128),
-            r -> {
-                Thread t = new Thread(r, "k6tool-io-" + readerThreadSeq.getAndIncrement());
-                t.setDaemon(true);
-                return t;
-            },
-            new java.util.concurrent.ThreadPoolExecutor.CallerRunsPolicy()
-    );
+    private final java.util.concurrent.ThreadPoolExecutor streamReader = createStreamReaderPool();
+
+    private java.util.concurrent.ThreadPoolExecutor createStreamReaderPool() {
+        java.util.concurrent.ThreadPoolExecutor pool = new java.util.concurrent.ThreadPoolExecutor(
+                16, 16, 60L, TimeUnit.SECONDS,
+                new java.util.concurrent.LinkedBlockingQueue<>(128),
+                r -> {
+                    Thread t = new Thread(r, "k6tool-io-" + readerThreadSeq.getAndIncrement());
+                    t.setDaemon(true);
+                    return t;
+                },
+                new java.util.concurrent.ThreadPoolExecutor.CallerRunsPolicy()
+        );
+        pool.allowCoreThreadTimeOut(true);
+        return pool;
+    }
 
     @jakarta.annotation.PreDestroy
     void shutdown() {

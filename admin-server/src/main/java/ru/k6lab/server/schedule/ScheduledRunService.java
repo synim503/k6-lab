@@ -206,8 +206,6 @@ public class ScheduledRunService {
             if (!plan.ok()) {
                 throw new IllegalArgumentException("Скрипт нельзя запустить: " + String.join("; ", plan.errors()));
             }
-            Map<String, Object> cleanLive = normalizeLiveControl(liveControl, n, plan.finalConfig());
-            List<String> cleanFlags = normalizeK6Flags(k6Flags);
             Set<String> ops = new HashSet<>();
             plan.operations().forEach(o -> ops.add(o.getName()));
             Map<String, Double> pct = new LinkedHashMap<>();
@@ -224,6 +222,8 @@ public class ScheduledRunService {
                     }
                 });
             }
+            Map<String, Object> cleanLive = normalizeLiveControl(liveControl, n, plan, pct);
+            List<String> cleanFlags = normalizeK6Flags(k6Flags);
             Map<String, String> cleanEnv = env == null ? null : cleanEnv(env);
             if (cleanEnv != null) {
                 secrets.requireExist(SecretService.referencedNames(cleanEnv));
@@ -628,8 +628,11 @@ public class ScheduledRunService {
         }
     }
 
-    /** Переменные: имена как у переменных окружения, значения - строки. */
+    /** Переменные: имена как у переменных окружения, значения - строки. Пустая карта нормализуется в null (чтобы не стирать env скрипта/профиля). */
     static Map<String, String> cleanEnv(Map<String, String> env) {
+        if (env == null || env.isEmpty()) {
+            return null;
+        }
         Map<String, String> out = new LinkedHashMap<>();
         env.forEach((k, v) -> {
             String name = k == null ? "" : k.strip();
@@ -638,7 +641,7 @@ public class ScheduledRunService {
             }
             out.put(name, v == null ? "" : v);
         });
-        return out;
+        return out.isEmpty() ? null : out;
     }
 
     public boolean cancel(long id, String user) {
@@ -824,8 +827,6 @@ public class ScheduledRunService {
             if (!plan.ok()) {
                 throw new IllegalArgumentException("Скрипт нельзя запустить: " + String.join("; ", plan.errors()));
             }
-            Map<String, Object> cleanLive = normalizeLiveControl(liveControl, n, plan.finalConfig());
-            List<String> cleanFlags = normalizeK6Flags(k6Flags);
             Set<String> ops = new HashSet<>();
             plan.operations().forEach(o -> ops.add(o.getName()));
             Map<String, Double> pct = new LinkedHashMap<>();
@@ -842,6 +843,8 @@ public class ScheduledRunService {
                     }
                 });
             }
+            Map<String, Object> cleanLive = normalizeLiveControl(liveControl, n, plan, pct);
+            List<String> cleanFlags = normalizeK6Flags(k6Flags);
             Map<String, String> cleanEnv = env == null ? null : cleanEnv(env);
             if (cleanEnv != null) {
                 secrets.requireExist(SecretService.referencedNames(cleanEnv));
@@ -1183,8 +1186,6 @@ public class ScheduledRunService {
                 if (!plan.ok()) {
                     throw new IllegalArgumentException("Скрипт нельзя запустить: " + String.join("; ", plan.errors()));
                 }
-                Map<String, Object> cleanLive = normalizeLiveControl(src.liveControl(), n, plan.finalConfig());
-                List<String> cleanFlags = normalizeK6Flags(src.k6Flags());
                 Set<String> ops = new HashSet<>();
                 plan.operations().forEach(o -> ops.add(o.getName()));
                 Map<String, Double> pct = new LinkedHashMap<>();
@@ -1201,6 +1202,8 @@ public class ScheduledRunService {
                         }
                     });
                 }
+                Map<String, Object> cleanLive = normalizeLiveControl(src.liveControl(), n, plan, pct);
+                List<String> cleanFlags = normalizeK6Flags(src.k6Flags());
                 Map<String, String> cleanEnv = src.env() == null ? null : cleanEnv(src.env());
                 if (cleanEnv != null) {
                     secrets.requireExist(SecretService.referencedNames(cleanEnv));
@@ -1401,11 +1404,13 @@ public class ScheduledRunService {
         Instant lastAssignedSlot = null;
         int shifted = 0;
         for (ScheduledRunStore.Item item : orderedPending) {
-            int n = !item.generatorIds().isEmpty() ? item.generatorIds().size()
-                    : item.generatorCount() == null ? 1 : item.generatorCount();
+            boolean pool = item.isPool();
+            int n = pool
+                    ? (item.generatorCount() != null ? Math.max(1, item.generatorCount()) : Math.max(1, item.generatorIds().size()))
+                    : item.generatorIds().size();
             int dur = timeline.durationSecFor(item);
             Instant notBefore;
-            if (!item.generatorIds().isEmpty()) {
+            if (!pool) {
                 notBefore = lastPoolEnd;
                 for (Long gid : item.generatorIds()) {
                     Instant gEnd = endByGen.get(gid);
@@ -1414,7 +1419,7 @@ public class ScheduledRunService {
                     }
                 }
             } else {
-                notBefore = maxAllEnd;
+                notBefore = lastPoolEnd;
             }
             if (keepLaterRunAt && item.runAt().isAfter(notBefore)) {
                 notBefore = item.runAt();
@@ -1423,17 +1428,25 @@ public class ScheduledRunService {
                 // Сохраняем монотонный порядок run_at (+1 мс) для непересекающихся генераторов, не задерживая их параллельный старт
                 notBefore = lastAssignedSlot.plusMillis(1);
             }
-            Instant slot = findSlotOrFallback(snap, item.generatorIds(), n, dur, notBefore);
+            Instant slot = findSlotOrFallback(snap, pool ? List.of() : item.generatorIds(), n, dur, notBefore);
             if (!keepLaterRunAt && lastAssignedSlot != null && !slot.isAfter(lastAssignedSlot)) {
                 slot = lastAssignedSlot.plusMillis(1);
             }
-            if (!slot.equals(item.runAt()) && store.reschedule(item.id(), slot)) {
-                shifted++;
+            List<Long> bookedIds = pool
+                    ? timeline.tryPickFree(snap, item.id(), slot, dur, n, item.generatorIds())
+                    : item.generatorIds();
+            if (!slot.equals(item.runAt()) || !bookedIds.equals(item.generatorIds())) {
+                boolean updated = pool
+                        ? store.reschedule(item.id(), slot, bookedIds)
+                        : store.reschedule(item.id(), slot);
+                if (updated && !slot.equals(item.runAt())) {
+                    shifted++;
+                }
             }
-            snap.book(item.id(), item.generatorIds(), n, slot, dur);
+            snap.book(item.id(), bookedIds, n, slot, dur);
             Instant itemEnd = slot.plusSeconds((long) dur + ScheduleTimelineService.TAIL_SEC);
-            if (!item.generatorIds().isEmpty()) {
-                for (Long gid : item.generatorIds()) {
+            if (!bookedIds.isEmpty()) {
+                for (Long gid : bookedIds) {
                     endByGen.merge(gid, itemEnd, (a, b) -> b.isAfter(a) ? b : a);
                 }
             } else if (itemEnd.isAfter(lastPoolEnd)) {
@@ -1648,7 +1661,7 @@ public class ScheduledRunService {
                 if (other == null || !other.pending()) {
                     continue;
                 }
-                if (other.generatorCount() == null && !other.generatorIds().isEmpty()) {
+                if (!other.isPool()) {
                     for (Long gid : other.generatorIds()) {
                         extraReserved.merge(gid, 1, Integer::sum);
                     }
@@ -1661,27 +1674,45 @@ public class ScheduledRunService {
             }
         }
         Map<Long, Integer> activeByGen = activeSlotsByGenerator(extraReserved);
-        java.util.function.Predicate<Generator> freeNow = g -> runs.isGeneratorFreeNow(g, activeByGen);
-        if (item.generatorCount() == null && !item.generatorIds().isEmpty()) {
+        java.util.function.ToIntFunction<Generator> remSlots = g -> {
+            if (!runs.isGeneratorFreeNow(g, activeByGen)) {
+                return 0;
+            }
+            int used = activeByGen.getOrDefault(g.getId(), 0);
+            return Math.max(0, Math.max(1, g.getMaxConcurrentRuns()) - used);
+        };
+        if (!item.isPool()) {
+            int extraInside = 0;
             for (Long id : item.generatorIds()) {
                 Generator g = all.stream().filter(x -> x.getId().equals(id)).findFirst().orElse(null);
-                if (g == null || !freeNow.test(g)) {
+                int rem = g == null ? 0 : remSlots.applyAsInt(g);
+                if (rem <= 0) {
                     return false;
                 }
+                extraInside += (rem - 1);
             }
             if (extraPoolReserved > 0) {
-                long freeOutside = all.stream()
-                        .filter(g -> !item.generatorIds().contains(g.getId()) && freeNow.test(g))
-                        .count();
-                if (freeOutside < extraPoolReserved) {
+                int freeSlotsOutside = all.stream()
+                        .filter(g -> !item.generatorIds().contains(g.getId()))
+                        .mapToInt(remSlots)
+                        .sum();
+                if (freeSlotsOutside + extraInside < extraPoolReserved) {
                     return false;
                 }
             }
             return true;
         }
         int n = item.generatorCount() == null ? Math.max(1, item.generatorIds().size()) : Math.max(1, item.generatorCount());
-        long free = all.stream().filter(freeNow).count();
-        return free - extraPoolReserved >= n;
+        int freeHosts = 0;
+        int totalFreeSlots = 0;
+        for (Generator g : all) {
+            int rem = remSlots.applyAsInt(g);
+            if (rem > 0) {
+                freeHosts++;
+                totalFreeSlots += rem;
+            }
+        }
+        return freeHosts >= n && totalFreeSlots - extraPoolReserved >= n;
     }
 
     private Map<Long, Integer> activeSlotsByGenerator(Map<Long, Integer> extraReserved) {
@@ -1726,6 +1757,11 @@ public class ScheduledRunService {
                     if (store.claim(item.id())) {
                         startOne(item, true, null);
                     }
+                } else if (!canStartNow(item) || runs.blockReason().isPresent()) {
+                    // Генераторы заняты/недоступны или запуск глобально заблокирован: не запускаем SSH-скрипты впустую и сразу фиксируем точную причину
+                    if (store.claim(item.id())) {
+                        startOne(item, true, null);
+                    }
                 } else if (guardInFlight.add(item.id())) {
                     asyncGuardCandidates.add(item);
                 }
@@ -1762,8 +1798,7 @@ public class ScheduledRunService {
                     return;
                 }
                 ScheduledRunStore.Item fresh = store.find(candidate.id()).orElse(null);
-                if (fresh != null && fresh.pending() && !fresh.runAt().isAfter(Instant.now())
-                        && canStartNow(fresh) && runs.blockReason().isEmpty() && store.claim(fresh.id())) {
+                if (fresh != null && fresh.pending() && !fresh.runAt().isAfter(Instant.now()) && store.claim(fresh.id())) {
                     guardInFlight.remove(fresh.id());
                     startOne(fresh, true, null);
                 }
@@ -1811,13 +1846,22 @@ public class ScheduledRunService {
                     continue;
                 }
                 Instant t = timeline.earliestStart(snap, item, from);
-                if (t != null && Duration.between(t, item.runAt()).compareTo(MIN_SHIFT) >= 0 && store.reschedule(item.id(), t)) {
-                    int n = !item.generatorIds().isEmpty() ? item.generatorIds().size()
-                            : (item.generatorCount() == null ? 1 : Math.max(1, item.generatorCount()));
+                if (t != null && Duration.between(t, item.runAt()).compareTo(MIN_SHIFT) >= 0) {
+                    int n = item.isPool()
+                            ? (item.generatorCount() == null ? Math.max(1, item.generatorIds().size()) : Math.max(1, item.generatorCount()))
+                            : item.generatorIds().size();
                     int dur = timeline.durationSecFor(item);
-                    snap.reschedule(item.id(), item.generatorIds(), n, t, dur);
-                    log.info("Расписание #{}: сдвиг с {} на {} (генераторы освободились раньше)", item.id(), item.runAt(), t);
-                    audit.record("run.schedule_shift", "scheduled_run", item.id(), Map.of("from", item.runAt().toString(), "to", t.toString()));
+                    List<Long> bookedIds = item.isPool()
+                            ? timeline.tryPickFree(snap, item.id(), t, dur, n, item.generatorIds())
+                            : item.generatorIds();
+                    boolean updated = item.isPool()
+                            ? store.reschedule(item.id(), t, bookedIds)
+                            : store.reschedule(item.id(), t);
+                    if (updated) {
+                        snap.reschedule(item.id(), bookedIds, n, t, dur);
+                        log.info("Расписание #{}: сдвиг с {} на {} (генераторы освободились раньше)", item.id(), item.runAt(), t);
+                        audit.record("run.schedule_shift", "scheduled_run", item.id(), Map.of("from", item.runAt().toString(), "to", t.toString()));
+                    }
                 }
             }
         } catch (RuntimeException e) {
@@ -1914,7 +1958,7 @@ public class ScheduledRunService {
     }
 
     private static Map<String, Object> normalizeLiveControl(Map<String, Object> raw, int generatorCount,
-                                                            com.fasterxml.jackson.databind.JsonNode planConfig) {
+                                                            RunPlan plan, Map<String, Double> intensityPct) {
         if (raw == null || raw.isEmpty()) {
             return null;
         }
@@ -1930,8 +1974,8 @@ public class ScheduledRunService {
         if (!Double.isFinite(startPct) || startPct < MIN_PCT || startPct > maxPct) {
             throw new IllegalArgumentException("Стартовый уровень живого прогона: от " + (int) MIN_PCT + " до " + (int) maxPct + " %");
         }
-        if (planConfig != null) {
-            LiveControlPlan.of(planConfig, generatorCount, startPct, maxPct);
+        if (plan != null && plan.config() != null) {
+            RunService.buildLiveControlPlan(plan, intensityPct, generatorCount, startPct, maxPct);
         }
         Map<String, Object> out = new LinkedHashMap<>();
         out.put("startPct", startPct);

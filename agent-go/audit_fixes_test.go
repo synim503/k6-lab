@@ -582,7 +582,10 @@ func TestRunManagerPreparedTTLStopEscalationSummaryLimitAndFinalSeq(t *testing.T
 		}
 	})
 
-	t.Run("summary_bounded_to_16mb_and_o1_final_seq", func(t *testing.T) {
+	t.Run("summary_bounded_to_3mb_and_o1_final_seq", func(t *testing.T) {
+		if maxSummaryBytes != 3<<20 {
+			t.Fatalf("maxSummaryBytes = %d, ожидалось 3 МиБ (%d)", maxSummaryBytes, 3<<20)
+		}
 		dir := t.TempDir()
 		okPath := filepath.Join(dir, "ok.json")
 		_ = os.WriteFile(okPath, []byte(`{"metrics":{}}`), 0o644)
@@ -602,7 +605,7 @@ func TestRunManagerPreparedTTLStopEscalationSummaryLimitAndFinalSeq(t *testing.T
 		}
 		_ = f.Close()
 		if _, err := readSummaryBounded(bigPath, maxSummaryBytes); err == nil {
-			t.Fatal("summary.json > 16 МБ должен отклоняться без чтения в память")
+			t.Fatal("summary.json > 3 МБ должен отклоняться без чтения в память")
 		}
 
 		j, err := OpenJournal(filepath.Join(dir, "j"), 1<<20)

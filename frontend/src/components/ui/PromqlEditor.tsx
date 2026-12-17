@@ -559,6 +559,7 @@ export function PromqlEditor({
       const res = await apiFetch('/api/v1/prometheus/test-query', {
         method: 'POST',
         signal: ac.signal,
+        allowOkFalse: true,
         body: {
           promql: value,
           scriptId: scriptId ? Number(scriptId) : null,
@@ -572,7 +573,8 @@ export function PromqlEditor({
       }
     } catch (err: any) {
       if (ac.signal.aborted || err?.name === 'AbortError') return;
-      setTestResult({ ok: false, error: err?.message || 'Ошибка выполнения запроса' });
+      const errData = err?.data && typeof err.data === 'object' ? (err.data as Record<string, unknown>) : {};
+      setTestResult({ ...errData, ok: false, error: err?.message || 'Ошибка выполнения запроса' });
     } finally {
       if (testAbortRef.current === ac) {
         setTesting(false);
@@ -735,7 +737,7 @@ export function PromqlEditor({
             <span className="font-semibold">
               {testResult.ok
                 ? `Prometheus${testResult.source && testResult.source !== 'Основной' ? ` «${testResult.source}»` : ''} ответил: серий ${testResult.count ?? 0}`
-                : `Ошибка PromQL: ${testResult.error}`}
+                : `Ошибка PromQL: ${testResult.error || testResult.message || 'Ошибка выполнения запроса'}`}
             </span>
             <button
               type="button"

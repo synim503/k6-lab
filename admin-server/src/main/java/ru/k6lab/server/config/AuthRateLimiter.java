@@ -5,6 +5,7 @@ import org.springframework.stereotype.Component;
 import java.util.Iterator;
 import java.util.Map;
 import java.util.concurrent.ConcurrentHashMap;
+import java.util.concurrent.atomic.AtomicLong;
 
 /**
  * Sliding-window ограничитель неудачных попыток аутентификации (веб-логин и Bearer/X-API-Key токены) по IP-адресу.
@@ -16,13 +17,18 @@ public class AuthRateLimiter {
     private static final int MAX_FAILURES_PER_WINDOW = 20;
     private static final long TOKEN_AUDIT_DEBOUNCE_MS = 10_000L;
     private static final int MAX_TRACKED_IPS = 4096;
+    private static final long EVICT_INTERVAL_MS = 5_000L;
 
     private static final class Bucket {
         final long[] timestamps = new long[MAX_FAILURES_PER_WINDOW];
         int head = 0;
         int count = 0;
-        long lastFailureMs = 0L;
+        volatile long lastFailureMs;
         long lastTokenAuditMs = 0L;
+
+        Bucket(long initialMs) {
+            this.lastFailureMs = initialMs;
+        }
 
         synchronized boolean isBlocked(long nowMs) {
             prune(nowMs);
@@ -41,6 +47,9 @@ public class AuthRateLimiter {
         }
 
         synchronized boolean shouldAuditTokenFailure(long nowMs) {
+            if (lastFailureMs == 0L) {
+                lastFailureMs = nowMs;
+            }
             if (nowMs - lastTokenAuditMs >= TOKEN_AUDIT_DEBOUNCE_MS) {
                 lastTokenAuditMs = nowMs;
                 return true;
@@ -57,32 +66,73 @@ public class AuthRateLimiter {
     }
 
     private final ConcurrentHashMap<String, Bucket> buckets = new ConcurrentHashMap<>();
+    private final AtomicLong lastEvictMs = new AtomicLong(0L);
+    private final Bucket overflowBucket = new Bucket(0L);
 
     public boolean isBlocked(String remoteIp) {
+        long now = System.currentTimeMillis();
         String key = normalizeIp(remoteIp);
         Bucket b = buckets.get(key);
-        return b != null && b.isBlocked(System.currentTimeMillis());
+        if (b != null) {
+            return b.isBlocked(now);
+        }
+        if (buckets.size() >= MAX_TRACKED_IPS) {
+            maybeEvictExpired(now);
+            if (buckets.size() >= MAX_TRACKED_IPS) {
+                return overflowBucket.isBlocked(now);
+            }
+        }
+        return false;
     }
 
     public boolean recordFailure(String remoteIp) {
         long now = System.currentTimeMillis();
-        if (buckets.size() >= MAX_TRACKED_IPS) {
-            evictExpired(now);
-        }
         String key = normalizeIp(remoteIp);
-        Bucket b = buckets.computeIfAbsent(key, k -> new Bucket());
-        return b.recordFailure(now);
+        return resolveBucketForWrite(key, now).recordFailure(now);
     }
 
     public boolean shouldAuditTokenFailure(String remoteIp) {
         long now = System.currentTimeMillis();
         String key = normalizeIp(remoteIp);
-        Bucket b = buckets.computeIfAbsent(key, k -> new Bucket());
-        return b.shouldAuditTokenFailure(now);
+        return resolveBucketForWrite(key, now).shouldAuditTokenFailure(now);
     }
 
     public void clear(String remoteIp) {
         buckets.remove(normalizeIp(remoteIp));
+    }
+
+    private Bucket resolveBucketForWrite(String key, long nowMs) {
+        Bucket existing = buckets.get(key);
+        if (existing != null) {
+            return existing;
+        }
+        if (buckets.size() >= MAX_TRACKED_IPS) {
+            maybeEvictExpired(nowMs);
+            if (buckets.size() >= MAX_TRACKED_IPS) {
+                return overflowBucket;
+            }
+        }
+        Bucket created = new Bucket(nowMs);
+        Bucket prev = buckets.putIfAbsent(key, created);
+        if (prev != null) {
+            return prev;
+        }
+        if (buckets.size() > MAX_TRACKED_IPS) {
+            buckets.remove(key, created);
+            return overflowBucket;
+        }
+        return created;
+    }
+
+    private void maybeEvictExpired(long nowMs) {
+        long prev = lastEvictMs.get();
+        if (nowMs - prev < EVICT_INTERVAL_MS) {
+            return;
+        }
+        if (!lastEvictMs.compareAndSet(prev, nowMs)) {
+            return;
+        }
+        evictExpired(nowMs);
     }
 
     private void evictExpired(long nowMs) {

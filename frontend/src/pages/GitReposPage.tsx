@@ -1,4 +1,4 @@
-import React, { useEffect, useRef, useState } from 'react';
+import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { useMutation, useQuery, useQueryClient } from '@tanstack/react-query';
 import { apiFetch } from '@/lib/api';
 import {
@@ -17,6 +17,7 @@ import {
 import { useConfirm } from '@/components/ui/ConfirmContext';
 import { HostKeyConfirmModal } from '@/components/shared/HostKeyConfirmModal';
 import { useAuth } from '@/context/AuthContext';
+import { useUnsavedChangesGuard } from '@/hooks/useUnsavedChangesGuard';
 import { fmtShortDate } from '@/lib/utils';
 import type { HostKeyPromptState } from '@/types/domain';
 import {
@@ -50,6 +51,7 @@ export function GitReposPage() {
   const [bkAutoSync, setBkAutoSync] = useState<boolean>(false);
   const [bkPruneDeleted, setBkPruneDeleted] = useState<boolean>(false);
   const bkHydratedRef = useRef(false);
+  const [bkHydrated, setBkHydrated] = useState(false);
 
   // Restore modal state
   const [restoreOpen, setRestoreOpen] = useState(false);
@@ -72,16 +74,52 @@ export function GitReposPage() {
     refetchInterval: 30000,
   });
 
-  useEffect(() => {
-    if (!bkData?.config || bkHydratedRef.current) return;
-    bkHydratedRef.current = true;
-    const c = bkData.config;
+  const applyBackupConfigFromServer = useCallback((c: any) => {
     setBkRepoId(c.repoId != null ? String(c.repoId) : '');
     setBkBranch(c.branch || 'main');
     setBkSubdir(c.subdir || '');
-    setBkAutoSync(!!c.autoSync);
-    setBkPruneDeleted(!!c.pruneDeleted);
-  }, [bkData]);
+    setBkAutoSync(Boolean(c.autoSync));
+    setBkPruneDeleted(Boolean(c.pruneDeleted));
+  }, []);
+
+  const isBackupDirty = useMemo(() => {
+    if (!isAdmin || !bkHydrated || !bkData?.config) return false;
+    const c = bkData.config;
+    const rawRepoId = c.repoId != null ? String(c.repoId) : '';
+    const srvRepoId =
+      rawRepoId && Array.isArray(data?.items) && !data.items.some((r: any) => String(r.id) === rawRepoId)
+        ? ''
+        : rawRepoId;
+    const srvBranch = c.branch || 'main';
+    const srvSubdir = c.subdir || '';
+    const srvAutoSync = Boolean(c.autoSync);
+    const srvPruneDeleted = Boolean(c.pruneDeleted);
+    return (
+      bkRepoId !== srvRepoId ||
+      bkBranch !== srvBranch ||
+      bkSubdir !== srvSubdir ||
+      bkAutoSync !== srvAutoSync ||
+      bkPruneDeleted !== srvPruneDeleted
+    );
+  }, [isAdmin, bkHydrated, bkData?.config, data?.items, bkRepoId, bkBranch, bkSubdir, bkAutoSync, bkPruneDeleted]);
+
+  const isBackupDirtyRef = useRef(false);
+  isBackupDirtyRef.current = isBackupDirty;
+
+  useUnsavedChangesGuard(isBackupDirty);
+
+  useEffect(() => {
+    if (!bkData?.config) return;
+    if (!bkHydratedRef.current) {
+      bkHydratedRef.current = true;
+      setBkHydrated(true);
+      applyBackupConfigFromServer(bkData.config);
+      return;
+    }
+    if (!isBackupDirtyRef.current) {
+      applyBackupConfigFromServer(bkData.config);
+    }
+  }, [bkData, applyBackupConfigFromServer]);
 
   useEffect(() => {
     if (!bkRepoId || !Array.isArray(data?.items)) return;
@@ -144,6 +182,26 @@ export function GitReposPage() {
     onError: (err: any) => toast.error(err.message),
   });
 
+  const syncBackupConfigFromServer = useCallback(
+    async (res?: any) => {
+      isBackupDirtyRef.current = false;
+      if (res?.config) {
+        applyBackupConfigFromServer(res.config);
+      }
+      try {
+        const fresh = await apiFetch('/api/v1/git-backup');
+        isBackupDirtyRef.current = false;
+        if (fresh?.config) {
+          applyBackupConfigFromServer(fresh.config);
+        }
+        qc.setQueryData(['git-backup'], fresh);
+      } catch {
+        qc.invalidateQueries({ queryKey: ['git-backup'] });
+      }
+    },
+    [applyBackupConfigFromServer, qc]
+  );
+
   const saveBackupCfgMut = useMutation({
     mutationFn: () =>
       apiFetch('/api/v1/git-backup/config', {
@@ -156,8 +214,8 @@ export function GitReposPage() {
           pruneDeleted: bkPruneDeleted,
         },
       }),
-    onSuccess: () => {
-      qc.invalidateQueries({ queryKey: ['git-backup'] });
+    onSuccess: async (res: any) => {
+      await syncBackupConfigFromServer(res);
       toast.success('Настройки Git-бэкапа сохранены');
     },
     onError: (err: any) => toast.error(err.message),
@@ -170,8 +228,9 @@ export function GitReposPage() {
     }
     setPushingAll(true);
     try {
+      let cfgRes: any = null;
       if (isAdmin) {
-        await apiFetch('/api/v1/git-backup/config', {
+        cfgRes = await apiFetch('/api/v1/git-backup/config', {
           method: 'POST',
           body: {
             repoId: Number(bkRepoId),
@@ -181,6 +240,10 @@ export function GitReposPage() {
             pruneDeleted: bkPruneDeleted,
           },
         });
+        isBackupDirtyRef.current = false;
+        if (cfgRes?.config) {
+          applyBackupConfigFromServer(cfgRes.config);
+        }
       }
       const res = await apiFetch('/api/v1/git-backup/push-all', {
         method: 'POST',
@@ -191,7 +254,11 @@ export function GitReposPage() {
           pruneDeleted: bkPruneDeleted,
         },
       });
-      qc.invalidateQueries({ queryKey: ['git-backup'] });
+      if (isAdmin) {
+        await syncBackupConfigFromServer(cfgRes);
+      } else {
+        qc.invalidateQueries({ queryKey: ['git-backup'] });
+      }
       qc.invalidateQueries({ queryKey: ['git-repos'] });
       toast.success(res.outcome?.message || 'Бэкап скриптов в Git завершён');
     } catch (err: any) {

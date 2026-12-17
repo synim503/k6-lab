@@ -4,7 +4,8 @@ import { keepPreviousData, useQuery, useQueryClient } from '@tanstack/react-quer
 import { apiFetch, getCsrf } from '@/lib/api';
 import { Badge, Button, Spinner } from '@/components/ui/primitives';
 import { MonacoEditor } from '@/components/ui/MonacoEditor';
-import { useUnsavedChangesGuard } from '@/hooks/useUnsavedChangesGuard';
+import { useConfirm } from '@/components/ui/ConfirmContext';
+import { confirmDiscardIfDirty, useUnsavedChangesGuard } from '@/hooks/useUnsavedChangesGuard';
 import { ScriptHead } from './ScriptHead';
 import { AlertTriangle, ArrowLeft, Check, Loader2 } from 'lucide-react';
 import { toast } from 'sonner';
@@ -32,6 +33,9 @@ export function ScriptEditorPage() {
   const { id, vid } = useParams<{ id: string; vid: string }>();
   const [searchParams, setSearchParams] = useSearchParams();
   const navigate = useNavigate();
+  const confirm = useConfirm();
+  const confirmRef = useRef(confirm);
+  confirmRef.current = confirm;
   const qc = useQueryClient();
 
   const [curVid, setCurVid] = useState<string>(vid || '');
@@ -82,7 +86,7 @@ export function ScriptEditorPage() {
 
   activeFileRef.current = activeFile;
 
-  const flushSave = useCallback(async (): Promise<void> => {
+  const flushSave = useCallback(async (): Promise<boolean> => {
     if (timerRef.current) {
       clearTimeout(timerRef.current);
       timerRef.current = null;
@@ -102,7 +106,9 @@ export function ScriptEditorPage() {
     }
 
     const pending = pendingEditRef.current;
-    if (!pending || !pending.scriptId || !pending.vid || !pending.path) return;
+    if (!pending || !pending.scriptId || !pending.vid || !pending.path) {
+      return pendingEditRef.current === null;
+    }
 
     const targetScriptId = pending.scriptId;
     const targetPath = pending.path;
@@ -212,22 +218,39 @@ export function ScriptEditorPage() {
 
     if (!hadError && !unmountedRef.current && (queuedRef.current || pendingEditRef.current !== null)) {
       queuedRef.current = false;
-      await flushSave();
+      return flushSave();
     }
+    return pendingEditRef.current === null;
   }, [navigate, qc]);
 
   const flushSaveRef = useRef(flushSave);
   flushSaveRef.current = flushSave;
 
-  const isDirty = status === 'pending' || status === 'saving';
+  const confirmDiscardFailedAutosave = useCallback(async (): Promise<boolean> => {
+    const discard = await confirmDiscardIfDirty(true, confirmRef.current, {
+      title: 'Изменения не сохранены на сервере',
+      message: 'Автосохранение завершилось с ошибкой. Покинуть файл и потерять несохранённые правки?',
+    });
+    if (discard) {
+      pendingEditRef.current = null;
+      setErrMsg(null);
+      setStatus('saved');
+      return true;
+    }
+    return false;
+  }, []);
+
+  const isDirty = status === 'pending' || status === 'saving' || status === 'error';
   useUnsavedChangesGuard(isDirty, {
     onBeforeNavigate: async () => {
-      try {
-        await flushSaveRef.current();
-        return pendingEditRef.current === null;
-      } catch {
-        return false;
+      if (timerRef.current) {
+        clearTimeout(timerRef.current);
+        timerRef.current = null;
       }
+      if (await flushSaveRef.current()) {
+        return true;
+      }
+      return confirmDiscardFailedAutosave();
     },
   });
 
@@ -418,7 +441,10 @@ export function ScriptEditorPage() {
       clearTimeout(timerRef.current);
       timerRef.current = null;
     }
-    await flushSave();
+    if (!(await flushSave())) {
+      const discard = await confirmDiscardFailedAutosave();
+      if (!discard) return;
+    }
     setSearchParams({ file: nextPath }, { replace: true });
   };
 
@@ -427,7 +453,10 @@ export function ScriptEditorPage() {
       clearTimeout(timerRef.current);
       timerRef.current = null;
     }
-    await flushSave();
+    if (!(await flushSave())) {
+      const discard = await confirmDiscardFailedAutosave();
+      if (!discard) return;
+    }
     navigate(`/scripts/${id}/versions/${curVidRef.current}`);
   };
 

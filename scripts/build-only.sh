@@ -23,6 +23,12 @@ REBUILD_UI=0
 APP_BUILD_OVERRIDE=""
 K6_VERSION="v1.7.1"
 
+case "$(uname -m 2>/dev/null || echo x86_64)" in
+  x86_64|amd64) HOST_ARCH="amd64" ;;
+  aarch64|arm64) HOST_ARCH="arm64" ;;
+  *) HOST_ARCH="amd64" ;;
+esac
+
 while [ $# -gt 0 ]; do
   case "$1" in
     --out) OUT_DIR="$2"; shift 2 ;;
@@ -170,45 +176,92 @@ if [ "$JAR_ONLY" -eq 0 ]; then
   if ! command -v go >/dev/null 2>&1; then
     echo "⚠ Go не найден — переключаюсь в режим --jar-only (соберу k6-lab-admin.jar)."
     JAR_ONLY=1
-  elif ! is_real_binary "$K6_DIR/k6-linux-amd64"; then
-    # Пробуем подхватить бинари k6/xk6/JRE из уже установленной на сервере копии (/data/k6-lab или /opt/k6-lab),
-    # если исходники скачаны обычным ZIP-архивом без Git LFS.
+  else
     CANDIDATES=()
     [ -n "$INSTALLED_DIR" ] && CANDIDATES+=("$INSTALLED_DIR")
     CANDIDATES+=("/data/k6-lab" "/opt/k6-lab")
     FOUND_INST=""
     for c in "${CANDIDATES[@]}"; do
-      if is_real_binary "$c/dist/k6/linux-amd64/k6"; then
+      if is_real_binary "$c/dist/k6/linux-$HOST_ARCH/k6"; then
         FOUND_INST="$c"
         break
       fi
     done
+    if [ -z "$FOUND_INST" ]; then
+      for c in "${CANDIDATES[@]}"; do
+        if is_real_binary "$c/dist/k6/linux-amd64/k6" || is_real_binary "$c/dist/k6/linux-arm64/k6"; then
+          FOUND_INST="$c"
+          break
+        fi
+      done
+    fi
 
-    if [ -n "$FOUND_INST" ]; then
-      echo "== Бинари vendor/k6 не скачаны (LFS), беру готовые k6/xk6/JRE из $FOUND_INST"
-      TMP_WORK="$(mktemp -d)"
-      K6_DIR="$TMP_WORK/k6"
-      XK6_DIR="$TMP_WORK/xk6"
-      mkdir -p "$K6_DIR" "$XK6_DIR"
-      cp "$FOUND_INST/dist/k6/linux-amd64/k6" "$K6_DIR/k6-linux-amd64"
-      if is_real_binary "$FOUND_INST/dist/k6/linux-arm64/k6"; then
-        cp "$FOUND_INST/dist/k6/linux-arm64/k6" "$K6_DIR/k6-linux-arm64"
+    if ! is_real_binary "$K6_DIR/k6-linux-$HOST_ARCH" && ! is_real_binary "$K6_DIR/k6-linux-amd64" && ! is_real_binary "$K6_DIR/k6-linux-arm64"; then
+      if [ -n "$FOUND_INST" ]; then
+        echo "== Бинари vendor/k6 не скачаны (LFS), беру готовые k6/xk6/JRE из $FOUND_INST"
+        [ -n "$TMP_WORK" ] || TMP_WORK="$(mktemp -d)"
+        NEW_K6_DIR="$TMP_WORK/k6"
+        NEW_XK6_DIR="$TMP_WORK/xk6"
+        mkdir -p "$NEW_K6_DIR" "$NEW_XK6_DIR"
+        for a in amd64 arm64; do
+          if is_real_binary "$FOUND_INST/dist/k6/linux-$a/k6"; then
+            cp "$FOUND_INST/dist/k6/linux-$a/k6" "$NEW_K6_DIR/k6-linux-$a"
+          fi
+          if is_real_binary "$FOUND_INST/dist/xk6/full/linux-$a/k6"; then
+            cp "$FOUND_INST/dist/xk6/full/linux-$a/k6" "$NEW_XK6_DIR/xk6-linux-$a"
+          fi
+        done
+        K6_DIR="$NEW_K6_DIR"
+        XK6_DIR="$NEW_XK6_DIR"
+      else
+        echo "⚠ Бинари vendor/k6 отсутствуют (заглушки Git LFS), а установленный k6-lab не найден — переключаюсь в режим --jar-only."
+        echo "  (Если k6-lab установлен в нестандартном пути, укажите --installed /путь/к/k6-lab)"
+        JAR_ONLY=1
       fi
-      if is_real_binary "$FOUND_INST/dist/xk6/full/linux-amd64/k6"; then
-        cp "$FOUND_INST/dist/xk6/full/linux-amd64/k6" "$XK6_DIR/xk6-linux-amd64"
+    elif ! is_real_binary "$K6_DIR/k6-linux-$HOST_ARCH" && [ -n "$FOUND_INST" ] && is_real_binary "$FOUND_INST/dist/k6/linux-$HOST_ARCH/k6"; then
+      echo "== Дополняю бинари для архитектуры $HOST_ARCH из $FOUND_INST"
+      [ -n "$TMP_WORK" ] || TMP_WORK="$(mktemp -d)"
+      NEW_K6_DIR="$TMP_WORK/k6"
+      NEW_XK6_DIR="$TMP_WORK/xk6"
+      mkdir -p "$NEW_K6_DIR" "$NEW_XK6_DIR"
+      for a in amd64 arm64; do
+        if is_real_binary "$K6_DIR/k6-linux-$a"; then
+          cp "$K6_DIR/k6-linux-$a" "$NEW_K6_DIR/k6-linux-$a"
+        elif is_real_binary "$FOUND_INST/dist/k6/linux-$a/k6"; then
+          cp "$FOUND_INST/dist/k6/linux-$a/k6" "$NEW_K6_DIR/k6-linux-$a"
+        fi
+        if is_real_binary "$XK6_DIR/xk6-linux-$a"; then
+          cp "$XK6_DIR/xk6-linux-$a" "$NEW_XK6_DIR/xk6-linux-$a"
+        elif is_real_binary "$FOUND_INST/dist/xk6/full/linux-$a/k6"; then
+          cp "$FOUND_INST/dist/xk6/full/linux-$a/k6" "$NEW_XK6_DIR/xk6-linux-$a"
+        fi
+      done
+      K6_DIR="$NEW_K6_DIR"
+      XK6_DIR="$NEW_XK6_DIR"
+    fi
+
+    if [ "$JAR_ONLY" -eq 0 ] && ! is_real_binary "$JRE_DIR/temurin-jre17-linux-${HOST_ARCH}.tar.gz"; then
+      JRE_INST="$FOUND_INST"
+      if [ -z "$JRE_INST" ] || [ ! -d "$JRE_INST/jre/bin" ]; then
+        for c in "${CANDIDATES[@]}"; do
+          if [ -d "$c/jre/bin" ]; then
+            JRE_INST="$c"
+            break
+          fi
+        done
       fi
-      if is_real_binary "$FOUND_INST/dist/xk6/full/linux-arm64/k6"; then
-        cp "$FOUND_INST/dist/xk6/full/linux-arm64/k6" "$XK6_DIR/xk6-linux-arm64"
+      if [ -n "$JRE_INST" ] && [ -d "$JRE_INST/jre/bin" ]; then
+        [ -n "$TMP_WORK" ] || TMP_WORK="$(mktemp -d)"
+        NEW_JRE_DIR="$TMP_WORK/jre"
+        mkdir -p "$NEW_JRE_DIR"
+        for a in amd64 arm64; do
+          if is_real_binary "$JRE_DIR/temurin-jre17-linux-${a}.tar.gz"; then
+            cp "$JRE_DIR/temurin-jre17-linux-${a}.tar.gz" "$NEW_JRE_DIR/temurin-jre17-linux-${a}.tar.gz"
+          fi
+        done
+        tar -czf "$NEW_JRE_DIR/temurin-jre17-linux-${HOST_ARCH}.tar.gz" -C "$JRE_INST" jre
+        JRE_DIR="$NEW_JRE_DIR"
       fi
-      if ! is_real_binary "$JRE_DIR/temurin-jre17-linux-amd64.tar.gz" && [ -d "$FOUND_INST/jre/bin" ]; then
-        JRE_DIR="$TMP_WORK/jre"
-        mkdir -p "$JRE_DIR"
-        tar -czf "$JRE_DIR/temurin-jre17-linux-amd64.tar.gz" -C "$FOUND_INST" jre
-      fi
-    else
-      echo "⚠ Бинари vendor/k6 отсутствуют (заглушки Git LFS), а установленный k6-lab не найден — переключаюсь в режим --jar-only."
-      echo "  (Если k6-lab установлен в нестандартном пути, укажите --installed /путь/к/k6-lab)"
-      JAR_ONLY=1
     fi
   fi
 fi
@@ -241,7 +294,7 @@ fi
 OUT="portable/k6-lab"
 DIST="$OUT/dist"
 rm -rf portable
-mkdir -p "$DIST/agent/linux-amd64" "$DIST/agent/linux-arm64" "$DIST/k6/linux-amd64" "$DIST/k6/linux-arm64"
+mkdir -p "$DIST"
 cp "admin-server/target/k6-lab-admin.jar" "$OUT/"
 
 echo "== Сборка Go-агента (статический бинарь из agent-go/vendor)"
@@ -251,12 +304,15 @@ if [ -d .git ] && command -v git >/dev/null 2>&1; then
 fi
 AGENT_VERSION="${POM_VERSION}+${GIT_ID}"
 
-ARCHES=(amd64)
-if is_real_binary "$K6_DIR/k6-linux-arm64"; then
-  ARCHES+=(arm64)
-fi
+ARCHES=()
+for cand_arch in amd64 arm64; do
+  if is_real_binary "$K6_DIR/k6-linux-$cand_arch"; then
+    ARCHES+=("$cand_arch")
+  fi
+done
 
 for arch in "${ARCHES[@]}"; do
+  mkdir -p "$DIST/agent/linux-$arch" "$DIST/k6/linux-$arch"
   (cd agent-go && GOFLAGS=-mod=vendor GOOS=linux GOARCH="$arch" CGO_ENABLED=0 go build -trimpath \
      -ldflags "-s -w -X main.version=$AGENT_VERSION" -o "../$DIST/agent/linux-$arch/k6-agent" .)
   cp "$K6_DIR/k6-linux-$arch" "$DIST/k6/linux-$arch/k6"
@@ -274,6 +330,10 @@ cp scripts/portable/install.sh scripts/portable/ctl.sh \
    scripts/portable/install-service.sh scripts/portable/uninstall-service.sh \
    scripts/portable/install-service.bat scripts/portable/uninstall-service.bat \
    scripts/portable/README-PORTABLE.txt "$OUT/"
+if [ -d examples ]; then
+  rm -rf "$OUT/examples"
+  cp -r examples "$OUT/examples"
+fi
 chmod +x "$OUT/"*.sh 2>/dev/null || true
 
 K6_NUM="${K6_VERSION#v}"
@@ -292,21 +352,30 @@ else
 fi
 
 copy_if_different "portable/k6-lab/k6-lab-admin.jar" "$OUT_DIR/k6-lab-admin.jar"
-if [ -f "portable/k6-lab-linux-amd64-slim.tar.gz" ]; then
-  copy_if_different "portable/k6-lab-linux-amd64-slim.tar.gz" "$OUT_DIR/k6-lab-linux-amd64-slim.tar.gz"
+BUILT_TARS=()
+HAS_FULL_TAR=0
+for tgz in portable/k6-lab-linux-*.tar.gz; do
+  [ -f "$tgz" ] || continue
+  base_tgz="$(basename "$tgz")"
+  copy_if_different "$tgz" "$OUT_DIR/$base_tgz"
+  BUILT_TARS+=("$base_tgz")
+  case "$base_tgz" in
+    *-slim.tar.gz) ;;
+    *) HAS_FULL_TAR=1 ;;
+  esac
+done
+if [ "${#BUILT_TARS[@]}" -gt 0 ] && command -v sha256sum >/dev/null 2>&1; then
+  (cd "$OUT_DIR" && sha256sum "${BUILT_TARS[@]}" > SHA256SUMS)
 fi
-if [ -f "portable/k6-lab-linux-amd64.tar.gz" ]; then
-  copy_if_different "portable/k6-lab-linux-amd64.tar.gz" "$OUT_DIR/k6-lab-linux-amd64.tar.gz"
-  if command -v sha256sum >/dev/null 2>&1; then
-    (cd "$OUT_DIR" && sha256sum k6-lab-linux-amd64*.tar.gz > SHA256SUMS)
-  fi
+if [ "$HAS_FULL_TAR" -eq 1 ]; then
   echo
   echo "Готово:"
-  ls -lh "$OUT_DIR"/k6-lab-linux-amd64*.tar.gz "$OUT_DIR/k6-lab-admin.jar"
+  (cd "$OUT_DIR" && ls -lh "${BUILT_TARS[@]}" k6-lab-admin.jar)
   [ -f "$OUT_DIR/SHA256SUMS" ] && cat "$OUT_DIR/SHA256SUMS"
 else
-  copy_if_different "portable/k6-lab-portable.zip" "$OUT_DIR/k6-lab-portable.zip"
+  [ -f "portable/k6-lab-portable.zip" ] && copy_if_different "portable/k6-lab-portable.zip" "$OUT_DIR/k6-lab-portable.zip"
   echo
   echo "Готово (без встроенной JRE, т.к. архив JRE не найден):"
   ls -lh "$OUT_DIR"/k6-lab-* "$OUT_DIR/k6-lab-admin.jar"
+  [ -f "$OUT_DIR/SHA256SUMS" ] && cat "$OUT_DIR/SHA256SUMS"
 fi

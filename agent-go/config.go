@@ -29,6 +29,8 @@ type Config struct {
 	mu sync.Mutex
 }
 
+const maxHeartbeatInterval = 15 * time.Second
+
 func defaultConfig() *Config {
 	home, _ := os.Getwd()
 	return &Config{
@@ -100,15 +102,20 @@ func loadConfig(args []string) (*Config, error) {
 	if v := props["agent.agent-id"]; v != "" {
 		c.AgentID = v
 	}
-	c.K6Path = props["agent.k6-path"]
+	c.K6Path = strings.TrimSpace(props["agent.k6-path"])
 	if c.K6Path == "" {
 		name := "k6"
 		if isWindows() {
 			name = "k6.exe"
 		}
 		c.K6Path = filepath.Join(c.Home, "bin", name)
+	} else if !filepath.IsAbs(c.K6Path) && strings.ContainsAny(c.K6Path, `/\`) {
+		c.K6Path = filepath.Join(c.Home, filepath.FromSlash(c.K6Path))
 	}
-	c.LogFile = props["logging.file.name"]
+	c.LogFile = strings.TrimSpace(props["logging.file.name"])
+	if c.LogFile != "" && !filepath.IsAbs(c.LogFile) {
+		c.LogFile = filepath.Join(c.Home, filepath.FromSlash(c.LogFile))
+	}
 	var perr error
 	dur := func(key string, dst *time.Duration) {
 		if v := props[key]; v != "" {
@@ -138,6 +145,9 @@ func loadConfig(args []string) (*Config, error) {
 		} else if c.ReconnectMax <= 0 {
 			perr = fmt.Errorf("agent.reconnect-max должен быть положительным")
 		} else {
+			if c.HeartbeatInterval > maxHeartbeatInterval {
+				c.HeartbeatInterval = maxHeartbeatInterval
+			}
 			if c.ReconnectMax < c.ReconnectMin {
 				c.ReconnectMax = c.ReconnectMin
 			}

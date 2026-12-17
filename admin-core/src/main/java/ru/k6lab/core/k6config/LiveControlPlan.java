@@ -96,44 +96,69 @@ public final class LiveControlPlan {
         return new LiveControlPlan(List.copyOf(active), total, pacing, vus100, maxPct, maxVus, durationSec);
     }
 
+    /** Извлекает целевую пиковую интенсивность (оп/с) сценария arrival-rate из JSON-конфига k6 (0 для VU-исполнителей). */
+    public static double scenarioArrivalRatePerSec(com.fasterxml.jackson.databind.JsonNode sc) {
+        if (sc == null || !sc.isObject()) {
+            return 0;
+        }
+        String executor = sc.path("executor").asText("");
+        if ("constant-arrival-rate".equals(executor)) {
+            double unit = ConfigDuration.seconds(sc.path("timeUnit"), 1.0);
+            return unit > 0 ? sc.path("rate").asDouble(0) / unit : 0;
+        }
+        if ("ramping-arrival-rate".equals(executor)) {
+            double unit = ConfigDuration.seconds(sc.path("timeUnit"), 1.0);
+            if (unit <= 0) {
+                return 0;
+            }
+            double peak = sc.path("startRate").asDouble(0);
+            for (com.fasterxml.jackson.databind.JsonNode st : sc.path("stages")) {
+                peak = Math.max(peak, st.path("target").asDouble(0));
+            }
+            return peak / unit;
+        }
+        return 0;
+    }
+
+    /** Проверяет допустимость границ живого управления (потолок 100..1000%, старт 1..maxPct%). */
+    public static void validateBounds(double startPct, double maxPct) {
+        if (!Double.isFinite(maxPct) || maxPct < MIN_MAX_PCT || maxPct > MAX_MAX_PCT) {
+            throw new IllegalArgumentException("Потолок живого управления: от " + (int) MIN_MAX_PCT + " до " + (int) MAX_MAX_PCT + " %");
+        }
+        if (!Double.isFinite(startPct) || startPct < 1 || startPct > maxPct) {
+            throw new IllegalArgumentException("Стартовый уровень живого прогона: от 1 до " + (int) maxPct + " %");
+        }
+    }
+
     /**
      * Строит и валидирует план живого управления по итоговому JSON-конфигу k6 (для проверки на этапе планирования).
      */
     public static LiveControlPlan of(com.fasterxml.jackson.databind.JsonNode config, int generatorCount, double startPct, double maxPct) {
+        return of(config, Map.of(), generatorCount, startPct, maxPct);
+    }
+
+    /**
+     * Строит и валидирует план живого управления по итоговому JSON-конфигу k6 с учётом ожидаемых длительностей операций.
+     */
+    public static LiveControlPlan of(com.fasterxml.jackson.databind.JsonNode config, Map<String, Double> expectedDurationByOp,
+                                     int generatorCount, double startPct, double maxPct) {
+        validateBounds(startPct, maxPct);
         List<Op> ops = new ArrayList<>();
         if (config != null && config.path("scenarios").isObject()) {
             config.path("scenarios").fields().forEachRemaining(entry -> {
                 String name = entry.getKey();
                 com.fasterxml.jackson.databind.JsonNode sc = entry.getValue();
-                String executor = sc.path("executor").asText("");
                 String execFn = sc.hasNonNull("exec") ? sc.get("exec").asText() : "default";
-                double rate = 0;
-                if ("constant-arrival-rate".equals(executor)) {
-                    double unit = ConfigDuration.seconds(sc.path("timeUnit"), 1.0);
-                    if (unit > 0) {
-                        rate = sc.path("rate").asDouble(0) / unit;
-                    }
-                } else if ("ramping-arrival-rate".equals(executor)) {
-                    double unit = ConfigDuration.seconds(sc.path("timeUnit"), 1.0);
-                    if (unit > 0) {
-                        double peak = sc.path("startRate").asDouble(0);
-                        for (com.fasterxml.jackson.databind.JsonNode st : sc.path("stages")) {
-                            peak = Math.max(peak, st.path("target").asDouble(0));
-                        }
-                        rate = peak / unit;
-                    }
-                }
+                double rate = scenarioArrivalRatePerSec(sc);
                 if (Double.isFinite(rate) && rate > 0) {
-                    ops.add(new Op(name, execFn, rate, 0.3));
+                    Double expDur = expectedDurationByOp != null ? expectedDurationByOp.get(name) : null;
+                    double dur = expDur != null && Double.isFinite(expDur) && expDur > 0 ? expDur : 0.3;
+                    ops.add(new Op(name, execFn, rate, dur));
                 }
             });
         }
         int durationSec = (int) Math.max(60, ConfigDuration.of(config).totalSec());
-        LiveControlPlan plan = of(ops, maxPct, durationSec, generatorCount);
-        if (!Double.isFinite(startPct) || startPct < 1 || startPct > plan.maxPct()) {
-            throw new IllegalArgumentException("Стартовый уровень живого прогона: от 1 до " + (int) plan.maxPct() + " %");
-        }
-        return plan;
+        return of(ops, maxPct, durationSec, generatorCount);
     }
 
     /** Число VU (на весь кластер) для уровня в процентах, в пределах [0, maxVus]. */

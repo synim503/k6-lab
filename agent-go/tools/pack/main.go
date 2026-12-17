@@ -121,60 +121,7 @@ func runPack(root, k6v, agentV, jreDir string) error {
 		return fmt.Errorf("fonts: %w", err)
 	}
 	out := filepath.Join(root, "k6-lab-portable.zip")
-	f, err := os.Create(out)
-	if err != nil {
-		return err
-	}
-	zw := zip.NewWriter(f)
-	err = filepath.Walk(filepath.Join(root, "k6-lab"), func(p string, info os.FileInfo, err error) error {
-		if err != nil || info.IsDir() {
-			return err
-		}
-		rel, _ := filepath.Rel(root, p)
-		relSlash := filepath.ToSlash(rel)
-		if skipRel[relSlash] {
-			return nil
-		}
-		h, err := zip.FileInfoHeader(info)
-		if err != nil {
-			return err
-		}
-		h.Name = relSlash
-		h.Method = zip.Deflate
-		mode := os.FileMode(0o644)
-		// исполняемые файлы: скрипты запуска (.sh) и бинари для Linux внутри dist/
-		if strings.HasSuffix(h.Name, ".sh") || strings.Contains(h.Name, "/dist/agent/") || strings.HasSuffix(h.Name, "/k6") {
-			mode = 0o755
-		}
-		h.SetMode(mode)
-		w, err := zw.CreateHeader(h)
-		if err != nil {
-			return err
-		}
-		if strings.HasSuffix(h.Name, ".sh") {
-			data, err := os.ReadFile(p)
-			if err != nil {
-				return err
-			}
-			data = []byte(strings.ReplaceAll(string(data), "\r\n", "\n"))
-			_, err = w.Write(data)
-			return err
-		}
-		in, err := os.Open(p)
-		if err != nil {
-			return err
-		}
-		defer in.Close()
-		_, err = io.Copy(w, in)
-		return err
-	})
-	if err == nil {
-		err = zw.Close()
-	}
-	if err == nil {
-		err = f.Close()
-	}
-	if err != nil {
+	if err := buildPortableZip(root, out, skipRel); err != nil {
 		return err
 	}
 	st, _ := os.Stat(out)
@@ -210,6 +157,75 @@ func runPack(root, k6v, agentV, jreDir string) error {
 		}
 	}
 	return nil
+}
+
+func buildPortableZip(root, out string, skipRel map[string]bool) (retErr error) {
+	f, err := os.Create(out)
+	if err != nil {
+		return err
+	}
+	defer func() {
+		if retErr != nil {
+			_ = f.Close()
+			_ = os.Remove(out)
+		}
+	}()
+	zw := zip.NewWriter(f)
+	err = filepath.Walk(filepath.Join(root, "k6-lab"), func(p string, info os.FileInfo, err error) error {
+		if err != nil || info.IsDir() {
+			return err
+		}
+		rel, rerr := filepath.Rel(root, p)
+		if rerr != nil {
+			return rerr
+		}
+		relSlash := filepath.ToSlash(rel)
+		if skipRel[relSlash] {
+			return nil
+		}
+		h, err := zip.FileInfoHeader(info)
+		if err != nil {
+			return err
+		}
+		h.Name = relSlash
+		h.Method = zip.Deflate
+		mode := os.FileMode(0o644)
+		// исполняемые файлы: скрипты запуска (.sh) и бинари для Linux внутри dist/
+		if strings.HasSuffix(h.Name, ".sh") || strings.Contains(h.Name, "/dist/agent/") || strings.HasSuffix(h.Name, "/k6") {
+			mode = 0o755
+		}
+		h.SetMode(mode)
+		w, err := zw.CreateHeader(h)
+		if err != nil {
+			return err
+		}
+		if strings.HasSuffix(h.Name, ".sh") {
+			data, err := os.ReadFile(p)
+			if err != nil {
+				return err
+			}
+			data = []byte(strings.ReplaceAll(string(data), "\r\n", "\n"))
+			_, err = w.Write(data)
+			return err
+		}
+		in, err := os.Open(p)
+		if err != nil {
+			return err
+		}
+		_, copyErr := io.Copy(w, in)
+		closeErr := in.Close()
+		if copyErr != nil {
+			return copyErr
+		}
+		return closeErr
+	})
+	if err != nil {
+		return err
+	}
+	if err := zw.Close(); err != nil {
+		return err
+	}
+	return f.Close()
 }
 
 // extractEmbeddedFonts извлекает шрифты DejaVu (*.ttf) из BOOT-INF/lib/dejavu-fonts-*.jar внутри k6-lab-admin.jar

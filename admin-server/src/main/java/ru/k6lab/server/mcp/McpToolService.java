@@ -411,10 +411,12 @@ public class McpToolService {
                     int page = optInt(args, "page", 0, 0, 10_000);
                     int size = optInt(args, "size", 20, 1, 100);
                     Page<Run> p = runs.searchFiltered(scriptId, st, group, q, page, size);
-                    List<Map<String, Object>> active = runs.activeAndQueuedRuns().stream()
+                    List<Run> activeList = runs.activeAndQueuedRuns().stream()
                             .filter(r -> scriptId == null || scriptId.equals(r.getScriptId()))
                             .sorted(Comparator.comparing(Run::getId).reversed())
-                            .map(r -> DashboardApiController.toRunViewDto(runViews.view(r.getId())))
+                            .toList();
+                    List<Map<String, Object>> active = runViews.views(activeList).stream()
+                            .map(DashboardApiController::toRunViewDto)
                             .toList();
                     Map<String, Object> out = new LinkedHashMap<>();
                     out.put("activeRuns", active);
@@ -617,9 +619,8 @@ public class McpToolService {
                     Long genId = optLong(args, "generatorId");
                     Long afterId = optLong(args, "afterId");
                     String lvl = optStr(args, "level");
-                    List<RunLogService.Row> rows = runLogs.tail(id, limit, genId, afterId);
+                    List<RunLogService.Row> rows = runLogs.tail(id, limit, genId, afterId, lvl);
                     var filtered = rows.stream()
-                            .filter(r -> lvl == null || lvl.equalsIgnoreCase(r.level()))
                             .map(r -> {
                                 Map<String, Object> lm = new LinkedHashMap<>();
                                 lm.put("id", r.id());
@@ -1057,7 +1058,18 @@ public class McpToolService {
                     Long profileId = optLong(args, "profileId");
                     Integer count = optInt(args, "generatorCount");
                     List<Long> gids = optLongList(args, "generatorIds");
-                    Map<String, String> env = optStrMap(args, "env");
+                    Map<String, String> rawEnv = (args != null && args.hasNonNull("env")) ? optStrMap(args, "env") : Map.of();
+                    Map<String, String> mergedEnv = null;
+                    if (!rawEnv.isEmpty()) {
+                        Map<String, String> baseEnv = profileId != null
+                                ? load.fromProfile(scriptId, profileId).env()
+                                : scripts.get(scriptId).getEnv();
+                        mergedEnv = new LinkedHashMap<>();
+                        if (baseEnv != null) {
+                            mergedEnv.putAll(baseEnv);
+                        }
+                        mergedEnv.putAll(rawEnv);
+                    }
                     Map<String, Double> pct = optDoubleMap(args, "intensityPct");
                     String runAtStr = optStr(args, "runAt");
 
@@ -1068,7 +1080,7 @@ public class McpToolService {
                         var pos = "front".equalsIgnoreCase(qPosRaw)
                                 ? ScheduledRunService.QueuePosition.FRONT
                                 : ScheduledRunService.QueuePosition.BACK;
-                        var enq = schedule.enqueueParams(scriptId, profileId, gids, count, env, pct, pos, ctx.username());
+                        var enq = schedule.enqueueParams(scriptId, profileId, gids, count, mergedEnv, pct, pos, ctx.username());
                         return Map.of(
                                 "ok", true,
                                 "scheduleId", enq.scheduleId(),
@@ -1078,7 +1090,7 @@ public class McpToolService {
                     }
                     Instant runAt = Instant.parse(runAtStr);
                     boolean shift = optBool(args, "shiftForward", true);
-                    long sid = schedule.schedule(scriptId, runAt, gids, count, env, pct, profileId, ctx.username(), shift);
+                    long sid = schedule.schedule(scriptId, runAt, gids, count, mergedEnv, pct, profileId, ctx.username(), shift);
                     return Map.of("ok", true, "scheduleId", sid, "runAt", runAt);
                 }
         ));
@@ -1469,9 +1481,11 @@ public class McpToolService {
         long available = gens.stream().filter(v -> v.g().isAvailableForRuns()).count();
         long busy = gens.stream().filter(v -> v.g().isBusy()).count();
 
-        List<Map<String, Object>> activeRuns = runs.activeAndQueuedRuns().stream()
+        List<Run> activeList = runs.activeAndQueuedRuns().stream()
                 .sorted(Comparator.comparing(Run::getId).reversed())
-                .map(r -> DashboardApiController.toRunViewDto(runViews.view(r.getId())))
+                .toList();
+        List<Map<String, Object>> activeRuns = runViews.views(activeList).stream()
+                .map(DashboardApiController::toRunViewDto)
                 .toList();
         List<Map<String, Object>> recentRuns = runs.search(null, null, 8).stream()
                 .map(DashboardApiController::toRunSummaryDto)

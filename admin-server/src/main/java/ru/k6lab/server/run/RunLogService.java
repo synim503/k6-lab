@@ -321,34 +321,41 @@ public class RunLogService {
      * для включения Partition Pruning PostgreSQL по дневным партициям {@code run_log}.
      */
     public List<Row> tail(long runId, int limit, Long generatorId, Long afterId) {
+        return tail(runId, limit, generatorId, afterId, null);
+    }
+
+    public List<Row> tail(long runId, int limit, Long generatorId, Long afterId, String level) {
         int safeLimit = Math.max(1, Math.min(5000, limit));
+        String normLevel = (level == null || level.isBlank()) ? null : level.strip().toUpperCase(java.util.Locale.ROOT);
         TimeBounds bounds = boundsForRun(runId);
         Timestamp fromTs = Timestamp.from(bounds.from());
         Timestamp toTs = Timestamp.from(bounds.to());
-        if (afterId != null && afterId > 0) {
-            if (generatorId != null) {
-                return jdbc.query(
-                        "select id, run_id, generator_id, ts, level, line from run_log "
-                                + "where run_id = ? and generator_id = ? and id > ? and ts >= ? and ts <= ? order by id asc limit ?",
-                        ROW_MAPPER, runId, generatorId, afterId, fromTs, toTs, safeLimit);
-            }
-            return jdbc.query(
-                    "select id, run_id, generator_id, ts, level, line from run_log "
-                            + "where run_id = ? and id > ? and ts >= ? and ts <= ? order by id asc limit ?",
-                    ROW_MAPPER, runId, afterId, fromTs, toTs, safeLimit);
-        }
-        List<Row> rows;
+        StringBuilder sql = new StringBuilder("select id, run_id, generator_id, ts, level, line from run_log where run_id = ?");
+        List<Object> args = new ArrayList<>(7);
+        args.add(runId);
         if (generatorId != null) {
-            rows = jdbc.query(
-                    "select id, run_id, generator_id, ts, level, line from run_log "
-                            + "where run_id = ? and generator_id = ? and ts >= ? and ts <= ? order by id desc limit ?",
-                    ROW_MAPPER, runId, generatorId, fromTs, toTs, safeLimit);
-        } else {
-            rows = jdbc.query(
-                    "select id, run_id, generator_id, ts, level, line from run_log "
-                            + "where run_id = ? and ts >= ? and ts <= ? order by id desc limit ?",
-                    ROW_MAPPER, runId, fromTs, toTs, safeLimit);
+            sql.append(" and generator_id = ?");
+            args.add(generatorId);
         }
+        if (normLevel != null) {
+            sql.append(" and level = ?");
+            args.add(normLevel);
+        }
+        if (afterId != null && afterId > 0) {
+            sql.append(" and id > ?");
+            args.add(afterId);
+        }
+        sql.append(" and ts >= ? and ts <= ?");
+        args.add(fromTs);
+        args.add(toTs);
+        if (afterId != null && afterId > 0) {
+            sql.append(" order by id asc limit ?");
+            args.add(safeLimit);
+            return jdbc.query(sql.toString(), ROW_MAPPER, args.toArray());
+        }
+        sql.append(" order by id desc limit ?");
+        args.add(safeLimit);
+        List<Row> rows = jdbc.query(sql.toString(), ROW_MAPPER, args.toArray());
         Collections.reverse(rows);
         return rows;
     }

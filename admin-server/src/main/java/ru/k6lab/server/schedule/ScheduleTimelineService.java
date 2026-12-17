@@ -480,23 +480,32 @@ public class ScheduleTimelineService {
         return peak;
     }
 
+    private static int remSlots(Snapshot.GenSlot g, List<Snapshot.SlotBar> bars, long start, long end) {
+        if (!g.online()) {
+            return 0;
+        }
+        return Math.max(0, g.slots() - peakOverlap(bars, g.id(), start, end));
+    }
+
     private static List<String> busyNames(Snapshot snap, List<Long> ids, long start, int durationSec) {
         long end = start + (long) (Math.max(1, durationSec) + TAIL_SEC) * 1000L;
         List<String> busy = new ArrayList<>();
-        int freeOnlineOutsideIds = 0;
+        int freeOnlineSlotsOutsideIds = 0;
+        int extraFreeSlotsInsideIds = 0;
         Map<Long, Snapshot.GenSlot> byId = new HashMap<>();
         for (Snapshot.GenSlot g : snap.generators) {
             byId.put(g.id(), g);
+            int rem = remSlots(g, snap.bars, start, end);
             if (!ids.contains(g.id())) {
-                if (g.online() && peakOverlap(snap.bars, g.id(), start, end) < g.slots()) {
-                    freeOnlineOutsideIds++;
-                }
+                freeOnlineSlotsOutsideIds += rem;
                 continue;
             }
             if (!g.online()) {
                 busy.add(g.name() + " (недоступен)");
-            } else if (peakOverlap(snap.bars, g.id(), start, end) >= g.slots()) {
+            } else if (rem <= 0) {
                 busy.add(g.name());
+            } else {
+                extraFreeSlotsInsideIds += (rem - 1);
             }
         }
         for (Long reqId : ids) {
@@ -506,7 +515,7 @@ public class ScheduleTimelineService {
         }
         if (busy.isEmpty()) {
             int reservedByPool = peakPoolDemand(snap.bars, start, end);
-            if (reservedByPool > freeOnlineOutsideIds) {
+            if (reservedByPool > freeOnlineSlotsOutsideIds + extraFreeSlotsInsideIds) {
                 for (Long reqId : ids) {
                     Snapshot.GenSlot g = byId.get(reqId);
                     if (g != null) {
@@ -533,31 +542,63 @@ public class ScheduleTimelineService {
         return picked;
     }
 
+    /**
+     * Подбирает {@code n} свободных генераторов пула на указанное время (исключая собственные полосы {@code excludeScheduleId}),
+     * сохраняя {@code preferredIds}, если все они в сети и свободны.
+     */
+    List<Long> tryPickFree(Snapshot snap, Long excludeScheduleId, Instant runAt, int durationSec, int n, List<Long> preferredIds) {
+        Snapshot view = excludeScheduleId == null ? snap : new Snapshot(
+                snap.generators,
+                snap.bars.stream().filter(b -> !(b.scheduleId() != null && b.scheduleId().equals(excludeScheduleId))).toList()
+        );
+        long start = runAt.toEpochMilli();
+        if (preferredIds != null && preferredIds.size() == n && busyNames(view, preferredIds, start, durationSec).isEmpty()) {
+            return preferredIds;
+        }
+        List<Long> picked = findFree(view, start, durationSec, n);
+        return picked != null ? picked : (preferredIds == null ? List.of() : preferredIds);
+    }
+
     private static List<Long> findFree(Snapshot snap, long start, int durationSec, int n) {
         long end = start + (long) (Math.max(1, durationSec) + TAIL_SEC) * 1000L;
         int reservedByPool = peakPoolDemand(snap.bars, start, end);
-        List<Long> free = new ArrayList<>();
-        for (Snapshot.GenSlot g : snap.generators) {
-            if (g.online() && peakOverlap(snap.bars, g.id(), start, end) < g.slots()) {
-                free.add(g.id());
-            }
+        record HostRem(long id, int rem, int order) {
         }
-        if (free.size() - reservedByPool < n) {
+        List<HostRem> free = new ArrayList<>();
+        int totalRemSlots = 0;
+        int idx = 0;
+        for (Snapshot.GenSlot g : snap.generators) {
+            int rem = remSlots(g, snap.bars, start, end);
+            if (rem > 0) {
+                free.add(new HostRem(g.id(), rem, idx));
+                totalRemSlots += rem;
+            }
+            idx++;
+        }
+        if (free.size() < n || totalRemSlots - reservedByPool < n) {
             return null;
         }
-        return new ArrayList<>(free.subList(0, n));
+        free.sort((a, b) -> a.rem() != b.rem() ? Integer.compare(b.rem(), a.rem()) : Integer.compare(a.order(), b.order()));
+        List<Long> out = new ArrayList<>(n);
+        for (int i = 0; i < n; i++) {
+            out.add(free.get(i).id());
+        }
+        return out;
     }
 
     private static int countFree(Snapshot snap, long start, int durationSec) {
         long end = start + (long) (Math.max(1, durationSec) + TAIL_SEC) * 1000L;
         int reservedByPool = peakPoolDemand(snap.bars, start, end);
-        int free = 0;
+        int freeHosts = 0;
+        int totalRemSlots = 0;
         for (Snapshot.GenSlot g : snap.generators) {
-            if (g.online() && peakOverlap(snap.bars, g.id(), start, end) < g.slots()) {
-                free++;
+            int rem = remSlots(g, snap.bars, start, end);
+            if (rem > 0) {
+                freeHosts++;
+                totalRemSlots += rem;
             }
         }
-        return Math.max(0, free - reservedByPool);
+        return Math.max(0, Math.min(freeHosts, totalRemSlots - reservedByPool));
     }
 
     /** Пиковая одновременная потребность пуловых записей на отрезке [start, end) методом сканирующей прямой. */
@@ -612,9 +653,9 @@ public class ScheduleTimelineService {
 
     private Instant earliestStart(Snapshot snap, ScheduledRunStore.Item it, Instant notBefore, boolean onlyBeforeRunAt) {
         long minMs = notBefore.toEpochMilli();
-        if (it.generatorIds().isEmpty()) {
+        if (it.isPool()) {
             int dur = durationSecFor(it);
-            int n = it.generatorCount() == null ? 1 : Math.max(1, it.generatorCount());
+            int n = it.generatorCount() != null ? Math.max(1, it.generatorCount()) : Math.max(1, it.generatorIds().size());
             List<Snapshot.SlotBar> otherBars = snap.bars.stream()
                     .filter(b -> !(b.scheduleId() != null && b.scheduleId() == it.id()))
                     .toList();

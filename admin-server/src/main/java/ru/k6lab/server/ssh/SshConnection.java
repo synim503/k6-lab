@@ -178,10 +178,16 @@ public class SshConnection implements AutoCloseable {
         return "'" + s.replace("'", "'\\''") + "'";
     }
 
+    /**
+     * Закрывает только SSH-сессию(и) текущего подключения (целевую и, при наличии, jump-host / port-forwarding),
+     * не останавливая общий пул потоков NIO2 {@link SshConnector}.
+     */
     @Override
     public void close() {
         try {
-            session.close(true).await(1500L);
+            if (!session.isClosed() && !session.isClosing()) {
+                session.close(true).await(1500L);
+            }
         } catch (Exception ignored) {
             // best-effort
         }

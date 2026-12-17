@@ -46,12 +46,22 @@ public final class TuningAnalyzer {
     private static final java.util.regex.Pattern RESERVED_PORTS =
             java.util.regex.Pattern.compile("^[0-9]+(-[0-9]+)?(,[0-9]+(-[0-9]+)?)*$");
 
+    private static boolean hasLineBreakOrNul(String s) {
+        for (int i = 0; i < s.length(); i++) {
+            char ch = s.charAt(i);
+            if (ch == '\n' || ch == '\r' || ch == '\0') {
+                return true;
+            }
+        }
+        return false;
+    }
+
     /** Допустимо ли значение параметра: для sysctl - числа в разумных границах ядра Linux, для sys.* - значение из фиксированного набора. */
     public static boolean valid(String key, String value) {
-        if (key == null || value == null) {
+        if (key == null || value == null || hasLineBreakOrNul(value)) {
             return false;
         }
-        String v = value.strip().replaceAll("\\s+", " ");
+        String v = value.strip().replaceAll("[ \\t]+", " ");
         if (v.isEmpty()) {
             return false;
         }
@@ -73,8 +83,37 @@ public final class TuningAnalyzer {
         };
     }
 
+    /**
+     * Допустимо ли сохранённое исходное значение параметра для отката ({@code rollback}):
+     * принимает полные диапазоны ядра Linux (включая {@code fs.file-max = Long.MAX_VALUE} и пустой
+     * {@code net.ipv4.ip_local_reserved_ports}), строго отклоняя метасимволы оболочки и переводы строк.
+     */
+    public static boolean validForRollback(String key, String value) {
+        if (key == null || value == null || hasLineBreakOrNul(value)) {
+            return false;
+        }
+        String v = value.strip().replaceAll("[ \\t]+", " ");
+        if (v.isEmpty()) {
+            return "net.ipv4.ip_local_reserved_ports".equals(key);
+        }
+        return switch (key) {
+            case THP -> List.of("always", "madvise", "never").contains(v);
+            case GOVERNOR -> List.of("performance", "powersave", "schedutil", "ondemand", "conservative", "userspace").contains(v);
+            case "net.ipv4.ip_local_port_range" -> validRollbackPortRange(v);
+            case "net.ipv4.ip_local_reserved_ports" -> validReservedPorts(v);
+            case "net.ipv4.tcp_rmem", "net.ipv4.tcp_wmem" -> validRollbackTriple(v);
+            case "vm.swappiness", "net.ipv4.tcp_tw_reuse" -> validSingle(v, 0L, Integer.MAX_VALUE);
+            case "fs.file-max", "fs.nr_open",
+                 "net.core.somaxconn", "net.core.netdev_max_backlog", "net.core.netdev_budget",
+                 "net.ipv4.tcp_max_syn_backlog", "net.ipv4.tcp_fin_timeout",
+                 "net.core.rmem_max", "net.core.wmem_max", "net.netfilter.nf_conntrack_max" ->
+                    validSingle(v, 1L, Long.MAX_VALUE);
+            default -> false;
+        };
+    }
+
     private static boolean validSingle(String v, long min, long max) {
-        if (!v.chars().allMatch(Character::isDigit)) {
+        if (v.isEmpty() || !v.chars().allMatch(c -> c >= '0' && c <= '9')) {
             return false;
         }
         try {
@@ -83,6 +122,27 @@ public final class TuningAnalyzer {
         } catch (NumberFormatException e) {
             return false;
         }
+    }
+
+    private static boolean validRollbackPortRange(String v) {
+        String[] parts = v.split(" ");
+        if (parts.length != 2) {
+            return false;
+        }
+        if (!validSingle(parts[0], 1L, 65535L) || !validSingle(parts[1], 1L, 65535L)) {
+            return false;
+        }
+        long lo = Long.parseLong(parts[0]);
+        long hi = Long.parseLong(parts[1]);
+        return lo <= hi;
+    }
+
+    private static boolean validRollbackTriple(String v) {
+        String[] parts = v.split(" ");
+        return parts.length == 3
+                && validSingle(parts[0], 1L, Long.MAX_VALUE)
+                && validSingle(parts[1], 1L, Long.MAX_VALUE)
+                && validSingle(parts[2], 1L, Long.MAX_VALUE);
     }
 
     private static boolean validPortRange(String v) {

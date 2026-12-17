@@ -351,6 +351,13 @@ public class InfraApiController {
         return Map.of("ok", true);
     }
 
+    @PostMapping("/deployments/{id}/cancel")
+    @PreAuthorize("hasRole('ADMIN')")
+    public Map<String, Object> cancelDeployment(@PathVariable Long id, Authentication auth) {
+        deploy.cancelHostKey(id, auth != null ? auth.getName() : "admin");
+        return Map.of("ok", true);
+    }
+
     // ==================== Linux Host Tuning ====================
 
     @GetMapping("/tuning")

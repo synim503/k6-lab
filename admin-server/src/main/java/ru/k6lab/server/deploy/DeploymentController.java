@@ -59,4 +59,15 @@ public class DeploymentController {
         }
         return "redirect:/deployments/" + id;
     }
+
+    @PostMapping("/{id}/cancel")
+    @PreAuthorize("hasRole('ADMIN')")
+    public String cancelHostKey(@PathVariable Long id, Authentication auth, RedirectAttributes ra) {
+        try {
+            service.cancelHostKey(id, auth != null ? auth.getName() : "admin");
+        } catch (IllegalStateException | IllegalArgumentException | java.util.NoSuchElementException e) {
+            ra.addFlashAttribute("error", e.getMessage());
+        }
+        return "redirect:/deployments/" + id;
+    }
 }

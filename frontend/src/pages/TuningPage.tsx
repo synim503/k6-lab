@@ -226,6 +226,16 @@ export function TuningPage() {
   });
 
   const rows = data?.rows || [];
+
+  useEffect(() => {
+    if (!Array.isArray(data?.rows)) return;
+    const validIds = new Set<number>(data.rows.map((r) => r.id));
+    setSelectedIds((prev) => {
+      if (prev.length === 0) return prev;
+      const next = prev.filter((id) => validIds.has(id));
+      return next.length === prev.length ? prev : next;
+    });
+  }, [data?.rows]);
   const inspectRow = useMemo(
     () => (inspectRowId != null ? rows.find((r) => r.id === inspectRowId) ?? null : null),
     [rows, inspectRowId]

@@ -151,6 +151,30 @@ public class GeneratorStateService {
         generators.updateLastSeq(generatorId, seq);
     }
 
+    /**
+     * Фиксирует {@code last_seq} только если переданная сессия всё ещё является активным соединением генератора
+     * (исключает затирание сброшенного {@code last_seq = 0} после реконнекта с новым {@code journalId}).
+     */
+    public boolean saveLastSeq(AgentSession session, long seq) {
+        if (session == null || !session.helloReceived()) {
+            return false;
+        }
+        long generatorId = session.generatorId();
+        AgentSessionRegistry reg = registryProvider != null ? registryProvider.getIfAvailable() : null;
+        if (reg != null && reg.get(generatorId).orElse(null) != session) {
+            return false;
+        }
+        synchronized (lockFor(generatorId)) {
+            if (reg != null && reg.get(generatorId).orElse(null) != session) {
+                return false;
+            }
+            return Boolean.TRUE.equals(inTx(() -> {
+                generators.updateLastSeq(generatorId, seq);
+                return true;
+            }));
+        }
+    }
+
     @Transactional
     public void saveClockOffset(Long generatorId, long offsetMs) {
         generators.updateClockOffset(generatorId, offsetMs);

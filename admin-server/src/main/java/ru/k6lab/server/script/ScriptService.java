@@ -180,6 +180,11 @@ public class ScriptService {
         }
     }
 
+    /** Потоковое открытие ZIP-архива версии напрямую из хранилища без материализации всего byte[] в Heap. */
+    public InputStream openZipStream(ScriptVersion v) throws IOException {
+        return storage.open(v.getStorageKey());
+    }
+
     /** Потоковое чтение одного файла из архива версии без выгрузки всего ZIP в Heap. */
     public byte[] readVersionFile(ScriptVersion v, String path) throws IOException {
         try (InputStream in = storage.open(v.getStorageKey())) {

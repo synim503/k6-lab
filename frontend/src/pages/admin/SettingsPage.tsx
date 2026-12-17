@@ -1,4 +1,4 @@
-import React, { useEffect, useMemo, useRef, useState } from 'react';
+import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { useSearchParams } from 'react-router-dom';
 import { useMutation, useQuery, useQueryClient } from '@tanstack/react-query';
 import { toast } from 'sonner';
@@ -29,6 +29,7 @@ import {
 } from '@/components/ui/primitives';
 import { PromSourcesCard } from '@/components/admin/PromSourcesCard';
 import { HttpsTlsCard } from '@/components/admin/HttpsTlsCard';
+import { useUnsavedChangesGuard } from '@/hooks/useUnsavedChangesGuard';
 
 interface DiagStep {
   name: string;
@@ -96,6 +97,7 @@ export function SettingsPage() {
     ['prom', 'https', 'charts', 'limits', 'names'].includes(initialTab) ? initialTab : 'prom'
   );
   const hydratedRef = useRef(false);
+  const [hydrated, setHydrated] = useState(false);
 
   useEffect(() => {
     const rawTab = searchParams.get('tab') as 'prom' | 'https' | 'charts' | 'limits' | 'names' | null;
@@ -148,25 +150,18 @@ export function SettingsPage() {
     refetchIntervalInBackground: false,
   });
 
-  const invalidateSettingsDependents = () => {
-    qc.invalidateQueries({ queryKey: ['settings'] });
-    qc.invalidateQueries({ queryKey: ['script-charts'] });
-    qc.invalidateQueries({ queryKey: ['script-load'] });
-  };
-
-  const applyServerStateToForms = (d: SettingsResponse) => {
-    setRwUrl(d.prometheus.rwUrl);
-    setQueryUrl(d.prometheus.queryUrl);
+  const applyPromFromServer = useCallback((d: SettingsResponse) => {
+    setRwUrl(d.prometheus.rwUrl ?? '');
+    setQueryUrl(d.prometheus.queryUrl ?? '');
     setAuthType(d.prometheus.authType);
-    setPromUser(d.prometheus.user);
+    setPromUser(d.prometheus.user ?? '');
     setPromSecret('');
-    setGrafanaUrlTpl(d.prometheus.grafanaUrlTpl);
+    setGrafanaUrlTpl(d.prometheus.grafanaUrlTpl ?? '');
     setHistogramMode(d.prometheus.histogramMode);
     setPushIntervalSec(d.prometheus.pushIntervalSec);
-    if (d.connectedGenerators.length > 0) {
-      setDiagGenId((prev) => prev || String(d.connectedGenerators[0].id));
-    }
+  }, []);
 
+  const applyChartsFromServer = useCallback((d: SettingsResponse) => {
     setTheme(d.chartStyle.theme === 'LIGHT' ? 'LIGHT' : 'DARK');
     setWidth(d.chartStyle.width);
     setHeight(d.chartStyle.height);
@@ -178,26 +173,179 @@ export function SettingsPage() {
     setSortDir(d.chartStyle.sortDir);
     setAbsoluteTime(d.chartStyle.absoluteTime);
     setSkipWarmup(d.chartStyle.skipWarmup);
+  }, []);
 
+  const applyLimitsFromServer = useCallback((d: SettingsResponse) => {
     setLogLinesPerSec(d.limits.logLinesPerSec);
     setRetentionLogDays(d.limits.retentionLogDays);
     setRetentionMetricsDays(d.limits.retentionMetricsDays);
-    setAllowMetrics(d.limits.allowMetrics);
+    setAllowMetrics(d.limits.allowMetrics ?? '');
     setOnlyNeededHistograms(d.limits.onlyNeededHistograms);
     setUrlNameTag(d.limits.urlNameTag);
+  }, []);
 
+  const applyNamesFromServer = useCallback((d: SettingsResponse) => {
     setMetricNamesJson(d.metricNamesJson || '{}');
-  };
+  }, []);
+
+  const applyServerStateToForms = useCallback(
+    (d: SettingsResponse) => {
+      applyPromFromServer(d);
+      if (d.connectedGenerators.length > 0) {
+        setDiagGenId((prev) => prev || String(d.connectedGenerators[0].id));
+      }
+      applyChartsFromServer(d);
+      applyLimitsFromServer(d);
+      applyNamesFromServer(d);
+    },
+    [applyPromFromServer, applyChartsFromServer, applyLimitsFromServer, applyNamesFromServer]
+  );
+
+  const isPromDirty = useMemo(() => {
+    if (!data || !hydrated) return false;
+    const p = data.prometheus;
+    return (
+      rwUrl !== (p.rwUrl ?? '') ||
+      queryUrl !== (p.queryUrl ?? '') ||
+      authType !== p.authType ||
+      promUser !== (p.user ?? '') ||
+      promSecret !== '' ||
+      grafanaUrlTpl !== (p.grafanaUrlTpl ?? '') ||
+      histogramMode !== p.histogramMode ||
+      pushIntervalSec !== p.pushIntervalSec
+    );
+  }, [
+    data,
+    hydrated,
+    rwUrl,
+    queryUrl,
+    authType,
+    promUser,
+    promSecret,
+    grafanaUrlTpl,
+    histogramMode,
+    pushIntervalSec,
+  ]);
+
+  const isChartsDirty = useMemo(() => {
+    if (!data || !hydrated) return false;
+    const cs = data.chartStyle;
+    const srvTheme = cs.theme === 'LIGHT' ? 'LIGHT' : 'DARK';
+    return (
+      theme !== srvTheme ||
+      width !== cs.width ||
+      height !== cs.height ||
+      legend !== cs.legend ||
+      stats !== cs.stats ||
+      maxLegend !== cs.maxLegend ||
+      autoWidth !== cs.autoWidth ||
+      sortBy !== cs.sortBy ||
+      sortDir !== cs.sortDir ||
+      absoluteTime !== cs.absoluteTime ||
+      skipWarmup !== cs.skipWarmup
+    );
+  }, [
+    data,
+    hydrated,
+    theme,
+    width,
+    height,
+    legend,
+    stats,
+    maxLegend,
+    autoWidth,
+    sortBy,
+    sortDir,
+    absoluteTime,
+    skipWarmup,
+  ]);
+
+  const isLimitsDirty = useMemo(() => {
+    if (!data || !hydrated) return false;
+    const lim = data.limits;
+    return (
+      logLinesPerSec !== lim.logLinesPerSec ||
+      retentionLogDays !== lim.retentionLogDays ||
+      retentionMetricsDays !== lim.retentionMetricsDays ||
+      allowMetrics !== (lim.allowMetrics ?? '') ||
+      onlyNeededHistograms !== lim.onlyNeededHistograms ||
+      urlNameTag !== lim.urlNameTag
+    );
+  }, [
+    data,
+    hydrated,
+    logLinesPerSec,
+    retentionLogDays,
+    retentionMetricsDays,
+    allowMetrics,
+    onlyNeededHistograms,
+    urlNameTag,
+  ]);
+
+  const isNamesDirty = useMemo(() => {
+    if (!data || !hydrated) return false;
+    return metricNamesJson !== (data.metricNamesJson || '{}');
+  }, [data, hydrated, metricNamesJson]);
+
+  const isPromDirtyRef = useRef(false);
+  isPromDirtyRef.current = isPromDirty;
+  const isChartsDirtyRef = useRef(false);
+  isChartsDirtyRef.current = isChartsDirty;
+  const isLimitsDirtyRef = useRef(false);
+  isLimitsDirtyRef.current = isLimitsDirty;
+  const isNamesDirtyRef = useRef(false);
+  isNamesDirtyRef.current = isNamesDirty;
+
+  const isDirty = isPromDirty || isChartsDirty || isLimitsDirty || isNamesDirty;
+  useUnsavedChangesGuard(isDirty);
 
   useEffect(() => {
     if (!data) return;
     if (!hydratedRef.current) {
       hydratedRef.current = true;
+      setHydrated(true);
       applyServerStateToForms(data);
-    } else if (!diagGenId && data.connectedGenerators.length > 0) {
+      return;
+    }
+    if (!diagGenId && data.connectedGenerators.length > 0) {
       setDiagGenId(String(data.connectedGenerators[0].id));
     }
-  }, [data]);
+    if (!isPromDirtyRef.current) applyPromFromServer(data);
+    if (!isChartsDirtyRef.current) applyChartsFromServer(data);
+    if (!isLimitsDirtyRef.current) applyLimitsFromServer(data);
+    if (!isNamesDirtyRef.current) applyNamesFromServer(data);
+  }, [
+    data,
+    diagGenId,
+    applyServerStateToForms,
+    applyPromFromServer,
+    applyChartsFromServer,
+    applyLimitsFromServer,
+    applyNamesFromServer,
+  ]);
+
+  const syncSectionAfterSave = async (
+    applySection: (d: SettingsResponse) => void,
+    dirtyRefToClear: React.MutableRefObject<boolean>,
+    res?: any
+  ) => {
+    dirtyRefToClear.current = false;
+    if (res && res.prometheus && res.chartStyle && res.limits) {
+      applySection(res as SettingsResponse);
+      qc.setQueryData(['settings'], res);
+    } else {
+      try {
+        const fresh = await apiFetch<SettingsResponse>('/api/v1/settings');
+        dirtyRefToClear.current = false;
+        applySection(fresh);
+        qc.setQueryData(['settings'], fresh);
+      } catch {
+        qc.invalidateQueries({ queryKey: ['settings'] });
+      }
+    }
+    qc.invalidateQueries({ queryKey: ['script-charts'] });
+    qc.invalidateQueries({ queryKey: ['script-load'] });
+  };
 
   const promMut = useMutation({
     mutationFn: () =>
@@ -214,10 +362,10 @@ export function SettingsPage() {
           pushIntervalSec: Number(pushIntervalSec) || 10,
         },
       }),
-    onSuccess: () => {
+    onSuccess: async (res) => {
       toast.success('Параметры Prometheus сохранены');
       setPromSecret('');
-      invalidateSettingsDependents();
+      await syncSectionAfterSave(applyPromFromServer, isPromDirtyRef, res);
     },
     onError: (e: Error) => toast.error(e.message),
   });
@@ -273,22 +421,18 @@ export function SettingsPage() {
           skipWarmup,
         },
       }),
-    onSuccess: () => {
+    onSuccess: async (res) => {
       toast.success('Оформление графиков отчёта сохранено');
-      invalidateSettingsDependents();
+      await syncSectionAfterSave(applyChartsFromServer, isChartsDirtyRef, res);
     },
     onError: (e: Error) => toast.error(e.message),
   });
 
   const resetChartMut = useMutation({
     mutationFn: () => apiFetch('/api/v1/settings/report-charts/reset', { method: 'POST' }),
-    onSuccess: async () => {
+    onSuccess: async (res) => {
       toast.success('Стиль графиков сброшен к значениям по умолчанию');
-      const fresh = await apiFetch<SettingsResponse>('/api/v1/settings');
-      qc.setQueryData(['settings'], fresh);
-      applyServerStateToForms(fresh);
-      qc.invalidateQueries({ queryKey: ['script-charts'] });
-      qc.invalidateQueries({ queryKey: ['script-load'] });
+      await syncSectionAfterSave(applyChartsFromServer, isChartsDirtyRef, res);
     },
     onError: (e: Error) => toast.error(e.message),
   });
@@ -306,9 +450,9 @@ export function SettingsPage() {
           urlNameTag,
         },
       }),
-    onSuccess: () => {
+    onSuccess: async (res) => {
       toast.success('Лимиты и фильтрация метрик сохранены');
-      invalidateSettingsDependents();
+      await syncSectionAfterSave(applyLimitsFromServer, isLimitsDirtyRef, res);
     },
     onError: (e: Error) => toast.error(e.message),
   });
@@ -319,9 +463,9 @@ export function SettingsPage() {
         method: 'POST',
         body: { json: metricNamesJson },
       }),
-    onSuccess: () => {
+    onSuccess: async (res) => {
       toast.success('Словарь названий метрик сохранён');
-      invalidateSettingsDependents();
+      await syncSectionAfterSave(applyNamesFromServer, isNamesDirtyRef, res);
     },
     onError: (e: Error) => toast.error(e.message),
   });

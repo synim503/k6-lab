@@ -6,7 +6,10 @@ import ru.k6lab.server.generator.Generator;
 import ru.k6lab.server.generator.GeneratorRepository;
 
 import java.time.Instant;
+import java.util.LinkedHashSet;
 import java.util.List;
+import java.util.NoSuchElementException;
+import java.util.Set;
 import java.util.function.Consumer;
 
 /** Короткие транзакции для сохранения прогресса операций (вызываются из рабочих потоков). */
@@ -102,14 +105,72 @@ public class DeployStore {
         generators.findById(id).ifPresent(generators::delete);
     }
 
-    /** При старте сервера операции, «зависшие» в RUNNING от прошлого процесса, помечаются как прерванные. */
+    @Transactional
+    public int cancelWaitingHostKey(Long generatorId, String reason) {
+        if (generatorId == null) {
+            return 0;
+        }
+        List<Deployment> waiting = deployments.findByGeneratorIdAndStatus(generatorId, Deployment.Status.WAITING_HOST_KEY);
+        if (waiting.isEmpty()) {
+            return 0;
+        }
+        String err = (reason == null || reason.isBlank()) ? "Операция отменена" : reason;
+        Instant now = Instant.now();
+        for (Deployment d : waiting) {
+            d.setStatus(Deployment.Status.FAILED);
+            d.setError(err);
+            d.setFinishedAt(now);
+        }
+        return waiting.size();
+    }
+
+    @Transactional
+    public Deployment cancelWaitingDeployment(Long id, String reason) {
+        String err = (reason == null || reason.isBlank()) ? "Подтверждение ключа хоста отменено" : reason;
+        Instant now = Instant.now();
+        if (deployments.claimHostKeyCancel(id, err, now) == 0) {
+            if (!deployments.existsById(id)) {
+                throw new NoSuchElementException("Операция не найдена");
+            }
+            throw new IllegalStateException("Операция не ждёт подтверждения ключа хоста");
+        }
+        Deployment d = deployments.findById(id).orElseThrow();
+        String prevLog = d.getLog() == null ? "" : d.getLog();
+        d.setLog(prevLog + (prevLog.isEmpty() || prevLog.endsWith("\n") ? "" : "\n") + "✖ " + err + "\n");
+        if (d.getGeneratorId() != null) {
+            generators.findById(d.getGeneratorId()).ifPresent(g -> {
+                if (g.getStatus() == Generator.Status.INSTALLING) {
+                    g.setStatus(Generator.Status.ERROR);
+                } else if (g.getStatus() == Generator.Status.REMOVING) {
+                    boolean wasInstalled = g.getSupervisor() != null || g.getLastHelloAt() != null;
+                    g.setStatus(wasInstalled ? Generator.Status.OFFLINE : Generator.Status.ERROR);
+                }
+            });
+        }
+        return d;
+    }
+
+    /** При старте сервера операции, «зависшие» в RUNNING/PENDING/WAITING_HOST_KEY от прошлого процесса, помечаются как прерванные. */
     @Transactional
     public int failOrphans() {
-        List<Deployment> orphans = deployments.findByStatusIn(List.of(Deployment.Status.RUNNING, Deployment.Status.PENDING));
+        List<Deployment> orphans = deployments.findByStatusIn(List.of(
+                Deployment.Status.RUNNING, Deployment.Status.PENDING, Deployment.Status.WAITING_HOST_KEY));
+        Instant now = Instant.now();
+        Set<Long> genIds = new LinkedHashSet<>();
         for (Deployment d : orphans) {
             d.setStatus(Deployment.Status.FAILED);
             d.setError("Операция прервана перезапуском сервера");
-            d.setFinishedAt(Instant.now());
+            d.setFinishedAt(now);
+            if (d.getGeneratorId() != null) {
+                genIds.add(d.getGeneratorId());
+            }
+        }
+        for (Long gid : genIds) {
+            generators.findById(gid).ifPresent(g -> {
+                if (g.getStatus() == Generator.Status.INSTALLING || g.getStatus() == Generator.Status.REMOVING) {
+                    g.setStatus(Generator.Status.ERROR);
+                }
+            });
         }
         return orphans.size();
     }

@@ -7,7 +7,11 @@ import (
 	"time"
 )
 
-const maxLogLineRunes = 8000
+const (
+	maxLogLineRunes  = 8000
+	maxLogBatchLines = 250
+	maxLogBatchBytes = 512 * 1024
+)
 
 // Masker маскирует значения секретов в строках лога k6 за один проход через strings.Replacer.
 type Masker struct {
@@ -142,12 +146,35 @@ func (b *LogBatcher) Flush() {
 	batch, d := b.buf, b.dropped
 	b.buf, b.dropped = nil, 0
 	b.mu.Unlock()
-	if batch == nil {
-		batch = []LogLine{}
+	if len(batch) == 0 {
+		b.emit(func(seq int64) any {
+			return LogBatch{Type: "LOG_BATCH", Seq: seq, Ts: time.Now().UnixMilli(), RunID: b.runID, Lines: []LogLine{}, Dropped: d}
+		})
+		return
 	}
-	b.emit(func(seq int64) any {
-		return LogBatch{Type: "LOG_BATCH", Seq: seq, Ts: time.Now().UnixMilli(), RunID: b.runID, Lines: batch, Dropped: d}
-	})
+	first := true
+	for start := 0; start < len(batch); {
+		end := start
+		chunkBytes := 0
+		for end < len(batch) && end-start < maxLogBatchLines {
+			lineLen := len(batch[end].Line)
+			if end > start && chunkBytes+lineLen > maxLogBatchBytes {
+				break
+			}
+			chunkBytes += lineLen
+			end++
+		}
+		chunk := batch[start:end:end]
+		dropped := int64(0)
+		if first {
+			dropped = d
+			first = false
+		}
+		b.emit(func(seq int64) any {
+			return LogBatch{Type: "LOG_BATCH", Seq: seq, Ts: time.Now().UnixMilli(), RunID: b.runID, Lines: chunk, Dropped: dropped}
+		})
+		start = end
+	}
 }
 
 func (b *LogBatcher) Close() {

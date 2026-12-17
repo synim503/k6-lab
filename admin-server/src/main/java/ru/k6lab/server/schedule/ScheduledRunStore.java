@@ -37,6 +37,10 @@ public class ScheduledRunStore {
         public boolean pending() {
             return status == Status.PENDING;
         }
+
+        public boolean isPool() {
+            return generatorCount != null || generatorIds == null || generatorIds.isEmpty();
+        }
     }
 
     private final JdbcTemplate jdbc;
@@ -96,7 +100,7 @@ public class ScheduledRunStore {
                         + "values (?, ?, ?, ?, ?::jsonb, ?, ?::jsonb, ?::jsonb, ?, ?, ?, ?::jsonb, ?::jsonb) returning id",
                 Long.class, scriptId, scriptName,
                 Timestamp.from(runAt), user, json(generatorIds == null ? List.of() : generatorIds), generatorCount,
-                env == null ? null : json(env), json(intensity == null ? Map.of() : intensity), profileId, profileName,
+                env == null || env.isEmpty() ? null : json(env), json(intensity == null ? Map.of() : intensity), profileId, profileName,
                 shiftForward,
                 liveControl == null || liveControl.isEmpty() ? null : json(liveControl),
                 k6Flags == null || k6Flags.isEmpty() ? null : json(k6Flags));
@@ -110,6 +114,12 @@ public class ScheduledRunStore {
     /** Переносит ожидающую запись на другое время. */
     public boolean reschedule(long id, Instant runAt) {
         return jdbc.update("update scheduled_run set run_at = ? where id = ? and status = 'PENDING'", Timestamp.from(runAt), id) == 1;
+    }
+
+    /** Переносит ожидающую запись на другое время и обновляет предварительно забронированные генераторы пула. */
+    public boolean reschedule(long id, Instant runAt, List<Long> generatorIds) {
+        return jdbc.update("update scheduled_run set run_at = ?, generator_ids = ?::jsonb where id = ? and status = 'PENDING'",
+                Timestamp.from(runAt), json(generatorIds == null ? List.of() : generatorIds), id) == 1;
     }
 
     public Optional<Item> find(long id) {

@@ -459,23 +459,23 @@ public class HostTuningService {
                 op.step("Подключение по SSH", "OK", g.getHost());
                 StringBuilder cmd = new StringBuilder(PATH_FIX).append("rc=0; rm -f ").append(CONF).append(' ').append(TMPFILES).append(" || rc=1; ");
                 for (Map.Entry<String, String> e : original.entrySet()) {
-                    String v = norm(e.getValue());
-                    boolean clearReservedPorts = "net.ipv4.ip_local_reserved_ports".equals(e.getKey()) && v.isEmpty();
-                    if (!clearReservedPorts && !TuningAnalyzer.valid(e.getKey(), v)) {
-                        continue; // исходное значение не прочитано: параметр не трогаем
+                    if (!TuningAnalyzer.validForRollback(e.getKey(), e.getValue())) {
+                        continue; // исходное значение не прочитано или некорректно: параметр не трогаем
                     }
-                    cmd.append(writeCmd(e.getKey(), v));
+                    cmd.append(writeCmd(e.getKey(), norm(e.getValue())));
                 }
                 cmd.append("exit $rc");
                 var r = ssh.sudo(cmd.toString(), Duration.ofSeconds(60));
                 Map<String, String> after = read(ssh, new ArrayList<>(original.keySet()));
                 List<String> notRestored = new ArrayList<>();
                 original.forEach((k, v) -> {
-                    boolean ok = norm(v).isEmpty() || norm(after.getOrDefault(k, "")).equals(norm(v));
+                    boolean ok = isRestoredValue(k, v, after.getOrDefault(k, ""));
                     if (!ok) {
                         notRestored.add(k);
                     }
-                    op.step("Параметр " + k, ok ? "OK" : "FAILED", after.getOrDefault(k, "") + (ok ? " (исходное)" : " (ожидалось " + norm(v) + ")"));
+                    String expectedText = norm(v).isEmpty() ? "<пусто>" : norm(v);
+                    op.step("Параметр " + k, ok ? "OK" : "FAILED",
+                            after.getOrDefault(k, "") + (ok ? " (исходное)" : " (ожидалось " + expectedText + ")"));
                 });
                 op.step("Удаление файлов настроек", r.ok() ? "OK" : "FAILED", r.ok() ? CONF : r.stderr().strip());
                 audit.record("host.tuning.rollback", "generator", g.getId(), Map.of("by", String.valueOf(user)));
@@ -606,6 +606,15 @@ public class HostTuningService {
             }
         });
         return out;
+    }
+
+    static boolean isRestoredValue(String key, String expectedRaw, String actualRaw) {
+        String expected = norm(expectedRaw);
+        String actual = norm(actualRaw);
+        if ("net.ipv4.ip_local_reserved_ports".equals(key) && expected.isEmpty()) {
+            return actual.isEmpty();
+        }
+        return expected.isEmpty() || actual.equals(expected);
     }
 
     private static String norm(String s) {

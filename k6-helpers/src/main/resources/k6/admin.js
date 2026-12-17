@@ -19,16 +19,47 @@ export const opFailed = new Rate('op_failed');
 export const opCount = new Counter('op_count');
 export const opErrors = new Counter('op_errors');
 
-let failedChecks = 0;
+// Стек синхронно выполняемых кадров op() и список активных async-кадров текущего VU:
+// исключает взаимное загрязнение op_errors при вложенных вызовах и параллельных async-операциях (Promise.all).
+const syncStack = [];
+const asyncFrames = [];
+
+function createFrame() {
+    const frame = {
+        failed: false,
+        check: function (val, sets, tags) {
+            const ok = tags === undefined ? k6check(val, sets) : k6check(val, sets, tags);
+            if (!ok) {
+                frame.failed = true;
+            }
+            return ok;
+        },
+        fail: function () {
+            frame.failed = true;
+        }
+    };
+    return frame;
+}
+
+function removeAsyncFrame(frame) {
+    const idx = asyncFrames.indexOf(frame);
+    if (idx >= 0) {
+        asyncFrames.splice(idx, 1);
+    }
+}
 
 // k6 не позволяет читать значения метрик из скрипта (в том числе счётчик checks), а обычный
 // check из 'k6' прозрачно не перехватить (импорт - неизменяемая привязка). Поэтому внутри op()
-// используйте check из этого модуля: он полностью совместим по сигнатуре и считает провалы.
+// используйте check из этого модуля (или ctx.check при конкурентных async op()): он полностью совместим по сигнатуре и считает провалы.
 // Исключения и явный fail() ловятся всегда.
 export function check(val, sets, tags) {
     const ok = tags === undefined ? k6check(val, sets) : k6check(val, sets, tags);
     if (!ok) {
-        failedChecks++;
+        if (syncStack.length > 0) {
+            syncStack[syncStack.length - 1].failed = true;
+        } else if (asyncFrames.length === 1) {
+            asyncFrames[0].failed = true;
+        }
     }
     return ok;
 }
@@ -65,9 +96,9 @@ function phase() {
     return endMs > 0 && exec.instance.currentTestRunDuration < endMs ? 'warmup' : 'main';
 }
 
-function recordOpMetrics(started, checksBefore, failed) {
+function recordOpMetrics(started, frame, failed) {
     const elapsed = Date.now() - started;
-    if (failedChecks > checksBefore) {
+    if (frame.failed) {
         failed = true;
     }
 
@@ -83,8 +114,8 @@ function recordOpMetrics(started, checksBefore, failed) {
     return elapsed;
 }
 
-function recordOpOutcome(started, checksBefore, failed, hasError, error, pacing) {
-    const elapsed = recordOpMetrics(started, checksBefore, failed);
+function recordOpOutcome(started, frame, failed, hasError, error, pacing) {
+    const elapsed = recordOpMetrics(started, frame, failed);
 
     if (pacing > 0 && elapsed < pacing) {
         sleep((pacing - elapsed) / 1000);
@@ -111,27 +142,34 @@ function paceOpAsync(elapsed, pacing) {
 
 export function op(fn) {
     const pacing = pacingMs();
-    const checksBefore = failedChecks;
+    const frame = createFrame();
+    const ctx = { check: frame.check, fail: frame.fail };
     const started = Date.now();
     let result;
+    syncStack.push(frame);
     try {
-        result = fn();
+        result = fn(ctx);
     } catch (e) {
-        recordOpOutcome(started, checksBefore, true, true, e, pacing);
+        syncStack.pop();
+        recordOpOutcome(started, frame, true, true, e, pacing);
         return undefined;
     }
+    syncStack.pop();
 
     // Поддержка async-функций k6 (asyncRequest, gRPC, browser): если fn() вернула Promise, замеряем реальное завершение
     if (result && typeof result.then === 'function') {
+        asyncFrames.push(frame);
         return result.then(
             function (val) {
-                const elapsed = recordOpMetrics(started, checksBefore, false);
+                removeAsyncFrame(frame);
+                const elapsed = recordOpMetrics(started, frame, false);
                 return paceOpAsync(elapsed, pacing).then(function () {
                     return val;
                 });
             },
             function (err) {
-                const elapsed = recordOpMetrics(started, checksBefore, true);
+                removeAsyncFrame(frame);
+                const elapsed = recordOpMetrics(started, frame, true);
                 return paceOpAsync(elapsed, pacing).then(function () {
                     throw err;
                 });
@@ -139,6 +177,6 @@ export function op(fn) {
         );
     }
 
-    recordOpOutcome(started, checksBefore, false, false, undefined, pacing);
+    recordOpOutcome(started, frame, false, false, undefined, pacing);
     return result;
 }

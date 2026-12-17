@@ -80,6 +80,7 @@ export function PromSourcesCard({ className }: { className?: string }) {
     mutationFn: (f: FormState) =>
       apiFetch<{ ok: boolean; message?: string; error?: string }>('/api/v1/settings/prometheus-sources/test', {
         method: 'POST',
+        allowOkFalse: true,
         body: { id: f.id, queryUrl: f.queryUrl, authType: f.authType, user: f.user, secret: f.secret || null },
       }),
     onSuccess: (r) => setTestRes(r),
@@ -251,7 +252,7 @@ export function PromSourcesCard({ className }: { className?: string }) {
                   testRes.ok ? 'border-emerald-200 bg-emerald-50 text-emerald-900' : 'border-rose-200 bg-rose-50 text-rose-800'
                 }`}
               >
-                {testRes.ok ? testRes.message : testRes.error}
+                {testRes.ok ? testRes.message : testRes.error || testRes.message || 'Ошибка проверки подключения'}
               </div>
             )}
           </div>

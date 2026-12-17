@@ -66,6 +66,7 @@ export interface ApiFetchOptions extends Omit<RequestInit, 'body'> {
   body?: unknown;
   rawBody?: BodyInit;
   skipAuthRedirect?: boolean;
+  allowOkFalse?: boolean;
 }
 
 export async function apiFetch<T = any>(url: string, options: ApiFetchOptions = {}): Promise<T> {
@@ -167,8 +168,12 @@ export async function apiFetch<T = any>(url: string, options: ApiFetchOptions = 
     throw new ApiError('Сервер вернул HTML вместо JSON-ответа', res.status || 500);
   }
 
-  if (data && typeof data === 'object' && 'ok' in data && (data as any).ok === false) {
-    throw new ApiError((data as any).error || 'Ошибка выполнения операции', res.status, data);
+  if (!options.allowOkFalse && data && typeof data === 'object' && 'ok' in data && (data as any).ok === false) {
+    const errMsg =
+      (typeof (data as any).error === 'string' && (data as any).error) ||
+      (typeof (data as any).message === 'string' && (data as any).message) ||
+      'Ошибка выполнения операции';
+    throw new ApiError(errMsg, res.status, data);
   }
 
   return data as T;

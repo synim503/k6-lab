@@ -194,6 +194,7 @@ public class DeployService {
 
     public Deployment startUninstall(Long generatorId) {
         synchronized (lockForGen(generatorId)) {
+            store.cancelWaitingHostKey(generatorId, "Операция отменена удалением генератора");
             Generator g = idle(generatorId, "удалить");
             audit.record("generator.uninstall", "generator", generatorId, Map.of("name", g.getName()));
             store.updateGenerator(generatorId, x -> x.setStatus(Generator.Status.REMOVING));
@@ -206,6 +207,7 @@ public class DeployService {
     /** Принудительное удаление записи генератора из БД без подключения по SSH (если хост недоступен или нет прав на хосте). */
     public void forceDelete(Long generatorId) {
         synchronized (lockForGen(generatorId)) {
+            store.cancelWaitingHostKey(generatorId, "Операция отменена принудительным удалением генератора");
             Generator g = idle(generatorId, "удалить из базы");
             audit.record("generator.force_delete", "generator", generatorId, Map.of("name", g.getName(), "host", g.getHost()));
             sessions.get(g.getId()).ifPresent(s -> {
@@ -231,6 +233,7 @@ public class DeployService {
      */
     public Deployment startRedeploy(Long generatorId, boolean keepMode) {
         synchronized (lockForGen(generatorId)) {
+            store.cancelWaitingHostKey(generatorId, "Операция отменена повторной установкой генератора");
             Generator g = idle(generatorId, "переустановить");
             audit.record("generator.redeploy", "generator", generatorId, Map.of("name", g.getName(), "keepMode", keepMode));
             Deployment d = newDeployment(g.getId(), g.getHost(), Deployment.Operation.REDEPLOY);
@@ -250,6 +253,28 @@ public class DeployService {
         knownHosts.confirm(d.getHostKeyHost(), d.getHostKeyPort(), d.getHostKeyType(), d.getHostKeyFingerprint(),
                 d.getHostKeyPublic(), user);
         submit(deploymentId);
+    }
+
+    /** Отклонение / отмена операции, ожидающей подтверждения ключа хоста. */
+    public Deployment cancelHostKey(Long deploymentId, String user) {
+        String who = (user == null || user.isBlank()) ? "admin" : user;
+        String reason = "Подтверждение ключа хоста отклонено (" + who + ")";
+        Deployment d = store.cancelWaitingDeployment(deploymentId, reason);
+        if (d.getGeneratorId() != null && sessions.isConnected(d.getGeneratorId())) {
+            store.updateGenerator(d.getGeneratorId(), g -> {
+                if (g.getStatus() == Generator.Status.OFFLINE) {
+                    g.setStatus(Generator.Status.ONLINE);
+                }
+            });
+        }
+        DeployLog l = logs.get(deploymentId);
+        if (l != null) {
+            l.line("✖ " + reason);
+            l.finish();
+        }
+        audit.record("deployment.cancel", "deployment", deploymentId,
+                Map.of("host", d.getTargetHost() != null ? d.getTargetHost() : "", "by", who));
+        return d;
     }
 
     public String tailAgentLog(Long generatorId, int lines) {

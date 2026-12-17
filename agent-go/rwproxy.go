@@ -308,18 +308,18 @@ type aggHistState struct {
 	metric string
 	base   []Label
 	labels *aggHistLabels
-	per    [numLeBounds]float64
+	cum    [numLeBounds]float64
 	count  float64
 	sum    float64
 	lastTs int64
 }
 
 // keepK6ClassicHistLabel оставляет на классических корзинах _bucket/_count/_sum гистограмм k6 только структурные низкокардинальные метки,
-// нужные для расчёта перцентилей и ошибок по сценариям/группам/методам/сервисам. Высококардинальные метки запросов (name, url, tenant, status и др.)
+// нужные для расчёта перцентилей и ошибок по сценариям/группам/методам/сервисам/фазам. Высококардинальные метки запросов (name, url, tenant, status и др.)
 // остаются на обычных счётчиках (k6_http_reqs_total), но не умножаются на 172 серии корзин le.
 func keepK6ClassicHistLabel(k string) bool {
 	switch k {
-	case "test_run_id", "test_script", "generator", "scenario", "expected_response", "op",
+	case "test_run_id", "test_script", "generator", "scenario", "expected_response", "op", "phase",
 		"group", "method", "proto", "subproto", "service":
 		return true
 	default:
@@ -750,6 +750,10 @@ func (p *RWProxy) stageClassicAggregated(in []TimeSeries) (out []TimeSeries, tx 
 	var touchedKeys []string
 	var touchedMaxTs map[string]int64
 	var curPer [numLeBounds]float64
+	var curCum [numLeBounds]float64
+	var prevCum [numLeBounds]float64
+	var effCum [numLeBounds]float64
+	var effPer [numLeBounds]float64
 
 	lookupRaw := func(key string) (*rawHistState, bool) {
 		if tx.rawUpdates != nil {
@@ -916,22 +920,47 @@ func (p *RWProxy) stageClassicAggregated(in []TimeSeries) (out []TimeSeries, tx 
 				agg = stageAgg(aggKey, name, aggBase)
 			}
 			fillBucketsPerCell(h, &curPer)
+			running := 0.0
+			for j, v := range curPer {
+				running += v
+				curCum[j] = running
+			}
 			if !hasPrev || h.Count < prev.count-1e-9 {
-				for j, v := range curPer {
-					agg.per[j] += v
+				for j, c := range curCum {
+					agg.cum[j] += c
+					if j > 0 && agg.cum[j] < agg.cum[j-1] {
+						agg.cum[j] = agg.cum[j-1]
+					}
 				}
 				agg.count += h.Count
 				agg.sum += h.Sum
+				effPer = curPer
 			} else {
 				pi := 0
-				for j, v := range curPer {
-					pv := 0.0
+				prevRunning := 0.0
+				for j := 0; j < numLeBounds; j++ {
 					if pi < len(prev.cells) && int(prev.cells[pi].idx) == j {
-						pv = prev.cells[pi].val
+						prevRunning += prev.cells[pi].val
 						pi++
 					}
-					if d := v - pv; d > 0 {
-						agg.per[j] += d
+					prevCum[j] = prevRunning
+				}
+				for j := 0; j < numLeBounds; j++ {
+					if dCum := curCum[j] - prevCum[j]; dCum > 0 {
+						agg.cum[j] += dCum
+					}
+					if j > 0 && agg.cum[j] < agg.cum[j-1] {
+						agg.cum[j] = agg.cum[j-1]
+					}
+					effCum[j] = math.Max(prevCum[j], curCum[j])
+					if j == 0 {
+						effPer[0] = effCum[0]
+					} else {
+						d := effCum[j] - effCum[j-1]
+						if d < 0 {
+							d = 0
+						}
+						effPer[j] = d
 					}
 				}
 				if d := h.Count - prev.count; d > 0 {
@@ -945,7 +974,7 @@ func (p *RWProxy) stageClassicAggregated(in []TimeSeries) (out []TimeSeries, tx 
 				tx.rawUpdates = make(map[string]*rawHistState)
 			}
 			tx.rawUpdates[rawKey] = &rawHistState{
-				cells:    packSparseCells(&curPer),
+				cells:    packSparseCells(&effPer),
 				count:    h.Count,
 				sum:      h.Sum,
 				lastTs:   t,
@@ -990,14 +1019,17 @@ func (p *RWProxy) stageClassicAggregated(in []TimeSeries) (out []TimeSeries, tx 
 			lbls = newAggHistLabels(agg.metric, agg.base)
 			agg.labels = lbls
 		}
-		cum := 0.0
-		for i, v := range agg.per {
-			cum += v
-			sampleSlab[slabPos] = Sample{Value: cum, Ts: t}
+		lastCum := 0.0
+		for i, c := range agg.cum {
+			if c < lastCum {
+				c = lastCum
+			}
+			lastCum = c
+			sampleSlab[slabPos] = Sample{Value: c, Ts: t}
 			out = append(out, TimeSeries{Labels: lbls.buckets[i], Samples: sampleSlab[slabPos : slabPos+1 : slabPos+1]})
 			slabPos++
 		}
-		infCount := math.Max(agg.count, cum)
+		infCount := math.Max(agg.count, lastCum)
 		sampleSlab[slabPos] = Sample{Value: infCount, Ts: t}
 		out = append(out, TimeSeries{Labels: lbls.inf, Samples: sampleSlab[slabPos : slabPos+1 : slabPos+1]})
 		slabPos++
