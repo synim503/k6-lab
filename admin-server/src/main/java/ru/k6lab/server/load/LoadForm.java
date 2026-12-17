@@ -286,6 +286,12 @@ public class LoadForm {
         this.env = null;
     }
 
+    @JsonIgnore
+    public Map<String, String> getEnv() {
+        return env;
+    }
+
+    @JsonIgnore
     public void setEnv(Map<String, String> env) {
         if (env == null) {
             this.env = null;

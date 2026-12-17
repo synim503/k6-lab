@@ -198,6 +198,7 @@ class ProfileImportIT extends AbstractIT {
         g.setInstallDir("/opt/k6-agent");
         g.setServerUrl("ws://127.0.0.1:1/agent/ws");
         g.setStatus(ru.k6lab.server.generator.Generator.Status.ONLINE);
+        g.setLastHeartbeatAt(java.time.Instant.now());
         return generators.save(g);
     }
 

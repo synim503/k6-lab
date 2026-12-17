@@ -378,12 +378,13 @@ public class PrometheusClient {
             boolean needProbe = false;
             for (String cand : fallbackCandidates) {
                 if (cand != null && !cand.isBlank() && !known.contains(cand)
+                        && !highCardHttpHistScenarios.contains(runId + ":" + cand)
                         && (observedHttpScenarios == null || !observedHttpScenarios.contains(cand))) {
                     needProbe = true;
                     break;
                 }
             }
-            if (needProbe) {
+            if (needProbe && !highCardHttpHistRuns.contains(runId) && !highCardHttpCountRuns.contains(runId)) {
                 String metric = n.classic() ? (n.httpReqDuration() + "_count") : n.httpReqDuration();
                 String probeQl = "count by (scenario) (last_over_time(" + metric + "{test_run_id=\"" + runId + "\"}[1h]))";
                 try {
@@ -394,6 +395,9 @@ public class PrometheusClient {
                         }
                     });
                 } catch (IOException e) {
+                    if (isSeriesLimitError(e)) {
+                        markBounded(highCardHttpCountRuns, runId, 512);
+                    }
                     log.debug("Run {}: проверка наличия HTTP-серий ({}): {}", runId, metric, e.toString());
                 }
             }
@@ -444,11 +448,15 @@ public class PrometheusClient {
                         runId, n.httpReqDuration(), e.getMessage());
             }
         }
+        List<String> allOps = cleanScenarios(scenarios);
+        if (allOps.size() == 1) {
+            markBounded(highCardHttpHistScenarios, runId + ":" + allOps.get(0), 2048);
+        }
         Map<String, Double> baseIter = iterFallback != null
                 ? iterFallback
                 : queryByScenario(p, PromQueries.iterationPercentileMs(n, percentile, runId, rangeSec), at);
         Map<String, Double> httpChunks = new LinkedHashMap<>();
-        List<String> ops = cleanScenarios(scenarios).stream()
+        List<String> ops = allOps.stream()
                 .filter(sc -> !highCardHttpHistScenarios.contains(runId + ":" + sc))
                 .toList();
         for (List<String> chunk : chunkScenarios(ops, SCENARIO_CHUNK_SIZE)) {
@@ -529,11 +537,15 @@ public class PrometheusClient {
                         runId, n.httpReqDuration(), e.getMessage());
             }
         }
+        List<String> allOps = cleanScenarios(scenarios);
+        if (allOps.size() == 1) {
+            markBounded(highCardHttpHistScenarios, runId + ":" + allOps.get(0), 2048);
+        }
         Map<String, List<Point>> baseIter = iterFallback != null
                 ? iterFallback
                 : rangeByScenario(p, PromQueries.iterationPercentileMs(n, percentile, runId, windowSec), start, end, stepSec);
         Map<String, List<Point>> httpChunks = new LinkedHashMap<>();
-        List<String> ops = cleanScenarios(scenarios).stream()
+        List<String> ops = allOps.stream()
                 .filter(sc -> !highCardHttpHistScenarios.contains(runId + ":" + sc))
                 .toList();
         for (List<String> chunk : chunkScenarios(ops, SCENARIO_CHUNK_SIZE)) {
@@ -611,6 +623,9 @@ public class PrometheusClient {
         }
         Map<String, Double> out = new LinkedHashMap<>();
         List<String> allOps = cleanScenarios(scenarios);
+        if (allOps.size() == 1) {
+            markBounded(highCardHttpCountScenarios, runId + ":" + allOps.get(0), 2048);
+        }
         List<String> ops = allOps.stream()
                 .filter(sc -> !highCardHttpCountScenarios.contains(runId + ":" + sc))
                 .toList();
@@ -680,6 +695,9 @@ public class PrometheusClient {
         }
         Map<String, List<Point>> out = new LinkedHashMap<>();
         List<String> allOps = cleanScenarios(scenarios);
+        if (allOps.size() == 1) {
+            markBounded(highCardHttpCountScenarios, runId + ":" + allOps.get(0), 2048);
+        }
         List<String> ops = allOps.stream()
                 .filter(sc -> !highCardHttpCountScenarios.contains(runId + ":" + sc))
                 .toList();

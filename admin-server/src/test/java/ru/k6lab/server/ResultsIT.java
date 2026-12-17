@@ -129,11 +129,11 @@ class ResultsIT extends AbstractIT {
             if (q.contains("histogram_quantile")) {
                 return Map.of("work", new double[]{100, 200, 900}[step - 1] * latencyFactor);
             }
-            if (q.contains("k6_iterations_total")) {
-                return Map.of("work", 10.0 * (1 + 0.1 * (step - 1)) * 0.99);
-            }
             if (q.contains("k6_op_errors_total") || q.contains("expected_response")) {
                 return Map.of("work", 0.1);
+            }
+            if (q.contains("k6_iterations_total")) {
+                return Map.of("work", 10.0 * (1 + 0.1 * (step - 1)) * 0.99);
             }
             return Map.of();
         };

@@ -67,6 +67,7 @@ class TuningPagesIT extends AbstractIT {
         g.setInstallDir("/opt/k6-agent");
         g.setServerUrl("ws://127.0.0.1:1/agent/ws");
         g.setStatus(Generator.Status.ONLINE);
+        g.setLastHeartbeatAt(java.time.Instant.now());
         return generators.save(g);
     }
 

@@ -41,7 +41,7 @@ public class DashboardController {
 
     @GetMapping("/")
     public String dashboard(Model model, jakarta.servlet.http.HttpServletRequest req) {
-        if (req.getParameter("classic") == null) {
+        if (shouldRedirectToSpa(req)) {
             return "redirect:/app/";
         }
         List<GeneratorView> all = views.all();
@@ -120,9 +120,20 @@ public class DashboardController {
 
     @GetMapping("/login")
     public String login(jakarta.servlet.http.HttpServletRequest req) {
-        if (req.getParameter("classic") == null) {
+        if (shouldRedirectToSpa(req)) {
             return "redirect:/app/login";
         }
         return "login";
+    }
+
+    private static boolean shouldRedirectToSpa(jakarta.servlet.http.HttpServletRequest req) {
+        if (req.getParameter("classic") != null) {
+            return false;
+        }
+        if ("document".equalsIgnoreCase(req.getHeader("Sec-Fetch-Dest"))) {
+            return true;
+        }
+        String ua = req.getHeader("User-Agent");
+        return ua != null && !ua.isBlank();
     }
 }
