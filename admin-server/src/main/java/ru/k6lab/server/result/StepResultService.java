@@ -215,12 +215,15 @@ public class StepResultService {
      * Если в скрипте/снимке добавлены или изменены кастомные метрики Prometheus, автоматически пересчитывает итоги.
      */
     public ResultData getOrCompute(long runId) {
+        Run run = runService.get(runId);
+        if (run.getStatus() == null || !run.getStatus().isTerminal()) {
+            return preview(runId, false);
+        }
         Optional<ResultData> opt = load(runId);
         if (opt.isEmpty()) {
             return compute(runId);
         }
         ResultData d = opt.get();
-        Run run = runService.get(runId);
         RunSnapshot snap = runService.snapshot(run);
         List<StepAnalysis.CustomCheck> expected = getEffectiveCustomChecks(run, snap);
         boolean hadSavedCustom = d.steps() != null
@@ -492,7 +495,8 @@ public class StepResultService {
         Run run = runService.get(runId);
         boolean terminal = run.getStatus() != null && run.getStatus().isTerminal();
         boolean live = !terminal && (run.getStatus() == ru.k6lab.core.runstate.RunStatus.RUNNING
-                || run.getStatus() == ru.k6lab.core.runstate.RunStatus.STOPPING);
+                || run.getStatus() == ru.k6lab.core.runstate.RunStatus.STOPPING
+                || (run.getStatus() == ru.k6lab.core.runstate.RunStatus.PREPARING && run.getStartedAt() != null));
         if (!terminal && !live) {
             return load(runId).orElse(null);
         }

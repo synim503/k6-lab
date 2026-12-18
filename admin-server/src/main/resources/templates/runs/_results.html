@@ -13,7 +13,13 @@
             <div class="me-auto small">
                 <strong>Предварительные итоги</strong> — тест ещё выполняется. Показаны уже пройденные ступени и текущая ступень
                 <span th:if="${data != null and data.computedAt != null}" th:text="'(обновлено в ' + ${fmt.time(data.computedAt)} + ')'"></span>.
-                Окончательный отчёт, экспорт и вывод инженера будут доступны после завершения запуска.
+                Промежуточный отчёт уже доступен для предпросмотра и выгрузки (HTML / PDF / Word).
+            </div>
+            <div class="btn-group btn-group-sm" role="group" aria-label="Отчёты">
+                <a class="btn btn-outline-primary rep-link" th:href="@{/runs/{id}/report.html(id=${run.id})}" target="_blank" rel="noopener"><i class="bi bi-filetype-html me-1"></i>HTML-отчёт</a>
+                <a class="btn btn-outline-primary rep-link" th:href="@{/runs/{id}/report.html(id=${run.id},download=true)}"><i class="bi bi-download me-1"></i>Скачать HTML</a>
+                <a class="btn btn-outline-primary rep-link" th:href="@{/runs/{id}/report.pdf(id=${run.id})}"><i class="bi bi-file-earmark-pdf me-1"></i>PDF</a>
+                <a class="btn btn-outline-primary rep-link" th:href="@{/runs/{id}/report.docx(id=${run.id})}"><i class="bi bi-file-earmark-word me-1"></i>Word (docx)</a>
             </div>
             <button type="button" class="btn btn-sm btn-outline-primary"
                     th:attr="hx-get=@{/runs/{id}/results(id=${run.id},refresh=true)}"

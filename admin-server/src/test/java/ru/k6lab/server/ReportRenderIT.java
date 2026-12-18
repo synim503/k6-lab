@@ -556,4 +556,102 @@ class ReportRenderIT extends AbstractIT {
         // Канонический run_result в PostgreSQL по-прежнему хранит все 3 ступени
         assertThat(results.getOrCompute(id).steps()).hasSize(3);
     }
+
+    @Test
+    void runningTestExportsAllReportFormatsWithFixedWindowWithoutPollutingRunResultTable() throws Exception {
+        settings.savePrometheus(prom.rwUrl(), prom.baseUrl(), SettingsService.AuthType.NONE, null, null, "");
+        Instant t0 = Instant.now().minusSeconds(600);
+        prom.respond((q, t) -> {
+            if (q.contains("histogram_quantile")) {
+                return Map.of("work", 95.0);
+            }
+            if (q.contains("k6_iterations_total")) {
+                return Map.of("work", 15.0);
+            }
+            return Map.of();
+        });
+
+        String n = UUID.randomUUID().toString().substring(0, 8);
+        ScriptVersion v = scripts.createFromUpload("live-rep-" + n, "", "s.js", new ByteArrayInputStream("""
+                import http from 'k6/http';
+                export function work() { http.get('http://localhost/live'); }
+                export default function () {}
+                """.getBytes(StandardCharsets.UTF_8)), "", null);
+        LoadForm f = new LoadForm();
+        LoadForm.OpForm o = new LoadForm.OpForm();
+        o.setName("work");
+        o.setExecFn("work");
+        o.setRatePerSec(15.0);
+        o.setExpectedDurationSec(0.1);
+        o.setSlaThresholdMs(300.0);
+        o.setSlaPercentile(95);
+        o.setMaxErrorPct(1.0);
+        f.getOps().add(o);
+        load.save(v.getScriptId(), f);
+
+        Generator g = new Generator();
+        g.setName("live-gen-" + n);
+        g.setHost("127.0.0.1");
+        g.setInstallDir("/opt/k6-agent");
+        g.setServerUrl("ws://127.0.0.1:1/agent/ws");
+        g.setStatus(Generator.Status.INSTALLING);
+        g = generators.save(g);
+
+        Run run = runService.create(new RunService.CreateRequest(
+                v.getScriptId(), List.of(new RunService.GeneratorSel(g.getId(), 1)), Run.FailurePolicy.CONTINUE, 60));
+        runService.update(run.getId(), r -> {
+            r.setStatus(RunStatus.RUNNING);
+            r.setStartedAt(t0);
+            r.setPlannedStartAt(t0);
+            r.setFinishedAt(null);
+        });
+        // Ступень 1 уже пройдена, Ступень 2 ещё выполняется
+        jdbc.update("insert into run_step (run_id, step_no, label, level_pct, ramp_start_at, hold_start_at, hold_end_at) values (?,?,?,?,?,?,?)",
+                run.getId(), 1, "Ступень 1", 100.0,
+                java.sql.Timestamp.from(t0),
+                java.sql.Timestamp.from(t0.plusSeconds(30)),
+                java.sql.Timestamp.from(t0.plusSeconds(240)));
+        jdbc.update("insert into run_step (run_id, step_no, label, level_pct, ramp_start_at, hold_start_at, hold_end_at) values (?,?,?,?,?,?,?)",
+                run.getId(), 2, "Ступень 2", 125.0,
+                java.sql.Timestamp.from(t0.plusSeconds(240)),
+                java.sql.Timestamp.from(t0.plusSeconds(270)),
+                java.sql.Timestamp.from(t0.plusSeconds(900)));
+
+        long id = run.getId();
+
+        // 1. Все форматы отчёта (HTML, PDF, DOCX, Markdown) выгружаются прямо во время RUNNING без ожидания финиша
+        String liveHtml = mvc.perform(get("/runs/" + id + "/report.html"))
+                .andExpect(org.springframework.test.web.servlet.result.MockMvcResultMatchers.status().isOk())
+                .andReturn().getResponse().getContentAsString(StandardCharsets.UTF_8);
+        assertThat(liveHtml).contains("Предварительный отчёт").contains("выполняется (срез на").contains("Ступень 1");
+
+        byte[] livePdf = mvc.perform(get("/runs/" + id + "/report.pdf"))
+                .andExpect(org.springframework.test.web.servlet.result.MockMvcResultMatchers.status().isOk())
+                .andReturn().getResponse().getContentAsByteArray();
+        assertThat(new String(livePdf, 0, 5, StandardCharsets.US_ASCII)).isEqualTo("%PDF-");
+
+        byte[] liveDocx = mvc.perform(get("/runs/" + id + "/report.docx"))
+                .andExpect(org.springframework.test.web.servlet.result.MockMvcResultMatchers.status().isOk())
+                .andReturn().getResponse().getContentAsByteArray();
+        assertThat(liveDocx[0]).isEqualTo((byte) 'P');
+        assertThat(liveDocx[1]).isEqualTo((byte) 'K');
+
+        // 2. Выгрузка конкретного исторического окна (startIso..endIso) на идущем тесте изолирует Ступень 1 без дрейфа конца
+        String winStartIso = t0.plusSeconds(20).toString();
+        String winEndIso = t0.plusSeconds(240).toString();
+        String liveWindowMd = mvc.perform(get("/api/v1/runs/" + id + "/report.md")
+                        .param("inline", "true")
+                        .param("startIso", winStartIso)
+                        .param("endIso", winEndIso))
+                .andExpect(org.springframework.test.web.servlet.result.MockMvcResultMatchers.status().isOk())
+                .andReturn().getResponse().getContentAsString(StandardCharsets.UTF_8);
+        assertThat(liveWindowMd)
+                .contains("Предварительный отчёт")
+                .contains("Выполняется (срез на")
+                .contains("Ступень 1")
+                .doesNotContain("Ступень 2");
+
+        // 3. Экспорт на идущем тесте НЕ записывает преждевременную замороженную строку в run_result
+        assertThat(results.load(id)).isEmpty();
+    }
 }

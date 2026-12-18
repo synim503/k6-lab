@@ -2166,7 +2166,9 @@ function RunDetailPageInner() {
     ]
   );
 
-  const isReportDirty = Boolean(isRunTerminal && savedReportSnap && currentReportSnap !== savedReportSnap);
+  const isReportDirty = Boolean(
+    (isRunTerminal || Boolean(resData?.livePreview)) && savedReportSnap && currentReportSnap !== savedReportSnap
+  );
   useUnsavedChangesGuard(canEdit && isReportDirty);
 
   // Инкрементальная история и живые точки метрик Prometheus (/api/v1/runs/${id}/metrics/history?afterTs=...)
@@ -2447,11 +2449,6 @@ function RunDetailPageInner() {
 
   const saveConclusionMut = useMutation({
     mutationFn: (silent?: boolean) => {
-      if (!resData?.terminal && !isRunTerminal && repEndOffsetSec < 0) {
-        throw new Error(
-          'Пока тест выполняется, отрицательный сдвиг конца окна является временным предпросмотром и не сохраняется в настройки отчёта'
-        );
-      }
       return apiFetch(`/api/v1/runs/${id}/conclusion`, {
         method: 'POST',
         body: {
@@ -2500,9 +2497,6 @@ function RunDetailPageInner() {
     nextEndOff = repEndOffsetSec,
     nextCustomTitle = repCustomTitle
   ) => {
-    if (!resData?.terminal && !isRunTerminal && nextEndOff < 0) {
-      return;
-    }
     const safeEndOff = !resData?.terminal && !isRunTerminal && nextEndOff < 0 ? 0 : nextEndOff;
     try {
       await apiFetch(`/api/v1/runs/${id}/report-config`, {
@@ -2549,7 +2543,7 @@ function RunDetailPageInner() {
     const baseEndMs = baseEndIso ? new Date(baseEndIso).getTime() : Date.now();
     const baseSpanSec = baseStartMs > 0 ? Math.max(15, Math.round((baseEndMs - baseStartMs) / 1000)) : 3600;
 
-    const clamp = (v: number) => Math.max(-86400, Math.min(86400, Math.round(v || 0)));
+    const clamp = (v: number) => Math.max(-604800, Math.min(604800, Math.round(v || 0)));
     let sOff = clamp(rawStartOff);
     let eOff = clamp(rawEndOff);
     if (baseSpanSec + eOff - sOff < 15) {
@@ -2614,12 +2608,6 @@ function RunDetailPageInner() {
   };
 
   const handleSaveReportSettings = async () => {
-    if (!resData?.terminal && !isRunTerminal && repEndOffsetSec < 0) {
-      toast.error(
-        'Пока тест выполняется, отрицательный сдвиг конца окна является временным предпросмотром и не сохраняется в настройки отчёта'
-      );
-      return;
-    }
     const nextTitle = draftTitle.trim();
     const nextSections = {
       summary: draftSections.summary !== false,
@@ -2680,13 +2668,13 @@ function RunDetailPageInner() {
     else set.add(chartTitle);
     const next = Array.from(set);
     setRepExcludedCharts(next);
-    if (canEdit && resData?.terminal) {
+    if (canEdit && (resData?.terminal || resData?.livePreview)) {
       saveReportConfigQuick(repSections, next);
     }
   };
 
   const handleExportAction = async (url: string, mode: 'tab' | 'download' | 'preview') => {
-    if (canEdit && isReportDirty && resData?.terminal) {
+    if (canEdit && isReportDirty && (resData?.terminal || resData?.livePreview)) {
       try {
         await saveConclusionMut.mutateAsync(true);
       } catch {
@@ -2786,7 +2774,7 @@ function RunDetailPageInner() {
 
   const handleCopyMarkdownReport = async () => {
     if (!id) return;
-    if (isReportDirty && resData?.terminal && canEdit) {
+    if (isReportDirty && (resData?.terminal || resData?.livePreview) && canEdit) {
       try {
         await saveConclusionMut.mutateAsync(true);
       } catch {
@@ -2795,14 +2783,8 @@ function RunDetailPageInner() {
     }
     setCopyingMd(true);
     try {
-      const savedCfg = resData?.reportConfig ?? detail?.run?.reportConfig ?? detail?.reportConfig;
-      const savedS = Number(savedCfg?.startOffsetSec || 0);
-      const savedE = Number(savedCfg?.endOffsetSec || 0);
-      const offQs =
-        repStartOffsetSec !== 0 || repEndOffsetSec !== 0 || savedS !== 0 || savedE !== 0
-          ? `&fromOffset=${repStartOffsetSec}&toOffset=${repEndOffsetSec}`
-          : '';
-      const md = await apiFetch<string>(`/api/v1/runs/${id}/report.md?inline=true${offQs}`, {
+      const mdUrl = buildReportHref(`/api/v1/runs/${id}/report.md`, 'inline=true');
+      const md = await apiFetch<string>(mdUrl, {
         headers: { Accept: 'text/markdown, text/plain, */*' },
       });
       await navigator.clipboard.writeText(typeof md === 'string' ? md : JSON.stringify(md));
@@ -2816,14 +2798,7 @@ function RunDetailPageInner() {
 
   const handleDownloadMarkdownReport = async () => {
     if (!id) return;
-    const savedCfg = resData?.reportConfig ?? detail?.run?.reportConfig ?? detail?.reportConfig;
-    const savedS = Number(savedCfg?.startOffsetSec || 0);
-    const savedE = Number(savedCfg?.endOffsetSec || 0);
-    const offQs =
-      repStartOffsetSec !== 0 || repEndOffsetSec !== 0 || savedS !== 0 || savedE !== 0
-        ? `?fromOffset=${repStartOffsetSec}&toOffset=${repEndOffsetSec}`
-        : '';
-    await handleExportAction(`/api/v1/runs/${id}/report.md${offQs}`, 'download');
+    await handleExportAction(buildReportHref(`/api/v1/runs/${id}/report.md`), 'download');
   };
 
   const handleGenerateDraft = async () => {
@@ -3466,7 +3441,16 @@ function RunDetailPageInner() {
     const savedCfg = resData?.reportConfig ?? detail?.run?.reportConfig ?? detail?.reportConfig;
     const savedS = Number(savedCfg?.startOffsetSec || 0);
     const savedE = Number(savedCfg?.endOffsetSec || 0);
-    if (repStartOffsetSec !== 0 || repEndOffsetSec !== 0 || savedS !== 0 || savedE !== 0) {
+    const r = detail?.run;
+    const bStartIso = resData?.reportWindow?.baseStart || r?.plannedStartAt || r?.startedAt;
+    const bEndIso = resData?.reportWindow?.baseEnd || r?.finishedAt;
+    const bStartMs = bStartIso ? new Date(bStartIso).getTime() : 0;
+    const bEndMs = bEndIso ? new Date(bEndIso).getTime() : 0;
+    if (!isRunTerminal && repEndOffsetSec < 0 && bStartMs > 0 && bEndMs > 0) {
+      // На выполняющемся тесте фиксируем выбранное окно точными ISO-границами, чтобы конец окна не смещался вперёд с течением времени
+      qs.set('startIso', new Date(bStartMs + repStartOffsetSec * 1000).toISOString());
+      qs.set('endIso', new Date(bEndMs + repEndOffsetSec * 1000).toISOString());
+    } else if (repStartOffsetSec !== 0 || repEndOffsetSec !== 0 || savedS !== 0 || savedE !== 0) {
       qs.set('fromOffset', String(repStartOffsetSec));
       qs.set('toOffset', String(repEndOffsetSec));
     }
@@ -4613,7 +4597,8 @@ function RunDetailPageInner() {
                       <span className="h-2.5 w-2.5 rounded-full bg-indigo-600 animate-pulse shrink-0" />
                       <div className="flex-1">
                         <strong>Предварительные итоги</strong> — тест ещё выполняется
-                        {resData.data?.computedAt ? ` (обновлено в ${fmtTimeOnly(resData.data.computedAt)})` : ''}.
+                        {resData.data?.computedAt ? ` (обновлено в ${fmtTimeOnly(resData.data.computedAt)})` : ''}. Выгрузка
+                        промежуточного отчёта (PDF / Word / HTML / Markdown) уже доступна.
                       </div>
                       <Button
                         variant="outline"
@@ -4725,7 +4710,7 @@ function RunDetailPageInner() {
                             </div>
                           )}
 
-                          {resData.terminal && (
+                          {(resData.terminal || resData.livePreview) && (
                             <>
                               <Button
                                 variant="primary"
@@ -5429,7 +5414,7 @@ function RunDetailPageInner() {
                           </div>
 
                           {/* Лаконичная карточка «Вывод инженера» (чтение по умолчанию, форма раскрывается по кнопке) */}
-                          {resData.terminal && (
+                          {(resData.terminal || resData.livePreview) && (
                             <Card className={repSections.summary === false ? 'opacity-65 border-dashed' : ''}>
                               <CardHeader className="py-2.5">
                                 <div className="flex flex-wrap items-center gap-2">
@@ -5951,7 +5936,7 @@ function RunDetailPageInner() {
                                   </button>
                                 ))}
 
-                              {canEdit && resData.terminal && repExcludedCharts.length > 0 && (
+                              {canEdit && (resData.terminal || resData.livePreview) && repExcludedCharts.length > 0 && (
                                 <Button
                                   variant="ghost"
                                   size="xs"
@@ -6075,7 +6060,7 @@ function RunDetailPageInner() {
                                         </span>
                                       </div>
                                       <div className="flex items-center gap-1 shrink-0">
-                                        {canEdit && resData.terminal && (
+                                        {canEdit && (resData.terminal || resData.livePreview) && (
                                           <button
                                             type="button"
                                             onClick={() => handleToggleChartIncluded(ch.title)}

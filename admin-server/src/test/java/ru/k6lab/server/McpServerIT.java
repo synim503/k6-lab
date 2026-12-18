@@ -1091,5 +1091,46 @@ class McpServerIT extends AbstractIT {
         byte[] resDocxBytes = Base64.getDecoder().decode(resDocx.path("result").path("contents").get(0).path("blob").asText());
         assertThat(resDocxBytes[0]).isEqualTo((byte) 'P');
         assertThat(resDocxBytes[1]).isEqualTo((byte) 'K');
+
+        // 6. Выгрузка промежуточного отчёта через MCP прямо во время выполнения прогона (RUNNING, finishedAt == null)
+        Run liveRun = runService.create(new RunService.CreateRequest(
+                ver.getScriptId(),
+                List.of(new RunService.GeneratorSel(gen.getId(), 1)),
+                Run.FailurePolicy.CONTINUE,
+                60
+        ));
+        Instant liveStart = Instant.now().minusSeconds(420).truncatedTo(ChronoUnit.SECONDS);
+        runService.update(liveRun.getId(), r -> {
+            r.setStatus(RunStatus.RUNNING);
+            r.setStartedAt(liveStart);
+            r.setPlannedStartAt(liveStart);
+            r.setFinishedAt(null);
+        });
+        jdbc.update("insert into run_step (run_id, step_no, label, level_pct, ramp_start_at, hold_start_at, hold_end_at) values (?,?,?,?,?,?,?)",
+                liveRun.getId(), 1, "Ступень 1", 100.0,
+                java.sql.Timestamp.from(liveStart),
+                java.sql.Timestamp.from(liveStart.plusSeconds(30)),
+                java.sql.Timestamp.from(liveStart.plusSeconds(210)));
+
+        JsonNode liveDocxResp = callToolViaMcp(viewerTok, "k6lab_export_run_report", Map.of(
+                "runId", liveRun.getId(),
+                "format", "docx",
+                "stepNo", 1,
+                "stepHoldOnly", true
+        ));
+        assertThat(liveDocxResp.path("result").path("isError").asBoolean()).isFalse();
+        byte[] liveDocxBytes = Base64.getDecoder().decode(
+                liveDocxResp.path("result").path("content").get(1).path("resource").path("blob").asText());
+        assertThat(liveDocxBytes[0]).isEqualTo((byte) 'P');
+        assertThat(liveDocxBytes[1]).isEqualTo((byte) 'K');
+
+        JsonNode liveMdResp = callToolViaMcp(viewerTok, "k6lab_export_run_report", Map.of(
+                "runId", liveRun.getId(),
+                "format", "md"
+        ));
+        assertThat(liveMdResp.path("result").path("isError").asBoolean()).isFalse();
+        assertThat(liveMdResp.path("result").path("content").get(0).path("text").asText())
+                .contains("Предварительный отчёт")
+                .contains("Выполняется (срез на");
     }
 }

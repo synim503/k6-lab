@@ -556,10 +556,17 @@ public class ReportService {
         return new ReportWindow(baseStart, baseEnd, effStart, effEnd, sOff, eOff);
     }
 
-    private ResultData dataForWindow(long runId, ReportWindow win) {
-        ResultData data = win.shifted() && win.start() != null
-                ? results.getForWindow(runId, win.start(), win.end())
-                : results.getOrCompute(runId);
+    private ResultData dataForWindow(Run run, ReportWindow win) {
+        long runId = run.getId();
+        boolean terminal = run.getStatus() != null && run.getStatus().isTerminal();
+        ResultData data;
+        if (win.shifted() && win.start() != null) {
+            data = results.getForWindow(runId, win.start(), win.end());
+        } else if (!terminal) {
+            data = results.preview(runId, false);
+        } else {
+            data = results.getOrCompute(runId);
+        }
         return data != null ? data : new ResultData(List.of(), false, null, Instant.now(), List.of());
     }
 
@@ -841,19 +848,26 @@ public class ReportService {
         Long effFrom = fromOffsetSec != null ? fromOffsetSec : cfg.startOffsetSec();
         Long effTo = toOffsetSec != null ? toOffsetSec : cfg.endOffsetSec();
         ReportWindow win = resolveWindow(run, effFrom, effTo);
-        ResultData data = dataForWindow(runId, win);
+        ResultData data = dataForWindow(run, win);
+        boolean inProgress = run.getStatus() == null || !run.getStatus().isTerminal();
         var customChecksConfig = results.getEffectiveCustomChecks(run, snap);
         ReportFormat f = new ReportFormat();
         try {
             DocxBuilder d = new DocxBuilder().title("Отчёт о нагрузочном тесте: " + title(run, cfg));
             String statusName = run.getStatus() != null ? run.getStatus().name() : "";
+            String endLabel = run.getFinishedAt() != null
+                    ? f.dt(run.getFinishedAt())
+                    : ("выполняется (срез на " + f.dt(win.baseEnd()) + ")");
             String winNote = win.shifted() && win.start() != null
                     ? " · окно отчёта: " + f.dt(win.start()) + " – " + f.dt(win.end()) + " (" + win.durationLabel() + ", " + win.shiftLabel() + ")"
                     : "";
             d.muted("Запуск #" + run.getId() + " · статус: " + f.runStatus(statusName) + " · начало " + f.dt(run.getStartedAt())
-                    + " · окончание " + f.dt(run.getFinishedAt()) + winNote + " · отчёт сформирован " + f.dt(Instant.now()));
+                    + " · окончание " + endLabel + winNote + " · отчёт сформирован " + f.dt(Instant.now()));
             if (cfg.show("summary")) {
                 d.h1("Итог");
+                if (inProgress) {
+                    d.text("Предварительный отчёт: тест ещё выполняется, метрики и оценка ступеней рассчитаны на момент формирования среза.");
+                }
                 if (run.getConclusion() != null) {
                     d.bold("Вывод инженера: " + run.getConclusion());
                 }
@@ -1050,12 +1064,14 @@ public class ReportService {
         Long effFrom = fromOffsetSec != null ? fromOffsetSec : cfg.startOffsetSec();
         Long effTo = toOffsetSec != null ? toOffsetSec : cfg.endOffsetSec();
         ReportWindow win = resolveWindow(run, effFrom, effTo);
-        ResultData data = dataForWindow(runId, win);
+        ResultData data = dataForWindow(run, win);
+        boolean inProgress = run.getStatus() == null || !run.getStatus().isTerminal();
         ChartStyle style = effectiveStyle(run, cfg, sortBy, sortDir);
         boolean skip = skipWarmup(run, cfg, skipWarmup);
         long wSec = warmupSec(snap);
         List<ChartRenderer.Img> charts = charts(run, snap, data, cfg, extraChartFilter, allowedCategories, abs, sortBy, sortDir, skipWarmup, effFrom, effTo);
         Context ctx = new Context(new Locale("ru"));
+        ctx.setVariable("inProgress", inProgress);
         ctx.setVariable("timeAbs", absolute(run, cfg, abs));
         ctx.setVariable("skipWarmup", skip);
         ctx.setVariable("hasWarmup", wSec > 0);
@@ -1267,7 +1283,8 @@ public class ReportService {
         Long effFrom = fromOffsetSec != null ? fromOffsetSec : (explicitCfg != null ? explicitCfg.startOffsetSec() : null);
         Long effTo = toOffsetSec != null ? toOffsetSec : (explicitCfg != null ? explicitCfg.endOffsetSec() : null);
         ReportWindow win = resolveWindow(run, effFrom, effTo);
-        ResultData data = dataForWindow(runId, win);
+        ResultData data = dataForWindow(run, win);
+        boolean inProgress = run.getStatus() == null || !run.getStatus().isTerminal();
         var customChecksConfig = results.getEffectiveCustomChecks(run, snap);
         ReportFormat f = new ReportFormat();
         StringBuilder md = new StringBuilder(4096);
@@ -1280,10 +1297,15 @@ public class ReportService {
         Object profileObj = run.getRequest() == null ? null : run.getRequest().get("loadProfileName");
         String profileLabel = profileObj == null || profileObj.toString().isBlank() ? "Базовая нагрузка" : profileObj.toString().strip();
         String durationLabel = "—";
-        if (run.getStartedAt() != null && run.getFinishedAt() != null && !run.getFinishedAt().isBefore(run.getStartedAt())) {
-            long sec = java.time.Duration.between(run.getStartedAt(), run.getFinishedAt()).getSeconds();
-            durationLabel = sec >= 60 ? (sec / 60) + " мин " + (sec % 60) + " с" : sec + " с";
+        Instant effEndForDur = run.getFinishedAt() != null ? run.getFinishedAt() : win.baseEnd();
+        if (run.getStartedAt() != null && effEndForDur != null && !effEndForDur.isBefore(run.getStartedAt())) {
+            long sec = java.time.Duration.between(run.getStartedAt(), effEndForDur).getSeconds();
+            durationLabel = (sec >= 60 ? (sec / 60) + " мин " + (sec % 60) + " с" : sec + " с")
+                    + (inProgress ? " (выполняется)" : "");
         }
+        String endLabel = run.getFinishedAt() != null
+                ? f.dt(run.getFinishedAt())
+                : ("Выполняется (срез на " + f.dt(win.baseEnd()) + ")");
         String gensLabel = snap.generators() == null || snap.generators().isEmpty()
                 ? "—"
                 : String.join(", ", snap.generators().stream().map(g -> g.name() + " (вес " + g.weight() + ")").toList());
@@ -1301,7 +1323,7 @@ public class ReportService {
         }
         md.append("| Профиль нагрузки | ").append(mdCell(profileLabel)).append(" |\n");
         md.append("| Начало | ").append(mdCell(f.dt(run.getStartedAt()))).append(" |\n");
-        md.append("| Окончание | ").append(mdCell(f.dt(run.getFinishedAt()))).append(" |\n");
+        md.append("| Окончание | ").append(mdCell(endLabel)).append(" |\n");
         md.append("| Длительность | ").append(mdCell(durationLabel)).append(" |\n");
         if (win.shifted() && win.start() != null) {
             md.append("| Окно отчёта | **").append(mdCell(f.dt(win.start()) + " – " + f.dt(win.end())))
@@ -1309,6 +1331,10 @@ public class ReportService {
         }
         md.append("| Генераторы | ").append(mdCell(gensLabel)).append(" |\n");
         md.append("| Отчёт сформирован | ").append(mdCell(f.dt(Instant.now()))).append(" |\n\n");
+
+        if (inProgress) {
+            md.append("> **Предварительный отчёт:** тест ещё выполняется, показатели рассчитаны на момент формирования среза.\n\n");
+        }
 
         if (cfg.show("summary")) {
             md.append("## Итог и заключение\n\n");

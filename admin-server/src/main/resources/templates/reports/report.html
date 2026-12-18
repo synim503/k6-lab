@@ -70,8 +70,12 @@
 <h1 th:text="'Отчёт о нагрузочном тесте: ' + ${title}">Отчёт</h1>
 <div class="muted">
     Запуск #<span th:text="${run.id}"></span> · статус: <b th:text="${fmt.runStatus(run.status.name())}"></b>
-    · начало <span th:text="${fmt.dt(run.startedAt)}"></span> · окончание <span th:text="${fmt.dt(run.finishedAt)}"></span>
+    · начало <span th:text="${fmt.dt(run.startedAt)}"></span>
+    · окончание <span th:text="${run.finishedAt != null} ? ${fmt.dt(run.finishedAt)} : ('выполняется (срез на ' + ${fmt.dt(reportWin.baseEnd)} + ')')"></span>
     · отчёт сформирован <span th:text="${fmt.dt(generatedAt)}"></span>
+</div>
+<div class="box" th:if="${inProgress != null and inProgress}" style="border-left: 4px solid #0284c7; background: #f0f9ff;">
+    <b>Предварительный отчёт:</b> тест ещё выполняется, метрики и оценка ступеней рассчитаны на момент формирования среза.
 </div>
 <div class="box" th:if="${reportWindowShifted}" style="border-left: 4px solid #4f46e5; background: #eef2ff;">
     <b>Окно отчёта:</b> <span th:text="${fmt.dt(reportWin.start)}"></span> – <span th:text="${fmt.dt(reportWin.end)}"></span>

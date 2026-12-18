@@ -551,8 +551,27 @@ public class RunApiController {
     public ResponseEntity<byte[]> reportMarkdown(@PathVariable Long id,
                                                  @RequestParam(defaultValue = "false") boolean inline,
                                                  @RequestParam(required = false) Long fromOffset,
-                                                 @RequestParam(required = false) Long toOffset) {
-        byte[] body = reports.renderMarkdown(id, null, fromOffset, toOffset).getBytes(StandardCharsets.UTF_8);
+                                                 @RequestParam(required = false) Long toOffset,
+                                                 @RequestParam(required = false) String preset,
+                                                 @RequestParam(required = false) Integer stepNo,
+                                                 @RequestParam(required = false) Integer fromStepNo,
+                                                 @RequestParam(required = false) Integer toStepNo,
+                                                 @RequestParam(defaultValue = "false") boolean stepHoldOnly,
+                                                 @RequestParam(required = false) String startIso,
+                                                 @RequestParam(required = false) String endIso,
+                                                 @RequestParam(required = false) String title,
+                                                 @RequestParam(required = false) String sections) {
+        Run run = runs.get(id);
+        var win = reports.resolveRange(run, new ru.k6lab.server.result.ReportService.RangeRequest(
+                preset, stepNo, fromStepNo, toStepNo, stepHoldOnly, startIso, endIso, fromOffset, toOffset));
+        List<String> parsedSections = (sections == null || sections.isBlank())
+                ? null
+                : Arrays.stream(sections.split(",")).map(String::trim).filter(s -> !s.isEmpty()).toList();
+        var cfg = (title != null || parsedSections != null)
+                ? ru.k6lab.server.result.ReportService.buildExportConfig(
+                run, title, parsedSections, null, null, null, null, null, null, win.startOffsetSec(), win.endOffsetSec())
+                : null;
+        byte[] body = reports.renderMarkdown(id, cfg, win.startOffsetSec(), win.endOffsetSec()).getBytes(StandardCharsets.UTF_8);
         ResponseEntity.BodyBuilder b = ResponseEntity.ok()
                 .contentType(new MediaType("text", "markdown", StandardCharsets.UTF_8));
         if (!inline) {
