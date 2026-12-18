@@ -653,5 +653,27 @@ class ReportRenderIT extends AbstractIT {
 
         // 3. Экспорт на идущем тесте НЕ записывает преждевременную замороженную строку в run_result
         assertThat(results.load(id)).isEmpty();
+
+        // 4. Параметр Мастера выгрузки ?overrideExcluded=true временно перекрывает сохранённый список скрытых графиков
+        //    без перезаписи БД, а новые пресеты (last_3h / last_12h / last_24h) и title/sections отрабатывают штатно
+        mvc.perform(org.springframework.test.web.servlet.request.MockMvcRequestBuilders.post("/api/v1/runs/" + id + "/report-config")
+                        .with(org.springframework.security.test.web.servlet.request.SecurityMockMvcRequestPostProcessors.csrf())
+                        .contentType(org.springframework.http.MediaType.APPLICATION_JSON)
+                        .content("{\"excludedCharts\": [\"Интенсивность: факт и план\"]}"))
+                .andExpect(org.springframework.test.web.servlet.result.MockMvcResultMatchers.status().isOk());
+        String htmlWithSavedExclusion = mvc.perform(get("/runs/" + id + "/report.html"))
+                .andExpect(org.springframework.test.web.servlet.result.MockMvcResultMatchers.status().isOk())
+                .andReturn().getResponse().getContentAsString(StandardCharsets.UTF_8);
+        assertThat(htmlWithSavedExclusion).doesNotContain("Интенсивность: факт и план");
+
+        String htmlOverriddenInStudio = mvc.perform(get("/runs/" + id + "/report.html")
+                        .param("overrideExcluded", "true")
+                        .param("preset", "last_3h")
+                        .param("title", "Срез из Мастера выгрузки"))
+                .andExpect(org.springframework.test.web.servlet.result.MockMvcResultMatchers.status().isOk())
+                .andReturn().getResponse().getContentAsString(StandardCharsets.UTF_8);
+        assertThat(htmlOverriddenInStudio)
+                .contains("Срез из Мастера выгрузки")
+                .contains("Интенсивность: факт и план");
     }
 }

@@ -100,12 +100,13 @@ public class RunResultController {
                                        @RequestParam(required = false) String sections,
                                        @RequestParam(required = false) Boolean includeCharts,
                                        @RequestParam(name = "excludeChart", required = false) java.util.List<String> excludeCharts,
+                                       @RequestParam(defaultValue = "false") boolean overrideExcluded,
                                        @RequestParam(name = "onlyChart", required = false) java.util.List<String> onlyCharts,
                                        @RequestParam(name = "chartCategory", required = false) java.util.List<String> chartCategories) {
         Run run = runService.get(id);
         ReportService.ReportWindow win = reports.resolveRange(run, new ReportService.RangeRequest(
                 preset, stepNo, fromStepNo, toStepNo, stepHoldOnly, startIso, endIso, fromOffset, toOffset));
-        ReportConfig cfg = buildQueryConfig(run, title, sections, includeCharts, excludeCharts, time, warmup, sort, dir, win);
+        ReportConfig cfg = buildQueryConfig(run, title, sections, includeCharts, excludeCharts, overrideExcluded, time, warmup, sort, dir, win);
         java.util.function.Predicate<String> onlyPred = ReportService.buildOnlyChartsPredicate(onlyCharts);
         java.util.Set<String> catSet = ReportService.buildChartCategorySet(chartCategories);
         byte[] body = reports.renderHtml(id, cfg, onlyPred, catSet, absTime(time), parseSortBy(sort), parseSortDir(dir),
@@ -119,17 +120,21 @@ public class RunResultController {
     }
 
     private static ReportConfig buildQueryConfig(Run run, String title, String sectionsCsv, Boolean includeCharts,
-                                                 java.util.List<String> excludeCharts, String time, String warmup,
+                                                 java.util.List<String> excludeCharts, boolean overrideExcluded,
+                                                 String time, String warmup,
                                                  String sort, String dir, ReportService.ReportWindow win) {
+        java.util.List<String> effExcluded = overrideExcluded
+                ? (excludeCharts != null ? excludeCharts : java.util.List.of())
+                : excludeCharts;
         boolean anyOverride = title != null || (sectionsCsv != null && !sectionsCsv.isBlank())
-                || includeCharts != null || (excludeCharts != null && !excludeCharts.isEmpty());
+                || includeCharts != null || overrideExcluded || (excludeCharts != null && !excludeCharts.isEmpty());
         if (!anyOverride) {
             return null;
         }
         java.util.List<String> parsedSections = (sectionsCsv == null || sectionsCsv.isBlank())
                 ? null
                 : java.util.Arrays.stream(sectionsCsv.split(",")).map(String::trim).filter(s -> !s.isEmpty()).toList();
-        return ReportService.buildExportConfig(run, title, parsedSections, includeCharts, excludeCharts,
+        return ReportService.buildExportConfig(run, title, parsedSections, includeCharts, effExcluded,
                 time, warmup, sort, dir, win.startOffsetSec(), win.endOffsetSec());
     }
 
@@ -196,12 +201,13 @@ public class RunResultController {
                                        @RequestParam(required = false) String sections,
                                        @RequestParam(required = false) Boolean includeCharts,
                                        @RequestParam(name = "excludeChart", required = false) java.util.List<String> excludeCharts,
+                                       @RequestParam(defaultValue = "false") boolean overrideExcluded,
                                        @RequestParam(name = "onlyChart", required = false) java.util.List<String> onlyCharts,
                                        @RequestParam(name = "chartCategory", required = false) java.util.List<String> chartCategories) {
         Run run = runService.get(id);
         ReportService.ReportWindow win = reports.resolveRange(run, new ReportService.RangeRequest(
                 preset, stepNo, fromStepNo, toStepNo, stepHoldOnly, startIso, endIso, fromOffset, toOffset));
-        ReportConfig cfg = buildQueryConfig(run, title, sections, includeCharts, excludeCharts, time, warmup, sort, dir, win);
+        ReportConfig cfg = buildQueryConfig(run, title, sections, includeCharts, excludeCharts, overrideExcluded, time, warmup, sort, dir, win);
         java.util.function.Predicate<String> onlyPred = ReportService.buildOnlyChartsPredicate(onlyCharts);
         java.util.Set<String> catSet = ReportService.buildChartCategorySet(chartCategories);
         String rawTitle = ReportService.title(run, cfg);
@@ -231,12 +237,13 @@ public class RunResultController {
                                       @RequestParam(required = false) String sections,
                                       @RequestParam(required = false) Boolean includeCharts,
                                       @RequestParam(name = "excludeChart", required = false) java.util.List<String> excludeCharts,
+                                      @RequestParam(defaultValue = "false") boolean overrideExcluded,
                                       @RequestParam(name = "onlyChart", required = false) java.util.List<String> onlyCharts,
                                       @RequestParam(name = "chartCategory", required = false) java.util.List<String> chartCategories) {
         Run run = runService.get(id);
         ReportService.ReportWindow win = reports.resolveRange(run, new ReportService.RangeRequest(
                 preset, stepNo, fromStepNo, toStepNo, stepHoldOnly, startIso, endIso, fromOffset, toOffset));
-        ReportConfig cfg = buildQueryConfig(run, title, sections, includeCharts, excludeCharts, time, warmup, sort, dir, win);
+        ReportConfig cfg = buildQueryConfig(run, title, sections, includeCharts, excludeCharts, overrideExcluded, time, warmup, sort, dir, win);
         java.util.function.Predicate<String> onlyPred = ReportService.buildOnlyChartsPredicate(onlyCharts);
         java.util.Set<String> catSet = ReportService.buildChartCategorySet(chartCategories);
         return ResponseEntity.ok().contentType(MediaType.APPLICATION_PDF)
@@ -262,7 +269,7 @@ public class RunResultController {
         Run run = runService.get(id);
         ReportService.ReportWindow win = reports.resolveRange(run, new ReportService.RangeRequest(
                 preset, stepNo, fromStepNo, toStepNo, stepHoldOnly, startIso, endIso, fromOffset, toOffset));
-        ReportConfig cfg = buildQueryConfig(run, title, sections, null, null, null, null, null, null, win);
+        ReportConfig cfg = buildQueryConfig(run, title, sections, null, null, false, null, null, null, null, win);
         byte[] body = reports.renderMarkdown(id, cfg, win.startOffsetSec(), win.endOffsetSec()).getBytes(StandardCharsets.UTF_8);
         ResponseEntity.BodyBuilder b = ResponseEntity.ok()
                 .contentType(new MediaType("text", "markdown", StandardCharsets.UTF_8));

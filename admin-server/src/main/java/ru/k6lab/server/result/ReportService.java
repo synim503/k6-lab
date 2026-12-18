@@ -231,7 +231,7 @@ public class ReportService {
 
     public static final List<String> RANGE_PRESETS = List.of(
             "saved", "full", "skip_warmup", "padding_5m", "padding_15m",
-            "last_5m", "last_10m", "last_15m", "last_30m", "last_1h", "last_2h", "last_6h"
+            "last_5m", "last_10m", "last_15m", "last_30m", "last_1h", "last_2h", "last_3h", "last_6h", "last_12h", "last_24h"
     );
 
     public static final List<String> CHART_CATEGORIES = List.of(
@@ -333,8 +333,20 @@ public class ReportService {
                     sOff = Math.max(0L, totalSpan - 7200L);
                     eOff = 0L;
                 }
+                case "last_3h" -> {
+                    sOff = Math.max(0L, totalSpan - 10800L);
+                    eOff = 0L;
+                }
                 case "last_6h" -> {
                     sOff = Math.max(0L, totalSpan - 21600L);
+                    eOff = 0L;
+                }
+                case "last_12h" -> {
+                    sOff = Math.max(0L, totalSpan - 43200L);
+                    eOff = 0L;
+                }
+                case "last_24h" -> {
+                    sOff = Math.max(0L, totalSpan - 86400L);
                     eOff = 0L;
                 }
                 default -> throw new IllegalArgumentException(

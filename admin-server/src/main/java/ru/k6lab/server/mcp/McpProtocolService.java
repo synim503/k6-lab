@@ -108,7 +108,7 @@ public class McpProtocolService {
         this.toolService = toolService;
         this.compactMapper = springMapper.copy().disable(SerializationFeature.WRITE_DATES_AS_TIMESTAMPS);
         BuildProperties bp = buildProps.getIfAvailable();
-        this.serverVersion = bp != null && bp.getVersion() != null ? bp.getVersion() : "0.1.105";
+        this.serverVersion = bp != null && bp.getVersion() != null ? bp.getVersion() : "0.1.106";
         AtomicInteger threadNo = new AtomicInteger(1);
         this.keepAlivePool = new ThreadPoolExecutor(
                 1, 4, 60L, TimeUnit.SECONDS,
