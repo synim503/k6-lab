@@ -140,6 +140,7 @@ export function McpPage() {
     elapsedMs: number;
     text: string;
     error?: boolean;
+    structured?: Record<string, unknown> | null;
   } | null>(null);
 
   const { data, isLoading, error, refetch, isFetching } = useQuery<McpInfoResponse>({
@@ -270,6 +271,7 @@ export function McpPage() {
         elapsedMs: res.elapsedMs,
         text: res.text,
         error: toolReportedFailure,
+        structured: res.structured || null,
       });
     },
     onError: (err: any, vars) => {
@@ -957,18 +959,65 @@ export function McpPage() {
 
               {playgroundResult && (
                 <div className="space-y-1.5">
-                  <div className="flex items-center justify-between text-[11px]">
+                  <div className="flex flex-wrap items-center justify-between gap-2 text-[11px]">
                     <span className="font-semibold text-slate-600 dark:text-slate-300">
                       Ответ `{playgroundResult.tool}`
                       {playgroundResult.elapsedMs > 0 ? ` · ${playgroundResult.elapsedMs} мс` : ''}
                     </span>
-                    <button
-                      type="button"
-                      onClick={() => void copyText('pg-out', playgroundResult.text, 'Ответ скопирован')}
-                      className="text-indigo-600 hover:underline cursor-pointer"
-                    >
-                      Копировать ответ
-                    </button>
+                    <div className="flex items-center gap-2.5">
+                      {!playgroundResult.error &&
+                        playgroundResult.structured &&
+                        typeof playgroundResult.structured.fileName === 'string' &&
+                        (typeof playgroundResult.structured.contentBase64 === 'string' ||
+                          typeof playgroundResult.structured.content === 'string' ||
+                          typeof playgroundResult.structured.downloadPath === 'string') && (
+                          <button
+                            type="button"
+                            onClick={() => {
+                              const st = playgroundResult.structured!;
+                              const fname = String(st.fileName || 'report');
+                              const mime = String(st.mimeType || 'application/octet-stream');
+                              if (typeof st.contentBase64 === 'string') {
+                                const bin = atob(st.contentBase64);
+                                const bytes = new Uint8Array(bin.length);
+                                for (let i = 0; i < bin.length; i++) bytes[i] = bin.charCodeAt(i);
+                                const blob = new Blob([bytes], { type: mime });
+                                const url = URL.createObjectURL(blob);
+                                const a = document.createElement('a');
+                                a.href = url;
+                                a.download = fname;
+                                document.body.appendChild(a);
+                                a.click();
+                                a.remove();
+                                URL.revokeObjectURL(url);
+                              } else if (typeof st.content === 'string') {
+                                const blob = new Blob([st.content], { type: mime });
+                                const url = URL.createObjectURL(blob);
+                                const a = document.createElement('a');
+                                a.href = url;
+                                a.download = fname;
+                                document.body.appendChild(a);
+                                a.click();
+                                a.remove();
+                                URL.revokeObjectURL(url);
+                              } else if (typeof st.downloadPath === 'string') {
+                                window.open(st.downloadPath, '_blank', 'noopener,noreferrer');
+                              }
+                            }}
+                            className="inline-flex items-center gap-1 font-semibold text-emerald-600 dark:text-emerald-400 hover:underline cursor-pointer"
+                          >
+                            <Download className="h-3.5 w-3.5" />
+                            Скачать файл
+                          </button>
+                        )}
+                      <button
+                        type="button"
+                        onClick={() => void copyText('pg-out', playgroundResult.text, 'Ответ скопирован')}
+                        className="text-indigo-600 hover:underline cursor-pointer"
+                      >
+                        Копировать ответ
+                      </button>
+                    </div>
                   </div>
                   <pre
                     className={`rounded-xl p-3 text-xs font-mono overflow-auto max-h-80 leading-relaxed ${

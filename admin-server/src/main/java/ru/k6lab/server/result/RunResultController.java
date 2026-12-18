@@ -88,14 +88,49 @@ public class RunResultController {
                                        @RequestParam(required = false) String dir,
                                        @RequestParam(required = false) String warmup,
                                        @RequestParam(required = false) Long fromOffset,
-                                       @RequestParam(required = false) Long toOffset) {
-        byte[] body = reports.renderHtml(id, absTime(time), parseSortBy(sort), parseSortDir(dir), parseSkipWarmup(warmup), fromOffset, toOffset)
+                                       @RequestParam(required = false) Long toOffset,
+                                       @RequestParam(required = false) String preset,
+                                       @RequestParam(required = false) Integer stepNo,
+                                       @RequestParam(required = false) Integer fromStepNo,
+                                       @RequestParam(required = false) Integer toStepNo,
+                                       @RequestParam(defaultValue = "false") boolean stepHoldOnly,
+                                       @RequestParam(required = false) String startIso,
+                                       @RequestParam(required = false) String endIso,
+                                       @RequestParam(required = false) String title,
+                                       @RequestParam(required = false) String sections,
+                                       @RequestParam(required = false) Boolean includeCharts,
+                                       @RequestParam(name = "excludeChart", required = false) java.util.List<String> excludeCharts,
+                                       @RequestParam(name = "onlyChart", required = false) java.util.List<String> onlyCharts,
+                                       @RequestParam(name = "chartCategory", required = false) java.util.List<String> chartCategories) {
+        Run run = runService.get(id);
+        ReportService.ReportWindow win = reports.resolveRange(run, new ReportService.RangeRequest(
+                preset, stepNo, fromStepNo, toStepNo, stepHoldOnly, startIso, endIso, fromOffset, toOffset));
+        ReportConfig cfg = buildQueryConfig(run, title, sections, includeCharts, excludeCharts, time, warmup, sort, dir, win);
+        java.util.function.Predicate<String> onlyPred = ReportService.buildOnlyChartsPredicate(onlyCharts);
+        java.util.Set<String> catSet = ReportService.buildChartCategorySet(chartCategories);
+        byte[] body = reports.renderHtml(id, cfg, onlyPred, catSet, absTime(time), parseSortBy(sort), parseSortDir(dir),
+                parseSkipWarmup(warmup), win.startOffsetSec(), win.endOffsetSec())
                 .getBytes(StandardCharsets.UTF_8);
         ResponseEntity.BodyBuilder b = ResponseEntity.ok().contentType(new MediaType("text", "html", StandardCharsets.UTF_8));
         if (download) {
             b.header(HttpHeaders.CONTENT_DISPOSITION, ContentDisposition.attachment().filename("run-" + id + "-report.html").build().toString());
         }
         return b.body(body);
+    }
+
+    private static ReportConfig buildQueryConfig(Run run, String title, String sectionsCsv, Boolean includeCharts,
+                                                 java.util.List<String> excludeCharts, String time, String warmup,
+                                                 String sort, String dir, ReportService.ReportWindow win) {
+        boolean anyOverride = title != null || (sectionsCsv != null && !sectionsCsv.isBlank())
+                || includeCharts != null || (excludeCharts != null && !excludeCharts.isEmpty());
+        if (!anyOverride) {
+            return null;
+        }
+        java.util.List<String> parsedSections = (sectionsCsv == null || sectionsCsv.isBlank())
+                ? null
+                : java.util.Arrays.stream(sectionsCsv.split(",")).map(String::trim).filter(s -> !s.isEmpty()).toList();
+        return ReportService.buildExportConfig(run, title, parsedSections, includeCharts, excludeCharts,
+                time, warmup, sort, dir, win.startOffsetSec(), win.endOffsetSec());
     }
 
     /** Ось времени графиков: abs - часы, rel - минуты от начала теста, не задано - как в настройках. */
@@ -149,13 +184,33 @@ public class RunResultController {
                                        @RequestParam(required = false) String dir,
                                        @RequestParam(required = false) String warmup,
                                        @RequestParam(required = false) Long fromOffset,
-                                       @RequestParam(required = false) Long toOffset) {
-        String rawTitle = ReportService.title(runService.get(id));
+                                       @RequestParam(required = false) Long toOffset,
+                                       @RequestParam(required = false) String preset,
+                                       @RequestParam(required = false) Integer stepNo,
+                                       @RequestParam(required = false) Integer fromStepNo,
+                                       @RequestParam(required = false) Integer toStepNo,
+                                       @RequestParam(defaultValue = "false") boolean stepHoldOnly,
+                                       @RequestParam(required = false) String startIso,
+                                       @RequestParam(required = false) String endIso,
+                                       @RequestParam(required = false) String title,
+                                       @RequestParam(required = false) String sections,
+                                       @RequestParam(required = false) Boolean includeCharts,
+                                       @RequestParam(name = "excludeChart", required = false) java.util.List<String> excludeCharts,
+                                       @RequestParam(name = "onlyChart", required = false) java.util.List<String> onlyCharts,
+                                       @RequestParam(name = "chartCategory", required = false) java.util.List<String> chartCategories) {
+        Run run = runService.get(id);
+        ReportService.ReportWindow win = reports.resolveRange(run, new ReportService.RangeRequest(
+                preset, stepNo, fromStepNo, toStepNo, stepHoldOnly, startIso, endIso, fromOffset, toOffset));
+        ReportConfig cfg = buildQueryConfig(run, title, sections, includeCharts, excludeCharts, time, warmup, sort, dir, win);
+        java.util.function.Predicate<String> onlyPred = ReportService.buildOnlyChartsPredicate(onlyCharts);
+        java.util.Set<String> catSet = ReportService.buildChartCategorySet(chartCategories);
+        String rawTitle = ReportService.title(run, cfg);
         String name = (rawTitle == null || rawTitle.isBlank() ? ("run-" + id) : rawTitle)
                 .replaceAll("[\\\\/:*?\"<>|\\r\\n]", "_");
         return ResponseEntity.ok().contentType(MediaType.parseMediaType(DOCX))
                 .header(HttpHeaders.CONTENT_DISPOSITION, ContentDisposition.attachment().filename(name + " (запуск " + id + ").docx", StandardCharsets.UTF_8).build().toString())
-                .body(reports.renderDocx(id, absTime(time), parseSortBy(sort), parseSortDir(dir), parseSkipWarmup(warmup), fromOffset, toOffset));
+                .body(reports.renderDocx(id, cfg, onlyPred, catSet, absTime(time), parseSortBy(sort), parseSortDir(dir),
+                        parseSkipWarmup(warmup), win.startOffsetSec(), win.endOffsetSec()));
     }
 
     @GetMapping(value = "/report.pdf", produces = MediaType.APPLICATION_PDF_VALUE)
@@ -164,18 +219,51 @@ public class RunResultController {
                                       @RequestParam(required = false) String dir,
                                       @RequestParam(required = false) String warmup,
                                       @RequestParam(required = false) Long fromOffset,
-                                      @RequestParam(required = false) Long toOffset) {
+                                      @RequestParam(required = false) Long toOffset,
+                                      @RequestParam(required = false) String preset,
+                                      @RequestParam(required = false) Integer stepNo,
+                                      @RequestParam(required = false) Integer fromStepNo,
+                                      @RequestParam(required = false) Integer toStepNo,
+                                      @RequestParam(defaultValue = "false") boolean stepHoldOnly,
+                                      @RequestParam(required = false) String startIso,
+                                      @RequestParam(required = false) String endIso,
+                                      @RequestParam(required = false) String title,
+                                      @RequestParam(required = false) String sections,
+                                      @RequestParam(required = false) Boolean includeCharts,
+                                      @RequestParam(name = "excludeChart", required = false) java.util.List<String> excludeCharts,
+                                      @RequestParam(name = "onlyChart", required = false) java.util.List<String> onlyCharts,
+                                      @RequestParam(name = "chartCategory", required = false) java.util.List<String> chartCategories) {
+        Run run = runService.get(id);
+        ReportService.ReportWindow win = reports.resolveRange(run, new ReportService.RangeRequest(
+                preset, stepNo, fromStepNo, toStepNo, stepHoldOnly, startIso, endIso, fromOffset, toOffset));
+        ReportConfig cfg = buildQueryConfig(run, title, sections, includeCharts, excludeCharts, time, warmup, sort, dir, win);
+        java.util.function.Predicate<String> onlyPred = ReportService.buildOnlyChartsPredicate(onlyCharts);
+        java.util.Set<String> catSet = ReportService.buildChartCategorySet(chartCategories);
         return ResponseEntity.ok().contentType(MediaType.APPLICATION_PDF)
                 .header(HttpHeaders.CONTENT_DISPOSITION, ContentDisposition.attachment().filename("run-" + id + "-report.pdf").build().toString())
-                .body(reports.renderPdf(id, absTime(time), parseSortBy(sort), parseSortDir(dir), parseSkipWarmup(warmup), fromOffset, toOffset));
+                .body(reports.renderPdf(id, cfg, onlyPred, catSet, absTime(time), parseSortBy(sort), parseSortDir(dir),
+                        parseSkipWarmup(warmup), win.startOffsetSec(), win.endOffsetSec()));
     }
 
     @GetMapping(value = "/report.md", produces = "text/markdown;charset=UTF-8")
     public ResponseEntity<byte[]> markdown(@PathVariable Long id,
                                            @RequestParam(defaultValue = "false") boolean inline,
                                            @RequestParam(required = false) Long fromOffset,
-                                           @RequestParam(required = false) Long toOffset) {
-        byte[] body = reports.renderMarkdown(id, null, fromOffset, toOffset).getBytes(StandardCharsets.UTF_8);
+                                           @RequestParam(required = false) Long toOffset,
+                                           @RequestParam(required = false) String preset,
+                                           @RequestParam(required = false) Integer stepNo,
+                                           @RequestParam(required = false) Integer fromStepNo,
+                                           @RequestParam(required = false) Integer toStepNo,
+                                           @RequestParam(defaultValue = "false") boolean stepHoldOnly,
+                                           @RequestParam(required = false) String startIso,
+                                           @RequestParam(required = false) String endIso,
+                                           @RequestParam(required = false) String title,
+                                           @RequestParam(required = false) String sections) {
+        Run run = runService.get(id);
+        ReportService.ReportWindow win = reports.resolveRange(run, new ReportService.RangeRequest(
+                preset, stepNo, fromStepNo, toStepNo, stepHoldOnly, startIso, endIso, fromOffset, toOffset));
+        ReportConfig cfg = buildQueryConfig(run, title, sections, null, null, null, null, null, null, win);
+        byte[] body = reports.renderMarkdown(id, cfg, win.startOffsetSec(), win.endOffsetSec()).getBytes(StandardCharsets.UTF_8);
         ResponseEntity.BodyBuilder b = ResponseEntity.ok()
                 .contentType(new MediaType("text", "markdown", StandardCharsets.UTF_8));
         if (!inline) {

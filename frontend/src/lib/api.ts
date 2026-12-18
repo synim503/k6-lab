@@ -19,17 +19,42 @@ export function setCsrf(token: string | null | undefined, header?: string | null
   if (header) csrfHeader = header;
 }
 
-export function getCsrf() {
-  return { token: csrfToken, header: csrfHeader };
+function readCookieCsrfToken(): string | null {
+  if (typeof document === 'undefined' || !document.cookie) return null;
+  const parts = document.cookie.split(';');
+  for (const part of parts) {
+    const eq = part.indexOf('=');
+    if (eq < 0) continue;
+    const name = part.slice(0, eq).trim();
+    if (name === 'XSRF-TOKEN') {
+      try {
+        const val = decodeURIComponent(part.slice(eq + 1).trim());
+        if (val) return val;
+      } catch {
+        const val = part.slice(eq + 1).trim();
+        if (val) return val;
+      }
+    }
+  }
+  return null;
 }
 
-async function ensureCsrf(): Promise<void> {
-  if (csrfToken) return;
+function resolveCurrentCsrfToken(): string | null {
+  return readCookieCsrfToken() || csrfToken;
+}
+
+export function getCsrf() {
+  return { token: resolveCurrentCsrfToken(), header: csrfHeader };
+}
+
+async function ensureCsrf(forceRefresh = false): Promise<void> {
+  if (!forceRefresh && resolveCurrentCsrfToken()) return;
   if (csrfInFlight) return csrfInFlight;
   csrfInFlight = (async () => {
     try {
-      const res = await fetch('/api/v1/auth/me', {
+      const res = await fetch('/api/v1/auth/csrf', {
         credentials: 'same-origin',
+        cache: 'no-store',
         headers: { Accept: 'application/json' },
       });
       if (res.ok) {
@@ -72,7 +97,7 @@ export interface ApiFetchOptions extends Omit<RequestInit, 'body'> {
 export async function apiFetch<T = any>(url: string, options: ApiFetchOptions = {}): Promise<T> {
   const method = (options.method || 'GET').toUpperCase();
   const isMutating = method !== 'GET' && method !== 'HEAD';
-  if (isMutating && !csrfToken) {
+  if (isMutating && !resolveCurrentCsrfToken()) {
     await ensureCsrf();
   }
 
@@ -80,8 +105,9 @@ export async function apiFetch<T = any>(url: string, options: ApiFetchOptions = 
     const h = new Headers(options.headers || {});
     if (!h.has('Accept')) h.set('Accept', 'application/json');
     h.set('X-Requested-With', 'XMLHttpRequest');
-    if (isMutating && csrfToken) {
-      h.set(csrfHeader, csrfToken);
+    const tok = resolveCurrentCsrfToken();
+    if (isMutating && tok) {
+      h.set(csrfHeader, tok);
     }
     if (options.body !== undefined && options.rawBody === undefined && !h.has('Content-Type')) {
       h.set('Content-Type', 'application/json');
@@ -96,7 +122,7 @@ export async function apiFetch<T = any>(url: string, options: ApiFetchOptions = 
         ? JSON.stringify(options.body)
         : undefined;
 
-  const hadSentCsrf = Boolean(csrfToken);
+  const hadSentCsrf = Boolean(resolveCurrentCsrfToken());
   let res = await fetch(url, {
     ...options,
     method,
@@ -132,8 +158,8 @@ export async function apiFetch<T = any>(url: string, options: ApiFetchOptions = 
   // Автообновление протухшего CSRF-токена и повторный запрос 1 раз (но НЕ на обычный RBAC 403)
   if (isMutating && res.status === 403 && isLikelyCsrfForbidden(data, hadSentCsrf)) {
     csrfToken = null;
-    await ensureCsrf();
-    if (csrfToken) {
+    await ensureCsrf(true);
+    if (resolveCurrentCsrfToken()) {
       res = await fetch(url, {
         ...options,
         method,

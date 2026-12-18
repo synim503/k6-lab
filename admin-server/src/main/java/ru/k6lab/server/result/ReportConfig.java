@@ -25,8 +25,8 @@ public record ReportConfig(
         long startOffsetSec,
         long endOffsetSec
 ) {
-    /** Максимально допустимый сдвиг границы отчёта: ±24 часа. */
-    public static final long MAX_OFFSET_SEC = 86_400L;
+    /** Максимально допустимый сдвиг границы отчёта: ±7 суток (поддержка многочасовых и многосуточных soak-прогонов). */
+    public static final long MAX_OFFSET_SEC = 7 * 86_400L;
 
     public ReportConfig(
             String customTitle,

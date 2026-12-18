@@ -125,28 +125,42 @@ public class ReportService {
 
     /** Название отчёта с учётом пользовательского заголовка из reportConfig. */
     public static String title(Run run) {
-        ReportConfig cfg = ReportConfig.fromRun(run);
-        if (cfg.customTitle() != null && !cfg.customTitle().isBlank()) {
-            return cfg.customTitle().strip();
+        return title(run, ReportConfig.fromRun(run));
+    }
+
+    public static String title(Run run, ReportConfig cfg) {
+        ReportConfig eff = cfg != null ? cfg : ReportConfig.fromRun(run);
+        if (eff.customTitle() != null && !eff.customTitle().isBlank()) {
+            return eff.customTitle().strip();
         }
         return defaultTitle(run);
     }
 
     /** Абсолютное время на графиках: abs == null - сначала из reportConfig запуска, иначе из глобальных настроек. */
     private boolean absolute(Run run, Boolean abs) {
+        return absolute(run, null, abs);
+    }
+
+    private boolean absolute(Run run, ReportConfig explicitCfg, Boolean abs) {
         if (abs != null) {
             return abs;
         }
-        Boolean runDef = ReportConfig.fromRun(run).defaultAbsTime();
+        ReportConfig cfg = explicitCfg != null ? explicitCfg : ReportConfig.fromRun(run);
+        Boolean runDef = cfg.defaultAbsTime();
         return runDef != null ? runDef : chartStyle.absoluteTime();
     }
 
     /** Обрезка прогрева на графиках: skip == null - сначала из reportConfig запуска, иначе из глобальных настроек. */
     private boolean skipWarmup(Run run, Boolean skip) {
+        return skipWarmup(run, null, skip);
+    }
+
+    private boolean skipWarmup(Run run, ReportConfig explicitCfg, Boolean skip) {
         if (skip != null) {
             return skip;
         }
-        Boolean runDef = ReportConfig.fromRun(run).defaultSkipWarmup();
+        ReportConfig cfg = explicitCfg != null ? explicitCfg : ReportConfig.fromRun(run);
+        Boolean runDef = cfg.defaultSkipWarmup();
         return runDef != null ? runDef : chartStyle.skipWarmup();
     }
 
@@ -155,8 +169,12 @@ public class ReportService {
     }
 
     private ChartStyle effectiveStyle(Run run, ChartStyle.SortBy sortBy, ChartStyle.SortDir sortDir) {
+        return effectiveStyle(run, null, sortBy, sortDir);
+    }
+
+    private ChartStyle effectiveStyle(Run run, ReportConfig explicitCfg, ChartStyle.SortBy sortBy, ChartStyle.SortDir sortDir) {
         ChartStyle s = chartStyle.get();
-        ReportConfig cfg = ReportConfig.fromRun(run);
+        ReportConfig cfg = explicitCfg != null ? explicitCfg : ReportConfig.fromRun(run);
         ChartStyle.SortBy effBy = sortBy != null ? sortBy : (cfg.defaultSortBy() != null ? cfg.defaultSortBy() : s.sortBy());
         ChartStyle.SortDir effDir = sortDir != null ? sortDir : (cfg.defaultSortDir() != null ? cfg.defaultSortDir() : s.sortDir());
         if (effBy == s.sortBy() && effDir == s.sortDir()) {
@@ -209,6 +227,312 @@ public class ReportService {
             if (a > 60) return sign + (a / 60) + " мин " + (a % 60) + " с";
             return sign + a + " с";
         }
+    }
+
+    public static final List<String> RANGE_PRESETS = List.of(
+            "saved", "full", "skip_warmup", "padding_5m", "padding_15m",
+            "last_5m", "last_10m", "last_15m", "last_30m", "last_1h", "last_2h", "last_6h"
+    );
+
+    public static final List<String> CHART_CATEGORIES = List.of(
+            "k6", "steps", "custom", "sla"
+    );
+
+    /**
+     * Универсальная спецификация выбора временного окна отчёта (пресет, номер/диапазон ступеней, ISO-8601 границы или сдвиги в секундах).
+     */
+    public record RangeRequest(
+            String rangePreset,
+            Integer stepNo,
+            Integer fromStepNo,
+            Integer toStepNo,
+            boolean stepHoldOnly,
+            String startIso,
+            String endIso,
+            Long fromOffsetSec,
+            Long toOffsetSec
+    ) {
+        public boolean hasAnyOverride() {
+            return (rangePreset != null && !rangePreset.isBlank())
+                    || stepNo != null || fromStepNo != null || toStepNo != null
+                    || (startIso != null && !startIso.isBlank())
+                    || (endIso != null && !endIso.isBlank())
+                    || fromOffsetSec != null || toOffsetSec != null;
+        }
+    }
+
+    public ReportWindow resolveRange(Run run, RangeRequest req) {
+        RunSnapshot snap = run != null ? runService.snapshot(run) : RunSnapshot.EMPTY;
+        List<ru.k6lab.server.run.RunStep> steps = run != null && run.getId() != null ? runService.stepsOf(run.getId()) : List.of();
+        return resolveRange(run, snap, steps, null, req);
+    }
+
+    public ReportWindow resolveRange(Run run, RunSnapshot snap, List<ru.k6lab.server.run.RunStep> steps,
+                                     ReportConfig explicitCfg, RangeRequest req) {
+        ReportConfig cfg = explicitCfg != null ? explicitCfg : ReportConfig.fromRun(run);
+        if (req == null || !req.hasAnyOverride()) {
+            return resolveWindow(run, cfg.startOffsetSec(), cfg.endOffsetSec());
+        }
+        Instant baseStart = run != null ? (run.getPlannedStartAt() != null ? run.getPlannedStartAt() : run.getStartedAt()) : null;
+        Instant baseEnd = run != null && run.getFinishedAt() != null ? run.getFinishedAt() : Instant.now();
+        if (baseStart == null) {
+            return new ReportWindow(null, baseEnd, null, baseEnd, 0L, 0L);
+        }
+        if (!baseEnd.isAfter(baseStart)) {
+            baseEnd = baseStart.plusSeconds(15);
+        }
+        long totalSpan = Math.max(15L, java.time.Duration.between(baseStart, baseEnd).getSeconds());
+        long sOff = cfg.startOffsetSec();
+        long eOff = cfg.endOffsetSec();
+
+        if (req.rangePreset() != null && !req.rangePreset().isBlank()) {
+            String p = req.rangePreset().trim().toLowerCase(Locale.ROOT);
+            switch (p) {
+                case "saved" -> {
+                    sOff = cfg.startOffsetSec();
+                    eOff = cfg.endOffsetSec();
+                }
+                case "full", "all" -> {
+                    sOff = 0L;
+                    eOff = 0L;
+                }
+                case "skip_warmup", "no_warmup" -> {
+                    long w = warmupSec(snap);
+                    sOff = Math.min(w, Math.max(0L, totalSpan - 15L));
+                    eOff = 0L;
+                }
+                case "padding_5m", "baseline_5m" -> {
+                    sOff = -300L;
+                    eOff = 300L;
+                }
+                case "padding_15m", "baseline_15m" -> {
+                    sOff = -900L;
+                    eOff = 900L;
+                }
+                case "last_5m" -> {
+                    sOff = Math.max(0L, totalSpan - 300L);
+                    eOff = 0L;
+                }
+                case "last_10m" -> {
+                    sOff = Math.max(0L, totalSpan - 600L);
+                    eOff = 0L;
+                }
+                case "last_15m" -> {
+                    sOff = Math.max(0L, totalSpan - 900L);
+                    eOff = 0L;
+                }
+                case "last_30m" -> {
+                    sOff = Math.max(0L, totalSpan - 1800L);
+                    eOff = 0L;
+                }
+                case "last_1h" -> {
+                    sOff = Math.max(0L, totalSpan - 3600L);
+                    eOff = 0L;
+                }
+                case "last_2h" -> {
+                    sOff = Math.max(0L, totalSpan - 7200L);
+                    eOff = 0L;
+                }
+                case "last_6h" -> {
+                    sOff = Math.max(0L, totalSpan - 21600L);
+                    eOff = 0L;
+                }
+                default -> throw new IllegalArgumentException(
+                        "Неизвестный пресет диапазона «" + req.rangePreset() + "». Допустимые: " + String.join(", ", RANGE_PRESETS));
+            }
+        }
+
+        if (req.stepNo() != null || req.fromStepNo() != null || req.toStepNo() != null) {
+            int lo = req.stepNo() != null ? req.stepNo() : (req.fromStepNo() != null ? req.fromStepNo() : 1);
+            int hi = req.stepNo() != null ? req.stepNo() : (req.toStepNo() != null ? req.toStepNo() : Integer.MAX_VALUE);
+            if (lo > hi) {
+                throw new IllegalArgumentException("Начальная ступень fromStepNo (" + lo + ") не может быть больше конечной toStepNo (" + hi + ")");
+            }
+            List<ru.k6lab.server.run.RunStep> safeSteps = steps != null ? steps : List.of();
+            List<ru.k6lab.server.run.RunStep> matched = safeSteps.stream()
+                    .filter(s -> s.getStepNo() >= lo && s.getStepNo() <= hi)
+                    .sorted(java.util.Comparator.comparingInt(ru.k6lab.server.run.RunStep::getStepNo))
+                    .toList();
+            if (matched.isEmpty()) {
+                String label = req.stepNo() != null ? ("#" + req.stepNo()) : ("#" + lo + "..#" + hi);
+                throw new IllegalArgumentException("Ступени " + label + " не найдены у запуска (доступно ступеней: " + safeSteps.size() + ")");
+            }
+            ru.k6lab.server.run.RunStep first = matched.get(0);
+            ru.k6lab.server.run.RunStep last = matched.get(matched.size() - 1);
+            Instant stStart = (req.stepHoldOnly() && first.getHoldStartAt() != null)
+                    ? first.getHoldStartAt()
+                    : (first.getRampStartAt() != null ? first.getRampStartAt() : first.getHoldStartAt());
+            Instant stEnd = last.getHoldEndAt() != null ? last.getHoldEndAt() : baseEnd;
+            if (stStart != null && stEnd.isAfter(baseEnd) && baseEnd.isAfter(stStart)) {
+                stEnd = baseEnd;
+            }
+            if (stStart != null) {
+                sOff = java.time.Duration.between(baseStart, stStart).getSeconds();
+            }
+            if (stEnd != null) {
+                eOff = java.time.Duration.between(baseEnd, stEnd).getSeconds();
+            }
+        }
+
+        Instant explicitStart = req.startIso() != null && !req.startIso().isBlank()
+                ? parseFlexibleInstant(req.startIso(), "startIso") : null;
+        Instant explicitEnd = req.endIso() != null && !req.endIso().isBlank()
+                ? parseFlexibleInstant(req.endIso(), "endIso") : null;
+        if (explicitStart != null && explicitEnd != null && !explicitEnd.isAfter(explicitStart)) {
+            throw new IllegalArgumentException("Конец диапазона endIso (" + req.endIso() + ") должен быть позже начала startIso (" + req.startIso() + ")");
+        }
+        if (explicitStart != null) {
+            sOff = java.time.Duration.between(baseStart, explicitStart).getSeconds();
+        }
+        if (explicitEnd != null) {
+            eOff = java.time.Duration.between(baseEnd, explicitEnd).getSeconds();
+        }
+
+        if (req.fromOffsetSec() != null) {
+            sOff = req.fromOffsetSec();
+        }
+        if (req.toOffsetSec() != null) {
+            eOff = req.toOffsetSec();
+        }
+
+        return resolveWindow(run, ReportConfig.clampOffset(sOff), ReportConfig.clampOffset(eOff));
+    }
+
+    public static Instant parseFlexibleInstant(String raw, String paramName) {
+        String s = raw == null ? "" : raw.strip();
+        if (s.isEmpty()) {
+            throw new IllegalArgumentException("Пустое время в параметре " + paramName);
+        }
+        try {
+            return Instant.parse(s);
+        } catch (java.time.format.DateTimeParseException ignored) {
+        }
+        try {
+            return java.time.OffsetDateTime.parse(s).toInstant();
+        } catch (java.time.format.DateTimeParseException ignored) {
+        }
+        try {
+            String normalizedLocal = s.indexOf(' ') > 0 && s.indexOf('T') < 0 ? s.replace(' ', 'T') : s;
+            return java.time.LocalDateTime.parse(normalizedLocal).atZone(java.time.ZoneId.systemDefault()).toInstant();
+        } catch (java.time.format.DateTimeParseException ignored) {
+        }
+        try {
+            long num = Long.parseLong(s);
+            return num > 100_000_000_000L ? Instant.ofEpochMilli(num) : Instant.ofEpochSecond(num);
+        } catch (NumberFormatException ignored) {
+        }
+        throw new IllegalArgumentException("Некорректный формат времени " + paramName + ": «" + raw
+                + "» (ожидается ISO-8601, например 2026-12-18T06:10:00Z, локальное YYYY-MM-DDTHH:mm:ss или Unix timestamp)");
+    }
+
+    /**
+     * Собирает эффективный {@link ReportConfig} поверх настроек прогона с учётом переопределений конкретного экспорта.
+     */
+    public static ReportConfig buildExportConfig(
+            Run run,
+            String customTitle,
+            List<String> sections,
+            Boolean includeCharts,
+            List<String> excludedCharts,
+            String timeAxis,
+            String warmup,
+            String sortBy,
+            String sortDir,
+            Long startOffsetSec,
+            Long endOffsetSec
+    ) {
+        ReportConfig base = ReportConfig.fromRun(run);
+        Map<String, Object> raw = new LinkedHashMap<>(base.toMap());
+        if (customTitle != null) {
+            raw.put("customTitle", customTitle);
+        }
+        if (sections != null && !sections.isEmpty()) {
+            Map<String, Boolean> secMap = new LinkedHashMap<>();
+            for (String k : ReportConfig.SECTION_KEYS) {
+                secMap.put(k, Boolean.FALSE);
+            }
+            for (String s : sections) {
+                if (s == null || s.isBlank()) continue;
+                String norm = s.strip().toLowerCase(Locale.ROOT);
+                if (!ReportConfig.SECTION_KEYS.contains(norm)) {
+                    throw new IllegalArgumentException("Неизвестный раздел отчёта «" + s + "». Допустимые: "
+                            + String.join(", ", ReportConfig.SECTION_KEYS));
+                }
+                secMap.put(norm, Boolean.TRUE);
+            }
+            if (includeCharts != null) {
+                secMap.put("charts", includeCharts);
+            }
+            raw.put("sections", secMap);
+        } else if (includeCharts != null) {
+            Map<String, Boolean> secMap = new LinkedHashMap<>();
+            for (String k : ReportConfig.SECTION_KEYS) {
+                secMap.put(k, base.show(k));
+            }
+            secMap.put("charts", includeCharts);
+            raw.put("sections", secMap);
+        }
+        if (excludedCharts != null) {
+            raw.put("excludedCharts", excludedCharts);
+        }
+        if (timeAxis != null && !timeAxis.isBlank()) {
+            raw.put("timeAxis", timeAxis);
+        }
+        if (warmup != null && !warmup.isBlank()) {
+            raw.put("warmup", warmup);
+        }
+        if (sortBy != null && !sortBy.isBlank()) {
+            raw.put("sortBy", sortBy);
+        }
+        if (sortDir != null && !sortDir.isBlank()) {
+            raw.put("sortDir", sortDir);
+        }
+        if (startOffsetSec != null) {
+            raw.put("startOffsetSec", startOffsetSec);
+        }
+        if (endOffsetSec != null) {
+            raw.put("endOffsetSec", endOffsetSec);
+        }
+        return ReportConfig.fromMap(raw);
+    }
+
+    public static Predicate<String> buildOnlyChartsPredicate(List<String> onlyCharts) {
+        if (onlyCharts == null || onlyCharts.isEmpty()) {
+            return null;
+        }
+        List<String> needles = onlyCharts.stream()
+                .filter(s -> s != null && !s.isBlank())
+                .map(s -> s.strip().toLowerCase(Locale.ROOT))
+                .toList();
+        if (needles.isEmpty()) {
+            return null;
+        }
+        return title -> {
+            if (title == null) return false;
+            String low = title.toLowerCase(Locale.ROOT);
+            for (String n : needles) {
+                if (low.contains(n)) return true;
+            }
+            return false;
+        };
+    }
+
+    public static java.util.Set<String> buildChartCategorySet(List<String> chartCategories) {
+        if (chartCategories == null || chartCategories.isEmpty()) {
+            return null;
+        }
+        java.util.Set<String> out = new java.util.LinkedHashSet<>();
+        for (String raw : chartCategories) {
+            if (raw == null || raw.isBlank()) continue;
+            String norm = raw.strip().toLowerCase(Locale.ROOT);
+            if ("script".equals(norm)) norm = "custom";
+            if (!CHART_CATEGORIES.contains(norm)) {
+                throw new IllegalArgumentException("Неизвестная категория графиков «" + raw
+                        + "». Допустимые: " + String.join(", ", CHART_CATEGORIES));
+            }
+            out.add(norm);
+        }
+        return out.isEmpty() ? null : java.util.Set.copyOf(out);
     }
 
     public ReportWindow resolveWindow(Run run, Long fromOffsetSec, Long toOffsetSec) {
@@ -282,17 +606,30 @@ public class ReportService {
     private List<ChartRenderer.Img> charts(Run run, RunSnapshot snap, ResultData data, Boolean abs,
                                            ChartStyle.SortBy sortBy, ChartStyle.SortDir sortDir, Boolean skipWarmup,
                                            Long fromOffsetSec, Long toOffsetSec) {
-        ReportConfig cfg = ReportConfig.fromRun(run);
+        return charts(run, snap, data, null, null, null, abs, sortBy, sortDir, skipWarmup, fromOffsetSec, toOffsetSec);
+    }
+
+    private List<ChartRenderer.Img> charts(Run run, RunSnapshot snap, ResultData data, ReportConfig explicitCfg,
+                                           Predicate<String> extraTitleFilter, java.util.Set<String> allowedCategories,
+                                           Boolean abs, ChartStyle.SortBy sortBy, ChartStyle.SortDir sortDir, Boolean skipWarmup,
+                                           Long fromOffsetSec, Long toOffsetSec) {
+        ReportConfig cfg = explicitCfg != null ? explicitCfg : ReportConfig.fromRun(run);
         if (!cfg.show("charts") || data == null || !data.prometheusOk()) {
             return List.of();
         }
-        ReportWindow win = resolveWindow(run, fromOffsetSec, toOffsetSec);
-        boolean effAbs = absolute(run, abs);
+        Predicate<String> includePred = title -> cfg.isChartIncluded(title)
+                && (extraTitleFilter == null || extraTitleFilter.test(title));
+        Predicate<RawChart> rawPred = c -> (allowedCategories == null || allowedCategories.contains(c.category()))
+                && includePred.test(c.img().title());
+        Long effFrom = fromOffsetSec != null ? fromOffsetSec : cfg.startOffsetSec();
+        Long effTo = toOffsetSec != null ? toOffsetSec : cfg.endOffsetSec();
+        ReportWindow win = resolveWindow(run, effFrom, effTo);
+        boolean effAbs = absolute(run, cfg, abs);
         ChartRenderer.TimeBase tb = effAbs && win.baseStart() != null
                 ? new ChartRenderer.TimeBase(win.baseStart().toEpochMilli(), win.end().toEpochMilli(), win.start().toEpochMilli())
                 : null;
-        ChartStyle style = effectiveStyle(run, sortBy, sortDir);
-        boolean effSkip = skipWarmup(run, skipWarmup);
+        ChartStyle style = effectiveStyle(run, cfg, sortBy, sortDir);
+        boolean effSkip = skipWarmup(run, cfg, skipWarmup);
         List<StepAnalysis.CustomCheck> effectiveChecks = results.getEffectiveCustomChecks(run, snap);
         Map<String, String> runVars = results.varsForRun(run, snap);
         ChartCacheKey key = buildCacheKey(run, data, win, effAbs, style, effSkip, effectiveChecks, runVars);
@@ -300,20 +637,22 @@ public class ReportService {
             List<RawChart> cached = terminalChartCache.get(key);
             if (cached != null) {
                 return cached.stream()
-                        .filter(c -> cfg.isChartIncluded(c.img().title()))
+                        .filter(rawPred)
                         .map(RawChart::img)
                         .toList();
             }
         }
-        boolean hasExclusions = cfg.excludedCharts() != null && !cfg.excludedCharts().isEmpty();
-        // Проверяем cfg.isChartIncluded(title) ДО выполнения PromQL и рендера PNG
-        Predicate<String> titleFilter = hasExclusions ? cfg::isChartIncluded : null;
-        List<RawChart> built = buildRawChartsParallel(run, snap, data, effSkip, win, tb, style, effectiveChecks, runVars, titleFilter);
-        if (!hasExclusions && key != null && !built.isEmpty()) {
+        boolean hasFilter = (cfg.excludedCharts() != null && !cfg.excludedCharts().isEmpty())
+                || extraTitleFilter != null || allowedCategories != null;
+        // Проверяем includePred(title) ДО выполнения PromQL и рендера PNG
+        Predicate<String> titleFilter = ((cfg.excludedCharts() != null && !cfg.excludedCharts().isEmpty()) || extraTitleFilter != null)
+                ? includePred : null;
+        List<RawChart> built = buildRawChartsParallel(run, snap, data, effSkip, win, tb, style, effectiveChecks, runVars, titleFilter, allowedCategories);
+        if (!hasFilter && key != null && !built.isEmpty()) {
             terminalChartCache.put(key, built);
         }
         return built.stream()
-                .filter(c -> cfg.isChartIncluded(c.img().title()))
+                .filter(rawPred)
                 .map(RawChart::img)
                 .toList();
     }
@@ -346,22 +685,37 @@ public class ReportService {
                                                   List<StepAnalysis.CustomCheck> effectiveChecks,
                                                   Map<String, String> runVars,
                                                   Predicate<String> titleFilter) {
+        return buildRawChartsParallel(run, snap, data, skipWarmup, win, tb, style, effectiveChecks, runVars, titleFilter, null);
+    }
+
+    private List<RawChart> buildRawChartsParallel(Run run, RunSnapshot snap, ResultData data, boolean skipWarmup,
+                                                  ReportWindow win, ChartRenderer.TimeBase tb, ChartStyle style,
+                                                  List<StepAnalysis.CustomCheck> effectiveChecks,
+                                                  Map<String, String> runVars,
+                                                  Predicate<String> titleFilter,
+                                                  java.util.Set<String> allowedCategories) {
         Instant wStart = win.shifted() ? win.start() : null;
         Instant wEnd = win.shifted() ? win.end() : null;
         boolean trimWarmupOnK6 = skipWarmup && win.startOffsetSec() == 0;
         long wSec = warmupSec(snap);
+        boolean wantK6 = allowedCategories == null || allowedCategories.contains("k6");
+        boolean wantSteps = allowedCategories == null || allowedCategories.contains("steps");
+        boolean wantCustom = allowedCategories == null || allowedCategories.contains("custom");
+        boolean wantSla = allowedCategories == null || allowedCategories.contains("sla");
 
-        CompletableFuture<List<ChartRenderer.Img>> k6Fut = CompletableFuture.supplyAsync(() -> {
-            try {
-                return ChartRenderer.withTime(tb, () -> ChartRenderer.with(style,
-                        () -> ChartRenderer.timeCharts(seriesService.series(run, snap, wStart, wEnd, titleFilter), trimWarmupOnK6, titleFilter)));
-            } catch (RuntimeException | LinkageError | InternalError | java.awt.AWTError e) {
-                log.warn("Run {}: ошибка построения временных графиков: {}", run.getId(), e.toString());
-                return List.of();
-            }
-        }, chartPool);
+        CompletableFuture<List<ChartRenderer.Img>> k6Fut = wantK6
+                ? CompletableFuture.supplyAsync(() -> {
+                    try {
+                        return ChartRenderer.withTime(tb, () -> ChartRenderer.with(style,
+                                () -> ChartRenderer.timeCharts(seriesService.series(run, snap, wStart, wEnd, titleFilter), trimWarmupOnK6, titleFilter)));
+                    } catch (RuntimeException | LinkageError | InternalError | java.awt.AWTError e) {
+                        log.warn("Run {}: ошибка построения временных графиков: {}", run.getId(), e.toString());
+                        return List.of();
+                    }
+                }, chartPool)
+                : CompletableFuture.completedFuture(List.of());
 
-        CompletableFuture<List<ChartRenderer.Img>> stepsFut = data.isStepTest()
+        CompletableFuture<List<ChartRenderer.Img>> stepsFut = (wantSteps && data.isStepTest())
                 ? CompletableFuture.supplyAsync(() -> {
                     try {
                         return ChartRenderer.withTime(tb, () -> ChartRenderer.with(style,
@@ -374,36 +728,40 @@ public class ReportService {
                 : null;
 
         List<CompletableFuture<ChartRenderer.Img>> customFuts = new ArrayList<>();
-        try {
-            for (Callable<ChartRenderer.Img> task : customCharts.chartTasks(run, wSec, skipWarmup, wStart, wEnd, tb, style, titleFilter)) {
-                customFuts.add(CompletableFuture.supplyAsync(() -> {
-                    try {
-                        return task.call();
-                    } catch (Exception e) {
-                        log.warn("Run {}: ошибка построения пользовательского графика: {}", run.getId(), e.toString());
-                        return null;
-                    }
-                }, chartPool));
+        if (wantCustom) {
+            try {
+                for (Callable<ChartRenderer.Img> task : customCharts.chartTasks(run, wSec, skipWarmup, wStart, wEnd, tb, style, titleFilter)) {
+                    customFuts.add(CompletableFuture.supplyAsync(() -> {
+                        try {
+                            return task.call();
+                        } catch (Exception e) {
+                            log.warn("Run {}: ошибка построения пользовательского графика: {}", run.getId(), e.toString());
+                            return null;
+                        }
+                    }, chartPool));
+                }
+            } catch (RuntimeException e) {
+                log.warn("Run {}: ошибка подготовки пользовательских графиков: {}", run.getId(), e.toString());
             }
-        } catch (RuntimeException e) {
-            log.warn("Run {}: ошибка подготовки пользовательских графиков: {}", run.getId(), e.toString());
         }
 
         List<CompletableFuture<ChartRenderer.Img>> slaFuts = new ArrayList<>();
-        try {
-            for (Callable<ChartRenderer.Img> task : customCharts.customCheckChartTasks(
-                    run, effectiveChecks, runVars, wSec, skipWarmup, wStart, wEnd, tb, style, titleFilter)) {
-                slaFuts.add(CompletableFuture.supplyAsync(() -> {
-                    try {
-                        return task.call();
-                    } catch (Exception e) {
-                        log.warn("Run {}: ошибка построения графика кастомной проверки: {}", run.getId(), e.toString());
-                        return null;
-                    }
-                }, chartPool));
+        if (wantSla) {
+            try {
+                for (Callable<ChartRenderer.Img> task : customCharts.customCheckChartTasks(
+                        run, effectiveChecks, runVars, wSec, skipWarmup, wStart, wEnd, tb, style, titleFilter)) {
+                    slaFuts.add(CompletableFuture.supplyAsync(() -> {
+                        try {
+                            return task.call();
+                        } catch (Exception e) {
+                            log.warn("Run {}: ошибка построения графика кастомной проверки: {}", run.getId(), e.toString());
+                            return null;
+                        }
+                    }, chartPool));
+                }
+            } catch (RuntimeException e) {
+                log.warn("Run {}: ошибка подготовки графиков кастомных проверок: {}", run.getId(), e.toString());
             }
-        } catch (RuntimeException e) {
-            log.warn("Run {}: ошибка подготовки графиков кастомных проверок: {}", run.getId(), e.toString());
         }
 
         List<RawChart> out = new ArrayList<>();
@@ -415,7 +773,7 @@ public class ReportService {
             for (ChartRenderer.Img c : stepsFut.join()) {
                 out.add(new RawChart("steps", c));
             }
-        } else if (k6Imgs.isEmpty() && titleFilter == null) {
+        } else if (wantSteps && k6Imgs.isEmpty() && titleFilter == null && allowedCategories == null) {
             try {
                 List<ChartRenderer.Img> fallbackSteps = ChartRenderer.withTime(tb,
                         () -> ChartRenderer.with(style, () -> ChartRenderer.charts(data, null)));
@@ -467,18 +825,27 @@ public class ReportService {
 
     public byte[] renderDocx(long runId, Boolean abs, ChartStyle.SortBy sortBy, ChartStyle.SortDir sortDir,
                              Boolean skipWarmup, Long fromOffsetSec, Long toOffsetSec) {
+        return renderDocx(runId, null, null, null, abs, sortBy, sortDir, skipWarmup, fromOffsetSec, toOffsetSec);
+    }
+
+    public byte[] renderDocx(long runId, ReportConfig explicitCfg, Predicate<String> extraChartFilter,
+                             java.util.Set<String> allowedCategories,
+                             Boolean abs, ChartStyle.SortBy sortBy, ChartStyle.SortDir sortDir,
+                             Boolean skipWarmup, Long fromOffsetSec, Long toOffsetSec) {
         Run run = runService.get(runId);
         RunSnapshot snap = runService.snapshot(run);
         if (snap == null) {
             snap = RunSnapshot.EMPTY;
         }
-        ReportWindow win = resolveWindow(run, fromOffsetSec, toOffsetSec);
+        ReportConfig cfg = explicitCfg != null ? explicitCfg : ReportConfig.fromRun(run);
+        Long effFrom = fromOffsetSec != null ? fromOffsetSec : cfg.startOffsetSec();
+        Long effTo = toOffsetSec != null ? toOffsetSec : cfg.endOffsetSec();
+        ReportWindow win = resolveWindow(run, effFrom, effTo);
         ResultData data = dataForWindow(runId, win);
-        ReportConfig cfg = ReportConfig.fromRun(run);
         var customChecksConfig = results.getEffectiveCustomChecks(run, snap);
         ReportFormat f = new ReportFormat();
         try {
-            DocxBuilder d = new DocxBuilder().title("Отчёт о нагрузочном тесте: " + title(run));
+            DocxBuilder d = new DocxBuilder().title("Отчёт о нагрузочном тесте: " + title(run, cfg));
             String statusName = run.getStatus() != null ? run.getStatus().name() : "";
             String winNote = win.shifted() && win.start() != null
                     ? " · окно отчёта: " + f.dt(win.start()) + " – " + f.dt(win.end()) + " (" + win.durationLabel() + ", " + win.shiftLabel() + ")"
@@ -618,7 +985,7 @@ public class ReportService {
                 }
             }
             if (cfg.show("charts")) {
-                List<ChartRenderer.Img> charts = charts(run, snap, data, abs, sortBy, sortDir, skipWarmup, fromOffsetSec, toOffsetSec);
+                List<ChartRenderer.Img> charts = charts(run, snap, data, cfg, extraChartFilter, allowedCategories, abs, sortBy, sortDir, skipWarmup, effFrom, effTo);
                 if (!charts.isEmpty()) {
                     d.h1("Графики");
                     for (ChartRenderer.Img c : charts) {
@@ -667,20 +1034,29 @@ public class ReportService {
 
     public String renderHtml(long runId, Boolean abs, ChartStyle.SortBy sortBy, ChartStyle.SortDir sortDir,
                              Boolean skipWarmup, Long fromOffsetSec, Long toOffsetSec) {
+        return renderHtml(runId, null, null, null, abs, sortBy, sortDir, skipWarmup, fromOffsetSec, toOffsetSec);
+    }
+
+    public String renderHtml(long runId, ReportConfig explicitCfg, Predicate<String> extraChartFilter,
+                             java.util.Set<String> allowedCategories,
+                             Boolean abs, ChartStyle.SortBy sortBy, ChartStyle.SortDir sortDir,
+                             Boolean skipWarmup, Long fromOffsetSec, Long toOffsetSec) {
         Run run = runService.get(runId);
         RunSnapshot snap = runService.snapshot(run);
         if (snap == null) {
             snap = RunSnapshot.EMPTY;
         }
-        ReportWindow win = resolveWindow(run, fromOffsetSec, toOffsetSec);
+        ReportConfig cfg = explicitCfg != null ? explicitCfg : ReportConfig.fromRun(run);
+        Long effFrom = fromOffsetSec != null ? fromOffsetSec : cfg.startOffsetSec();
+        Long effTo = toOffsetSec != null ? toOffsetSec : cfg.endOffsetSec();
+        ReportWindow win = resolveWindow(run, effFrom, effTo);
         ResultData data = dataForWindow(runId, win);
-        ReportConfig cfg = ReportConfig.fromRun(run);
-        ChartStyle style = effectiveStyle(run, sortBy, sortDir);
-        boolean skip = skipWarmup(run, skipWarmup);
+        ChartStyle style = effectiveStyle(run, cfg, sortBy, sortDir);
+        boolean skip = skipWarmup(run, cfg, skipWarmup);
         long wSec = warmupSec(snap);
-        List<ChartRenderer.Img> charts = charts(run, snap, data, abs, sortBy, sortDir, skipWarmup, fromOffsetSec, toOffsetSec);
+        List<ChartRenderer.Img> charts = charts(run, snap, data, cfg, extraChartFilter, allowedCategories, abs, sortBy, sortDir, skipWarmup, effFrom, effTo);
         Context ctx = new Context(new Locale("ru"));
-        ctx.setVariable("timeAbs", absolute(run, abs));
+        ctx.setVariable("timeAbs", absolute(run, cfg, abs));
         ctx.setVariable("skipWarmup", skip);
         ctx.setVariable("hasWarmup", wSec > 0);
         ctx.setVariable("warmupMinLabel", wSec > 0 ? String.format(Locale.ROOT, "%.1f мин", wSec / 60.0) : "");
@@ -690,7 +1066,7 @@ public class ReportService {
         ctx.setVariable("reportWindowShifted", win.shifted() && win.start() != null);
         ctx.setVariable("offsetQuery", win.shifted()
                 ? ("&fromOffset=" + win.startOffsetSec() + "&toOffset=" + win.endOffsetSec()) : "");
-        ctx.setVariable("title", cleanXmlChars(title(run)));
+        ctx.setVariable("title", cleanXmlChars(title(run, cfg)));
         ctx.setVariable("run", run);
         ctx.setVariable("snap", snap);
         ctx.setVariable("data", data);
@@ -823,7 +1199,14 @@ public class ReportService {
 
     public byte[] renderPdf(long runId, Boolean abs, ChartStyle.SortBy sortBy, ChartStyle.SortDir sortDir,
                             Boolean skipWarmup, Long fromOffsetSec, Long toOffsetSec) {
-        String html = renderHtml(runId, abs, sortBy, sortDir, skipWarmup, fromOffsetSec, toOffsetSec);
+        return renderPdf(runId, null, null, null, abs, sortBy, sortDir, skipWarmup, fromOffsetSec, toOffsetSec);
+    }
+
+    public byte[] renderPdf(long runId, ReportConfig explicitCfg, Predicate<String> extraChartFilter,
+                            java.util.Set<String> allowedCategories,
+                            Boolean abs, ChartStyle.SortBy sortBy, ChartStyle.SortDir sortDir,
+                            Boolean skipWarmup, Long fromOffsetSec, Long toOffsetSec) {
+        String html = renderHtml(runId, explicitCfg, extraChartFilter, allowedCategories, abs, sortBy, sortDir, skipWarmup, fromOffsetSec, toOffsetSec);
         boolean acquired = false;
         try {
             acquired = pdfSemaphore.tryAcquire(60, java.util.concurrent.TimeUnit.SECONDS);

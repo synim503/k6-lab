@@ -83,6 +83,8 @@ public class SecurityConfig {
                                  AuthRateLimiter rateLimiter, ru.k6lab.server.audit.AuditService audit) throws Exception {
         var csrfRepo = org.springframework.security.web.csrf.CookieCsrfTokenRepository.withHttpOnlyFalse();
         csrfRepo.setHeaderName("X-CSRF-TOKEN");
+        // Единая видимость XSRF-TOKEN для параллельных вкладок HTTP (:8080) и HTTPS (:8443) одного стенда (аналогично HSTS max-age=0)
+        csrfRepo.setCookieCustomizer(c -> c.secure(false));
         var csrfHandler = new org.springframework.security.web.csrf.CsrfTokenRequestAttributeHandler();
 
         var loginRateLimitFilter = new org.springframework.web.filter.OncePerRequestFilter() {
@@ -176,7 +178,11 @@ public class SecurityConfig {
                             if (expectsJson(req)) {
                                 res.setStatus(403);
                                 res.setContentType("application/json;charset=UTF-8");
-                                res.getWriter().write("{\"ok\":false,\"error\":\"Недостаточно прав\"}");
+                                if (ex instanceof org.springframework.security.web.csrf.CsrfException) {
+                                    res.getWriter().write("{\"ok\":false,\"csrf\":true,\"code\":\"CSRF_INVALID\",\"error\":\"Токен безопасности обновился, повторите действие\"}");
+                                } else {
+                                    res.getWriter().write("{\"ok\":false,\"csrf\":false,\"error\":\"Недостаточно прав\"}");
+                                }
                             } else {
                                 new org.springframework.security.web.access.AccessDeniedHandlerImpl()
                                         .handle(req, res, ex);

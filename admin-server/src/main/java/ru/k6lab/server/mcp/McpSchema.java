@@ -21,6 +21,18 @@ public final class McpSchema {
         Object execute(JsonNode args, CallContext ctx) throws Exception;
     }
 
+    /**
+     * Расширенный результат MCP-инструмента (например для выгрузки файлов и отчётов):
+     * {@code textSummary} попадает в {@code content[0].text}, {@code structured} — в {@code structuredContent},
+     * а {@code extraContents} — дополнительные блоки {@code content} (например MCP EmbeddedResource {@code blob}).
+     */
+    public record RichToolResult(
+            String textSummary,
+            Map<String, Object> structured,
+            List<Map<String, Object>> extraContents
+    ) {
+    }
+
     public record CallContext(String username, Role role) {
         public boolean canExecute(Role minRole) {
             return ApiTokenService.roleRank(role) >= ApiTokenService.roleRank(minRole);

@@ -14,11 +14,22 @@ import org.junit.jupiter.api.Test;
 import org.springframework.beans.factory.annotation.Autowired;
 import org.springframework.http.HttpHeaders;
 import org.springframework.http.MediaType;
+import org.springframework.jdbc.core.JdbcTemplate;
 import org.springframework.test.web.servlet.MockMvc;
 import org.springframework.test.web.servlet.MvcResult;
+import ru.k6lab.core.runstate.RunStatus;
+import ru.k6lab.server.generator.Generator;
+import ru.k6lab.server.generator.GeneratorRepository;
+import ru.k6lab.server.load.LoadForm;
+import ru.k6lab.server.load.LoadService;
 import ru.k6lab.server.mcp.ApiTokenService;
 import ru.k6lab.server.mcp.McpController;
+import ru.k6lab.server.result.ChartTemplateStore;
+import ru.k6lab.server.run.Run;
+import ru.k6lab.server.run.RunService;
 import ru.k6lab.server.script.K6Tool;
+import ru.k6lab.server.script.ScriptService;
+import ru.k6lab.server.script.ScriptVersion;
 import ru.k6lab.server.secret.SecretService;
 import ru.k6lab.server.settings.SettingsService;
 import ru.k6lab.server.user.Role;
@@ -70,6 +81,18 @@ class McpServerIT extends AbstractIT {
     K6Tool k6Tool;
     @Autowired
     SecretService secretService;
+    @Autowired
+    ScriptService scriptService;
+    @Autowired
+    LoadService loadService;
+    @Autowired
+    RunService runService;
+    @Autowired
+    GeneratorRepository generatorRepo;
+    @Autowired
+    ChartTemplateStore chartStore;
+    @Autowired
+    JdbcTemplate jdbc;
 
     private final ObjectMapper json = new ObjectMapper();
     private FakePrometheus prom;
@@ -188,12 +211,13 @@ class McpServerIT extends AbstractIT {
         Set<String> userTools = listToolNames(userRawToken);
         Set<String> adminTools = listToolNames(adminRawToken);
 
-        assertThat(viewerTools).contains("k6lab_overview", "k6lab_list_scripts", "k6lab_get_run_results", "k6lab_query_prometheus")
+        assertThat(viewerTools).contains("k6lab_overview", "k6lab_list_scripts", "k6lab_get_run_results",
+                        "k6lab_export_run_report", "k6lab_query_prometheus")
                 .doesNotContain("k6lab_save_script", "k6lab_start_run", "k6lab_list_audit_logs", "k6lab_check_prometheus_sources");
         assertThat(userTools).contains("k6lab_overview", "k6lab_save_script", "k6lab_save_load_profile", "k6lab_start_run", "k6lab_run_sandbox")
                 .doesNotContain("k6lab_list_audit_logs", "k6lab_check_prometheus_sources");
-        assertThat(adminTools).hasSize(28)
-                .contains("k6lab_list_audit_logs", "k6lab_check_prometheus_sources");
+        assertThat(adminTools).hasSize(29)
+                .contains("k6lab_list_audit_logs", "k6lab_check_prometheus_sources", "k6lab_export_run_report");
 
         // Прямой вызов пишущего инструмента с VIEWER-токеном отклоняется на уровне tools/call
         JsonNode deniedCall = callToolViaMcp(viewerRawToken, "k6lab_save_script", Map.of(
@@ -866,5 +890,206 @@ class McpServerIT extends AbstractIT {
                 .andExpect(status().isOk())
                 .andReturn().getResponse().getContentAsString();
         return json.readTree(body);
+    }
+
+    @Test
+    void mcpExportRunReportSupportsAllFormatsRangeSelectorsChartFiltersAndResources() throws Exception {
+        prom.respond((q, t) -> {
+            if (q.contains("histogram_quantile")) {
+                return Map.of("work", 115.0);
+            }
+            if (q.contains("k6_iterations_total")) {
+                return Map.of("work", 12.0);
+            }
+            if (q.contains("cpu")) {
+                return Map.of("node-1", 48.5);
+            }
+            return Map.of("main", 10.0);
+        });
+
+        String suffix = UUID.randomUUID().toString().substring(0, 8);
+        ScriptVersion ver = scriptService.createFromUpload(
+                "mcp-export-" + suffix,
+                "Тест экспорта отчётов через MCP",
+                "main.js",
+                new java.io.ByteArrayInputStream("""
+                        import http from 'k6/http';
+                        export function work() { http.get('http://localhost/ping'); }
+                        export default function () { work(); }
+                        """.getBytes(StandardCharsets.UTF_8)),
+                "init",
+                null
+        );
+        LoadForm lf = new LoadForm();
+        LoadForm.OpForm op = new LoadForm.OpForm();
+        op.setName("work");
+        op.setExecFn("work");
+        op.setRatePerSec(12.0);
+        op.setExpectedDurationSec(0.1);
+        op.setSlaPercentile(95);
+        op.setSlaThresholdMs(300.0);
+        op.setMaxErrorPct(1.0);
+        lf.getOps().add(op);
+        loadService.save(ver.getScriptId(), lf);
+        chartStore.save(ver.getScriptId(), null, "CPU узлов",
+                List.of(new ChartTemplateStore.Query("avg by (instance) (cpu_usage)", "{{instance}}")),
+                "%", true, Map.of(), "mcp-it");
+
+        Generator gen = new Generator();
+        gen.setName("mcp-rep-gen-" + suffix);
+        gen.setHost("127.0.0.1");
+        gen.setInstallDir("/opt/k6-agent");
+        gen.setServerUrl("ws://127.0.0.1:1/agent/ws");
+        gen.setStatus(Generator.Status.INSTALLING);
+        gen = generatorRepo.save(gen);
+
+        Instant t0 = Instant.now().minusSeconds(1800).truncatedTo(ChronoUnit.SECONDS);
+        int stepSec = 150;
+        Run run = runService.create(new RunService.CreateRequest(
+                ver.getScriptId(),
+                List.of(new RunService.GeneratorSel(gen.getId(), 1)),
+                Run.FailurePolicy.CONTINUE,
+                60
+        ));
+        runService.update(run.getId(), r -> {
+            r.setStatus(RunStatus.FINISHED);
+            r.setStartedAt(t0);
+            r.setPlannedStartAt(t0);
+            r.setFinishedAt(t0.plusSeconds(3L * stepSec));
+            r.setConclusion("Нагрузка выдерживается");
+            r.setConclusionComment("Потерь и превышений SLA не зафиксировано.");
+        });
+        for (int i = 1; i <= 3; i++) {
+            Instant ramp = t0.plusSeconds((long) (i - 1) * stepSec);
+            jdbc.update("insert into run_step (run_id, step_no, label, level_pct, ramp_start_at, hold_start_at, hold_end_at) values (?,?,?,?,?,?,?)",
+                    run.getId(), i, "Ступень " + i, 100.0 + 25.0 * (i - 1),
+                    java.sql.Timestamp.from(ramp),
+                    java.sql.Timestamp.from(ramp.plusSeconds(30)),
+                    java.sql.Timestamp.from(ramp.plusSeconds(stepSec)));
+        }
+        long runId = run.getId();
+
+        String viewerTok = apiTokens.create(engineerUsername, "Report Viewer", Role.VIEWER, 7).rawToken();
+        String userTok = apiTokens.create(engineerUsername, "Report Engineer", Role.USER, 7).rawToken();
+
+        // 1. Выгрузка Word (.docx) по плато удержания ступени #2 (stepNo=2, stepHoldOnly=true) с фильтром разделов и категорий графиков
+        JsonNode docxResp = callToolViaMcp(viewerTok, "k6lab_export_run_report", Map.ofEntries(
+                Map.entry("runId", runId),
+                Map.entry("format", "docx"),
+                Map.entry("stepNo", 2),
+                Map.entry("stepHoldOnly", true),
+                Map.entry("customTitle", "Отчёт по ступени 2"),
+                Map.entry("sections", List.of("summary", "steps", "charts")),
+                Map.entry("chartCategories", List.of("k6", "custom")),
+                Map.entry("timeAxis", "abs"),
+                Map.entry("warmup", "skip"),
+                Map.entry("sortBy", "MAX"),
+                Map.entry("sortDir", "DESC")
+        ));
+        assertThat(docxResp.path("result").path("isError").asBoolean()).isFalse();
+        JsonNode docxMeta = json.readTree(docxResp.path("result").path("content").get(0).path("text").asText());
+        assertThat(docxMeta.path("ok").asBoolean()).isTrue();
+        assertThat(docxMeta.path("format").asText()).isEqualTo("docx");
+        assertThat(docxMeta.path("reportWindow").path("startOffsetSec").asLong()).isEqualTo(180L);
+        assertThat(docxMeta.path("reportWindow").path("durationSec").asLong()).isEqualTo(120L);
+        assertThat(docxMeta.path("includedSections")).extracting(JsonNode::asText)
+                .containsExactly("summary", "steps", "charts");
+
+        // EmbeddedResource blob (content[1]) + structuredContent.contentBase64 содержат валидный ZIP/DOCX (PK\x03\x04)
+        String docxBlob = docxResp.path("result").path("content").get(1).path("resource").path("blob").asText();
+        assertThat(docxBlob).isNotBlank();
+        byte[] docxBytes = Base64.getDecoder().decode(docxBlob);
+        assertThat(docxBytes.length).isGreaterThan(1000);
+        assertThat(docxBytes[0]).isEqualTo((byte) 'P');
+        assertThat(docxBytes[1]).isEqualTo((byte) 'K');
+        assertThat(docxResp.path("result").path("structuredContent").path("contentBase64").asText()).isEqualTo(docxBlob);
+
+        // HTTP downloadPath отдаёт тот же DOCX по Bearer-токену без браузерной сессии
+        String downloadPath = docxMeta.path("downloadPath").asText();
+        byte[] httpDocxBytes = mvc.perform(get(java.net.URI.create(downloadPath))
+                        .header(HttpHeaders.AUTHORIZATION, "Bearer " + viewerTok))
+                .andExpect(status().isOk())
+                .andReturn().getResponse().getContentAsByteArray();
+        assertThat(httpDocxBytes[0]).isEqualTo((byte) 'P');
+        assertThat(httpDocxBytes[1]).isEqualTo((byte) 'K');
+
+        // 2. Выгрузка PDF с пресетом padding_5m («Фон до и после ±5 мин»)
+        JsonNode pdfResp = callToolViaMcp(viewerTok, "k6lab_export_run_report", Map.of(
+                "runId", runId,
+                "format", "pdf",
+                "rangePreset", "padding_5m"
+        ));
+        assertThat(pdfResp.path("result").path("isError").asBoolean()).isFalse();
+        JsonNode pdfMeta = json.readTree(pdfResp.path("result").path("content").get(0).path("text").asText());
+        assertThat(pdfMeta.path("reportWindow").path("startOffsetSec").asLong()).isEqualTo(-300L);
+        assertThat(pdfMeta.path("reportWindow").path("endOffsetSec").asLong()).isEqualTo(300L);
+        byte[] pdfBytes = Base64.getDecoder().decode(
+                pdfResp.path("result").path("content").get(1).path("resource").path("blob").asText());
+        assertThat(new String(pdfBytes, 0, 5, StandardCharsets.US_ASCII)).isEqualTo("%PDF-");
+
+        // 3. Выгрузка HTML по локальному диапазону времени (YYYY-MM-DD HH:mm:ss) с фильтром onlyCharts
+        java.time.format.DateTimeFormatter localFmt = java.time.format.DateTimeFormatter.ofPattern("yyyy-MM-dd HH:mm:ss")
+                .withZone(java.time.ZoneId.systemDefault());
+        String localStart = localFmt.format(t0.plusSeconds(60));
+        String localEnd = localFmt.format(t0.plusSeconds(360));
+        JsonNode htmlResp = callToolViaMcp(viewerTok, "k6lab_export_run_report", Map.of(
+                "runId", runId,
+                "format", "html",
+                "startIso", localStart,
+                "endIso", localEnd,
+                "customTitle", "HTML-выгрузка окна",
+                "onlyCharts", List.of("CPU")
+        ));
+        assertThat(htmlResp.path("result").path("isError").asBoolean()).isFalse();
+        String htmlContent = htmlResp.path("result").path("structuredContent").path("content").asText();
+        assertThat(htmlContent).contains("HTML-выгрузка окна").contains("CPU узлов");
+
+        // 4. Режимы url_only, md и json + RBAC на persistSettings
+        JsonNode urlOnlyResp = callToolViaMcp(viewerTok, "k6lab_export_run_report", Map.of(
+                "runId", runId,
+                "format", "pdf",
+                "delivery", "url_only",
+                "fromStepNo", 1,
+                "toStepNo", 2
+        ));
+        assertThat(urlOnlyResp.path("result").path("isError").asBoolean()).isFalse();
+        assertThat(urlOnlyResp.path("result").path("content")).hasSize(1);
+        assertThat(urlOnlyResp.path("result").path("structuredContent").path("includedInline").asBoolean()).isFalse();
+
+        JsonNode viewerPersistDenied = callToolViaMcp(viewerTok, "k6lab_export_run_report", Map.of(
+                "runId", runId,
+                "format", "md",
+                "stepNo", 3,
+                "persistSettings", true
+        ));
+        assertThat(viewerPersistDenied.path("result").path("isError").asBoolean()).isTrue();
+
+        JsonNode userPersistOk = callToolViaMcp(userTok, "k6lab_export_run_report", Map.of(
+                "runId", runId,
+                "format", "md",
+                "stepNo", 3,
+                "stepHoldOnly", true,
+                "customTitle", "Закреплённое окно ступени 3",
+                "persistSettings", true
+        ));
+        assertThat(userPersistOk.path("result").path("isError").asBoolean()).isFalse();
+        assertThat(userPersistOk.path("result").path("content").get(0).path("text").asText())
+                .contains("Закреплённое окно ступени 3");
+
+        // После persistSettings=true чтение результатов без параметров использует сохранённое окно ступени 3 (startOffsetSec = 330)
+        JsonNode savedResults = callToolViaMcp(viewerTok, "k6lab_get_run_results", Map.of("runId", runId));
+        JsonNode savedResultsJson = json.readTree(savedResults.path("result").path("content").get(0).path("text").asText());
+        assertThat(savedResultsJson.path("reportWindow").path("startOffsetSec").asLong()).isEqualTo(330L);
+
+        // 5. MCP resources/read поддерживает бинарные report.docx и report.pdf
+        JsonNode resDocx = mcpRpc(viewerTok, Map.of(
+                "jsonrpc", "2.0",
+                "id", 77,
+                "method", "resources/read",
+                "params", Map.of("uri", "k6lab://runs/" + runId + "/report.docx")
+        ));
+        byte[] resDocxBytes = Base64.getDecoder().decode(resDocx.path("result").path("contents").get(0).path("blob").asText());
+        assertThat(resDocxBytes[0]).isEqualTo((byte) 'P');
+        assertThat(resDocxBytes[1]).isEqualTo((byte) 'K');
     }
 }

@@ -18,6 +18,7 @@ import ru.k6lab.server.api.ScriptApiController;
 import ru.k6lab.server.audit.AuditLog;
 import ru.k6lab.server.audit.AuditLogRepository;
 import ru.k6lab.server.audit.AuditService;
+import ru.k6lab.server.common.Hashes;
 import ru.k6lab.server.generator.Generator;
 import ru.k6lab.server.generator.GeneratorRepository;
 import ru.k6lab.server.generator.GeneratorView;
@@ -37,6 +38,7 @@ import ru.k6lab.server.mcp.McpSchema.PromptSpec;
 import ru.k6lab.server.mcp.McpSchema.ToolSpec;
 import ru.k6lab.server.metrics.PrometheusClient;
 import ru.k6lab.server.metrics.PrometheusSources;
+import ru.k6lab.server.result.ChartStyle;
 import ru.k6lab.server.result.ChartTemplateController;
 import ru.k6lab.server.result.ChartTemplateStore;
 import ru.k6lab.server.result.ChartVariableStore;
@@ -53,6 +55,7 @@ import ru.k6lab.server.run.RunLogService;
 import ru.k6lab.server.run.RunOrchestrator;
 import ru.k6lab.server.run.RunService;
 import ru.k6lab.server.run.RunSnapshot;
+import ru.k6lab.server.run.RunStep;
 import ru.k6lab.server.run.RunViewService;
 import ru.k6lab.server.schedule.ScheduleGuardService;
 import ru.k6lab.server.schedule.ScheduledRunService;
@@ -68,6 +71,7 @@ import ru.k6lab.server.user.Role;
 import java.io.ByteArrayInputStream;
 import java.io.ByteArrayOutputStream;
 import java.io.IOException;
+import java.net.URLEncoder;
 import java.nio.ByteBuffer;
 import java.nio.charset.CharacterCodingException;
 import java.nio.charset.CodingErrorAction;
@@ -260,8 +264,26 @@ public class McpToolService {
                 Map.of(
                         "uriTemplate", "k6lab://runs/{runId}/report.md",
                         "name", "Markdown-отчёт нагрузочного прогона",
-                        "description", "Полный отчёт по ступеням, SLA, кастомным метрикам Prometheus и выводу инженера",
+                        "description", "Полный текстовый отчёт по ступеням, SLA, кастомным метрикам Prometheus и выводу инженера",
                         "mimeType", "text/markdown"
+                ),
+                Map.of(
+                        "uriTemplate", "k6lab://runs/{runId}/report.html",
+                        "name", "HTML-отчёт нагрузочного прогона со встроенными графиками",
+                        "description", "Самодостаточный HTML-отчёт с таблицами ступеней, SLA и PNG-графиками",
+                        "mimeType", "text/html"
+                ),
+                Map.of(
+                        "uriTemplate", "k6lab://runs/{runId}/report.docx",
+                        "name", "Word-отчёт (.docx) нагрузочного прогона",
+                        "description", "Готовый документ Microsoft Word (.docx) с таблицами SLA и графиками (base64 blob)",
+                        "mimeType", "application/vnd.openxmlformats-officedocument.wordprocessingml.document"
+                ),
+                Map.of(
+                        "uriTemplate", "k6lab://runs/{runId}/report.pdf",
+                        "name", "PDF-отчёт нагрузочного прогона",
+                        "description", "Готовый PDF-документ отчёта со встроенными шрифтами и графиками (base64 blob)",
+                        "mimeType", "application/pdf"
                 )
         );
     }
@@ -280,11 +302,29 @@ public class McpToolService {
             String json = MAPPER.writerWithDefaultPrettyPrinter().writeValueAsString(getScriptTool(node));
             return Map.of("contents", List.of(Map.of("uri", uri, "mimeType", "application/json", "text", json)));
         }
-        if (uri != null && uri.startsWith("k6lab://runs/") && uri.endsWith("/report.md")) {
-            String mid = uri.substring("k6lab://runs/".length(), uri.length() - "/report.md".length()).trim();
-            long rid = Long.parseLong(mid);
-            String md = reports.renderMarkdown(rid, null, null, null);
-            return Map.of("contents", List.of(Map.of("uri", uri, "mimeType", "text/markdown", "text", md)));
+        if (uri != null && uri.startsWith("k6lab://runs/")) {
+            String rest = uri.substring("k6lab://runs/".length()).trim();
+            int slash = rest.indexOf('/');
+            if (slash > 0) {
+                long rid = Long.parseLong(rest.substring(0, slash).trim());
+                String leaf = rest.substring(slash + 1).trim();
+                return switch (leaf) {
+                    case "report.md" -> Map.of("contents", List.of(Map.of(
+                            "uri", uri, "mimeType", "text/markdown",
+                            "text", reports.renderMarkdown(rid, null, null, null))));
+                    case "report.html" -> Map.of("contents", List.of(Map.of(
+                            "uri", uri, "mimeType", "text/html",
+                            "text", reports.renderHtml(rid))));
+                    case "report.docx" -> Map.of("contents", List.of(Map.of(
+                            "uri", uri,
+                            "mimeType", "application/vnd.openxmlformats-officedocument.wordprocessingml.document",
+                            "blob", Base64.getEncoder().encodeToString(reports.renderDocx(rid)))));
+                    case "report.pdf" -> Map.of("contents", List.of(Map.of(
+                            "uri", uri, "mimeType", "application/pdf",
+                            "blob", Base64.getEncoder().encodeToString(reports.renderPdf(rid)))));
+                    default -> throw new IllegalArgumentException("Ресурс не найден: " + uri);
+                };
+            }
         }
         throw new IllegalArgumentException("Ресурс не найден: " + uri);
     }
@@ -498,26 +538,33 @@ public class McpToolService {
         list.add(new ToolSpec(
                 "k6lab_get_run_results",
                 CAT_ANALYTICS,
-                "Итоги ступеней и SLA запуска",
-                "Возвращает рассчитанные метрики по всем ступеням (фактический и плановый RPS, p50/p90/p95/p99, % ошибок, dropped, кастомные проверки Prometheus, причины нарушения SLA и подтверждённый максимум). Поддерживает сдвиг начала и конца окна расчёта (fromOffsetSec / toOffsetSec) без изменения исходного результата в БД.",
+                "Итоги ступеней и SLA запуска (с выбором диапазона)",
+                "Возвращает рассчитанные метрики по ступеням (фактический и плановый RPS, p50/p90/p95/p99, % ошибок, dropped, кастомные проверки Prometheus, причины нарушения SLA и подтверждённый максимум). Поддерживает выбор диапазона по пресету (rangePreset: full, skip_warmup, last_5m..last_6h), номеру/интервалу ступеней (stepNo, fromStepNo..toStepNo), точным ISO-границам (startIso/endIso) или сдвигам (fromOffsetSec/toOffsetSec) без изменения исходного результата в БД.",
                 Role.VIEWER, true, false, true,
                 schema()
                         .integer("runId", "ID запуска", true)
-                        .integer("fromOffsetSec", "Сдвиг начала окна в секундах (+обрезать старт, -добавить фон до старта; по умолчанию из настроек запуска)", false)
-                        .integer("toOffsetSec", "Сдвиг конца окна в секундах (-обрезать хвост, +добавить остывание после финиша; по умолчанию из настроек запуска)", false)
+                        .strEnum("rangePreset", "Быстрый пресет диапазона (saved, full, skip_warmup, last_5m, last_10m, last_15m, last_30m, last_1h, last_2h, last_6h)", ReportService.RANGE_PRESETS, false)
+                        .integer("stepNo", "Рассчитать окно только для одной конкретной ступени (1..N)", false)
+                        .integer("fromStepNo", "Начальная ступень диапазона (1..N)", false)
+                        .integer("toStepNo", "Конечная ступень диапазона (1..N)", false)
+                        .bool("stepHoldOnly", "При выборе ступени брать только плато удержания (hold) без разгона (ramp)", false)
+                        .str("startIso", "Начало интервала в ISO-8601 (например 2026-12-18T06:10:00Z)", false)
+                        .str("endIso", "Конец интервала в ISO-8601 (например 2026-12-18T06:40:00Z)", false)
+                        .integer("fromOffsetSec", "Сдвиг начала окна в секундах (+обрезать старт, -добавить фон до старта)", false)
+                        .integer("toOffsetSec", "Сдвиг конца окна в секундах (-обрезать хвост, +добавить остывание после финиша)", false)
                         .bool("refresh", "Принудительно пересчитать метрики из Prometheus (по умолчанию false)", false)
                         .build(),
                 Map.of("runId", 1),
                 (args, ctx) -> {
                     long id = reqLong(args, "runId");
-                    Long fromOff = optLong(args, "fromOffsetSec");
-                    Long toOff = optLong(args, "toOffsetSec");
                     boolean refresh = optBool(args, "refresh", false);
 
                     Run run = runs.get(id);
+                    RunSnapshot snap = runs.snapshot(run);
+                    List<RunStep> runSteps = runs.stepsOf(id);
                     boolean terminal = run.getStatus().isTerminal();
                     boolean livePreview = !terminal && (run.getStatus() == RunStatus.RUNNING || run.getStatus() == RunStatus.STOPPING);
-                    var win = reports.resolveWindow(run, fromOff, toOff);
+                    var win = reports.resolveRange(run, snap, runSteps, null, extractRangeRequest(args, "fromOffsetSec", "toOffsetSec"));
 
                     ResultData data;
                     if (win.shifted() && win.start() != null) {
@@ -530,7 +577,6 @@ public class McpToolService {
                         data = results.load(id).orElse(null);
                     }
 
-                    RunSnapshot snap = runs.snapshot(run);
                     Map<String, Object> maxMeta = null;
                     if (data != null && data.maxCapacity() != null) {
                         var mc = data.maxCapacity();
@@ -543,17 +589,7 @@ public class McpToolService {
                         maxMeta = mm;
                     }
 
-                    Map<String, Object> winDto = new LinkedHashMap<>();
-                    winDto.put("baseStart", win.baseStart());
-                    winDto.put("baseEnd", win.baseEnd());
-                    winDto.put("start", win.start());
-                    winDto.put("end", win.end());
-                    winDto.put("startOffsetSec", win.startOffsetSec());
-                    winDto.put("endOffsetSec", win.endOffsetSec());
-                    winDto.put("shifted", win.shifted());
-                    winDto.put("durationSec", win.durationSec());
-                    winDto.put("durationLabel", win.durationLabel());
-                    winDto.put("shiftLabel", win.shiftLabel());
+                    Map<String, Object> winDto = toWindowDto(win);
 
                     Map<String, Object> out = new LinkedHashMap<>();
                     out.put("runId", id);
@@ -562,6 +598,8 @@ public class McpToolService {
                     out.put("livePreview", livePreview);
                     out.put("warmupSec", ReportService.warmupSec(snap));
                     out.put("reportWindow", winDto);
+                    out.put("reportConfig", ReportConfig.fromRun(run).toMap());
+                    out.put("stepsTimeline", runSteps.stream().map(McpToolService::toStepTimelineDto).toList());
                     out.put("conclusion", run.getConclusion());
                     out.put("conclusionComment", run.getConclusionComment());
                     out.put("maxSummary", maxMeta);
@@ -583,20 +621,85 @@ public class McpToolService {
                 "k6lab_get_run_report_markdown",
                 CAT_ANALYTICS,
                 "Готовый Markdown-отчёт запуска",
-                "Формирует полный текстовый отчёт по запуску в формате Markdown (сводка, конфигурация, переменные, таблицы по ступеням, SLA, кастомные метрики, генераторы) — готов для анализа или публикации в Confluence / Jira.",
+                "Формирует полный текстовый отчёт по запуску в формате Markdown (сводка, конфигурация, переменные, таблицы по ступеням, SLA, кастомные метрики, генераторы) с поддержкой выбора временного диапазона (пресет, ступень, ISO-интервал или сдвиги) и фильтрации разделов — готов для анализа или публикации в Confluence / Jira.",
                 Role.VIEWER, true, false, true,
                 schema()
                         .integer("runId", "ID запуска", true)
+                        .strEnum("rangePreset", "Быстрый пресет диапазона (saved, full, skip_warmup, last_5m, last_10m, last_15m, last_30m, last_1h, last_2h, last_6h)", ReportService.RANGE_PRESETS, false)
+                        .integer("stepNo", "Сформировать отчёт по окну одной конкретной ступени (1..N)", false)
+                        .integer("fromStepNo", "Начальная ступень диапазона (1..N)", false)
+                        .integer("toStepNo", "Конечная ступень диапазона (1..N)", false)
+                        .bool("stepHoldOnly", "При выборе ступени брать только плато удержания (hold) без разгона", false)
+                        .str("startIso", "Начало интервала отчёта в ISO-8601 (например 2026-12-18T06:10:00Z)", false)
+                        .str("endIso", "Конец интервала отчёта в ISO-8601 (например 2026-12-18T06:40:00Z)", false)
                         .integer("fromOffsetSec", "Опциональный сдвиг начала окна отчёта в секундах", false)
                         .integer("toOffsetSec", "Опциональный сдвиг конца окна отчёта в секундах", false)
+                        .str("customTitle", "Пользовательский заголовок отчёта", false)
+                        .array("sections", "Список разделов для включения (summary, config, env, steps, generators)",
+                                Map.of("type", "string", "enum", ReportConfig.SECTION_KEYS), false)
                         .build(),
-                Map.of("runId", 1),
+                Map.of("runId", 1, "rangePreset", "saved"),
                 (args, ctx) -> {
                     long id = reqLong(args, "runId");
-                    Long fromOff = optLong(args, "fromOffsetSec");
-                    Long toOff = optLong(args, "toOffsetSec");
-                    return reports.renderMarkdown(id, null, fromOff, toOff);
+                    Run run = runs.get(id);
+                    RunSnapshot snap = runs.snapshot(run);
+                    List<RunStep> runSteps = runs.stepsOf(id);
+                    var win = reports.resolveRange(run, snap, runSteps, null, extractRangeRequest(args, "fromOffsetSec", "toOffsetSec"));
+                    String customTitle = optStr(args, "customTitle");
+                    List<String> sections = args.hasNonNull("sections") ? optStrList(args, "sections") : null;
+                    ReportConfig cfg = (customTitle != null || (sections != null && !sections.isEmpty()))
+                            ? ReportService.buildExportConfig(run, customTitle, sections, null, null, null, null, null, null,
+                            win.startOffsetSec(), win.endOffsetSec())
+                            : null;
+                    return reports.renderMarkdown(id, cfg, win.startOffsetSec(), win.endOffsetSec());
                 }
+        ));
+
+        list.add(new ToolSpec(
+                "k6lab_export_run_report",
+                CAT_ANALYTICS,
+                "Выгрузка полного отчёта запуска (DOCX / PDF / HTML / MD / JSON)",
+                "Универсальный экспорт полного отчёта по нагрузочному прогону со встроенными графиками и таблицами SLA в форматах Word (.docx), PDF (.pdf), самодостаточный HTML (.html), Markdown (.md) или JSON. Поддерживает гибкий выбор временного диапазона (как в Grafana: пресеты full / skip_warmup / last_5m..last_6h, выбор конкретной ступени stepNo или интервала ступеней fromStepNo..toStepNo, точные ISO-границы startIso/endIso, сдвиги fromOffsetSec/toOffsetSec), фильтр разделов и графиков (sections, includeCharts, onlyCharts, excludedCharts), настройки оси времени (abs/rel), обрезки прогрева (skip/include), сортировки легенды (MAX/MEAN/LAST) и сохранение настроек в карточку запуска.",
+                Role.VIEWER, true, false, true,
+                schema()
+                        .integer("runId", "ID запуска", true)
+                        .strEnum("format", "Формат выгружаемого отчёта: docx (Word с графиками), pdf, html (самодостаточный с PNG), md (Markdown), json",
+                                List.of("docx", "pdf", "html", "md", "json"), false)
+                        .strEnum("rangePreset", "Быстрый пресет диапазона: saved (из настроек запуска), full (весь тест), skip_warmup (без прогрева), padding_5m (фон до и после ±5 мин), padding_15m (фон ±15 мин), last_5m, last_10m, last_15m, last_30m, last_1h, last_2h, last_6h",
+                                ReportService.RANGE_PRESETS, false)
+                        .integer("stepNo", "Выгрузить отчёт по диапазону одной конкретной ступени нагрузки (1..N)", false)
+                        .integer("fromStepNo", "Начальная ступень диапазона (1..N)", false)
+                        .integer("toStepNo", "Конечная ступень диапазона (1..N)", false)
+                        .bool("stepHoldOnly", "При выборе по ступени брать только плато удержания (hold) без разгона (ramp)", false)
+                        .str("startIso", "Точное начало диапазона в ISO-8601 (например 2026-12-18T06:10:00Z)", false)
+                        .str("endIso", "Точный конец диапазона в ISO-8601 (например 2026-12-18T06:40:00Z)", false)
+                        .integer("fromOffsetSec", "Сдвиг начала окна в секундах относительно старта теста (+обрезать старт, -добавить фон до теста)", false)
+                        .integer("toOffsetSec", "Сдвиг конца окна в секундах относительно финиша теста (-обрезать хвост, +добавить остывание после теста)", false)
+                        .str("customTitle", "Пользовательский заголовок отчёта", false)
+                        .array("sections", "Разделы отчёта: summary (сводка и вывод), config (конфигурация и SLA), env (переменные), steps (таблицы ступеней), charts (графики), generators (генераторы)",
+                                Map.of("type", "string", "enum", ReportConfig.SECTION_KEYS), false)
+                        .bool("includeCharts", "Включить (true) или отключить (false) рендер графиков в отчёте", false)
+                        .array("chartCategories", "Фильтр категорий графиков (как вкладки в UI): k6 (ряды k6), steps (по ступеням), custom (скрипт/дашборд), sla (SLA Prometheus)",
+                                Map.of("type", "string", "enum", ReportService.CHART_CATEGORIES), false)
+                        .array("onlyCharts", "Оставить только графики, чьи названия содержат указанные подстроки (например ['Интенсивность', 'CPU'])",
+                                Map.of("type", "string"), false)
+                        .array("excludedCharts", "Точные названия графиков, которые нужно исключить из отчёта",
+                                Map.of("type", "string"), false)
+                        .strEnum("timeAxis", "Ось времени на графиках: abs (реальное время ЧЧ:ММ) или rel (минуты от старта теста)",
+                                List.of("abs", "rel"), false)
+                        .strEnum("warmup", "Отображение прогрева на графиках: skip (скрыть прогрев) или include (показывать прогрев)",
+                                List.of("skip", "include"), false)
+                        .strEnum("sortBy", "Сортировка серий в легенде графиков: MAX (по пику), MEAN (по среднему), LAST (по последнему), NONE",
+                                List.of("NONE", "MAX", "MEAN", "LAST"), false)
+                        .strEnum("sortDir", "Направление сортировки серий в легенде: DESC (по убыванию) или ASC (по возрастанию)",
+                                List.of("DESC", "ASC"), false)
+                        .strEnum("delivery", "Способ возврата файла: auto (встроенный ресурс/контент до maxInlineBytes, иначе ссылка), inline (встроенный MCP resource/контент + structuredContent), base64_text (также включить contentBase64 прямо в текстовый JSON), url_only (только метаданные и HTTP-ссылка скачивания)",
+                                List.of("auto", "inline", "base64_text", "url_only"), false)
+                        .integer("maxInlineBytes", "Максимальный размер файла в байтах для встраивания в режиме auto (по умолчанию 4194304 = 4 МБ)", false)
+                        .bool("persistSettings", "Сохранить выбранные диапазон, заголовок, разделы и настройки графиков в карточку запуска (требуется роль USER/ADMIN)", false)
+                        .build(),
+                Map.of("runId", 1, "format", "docx", "rangePreset", "saved", "warmup", "skip", "timeAxis", "abs"),
+                this::exportRunReportTool
         ));
 
         list.add(new ToolSpec(
@@ -754,8 +857,8 @@ public class McpToolService {
         list.add(new ToolSpec(
                 "k6lab_save_run_conclusion",
                 CAT_ANALYTICS,
-                "Сохранить вывод инженера, эталон и окно отчёта",
-                "Записывает в карточку завершённого запуска итоговую оценку (вердикт), аналитический комментарий инженера, пользовательский заголовок отчёта, сдвиг начала/конца окна отчёта (startOffsetSec / endOffsetSec) и опционально закрепляет запуск как эталон (Baseline).",
+                "Сохранить вывод инженера, эталон, диапазон и настройки отчёта",
+                "Записывает в карточку запуска итоговую оценку (вердикт), аналитический комментарий инженера, пользовательский заголовок отчёта, временной диапазон отчёта (по пресету rangePreset, ступени stepNo/fromStepNo..toStepNo, ISO-границам startIso/endIso или сдвигам startOffsetSec/endOffsetSec), состав разделов (sections), исключённые графики, настройки оси времени/прогрева/легенды и опционально закрепляет запуск как эталон (Baseline).",
                 Role.USER, false, false, true,
                 schema()
                         .integer("runId", "ID запуска", true)
@@ -763,8 +866,24 @@ public class McpToolService {
                                 List.of("Нагрузка выдерживается", "Есть нарушения SLA", "Деградация", "Результат недостоверен"), false)
                         .str("comment", "Подробный аналитический вывод инженера для отчёта (HTML/PDF/Word/Markdown)", false)
                         .str("customTitle", "Пользовательский заголовок отчёта (необязательно)", false)
-                        .integer("startOffsetSec", "Сдвиг начала окна отчёта в секундах (±86400, 0 — от старта теста)", false)
-                        .integer("endOffsetSec", "Сдвиг конца окна отчёта в секундах (±86400, 0 — до финиша теста)", false)
+                        .strEnum("rangePreset", "Быстрый пресет диапазона отчёта (saved, full, skip_warmup, last_5m..last_6h)", ReportService.RANGE_PRESETS, false)
+                        .integer("stepNo", "Выставить окно отчёта по конкретной ступени (1..N)", false)
+                        .integer("fromStepNo", "Начальная ступень окна отчёта (1..N)", false)
+                        .integer("toStepNo", "Конечная ступень окна отчёта (1..N)", false)
+                        .bool("stepHoldOnly", "При выборе ступени брать только плато удержания (hold) без разгона", false)
+                        .str("startIso", "Начало окна отчёта в ISO-8601", false)
+                        .str("endIso", "Конец окна отчёта в ISO-8601", false)
+                        .integer("startOffsetSec", "Сдвиг начала окна отчёта в секундах (0 — от старта теста)", false)
+                        .integer("endOffsetSec", "Сдвиг конца окна отчёта в секундах (0 — до финиша теста)", false)
+                        .array("sections", "Включаемые разделы отчёта (summary, config, env, steps, charts, generators)",
+                                Map.of("type", "string", "enum", ReportConfig.SECTION_KEYS), false)
+                        .bool("includeCharts", "Включить (true) или скрыть (false) раздел графиков", false)
+                        .array("excludedCharts", "Названия графиков, исключённых из экспорта отчёта",
+                                Map.of("type", "string"), false)
+                        .strEnum("timeAxis", "Ось времени по умолчанию: abs или rel", List.of("abs", "rel"), false)
+                        .strEnum("warmup", "Отображение прогрева по умолчанию: skip или include", List.of("skip", "include"), false)
+                        .strEnum("sortBy", "Сортировка легенды графиков по умолчанию: NONE, MAX, MEAN, LAST", List.of("NONE", "MAX", "MEAN", "LAST"), false)
+                        .strEnum("sortDir", "Направление сортировки легенды: DESC или ASC", List.of("DESC", "ASC"), false)
                         .bool("baseline", "Закрепить (true) или снять (false) отметку эталонного прогона (Baseline)", false)
                         .build(),
                 Map.of("runId", 1, "conclusion", "Нагрузка выдерживается"),
@@ -774,17 +893,34 @@ public class McpToolService {
                     String conc = args.has("conclusion") ? optStr(args, "conclusion") : current.getConclusion();
                     String comm = args.has("comment") ? (args.get("comment").isNull() ? "" : args.get("comment").asText("")) : current.getConclusionComment();
 
-                    Map<String, Object> cfgMap = new LinkedHashMap<>(ReportConfig.fromRun(current).toMap());
-                    if (args.has("customTitle")) {
-                        cfgMap.put("customTitle", optStr(args, "customTitle") != null ? optStr(args, "customTitle") : "");
+                    ReportService.RangeRequest rangeReq = extractRangeRequest(args, "startOffsetSec", "endOffsetSec");
+                    Long resolvedStartOff = null;
+                    Long resolvedEndOff = null;
+                    if (rangeReq.hasAnyOverride()) {
+                        var win = reports.resolveRange(current, runs.snapshot(current), runs.stepsOf(id), null, rangeReq);
+                        resolvedStartOff = win.startOffsetSec();
+                        resolvedEndOff = win.endOffsetSec();
                     }
-                    if (args.has("startOffsetSec") && !args.get("startOffsetSec").isNull()) {
-                        cfgMap.put("startOffsetSec", optLong(args, "startOffsetSec"));
-                    }
-                    if (args.has("endOffsetSec") && !args.get("endOffsetSec").isNull()) {
-                        cfgMap.put("endOffsetSec", optLong(args, "endOffsetSec"));
-                    }
-                    runs.setReportDetails(id, conc, comm, cfgMap);
+                    String customTitle = args.has("customTitle")
+                            ? (optStr(args, "customTitle") != null ? optStr(args, "customTitle") : "")
+                            : null;
+                    List<String> sections = args.hasNonNull("sections") ? optStrList(args, "sections") : null;
+                    Boolean includeCharts = optBool(args, "includeCharts");
+                    List<String> excludedCharts = args.hasNonNull("excludedCharts") ? optStrList(args, "excludedCharts") : null;
+                    ReportConfig mergedCfg = ReportService.buildExportConfig(
+                            current,
+                            customTitle,
+                            sections,
+                            includeCharts,
+                            excludedCharts,
+                            optStr(args, "timeAxis"),
+                            optStr(args, "warmup"),
+                            optStr(args, "sortBy"),
+                            optStr(args, "sortDir"),
+                            resolvedStartOff,
+                            resolvedEndOff
+                    );
+                    runs.setReportDetails(id, conc, comm, mergedCfg.toMap());
 
                     Boolean base = optBool(args, "baseline");
                     if (base != null) {
@@ -800,6 +936,7 @@ public class McpToolService {
                             "runId", id,
                             "conclusion", updated.getConclusion() != null ? updated.getConclusion() : "",
                             "baseline", updated.isBaseline(),
+                            "reportWindow", toWindowDto(reports.resolveWindow(updated, null, null)),
                             "reportConfig", ReportConfig.fromRun(updated).toMap()
                     );
                 }
@@ -2542,6 +2679,316 @@ public class McpToolService {
                 : new LinkedHashMap<>();
         envMap.put("PACING_MS", String.valueOf(pacingMs));
         scMap.put("env", envMap);
+    }
+
+    private static ReportService.RangeRequest extractRangeRequest(JsonNode args, String startOffField, String endOffField) {
+        return new ReportService.RangeRequest(
+                optStr(args, "rangePreset"),
+                optInt(args, "stepNo"),
+                optInt(args, "fromStepNo"),
+                optInt(args, "toStepNo"),
+                optBool(args, "stepHoldOnly", false),
+                optStr(args, "startIso"),
+                optStr(args, "endIso"),
+                optLong(args, startOffField),
+                optLong(args, endOffField)
+        );
+    }
+
+    private static Map<String, Object> toWindowDto(ReportService.ReportWindow win) {
+        Map<String, Object> winDto = new LinkedHashMap<>();
+        winDto.put("baseStart", win.baseStart());
+        winDto.put("baseEnd", win.baseEnd());
+        winDto.put("start", win.start());
+        winDto.put("end", win.end());
+        winDto.put("startOffsetSec", win.startOffsetSec());
+        winDto.put("endOffsetSec", win.endOffsetSec());
+        winDto.put("shifted", win.shifted());
+        winDto.put("durationSec", win.durationSec());
+        winDto.put("durationLabel", win.durationLabel());
+        winDto.put("shiftLabel", win.shiftLabel());
+        return winDto;
+    }
+
+    private static Map<String, Object> toStepTimelineDto(RunStep s) {
+        Map<String, Object> m = new LinkedHashMap<>();
+        m.put("stepNo", s.getStepNo());
+        m.put("label", s.getLabel() != null ? s.getLabel() : ("Ступень " + s.getStepNo()));
+        m.put("levelPct", s.getLevelPct());
+        m.put("rampStartAt", s.getRampStartAt());
+        m.put("holdStartAt", s.getHoldStartAt());
+        m.put("holdEndAt", s.getHoldEndAt());
+        return m;
+    }
+
+    private Object exportRunReportTool(JsonNode args, CallContext ctx) throws Exception {
+        long id = reqLong(args, "runId");
+        String formatRaw = optStr(args, "format");
+        String format = formatRaw == null ? "docx" : formatRaw.toLowerCase(Locale.ROOT);
+        if (!Set.of("docx", "pdf", "html", "md", "json").contains(format)) {
+            throw new IllegalArgumentException("Неподдерживаемый формат отчёта «" + formatRaw + "». Допустимые: docx, pdf, html, md, json");
+        }
+        String deliveryRaw = optStr(args, "delivery");
+        String delivery = deliveryRaw == null ? "auto" : deliveryRaw.toLowerCase(Locale.ROOT);
+        if (!Set.of("auto", "inline", "base64_text", "url_only").contains(delivery)) {
+            throw new IllegalArgumentException("Неподдерживаемый режим delivery «" + deliveryRaw + "». Допустимые: auto, inline, base64_text, url_only");
+        }
+        int maxInlineBytes = optInt(args, "maxInlineBytes", 4 * 1024 * 1024, 64 * 1024, 12 * 1024 * 1024);
+        boolean persistSettings = optBool(args, "persistSettings", false);
+        if (persistSettings && !ctx.canExecute(Role.USER)) {
+            throw new IllegalArgumentException("Для сохранения настроек отчёта в запуск (persistSettings=true) требуется роль USER или ADMIN");
+        }
+
+        Run run = runs.get(id);
+        RunSnapshot snap = runs.snapshot(run);
+        if (snap == null) {
+            snap = RunSnapshot.EMPTY;
+        }
+        List<RunStep> runSteps = runs.stepsOf(id);
+        ReportService.RangeRequest rangeReq = extractRangeRequest(args, "fromOffsetSec", "toOffsetSec");
+        ReportService.ReportWindow win = reports.resolveRange(run, snap, runSteps, null, rangeReq);
+
+        String customTitle = optStr(args, "customTitle");
+        List<String> sections = args.hasNonNull("sections") ? optStrList(args, "sections") : null;
+        Boolean includeCharts = optBool(args, "includeCharts");
+        List<String> chartCategories = args.hasNonNull("chartCategories") ? optStrList(args, "chartCategories") : null;
+        List<String> onlyCharts = args.hasNonNull("onlyCharts") ? optStrList(args, "onlyCharts") : null;
+        List<String> excludedCharts = args.hasNonNull("excludedCharts") ? optStrList(args, "excludedCharts") : null;
+        String timeAxis = optStr(args, "timeAxis");
+        String warmup = optStr(args, "warmup");
+        String sortByStr = optStr(args, "sortBy");
+        String sortDirStr = optStr(args, "sortDir");
+
+        ReportConfig cfg = ReportService.buildExportConfig(
+                run, customTitle, sections, includeCharts, excludedCharts,
+                timeAxis, warmup, sortByStr, sortDirStr,
+                win.startOffsetSec(), win.endOffsetSec()
+        );
+        if (persistSettings) {
+            runs.setReportDetails(id, run.getConclusion(), run.getConclusionComment(), cfg.toMap());
+            audit.record("mcp.report.settings", "run", id, Map.of(
+                    "format", format,
+                    "startOffsetSec", win.startOffsetSec(),
+                    "endOffsetSec", win.endOffsetSec()
+            ));
+            run = runs.get(id);
+        }
+
+        Boolean absVal = timeAxis == null ? null : "abs".equalsIgnoreCase(timeAxis);
+        Boolean skipWarmupVal = warmup == null ? null : "skip".equalsIgnoreCase(warmup);
+        ChartStyle.SortBy sortVal = sortByStr == null ? null : ChartStyle.SortBy.valueOf(sortByStr.toUpperCase(Locale.ROOT));
+        ChartStyle.SortDir dirVal = sortDirStr == null ? null : ChartStyle.SortDir.valueOf(sortDirStr.toUpperCase(Locale.ROOT));
+        java.util.function.Predicate<String> onlyPred = ReportService.buildOnlyChartsPredicate(onlyCharts);
+        java.util.Set<String> catSet = ReportService.buildChartCategorySet(chartCategories);
+
+        String reportTitle = ReportService.title(run, cfg);
+        String safeBaseName = (reportTitle == null || reportTitle.isBlank() ? ("run-" + id) : reportTitle)
+                .replaceAll("[\\\\/:*?\"<>|\\r\\n]", "_");
+        String fileName = switch (format) {
+            case "docx" -> safeBaseName + " (запуск " + id + ").docx";
+            case "pdf" -> "run-" + id + "-report.pdf";
+            case "html" -> "run-" + id + "-report.html";
+            case "md" -> "run-" + id + "-report.md";
+            case "json" -> "run-" + id + "-report.json";
+            default -> "run-" + id + "-report." + format;
+        };
+        String mimeType = switch (format) {
+            case "docx" -> "application/vnd.openxmlformats-officedocument.wordprocessingml.document";
+            case "pdf" -> "application/pdf";
+            case "html" -> "text/html;charset=UTF-8";
+            case "md" -> "text/markdown;charset=UTF-8";
+            case "json" -> "application/json;charset=UTF-8";
+            default -> "application/octet-stream";
+        };
+        List<String> activeSections = ReportConfig.SECTION_KEYS.stream().filter(cfg::show).toList();
+        String downloadPath = buildReportDownloadPath(id, format, win, timeAxis, warmup, sortByStr, sortDirStr,
+                customTitle, sections, includeCharts, chartCategories, excludedCharts, onlyCharts);
+        String mcpUri = "json".equals(format) ? null : ("k6lab://runs/" + id + "/report." + format);
+
+        Map<String, Object> meta = new LinkedHashMap<>();
+        meta.put("ok", true);
+        meta.put("runId", id);
+        meta.put("format", format);
+        meta.put("title", reportTitle);
+        meta.put("fileName", fileName);
+        meta.put("mimeType", mimeType);
+        meta.put("reportWindow", toWindowDto(win));
+        meta.put("includedSections", activeSections);
+        meta.put("persistedSettings", persistSettings);
+        meta.put("downloadPath", downloadPath);
+        if (mcpUri != null) {
+            meta.put("mcpResourceUri", mcpUri);
+        }
+        meta.put("curlExample", "curl -fsSL -H \"Authorization: Bearer $K6LAB_TOKEN\" \"<K6LAB_BASE_URL>" + downloadPath
+                + "\" -o \"" + fileName.replace("\"", "_") + "\"");
+
+        if ("url_only".equals(delivery)) {
+            meta.put("delivery", "url_only");
+            meta.put("includedInline", false);
+            return new McpSchema.RichToolResult(
+                    MAPPER.writerWithDefaultPrettyPrinter().writeValueAsString(meta),
+                    meta,
+                    List.of()
+            );
+        }
+
+        boolean binary = "docx".equals(format) || "pdf".equals(format);
+        byte[] rawBytes;
+        String textContent = null;
+        if ("docx".equals(format)) {
+            rawBytes = reports.renderDocx(id, cfg, onlyPred, catSet, absVal, sortVal, dirVal, skipWarmupVal, win.startOffsetSec(), win.endOffsetSec());
+        } else if ("pdf".equals(format)) {
+            rawBytes = reports.renderPdf(id, cfg, onlyPred, catSet, absVal, sortVal, dirVal, skipWarmupVal, win.startOffsetSec(), win.endOffsetSec());
+        } else if ("html".equals(format)) {
+            textContent = reports.renderHtml(id, cfg, onlyPred, catSet, absVal, sortVal, dirVal, skipWarmupVal, win.startOffsetSec(), win.endOffsetSec());
+            rawBytes = textContent.getBytes(StandardCharsets.UTF_8);
+        } else if ("md".equals(format)) {
+            textContent = reports.renderMarkdown(id, cfg, win.startOffsetSec(), win.endOffsetSec());
+            rawBytes = textContent.getBytes(StandardCharsets.UTF_8);
+        } else {
+            ResultData resData = win.shifted() && win.start() != null
+                    ? results.getForWindow(id, win.start(), win.end(), false)
+                    : (run.getStatus().isTerminal() ? results.getOrCompute(id) : results.preview(id, false));
+            Map<String, Object> jsonReport = new LinkedHashMap<>();
+            jsonReport.put("runId", id);
+            jsonReport.put("title", reportTitle);
+            jsonReport.put("status", run.getStatus().name());
+            jsonReport.put("conclusion", run.getConclusion());
+            jsonReport.put("conclusionComment", run.getConclusionComment());
+            jsonReport.put("reportWindow", toWindowDto(win));
+            jsonReport.put("reportConfig", cfg.toMap());
+            jsonReport.put("stepsTimeline", runSteps.stream().map(McpToolService::toStepTimelineDto).toList());
+            jsonReport.put("results", resData);
+            textContent = MAPPER.writerWithDefaultPrettyPrinter().writeValueAsString(jsonReport);
+            rawBytes = textContent.getBytes(StandardCharsets.UTF_8);
+        }
+
+        int sizeBytes = rawBytes.length;
+        String sha256 = Hashes.sha256(rawBytes);
+        meta.put("sizeBytes", sizeBytes);
+        meta.put("sha256", sha256);
+
+        boolean includeInline = !"auto".equals(delivery) || sizeBytes <= maxInlineBytes;
+        meta.put("delivery", delivery);
+        meta.put("includedInline", includeInline);
+
+        if (!includeInline) {
+            meta.put("note", "Размер отчёта (" + sizeBytes + " байт) превышает порог maxInlineBytes (" + maxInlineBytes
+                    + "). Скачайте файл по downloadPath с заголовком Authorization: Bearer <токен> или вызовите инструмент с delivery='inline'.");
+            return new McpSchema.RichToolResult(
+                    MAPPER.writerWithDefaultPrettyPrinter().writeValueAsString(meta),
+                    meta,
+                    List.of()
+            );
+        }
+
+        Map<String, Object> structured = new LinkedHashMap<>(meta);
+        if (binary || "base64_text".equals(delivery)) {
+            String b64 = Base64.getEncoder().encodeToString(rawBytes);
+            structured.put("encoding", "base64");
+            structured.put("contentBase64", b64);
+            Map<String, Object> resourceBlock = Map.of(
+                    "type", "resource",
+                    "resource", Map.of(
+                            "uri", mcpUri != null ? mcpUri : ("k6lab://runs/" + id + "/report." + format),
+                            "mimeType", mimeType,
+                            "blob", b64
+                    )
+            );
+            String summaryText = "base64_text".equals(delivery)
+                    ? MAPPER.writeValueAsString(structured)
+                    : MAPPER.writerWithDefaultPrettyPrinter().writeValueAsString(meta);
+            return new McpSchema.RichToolResult(summaryText, structured, List.of(resourceBlock));
+        }
+
+        structured.put("encoding", "utf-8");
+        structured.put("content", textContent);
+        if ("md".equals(format) || "json".equals(format)) {
+            return new McpSchema.RichToolResult(textContent, structured, List.of());
+        }
+        // HTML со встроенными PNG-графиками: кладём полный HTML в resource + structured.content, а в content[0].text — компактные метаданные (или весь HTML, если <= 256 КБ)
+        Map<String, Object> htmlResource = Map.of(
+                "type", "resource",
+                "resource", Map.of(
+                        "uri", mcpUri != null ? mcpUri : ("k6lab://runs/" + id + "/report.html"),
+                        "mimeType", "text/html",
+                        "text", textContent
+                )
+        );
+        String htmlSummary = sizeBytes <= 256 * 1024
+                ? textContent
+                : MAPPER.writerWithDefaultPrettyPrinter().writeValueAsString(meta);
+        return new McpSchema.RichToolResult(htmlSummary, structured, List.of(htmlResource));
+    }
+
+    private static String buildReportDownloadPath(long runId, String format, ReportService.ReportWindow win,
+                                                  String timeAxis, String warmup, String sortBy, String sortDir,
+                                                  String customTitle, List<String> sections, Boolean includeCharts,
+                                                  List<String> chartCategories,
+                                                  List<String> excludedCharts, List<String> onlyCharts) {
+        if ("json".equals(format)) {
+            StringBuilder q = new StringBuilder("/api/v1/runs/").append(runId).append("/results");
+            if (win.shifted()) {
+                q.append("?fromOffset=").append(win.startOffsetSec()).append("&toOffset=").append(win.endOffsetSec());
+            }
+            return q.toString();
+        }
+        List<String> params = new ArrayList<>();
+        if ("html".equals(format)) {
+            params.add("download=true");
+        }
+        if (win.shifted()) {
+            params.add("fromOffset=" + win.startOffsetSec());
+            params.add("toOffset=" + win.endOffsetSec());
+        }
+        if (timeAxis != null && !timeAxis.isBlank()) {
+            params.add("time=" + urlEnc(timeAxis));
+        }
+        if (warmup != null && !warmup.isBlank()) {
+            params.add("warmup=" + urlEnc(warmup));
+        }
+        if (sortBy != null && !sortBy.isBlank()) {
+            params.add("sort=" + urlEnc(sortBy));
+        }
+        if (sortDir != null && !sortDir.isBlank()) {
+            params.add("dir=" + urlEnc(sortDir));
+        }
+        if (customTitle != null && !customTitle.isBlank()) {
+            params.add("title=" + urlEnc(customTitle));
+        }
+        if (sections != null && !sections.isEmpty()) {
+            params.add("sections=" + urlEnc(String.join(",", sections)));
+        }
+        if (includeCharts != null) {
+            params.add("includeCharts=" + includeCharts);
+        }
+        if (chartCategories != null) {
+            for (String cc : chartCategories) {
+                if (cc != null && !cc.isBlank()) {
+                    params.add("chartCategory=" + urlEnc(cc));
+                }
+            }
+        }
+        if (excludedCharts != null) {
+            for (String ex : excludedCharts) {
+                if (ex != null && !ex.isBlank()) {
+                    params.add("excludeChart=" + urlEnc(ex));
+                }
+            }
+        }
+        if (onlyCharts != null) {
+            for (String oc : onlyCharts) {
+                if (oc != null && !oc.isBlank()) {
+                    params.add("onlyChart=" + urlEnc(oc));
+                }
+            }
+        }
+        String base = "/runs/" + runId + "/report." + format;
+        return params.isEmpty() ? base : (base + "?" + String.join("&", params));
+    }
+
+    private static String urlEnc(String s) {
+        return URLEncoder.encode(s, StandardCharsets.UTF_8);
     }
 
     private Map<String, Object> saveReportChartTool(JsonNode args, CallContext ctx) {

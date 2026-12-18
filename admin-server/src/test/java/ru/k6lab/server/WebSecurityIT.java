@@ -107,4 +107,37 @@ class WebSecurityIT extends AbstractIT {
         assertThat(jdbc.queryForObject("select secret_enc from ssh_credential where id = ?", byte[].class, id)).isEqualTo(enc);
         assertThat(jdbc.queryForObject("select username from ssh_credential where id = ?", String.class, id)).isEqualTo("deploy2");
     }
+
+    @Test
+    void spaJsonLoginDistinguishesCsrfMismatchFromRoleAccessDeniedAndSharesXsrfCookieAcrossHttpAndHttps() throws Exception {
+        // 1. Запрос /api/v1/auth/csrf даже по HTTPS (secure=true) выставляет XSRF-TOKEN без флага Secure,
+        // чтобы параллельные вкладки :8080 и :8443 одного стенда не перетирали токен друг друга
+        var csrfRes = mvc.perform(get("/api/v1/auth/csrf").secure(true)
+                        .accept("application/json"))
+                .andExpect(status().isOk())
+                .andReturn().getResponse();
+        String setCookieHeader = csrfRes.getHeader("Set-Cookie");
+        assertThat(setCookieHeader).contains("XSRF-TOKEN=").doesNotContainIgnoringCase("; Secure");
+
+        // 2. JSON POST /api/v1/auth/login без актуального X-CSRF-TOKEN возвращает 403 с флагом csrf=true и кодом CSRF_INVALID
+        // (чтобы SPA автоматически обновила токен и повторила вход, а не показывала ложное «Недостаточно прав»)
+        String csrfDeniedBody = mvc.perform(post("/api/v1/auth/login")
+                        .accept("application/json")
+                        .contentType("application/json")
+                        .content("{\"username\":\"admin\",\"password\":\"" + ADMIN_PASSWORD + "\"}"))
+                .andExpect(status().isForbidden())
+                .andReturn().getResponse().getContentAsString();
+        assertThat(csrfDeniedBody).contains("\"csrf\":true").contains("\"CSRF_INVALID\"").doesNotContain("Недостаточно прав");
+
+        // 3. Реальный отказ по роли (VIEWER вызывает ADMIN-эндпоинт с валидным CSRF) по-прежнему возвращает csrf=false и «Недостаточно прав»
+        String roleDeniedBody = mvc.perform(post("/api/v1/users")
+                        .with(org.springframework.security.test.web.servlet.request.SecurityMockMvcRequestPostProcessors.user("v").roles("VIEWER"))
+                        .with(csrf())
+                        .accept("application/json")
+                        .contentType("application/json")
+                        .content("{\"username\":\"x\",\"password\":\"Secret#12345\",\"role\":\"USER\"}"))
+                .andExpect(status().isForbidden())
+                .andReturn().getResponse().getContentAsString();
+        assertThat(roleDeniedBody).contains("\"csrf\":false").contains("Недостаточно прав");
+    }
 }

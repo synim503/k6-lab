@@ -108,7 +108,7 @@ public class McpProtocolService {
         this.toolService = toolService;
         this.compactMapper = springMapper.copy().disable(SerializationFeature.WRITE_DATES_AS_TIMESTAMPS);
         BuildProperties bp = buildProps.getIfAvailable();
-        this.serverVersion = bp != null && bp.getVersion() != null ? bp.getVersion() : "0.1.103";
+        this.serverVersion = bp != null && bp.getVersion() != null ? bp.getVersion() : "0.1.104";
         AtomicInteger threadNo = new AtomicInteger(1);
         this.keepAlivePool = new ThreadPoolExecutor(
                 1, 4, 60L, TimeUnit.SECONDS,
@@ -373,8 +373,8 @@ public class McpProtocolService {
         String instructions = "Встроенный MCP-сервер платформы нагрузочного тестирования k6-lab (пользователь: " + ctx.username()
                 + ", роль: " + ctx.role() + "). "
                 + "Используйте k6lab_overview для общей сводки стенда, k6lab_list_scripts / k6lab_get_script для чтения скриптов, "
-                + "k6lab_run_sandbox для быстрой отладки k6-кода, k6lab_get_run_results / k6lab_get_run_report_markdown / k6lab_compare_runs "
-                + "для анализа ступеней и SLA, и k6lab_query_prometheus для прямых PromQL-запросов к источникам метрик.";
+                + "k6lab_run_sandbox для быстрой отладки k6-кода, k6lab_get_run_results / k6lab_export_run_report / k6lab_get_run_report_markdown / k6lab_compare_runs "
+                + "для анализа ступеней, выбора диапазона и выгрузки отчётов (DOCX/PDF/HTML/MD/JSON), и k6lab_query_prometheus для прямых PromQL-запросов к источникам метрик.";
 
         Map<String, Object> result = new LinkedHashMap<>();
         result.put("protocolVersion", negotiated);
@@ -416,6 +416,20 @@ public class McpProtocolService {
 
         try {
             Object rawOut = spec.handler().execute(args, ctx);
+            if (rawOut instanceof McpSchema.RichToolResult rich) {
+                List<Map<String, Object>> contents = new ArrayList<>(1 + (rich.extraContents() == null ? 0 : rich.extraContents().size()));
+                contents.add(Map.of("type", "text", "text", rich.textSummary() != null ? rich.textSummary() : ""));
+                if (rich.extraContents() != null) {
+                    contents.addAll(rich.extraContents());
+                }
+                Map<String, Object> payload = new LinkedHashMap<>();
+                payload.put("content", contents);
+                if (rich.structured() != null) {
+                    payload.put("structuredContent", rich.structured());
+                }
+                payload.put("isError", false);
+                return jsonRpcResult(id, payload);
+            }
             if (rawOut instanceof String textOut) {
                 return jsonRpcResult(id, toolCallPayload(textOut, null, false));
             }
@@ -444,9 +458,18 @@ public class McpProtocolService {
         long t0 = System.nanoTime();
         Object result = spec.handler().execute(effArgs, ctx);
         long elapsedMs = Math.max(1L, (System.nanoTime() - t0) / 1_000_000L);
-        String formatted = result instanceof String s
-                ? s
-                : compactMapper.writerWithDefaultPrettyPrinter().writeValueAsString(result);
+        String formatted;
+        Object structuredOut;
+        if (result instanceof McpSchema.RichToolResult rich) {
+            formatted = rich.textSummary() != null ? rich.textSummary() : "";
+            structuredOut = rich.structured();
+        } else if (result instanceof String s) {
+            formatted = s;
+            structuredOut = null;
+        } else {
+            formatted = compactMapper.writerWithDefaultPrettyPrinter().writeValueAsString(result);
+            structuredOut = result;
+        }
 
         Map<String, Object> out = new LinkedHashMap<>();
         out.put("ok", true);
@@ -454,7 +477,7 @@ public class McpProtocolService {
         out.put("tool", toolName);
         out.put("elapsedMs", elapsedMs);
         out.put("text", formatted);
-        out.put("structured", result instanceof String ? null : result);
+        out.put("structured", structuredOut);
         return out;
     }
 
