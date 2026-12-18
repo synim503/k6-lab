@@ -110,24 +110,39 @@ class WebSecurityIT extends AbstractIT {
 
     @Test
     void spaJsonLoginDistinguishesCsrfMismatchFromRoleAccessDeniedAndSharesXsrfCookieAcrossHttpAndHttps() throws Exception {
-        // 1. Запрос /api/v1/auth/csrf даже по HTTPS (secure=true) выставляет XSRF-TOKEN без флага Secure,
-        // чтобы параллельные вкладки :8080 и :8443 одного стенда не перетирали токен друг друга
-        var csrfRes = mvc.perform(get("/api/v1/auth/csrf").secure(true)
-                        .accept("application/json"))
-                .andExpect(status().isOk())
-                .andReturn().getResponse();
-        String setCookieHeader = csrfRes.getHeader("Set-Cookie");
-        assertThat(setCookieHeader).contains("XSRF-TOKEN=").doesNotContainIgnoringCase("; Secure");
+        // 1. Реальный HTTPS-коннектор Tomcat (:HTTPS_PORT) выставляет XSRF-TOKEN без флага Secure,
+        // чтобы параллельные вкладки :8080 и :8443 одного стенда видели единый cookie и не перетирали друг друга.
+        // (Проверяем через реальный HttpClient, т.к. MockMvc .with(csrf()) подменяет репозиторий на TestCsrfTokenRepository.)
+        javax.net.ssl.SSLContext ssl = javax.net.ssl.SSLContext.getInstance("TLS");
+        ssl.init(null, new javax.net.ssl.TrustManager[]{new javax.net.ssl.X509TrustManager() {
+            @Override public void checkClientTrusted(java.security.cert.X509Certificate[] c, String a) {}
+            @Override public void checkServerTrusted(java.security.cert.X509Certificate[] c, String a) {}
+            @Override public java.security.cert.X509Certificate[] getAcceptedIssuers() { return new java.security.cert.X509Certificate[0]; }
+        }}, new java.security.SecureRandom());
+        var client = java.net.http.HttpClient.newBuilder().sslContext(ssl).build();
+
+        var csrfHttpRes = client.send(
+                java.net.http.HttpRequest.newBuilder(java.net.URI.create("https://127.0.0.1:" + HTTPS_PORT + "/api/v1/auth/csrf"))
+                        .header("Accept", "application/json")
+                        .GET().build(),
+                java.net.http.HttpResponse.BodyHandlers.ofString());
+        assertThat(csrfHttpRes.statusCode()).isEqualTo(200);
+        var setCookies = csrfHttpRes.headers().allValues("set-cookie");
+        assertThat(setCookies).anySatisfy(sc ->
+                assertThat(sc).contains("XSRF-TOKEN=").doesNotContainIgnoringCase("; Secure"));
 
         // 2. JSON POST /api/v1/auth/login без актуального X-CSRF-TOKEN возвращает 403 с флагом csrf=true и кодом CSRF_INVALID
         // (чтобы SPA автоматически обновила токен и повторила вход, а не показывала ложное «Недостаточно прав»)
-        String csrfDeniedBody = mvc.perform(post("/api/v1/auth/login")
-                        .accept("application/json")
-                        .contentType("application/json")
-                        .content("{\"username\":\"admin\",\"password\":\"" + ADMIN_PASSWORD + "\"}"))
-                .andExpect(status().isForbidden())
-                .andReturn().getResponse().getContentAsString();
-        assertThat(csrfDeniedBody).contains("\"csrf\":true").contains("\"CSRF_INVALID\"").doesNotContain("Недостаточно прав");
+        var loginNoCsrfRes = client.send(
+                java.net.http.HttpRequest.newBuilder(java.net.URI.create("https://127.0.0.1:" + HTTPS_PORT + "/api/v1/auth/login"))
+                        .header("Accept", "application/json")
+                        .header("Content-Type", "application/json")
+                        .POST(java.net.http.HttpRequest.BodyPublishers.ofString(
+                                "{\"username\":\"admin\",\"password\":\"" + ADMIN_PASSWORD + "\"}"))
+                        .build(),
+                java.net.http.HttpResponse.BodyHandlers.ofString());
+        assertThat(loginNoCsrfRes.statusCode()).isEqualTo(403);
+        assertThat(loginNoCsrfRes.body()).contains("\"csrf\":true").contains("\"CSRF_INVALID\"").doesNotContain("Недостаточно прав");
 
         // 3. Реальный отказ по роли (VIEWER вызывает ADMIN-эндпоинт с валидным CSRF) по-прежнему возвращает csrf=false и «Недостаточно прав»
         String roleDeniedBody = mvc.perform(post("/api/v1/users")

@@ -917,8 +917,8 @@ class McpServerIT extends AbstractIT {
                         export function work() { http.get('http://localhost/ping'); }
                         export default function () { work(); }
                         """.getBytes(StandardCharsets.UTF_8)),
-                "init",
-                null
+                "",
+                "init"
         );
         LoadForm lf = new LoadForm();
         LoadForm.OpForm op = new LoadForm.OpForm();
