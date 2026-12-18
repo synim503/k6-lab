@@ -78,13 +78,19 @@ public class SecurityConfig {
     }
 
     @Bean
-    @Order(3)
-    SecurityFilterChain webChain(HttpSecurity http, SessionRegistry sessionRegistry, ApiTokenService tokens,
-                                 AuthRateLimiter rateLimiter, ru.k6lab.server.audit.AuditService audit) throws Exception {
+    org.springframework.security.web.csrf.CsrfTokenRepository csrfTokenRepository() {
         var csrfRepo = org.springframework.security.web.csrf.CookieCsrfTokenRepository.withHttpOnlyFalse();
         csrfRepo.setHeaderName("X-CSRF-TOKEN");
         // Единая видимость XSRF-TOKEN для параллельных вкладок HTTP (:8080) и HTTPS (:8443) одного стенда (аналогично HSTS max-age=0)
         csrfRepo.setCookieCustomizer(c -> c.secure(false));
+        return csrfRepo;
+    }
+
+    @Bean
+    @Order(3)
+    SecurityFilterChain webChain(HttpSecurity http, SessionRegistry sessionRegistry, ApiTokenService tokens,
+                                 AuthRateLimiter rateLimiter, ru.k6lab.server.audit.AuditService audit,
+                                 org.springframework.security.web.csrf.CsrfTokenRepository csrfRepo) throws Exception {
         var csrfHandler = new org.springframework.security.web.csrf.CsrfTokenRequestAttributeHandler();
 
         var loginRateLimitFilter = new org.springframework.web.filter.OncePerRequestFilter() {
