@@ -2,7 +2,19 @@ import React, { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useSta
 import { Link, useNavigate, useSearchParams } from 'react-router-dom';
 import { useQuery, useQueryClient } from '@tanstack/react-query';
 import { apiFetch, getCsrf } from '@/lib/api';
-import { Badge, Button, Card, Input, Modal, openModalStack, Select, Spinner, Textarea } from '@/components/ui/primitives';
+import { cn } from '@/lib/utils';
+import {
+  Badge,
+  Button,
+  Card,
+  Input,
+  Modal,
+  openModalStack,
+  Select,
+  Spinner,
+  StatusDot,
+  Textarea,
+} from '@/components/ui/primitives';
 import { useConfirm } from '@/components/ui/ConfirmContext';
 import { confirmDiscardIfDirty, useUnsavedChangesGuard } from '@/hooks/useUnsavedChangesGuard';
 import { MonacoEditor } from '@/components/ui/MonacoEditor';
@@ -19,20 +31,22 @@ import {
   AlertTriangle,
   ArrowLeft,
   BookOpen,
-  Bug,
   ChevronDown,
   ChevronRight,
   Clipboard,
+  Columns2,
   Download,
   Eraser,
   FilePlus,
+  FolderTree,
   GripHorizontal,
-  List,
   Maximize2,
   Minimize2,
   Play,
+  Rows2,
   Save,
   Search,
+  SlidersHorizontal,
   Square,
   Star,
   Terminal,
@@ -68,6 +82,8 @@ interface SbFile {
   size?: number;
 }
 
+type SplitLayout = 'horizontal' | 'vertical';
+
 function clampInt(raw: string, min: number, max: number, fallback: number): number {
   const n = parseInt(String(raw).trim(), 10);
   if (Number.isNaN(n)) return fallback;
@@ -92,6 +108,10 @@ interface SandboxLogConsoleProps {
   exitInfo: { text: string; ok: boolean } | null;
   canRun: boolean;
   scriptName: string;
+  httpDebug: string;
+  splitLayout: SplitLayout;
+  onToggleSplitLayout: () => void;
+  onChangeHttpDebug: (next: string) => void;
   onRun: () => void;
   onStop: () => void;
   onClearLog: () => void;
@@ -108,6 +128,10 @@ const SandboxLogConsole = React.memo(function SandboxLogConsole({
   exitInfo,
   canRun,
   scriptName,
+  httpDebug,
+  splitLayout,
+  onToggleSplitLayout,
+  onChangeHttpDebug,
   onRun,
   onStop,
   onClearLog,
@@ -120,11 +144,11 @@ const SandboxLogConsole = React.memo(function SandboxLogConsole({
   const [logHeight, setLogHeight] = useState<number>(() => {
     try {
       const saved = Number(localStorage.getItem('k6lab.sandbox.logHeight'));
-      if (Number.isFinite(saved) && saved >= 260 && saved <= 960) return saved;
+      if (Number.isFinite(saved) && saved >= 240 && saved <= 960) return saved;
     } catch {
       // ignore storage errors
     }
-    return 460;
+    return 400;
   });
   const [openHttpHeaders, setOpenHttpHeaders] = useState<Record<number, boolean>>({});
   const [visibleLimit, setVisibleLimit] = useState(LOG_WINDOW_STEP);
@@ -190,7 +214,7 @@ const SandboxLogConsole = React.memo(function SandboxLogConsole({
     const startH = logHeightRef.current;
     const onMove = (ev: MouseEvent) => {
       const delta = (ev.clientY - startY) * direction;
-      const next = Math.max(260, Math.min(960, Math.round(startH + delta)));
+      const next = Math.max(240, Math.min(960, Math.round(startH + delta)));
       setLogHeight(next);
       try {
         localStorage.setItem('k6lab.sandbox.logHeight', String(next));
@@ -299,28 +323,30 @@ const SandboxLogConsole = React.memo(function SandboxLogConsole({
   }, [filteredEntries, logRawMode, scriptName]);
 
   const nextStepCount = Math.min(LOG_WINDOW_STEP, hiddenCount);
+  const isVerticalSplit = splitLayout === 'vertical';
 
   return (
     <>
       {logExpanded && (
         <div
-          className="fixed inset-0 z-40 bg-slate-950/70 backdrop-blur-[1px]"
+          className="fixed inset-0 z-40 bg-black/75 backdrop-blur-[2px]"
           onClick={() => setLogExpanded(false)}
         />
       )}
 
-      <Card
-        className={
+      <div
+        className={cn(
+          'flex flex-col overflow-hidden rounded-xl border bg-[#0b0f18] text-slate-200',
           logExpanded
-            ? 'fixed inset-3 z-50 flex flex-col overflow-hidden border-slate-700 bg-slate-950 text-slate-200 shadow-2xl'
-            : 'flex flex-col overflow-hidden border-slate-800 bg-slate-950 text-slate-200'
-        }
+            ? 'fixed inset-3 z-50 border-[#2a3650] shadow-2xl'
+            : 'border-slate-800 dark:border-[#232e44]'
+        )}
       >
-        {!logExpanded && (
+        {!logExpanded && isVerticalSplit && (
           <div
             onMouseDown={(e) => startResizeLogHeight(e, -1)}
-            title="Потяните вверх/вниз для изменения высоты окна лога"
-            className="group flex h-2 cursor-ns-resize items-center justify-center bg-slate-900/90 hover:bg-indigo-950/80 border-b border-slate-800/80 transition-colors"
+            title="Потяните вверх/вниз для изменения высоты консоли"
+            className="group flex h-2 cursor-ns-resize items-center justify-center bg-[#101624] hover:bg-indigo-950/80 border-b border-[#1e283c] transition-colors"
           >
             <GripHorizontal className="h-3 w-3 text-slate-600 group-hover:text-indigo-400" />
           </div>
@@ -328,18 +354,18 @@ const SandboxLogConsole = React.memo(function SandboxLogConsole({
 
         <div
           onDoubleClick={() => setLogExpanded((v) => !v)}
-          className="flex flex-wrap items-center gap-2 border-b border-slate-800 bg-slate-900/70 px-3 py-2 text-xs"
+          className="flex flex-wrap items-center gap-1.5 border-b border-[#1e283c] bg-[#101624] px-3 py-1.5 text-xs"
         >
-          <span className="font-semibold text-slate-200 inline-flex items-center gap-1.5">
-            <Terminal className="h-4 w-4 text-indigo-400" />
-            Лог k6
+          <span className="font-semibold text-slate-200 inline-flex items-center gap-1.5 mr-1">
+            <Terminal className="h-3.5 w-3.5 text-indigo-400" />
+            Вывод
           </span>
 
-          <div className="inline-flex flex-wrap rounded-md border border-slate-700 overflow-hidden ml-1">
+          <div className="inline-flex flex-wrap rounded-md border border-[#25324a] bg-[#0d121d] p-0.5 gap-0.5">
             {(
               [
                 ['ALL', 'Все', 0],
-                ['CONSOLE', 'Скрипт', counts.consoleCnt],
+                ['CONSOLE', 'Консоль', counts.consoleCnt],
                 ['HTTP', 'HTTP', counts.httpCnt],
                 ['SUMMARY', 'Итоги', counts.hasSummary ? 1 : 0],
                 ['WARN', 'WARN+', counts.warnCnt],
@@ -352,26 +378,28 @@ const SandboxLogConsole = React.memo(function SandboxLogConsole({
                   key={key}
                   type="button"
                   onClick={() => setLogFilter(key)}
-                  className={`inline-flex items-center gap-1 px-2.5 py-1 text-[11px] font-medium border-r last:border-r-0 border-slate-700 cursor-pointer transition-colors ${
+                  className={cn(
+                    'inline-flex items-center gap-1 rounded px-2 py-0.5 text-[11px] font-medium cursor-pointer transition-colors tabular-nums',
                     active
                       ? key === 'ERROR'
                         ? 'bg-rose-600 text-white'
-                        : 'bg-indigo-600 text-white'
-                      : 'bg-slate-900 text-slate-400 hover:text-slate-200 hover:bg-slate-800/80'
-                  }`}
+                        : 'bg-[#1e283d] text-white'
+                      : 'text-slate-400 hover:text-slate-200'
+                  )}
                 >
                   <span>{title}</span>
                   {cnt > 0 && key !== 'SUMMARY' && (
                     <span
-                      className={`rounded-full px-1.5 text-[10px] leading-4 ${
+                      className={cn(
+                        'rounded px-1 text-[10px] leading-4 tabular-nums',
                         active
                           ? 'bg-white/20 text-white'
                           : key === 'ERROR'
                             ? 'bg-rose-950 text-rose-300'
                             : key === 'WARN'
                               ? 'bg-amber-950 text-amber-300'
-                              : 'bg-slate-800 text-slate-300'
-                      }`}
+                              : 'bg-[#1a2336] text-slate-300'
+                      )}
                     >
                       {cnt}
                     </span>
@@ -382,13 +410,13 @@ const SandboxLogConsole = React.memo(function SandboxLogConsole({
           </div>
 
           <div className="relative flex items-center">
-            <Search className="pointer-events-none absolute left-2 h-3.5 w-3.5 text-slate-500" />
+            <Search className="pointer-events-none absolute left-2 h-3 w-3 text-slate-500" />
             <input
               type="text"
               value={logSearch}
               onChange={(e) => setLogSearch(e.target.value)}
-              placeholder="Поиск в логе…"
-              className="h-7 w-40 sm:w-48 rounded-md border border-slate-700 bg-slate-900 pl-7 pr-6 text-[11px] text-slate-200 placeholder:text-slate-500 focus:border-indigo-500 focus:outline-none"
+              placeholder="Поиск…"
+              className="h-6.5 w-32 sm:w-40 rounded-md border border-[#25324a] bg-[#0b0f18] pl-6 pr-5 text-[11px] text-slate-200 placeholder:text-slate-500 focus:border-indigo-500 focus:outline-none"
             />
             {logSearch && (
               <button
@@ -403,25 +431,26 @@ const SandboxLogConsole = React.memo(function SandboxLogConsole({
           </div>
 
           {running ? (
-            <span className="inline-flex items-center gap-1.5 font-mono text-[11px] text-sky-400 ml-1">
-              <span className="h-2 w-2 rounded-full bg-sky-400 animate-pulse" />
-              выполняется ({execFn})…
+            <span className="inline-flex items-center gap-1.5 font-mono text-[11px] text-indigo-300 ml-1">
+              <StatusDot tone="info" pulse className="h-1.5 w-1.5" />
+              {execFn}()
             </span>
           ) : (
             exitInfo && (
               <span
-                className={`font-mono text-[11px] ml-1 px-2 py-0.5 rounded ${
+                className={cn(
+                  'font-mono text-[11px] ml-1 px-2 py-0.5 rounded tabular-nums',
                   exitInfo.ok
                     ? 'bg-emerald-950/70 text-emerald-300 border border-emerald-800/60'
                     : 'bg-amber-950/70 text-amber-300 border border-amber-800/60'
-                }`}
+                )}
               >
                 {exitInfo.text}
               </span>
             )
           )}
 
-          <div className="ml-auto flex flex-wrap items-center gap-1.5">
+          <div className="ml-auto flex flex-wrap items-center gap-1">
             {logExpanded &&
               (running ? (
                 <button
@@ -430,7 +459,7 @@ const SandboxLogConsole = React.memo(function SandboxLogConsole({
                   className="inline-flex items-center gap-1 rounded-md bg-rose-600 hover:bg-rose-500 px-2.5 py-1 text-[11px] font-semibold text-white cursor-pointer"
                 >
                   <Square className="h-3 w-3 fill-current" />
-                  Стоп
+                  Остановить
                 </button>
               ) : (
                 <button
@@ -440,23 +469,46 @@ const SandboxLogConsole = React.memo(function SandboxLogConsole({
                   className="inline-flex items-center gap-1 rounded-md bg-emerald-600 hover:bg-emerald-500 disabled:opacity-50 px-2.5 py-1 text-[11px] font-semibold text-white cursor-pointer"
                 >
                   <Play className="h-3 w-3 fill-current" />
-                  Прогнать
+                  Запустить
                 </button>
               ))}
+
+            <button
+              type="button"
+              onClick={() =>
+                onChangeHttpDebug(
+                  httpDebug === '' ? 'HTTP_DEBUG_FULL' : httpDebug === 'HTTP_DEBUG_FULL' ? 'HTTP_DEBUG' : ''
+                )
+              }
+              title="Быстрое переключение инспекции HTTP (--http-debug)"
+              className={cn(
+                'rounded-md border px-1.5 py-0.5 text-[10px] font-mono cursor-pointer transition-colors',
+                httpDebug
+                  ? 'border-sky-500/50 bg-sky-500/20 text-sky-200'
+                  : 'border-[#25324a] bg-[#151d2c] text-slate-400 hover:text-slate-200'
+              )}
+            >
+              {httpDebug === 'HTTP_DEBUG_FULL'
+                ? 'HTTP:FULL'
+                : httpDebug === 'HTTP_DEBUG'
+                  ? 'HTTP:HDR'
+                  : 'HTTP:OFF'}
+            </button>
 
             <button
               type="button"
               onClick={() => setLogRawMode((v) => !v)}
               title={
                 logRawMode
-                  ? 'Включён сырой вывод k6 (нажмите для структурированного форматирования)'
-                  : 'Включено умное форматирование k6 (нажмите для просмотра сырого logfmt)'
+                  ? 'Включён сырой вывод k6 (нажмите для структурированного режима)'
+                  : 'Включено форматирование k6 (нажмите для просмотра RAW)'
               }
-              className={`rounded-md border px-2 py-0.5 text-[11px] font-mono cursor-pointer transition-colors ${
+              className={cn(
+                'rounded-md border px-1.5 py-0.5 text-[10px] font-mono cursor-pointer transition-colors',
                 logRawMode
                   ? 'border-amber-700/70 bg-amber-950/60 text-amber-300'
-                  : 'border-indigo-700/60 bg-indigo-950/50 text-indigo-300 hover:bg-indigo-900/50'
-              }`}
+                  : 'border-indigo-500/40 bg-indigo-500/15 text-indigo-300 hover:bg-indigo-500/25'
+              )}
             >
               {logRawMode ? 'RAW' : 'Формат'}
             </button>
@@ -465,9 +517,10 @@ const SandboxLogConsole = React.memo(function SandboxLogConsole({
               type="button"
               onClick={() => setLogWrap((v) => !v)}
               title={logWrap ? 'Перенос длинных строк включён' : 'Перенос длинных строк выключен'}
-              className={`rounded p-1.5 cursor-pointer ${
-                logWrap ? 'bg-slate-800 text-white' : 'text-slate-400 hover:bg-slate-800 hover:text-white'
-              }`}
+              className={cn(
+                'rounded p-1 cursor-pointer',
+                logWrap ? 'bg-[#1c263a] text-white' : 'text-slate-400 hover:bg-[#1c263a] hover:text-white'
+              )}
             >
               <WrapText className="h-3.5 w-3.5" />
             </button>
@@ -476,7 +529,7 @@ const SandboxLogConsole = React.memo(function SandboxLogConsole({
               disabled={filteredEntries.length === 0}
               onClick={copyCurrentLog}
               title="Копировать лог"
-              className="rounded p-1.5 text-slate-400 hover:bg-slate-800 hover:text-white disabled:opacity-40 cursor-pointer"
+              className="rounded p-1 text-slate-400 hover:bg-[#1c263a] hover:text-white disabled:opacity-40 cursor-pointer"
             >
               <Clipboard className="h-3.5 w-3.5" />
             </button>
@@ -485,7 +538,7 @@ const SandboxLogConsole = React.memo(function SandboxLogConsole({
               disabled={filteredEntries.length === 0}
               onClick={downloadCurrentLog}
               title="Скачать лог (.log)"
-              className="rounded p-1.5 text-slate-400 hover:bg-slate-800 hover:text-white disabled:opacity-40 cursor-pointer"
+              className="rounded p-1 text-slate-400 hover:bg-[#1c263a] hover:text-white disabled:opacity-40 cursor-pointer"
             >
               <Download className="h-3.5 w-3.5" />
             </button>
@@ -493,26 +546,41 @@ const SandboxLogConsole = React.memo(function SandboxLogConsole({
               type="button"
               onClick={onClearLog}
               title="Очистить лог"
-              className="rounded p-1.5 text-slate-400 hover:bg-slate-800 hover:text-white cursor-pointer"
+              className="rounded p-1 text-slate-400 hover:bg-[#1c263a] hover:text-white cursor-pointer"
             >
               <Eraser className="h-3.5 w-3.5" />
             </button>
 
+            {!logExpanded && (
+              <button
+                type="button"
+                onClick={onToggleSplitLayout}
+                title={
+                  isVerticalSplit
+                    ? 'Расположить редактор и консоль рядом (2 колонки)'
+                    : 'Расположить консоль под редактором'
+                }
+                className="hidden xl:inline-flex rounded p-1 text-slate-400 hover:bg-[#1c263a] hover:text-white cursor-pointer"
+              >
+                {isVerticalSplit ? <Columns2 className="h-3.5 w-3.5" /> : <Rows2 className="h-3.5 w-3.5" />}
+              </button>
+            )}
+
             <button
               type="button"
               onClick={() => setLogExpanded((v) => !v)}
-              title={logExpanded ? 'Свернуть обратно (Esc)' : 'Развернуть окно лога на весь экран'}
-              className="inline-flex items-center gap-1 rounded-md border border-slate-700 bg-slate-800 hover:bg-slate-700 px-2.5 py-1 text-[11px] font-medium text-slate-100 cursor-pointer"
+              title={logExpanded ? 'Свернуть обратно (Esc)' : 'Развернуть консоль на весь экран'}
+              className="inline-flex items-center gap-1 rounded-md border border-[#2a3650] bg-[#151d2c] hover:bg-[#1e283d] px-2 py-0.5 text-[11px] font-medium text-slate-100 cursor-pointer"
             >
               {logExpanded ? (
                 <>
-                  <Minimize2 className="h-3.5 w-3.5 text-indigo-400" />
+                  <Minimize2 className="h-3 w-3 text-indigo-400" />
                   <span>Свернуть</span>
                 </>
               ) : (
                 <>
-                  <Maximize2 className="h-3.5 w-3.5 text-indigo-400" />
-                  <span>Развернуть</span>
+                  <Maximize2 className="h-3 w-3 text-indigo-400" />
+                  <span className="hidden sm:inline">Экран</span>
                 </>
               )}
             </button>
@@ -522,23 +590,45 @@ const SandboxLogConsole = React.memo(function SandboxLogConsole({
         <div
           ref={logBoxRef}
           onScroll={handleLogScroll}
-          style={logExpanded ? undefined : { height: `${logHeight}px` }}
-          className={`${
-            logExpanded ? 'flex-1 min-h-0' : ''
-          } overflow-auto p-3 font-mono text-xs leading-relaxed`}
+          style={
+            logExpanded
+              ? undefined
+              : isVerticalSplit
+                ? { height: `${logHeight}px` }
+                : { height: 'calc(100vh - 200px)', minHeight: '460px' }
+          }
+          className={cn(
+            logExpanded ? 'flex-1 min-h-0' : '',
+            'overflow-auto p-3 font-mono text-xs leading-relaxed tabular-nums'
+          )}
         >
           {filteredEntries.length === 0 ? (
-            <div className="flex h-full min-h-32 items-center justify-center text-slate-500">
-              {rawLineCount === 0
-                ? 'Нажмите «Прогнать (Ctrl+Enter)», чтобы выполнить скрипт и увидеть структурированный вывод k6…'
-                : 'Нет записей, подходящих под выбранный фильтр или поисковый запрос.'}
+            <div className="flex h-full min-h-32 flex-col items-center justify-center gap-2 text-center text-slate-500">
+              {logFilter === 'HTTP' && !httpDebug && !running ? (
+                <>
+                  <div>Трассировка HTTP-запросов и ответов сейчас выключена.</div>
+                  <button
+                    type="button"
+                    onClick={() => onChangeHttpDebug('HTTP_DEBUG_FULL')}
+                    className="rounded-md border border-sky-500/40 bg-sky-500/15 px-3 py-1 font-sans text-xs font-medium text-sky-200 hover:bg-sky-500/25 cursor-pointer"
+                  >
+                    Включить --http-debug=full
+                  </button>
+                </>
+              ) : (
+                <span>
+                  {rawLineCount === 0
+                    ? 'Нажмите «Запустить отладку» (Ctrl+Enter), чтобы увидеть вывод k6 и HTTP-инспектор.'
+                    : 'Нет записей по выбранному фильтру.'}
+                </span>
+              )}
             </div>
           ) : (
             <>
               {hiddenCount > 0 && (
-                <div className="mb-2 flex flex-wrap items-center justify-between gap-2 rounded-lg border border-slate-800 bg-slate-900/90 px-3 py-1.5 text-[11px] text-slate-400">
+                <div className="mb-2 flex flex-wrap items-center justify-between gap-2 rounded-lg border border-[#1e283c] bg-[#101624] px-3 py-1.5 text-[11px] text-slate-400">
                   <span>
-                    Показаны последние {visibleEntries.length} из {filteredEntries.length} записей (скрыто ранних: {hiddenCount})
+                    Показаны последние {visibleEntries.length} из {filteredEntries.length} (скрыто: {hiddenCount})
                   </span>
                   <div className="flex items-center gap-1.5">
                     <button
@@ -546,13 +636,13 @@ const SandboxLogConsole = React.memo(function SandboxLogConsole({
                       onClick={handleShowEarlier}
                       className="rounded-md border border-indigo-700/70 bg-indigo-950/60 hover:bg-indigo-900/70 px-2.5 py-0.5 font-medium text-indigo-200 cursor-pointer transition-colors"
                     >
-                      Показать ранние +{nextStepCount}
+                      +{nextStepCount} ранних
                     </button>
                     {hiddenCount > LOG_WINDOW_STEP && (
                       <button
                         type="button"
                         onClick={handleShowAllEarlier}
-                        className="rounded-md border border-slate-700 bg-slate-800 hover:bg-slate-700 px-2 py-0.5 text-slate-300 cursor-pointer transition-colors"
+                        className="rounded-md border border-[#2a3650] bg-[#151d2c] hover:bg-[#1e283d] px-2 py-0.5 text-slate-300 cursor-pointer transition-colors"
                       >
                         Все ({hiddenCount})
                       </button>
@@ -563,9 +653,10 @@ const SandboxLogConsole = React.memo(function SandboxLogConsole({
 
               {logRawMode ? (
                 <pre
-                  className={`m-0 font-mono text-xs leading-5 ${
+                  className={cn(
+                    'm-0 font-mono text-xs leading-5',
                     logWrap ? 'whitespace-pre-wrap break-words' : 'whitespace-pre'
-                  }`}
+                  )}
                 >
                   {visibleEntries.map((e) => (
                     <div
@@ -583,17 +674,17 @@ const SandboxLogConsole = React.memo(function SandboxLogConsole({
                   ))}
                 </pre>
               ) : (
-                <div className="space-y-2">
+                <div className="space-y-1.5">
                   {renderGroups.map((grp, gIdx) => {
                     if (grp.type === 'summary-block') {
                       return (
                         <div
                           key={`sum-${grp.entries[0]?.index ?? gIdx}`}
                           style={LOG_CARD_CV_STYLE}
-                          className="rounded-lg border border-slate-800 bg-slate-900/75 px-3.5 py-2.5 overflow-x-auto"
+                          className="rounded-lg border border-[#1e283c] bg-[#101624] px-3.5 py-2.5 overflow-x-auto"
                         >
-                          <div className="mb-1.5 flex items-center justify-between border-b border-slate-800/80 pb-1 text-[11px] text-slate-400">
-                            <span className="font-semibold text-indigo-300">Итоговая сводка метрик и проверок k6</span>
+                          <div className="mb-1.5 flex items-center justify-between border-b border-[#1e283c] pb-1 text-[11px] text-slate-400">
+                            <span className="font-semibold text-indigo-300">Сводка метрик и проверок k6</span>
                             <span>{grp.entries.filter((x) => x.summaryStyle !== 'blank').length} стр.</span>
                           </div>
                           <div className="whitespace-pre leading-5">
@@ -631,7 +722,7 @@ const SandboxLogConsole = React.memo(function SandboxLogConsole({
                         <div
                           key={e.index}
                           style={LOG_CARD_CV_STYLE}
-                          className="flex items-center gap-2 rounded-lg border border-slate-800 bg-slate-900/90 px-3 py-1.5 text-[11px] text-slate-300"
+                          className="flex items-center gap-2 rounded-lg border border-[#1e283c] bg-[#101624] px-3 py-1.5 text-[11px] text-slate-300"
                         >
                           <span className="text-indigo-400 font-bold select-none">❯</span>
                           <span className={logWrap ? 'whitespace-pre-wrap break-words' : 'whitespace-pre'}>
@@ -646,14 +737,15 @@ const SandboxLogConsole = React.memo(function SandboxLogConsole({
                         <div
                           key={e.index}
                           style={LOG_CARD_CV_STYLE}
-                          className={`flex items-start gap-2 rounded-md px-2.5 py-1 text-[11px] ${
+                          className={cn(
+                            'flex items-start gap-2 rounded-md px-2.5 py-1 text-[11px]',
                             e.level === 'WARN'
                               ? 'bg-amber-950/30 text-amber-300 border border-amber-900/50'
-                              : 'bg-slate-900/50 text-slate-400'
-                          }`}
+                              : 'bg-[#101624]/70 text-slate-400'
+                          )}
                         >
                           {e.timeShort && <span className="text-slate-500 shrink-0 tabular-nums">{e.timeShort}</span>}
-                          <span className="rounded bg-slate-800 px-1.5 py-0.2 text-[10px] font-semibold text-slate-400 shrink-0">
+                          <span className="rounded bg-[#1a2336] px-1.5 py-0.2 text-[10px] font-semibold text-slate-400 shrink-0">
                             k6
                           </span>
                           <span className={logWrap ? 'whitespace-pre-wrap break-words' : 'whitespace-pre'}>
@@ -675,13 +767,14 @@ const SandboxLogConsole = React.memo(function SandboxLogConsole({
                         <div
                           key={e.index}
                           style={LOG_CARD_CV_STYLE}
-                          className={`rounded-lg border px-3 py-1.5 ${
+                          className={cn(
+                            'rounded-lg border px-3 py-1.5',
                             e.level === 'ERROR'
                               ? 'border-rose-900/60 bg-rose-950/20'
                               : e.level === 'WARN'
                                 ? 'border-amber-900/50 bg-amber-950/15'
-                                : 'border-slate-800/80 bg-slate-900/40'
-                          }`}
+                                : 'border-[#1e283c] bg-[#101624]/65'
+                          )}
                         >
                           <div className="flex items-start gap-2">
                             {e.timeShort && (
@@ -690,34 +783,39 @@ const SandboxLogConsole = React.memo(function SandboxLogConsole({
                               </span>
                             )}
                             <span
-                              className={`rounded border px-1.5 py-0.2 text-[10px] font-semibold shrink-0 mt-0.5 ${badgeCls}`}
+                              className={cn(
+                                'rounded border px-1.5 py-0.2 text-[10px] font-semibold shrink-0 mt-0.5',
+                                badgeCls
+                              )}
                             >
                               {badgeLabel}
                             </span>
                             {e.vu && (
-                              <span className="text-[10px] text-slate-500 shrink-0 pt-0.5">VU#{e.vu}</span>
+                              <span className="text-[10px] text-slate-500 shrink-0 pt-0.5 tabular-nums">
+                                VU#{e.vu}
+                              </span>
                             )}
                             <div className="min-w-0 flex-1 space-y-1.5">
                               {e.title && (
                                 <div
-                                  className={`${
-                                    logWrap ? 'whitespace-pre-wrap break-words' : 'whitespace-pre overflow-x-auto'
-                                  } ${
+                                  className={cn(
+                                    logWrap ? 'whitespace-pre-wrap break-words' : 'whitespace-pre overflow-x-auto',
                                     e.level === 'ERROR'
                                       ? 'text-rose-200'
                                       : e.level === 'WARN'
                                         ? 'text-amber-200'
                                         : 'text-slate-100'
-                                  }`}
+                                  )}
                                 >
                                   {e.title}
                                 </div>
                               )}
                               {e.jsonBlock && (
                                 <pre
-                                  className={`m-0 rounded-md border border-slate-800 bg-slate-950/90 px-3 py-2 text-[11px] leading-5 text-emerald-200 overflow-x-auto ${
+                                  className={cn(
+                                    'm-0 rounded-md border border-[#1e283c] bg-[#070a10] px-3 py-2 text-[11px] leading-5 text-emerald-200 overflow-x-auto',
                                     logWrap ? 'whitespace-pre-wrap break-words' : 'whitespace-pre'
-                                  }`}
+                                  )}
                                 >
                                   {e.jsonBlock}
                                 </pre>
@@ -748,17 +846,21 @@ const SandboxLogConsole = React.memo(function SandboxLogConsole({
                       const headersOpen = openHttpHeaders[e.index] ?? e.http.headers.length <= 6;
 
                       return (
-                        <div key={e.index} style={LOG_CARD_CV_STYLE} className={`rounded-lg border p-2.5 space-y-2 ${statusBorder}`}>
+                        <div
+                          key={e.index}
+                          style={LOG_CARD_CV_STYLE}
+                          className={cn('rounded-lg border p-2.5 space-y-2', statusBorder)}
+                        >
                           <div className="flex flex-wrap items-center gap-2">
                             {e.timeShort && (
                               <span className="text-slate-500 text-[11px] tabular-nums">{e.timeShort}</span>
                             )}
-                            <span className={`rounded border px-1.5 py-0.5 text-[10px] font-bold ${pillCls}`}>
-                              {isReq ? '→ HTTP REQUEST' : `← HTTP RESPONSE${sc ? ` ${sc}` : ''}`}
+                            <span className={cn('rounded border px-1.5 py-0.5 text-[10px] font-bold tabular-nums', pillCls)}>
+                              {isReq ? '→ REQ' : `← RES${sc ? ` ${sc}` : ''}`}
                             </span>
                             <span className="font-semibold text-slate-100 break-all">{e.http.firstLine}</span>
-                            <span className="ml-auto text-[11px] text-slate-400">
-                              {[e.vu ? `VU #${e.vu}` : '', e.iter !== null ? `итер. ${e.iter}` : '']
+                            <span className="ml-auto text-[11px] text-slate-400 tabular-nums">
+                              {[e.vu ? `VU#${e.vu}` : '', e.iter !== null ? `ит.${e.iter}` : '']
                                 .filter(Boolean)
                                 .join(' · ')}
                             </span>
@@ -781,7 +883,7 @@ const SandboxLogConsole = React.memo(function SandboxLogConsole({
                                 <span>Заголовки ({e.http.headers.length})</span>
                               </button>
                               {headersOpen && (
-                                <div className="mt-1 rounded-md border border-slate-800/90 bg-slate-950/75 px-2.5 py-1.5 text-[11px] space-y-0.5">
+                                <div className="mt-1 rounded-md border border-[#1e283c] bg-[#070a10] px-2.5 py-1.5 text-[11px] space-y-0.5">
                                   {e.http.headers.map((h, hi) => (
                                     <div key={hi} className="break-words">
                                       <span className="text-slate-400">{h.name}:</span>{' '}
@@ -796,12 +898,14 @@ const SandboxLogConsole = React.memo(function SandboxLogConsole({
                           {e.http.body && (
                             <div>
                               <div className="text-[10px] uppercase tracking-wider text-slate-400 mb-1">
-                                Тело {e.http.isJsonBody ? '(JSON, отформатировано)' : `(${e.http.body.length} симв.)`}
+                                Тело {e.http.isJsonBody ? '(JSON)' : `(${e.http.body.length} симв.)`}
                               </div>
                               <pre
-                                className={`m-0 max-h-96 overflow-auto rounded-md border border-slate-800 bg-slate-950/90 px-3 py-2 text-[11px] leading-5 ${
-                                  e.http.isJsonBody ? 'text-emerald-200' : 'text-slate-200'
-                                } ${logWrap ? 'whitespace-pre-wrap break-words' : 'whitespace-pre'}`}
+                                className={cn(
+                                  'm-0 max-h-96 overflow-auto rounded-md border border-[#1e283c] bg-[#070a10] px-3 py-2 text-[11px] leading-5',
+                                  e.http.isJsonBody ? 'text-emerald-200' : 'text-slate-200',
+                                  logWrap ? 'whitespace-pre-wrap break-words' : 'whitespace-pre'
+                                )}
                               >
                                 {e.http.body}
                               </pre>
@@ -817,20 +921,22 @@ const SandboxLogConsole = React.memo(function SandboxLogConsole({
                         <div
                           key={e.index}
                           style={LOG_CARD_CV_STYLE}
-                          className={`rounded-lg border-l-4 border px-3 py-2 space-y-1 ${
+                          className={cn(
+                            'rounded-lg border-l-4 border px-3 py-2 space-y-1',
                             isErr
                               ? 'border-rose-900/70 border-l-rose-500 bg-rose-950/30 text-rose-200'
                               : 'border-amber-900/70 border-l-amber-500 bg-amber-950/25 text-amber-200'
-                          }`}
+                          )}
                         >
                           <div className="flex flex-wrap items-center gap-2">
                             {e.timeShort && (
                               <span className="text-slate-400 text-[11px] tabular-nums">{e.timeShort}</span>
                             )}
                             <span
-                              className={`rounded px-1.5 py-0.5 text-[10px] font-bold ${
+                              className={cn(
+                                'rounded px-1.5 py-0.5 text-[10px] font-bold',
                                 isErr ? 'bg-rose-600 text-white' : 'bg-amber-600 text-white'
-                              }`}
+                              )}
                             >
                               {e.level}
                             </span>
@@ -838,9 +944,11 @@ const SandboxLogConsole = React.memo(function SandboxLogConsole({
                           </div>
                           {e.body && (
                             <pre
-                              className={`m-0 pt-1 text-[11px] leading-5 ${
-                                isErr ? 'text-rose-200/95' : 'text-amber-200/95'
-                              } ${logWrap ? 'whitespace-pre-wrap break-words' : 'whitespace-pre overflow-x-auto'}`}
+                              className={cn(
+                                'm-0 pt-1 text-[11px] leading-5',
+                                isErr ? 'text-rose-200/95' : 'text-amber-200/95',
+                                logWrap ? 'whitespace-pre-wrap break-words' : 'whitespace-pre overflow-x-auto'
+                              )}
                             >
                               {e.body}
                             </pre>
@@ -865,9 +973,10 @@ const SandboxLogConsole = React.memo(function SandboxLogConsole({
                       <div
                         key={e.index}
                         style={LOG_CARD_CV_STYLE}
-                        className={`px-2 py-0.5 text-slate-200 ${
+                        className={cn(
+                          'px-2 py-0.5 text-slate-200',
                           logWrap ? 'whitespace-pre-wrap break-words' : 'whitespace-pre'
-                        }`}
+                        )}
                       >
                         {e.title}
                       </div>
@@ -879,16 +988,16 @@ const SandboxLogConsole = React.memo(function SandboxLogConsole({
           )}
         </div>
 
-        {!logExpanded && (
+        {!logExpanded && isVerticalSplit && (
           <div
             onMouseDown={(e) => startResizeLogHeight(e, 1)}
-            title="Потяните вниз/вверх для изменения высоты окна лога"
-            className="group flex h-2.5 cursor-ns-resize items-center justify-center bg-slate-900/90 hover:bg-indigo-950/80 border-t border-slate-800/80 transition-colors"
+            title="Потяните вниз/вверх для изменения высоты консоли"
+            className="group flex h-2.5 cursor-ns-resize items-center justify-center bg-[#101624] hover:bg-indigo-950/80 border-t border-[#1e283c] transition-colors"
           >
             <GripHorizontal className="h-3 w-3 text-slate-600 group-hover:text-indigo-400" />
           </div>
         )}
-      </Card>
+      </div>
     </>
   );
 });
@@ -911,7 +1020,18 @@ export function SandboxPage() {
 
   useUnsavedChangesGuard(dirty);
 
-  // Параметры прогона (строки для полей ввода, чтобы не мешать набору цифр)
+  // IDE UI panels & split mode
+  const [filesDrawerOpen, setFilesDrawerOpen] = useState(false);
+  const [configDrawerOpen, setConfigDrawerOpen] = useState(false);
+  const [splitLayout, setSplitLayout] = useState<SplitLayout>(() => {
+    try {
+      return localStorage.getItem('k6lab.sandbox.layout') === 'vertical' ? 'vertical' : 'horizontal';
+    } catch {
+      return 'horizontal';
+    }
+  });
+
+  // Параметры прогона
   const [fns, setFns] = useState<string[]>([]);
   const [execFn, setExecFn] = useState('default');
   const [vusStr, setVusStr] = useState('1');
@@ -921,7 +1041,7 @@ export function SandboxPage() {
   const [selectedFlags, setSelectedFlags] = useState<string[]>([]);
   const [envText, setEnvText] = useState('');
 
-  // Сессия запуска и инкрементальный буфер распарсенных логов
+  // Сессия запуска и буфер логов
   const [activeSession, setActiveSession] = useState<{ id: string; seq: number } | null>(null);
   const activeSessionRef = useRef<{ id: string; seq: number } | null>(null);
   activeSessionRef.current = activeSession;
@@ -944,7 +1064,6 @@ export function SandboxPage() {
   const loadSeqRef = useRef(0);
   const runSeqRef = useRef(0);
 
-  // Синхронный ref актуального состояния, чтобы запуск по кнопке или Ctrl+Enter мгновенно видел последние изменения
   const liveStateRef = useRef({
     files,
     entry,
@@ -983,6 +1102,23 @@ export function SandboxPage() {
   const [saveDesc, setSaveDesc] = useState('');
   const [saveComment, setSaveComment] = useState('');
   const [saving, setSaving] = useState(false);
+
+  const toggleSplitLayout = useCallback(() => {
+    setSplitLayout((prev) => {
+      const next: SplitLayout = prev === 'horizontal' ? 'vertical' : 'horizontal';
+      try {
+        localStorage.setItem('k6lab.sandbox.layout', next);
+      } catch {
+        // ignore
+      }
+      return next;
+    });
+  }, []);
+
+  const handleChangeHttpDebug = useCallback((next: string) => {
+    liveStateRef.current.httpDebug = next;
+    setHttpDebug(next);
+  }, []);
 
   const stopActiveSessionSilently = useCallback((resetUi = false) => {
     const sess = activeSessionRef.current;
@@ -1076,40 +1212,42 @@ export function SandboxPage() {
       }
       try {
         const data = await apiFetch(`/api/v1/sandbox/script/${idStr}`);
-      if (mySeq !== loadSeqRef.current) return;
-      const nextFiles: Record<string, SbFile> = {};
-      for (const f of data.files || []) {
-        nextFiles[f.path] = { text: f.text ?? null, b64: f.base64 ?? null };
+        if (mySeq !== loadSeqRef.current) return;
+        const nextFiles: Record<string, SbFile> = {};
+        for (const f of data.files || []) {
+          nextFiles[f.path] = { text: f.text ?? null, b64: f.base64 ?? null };
+        }
+        const keys = Object.keys(nextFiles).sort();
+        const ent =
+          data.entrypoint && nextFiles[data.entrypoint]
+            ? data.entrypoint
+            : keys.find((k) => JS_EXT.test(k)) || keys[0] || 'main.js';
+        const envStr = Object.entries(data.env || {})
+          .map(([k, v]) => `${k}=${v}`)
+          .join('\n');
+
+        liveStateRef.current.files = nextFiles;
+        liveStateRef.current.entry = ent;
+        liveStateRef.current.execFn = 'default';
+        liveStateRef.current.envText = envStr;
+
+        setExistingScript({
+          id: data.id,
+          name: data.name,
+          version: data.version ?? data.versionNumber,
+        });
+        setFiles(nextFiles);
+        setEntry(ent);
+        setCurrentPath(ent);
+        setExecFn('default');
+        setEnvText(envStr);
+        setDirty(false);
+      } catch (err: any) {
+        if (mySeq === loadSeqRef.current) toast.error(err.message);
       }
-      const keys = Object.keys(nextFiles).sort();
-      const ent =
-        data.entrypoint && nextFiles[data.entrypoint]
-          ? data.entrypoint
-          : keys.find((k) => JS_EXT.test(k)) || keys[0] || 'main.js';
-      const envStr = Object.entries(data.env || {})
-        .map(([k, v]) => `${k}=${v}`)
-        .join('\n');
-
-      liveStateRef.current.files = nextFiles;
-      liveStateRef.current.entry = ent;
-      liveStateRef.current.execFn = 'default';
-      liveStateRef.current.envText = envStr;
-
-      setExistingScript({
-        id: data.id,
-        name: data.name,
-        version: data.version ?? data.versionNumber,
-      });
-      setFiles(nextFiles);
-      setEntry(ent);
-      setCurrentPath(ent);
-      setExecFn('default');
-      setEnvText(envStr);
-      setDirty(false);
-    } catch (err: any) {
-      if (mySeq === loadSeqRef.current) toast.error(err.message);
-    }
-  }, [stopActiveSessionSilently]);
+    },
+    [stopActiveSessionSilently]
+  );
 
   useEffect(() => {
     if (preselectId) {
@@ -1120,7 +1258,6 @@ export function SandboxPage() {
     }
   }, [preselectId, preselectExample, loadScriptById, applyExampleTemplate]);
 
-  // Анализ экспортируемых функций основного файла (entrypoint)
   const entrySource = files[entry]?.text ?? null;
   useEffect(() => {
     if (entrySource == null) {
@@ -1141,7 +1278,6 @@ export function SandboxPage() {
           if (cancelled) return;
           const list: string[] = res.functions || [];
           setFns(list);
-          // Если выбранная ранее функция отсутствует в текущем файле — сбрасываем на default
           if (liveStateRef.current.execFn !== 'default' && !list.includes(liveStateRef.current.execFn)) {
             liveStateRef.current.execFn = 'default';
             setExecFn('default');
@@ -1155,7 +1291,6 @@ export function SandboxPage() {
     };
   }, [entrySource, entry]);
 
-  // Поллинг логов ТОЛЬКО для конкретной новой сессии (без гонки со старым sessionId!)
   useEffect(() => {
     if (!activeSession) return;
     const { id: sid, seq } = activeSession;
@@ -1188,10 +1323,10 @@ export function SandboxPage() {
             chunk.note ||
             (chunk.exitCode === 0
               ? sawErrorLine
-                ? 'Завершено с ошибками в логе (код 0)'
-                : 'Завершено успешно (код 0)'
+                ? 'Завершено с ошибками (код 0)'
+                : 'Код 0 · ОК'
               : chunk.exitCode === 99
-                ? 'Пороги k6 не пройдены (код 99)'
+                ? 'Пороги k6 не пройдены (99)'
                 : `Код выхода: ${chunk.exitCode}`);
           setExitInfo({ text: label, ok });
           return;
@@ -1238,7 +1373,6 @@ export function SandboxPage() {
     if (st.starting || st.running) return;
 
     const mySeq = ++runSeqRef.current;
-    // Нормализуем числовые поля и отражаем их в UI сразу при старте
     const vus = clampInt(st.vusStr, 1, 50, 1);
     const iterations = clampInt(st.iterStr, 1, 1000, 1);
     const maxDurationSec = clampInt(st.maxDurStr, 10, 3600, 300);
@@ -1255,7 +1389,6 @@ export function SandboxPage() {
     const flags: string[] = [...st.selectedFlags];
     if (st.httpDebug) flags.push(st.httpDebug);
 
-    // Сбрасываем старую сессию ДО запроса, чтобы исключить чтение логов предыдущего запуска
     setActiveSession(null);
     logParserRef.current = createSandboxLogParserState();
     setLogSnapshot({ entries: [], counts: EMPTY_LOG_COUNTS, rawCount: 0 });
@@ -1324,7 +1457,6 @@ export function SandboxPage() {
     [currentPath]
   );
 
-  // Глобальные горячие клавиши Ctrl+Enter (прогнать) и Ctrl+S (сохранить)
   useEffect(() => {
     const onKeyDown = (e: KeyboardEvent) => {
       if (e.defaultPrevented || openModalStack.length > 0) return;
@@ -1374,6 +1506,23 @@ export function SandboxPage() {
     });
   };
 
+  const deleteFile = (p: string) => {
+    const copy = { ...liveStateRef.current.files };
+    delete copy[p];
+    liveStateRef.current.files = copy;
+    const rem = Object.keys(copy).sort();
+    setFiles(copy);
+    if (currentPath === p) {
+      setCurrentPath(rem[0] || '');
+    }
+    if (entry === p) {
+      const nextEnt = rem.find((k) => JS_EXT.test(k)) || rem[0] || '';
+      liveStateRef.current.entry = nextEnt;
+      setEntry(nextEnt);
+    }
+    setDirty(true);
+  };
+
   const handleSave = async (e: React.FormEvent) => {
     e.preventDefault();
     setSaving(true);
@@ -1418,26 +1567,32 @@ export function SandboxPage() {
 
   if (isLoading) return <Spinner label="Загрузка отладчика…" />;
 
+  const fileKeys = Object.keys(files).sort();
   const curFile = files[currentPath];
   const isBinary = curFile && curFile.text === null && curFile.b64 !== null;
   const k6Flags: any[] = initData?.k6Flags || [];
+  const envCount = Object.keys(parseEnvFromText(envText)).length;
   const activeFlagsCount = selectedFlags.length + (httpDebug ? 1 : 0);
-  const canRun = Boolean(initData?.k6Version) && Object.keys(files).length > 0;
+  const configBadgeCount = envCount + activeFlagsCount;
+  const canRun = Boolean(initData?.k6Version) && fileKeys.length > 0;
+  const isHorizontal = splitLayout === 'horizontal';
 
   return (
-    <div className="space-y-3">
-      {/* Верхняя панель: выбор скрипта, навигация и сохранение */}
-      <div className="flex flex-wrap items-center justify-between gap-2">
-        <div className="flex items-center gap-2.5 flex-wrap">
-          <h1 className="text-lg font-bold text-slate-900 flex items-center gap-2">
-            <Bug className="h-5 w-5 text-indigo-600" />
-            Отладка скрипта
-          </h1>
+    <div className="space-y-2.5">
+      {/* Компактная однострочная IDE-шапка */}
+      <div className="flex flex-wrap items-center justify-between gap-2 rounded-xl border border-slate-200/95 bg-white px-3 py-2 dark:border-[#232e44] dark:bg-[#111723]">
+        <div className="flex flex-wrap items-center gap-2 min-w-0">
+          <h1 className="text-sm font-semibold text-slate-900 dark:text-slate-100">Отладка</h1>
           {initData?.k6Version ? (
-            <Badge variant="default">k6 {initData.k6Version}</Badge>
+            <Badge variant="neutral" className="font-mono">
+              k6 {initData.k6Version}
+            </Badge>
           ) : (
-            <Badge variant="danger">k6 не найден</Badge>
+            <Badge variant="danger" dot>
+              k6 не найден
+            </Badge>
           )}
+
           <Select
             value={selectedScriptId}
             onChange={async (e) => {
@@ -1448,7 +1603,7 @@ export function SandboxPage() {
               setSelectedScriptId(v);
               void loadScriptById(v);
             }}
-            className="w-64 h-8 text-xs"
+            className="w-52 sm:w-60 h-8 text-xs"
           >
             <option value="">— новый скрипт (шаблон) —</option>
             {(initData?.scripts || []).map((s: any) => (
@@ -1457,280 +1612,181 @@ export function SandboxPage() {
               </option>
             ))}
           </Select>
-          {existingScript?.version != null && <Badge variant="info">база: v{existingScript.version}</Badge>}
-          {dirty && <Badge variant="warning">Не сохранено</Badge>}
-        </div>
 
-        <div className="flex flex-wrap items-center gap-2">
-          <Button variant="outline" size="sm" onClick={() => setExamplesModal(true)}>
-            <BookOpen className="h-3.5 w-3.5 text-indigo-600" />
-            Примеры сценариев
+          {existingScript?.version != null && <Badge variant="info">v{existingScript.version}</Badge>}
+          {dirty && (
+            <Badge variant="warning" dot>
+              Не сохранено
+            </Badge>
+          )}
+
+          <Button variant="outline" size="xs" onClick={() => setExamplesModal(true)}>
+            <BookOpen className="h-3.5 w-3.5" />
+            Примеры
           </Button>
-          {existingScript && (
+
+          {existingScript ? (
             <Link to={`/scripts/${existingScript.id}`}>
-              <Button variant="outline" size="sm">
-                <ArrowLeft className="h-3.5 w-3.5" />
+              <Button variant="ghost" size="xs">
+                <ArrowLeft className="h-3 w-3" />
                 К скрипту
               </Button>
             </Link>
+          ) : (
+            <Link to="/scripts">
+              <Button variant="ghost" size="xs">
+                Скрипты
+              </Button>
+            </Link>
           )}
-          <Link to="/scripts">
-            <Button variant="outline" size="sm">
-              <List className="h-3.5 w-3.5" />
-              К скриптам
-            </Button>
-          </Link>
+        </div>
+
+        {/* Компактные параметры запуска и основные действия */}
+        <div className="flex flex-wrap items-center gap-1.5">
+          <div className="inline-flex items-center rounded-lg border border-slate-200 bg-slate-50/70 px-1.5 h-8 text-xs dark:border-[#2d3a54] dark:bg-[#0b0f18]">
+            <span className="text-[11px] text-slate-400 mr-1 font-mono">fn:</span>
+            <select
+              value={execFn}
+              onChange={(e) => {
+                const val = e.target.value;
+                liveStateRef.current.execFn = val;
+                setExecFn(val);
+              }}
+              title="Экспортируемая функция для запуска (exec)"
+              className="bg-transparent font-mono text-xs text-slate-800 dark:text-slate-100 focus:outline-none cursor-pointer max-w-32"
+            >
+              <option value="default" className="bg-white dark:bg-[#131a28]">
+                default
+              </option>
+              {fns.map((fn) => (
+                <option key={fn} value={fn} className="bg-white dark:bg-[#131a28]">
+                  {fn}()
+                </option>
+              ))}
+            </select>
+          </div>
+
+          <div className="inline-flex items-center divide-x divide-slate-200 rounded-lg border border-slate-200 bg-slate-50/70 h-8 text-xs dark:divide-[#243047] dark:border-[#2d3a54] dark:bg-[#0b0f18] tabular-nums">
+            <label className="inline-flex items-center gap-1 px-2" title="Виртуальных пользователей (1–50)">
+              <span className="text-[10px] uppercase text-slate-400">VU</span>
+              <input
+                type="number"
+                min={1}
+                max={50}
+                value={vusStr}
+                onChange={(e) => {
+                  liveStateRef.current.vusStr = e.target.value;
+                  setVusStr(e.target.value);
+                }}
+                onBlur={() => setVusStr(String(clampInt(vusStr, 1, 50, 1)))}
+                className="w-8 bg-transparent text-center font-mono text-xs font-semibold text-slate-900 dark:text-slate-100 focus:outline-none"
+              />
+            </label>
+            <label className="inline-flex items-center gap-1 px-2" title="Итераций (1–1000)">
+              <span className="text-[10px] uppercase text-slate-400">Итер</span>
+              <input
+                type="number"
+                min={1}
+                max={1000}
+                value={iterStr}
+                onChange={(e) => {
+                  liveStateRef.current.iterStr = e.target.value;
+                  setIterStr(e.target.value);
+                }}
+                onBlur={() => setIterStr(String(clampInt(iterStr, 1, 1000, 1)))}
+                className="w-10 bg-transparent text-center font-mono text-xs font-semibold text-slate-900 dark:text-slate-100 focus:outline-none"
+              />
+            </label>
+            <label className="inline-flex items-center gap-1 px-2" title="Лимит времени прогона, сек (10–3600)">
+              <span className="text-[10px] uppercase text-slate-400">Таймаут</span>
+              <input
+                type="number"
+                min={10}
+                max={3600}
+                value={maxDurStr}
+                onChange={(e) => {
+                  liveStateRef.current.maxDurStr = e.target.value;
+                  setMaxDurStr(e.target.value);
+                }}
+                onBlur={() => setMaxDurStr(String(clampInt(maxDurStr, 10, 3600, 300)))}
+                className="w-11 bg-transparent text-center font-mono text-xs font-semibold text-slate-900 dark:text-slate-100 focus:outline-none"
+              />
+              <span className="text-[10px] text-slate-400">с</span>
+            </label>
+          </div>
+
           <Button
-            variant="primary"
+            variant={configDrawerOpen ? 'secondary' : 'outline'}
+            size="sm"
+            onClick={() => setConfigDrawerOpen((v) => !v)}
+            title="Переменные окружения (ENV), HTTP-отладка и флаги k6"
+          >
+            <SlidersHorizontal className="h-3.5 w-3.5" />
+            ENV / Флаги
+            {configBadgeCount > 0 && (
+              <span className="rounded bg-indigo-500/15 px-1.5 text-[10px] font-semibold text-indigo-700 dark:bg-indigo-500/30 dark:text-indigo-200 tabular-nums">
+                {configBadgeCount}
+              </span>
+            )}
+          </Button>
+
+          {running ? (
+            <Button variant="danger" size="sm" onClick={handleStop}>
+              <Square className="h-3.5 w-3.5 fill-current" />
+              Остановить
+            </Button>
+          ) : (
+            <Button
+              variant="success"
+              size="sm"
+              loading={starting}
+              disabled={!canRun}
+              onClick={handleRun}
+              title="Ctrl+Enter"
+            >
+              <Play className="h-3.5 w-3.5 fill-current" />
+              Запустить отладку ({vusStr || '1'} VU)
+            </Button>
+          )}
+
+          <Button
+            variant="secondary"
             size="sm"
             onClick={() => {
               if (!existingScript && !saveName) setSaveName('');
               setSaveModal(true);
             }}
+            title="Ctrl+S"
           >
             <Save className="h-3.5 w-3.5" />
-            {existingScript ? 'Сохранить новую версию' : 'Сохранить как скрипт'}
+            {existingScript ? 'Сохранить версию' : 'Сохранить в скрипт'}
           </Button>
         </div>
       </div>
 
       {!initData?.k6Version && (
-        <div className="rounded-xl border border-rose-200 bg-rose-50 px-4 py-2.5 text-xs text-rose-900 flex items-center gap-2">
-          <AlertTriangle className="h-4 w-4 text-rose-600 shrink-0" />
+        <div className="rounded-lg border border-rose-200 bg-rose-50 px-3.5 py-2 text-xs text-rose-900 dark:border-rose-500/35 dark:bg-rose-500/10 dark:text-rose-200 flex items-center gap-2">
+          <AlertTriangle className="h-3.5 w-3.5 text-rose-600 dark:text-rose-400 shrink-0" />
           <span>
-            Бинарный файл k6 на сервере админки не найден: загрузите его в разделе «Дистрибутивы» или задайте переменную окружения{' '}
-            <code className="font-mono bg-rose-100 px-1 rounded">K6LAB_K6_PATH</code>.
+            Бинарный файл k6 не найден на сервере админки: загрузите его в разделе «Дистрибутивы» или задайте{' '}
+            <code className="font-mono">K6LAB_K6_PATH</code>.
           </span>
         </div>
       )}
 
-      {/* Рабочая область: Файлы + Запуск/Параметры | Редактор + Консоль */}
-      <div className="grid grid-cols-1 lg:grid-cols-12 gap-3 items-start">
-        <div className="lg:col-span-3 space-y-3">
-          {/* Карточка файлов с поддержкой Drag & Drop */}
-          <Card
-            onDragOver={(e) => {
-              e.preventDefault();
-              setDragOver(true);
-            }}
-            onDragLeave={() => setDragOver(false)}
-            onDrop={(e) => {
-              e.preventDefault();
-              setDragOver(false);
-              if (e.dataTransfer.files?.length) {
-                importLocalFiles(e.dataTransfer.files);
-              }
-            }}
-            className={`p-3 space-y-2 transition-colors ${
-              dragOver ? 'border-indigo-500 bg-indigo-50/40' : ''
-            }`}
-          >
-            <div className="flex items-center justify-between">
-              <span className="text-xs font-semibold text-slate-700">Файлы</span>
-              <div className="flex items-center gap-1">
-                <Button variant="ghost" size="icon" title="Новый файл" onClick={() => setNewFileModal(true)}>
-                  <FilePlus className="h-4 w-4" />
-                </Button>
-                <label
-                  className="inline-flex h-8 w-8 items-center justify-center rounded-lg text-slate-600 hover:bg-slate-100 cursor-pointer"
-                  title="Загрузить файлы"
-                >
-                  <Upload className="h-4 w-4" />
-                  <input
-                    type="file"
-                    multiple
-                    className="hidden"
-                    onChange={(e) => {
-                      if (e.target.files?.length) {
-                        importLocalFiles(e.target.files);
-                      }
-                      e.target.value = '';
-                    }}
-                  />
+      {/* Выдвижная компактная панель ENV и флагов k6 */}
+      {configDrawerOpen && (
+        <Card className="p-3 text-xs">
+          <div className="grid grid-cols-1 lg:grid-cols-12 gap-3">
+            <div className="lg:col-span-6 space-y-1">
+              <div className="flex items-center justify-between">
+                <label className="font-semibold text-slate-700 dark:text-slate-200">
+                  Переменные окружения (KEY=VALUE)
                 </label>
+                <span className="text-[11px] text-slate-400">
+                  Поддерживаются секреты <code className="font-mono">{'${secret:NAME}'}</code>
+                </span>
               </div>
-            </div>
-
-            <div className="space-y-1 max-h-44 overflow-y-auto">
-              {Object.keys(files)
-                .sort()
-                .map((p) => {
-                  const canBeEntry = JS_EXT.test(p);
-                  return (
-                    <div
-                      key={p}
-                      onClick={() => setCurrentPath(p)}
-                      className={`flex items-center justify-between gap-1.5 rounded-lg px-2 py-1.5 text-xs font-mono cursor-pointer ${
-                        p === currentPath
-                          ? 'bg-indigo-50 text-indigo-700 font-semibold'
-                          : 'text-slate-700 hover:bg-slate-50'
-                      }`}
-                    >
-                      <button
-                        type="button"
-                        disabled={!canBeEntry}
-                        onClick={(ev) => {
-                          ev.stopPropagation();
-                          if (!canBeEntry) return;
-                          liveStateRef.current.entry = p;
-                          setEntry(p);
-                          setDirty(true);
-                        }}
-                        title={canBeEntry ? 'Сделать основным файлом (entrypoint)' : 'Вспомогательный файл'}
-                        className={canBeEntry ? 'cursor-pointer' : 'opacity-0 pointer-events-none'}
-                      >
-                        <Star
-                          className={`h-3.5 w-3.5 ${
-                            p === entry ? 'text-amber-500 fill-amber-500' : 'text-slate-300 hover:text-amber-400'
-                          }`}
-                        />
-                      </button>
-                      <span className="truncate flex-1" title={p}>
-                        {p}
-                      </span>
-                      {Object.keys(files).length > 1 && (
-                        <button
-                          type="button"
-                          onClick={(ev) => {
-                            ev.stopPropagation();
-                            const copy = { ...liveStateRef.current.files };
-                            delete copy[p];
-                            liveStateRef.current.files = copy;
-                            const rem = Object.keys(copy).sort();
-                            setFiles(copy);
-                            if (currentPath === p) {
-                              setCurrentPath(rem[0] || '');
-                            }
-                            if (entry === p) {
-                              const nextEnt = rem.find((k) => JS_EXT.test(k)) || rem[0] || '';
-                              liveStateRef.current.entry = nextEnt;
-                              setEntry(nextEnt);
-                            }
-                            setDirty(true);
-                          }}
-                          title={`Удалить ${p}`}
-                          className="text-slate-400 hover:text-rose-600 cursor-pointer"
-                        >
-                          <Trash2 className="h-3.5 w-3.5" />
-                        </button>
-                      )}
-                    </div>
-                  );
-                })}
-            </div>
-            <div className="text-[11px] text-slate-400 pt-1 border-t border-slate-100">
-              ★ — основной файл. Перетащите сюда модули, CSV или сертификаты.
-            </div>
-          </Card>
-
-          {/* Блок запуска и параметров: кнопка «Прогнать» прямо НАД параметрами! */}
-          <Card className="p-3 space-y-3 text-xs">
-            <div className="space-y-2 pb-2.5 border-b border-slate-100">
-              <div className="flex items-center gap-2">
-                {running ? (
-                  <Button variant="danger" size="md" className="w-full" onClick={handleStop}>
-                    <Square className="h-4 w-4 fill-current" />
-                    Остановить прогон
-                  </Button>
-                ) : (
-                  <Button
-                    variant="success"
-                    size="md"
-                    className="w-full"
-                    loading={starting}
-                    disabled={!initData?.k6Version || Object.keys(files).length === 0}
-                    onClick={handleRun}
-                  >
-                    <Play className="h-4 w-4 fill-current" />
-                    Прогнать (Ctrl+Enter)
-                  </Button>
-                )}
-              </div>
-              <div className="flex items-center justify-between text-[11px]">
-                <span className="font-semibold text-slate-700">Параметры прогона</span>
-                {running ? (
-                  <Badge variant="info">выполняется…</Badge>
-                ) : exitInfo ? (
-                  <Badge variant={exitInfo.ok ? 'success' : 'warning'}>{exitInfo.text}</Badge>
-                ) : (
-                  <span className="text-slate-400">не запущено</span>
-                )}
-              </div>
-            </div>
-
-            <div>
-              <label className="block text-slate-600 font-medium mb-1">Какую функцию запустить (exec)</label>
-              <Select
-                value={execFn}
-                onChange={(e) => {
-                  const val = e.target.value;
-                  liveStateRef.current.execFn = val;
-                  setExecFn(val);
-                }}
-                className="h-8 text-xs"
-              >
-                <option value="default">default (основная функция)</option>
-                {fns.map((fn) => (
-                  <option key={fn} value={fn}>
-                    {fn}()
-                  </option>
-                ))}
-              </Select>
-              <div className="text-[11px] text-slate-400 mt-0.5">Список строится по основному файлу ({entry}).</div>
-            </div>
-
-            <div className="grid grid-cols-3 gap-2">
-              <div>
-                <label className="block text-slate-600 font-medium mb-1">VU</label>
-                <Input
-                  type="number"
-                  min={1}
-                  max={50}
-                  value={vusStr}
-                  onChange={(e) => {
-                    liveStateRef.current.vusStr = e.target.value;
-                    setVusStr(e.target.value);
-                  }}
-                  onBlur={() => setVusStr(String(clampInt(vusStr, 1, 50, 1)))}
-                  className="h-8 text-xs"
-                />
-              </div>
-              <div>
-                <label className="block text-slate-600 font-medium mb-1" title="Итераций на каждый VU">
-                  Итераций
-                </label>
-                <Input
-                  type="number"
-                  min={1}
-                  max={1000}
-                  value={iterStr}
-                  onChange={(e) => {
-                    liveStateRef.current.iterStr = e.target.value;
-                    setIterStr(e.target.value);
-                  }}
-                  onBlur={() => setIterStr(String(clampInt(iterStr, 1, 1000, 1)))}
-                  className="h-8 text-xs"
-                />
-              </div>
-              <div>
-                <label className="block text-slate-600 font-medium mb-1">Лимит, с</label>
-                <Input
-                  type="number"
-                  min={10}
-                  max={3600}
-                  value={maxDurStr}
-                  onChange={(e) => {
-                    liveStateRef.current.maxDurStr = e.target.value;
-                    setMaxDurStr(e.target.value);
-                  }}
-                  onBlur={() => setMaxDurStr(String(clampInt(maxDurStr, 10, 3600, 300)))}
-                  className="h-8 text-xs"
-                />
-              </div>
-            </div>
-
-            <div>
-              <label className="block text-slate-600 font-medium mb-1">Переменные окружения (KEY=VALUE)</label>
               <Textarea
                 rows={3}
                 value={envText}
@@ -1742,95 +1798,274 @@ export function SandboxPage() {
                 placeholder={'BASE_URL=http://stand.example\nAPI_USER=test'}
                 className="font-mono text-xs"
               />
-              <div className="text-[11px] text-slate-400 mt-0.5">
-                По одной на строку. Поддерживаются ссылки <code className="font-mono">{'${secret:NAME}'}</code> (в логе маскируются).
-              </div>
             </div>
 
-            <details className="pt-1 border-t border-slate-100">
-              <summary className="flex items-center justify-between font-semibold text-slate-600 cursor-pointer select-none">
-                <span>HTTP-отладка и флаги k6</span>
-                {activeFlagsCount > 0 && <Badge variant="warning">активно: {activeFlagsCount}</Badge>}
-              </summary>
-              <div className="mt-2.5 space-y-2.5">
-                <div>
-                  <label className="block text-slate-600 mb-1">HTTP-отладка</label>
-                  <Select
-                    value={httpDebug}
-                    onChange={(e) => {
-                      liveStateRef.current.httpDebug = e.target.value;
-                      setHttpDebug(e.target.value);
-                    }}
-                    className="h-8 text-xs"
-                  >
-                    <option value="">выключена</option>
-                    <option value="HTTP_DEBUG">заголовки запросов и ответов (--http-debug)</option>
-                    <option value="HTTP_DEBUG_FULL">заголовки и тела (--http-debug=full)</option>
-                  </Select>
+            <div className="lg:col-span-6 space-y-2">
+              <div>
+                <label className="block font-semibold text-slate-700 dark:text-slate-200 mb-1">
+                  Инспекция HTTP-трафика
+                </label>
+                <Select
+                  value={httpDebug}
+                  onChange={(e) => handleChangeHttpDebug(e.target.value)}
+                  className="h-8 text-xs"
+                >
+                  <option value="">Выключена</option>
+                  <option value="HTTP_DEBUG">Заголовки запросов и ответов (--http-debug)</option>
+                  <option value="HTTP_DEBUG_FULL">Заголовки и тела (--http-debug=full)</option>
+                </Select>
+              </div>
+
+              {k6Flags.length > 0 && (
+                <div className="flex flex-wrap gap-x-4 gap-y-1.5 pt-0.5">
+                  {k6Flags.map((fl: any) => {
+                    const checked = selectedFlags.includes(fl.name);
+                    return (
+                      <label
+                        key={fl.name}
+                        title={fl.description}
+                        className="inline-flex items-center gap-1.5 cursor-pointer"
+                      >
+                        <input
+                          type="checkbox"
+                          checked={checked}
+                          onChange={(e) => {
+                            const next = e.target.checked
+                              ? [...liveStateRef.current.selectedFlags, fl.name]
+                              : liveStateRef.current.selectedFlags.filter((x) => x !== fl.name);
+                            liveStateRef.current.selectedFlags = next;
+                            setSelectedFlags(next);
+                          }}
+                          className="rounded border-slate-300"
+                        />
+                        <span className="font-medium text-slate-800 dark:text-slate-200">{fl.title}</span>
+                        <code className="text-[10px] text-slate-400 font-mono">{fl.arg}</code>
+                      </label>
+                    );
+                  })}
                 </div>
+              )}
+            </div>
+          </div>
+        </Card>
+      )}
 
-                {k6Flags.length > 0 && (
-                  <div className="space-y-1.5 pt-1">
-                    {k6Flags.map((fl: any) => {
-                      const checked = selectedFlags.includes(fl.name);
-                      return (
-                        <label key={fl.name} className="flex items-start gap-2 cursor-pointer">
-                          <input
-                            type="checkbox"
-                            checked={checked}
-                            onChange={(e) => {
-                              const next = e.target.checked
-                                ? [...liveStateRef.current.selectedFlags, fl.name]
-                                : liveStateRef.current.selectedFlags.filter((x) => x !== fl.name);
-                              liveStateRef.current.selectedFlags = next;
-                              setSelectedFlags(next);
-                            }}
-                            className="mt-0.5 rounded border-slate-300"
-                          />
-                          <div>
-                            <span className="font-medium text-slate-800">{fl.title}</span>{' '}
-                            <code className="text-[11px] text-slate-500">{fl.arg}</code>
-                            <div className="text-[11px] text-slate-400">{fl.description}</div>
-                          </div>
-                        </label>
-                      );
-                    })}
-                  </div>
+      {/* Сплит-пространство: Monaco Editor + Консоль / HTTP-инспектор */}
+      <div
+        className={cn(
+          'grid grid-cols-1 gap-2.5 items-start',
+          isHorizontal ? 'xl:grid-cols-12' : 'grid-cols-1'
+        )}
+      >
+        {/* Левая / верхняя панель: вкладки файлов + дерево + Monaco */}
+        <div
+          onDragOver={(e) => {
+            e.preventDefault();
+            setDragOver(true);
+          }}
+          onDragLeave={() => setDragOver(false)}
+          onDrop={(e) => {
+            e.preventDefault();
+            setDragOver(false);
+            if (e.dataTransfer.files?.length) {
+              importLocalFiles(e.dataTransfer.files);
+            }
+          }}
+          className={cn(
+            isHorizontal ? 'xl:col-span-7' : 'col-span-1',
+            'rounded-xl border border-slate-200/95 bg-white dark:border-[#232e44] dark:bg-[#111723] overflow-hidden transition-colors',
+            dragOver && 'border-indigo-500 ring-2 ring-indigo-500/20'
+          )}
+        >
+          {/* Файловая панель вкладок редактора */}
+          <div className="flex items-center justify-between gap-2 border-b border-slate-200 bg-slate-50/80 px-2 py-1 dark:border-[#1e283c] dark:bg-[#0e1420]">
+            <div className="flex items-center gap-1 overflow-x-auto min-w-0 py-0.5">
+              <button
+                type="button"
+                onClick={() => setFilesDrawerOpen((v) => !v)}
+                title="Показать / скрыть список файлов и зону загрузки"
+                className={cn(
+                  'inline-flex items-center gap-1 rounded-md px-2 py-1 text-xs font-medium shrink-0 cursor-pointer transition-colors',
+                  filesDrawerOpen
+                    ? 'bg-indigo-600 text-white dark:bg-indigo-500'
+                    : 'text-slate-600 hover:bg-slate-200/70 dark:text-slate-300 dark:hover:bg-[#1c263a]'
                 )}
-              </div>
-            </details>
-          </Card>
-        </div>
+              >
+                <FolderTree className="h-3.5 w-3.5" />
+                <span className="tabular-nums">{fileKeys.length}</span>
+              </button>
 
-        {/* Правая часть: Редактор кода + Вывод k6 */}
-        <div className="lg:col-span-9 space-y-3">
-          <div className="space-y-1.5">
-            <div className="flex items-center justify-between px-1 text-xs text-slate-500">
-              <div className="flex items-center gap-2">
-                <code className="font-mono font-semibold text-slate-800">{currentPath || '—'}</code>
-                {currentPath === entry && <Badge variant="info">основной файл</Badge>}
-              </div>
-              <span>Ctrl+Enter — прогнать · Ctrl+S — сохранить</span>
+              {fileKeys.map((p) => {
+                const active = p === currentPath;
+                const isEnt = p === entry;
+                const canBeEntry = JS_EXT.test(p);
+                return (
+                  <div
+                    key={p}
+                    onClick={() => setCurrentPath(p)}
+                    className={cn(
+                      'group inline-flex items-center gap-1.5 rounded-md px-2.5 py-1 text-xs font-mono shrink-0 cursor-pointer border transition-colors',
+                      active
+                        ? 'border-slate-200 bg-white text-slate-900 font-semibold shadow-2xs dark:border-[#2a3650] dark:bg-[#182134] dark:text-white'
+                        : 'border-transparent text-slate-600 hover:bg-slate-200/50 dark:text-slate-400 dark:hover:bg-[#161e2e]'
+                    )}
+                  >
+                    {canBeEntry && (
+                      <button
+                        type="button"
+                        onClick={(ev) => {
+                          ev.stopPropagation();
+                          liveStateRef.current.entry = p;
+                          setEntry(p);
+                          setDirty(true);
+                        }}
+                        title={isEnt ? 'Основной файл запуска (entrypoint)' : 'Сделать основным файлом запуска'}
+                        className="cursor-pointer"
+                      >
+                        <Star
+                          className={cn(
+                            'h-3 w-3',
+                            isEnt
+                              ? 'text-amber-500 fill-amber-500'
+                              : 'text-slate-300 opacity-60 hover:opacity-100 hover:text-amber-400 dark:text-slate-600'
+                          )}
+                        />
+                      </button>
+                    )}
+                    <span>{p}</span>
+                    {fileKeys.length > 1 && (
+                      <button
+                        type="button"
+                        onClick={(ev) => {
+                          ev.stopPropagation();
+                          deleteFile(p);
+                        }}
+                        title={`Удалить ${p}`}
+                        className="text-slate-400 hover:text-rose-500 cursor-pointer"
+                      >
+                        <X className="h-3 w-3" />
+                      </button>
+                    )}
+                  </div>
+                );
+              })}
+
+              <button
+                type="button"
+                onClick={() => setNewFileModal(true)}
+                title="Создать файл"
+                className="inline-flex items-center justify-center rounded-md p-1 text-slate-500 hover:bg-slate-200/70 hover:text-slate-800 dark:text-slate-400 dark:hover:bg-[#1c263a] dark:hover:text-slate-100 shrink-0 cursor-pointer"
+              >
+                <FilePlus className="h-3.5 w-3.5" />
+              </button>
+              <label
+                title="Импортировать локальные файлы (JS, JSON, CSV, сертификаты)"
+                className="inline-flex items-center justify-center rounded-md p-1 text-slate-500 hover:bg-slate-200/70 hover:text-slate-800 dark:text-slate-400 dark:hover:bg-[#1c263a] dark:hover:text-slate-100 shrink-0 cursor-pointer"
+              >
+                <Upload className="h-3.5 w-3.5" />
+                <input
+                  type="file"
+                  multiple
+                  className="hidden"
+                  onChange={(e) => {
+                    if (e.target.files?.length) {
+                      importLocalFiles(e.target.files);
+                    }
+                    e.target.value = '';
+                  }}
+                />
+              </label>
             </div>
 
-            {isBinary ? (
-              <Card className="p-10 text-center text-xs text-slate-500">
-                Бинарный файл <code className="font-mono">{currentPath}</code>
-                {curFile?.size ? ` (${Math.ceil(curFile.size / 1024)} КБ)` : ''} — в текстовом редакторе не отображается, но будет передан в рабочий каталог k6.
-              </Card>
-            ) : (
-              <MonacoEditor
-                value={curFile?.text ?? ''}
-                onChange={handleEditorChange}
-                language={/\.json$/i.test(currentPath) ? 'json' : JS_EXT.test(currentPath) ? 'javascript' : 'plaintext'}
-                height="50vh"
-                onSaveShortcut={handleOpenSaveModal}
-                onRunShortcut={handleRun}
-              />
-            )}
+            <span className="hidden sm:inline font-mono text-[11px] text-slate-400 shrink-0 pr-1">
+              Ctrl+Enter · Ctrl+S
+            </span>
           </div>
 
-          {/* Консоль вывода k6 (изолирована в React.memo, с инкрементальным парсингом и окном видимых записей) */}
+          {/* Раскрываемый менеджер файлов проекта */}
+          {filesDrawerOpen && (
+            <div className="border-b border-slate-200 bg-slate-50/40 px-3 py-2 text-xs dark:border-[#1e283c] dark:bg-[#0d121d]">
+              <div className="flex flex-wrap items-center justify-between gap-2 mb-1.5">
+                <span className="text-[11px] text-slate-500 dark:text-slate-400">
+                  ★ — основной файл запуска ({entry}). Перетащите сюда модули, CSV или сертификаты.
+                </span>
+                <Button variant="outline" size="xs" onClick={() => setNewFileModal(true)}>
+                  <FilePlus className="h-3 w-3" />
+                  Новый файл
+                </Button>
+              </div>
+              <div className="flex flex-wrap gap-1.5">
+                {fileKeys.map((p) => {
+                  const canBeEntry = JS_EXT.test(p);
+                  return (
+                    <div
+                      key={p}
+                      onClick={() => setCurrentPath(p)}
+                      className={cn(
+                        'inline-flex items-center gap-1.5 rounded-lg border px-2.5 py-1 font-mono text-xs cursor-pointer',
+                        p === currentPath
+                          ? 'border-indigo-300 bg-indigo-50 text-indigo-800 dark:border-indigo-500/40 dark:bg-indigo-500/15 dark:text-indigo-200'
+                          : 'border-slate-200 bg-white text-slate-700 dark:border-[#243047] dark:bg-[#131a28] dark:text-slate-300'
+                      )}
+                    >
+                      {canBeEntry && (
+                        <button
+                          type="button"
+                          onClick={(ev) => {
+                            ev.stopPropagation();
+                            liveStateRef.current.entry = p;
+                            setEntry(p);
+                            setDirty(true);
+                          }}
+                          className="cursor-pointer"
+                        >
+                          <Star
+                            className={cn(
+                              'h-3 w-3',
+                              p === entry ? 'text-amber-500 fill-amber-500' : 'text-slate-300'
+                            )}
+                          />
+                        </button>
+                      )}
+                      <span>{p}</span>
+                      {fileKeys.length > 1 && (
+                        <button
+                          type="button"
+                          onClick={(ev) => {
+                            ev.stopPropagation();
+                            deleteFile(p);
+                          }}
+                          className="text-slate-400 hover:text-rose-500 cursor-pointer"
+                        >
+                          <Trash2 className="h-3 w-3" />
+                        </button>
+                      )}
+                    </div>
+                  );
+                })}
+              </div>
+            </div>
+          )}
+
+          {isBinary ? (
+            <div className="p-12 text-center text-xs text-slate-500 dark:text-slate-400">
+              Бинарный файл <code className="font-mono font-semibold">{currentPath}</code>
+              {curFile?.size ? ` (${Math.ceil(curFile.size / 1024)} КБ)` : ''} — будет передан в рабочий каталог k6 при запуске.
+            </div>
+          ) : (
+            <MonacoEditor
+              value={curFile?.text ?? ''}
+              onChange={handleEditorChange}
+              language={/\.json$/i.test(currentPath) ? 'json' : JS_EXT.test(currentPath) ? 'javascript' : 'plaintext'}
+              height={isHorizontal ? 'calc(100vh - 200px)' : '46vh'}
+              onSaveShortcut={handleOpenSaveModal}
+              onRunShortcut={handleRun}
+            />
+          )}
+        </div>
+
+        {/* Правая / нижняя панель: структурированный вывод k6 и HTTP-инспектор */}
+        <div className={isHorizontal ? 'xl:col-span-5' : 'col-span-1'}>
           <SandboxLogConsole
             entries={logSnapshot.entries}
             counts={logSnapshot.counts}
@@ -1842,6 +2077,10 @@ export function SandboxPage() {
             exitInfo={exitInfo}
             canRun={canRun}
             scriptName={existingScript?.name || 'sandbox'}
+            httpDebug={httpDebug}
+            splitLayout={splitLayout}
+            onToggleSplitLayout={toggleSplitLayout}
+            onChangeHttpDebug={handleChangeHttpDebug}
             onRun={handleRun}
             onStop={handleStop}
             onClearLog={handleClearLog}
@@ -1876,6 +2115,7 @@ export function SandboxPage() {
             value={newFileName}
             onChange={(e) => setNewFileName(e.target.value)}
             placeholder="helpers/auth.js"
+            className="font-mono text-xs"
           />
           <div className="flex justify-end gap-2">
             <Button variant="outline" size="sm" onClick={() => setNewFileModal(false)}>
@@ -1898,7 +2138,9 @@ export function SandboxPage() {
           {!existingScript && (
             <>
               <div>
-                <label className="block text-xs font-medium text-slate-700 mb-1">Название скрипта *</label>
+                <label className="block text-xs font-medium text-slate-700 dark:text-slate-300 mb-1">
+                  Название скрипта *
+                </label>
                 <Input
                   autoFocus
                   required
@@ -1908,13 +2150,15 @@ export function SandboxPage() {
                 />
               </div>
               <div>
-                <label className="block text-xs font-medium text-slate-700 mb-1">Описание</label>
+                <label className="block text-xs font-medium text-slate-700 dark:text-slate-300 mb-1">Описание</label>
                 <Input value={saveDesc} onChange={(e) => setSaveDesc(e.target.value)} />
               </div>
             </>
           )}
           <div>
-            <label className="block text-xs font-medium text-slate-700 mb-1">Комментарий к версии</label>
+            <label className="block text-xs font-medium text-slate-700 dark:text-slate-300 mb-1">
+              Комментарий к версии
+            </label>
             <Input
               autoFocus={!!existingScript}
               value={saveComment}
@@ -1933,16 +2177,16 @@ export function SandboxPage() {
         </form>
       </Modal>
 
-      {/* Галерея готовых примеров с подробными комментариями */}
+      {/* Галерея готовых примеров */}
       <Modal
         open={examplesModal}
         onClose={() => setExamplesModal(false)}
-        title="Готовые примеры сценариев с комментариями"
+        title="Готовые примеры сценариев k6 / xk6"
         maxWidth="max-w-3xl"
       >
         <div className="space-y-3">
-          <p className="text-xs text-slate-600">
-            Все генераторы по умолчанию раскатываются с полной сборкой <code>xk6</code> (HTTP, gRPC, WebSocket, Apache Kafka, PostgreSQL, MySQL, MQTT, SSE). Выберите шаблон — его код, дополнительные файлы и переменные окружения сразу откроются в редакторе:
+          <p className="text-xs text-slate-600 dark:text-slate-400">
+            Все генераторы раскатываются с полной сборкой <code className="font-mono">xk6</code> (HTTP, gRPC, WebSocket, Kafka, PostgreSQL, MySQL, MQTT, SSE). Выберите шаблон для загрузки в редактор:
           </p>
           <div className="grid grid-cols-1 gap-2.5 max-h-[65vh] overflow-y-auto pr-1">
             {SCRIPT_EXAMPLES.map((ex) => {
@@ -1951,15 +2195,15 @@ export function SandboxPage() {
               return (
                 <div
                   key={ex.id}
-                  className="rounded-xl border border-slate-200 bg-slate-50/60 p-3.5 hover:border-indigo-300 hover:bg-indigo-50/30 transition-colors"
+                  className="rounded-xl border border-slate-200 bg-slate-50/60 p-3.5 hover:border-indigo-300 hover:bg-indigo-50/30 dark:border-[#232e44] dark:bg-[#0e1420] dark:hover:border-indigo-500/40 transition-colors"
                 >
                   <div className="flex flex-wrap items-start justify-between gap-2">
                     <div className="space-y-1 flex-1 min-w-0">
                       <div className="flex items-center gap-2 flex-wrap">
                         <Badge variant={ex.badgeVariant}>{ex.protocol}</Badge>
-                        <span className="font-semibold text-sm text-slate-900">{ex.title}</span>
+                        <span className="font-semibold text-sm text-slate-900 dark:text-slate-100">{ex.title}</span>
                       </div>
-                      <p className="text-xs text-slate-600 leading-relaxed">{ex.summary}</p>
+                      <p className="text-xs text-slate-600 dark:text-slate-400 leading-relaxed">{ex.summary}</p>
                       <div className="flex flex-wrap items-center gap-2 pt-1 text-[11px] text-slate-500 font-mono">
                         <span>Файлы: {fileNames.join(', ')}</span>
                         {envKeys.length > 0 && <span>· ENV: {envKeys.join(', ')}</span>}

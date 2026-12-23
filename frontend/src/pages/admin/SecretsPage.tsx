@@ -1,12 +1,22 @@
-import React, { useState } from 'react';
+import { useMemo, useState } from 'react';
 import { useMutation, useQuery, useQueryClient } from '@tanstack/react-query';
 import { toast } from 'sonner';
-import { Edit2, KeyRound, Plus, Trash2, Upload } from 'lucide-react';
+import { Check, Copy, Edit2, KeyRound, Plus, Search, Trash2, Upload } from 'lucide-react';
 import { apiFetch } from '@/lib/api';
 import { fmtDateTime } from '@/lib/utils';
 import { useAuth } from '@/context/AuthContext';
 import { useConfirm } from '@/components/ui/ConfirmContext';
-import { Button, Card, EmptyState, Input, Modal, Spinner, Textarea } from '@/components/ui/primitives';
+import {
+  Badge,
+  Button,
+  Card,
+  EmptyState,
+  Input,
+  Modal,
+  PageHeader,
+  Spinner,
+  Textarea,
+} from '@/components/ui/primitives';
 
 interface SecretItem {
   id: number;
@@ -19,6 +29,9 @@ export function SecretsPage() {
   const qc = useQueryClient();
   const confirm = useConfirm();
   const { isAdmin } = useAuth();
+
+  const [search, setSearch] = useState('');
+  const [copiedId, setCopiedId] = useState<number | null>(null);
 
   const [modalOpen, setModalOpen] = useState(false);
   const [editing, setEditing] = useState<SecretItem | null>(null);
@@ -82,33 +95,84 @@ export function SecretsPage() {
     setModalOpen(true);
   };
 
-  if (isLoading && !data) return <Spinner label="Загрузка секретов…" />;
+  const handleCopyPlaceholder = async (s: SecretItem) => {
+    const token = `{{SECRET:${s.name}}}`;
+    try {
+      if (navigator.clipboard && window.isSecureContext) {
+        await navigator.clipboard.writeText(token);
+      } else {
+        const ta = document.createElement('textarea');
+        ta.value = token;
+        ta.style.position = 'fixed';
+        ta.style.left = '-9999px';
+        document.body.appendChild(ta);
+        ta.focus();
+        ta.select();
+        document.execCommand('copy');
+        document.body.removeChild(ta);
+      }
+      setCopiedId(s.id);
+      toast.success(`Скопировано: ${token}`);
+      setTimeout(() => setCopiedId((prev) => (prev === s.id ? null : prev)), 1800);
+    } catch {
+      toast.error('Не удалось скопировать токен');
+    }
+  };
 
   const items = data?.items || [];
 
+  const filteredItems = useMemo(() => {
+    const q = search.trim().toLowerCase();
+    if (!q) return items;
+    return items.filter(
+      (s) =>
+        s.name.toLowerCase().includes(q) ||
+        String(s.description || '').toLowerCase().includes(q)
+    );
+  }, [items, search]);
+
+  if (isLoading && !data) return <Spinner label="Загрузка секретов…" />;
+
   return (
-    <div className="space-y-5">
-      <div className="flex flex-wrap items-center justify-between gap-3">
-        <div>
-          <h1 className="text-xl font-bold text-slate-900 dark:text-slate-100">Хранилище секретов</h1>
-          <p className="text-xs text-slate-500 dark:text-slate-400 mt-0.5">
-            Зашифрованные токены, пароли БД и PEM-сертификаты/ключи (например, mTLS для Kafka) для подстановки в переменные окружения k6
-          </p>
+    <div className="space-y-4">
+      <PageHeader
+        title="Хранилище секретов"
+        badge={
+          <div className="flex items-center gap-1.5">
+            <Badge variant="neutral">{items.length}</Badge>
+            <Badge variant="info">AES-GCM</Badge>
+          </div>
+        }
+        actions={
+          isAdmin ? (
+            <Button size="sm" onClick={openCreate}>
+              <Plus className="h-4 w-4" />
+              Добавить секрет
+            </Button>
+          ) : undefined
+        }
+      />
+
+      {items.length > 0 && (
+        <div className="flex items-center justify-between gap-2.5">
+          <div className="relative w-full sm:w-80">
+            <Search className="h-3.5 w-3.5 text-slate-400 absolute left-2.5 top-1/2 -translate-y-1/2" />
+            <Input
+              value={search}
+              onChange={(e) => setSearch(e.target.value)}
+              placeholder="Поиск по имени или описанию…"
+              className="h-8 pl-8 text-xs"
+            />
+          </div>
         </div>
-        {isAdmin && (
-          <Button size="sm" onClick={openCreate}>
-            <Plus className="h-4 w-4" />
-            Добавить секрет
-          </Button>
-        )}
-      </div>
+      )}
 
       <Card className="overflow-hidden">
         {items.length === 0 ? (
           <EmptyState
-            icon={<KeyRound className="h-6 w-6" />}
+            icon={<KeyRound className="h-5 w-5" />}
             title="Секретов пока нет"
-            description="Добавьте токены и пароли, чтобы безопасно привязывать их к переменным окружения в профилях нагрузки."
+            description="Добавьте токены, пароли или mTLS PEM-ключи для безопасной подстановки в переменные окружения k6."
             action={
               isAdmin ? (
                 <Button size="sm" onClick={openCreate}>
@@ -118,48 +182,85 @@ export function SecretsPage() {
               ) : undefined
             }
           />
+        ) : filteredItems.length === 0 ? (
+          <EmptyState
+            icon={<Search className="h-5 w-5" />}
+            title="Секреты не найдены"
+            description="Попробуйте изменить поисковый запрос."
+          />
         ) : (
           <div className="overflow-x-auto">
-            <table className="w-full text-sm">
-              <thead className="bg-slate-50 dark:bg-[#192132] border-b border-slate-200 dark:border-[#2c3955] text-xs text-slate-500">
+            <table className="w-full text-xs">
+              <thead className="border-b border-slate-200/90 bg-slate-50/80 text-[11px] uppercase tracking-wider text-slate-500 dark:border-[#232e44] dark:bg-[#151d2e] dark:text-slate-400">
                 <tr>
-                  <th className="px-4 py-2.5 text-left font-medium">Имя</th>
-                  <th className="px-3 py-2.5 text-left font-medium">Описание</th>
-                  <th className="px-3 py-2.5 text-left font-medium">Обновлён</th>
-                  {isAdmin && <th className="px-4 py-2.5 text-right font-medium">Действия</th>}
+                  <th className="px-4 py-2.5 text-left font-semibold">Имя</th>
+                  <th className="px-3 py-2.5 text-left font-semibold">Подстановка</th>
+                  <th className="px-3 py-2.5 text-left font-semibold">Описание</th>
+                  <th className="px-3 py-2.5 text-left font-semibold">Обновлён</th>
+                  {isAdmin && <th className="px-4 py-2.5 text-right font-semibold">Действия</th>}
                 </tr>
               </thead>
-              <tbody className="divide-y divide-slate-100 dark:divide-slate-800/70">
-                {items.map((s) => (
-                  <tr key={s.id} className="hover:bg-slate-50/70 dark:hover:bg-slate-800/40">
-                    <td className="px-4 py-3 font-mono font-semibold text-slate-900 dark:text-slate-100">{s.name}</td>
-                    <td className="px-3 py-3 text-xs text-slate-600 dark:text-slate-300">{s.description || '—'}</td>
-                    <td className="px-3 py-3 text-xs text-slate-500">{fmtDateTime(s.updatedAt)}</td>
-                    {isAdmin && (
-                      <td className="px-4 py-3 text-right space-x-1">
-                        <Button variant="ghost" size="xs" onClick={() => openEdit(s)}>
-                          <Edit2 className="h-3.5 w-3.5" />
-                          Изменить
-                        </Button>
-                        <Button
-                          variant="ghost"
-                          size="xs"
-                          loading={deleteMut.isPending && deleteMut.variables === s.id}
-                          onClick={async () => {
-                            const ok = await confirm({
-                              title: 'Удалить секрет',
-                              message: `Удалить секрет «${s.name}»? Значение восстановить нельзя.`,
-                              confirmText: 'Удалить',
-                            });
-                            if (ok) deleteMut.mutate(s.id);
-                          }}
-                        >
-                          <Trash2 className="h-3.5 w-3.5 text-rose-500" />
-                        </Button>
+              <tbody className="divide-y divide-slate-100 dark:divide-[#1e283c]">
+                {filteredItems.map((s) => {
+                  const token = `{{SECRET:${s.name}}}`;
+                  return (
+                    <tr
+                      key={s.id}
+                      className="hover:bg-slate-50/70 dark:hover:bg-[#161f33]/70 transition-colors"
+                    >
+                      <td className="px-4 py-2.5 font-mono font-semibold text-slate-900 dark:text-slate-100 whitespace-nowrap">
+                        {s.name}
                       </td>
-                    )}
-                  </tr>
-                ))}
+                      <td className="px-3 py-2.5 whitespace-nowrap">
+                        <button
+                          type="button"
+                          onClick={() => void handleCopyPlaceholder(s)}
+                          title="Скопировать токен подстановки"
+                          className="inline-flex items-center gap-1.5 rounded-md border border-slate-200/90 bg-slate-50 px-2 py-1 font-mono text-[11px] text-slate-700 hover:border-indigo-300 hover:text-indigo-700 dark:border-[#243047] dark:bg-[#0b0f18] dark:text-slate-300 dark:hover:border-indigo-500/50 dark:hover:text-indigo-300 transition-colors cursor-pointer"
+                        >
+                          <span>{token}</span>
+                          {copiedId === s.id ? (
+                            <Check className="h-3 w-3 text-emerald-500" />
+                          ) : (
+                            <Copy className="h-3 w-3 text-slate-400" />
+                          )}
+                        </button>
+                      </td>
+                      <td className="px-3 py-2.5 text-slate-600 dark:text-slate-300 max-w-md truncate">
+                        {s.description || '—'}
+                      </td>
+                      <td className="px-3 py-2.5 text-slate-500 dark:text-slate-400 tabular-nums whitespace-nowrap">
+                        {fmtDateTime(s.updatedAt)}
+                      </td>
+                      {isAdmin && (
+                        <td className="px-4 py-2.5 text-right whitespace-nowrap">
+                          <div className="inline-flex items-center gap-1">
+                            <Button variant="ghost" size="xs" onClick={() => openEdit(s)}>
+                              <Edit2 className="h-3.5 w-3.5" />
+                              Изменить
+                            </Button>
+                            <Button
+                              variant="ghost"
+                              size="xs"
+                              loading={deleteMut.isPending && deleteMut.variables === s.id}
+                              onClick={async () => {
+                                const ok = await confirm({
+                                  title: 'Удалить секрет',
+                                  message: `Удалить секрет «${s.name}»? Зашифрованное значение восстановить нельзя.`,
+                                  confirmText: 'Удалить',
+                                  variant: 'danger',
+                                });
+                                if (ok) deleteMut.mutate(s.id);
+                              }}
+                            >
+                              <Trash2 className="h-3.5 w-3.5 text-rose-500" />
+                            </Button>
+                          </div>
+                        </td>
+                      )}
+                    </tr>
+                  );
+                })}
               </tbody>
             </table>
           </div>
@@ -169,7 +270,7 @@ export function SecretsPage() {
       <Modal
         open={modalOpen}
         onClose={() => setModalOpen(false)}
-        title={editing ? `Редактировать секрет «${editing.name}»` : 'Новый секрет'}
+        title={editing ? `Редактировать секрет · ${editing.name}` : 'Новый секрет'}
         footer={
           <>
             <Button variant="outline" size="sm" onClick={() => setModalOpen(false)}>
@@ -188,12 +289,14 @@ export function SecretsPage() {
       >
         <div className="space-y-3">
           <div>
-            <label className="block text-xs font-medium text-slate-700 dark:text-slate-300 mb-1">Имя секрета *</label>
+            <label className="block text-xs font-medium text-slate-700 dark:text-slate-300 mb-1">
+              Имя секрета *
+            </label>
             <Input
               value={name}
               onChange={(e) => setName(e.target.value)}
               placeholder="API_BEARER_TOKEN"
-              className="font-mono"
+              className="font-mono text-xs"
             />
           </div>
           <div>
@@ -207,11 +310,11 @@ export function SecretsPage() {
           <div>
             <div className="flex items-center justify-between gap-2 mb-1">
               <label className="block text-xs font-medium text-slate-700 dark:text-slate-300">
-                {editing ? 'Новое значение секрета (оставьте пустым, чтобы сохранить текущее)' : 'Значение секрета *'}
+                {editing ? 'Новое значение (пусто — не перезаписывать)' : 'Значение секрета *'}
               </label>
               <label className="inline-flex items-center gap-1 text-[11px] font-medium text-indigo-600 dark:text-indigo-400 hover:underline cursor-pointer">
                 <Upload className="h-3 w-3" />
-                Загрузить из файла (.pem / .crt / .key)
+                Из файла (.pem / .crt / .key)
                 <input
                   type="file"
                   accept=".pem,.crt,.cer,.key,.txt"
@@ -237,8 +340,8 @@ export function SecretsPage() {
               onChange={(e) => setValue(e.target.value)}
               placeholder={
                 editing
-                  ? 'Оставьте пустым, чтобы не перезаписывать зашифрованное значение'
-                  : 'Токен, пароль или многострочный PEM-сертификат / приватный ключ (хранится в AES-GCM)'
+                  ? 'Оставьте пустым, чтобы сохранить текущее зашифрованное значение'
+                  : 'Токен, пароль или многострочный PEM-сертификат / ключ'
               }
             />
           </div>

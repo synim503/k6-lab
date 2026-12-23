@@ -1,16 +1,37 @@
-import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
+import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { useNavigate, useParams, useSearchParams } from 'react-router-dom';
 import { keepPreviousData, useQuery, useQueryClient } from '@tanstack/react-query';
-import { apiFetch, getCsrf } from '@/lib/api';
-import { Badge, Button, Spinner } from '@/components/ui/primitives';
+import { apiFetch, apiUpload, getCsrf } from '@/lib/api';
+import { Badge, Button, Input, Spinner } from '@/components/ui/primitives';
 import { MonacoEditor } from '@/components/ui/MonacoEditor';
 import { useConfirm } from '@/components/ui/ConfirmContext';
+import { SCRIPT_EXAMPLES } from '@/data/scriptExamples';
 import { confirmDiscardIfDirty, useUnsavedChangesGuard } from '@/hooks/useUnsavedChangesGuard';
+import { cn, fmtBytes } from '@/lib/utils';
 import { ScriptHead } from './ScriptHead';
-import { AlertTriangle, ArrowLeft, Check, Loader2 } from 'lucide-react';
+import {
+  AlertTriangle,
+  ArrowLeft,
+  BookOpen,
+  Bug,
+  Check,
+  ChevronDown,
+  Copy,
+  Download,
+  FileCode2,
+  FileText,
+  Loader2,
+  Lock,
+  Save,
+} from 'lucide-react';
 import { toast } from 'sonner';
 
 const EDITABLE_DATA_EXT = /\.(csv|json|txt|tsv|xml|ya?ml|proto|pem|crt|cer|key|avsc|sql|graphql|gql|md|env|properties)$/i;
+
+function isEditableFile(f: any): boolean {
+  if (!f) return false;
+  return f.kind === 'SCRIPT' || (f.kind === 'DATA' && EDITABLE_DATA_EXT.test(String(f.path || '')));
+}
 
 function langForPath(p: string) {
   if (/\.json|\.avsc$/i.test(p)) return 'json';
@@ -55,12 +76,8 @@ export function ScriptEditorPage() {
     placeholderData: keepPreviousData,
   });
 
-  const editableFiles = useMemo<any[]>(() => {
-    const raw = verData?.version?.files || [];
-    return raw.filter(
-      (f: any) => f.kind === 'SCRIPT' || (f.kind === 'DATA' && EDITABLE_DATA_EXT.test(String(f.path || '')))
-    );
-  }, [verData?.version?.files]);
+  const allFiles = useMemo<any[]>(() => verData?.version?.files || [], [verData?.version?.files]);
+  const editableFiles = useMemo<any[]>(() => allFiles.filter(isEditableFile), [allFiles]);
 
   const activeFile = searchParams.get('file') || verData?.version?.entrypoint || editableFiles[0]?.path || '';
 
@@ -71,6 +88,13 @@ export function ScriptEditorPage() {
   const [savedTime, setSavedTime] = useState<string>('');
   const [warnMsg, setWarnMsg] = useState<string | null>(null);
   const [errMsg, setErrMsg] = useState<string | null>(null);
+
+  const [versionComment, setVersionComment] = useState('');
+  const [manualSaving, setManualSaving] = useState(false);
+  const [examplesOpen, setExamplesOpen] = useState(false);
+  const [helperOpen, setHelperOpen] = useState(false);
+  const examplesRef = useRef<HTMLDivElement | null>(null);
+  const helperRef = useRef<HTMLDivElement | null>(null);
 
   const savedTextRef = useRef('');
   const latestTextRef = useRef('');
@@ -85,6 +109,30 @@ export function ScriptEditorPage() {
   const timerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
 
   activeFileRef.current = activeFile;
+
+  useEffect(() => {
+    if (!examplesOpen && !helperOpen) return;
+    const onPointerDown = (e: MouseEvent) => {
+      if (examplesOpen && examplesRef.current && !examplesRef.current.contains(e.target as Node)) {
+        setExamplesOpen(false);
+      }
+      if (helperOpen && helperRef.current && !helperRef.current.contains(e.target as Node)) {
+        setHelperOpen(false);
+      }
+    };
+    const onKeyDown = (e: KeyboardEvent) => {
+      if (e.key === 'Escape') {
+        setExamplesOpen(false);
+        setHelperOpen(false);
+      }
+    };
+    document.addEventListener('mousedown', onPointerDown);
+    window.addEventListener('keydown', onKeyDown);
+    return () => {
+      document.removeEventListener('mousedown', onPointerDown);
+      window.removeEventListener('keydown', onKeyDown);
+    };
+  }, [examplesOpen, helperOpen]);
 
   const flushSave = useCallback(async (): Promise<boolean> => {
     if (timerRef.current) {
@@ -155,7 +203,9 @@ export function ScriptEditorPage() {
               if (res.versionNumber != null) setVerNumber(res.versionNumber);
               const currentOpenPath = activeFileRef.current || targetPath;
               navigate(
-                `/scripts/${targetScriptId}/versions/${nextVid}/edit${currentOpenPath ? `?file=${encodeURIComponent(currentOpenPath)}` : ''}`,
+                `/scripts/${targetScriptId}/versions/${nextVid}/edit${
+                  currentOpenPath ? `?file=${encodeURIComponent(currentOpenPath)}` : ''
+                }`,
                 { replace: true }
               );
             }
@@ -254,7 +304,7 @@ export function ScriptEditorPage() {
     },
   });
 
-  // Синхронизация vid и id из URL (например при навигации Назад/Вперёд между версиями скрипта)
+  // Синхронизация vid и id из URL
   useEffect(() => {
     const nextVid = vid || '';
     const scriptChanged = prevRouteIdRef.current !== id;
@@ -300,7 +350,7 @@ export function ScriptEditorPage() {
     }
   }, [verData, effectiveVid]);
 
-  // Загрузка содержимого выбранного файла (строго ПОСЛЕ сброса таймера и сохранения предыдущего { vid, path })
+  // Загрузка содержимого выбранного файла
   useEffect(() => {
     const requestedVid = curVidRef.current || fileSourceVid;
     if (!id || !requestedVid || !activeFile) return;
@@ -351,7 +401,7 @@ export function ScriptEditorPage() {
     };
   }, [id, fileSourceVid, activeFile]);
 
-  // Штатный flush при скрытии вкладки, keepalive (< 60 КБ) только при pagehide, и мгновенный flush при уходе в SPA
+  // Flush при скрытии вкладки и keepalive при pagehide
   useEffect(() => {
     unmountedRef.current = false;
     const sendKeepalive = () => {
@@ -460,21 +510,138 @@ export function ScriptEditorPage() {
     navigate(`/scripts/${id}/versions/${curVidRef.current}`);
   };
 
+  const handleOpenSandbox = async () => {
+    if (timerRef.current) {
+      clearTimeout(timerRef.current);
+      timerRef.current = null;
+    }
+    if (!(await flushSave())) {
+      const discard = await confirmDiscardFailedAutosave();
+      if (!discard) return;
+    }
+    navigate(`/sandbox?script=${id}`);
+  };
+
+  const handleSaveNewVersion = async () => {
+    if (!id || !activeFile) return;
+    if (timerRef.current) {
+      clearTimeout(timerRef.current);
+      timerRef.current = null;
+    }
+    while (inFlightPromiseRef.current) {
+      try {
+        await inFlightPromiseRef.current;
+      } catch {
+        break;
+      }
+    }
+
+    const currentVid = curVidRef.current || effectiveVid;
+    const currentText = latestTextRef.current;
+    const trimmedComment = versionComment.trim();
+    const canUploadSingleFileWithComment =
+      trimmedComment.length > 0 && allFiles.length <= 1 && !activeFile.includes('/');
+
+    setManualSaving(true);
+    setErrMsg(null);
+    pendingEditRef.current = null;
+    try {
+      if (canUploadSingleFileWithComment) {
+        const fd = new FormData();
+        fd.append('file', new File([currentText], activeFile, { type: 'text/plain' }));
+        fd.append('entrypoint', verData?.version?.entrypoint || activeFile);
+        fd.append('comment', trimmedComment);
+        const res = await apiUpload(`/api/v1/scripts/${id}/versions`, fd);
+        const nextVid = String(res.version.id);
+        forkedFromVidRef.current = currentVid;
+        sessionVidRef.current = nextVid;
+        curVidRef.current = nextVid;
+        savedTextRef.current = currentText;
+        setCurVid(nextVid);
+        if (res.version.number != null) setVerNumber(res.version.number);
+        setVersionComment('');
+        setSavedTime(
+          new Date().toLocaleTimeString('ru-RU', { hour: '2-digit', minute: '2-digit', second: '2-digit' })
+        );
+        setStatus('saved');
+        navigate(`/scripts/${id}/versions/${nextVid}/edit?file=${encodeURIComponent(activeFile)}`, {
+          replace: true,
+        });
+        toast.success(`Сохранена версия v${res.version.number}`);
+      } else {
+        const res = await apiFetch(`/api/v1/scripts/${id}/versions/${currentVid}/autosave`, {
+          method: 'POST',
+          body: { file: activeFile, content: currentText, inPlace: false },
+        });
+        const nextVid = String(res.versionId);
+        forkedFromVidRef.current = currentVid;
+        sessionVidRef.current = nextVid;
+        curVidRef.current = nextVid;
+        savedTextRef.current = currentText;
+        setCurVid(nextVid);
+        if (res.versionNumber != null) setVerNumber(res.versionNumber);
+        setVersionComment('');
+        setWarnMsg(res.valid === false && res.invalidReason ? res.invalidReason : null);
+        setSavedTime(
+          new Date().toLocaleTimeString('ru-RU', { hour: '2-digit', minute: '2-digit', second: '2-digit' })
+        );
+        setStatus('saved');
+        navigate(`/scripts/${id}/versions/${nextVid}/edit?file=${encodeURIComponent(activeFile)}`, {
+          replace: true,
+        });
+        toast.success(res.versionNumber != null ? `Сохранена версия v${res.versionNumber}` : 'Сохранена новая версия');
+      }
+      qc.invalidateQueries({ queryKey: ['script-load', id] });
+      qc.invalidateQueries({ queryKey: ['script', id] });
+      qc.invalidateQueries({ queryKey: ['script-version', id] });
+      qc.invalidateQueries({ queryKey: ['scripts'] });
+      qc.invalidateQueries({ queryKey: ['script-run-init', id] });
+    } catch (err: any) {
+      setStatus('error');
+      setErrMsg(err?.message || 'Не удалось сохранить новую версию');
+      toast.error(err?.message || 'Не удалось сохранить новую версию');
+    } finally {
+      setManualSaving(false);
+    }
+  };
+
+  const handleApplyExample = async (exId: string) => {
+    setExamplesOpen(false);
+    const ex = SCRIPT_EXAMPLES.find((item) => item.id === exId);
+    if (!ex) return;
+    const templateCode = ex.files[ex.entrypoint] || Object.values(ex.files)[0] || '';
+    if (latestTextRef.current.trim().length > 0) {
+      const ok = await confirm({
+        title: `Заменить содержимое ${activeFile}?`,
+        message: `Текущий код файла «${activeFile}» будет заменён шаблоном «${ex.title}».`,
+        confirmText: 'Заменить код',
+        variant: 'warning',
+      });
+      if (!ok) return;
+    }
+    handleCodeChange(templateCode);
+  };
+
   if (verLoading && !verData) return <Spinner label="Загрузка редактора…" />;
   if (!verData) return <Spinner label="Загрузка редактора…" />;
 
-  const hasDataFiles = editableFiles.some((f) => f.kind === 'DATA');
+  const displayVersionNumber = verNumber ?? verData.version.number;
 
   return (
-    <div className="space-y-3">
+    <div className="space-y-2.5">
       <ScriptHead script={verData.script} />
 
-      <div className="flex flex-wrap items-center justify-between gap-3">
-        <div className="flex items-center gap-2.5 flex-wrap">
-          <h2 className="text-base font-bold text-slate-900 dark:text-slate-100">
-            Редактор: <code className="text-indigo-600 dark:text-indigo-400">{activeFile}</code>
-          </h2>
-          <span className="text-xs text-slate-400">версия {verNumber ?? verData.version.number}</span>
+      {/* Компактная однострочная IDE-панель */}
+      <div className="rounded-xl border border-slate-200/95 bg-white dark:border-[#232e44] dark:bg-[#111723] px-3 py-1.5 flex flex-wrap items-center justify-between gap-2">
+        <div className="flex flex-wrap items-center gap-2 min-w-0">
+          <Button variant="ghost" size="xs" onClick={handleBackToVersion} title="К инспекции версии">
+            <ArrowLeft className="h-3.5 w-3.5" />
+            <span className="font-mono">v{displayVersionNumber}</span>
+          </Button>
+          <span className="text-slate-300 dark:text-slate-700">|</span>
+          <code className="font-mono text-xs font-semibold text-indigo-600 dark:text-indigo-400 truncate max-w-[220px]">
+            {activeFile}
+          </code>
 
           {status === 'saving' && (
             <Badge variant="info">
@@ -482,82 +649,256 @@ export function ScriptEditorPage() {
               Сохранение…
             </Badge>
           )}
-          {status === 'pending' && <Badge variant="warning">Изменено…</Badge>}
+          {status === 'pending' && <Badge variant="warning">Изменено</Badge>}
           {status === 'saved' && (
             <Badge variant="success">
               <Check className="h-3 w-3" />
-              {savedTime ? `Сохранено в ${savedTime}` : 'Сохранено'}
+              {savedTime ? savedTime : 'Сохранено'}
             </Badge>
           )}
           {status === 'error' && (
             <Badge variant="danger">
               <AlertTriangle className="h-3 w-3" />
-              Ошибка сохранения
+              Ошибка
             </Badge>
           )}
+
+          <Button
+            variant="ghost"
+            size="icon"
+            className="h-7 w-7"
+            title="Скопировать код текущего файла"
+            onClick={() => {
+              navigator.clipboard?.writeText(latestTextRef.current);
+              toast.success('Код скопирован');
+            }}
+          >
+            <Copy className="h-3.5 w-3.5" />
+          </Button>
         </div>
 
-        <Button variant="outline" size="sm" onClick={handleBackToVersion}>
-          <ArrowLeft className="h-3.5 w-3.5" />
-          К версии
-        </Button>
+        <div className="flex flex-wrap items-center gap-1.5">
+          {/* Выпадающее меню шаблонов */}
+          <div className="relative" ref={examplesRef}>
+            <Button
+              variant="ghost"
+              size="xs"
+              onClick={() => {
+                setExamplesOpen((v) => !v);
+                setHelperOpen(false);
+              }}
+            >
+              <BookOpen className="h-3.5 w-3.5 text-indigo-600 dark:text-indigo-400" />
+              <span className="hidden sm:inline">Примеры</span>
+              <ChevronDown className="h-3 w-3 text-slate-400" />
+            </Button>
+            {examplesOpen && (
+              <div className="absolute right-0 mt-1.5 w-72 rounded-xl border border-slate-200 bg-white py-1 shadow-lg z-30 dark:border-[#2a3650] dark:bg-[#131a28]">
+                <div className="px-3 py-1.5 text-[11px] font-semibold uppercase tracking-wider text-slate-400 border-b border-slate-100 dark:border-[#222d43]">
+                  Вставить шаблон сценария
+                </div>
+                {SCRIPT_EXAMPLES.map((ex) => (
+                  <button
+                    key={ex.id}
+                    type="button"
+                    onClick={() => void handleApplyExample(ex.id)}
+                    className="flex w-full items-center justify-between gap-2 px-3 py-2 text-left text-xs text-slate-700 hover:bg-slate-50 dark:text-slate-200 dark:hover:bg-[#1c263a] cursor-pointer"
+                  >
+                    <span className="truncate font-medium">{ex.title}</span>
+                    <Badge variant={ex.badgeVariant} className="shrink-0">
+                      {ex.protocol}
+                    </Badge>
+                  </button>
+                ))}
+              </div>
+            )}
+          </div>
+
+          {/* Помощник admin.js */}
+          <div className="relative" ref={helperRef}>
+            <Button
+              variant="ghost"
+              size="xs"
+              onClick={() => {
+                setHelperOpen((v) => !v);
+                setExamplesOpen(false);
+              }}
+              className="font-mono"
+            >
+              <span>admin.js</span>
+              <ChevronDown className="h-3 w-3 text-slate-400" />
+            </Button>
+            {helperOpen && (
+              <div className="absolute right-0 mt-1.5 w-64 rounded-xl border border-slate-200 bg-white py-1 shadow-lg z-30 dark:border-[#2a3650] dark:bg-[#131a28]">
+                <button
+                  type="button"
+                  onClick={() => {
+                    navigator.clipboard?.writeText("import * as admin from './__admin/admin.js';");
+                    setHelperOpen(false);
+                    toast.success('Строка импорта admin.js скопирована');
+                  }}
+                  className="flex w-full items-center gap-2 px-3 py-2 text-left text-xs text-slate-700 hover:bg-slate-50 dark:text-slate-200 dark:hover:bg-[#1c263a] cursor-pointer"
+                >
+                  <Copy className="h-3.5 w-3.5 text-indigo-600 dark:text-indigo-400 shrink-0" />
+                  <div>
+                    <div className="font-medium">Скопировать import</div>
+                    <div className="text-[11px] font-mono text-slate-400">./__admin/admin.js</div>
+                  </div>
+                </button>
+                <a
+                  href="/api/v1/scripts/admin-helper"
+                  download="admin.js"
+                  onClick={() => setHelperOpen(false)}
+                  className="flex w-full items-center gap-2 px-3 py-2 text-xs text-slate-700 hover:bg-slate-50 dark:text-slate-200 dark:hover:bg-[#1c263a]"
+                >
+                  <Download className="h-3.5 w-3.5 text-slate-500 dark:text-slate-400 shrink-0" />
+                  <div>
+                    <div className="font-medium">Скачать admin.js</div>
+                    <div className="text-[11px] text-slate-400">для локальной IDE</div>
+                  </div>
+                </a>
+              </div>
+            )}
+          </div>
+
+          <Input
+            value={versionComment}
+            onChange={(e) => setVersionComment(e.target.value)}
+            disabled={allFiles.length > 1 || activeFile.includes('/')}
+            title={
+              allFiles.length > 1 || activeFile.includes('/')
+                ? 'Для многофайловых проектов сохраняется полный снимок архива'
+                : 'Комментарий к новой версии'
+            }
+            placeholder={
+              allFiles.length > 1 || activeFile.includes('/') ? 'Снимок архива…' : 'Комментарий к версии…'
+            }
+            className="h-7 w-40 sm:w-48 text-xs"
+          />
+
+          <Button
+            variant="primary"
+            size="xs"
+            loading={manualSaving}
+            disabled={fileLoading}
+            onClick={() => void handleSaveNewVersion()}
+          >
+            <Save className="h-3.5 w-3.5" />
+            Сохранить новую версию
+          </Button>
+
+          <Button variant="outline" size="xs" onClick={() => void handleOpenSandbox()}>
+            <Bug className="h-3.5 w-3.5" />
+            <span className="hidden lg:inline">Отладить в песочнице</span>
+          </Button>
+        </div>
       </div>
 
-      {(editableFiles.length > 1 || hasDataFiles) && (
-        <div className="flex items-center gap-1.5 flex-wrap text-xs">
-          <span className="text-slate-400 mr-1">Файлы:</span>
-          {editableFiles.map((f) => {
-            const isSelected = f.path === activeFile;
-            return (
-              <button
-                key={f.path}
-                type="button"
-                onClick={() => handleSwitchFile(f.path)}
-                className={`inline-flex items-center gap-1.5 rounded-lg px-2.5 py-1 font-mono transition-colors cursor-pointer ${
-                  isSelected
-                    ? 'bg-indigo-600 text-white font-semibold'
-                    : 'bg-white dark:bg-[#192132] border border-slate-200 dark:border-[#2c3955] text-slate-700 dark:text-slate-200 hover:bg-slate-100 dark:hover:bg-slate-800'
-                }`}
-              >
-                <span>{f.path}</span>
-                {f.kind === 'DATA' && (
-                  <span
-                    className={`rounded px-1 py-0 font-sans text-[10px] font-semibold ${
-                      isSelected
-                        ? 'bg-white/20 text-white'
-                        : 'bg-slate-100 dark:bg-slate-800 text-slate-600 dark:text-slate-300'
-                    }`}
-                  >
-                    DATA
-                  </span>
-                )}
-              </button>
-            );
-          })}
+      {errMsg && (
+        <div className="rounded-lg border border-rose-200 bg-rose-50 dark:border-rose-500/35 dark:bg-rose-950/30 px-3 py-1.5 text-xs text-rose-700 dark:text-rose-200">
+          {errMsg}
+        </div>
+      )}
+      {warnMsg && (
+        <div className="rounded-lg border border-amber-200 bg-amber-50 dark:border-amber-500/35 dark:bg-amber-950/30 px-3 py-1.5 text-xs text-amber-800 dark:text-amber-200">
+          {warnMsg}
         </div>
       )}
 
-      {errMsg && (
-        <div className="rounded-lg border border-rose-200 bg-rose-50 px-3 py-2 text-xs text-rose-700">{errMsg}</div>
-      )}
-      {warnMsg && (
-        <div className="rounded-lg border border-amber-200 bg-amber-50 px-3 py-2 text-xs text-amber-800">{warnMsg}</div>
-      )}
+      {/* IDE Workspace: дерево файлов + Monaco Editor на максимальную высоту */}
+      <div className="rounded-xl border border-slate-200/95 dark:border-[#232e44] bg-white dark:bg-[#111723] overflow-hidden flex flex-col md:flex-row">
+        <aside className="w-full md:w-52 lg:w-56 shrink-0 border-b md:border-b-0 md:border-r border-slate-200 dark:border-[#232e44] bg-slate-50/70 dark:bg-[#0d1320] flex flex-col">
+          <div className="flex items-center justify-between px-3 py-2 border-b border-slate-200/80 dark:border-[#1e283c]">
+            <span className="text-[11px] font-semibold uppercase tracking-wider text-slate-500 dark:text-slate-400">
+              Файлы ({allFiles.length || editableFiles.length})
+            </span>
+            {verData.version.hasFiles !== false && (
+              <a
+                href={`/scripts/${id}/versions/${effectiveVid}/download`}
+                title="Скачать ZIP-архив версии"
+                className="text-slate-400 hover:text-indigo-600 dark:hover:text-indigo-400"
+              >
+                <Download className="h-3.5 w-3.5" />
+              </a>
+            )}
+          </div>
 
-      {fileLoading ? (
-        <Spinner label="Чтение файла…" />
-      ) : (
-        <MonacoEditor
-          value={code}
-          onChange={handleCodeChange}
-          language={langForPath(activeFile)}
-          height="68vh"
-          onSaveShortcut={() => void flushSave()}
-        />
-      )}
+          <div className="flex-1 overflow-y-auto max-h-40 md:max-h-[calc(100vh-240px)] divide-y divide-slate-100 dark:divide-[#172033]">
+            {(allFiles.length > 0 ? allFiles : editableFiles).map((f) => {
+              const editable = isEditableFile(f);
+              const isSelected = f.path === activeFile;
+              if (!editable) {
+                return (
+                  <div
+                    key={f.path}
+                    title={`Бинарный файл (${fmtBytes(f.size)})`}
+                    className="flex items-center justify-between gap-1.5 px-3 py-1.5 text-xs text-slate-400 dark:text-slate-500 opacity-60"
+                  >
+                    <div className="flex items-center gap-1.5 min-w-0">
+                      <Lock className="h-3 w-3 shrink-0" />
+                      <span className="font-mono truncate">{f.path}</span>
+                    </div>
+                    <span className="text-[10px] font-mono shrink-0">BIN</span>
+                  </div>
+                );
+              }
+              return (
+                <button
+                  key={f.path}
+                  type="button"
+                  onClick={() => void handleSwitchFile(f.path)}
+                  className={cn(
+                    'w-full flex items-center justify-between gap-1.5 px-3 py-2 text-left text-xs transition-colors cursor-pointer',
+                    isSelected
+                      ? 'bg-indigo-50 text-indigo-700 font-medium dark:bg-indigo-500/18 dark:text-indigo-200'
+                      : 'text-slate-700 hover:bg-slate-100/80 dark:text-slate-300 dark:hover:bg-[#161f31]'
+                  )}
+                >
+                  <div className="flex items-center gap-1.5 min-w-0">
+                    {f.kind === 'DATA' ? (
+                      <FileText className="h-3.5 w-3.5 shrink-0 text-slate-400" />
+                    ) : (
+                      <FileCode2 className="h-3.5 w-3.5 shrink-0 text-indigo-500 dark:text-indigo-400" />
+                    )}
+                    <span className="font-mono truncate">{f.path}</span>
+                  </div>
+                  <div className="flex items-center gap-1 shrink-0">
+                    {f.path === verData.version.entrypoint && (
+                      <span className="rounded bg-indigo-100 dark:bg-indigo-500/25 px-1 py-0 text-[10px] font-semibold text-indigo-700 dark:text-indigo-200">
+                        entry
+                      </span>
+                    )}
+                    {f.kind === 'DATA' && (
+                      <span className="rounded bg-slate-200/70 dark:bg-[#1e283d] px-1 py-0 text-[10px] text-slate-600 dark:text-slate-300">
+                        DATA
+                      </span>
+                    )}
+                  </div>
+                </button>
+              );
+            })}
+          </div>
 
-      <div className="text-xs text-slate-400">
-        Все правки сохраняются автоматически без кнопки «Сохранить» (в том числе при переключении вкладок). Сценарии, пороги и теги из <code>options</code> вырезаются при сохранении — нагрузка задаётся в разделе «Нагрузка и профили».
+          <div className="hidden md:block px-3 py-1.5 border-t border-slate-200/80 dark:border-[#1e283c] text-[11px] text-slate-400 dark:text-slate-500">
+            Автосохранение · Ctrl+S
+          </div>
+        </aside>
+
+        <div className="flex-1 min-w-0">
+          {fileLoading ? (
+            <div className="flex items-center justify-center h-[calc(100vh-195px)] min-h-[420px]">
+              <Spinner label="Чтение файла…" />
+            </div>
+          ) : (
+            <MonacoEditor
+              value={code}
+              onChange={handleCodeChange}
+              language={langForPath(activeFile)}
+              height="calc(100vh - 195px)"
+              onSaveShortcut={() => void flushSave()}
+            />
+          )}
+        </div>
       </div>
     </div>
   );

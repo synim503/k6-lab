@@ -30,8 +30,10 @@ import {
   CardBody,
   CardHeader,
   Input,
+  KpiTile,
   Modal,
   openModalStack,
+  SegmentedControl,
   Select,
   Spinner,
   Switch,
@@ -52,7 +54,7 @@ import {
 } from '@/components/load/BasePushModal';
 import { FormulaInput } from '@/components/load/FormulaInput';
 import {
-  K6Stage,
+  type K6Stage,
   StageConstructor,
   parseStepsFromStages,
   stepUnitShort,
@@ -63,11 +65,11 @@ import {
   expandChartTitleWithValues,
 } from '@/lib/promVariables';
 import { ScriptHead } from './ScriptHead';
-import { fmtDurationSec, fmtShortDate, naturalCompare, parseDurationToSec, sortProfilesSmart } from '@/lib/utils';
+import { cn, fmtDurationSec, fmtShortDate, naturalCompare, parseDurationToSec, sortProfilesSmart } from '@/lib/utils';
 import {
-  Activity,
   AlertTriangle,
   ArrowDownUp,
+  ArrowRight,
   CalendarPlus,
   Check,
   ChevronDown,
@@ -83,8 +85,8 @@ import {
   FolderPlus,
   KeyRound,
   Layers,
-  Minimize2,
   Maximize2,
+  Minimize2,
   Pencil,
   Play,
   Plus,
@@ -92,7 +94,6 @@ import {
   Search,
   Send,
   Settings2,
-  ShieldAlert,
   Star,
   Trash2,
   Upload,
@@ -106,9 +107,9 @@ const COLORS = UNIFIED_CHART_COLORS;
 
 const EXECUTORS = [
   { value: 'constant-arrival-rate', short: 'Постоянная оп/с', label: 'constant-arrival-rate — постоянная интенсивность' },
-  { value: 'ramping-arrival-rate', short: 'Стадии оп/с', label: 'ramping-arrival-rate — интенсивность по стадиям' },
+  { value: 'ramping-arrival-rate', short: 'Ступени оп/с', label: 'ramping-arrival-rate — интенсивность по стадиям' },
   { value: 'constant-vus', short: 'Постоянные VU', label: 'constant-vus — постоянное число VU' },
-  { value: 'ramping-vus', short: 'Стадии VU', label: 'ramping-vus — VU по стадиям' },
+  { value: 'ramping-vus', short: 'Ступени VU', label: 'ramping-vus — VU по стадиям' },
   { value: 'per-vu-iterations', short: 'Итерации / VU', label: 'per-vu-iterations — итерации на VU' },
   { value: 'shared-iterations', short: 'Общие итерации', label: 'shared-iterations — общее число итераций' },
   { value: 'externally-controlled', short: 'REST API k6', label: 'externally-controlled — через REST API' },
@@ -235,6 +236,15 @@ function isRampingExecutor(exec: string): boolean {
   return exec === 'ramping-arrival-rate' || exec === 'ramping-vus';
 }
 
+function hasPacingDrawerFields(exec: string): boolean {
+  return (
+    exec === 'ramping-arrival-rate' ||
+    exec === 'ramping-vus' ||
+    exec === 'constant-arrival-rate' ||
+    exec === 'externally-controlled'
+  );
+}
+
 function applyWarmupTransitionToOp(
   op: any,
   nextWarmOn: boolean,
@@ -268,7 +278,6 @@ function applyWarmupTransitionToOp(
       } else {
         stages.unshift({ duration: dur, target: warmTarget });
       }
-      // Если 1-я ступень идёт парой (переход -> полка) на том же уровне warmTarget, обнуляем лишний переход после прогрева
       if (
         stages.length >= 3 &&
         Math.abs((Number(stages[1]?.target) || 0) - warmTarget) < 1e-6 &&
@@ -445,7 +454,7 @@ function buildOpSummary(op: any, globalWarmDur: string) {
     if (parsed.steps.length > 0) {
       const targets = parsed.steps.map((s) => s.target);
       trajectory =
-        targets.length <= 5
+        targets.length <= 4
           ? `${targets.join(' → ')} ${unit}`
           : `${targets[0]} → … → ${targets[targets.length - 1]} ${unit} (${targets.length} ступ.)`;
     } else {
@@ -696,18 +705,33 @@ function buildOpsLoadFingerprint(ops: any[]): string {
   );
 }
 
-interface LoadOperationCardProps {
+function countOpAdvFields(op: any): number {
+  const sc = op?.scenario || {};
+  const envList: { k: string; v: string }[] = Array.isArray(op?._envRows)
+    ? op._envRows
+    : Object.entries(sc.env || {}).map(([k, v]) => ({ k, v: String(v ?? '') }));
+  const tagsList: { k: string; v: string }[] = Array.isArray(op?._tagsRows)
+    ? op._tagsRows
+    : Object.entries(sc.tags || {}).map(([k, v]) => ({ k, v: String(v ?? '') }));
+  return (
+    (sc.startTime ? 1 : 0) +
+    (sc.gracefulStop ? 1 : 0) +
+    (sc.gracefulRampDown ? 1 : 0) +
+    envList.filter((r) => r.k.trim()).length +
+    tagsList.filter((r) => r.k.trim()).length
+  );
+}
+
+interface LoadOperationRowProps {
   op: any;
   idx: number;
   stageKey: string;
   canEdit: boolean;
   collapsed: boolean;
   advOpen: boolean;
-  warmupOn: boolean;
   warmupDur: string;
   generatorCount: number;
   hasCopiedScenario: boolean;
-  canPushSlaToProfiles: boolean;
   canRemove: boolean;
   onToggleCollapse: (uid: string) => void;
   onToggleAdv: (uid: string) => void;
@@ -719,10 +743,9 @@ interface LoadOperationCardProps {
   onPasteScenario: (idx: number) => void;
   onDuplicateOp: (idx: number) => void;
   onRemoveOp: (idx: number) => void;
-  onOpenPushSla: () => void;
 }
 
-const LoadOperationCard = React.memo(function LoadOperationCard({
+const LoadOperationRow = React.memo(function LoadOperationRow({
   op,
   idx,
   stageKey,
@@ -732,7 +755,6 @@ const LoadOperationCard = React.memo(function LoadOperationCard({
   warmupDur,
   generatorCount,
   hasCopiedScenario,
-  canPushSlaToProfiles,
   canRemove,
   onToggleCollapse,
   onToggleAdv,
@@ -744,14 +766,15 @@ const LoadOperationCard = React.memo(function LoadOperationCard({
   onPasteScenario,
   onDuplicateOp,
   onRemoveOp,
-  onOpenPushSla,
-}: LoadOperationCardProps) {
+}: LoadOperationRowProps) {
   const opUid = String(op._uid || idx);
   const ex = op.executor || 'ramping-arrival-rate';
   const sc = op.scenario || {};
   const isRamping = isRampingExecutor(ex);
   const isArrival = ex.includes('arrival');
-  const summary = useMemo(() => (collapsed ? buildOpSummary(op, warmupDur) : null), [collapsed, op, warmupDur]);
+  const hasPacingFields = hasPacingDrawerFields(ex);
+  const summary = useMemo(() => buildOpSummary(op, warmupDur), [op, warmupDur]);
+  const unit = stepUnitShort(ex, sc.timeUnit);
 
   const envList: { k: string; v: string }[] = Array.isArray(op._envRows)
     ? op._envRows
@@ -760,470 +783,509 @@ const LoadOperationCard = React.memo(function LoadOperationCard({
     ? op._tagsRows
     : Object.entries(sc.tags || {}).map(([k, v]) => ({ k, v: String(v ?? '') }));
 
-  const advCount =
-    (sc.startTime ? 1 : 0) +
-    (sc.gracefulStop ? 1 : 0) +
-    (sc.gracefulRampDown ? 1 : 0) +
-    envList.filter((r) => r.k.trim()).length +
-    tagsList.filter((r) => r.k.trim()).length;
+  const advCount = countOpAdvFields(op);
+  const showDrawer = !collapsed || advOpen;
+  const showAdvInsideDrawer = advOpen || (!collapsed && !hasPacingFields);
 
   return (
-    <Card className={`overflow-hidden ${!op.enabled ? 'opacity-65' : ''}`}>
-      <div className="flex flex-wrap items-center gap-2 bg-slate-50/80 px-3.5 py-2.5 border-b border-slate-100">
-        <button
-          type="button"
-          onClick={() => onToggleCollapse(opUid)}
-          className="rounded p-1 text-slate-500 hover:bg-slate-200/60 cursor-pointer"
-        >
-          {collapsed ? <ChevronRight className="h-4 w-4" /> : <ChevronDown className="h-4 w-4" />}
-        </button>
-        <Switch checked={!!op.enabled} disabled={!canEdit} onChange={(v) => onUpdateOp(idx, { enabled: v })} />
-        <span
-          className="h-2.5 w-2.5 rounded-full shrink-0"
-          style={{ backgroundColor: COLORS[idx % COLORS.length] }}
-        />
-        <code className="text-xs font-semibold text-indigo-700 bg-indigo-50 px-2 py-0.5 rounded">
-          {op.execFn}()
-        </code>
-        <Input
-          value={op.name || ''}
-          disabled={!canEdit}
-          onChange={(e) => onUpdateOp(idx, { name: e.target.value })}
-          placeholder="Название сценария"
-          className="h-8 w-44 text-xs font-medium bg-white"
-        />
-        {!collapsed ? (
+    <React.Fragment>
+      <tr
+        className={cn(
+          'transition-colors hover:bg-slate-50/70 dark:hover:bg-[#151d2c]/60',
+          !op.enabled && 'opacity-55'
+        )}
+      >
+        {/* 1. Вкл + Сценарий */}
+        <td className="px-3 py-2 align-middle">
+          <div className="flex items-center gap-2 min-w-[230px]">
+            <button
+              type="button"
+              onClick={() => onToggleCollapse(opUid)}
+              title={collapsed ? 'Развернуть ступени и параметры сценария' : 'Свернуть детали сценария'}
+              className="rounded p-1 text-slate-400 hover:bg-slate-200/70 hover:text-slate-700 dark:hover:bg-[#1c263a] dark:hover:text-slate-200 cursor-pointer shrink-0"
+            >
+              {!collapsed ? <ChevronDown className="h-3.5 w-3.5" /> : <ChevronRight className="h-3.5 w-3.5" />}
+            </button>
+            <Switch checked={!!op.enabled} disabled={!canEdit} onChange={(v) => onUpdateOp(idx, { enabled: v })} />
+            <span
+              className="h-2 w-2 rounded-full shrink-0"
+              style={{ backgroundColor: COLORS[idx % COLORS.length] }}
+            />
+            <code
+              title={`Экспортированная функция: ${op.execFn}()`}
+              className="text-[11px] font-mono font-semibold text-indigo-700 dark:text-indigo-300 bg-indigo-50 dark:bg-indigo-500/15 px-1.5 py-0.5 rounded shrink-0 max-w-[130px] truncate"
+            >
+              {op.execFn}()
+            </code>
+            <Input
+              value={op.name || ''}
+              disabled={!canEdit}
+              onChange={(e) => onUpdateOp(idx, { name: e.target.value })}
+              placeholder="Имя сценария"
+              className="h-7.5 w-36 xl:w-44 px-2 text-xs font-medium"
+            />
+          </div>
+        </td>
+
+        {/* 2. Режим k6 */}
+        <td className="px-2 py-2 align-middle">
           <Select
             value={ex}
             disabled={!canEdit}
+            title={EXECUTORS.find((e) => e.value === ex)?.label || ex}
             onChange={(e) => onSwitchExecutor(idx, e.target.value)}
-            className="h-8 text-xs w-72 bg-white"
+            className="h-7.5 w-40 px-2 py-1 text-xs"
           >
             {EXECUTORS.map((eItem) => (
               <option key={eItem.value} value={eItem.value}>
-                {eItem.label}
+                {eItem.short}
               </option>
             ))}
           </Select>
-        ) : (
-          summary && (
-            <div
-              onClick={() => onToggleCollapse(opUid)}
-              className="flex flex-wrap items-center gap-1.5 text-[11px] cursor-pointer"
-            >
-              <Badge variant="neutral">{summary.shortExec}</Badge>
-              <span className="rounded-md bg-white border border-slate-200 px-2 py-0.5 font-mono font-semibold text-slate-800">
-                {summary.trajectory}
-              </span>
-              <span className="text-slate-500">⏱ {summary.durText}</span>
-              {(sc.warmup?.duration || sc.warmup?.stages) && (
-                <Badge variant="warning">
-                  🔥 {sc.warmup?.duration || sc.stages?.[0]?.duration || warmupDur}
-                </Badge>
-              )}
-              <span className="text-slate-400">
-                SLA p{op.slaPercentile || 95} ≤ {op.slaThresholdMs ?? 1000}мс · ош. ≤ {op.maxErrorPct ?? 1}%
-              </span>
-            </div>
-          )
-        )}
+        </td>
 
-        {canEdit && (
-          <div className="ml-auto flex items-center gap-1">
-            <Button
-              variant="ghost"
-              size="xs"
-              title="Скопировать настройки сценария в буфер"
-              onClick={() => onCopyScenario(idx)}
-            >
-              <ClipboardCopy className="h-3.5 w-3.5" />
-            </Button>
-            {hasCopiedScenario && (
-              <Button
-                variant="ghost"
-                size="xs"
-                title="Вставить скопированный сценарий"
-                onClick={() => onPasteScenario(idx)}
-              >
-                <ClipboardPaste className="h-3.5 w-3.5 text-indigo-600" />
-              </Button>
-            )}
-            <Button
-              variant="ghost"
-              size="xs"
-              title="Добавить ещё один сценарий для этой функции"
-              onClick={() => onDuplicateOp(idx)}
-            >
-              <Copy className="h-3.5 w-3.5" />
-              Дублировать
-            </Button>
-            {canRemove && (
-              <Button variant="ghost" size="icon" onClick={() => onRemoveOp(idx)}>
-                <Trash2 className="h-3.5 w-3.5 text-rose-500" />
-              </Button>
-            )}
-          </div>
-        )}
-      </div>
-
-      {!collapsed && (
-        <CardBody className="space-y-3 text-xs">
-          <fieldset disabled={!canEdit} className="contents">
-          <div className="grid grid-cols-2 sm:grid-cols-3 lg:grid-cols-6 gap-2.5">
-            {ex === 'constant-arrival-rate' && (
-              <>
-                <div>
-                  <label className="block text-slate-500 mb-1">Интенсивность (rate, всего на кластер)</label>
-                  <FormulaInput
-                    value={sc.rate ?? 50}
-                    onChange={(v) => onUpdateScenario(idx, { rate: v })}
-                    className="w-full"
-                  />
-                </div>
-                <div>
-                  <label className="block text-slate-500 mb-1">Интервал (timeUnit)</label>
-                  <Input
-                    value={sc.timeUnit ?? '1s'}
-                    onChange={(e) => onUpdateScenario(idx, { timeUnit: e.target.value })}
-                    className="h-7 text-xs font-mono"
-                  />
-                </div>
-                <div>
-                  <label className="block text-slate-500 mb-1">Длительность</label>
-                  <Input
-                    value={sc.duration ?? '5m'}
-                    onChange={(e) => onUpdateScenario(idx, { duration: e.target.value })}
-                    className="h-7 text-xs font-mono"
-                  />
-                </div>
-              </>
-            )}
-
-            {ex === 'ramping-arrival-rate' && (
-              <>
-                <div>
-                  <label className="block text-slate-500 mb-1">Старт (startRate, всего на кластер)</label>
-                  <FormulaInput
-                    value={sc.startRate ?? 0}
-                    onChange={(v) => onUpdateScenario(idx, { startRate: v })}
-                    className="w-full"
-                  />
-                </div>
-                <div>
-                  <label className="block text-slate-500 mb-1">Интервал (timeUnit)</label>
-                  <Input
-                    value={sc.timeUnit ?? '1s'}
-                    onChange={(e) => onUpdateScenario(idx, { timeUnit: e.target.value })}
-                    className="h-7 text-xs font-mono"
-                  />
-                </div>
-              </>
-            )}
-
-            {isArrival && (
-              <>
-                <div>
-                  <label className="block text-slate-500 mb-1">preAllocatedVUs / ген.</label>
-                  <FormulaInput
-                    value={sc.preAllocatedVUs ?? 20}
-                    integer
-                    min={1}
-                    onChange={(v) => onUpdateScenario(idx, { preAllocatedVUs: v })}
-                    className="w-full"
-                  />
-                </div>
-                <div>
-                  <label className="block text-slate-500 mb-1">maxVUs / ген.</label>
-                  <FormulaInput
-                    value={sc.maxVUs ?? 100}
-                    integer
-                    min={1}
-                    onChange={(v) => onUpdateScenario(idx, { maxVUs: v })}
-                    className="w-full"
-                  />
-                </div>
-              </>
-            )}
-
-            {(ex === 'constant-vus' ||
-              ex === 'per-vu-iterations' ||
-              ex === 'shared-iterations' ||
-              ex === 'externally-controlled') && (
-              <div>
-                <label className="block text-slate-500 mb-1">VU (всего на кластер)</label>
-                <FormulaInput
-                  value={sc.vus ?? 10}
-                  integer
-                  min={1}
-                  onChange={(v) => onUpdateScenario(idx, { vus: v })}
-                  className="w-full"
-                />
-              </div>
-            )}
-
-            {ex === 'externally-controlled' && (
-              <div>
-                <label className="block text-slate-500 mb-1">Максимум VU (maxVUs / ген.)</label>
-                <FormulaInput
-                  value={sc.maxVUs ?? 50}
-                  integer
-                  min={1}
-                  onChange={(v) => onUpdateScenario(idx, { maxVUs: v })}
-                  className="w-full"
-                />
-                {generatorCount > 1 && (
-                  <p className="mt-1 text-[11px] text-slate-400">
-                    Суммарный потолок на {generatorCount} ген.:{' '}
-                    <b>{Math.max(Number(sc.vus ?? 10) || 0, (Number(sc.maxVUs ?? 50) || 0) * generatorCount)}</b> VU
-                  </p>
-                )}
-              </div>
-            )}
-
-            {ex === 'ramping-vus' && (
-              <div>
-                <label className="block text-slate-500 mb-1">Стартовые VU (startVUs)</label>
-                <FormulaInput
-                  value={sc.startVUs ?? 0}
-                  integer
-                  min={0}
-                  onChange={(v) => onUpdateScenario(idx, { startVUs: v })}
-                  className="w-full"
-                />
-              </div>
-            )}
-
-            {(ex === 'constant-vus' || ex === 'externally-controlled') && (
-              <div>
-                <label className="block text-slate-500 mb-1">Длительность</label>
-                <Input
-                  value={sc.duration ?? '5m'}
-                  onChange={(e) => onUpdateScenario(idx, { duration: e.target.value })}
-                  className="h-7 text-xs font-mono"
-                />
-              </div>
-            )}
-
-            {(ex === 'per-vu-iterations' || ex === 'shared-iterations') && (
-              <>
-                <div>
-                  <label className="block text-slate-500 mb-1">Итераций</label>
-                  <FormulaInput
-                    value={sc.iterations ?? 100}
-                    integer
-                    min={1}
-                    onChange={(v) => onUpdateScenario(idx, { iterations: v })}
-                    className="w-full"
-                  />
-                </div>
-                <div>
-                  <label className="block text-slate-500 mb-1">Макс. длительность</label>
-                  <Input
-                    value={sc.maxDuration ?? '10m'}
-                    onChange={(e) => onUpdateScenario(idx, { maxDuration: e.target.value })}
-                    className="h-7 text-xs font-mono"
-                  />
-                </div>
-              </>
-            )}
-          </div>
-
-          {isRamping && (
-            <StageConstructor
-              key={stageKey}
-              executor={ex}
-              timeUnit={sc.timeUnit || '1s'}
-              startVal={Number(isArrival ? sc.startRate : sc.startVUs) || 0}
-              stages={sc.stages || []}
-              warmupStagesCount={Number(sc.warmup?.stages) > 0 ? 1 : 0}
-              globalWarmupDur={warmupDur}
-              onChangeStages={(nextStages) => onUpdateScenario(idx, { stages: nextStages })}
+        {/* 3. Целевая нагрузка (оп/с · VU) */}
+        <td className="px-2 py-2 align-middle">
+          {ex === 'constant-arrival-rate' ? (
+            <FormulaInput
+              value={sc.rate ?? 50}
+              disabled={!canEdit}
+              onChange={(v) => onUpdateScenario(idx, { rate: v })}
+              suffix={unit}
+              title="Целевая интенсивность (суммарно на кластер)"
+              className="w-32"
             />
-          )}
-
-          </fieldset>
-
-          <div className="flex flex-wrap items-center gap-3 pt-2 border-t border-slate-100">
-            <span className="text-slate-500 font-medium">SLA операции:</span>
-            <div className="flex items-center gap-1.5">
-              <Select
-                value={String(op.slaPercentile || 95)}
-                disabled={!canEdit}
-                onChange={(e) => onUpdateOp(idx, { slaPercentile: Number(e.target.value) })}
-                className="h-7 w-20 text-xs"
-              >
-                <option value="90">p90</option>
-                <option value="95">p95</option>
-                <option value="99">p99</option>
-              </Select>
-              <span>≤</span>
+          ) : isRamping ? (
+            <button
+              type="button"
+              onClick={() => onToggleCollapse(opUid)}
+              title="Нажмите, чтобы развернуть или свернуть конструктор ступеней"
+              className={cn(
+                'inline-flex items-center gap-1.5 rounded-lg border px-2.5 py-1 text-xs font-mono tabular-nums font-medium transition-colors cursor-pointer max-w-[230px]',
+                !collapsed
+                  ? 'border-indigo-300 bg-indigo-50/70 text-indigo-800 dark:border-indigo-500/40 dark:bg-indigo-500/15 dark:text-indigo-200'
+                  : 'border-slate-200 bg-slate-50/80 text-slate-800 hover:border-indigo-300 dark:border-[#2d3a54] dark:bg-[#0b0f18] dark:text-slate-200'
+              )}
+            >
+              <span className="truncate">{summary.trajectory}</span>
+              {!collapsed ? (
+                <ChevronDown className="h-3 w-3 opacity-70 shrink-0" />
+              ) : (
+                <ChevronRight className="h-3 w-3 opacity-70 shrink-0" />
+              )}
+            </button>
+          ) : ex === 'per-vu-iterations' || ex === 'shared-iterations' ? (
+            <div className="inline-flex items-center gap-1">
               <FormulaInput
-                value={op.slaThresholdMs ?? 1000}
+                value={sc.vus ?? 10}
+                integer
                 min={1}
                 disabled={!canEdit}
-                onChange={(v) => onUpdateOp(idx, { slaThresholdMs: v })}
-                className="w-24"
-              />
-              <span className="text-slate-500">мс</span>
-            </div>
-            <div className="flex items-center gap-1.5">
-              <span className="text-slate-500">Ошибки ≤</span>
-              <FormulaInput
-                value={op.maxErrorPct ?? 1}
-                min={0}
-                disabled={!canEdit}
-                onChange={(v) => onUpdateOp(idx, { maxErrorPct: v })}
+                onChange={(v) => onUpdateScenario(idx, { vus: v })}
+                suffix="VU"
                 className="w-20"
               />
-              <span className="text-slate-500">%</span>
+              <span className="text-slate-400 text-xs">×</span>
+              <FormulaInput
+                value={sc.iterations ?? 100}
+                integer
+                min={1}
+                disabled={!canEdit}
+                onChange={(v) => onUpdateScenario(idx, { iterations: v })}
+                suffix="ит"
+                className="w-22"
+              />
             </div>
+          ) : (
+            <FormulaInput
+              value={sc.vus ?? 10}
+              integer
+              min={1}
+              disabled={!canEdit}
+              onChange={(v) => onUpdateScenario(idx, { vus: v })}
+              suffix="VU"
+              className="w-28"
+            />
+          )}
+        </td>
+
+        {/* 4. Длительность */}
+        <td className="px-2 py-2 align-middle">
+          {ex === 'constant-arrival-rate' || ex === 'constant-vus' || ex === 'externally-controlled' ? (
+            <Input
+              value={sc.duration ?? '5m'}
+              disabled={!canEdit}
+              onChange={(e) => onUpdateScenario(idx, { duration: e.target.value })}
+              className="h-7.5 w-20 px-2 text-xs font-mono tabular-nums"
+            />
+          ) : ex === 'per-vu-iterations' || ex === 'shared-iterations' ? (
+            <Input
+              value={sc.maxDuration ?? '10m'}
+              disabled={!canEdit}
+              title="Макс. длительность (maxDuration)"
+              onChange={(e) => onUpdateScenario(idx, { maxDuration: e.target.value })}
+              className="h-7.5 w-20 px-2 text-xs font-mono tabular-nums"
+            />
+          ) : (
+            <div className="inline-flex items-center gap-1.5 font-mono tabular-nums text-xs text-slate-700 dark:text-slate-300">
+              <span>{summary.durText}</span>
+              {(sc.warmup?.duration || sc.warmup?.stages) && (
+                <span title={`Включён прогрев (${sc.warmup?.duration || sc.stages?.[0]?.duration || warmupDur})`}>
+                  <Flame className="h-3.5 w-3.5 text-amber-500" />
+                </span>
+              )}
+            </div>
+          )}
+        </td>
+
+        {/* 5. Порог отклика SLA */}
+        <td className="px-2 py-2 align-middle">
+          <div className="inline-flex items-center gap-1">
+            <Select
+              value={String(op.slaPercentile || 95)}
+              disabled={!canEdit}
+              onChange={(e) => onUpdateOp(idx, { slaPercentile: Number(e.target.value) })}
+              className="h-7.5 w-16 px-1.5 py-1 text-xs font-mono tabular-nums"
+            >
+              <option value="90">p90</option>
+              <option value="95">p95</option>
+              <option value="99">p99</option>
+            </Select>
+            <FormulaInput
+              value={op.slaThresholdMs ?? 1000}
+              min={1}
+              disabled={!canEdit}
+              onChange={(v) => onUpdateOp(idx, { slaThresholdMs: v })}
+              suffix="мс"
+              title="Максимально допустимое время ответа (мс)"
+              className="w-24"
+            />
+          </div>
+        </td>
+
+        {/* 6. Ошибки SLA */}
+        <td className="px-2 py-2 align-middle">
+          <div className="inline-flex items-center gap-1">
+            <FormulaInput
+              value={op.maxErrorPct ?? 1}
+              min={0}
+              disabled={!canEdit}
+              onChange={(v) => onUpdateOp(idx, { maxErrorPct: v })}
+              suffix="%"
+              title="Максимально допустимая доля ошибок (%)"
+              className="w-20"
+            />
             <Select
               value={op.failureSource || 'HTTP'}
               disabled={!canEdit}
+              title="Источник расчёта ошибок"
               onChange={(e) => onUpdateOp(idx, { failureSource: e.target.value })}
-              className="h-7 w-40 text-xs"
+              className="h-7.5 w-23 px-1.5 py-1 text-xs"
             >
-              <option value="HTTP">Ошибки HTTP</option>
-              <option value="CHECKS">Провалы check()</option>
+              <option value="HTTP">HTTP</option>
+              <option value="CHECKS">check()</option>
             </Select>
-            {canPushSlaToProfiles && (
-              <button
-                type="button"
-                onClick={onOpenPushSla}
-                title="Разослать SLA операций во все или выбранные профили"
-                className="inline-flex items-center gap-1 rounded-md border border-indigo-200 dark:border-indigo-500/40 bg-indigo-50/70 dark:bg-indigo-500/15 px-2 py-1 text-[11px] font-medium text-indigo-700 dark:text-indigo-200 hover:bg-indigo-100 dark:hover:bg-indigo-500/25 cursor-pointer"
-              >
-                <Send className="h-3 w-3" />
-                В профили…
-              </button>
-            )}
+          </div>
+        </td>
 
+        {/* 7. Действия со строкой */}
+        <td className="px-3 py-2 align-middle text-right">
+          <div className="inline-flex items-center justify-end gap-0.5">
             <button
               type="button"
               onClick={() => onToggleAdv(opUid)}
-              className="ml-auto inline-flex items-center gap-1 rounded-lg border border-slate-200 bg-slate-50 px-2.5 py-1 text-[11px] font-medium text-slate-600 hover:bg-slate-100 cursor-pointer"
+              title="Тайминги старта и теги сценария k6"
+              className={cn(
+                'inline-flex items-center gap-1 rounded-md px-1.5 py-1 text-[11px] font-medium transition-colors cursor-pointer',
+                advOpen || advCount > 0
+                  ? 'bg-indigo-50 text-indigo-700 dark:bg-indigo-500/20 dark:text-indigo-200'
+                  : 'text-slate-400 hover:bg-slate-100 hover:text-slate-700 dark:hover:bg-[#1c263a] dark:hover:text-slate-200'
+              )}
             >
-              <Settings2 className="h-3.5 w-3.5 text-slate-500" />
-              Доп. параметры k6
-              {advCount > 0 && <Badge variant="info">{advCount}</Badge>}
+              <Settings2 className="h-3.5 w-3.5" />
+              {advCount > 0 && <span className="font-mono tabular-nums text-[10px]">{advCount}</span>}
             </button>
+            {canEdit && (
+              <>
+                <button
+                  type="button"
+                  title="Скопировать сценарий"
+                  onClick={() => onCopyScenario(idx)}
+                  className="rounded-md p-1 text-slate-400 hover:bg-slate-100 hover:text-slate-700 dark:hover:bg-[#1c263a] dark:hover:text-slate-200 cursor-pointer"
+                >
+                  <ClipboardCopy className="h-3.5 w-3.5" />
+                </button>
+                {hasCopiedScenario && (
+                  <button
+                    type="button"
+                    title="Вставить скопированный сценарий"
+                    onClick={() => onPasteScenario(idx)}
+                    className="rounded-md p-1 text-indigo-600 dark:text-indigo-400 hover:bg-indigo-50 dark:hover:bg-indigo-500/15 cursor-pointer"
+                  >
+                    <ClipboardPaste className="h-3.5 w-3.5" />
+                  </button>
+                )}
+                <button
+                  type="button"
+                  title="Дублировать сценарий для этой функции"
+                  onClick={() => onDuplicateOp(idx)}
+                  className="rounded-md p-1 text-slate-400 hover:bg-slate-100 hover:text-slate-700 dark:hover:bg-[#1c263a] dark:hover:text-slate-200 cursor-pointer"
+                >
+                  <Copy className="h-3.5 w-3.5" />
+                </button>
+                {canRemove && (
+                  <button
+                    type="button"
+                    title="Удалить дополнительный сценарий"
+                    onClick={() => onRemoveOp(idx)}
+                    className="rounded-md p-1 text-slate-400 hover:bg-rose-50 hover:text-rose-600 dark:hover:bg-rose-500/15 dark:hover:text-rose-400 cursor-pointer"
+                  >
+                    <Trash2 className="h-3.5 w-3.5" />
+                  </button>
+                )}
+              </>
+            )}
           </div>
+        </td>
+      </tr>
 
-          {advOpen && (
-            <fieldset disabled={!canEdit} className="rounded-xl border border-slate-200 bg-slate-50/60 p-3 space-y-3">
-              <div className="grid grid-cols-1 sm:grid-cols-3 gap-2.5">
-                <div>
-                  <label className="block text-[11px] text-slate-500 mb-0.5">
-                    Задержка старта (startTime)
-                  </label>
-                  <Input
-                    value={sc.startTime ?? ''}
-                    disabled={!canEdit}
-                    onChange={(e) => onUpdateScenario(idx, { startTime: e.target.value })}
-                    placeholder="0s (сразу)"
-                    className="h-7 text-xs font-mono bg-white"
-                  />
+      {/* Вложенная панель ступеней, пула VU и доп. параметров сценария */}
+      {showDrawer && (
+        <tr className="bg-slate-50/60 dark:bg-[#0c111c]">
+          <td colSpan={7} className="px-4 py-3 space-y-2.5">
+            {!collapsed && hasPacingFields && (
+              <fieldset disabled={!canEdit} className="space-y-2.5">
+                <div className="flex flex-wrap items-center gap-3 text-xs">
+                  {ex === 'ramping-arrival-rate' && (
+                    <div className="inline-flex items-center gap-1.5">
+                      <span className="text-[11px] text-slate-500 dark:text-slate-400">Старт (startRate):</span>
+                      <FormulaInput
+                        value={sc.startRate ?? 0}
+                        onChange={(v) => onUpdateScenario(idx, { startRate: v })}
+                        suffix={unit}
+                        className="w-28"
+                      />
+                    </div>
+                  )}
+
+                  {isArrival && (
+                    <>
+                      <div className="inline-flex items-center gap-1.5">
+                        <span className="text-[11px] text-slate-500 dark:text-slate-400">Интервал:</span>
+                        <Input
+                          value={sc.timeUnit ?? '1s'}
+                          onChange={(e) => onUpdateScenario(idx, { timeUnit: e.target.value })}
+                          className="h-7.5 w-18 px-2 text-xs font-mono tabular-nums"
+                        />
+                      </div>
+                      <div className="inline-flex items-center gap-1.5">
+                        <span className="text-[11px] text-slate-500 dark:text-slate-400">preAlloc VU / ген.:</span>
+                        <FormulaInput
+                          value={sc.preAllocatedVUs ?? 20}
+                          integer
+                          min={1}
+                          onChange={(v) => onUpdateScenario(idx, { preAllocatedVUs: v })}
+                          className="w-22"
+                        />
+                      </div>
+                      <div className="inline-flex items-center gap-1.5">
+                        <span className="text-[11px] text-slate-500 dark:text-slate-400">maxVUs / ген.:</span>
+                        <FormulaInput
+                          value={sc.maxVUs ?? 100}
+                          integer
+                          min={1}
+                          onChange={(v) => onUpdateScenario(idx, { maxVUs: v })}
+                          className="w-24"
+                        />
+                      </div>
+                    </>
+                  )}
+
+                  {ex === 'ramping-vus' && (
+                    <div className="inline-flex items-center gap-1.5">
+                      <span className="text-[11px] text-slate-500 dark:text-slate-400">Стартовые VU:</span>
+                      <FormulaInput
+                        value={sc.startVUs ?? 0}
+                        integer
+                        min={0}
+                        onChange={(v) => onUpdateScenario(idx, { startVUs: v })}
+                        suffix="VU"
+                        className="w-24"
+                      />
+                    </div>
+                  )}
+
+                  {ex === 'externally-controlled' && (
+                    <div className="inline-flex items-center gap-2">
+                      <span className="text-[11px] text-slate-500 dark:text-slate-400">maxVUs / ген.:</span>
+                      <FormulaInput
+                        value={sc.maxVUs ?? 50}
+                        integer
+                        min={1}
+                        onChange={(v) => onUpdateScenario(idx, { maxVUs: v })}
+                        suffix="VU"
+                        className="w-24"
+                      />
+                      {generatorCount > 1 && (
+                        <span className="text-[11px] text-slate-500 dark:text-slate-400 tabular-nums">
+                          Потолок на {generatorCount} ген.:{' '}
+                          <b className="text-slate-800 dark:text-slate-200">
+                            {Math.max(Number(sc.vus ?? 10) || 0, (Number(sc.maxVUs ?? 50) || 0) * generatorCount)}
+                          </b>{' '}
+                          VU
+                        </span>
+                      )}
+                    </div>
+                  )}
                 </div>
-                <div>
-                  <label className="block text-[11px] text-slate-500 mb-0.5">
-                    Ожидание завершения (gracefulStop)
-                  </label>
-                  <Input
-                    value={sc.gracefulStop ?? ''}
-                    disabled={!canEdit}
-                    onChange={(e) => onUpdateScenario(idx, { gracefulStop: e.target.value })}
-                    placeholder="30s"
-                    className="h-7 text-xs font-mono bg-white"
+
+                {isRamping && (
+                  <StageConstructor
+                    key={stageKey}
+                    executor={ex}
+                    timeUnit={sc.timeUnit || '1s'}
+                    startVal={Number(isArrival ? sc.startRate : sc.startVUs) || 0}
+                    stages={sc.stages || []}
+                    warmupStagesCount={Number(sc.warmup?.stages) > 0 ? 1 : 0}
+                    globalWarmupDur={warmupDur}
+                    onChangeStages={(nextStages) => onUpdateScenario(idx, { stages: nextStages })}
                   />
+                )}
+              </fieldset>
+            )}
+
+            {showAdvInsideDrawer && (
+              <fieldset
+                disabled={!canEdit}
+                className="rounded-xl border border-slate-200/90 bg-white dark:border-[#232e44] dark:bg-[#111723] p-3 space-y-2.5"
+              >
+                <div className="flex items-center justify-between">
+                  <span className="text-[11px] font-semibold uppercase tracking-wider text-slate-500 dark:text-slate-400">
+                    Тайминги старта и локальные теги сценария ({op.name || op.execFn})
+                  </span>
+                  {(advOpen || (!collapsed && !hasPacingFields)) && (
+                    <button
+                      type="button"
+                      onClick={() => {
+                        if (advOpen) onToggleAdv(opUid);
+                        if (!collapsed && !hasPacingFields) onToggleCollapse(opUid);
+                      }}
+                      className="text-slate-400 hover:text-slate-600 dark:hover:text-slate-200 cursor-pointer"
+                    >
+                      <X className="h-3.5 w-3.5" />
+                    </button>
+                  )}
                 </div>
-                {ex === 'ramping-vus' && (
+                <div className="grid grid-cols-1 sm:grid-cols-3 gap-2.5">
                   <div>
-                    <label className="block text-[11px] text-slate-500 mb-0.5">
-                      Плавное снижение VU (gracefulRampDown)
+                    <label className="block text-[11px] text-slate-500 dark:text-slate-400 mb-0.5">
+                      Задержка старта (startTime)
                     </label>
                     <Input
-                      value={sc.gracefulRampDown ?? ''}
+                      value={sc.startTime ?? ''}
                       disabled={!canEdit}
-                      onChange={(e) => onUpdateScenario(idx, { gracefulRampDown: e.target.value })}
-                      placeholder="30s"
-                      className="h-7 text-xs font-mono bg-white"
+                      onChange={(e) => onUpdateScenario(idx, { startTime: e.target.value })}
+                      placeholder="0s"
+                      className="h-7.5 text-xs font-mono tabular-nums"
                     />
                   </div>
-                )}
-              </div>
+                  <div>
+                    <label className="block text-[11px] text-slate-500 dark:text-slate-400 mb-0.5">
+                      Ожидание завершения (gracefulStop)
+                    </label>
+                    <Input
+                      value={sc.gracefulStop ?? ''}
+                      disabled={!canEdit}
+                      onChange={(e) => onUpdateScenario(idx, { gracefulStop: e.target.value })}
+                      placeholder="30s"
+                      className="h-7.5 text-xs font-mono tabular-nums"
+                    />
+                  </div>
+                  {ex === 'ramping-vus' && (
+                    <div>
+                      <label className="block text-[11px] text-slate-500 dark:text-slate-400 mb-0.5">
+                        Плавное снижение VU (gracefulRampDown)
+                      </label>
+                      <Input
+                        value={sc.gracefulRampDown ?? ''}
+                        disabled={!canEdit}
+                        onChange={(e) => onUpdateScenario(idx, { gracefulRampDown: e.target.value })}
+                        placeholder="30s"
+                        className="h-7.5 text-xs font-mono tabular-nums"
+                      />
+                    </div>
+                  )}
+                </div>
 
-              <div className="grid grid-cols-1 md:grid-cols-2 gap-3 pt-1 border-t border-slate-200/70">
-                {(['env', 'tags'] as const).map((kvField) => {
-                  const rows = kvField === 'env' ? envList : tagsList;
-                  return (
-                    <div key={kvField} className="space-y-1.5">
-                      <div className="flex items-center justify-between">
-                        <span className="text-[11px] font-semibold text-slate-600">
-                          {kvField === 'env'
-                            ? 'Локальные переменные сценария (env)'
-                            : 'Теги метрик сценария (tags)'}
-                        </span>
-                        {canEdit && (
-                          <button
-                            type="button"
-                            onClick={() => {
-                              onUpdateScenarioKvRows(idx, kvField, [...rows, { k: '', v: '' }]);
-                            }}
-                            className="text-[11px] font-medium text-indigo-600 hover:underline cursor-pointer"
-                          >
-                            + Добавить
-                          </button>
-                        )}
-                      </div>
-                      {rows.map((row, pIdx) => (
-                        <div key={pIdx} className="flex items-center gap-1.5">
-                          <Input
-                            value={row.k}
-                            disabled={!canEdit}
-                            onChange={(e) => {
-                              const nextRows = rows.map((r, rIdx) =>
-                                rIdx === pIdx ? { ...r, k: e.target.value } : r
-                              );
-                              onUpdateScenarioKvRows(idx, kvField, nextRows);
-                            }}
-                            placeholder={kvField === 'env' ? 'KEY' : 'tag'}
-                            className="h-7 w-36 font-mono text-xs bg-white"
-                          />
-                          <Input
-                            value={row.v}
-                            disabled={!canEdit}
-                            onChange={(e) => {
-                              const nextRows = rows.map((r, rIdx) =>
-                                rIdx === pIdx ? { ...r, v: e.target.value } : r
-                              );
-                              onUpdateScenarioKvRows(idx, kvField, nextRows);
-                            }}
-                            placeholder="значение"
-                            className="h-7 flex-1 font-mono text-xs bg-white"
-                          />
+                <div className="grid grid-cols-1 md:grid-cols-2 gap-3 pt-2 border-t border-slate-100 dark:border-[#1e283c]">
+                  {(['env', 'tags'] as const).map((kvField) => {
+                    const rows = kvField === 'env' ? envList : tagsList;
+                    return (
+                      <div key={kvField} className="space-y-1.5">
+                        <div className="flex items-center justify-between">
+                          <span className="text-[11px] font-semibold text-slate-600 dark:text-slate-300">
+                            {kvField === 'env' ? 'Локальные переменные (env)' : 'Теги метрик (tags)'}
+                          </span>
                           {canEdit && (
                             <button
                               type="button"
-                              onClick={() => {
-                                const nextRows = rows.filter((_, rIdx) => rIdx !== pIdx);
-                                onUpdateScenarioKvRows(idx, kvField, nextRows);
-                              }}
-                              className="text-slate-400 hover:text-rose-600 cursor-pointer"
+                              onClick={() => onUpdateScenarioKvRows(idx, kvField, [...rows, { k: '', v: '' }])}
+                              className="text-[11px] font-medium text-indigo-600 dark:text-indigo-400 hover:underline cursor-pointer"
                             >
-                              <X className="h-3.5 w-3.5" />
+                              + Добавить
                             </button>
                           )}
                         </div>
-                      ))}
-                    </div>
-                  );
-                })}
-              </div>
-            </fieldset>
-          )}
-        </CardBody>
+                        {rows.map((row, pIdx) => (
+                          <div key={pIdx} className="flex items-center gap-1.5">
+                            <Input
+                              value={row.k}
+                              disabled={!canEdit}
+                              onChange={(e) => {
+                                const nextRows = rows.map((r, rIdx) =>
+                                  rIdx === pIdx ? { ...r, k: e.target.value } : r
+                                );
+                                onUpdateScenarioKvRows(idx, kvField, nextRows);
+                              }}
+                              placeholder={kvField === 'env' ? 'KEY' : 'tag'}
+                              className="h-7.5 w-36 font-mono text-xs"
+                            />
+                            <Input
+                              value={row.v}
+                              disabled={!canEdit}
+                              onChange={(e) => {
+                                const nextRows = rows.map((r, rIdx) =>
+                                  rIdx === pIdx ? { ...r, v: e.target.value } : r
+                                );
+                                onUpdateScenarioKvRows(idx, kvField, nextRows);
+                              }}
+                              placeholder="значение"
+                              className="h-7.5 flex-1 font-mono text-xs"
+                            />
+                            {canEdit && (
+                              <button
+                                type="button"
+                                onClick={() => {
+                                  const nextRows = rows.filter((_, rIdx) => rIdx !== pIdx);
+                                  onUpdateScenarioKvRows(idx, kvField, nextRows);
+                                }}
+                                className="text-slate-400 hover:text-rose-600 dark:hover:text-rose-400 cursor-pointer"
+                              >
+                                <X className="h-3.5 w-3.5" />
+                              </button>
+                            )}
+                          </div>
+                        ))}
+                      </div>
+                    );
+                  })}
+                </div>
+              </fieldset>
+            )}
+          </td>
+        </tr>
       )}
-    </Card>
+    </React.Fragment>
   );
 });
 
@@ -1265,10 +1327,62 @@ function LoadStudioPageInner() {
   const hydratedTargetKeyRef = useRef<string>('');
   const [hydratedTargetKey, setHydratedTargetKey] = useState<string>('');
 
+  // Mode switcher (Constructor vs Expert k6 JSON)
+  const [studioMode, setStudioMode] = useState<'constructor' | 'expert'>('constructor');
+
+  // Progressive disclosure state for secondary sections
+  const [secOpen, setSecOpen] = useState<{
+    env: boolean;
+    stop: boolean;
+    data: boolean;
+    runtime: boolean;
+  }>({
+    env: false,
+    stop: false,
+    data: false,
+    runtime: false,
+  });
+
+  // Command bar popovers & Create Profile modal
+  const [profilePickerOpen, setProfilePickerOpen] = useState(false);
+  const [pickerSearch, setPickerSearch] = useState('');
+  const profilePickerRef = useRef<HTMLDivElement | null>(null);
+
+  const [actionsMenuOpen, setActionsMenuOpen] = useState(false);
+  const actionsMenuRef = useRef<HTMLDivElement | null>(null);
+
+  const [createProfileModal, setCreateProfileModal] = useState<{ name: string; folder: string } | null>(null);
+
   const invalidateScheduleCatalogCaches = useCallback(() => {
     qc.invalidateQueries({ queryKey: ['schedule-catalog-for-batch'] });
     qc.invalidateQueries({ queryKey: ['schedule'] });
   }, [qc]);
+
+  // Close command bar popovers on outside click / Escape
+  useEffect(() => {
+    if (!profilePickerOpen && !actionsMenuOpen) return;
+    const onMouseDown = (e: MouseEvent) => {
+      const target = e.target as Node;
+      if (profilePickerOpen && profilePickerRef.current && !profilePickerRef.current.contains(target)) {
+        setProfilePickerOpen(false);
+      }
+      if (actionsMenuOpen && actionsMenuRef.current && !actionsMenuRef.current.contains(target)) {
+        setActionsMenuOpen(false);
+      }
+    };
+    const onKeyDown = (e: KeyboardEvent) => {
+      if (e.key === 'Escape' && openModalStack.length === 0) {
+        setProfilePickerOpen(false);
+        setActionsMenuOpen(false);
+      }
+    };
+    window.addEventListener('mousedown', onMouseDown);
+    window.addEventListener('keydown', onKeyDown);
+    return () => {
+      window.removeEventListener('mousedown', onMouseDown);
+      window.removeEventListener('keydown', onKeyDown);
+    };
+  }, [profilePickerOpen, actionsMenuOpen]);
 
   // Scenario clipboard (sessionStorage)
   const [copiedScenario, setCopiedScenario] = useState<{ executor: string; scenario: any } | null>(() => {
@@ -1331,8 +1445,7 @@ function LoadStudioPageInner() {
   const [importShift, setImportShift] = useState(true);
   const [importing, setImporting] = useState(false);
 
-  // Advanced k6 JSON config & requirements
-  const [advOpen, setAdvOpen] = useState(false);
+  // Expert k6 JSON config & requirements
   const [editedConfig, setEditedConfig] = useState('');
   const [reqInfo, setReqInfo] = useState<{ maxVus: string; totalDuration: string } | null>(null);
   const [reqLoading, setReqLoading] = useState(false);
@@ -1385,7 +1498,7 @@ function LoadStudioPageInner() {
     const nextEnvRows = entries.length > 0 ? entries : [{ k: '', v: '' }];
     setEnvRows(nextEnvRows);
     setEnvRawText(formatEnvRows(entries));
-    setStop({
+    const nextStop = {
       rateEnabled: true,
       minRatePct: 90,
       droppedEnabled: false,
@@ -1398,8 +1511,10 @@ function LoadStudioPageInner() {
       extraStepOnMaxSearch: true,
       customChecks: [],
       ...(f.stop || {}),
-    });
-    setDataFiles(f.dataFiles || []);
+    };
+    setStop(nextStop);
+    const nextDataFiles = f.dataFiles || [];
+    setDataFiles(nextDataFiles);
     setProfileName(st.loadedProfileName || '');
     setProfileFolder(st.loadedProfileFolder || '');
 
@@ -1440,15 +1555,31 @@ function LoadStudioPageInner() {
     dirtyRef.current = false;
     setDirty(false);
     setAdvScenarioOpen({});
+
+    // Auto-expand ramping rows when script has <= 4 operations; collapse others into clean table rows
+    const col: Record<string, boolean> = {};
     if (nextOps.length > 4) {
-      const col: Record<string, boolean> = {};
       nextOps.forEach((o: any) => {
         col[o._uid] = true;
       });
-      setCollapsedOps(col);
     } else {
-      setCollapsedOps({});
+      nextOps.forEach((o: any) => {
+        if (!isRampingExecutor(o.executor || 'ramping-arrival-rate')) {
+          col[o._uid] = true;
+        }
+      });
     }
+    setCollapsedOps(col);
+
+    // Progressive disclosure: auto-expand secondary cards that contain configured items
+    const hasProm = Array.isArray(nextStop.customChecks) && nextStop.customChecks.some((c: any) => c?.name?.trim() || c?.promql?.trim());
+    const hasRuntimeExtras = nextOps.some((o: any) => countOpAdvFields(o) > 0);
+    setSecOpen({
+      env: entries.length > 0,
+      stop: hasProm,
+      data: nextDataFiles.length > 0,
+      runtime: hasRuntimeExtras,
+    });
   }, []);
 
   useEffect(() => {
@@ -1574,9 +1705,13 @@ function LoadStudioPageInner() {
     }
   };
 
-  const handleSaveProfile = async (asNew = false): Promise<string | null> => {
+  const handleSaveProfile = async (
+    asNew = false,
+    overrideMeta?: { name: string; folder: string }
+  ): Promise<string | null> => {
     if (!validateWarmupDuration()) return null;
-    let name = profileName.trim();
+    let name = (overrideMeta ? overrideMeta.name : profileName).trim();
+    const folder = (overrideMeta ? overrideMeta.folder : profileFolder).trim();
     if (!name) {
       toast.error('Введите название профиля');
       return null;
@@ -1588,7 +1723,7 @@ function LoadStudioPageInner() {
         profilesList.map((p: any) => String(p.name || '').trim().toLowerCase())
       );
       const curLoadedName = String(loadState?.loadedProfileName || '').trim();
-      if (curLoadedName && name.toLowerCase() === curLoadedName.toLowerCase()) {
+      if (!overrideMeta && curLoadedName && name.toLowerCase() === curLoadedName.toLowerCase()) {
         let candidate = `${name} (копия)`;
         let seq = 2;
         while (existingNames.has(candidate.toLowerCase())) {
@@ -1596,7 +1731,6 @@ function LoadStudioPageInner() {
           seq++;
         }
         name = candidate;
-        setProfileName(name);
       }
     }
 
@@ -1625,12 +1759,14 @@ function LoadStudioPageInner() {
         method: 'POST',
         body: {
           profileName: name,
-          folder: profileFolder.trim(),
+          folder,
           profileId: targetProfileId,
           ...payload,
         },
       });
       toast.success(res.message || (asNew ? 'Новый профиль создан' : 'Профиль сохранён'));
+      setProfileName(name);
+      setProfileFolder(folder);
       dirtyRef.current = false;
       isRawConfigDirtyRef.current = false;
       setDirty(false);
@@ -1664,8 +1800,9 @@ function LoadStudioPageInner() {
     }
   };
 
-  const handleSaveRawConfig = async () => {
-    if (loadState?.loadedProfileId != null) return;
+  const handleSaveRawConfig = async (): Promise<boolean> => {
+    if (loadState?.loadedProfileId != null) return false;
+    setSaving(true);
     try {
       const res = await apiFetch(`/api/v1/scripts/${id}/load/k6-config`, {
         method: 'POST',
@@ -1675,8 +1812,12 @@ function LoadStudioPageInner() {
       isRawConfigDirtyRef.current = false;
       setEditedConfig(res.plan?.configJson || '');
       qc.setQueryData(['script-load', id, profileParam], res);
+      return true;
     } catch (err: any) {
       toast.error(err.message);
+      return false;
+    } finally {
+      setSaving(false);
     }
   };
 
@@ -1684,9 +1825,12 @@ function LoadStudioPageInner() {
   const saveActionRef = useRef<() => void>(() => {});
   saveActionRef.current = () => {
     if (saving || !canEdit) return;
-    if (loadState?.loadedProfileId) void handleSaveProfile();
-    else if (!dirty && isRawConfigDirty && loadState?.plan?.configJson) void handleSaveRawConfig();
-    else void handleSaveBase();
+    if (loadState?.loadedProfileId) void handleSaveProfile(false);
+    else if ((studioMode === 'expert' || !dirty) && isRawConfigDirty && loadState?.plan?.configJson) {
+      void handleSaveRawConfig();
+    } else {
+      void handleSaveBase();
+    }
   };
 
   useEffect(() => {
@@ -1701,7 +1845,29 @@ function LoadStudioPageInner() {
     return () => window.removeEventListener('keydown', onKeyDown);
   }, []);
 
+  const openCreateProfileModal = () => {
+    setActionsMenuOpen(false);
+    setProfilePickerOpen(false);
+    const profilesList: any[] = loadState?.profiles || [];
+    const existingNames = new Set(profilesList.map((p: any) => String(p.name || '').trim().toLowerCase()));
+    const baseName = (profileName || loadState?.loadedProfileName || '').trim();
+    let suggested = '';
+    if (baseName) {
+      suggested = `${baseName} (копия)`;
+      let seq = 2;
+      while (existingNames.has(suggested.toLowerCase())) {
+        suggested = `${baseName} (копия ${seq})`;
+        seq++;
+      }
+    }
+    setCreateProfileModal({
+      name: suggested,
+      folder: (profileFolder || loadState?.loadedProfileFolder || '').trim(),
+    });
+  };
+
   const openPushFor = (section?: BasePushSectionKey) => {
+    setActionsMenuOpen(false);
     if (section) {
       setBasePushInitialSections({
         sla: section === 'sla',
@@ -1789,7 +1955,7 @@ function LoadStudioPageInner() {
   const opsLoadFingerprint = useMemo(() => buildOpsLoadFingerprint(ops), [ops]);
   const stableLoadOps = useMemo(() => opsRef.current, [opsLoadFingerprint]);
 
-  // Accurate Piecewise-Linear Live Chart & KPI computation (with concurrent cluster peaks across timelineSamples)
+  // Accurate Piecewise-Linear Live Chart & KPI computation
   const kpiAndChart = useMemo(() => {
     const active = stableLoadOps.filter((o) => o.enabled);
     let maxDurSec = 0;
@@ -1950,7 +2116,6 @@ function LoadStudioPageInner() {
       pointHoverRadius: 4,
     }));
 
-    // Разметка ступеней: выбираем операцию с наибольшим числом ступеней для активной шкалы
     let stepSpans: LinearStepSpan[] = [];
     for (const o of active) {
       const ex = o.executor || 'ramping-arrival-rate';
@@ -2029,6 +2194,7 @@ function LoadStudioPageInner() {
 
   const switchExecutor = useCallback((idx: number, nextEx: string) => {
     const { warmupOn: wOn, warmupDur: wDur } = warmupStateRef.current;
+    const targetUid = opsRef.current[idx]?._uid;
     setOps((prev) =>
       prev.map((item, i) => {
         if (i !== idx) return item;
@@ -2045,6 +2211,9 @@ function LoadStudioPageInner() {
         return applyWarmupTransitionToOp({ ...item, executor: nextEx, scenario: merged }, wOn, wDur);
       })
     );
+    if (isRampingExecutor(nextEx) && targetUid) {
+      setCollapsedOps((cp) => ({ ...cp, [targetUid]: false }));
+    }
     setDirty(true);
   }, []);
 
@@ -2142,18 +2311,6 @@ function LoadStudioPageInner() {
     setDirty(true);
   }, []);
 
-  const openPushSla = useCallback(() => {
-    setBasePushInitialSections({
-      sla: true,
-      env: false,
-      stop: false,
-      warmup: false,
-      data: false,
-      generators: false,
-    });
-    setBasePushModalOpen(true);
-  }, []);
-
   const execFnCounts = useMemo(() => {
     const counts: Record<string, number> = {};
     ops.forEach((o) => {
@@ -2163,7 +2320,7 @@ function LoadStudioPageInner() {
     return counts;
   }, [ops]);
 
-  // Единый стабильный плагин зон прогрева и разметки ступеней (С1, С2, С3...) через ref без пересоздания canvas
+  // Stable Chart.js linear zones & steps plugin
   const chartZonesDelegateRef = useRef(
     createLinearZonesAndStepsPlugin(kpiAndChart.zones, kpiAndChart.stepSpans, isDark)
   );
@@ -2257,6 +2414,25 @@ function LoadStudioPageInner() {
     return (p.name || '').toLowerCase().includes(q) || fn.toLowerCase().includes(q);
   });
 
+  // Grouped profiles for fast top command bar dropdown
+  const pickerFilteredProfiles = sortedProfiles.filter((p: any) => {
+    const q = pickerSearch.trim().toLowerCase();
+    if (!q) return true;
+    const fn = (p.folder || '').trim();
+    return (p.name || '').toLowerCase().includes(q) || fn.toLowerCase().includes(q);
+  });
+  const pickerGroups: { folder: string; items: any[] }[] = [];
+  const rootPickerItems = pickerFilteredProfiles.filter((p: any) => !(p.folder || '').trim());
+  if (rootPickerItems.length > 0) {
+    pickerGroups.push({ folder: '', items: rootPickerItems });
+  }
+  for (const fn of folderNames) {
+    const inFolder = pickerFilteredProfiles.filter((p: any) => (p.folder || '').trim() === fn);
+    if (inFolder.length > 0) {
+      pickerGroups.push({ folder: fn, items: inFolder });
+    }
+  }
+
   const enabledOpsErrorLimits = ops
     .filter((o: any) => o.enabled !== false)
     .map((o: any) => Number(o.maxErrorPct ?? 1))
@@ -2265,10 +2441,10 @@ function LoadStudioPageInner() {
     enabledOpsErrorLimits.length === 0
       ? 'из SLA операций'
       : Math.min(...enabledOpsErrorLimits) === Math.max(...enabledOpsErrorLimits)
-      ? `порог из SLA: ≤ ${enabledOpsErrorLimits[0]}%`
-      : `пороги из SLA: ${Math.min(...enabledOpsErrorLimits)}–${Math.max(...enabledOpsErrorLimits)}%`;
+      ? `≤ ${enabledOpsErrorLimits[0]}% (из SLA)`
+      : `${Math.min(...enabledOpsErrorLimits)}–${Math.max(...enabledOpsErrorLimits)}% (из SLA)`;
 
-  const anyExpandedOp = ops.some((o) => o.enabled && !collapsedOps[o._uid]);
+  const anyExpandedOp = ops.some((o) => !collapsedOps[o._uid] || advScenarioOpen[o._uid]);
 
   const toggleCollapseAllOps = () => {
     if (anyExpandedOp) {
@@ -2277,6 +2453,7 @@ function LoadStudioPageInner() {
         next[o._uid] = true;
       });
       setCollapsedOps(next);
+      setAdvScenarioOpen({});
     } else {
       setCollapsedOps({});
     }
@@ -2310,31 +2487,100 @@ function LoadStudioPageInner() {
     toast.success(`Подставлен секрет ${token}`);
   };
 
-  const envCount =
-    envMode === 'raw' ? parseEnvText(envRawText).length : envRows.filter((r) => r.k.trim()).length;
+  const activeEnvEntries = envMode === 'raw' ? parseEnvText(envRawText) : envRows.filter((r) => r.k.trim());
+  const envCount = activeEnvEntries.length;
+  const envPreviewKeys = activeEnvEntries
+    .slice(0, 4)
+    .map((r) => r.k.trim())
+    .join(', ');
 
+  const promChecks = stop.customChecks || [];
+  const promActiveCount = promChecks.filter((c: any) => c.stepSla !== false || c.autoStop).length;
+  const k6StopActiveCount =
+    (stop.rateEnabled ? 1 : 0) +
+    (stop.droppedEnabled ? 1 : 0) +
+    (stop.percentileEnabled ? 1 : 0) +
+    (stop.errorsEnabled ? 1 : 0);
+  const totalActiveChecks = k6StopActiveCount + promActiveCount;
   const stopEtaSec = Math.max(1, Number(stop.consecutive) || 4) * 15;
+
+  const totalScenarioAdvCount = ops.reduce((sum, o) => sum + countOpAdvFields(o), 0);
+
+  const displayProfileName = (profileName || loadedProfileName || '').trim();
+  const displayProfileFolder = (profileFolder || loadedProfileFolder || '').trim();
+
+  const handleSelectProfile = async (targetProfileId: number | null) => {
+    const currentId = loadedProfileId ?? null;
+    if (currentId !== targetProfileId) {
+      const ok = await confirmDiscardIfDirty(canEdit && hasUnsavedChanges, confirm);
+      if (!ok) return;
+    }
+    setProfilePickerOpen(false);
+    if (targetProfileId == null) {
+      setSearchParams({});
+    } else {
+      setSearchParams({ profile: String(targetProfileId) });
+    }
+  };
+
+  const handleDeleteLoadedProfile = async () => {
+    if (!loadedProfileId) return;
+    setActionsMenuOpen(false);
+    const ok = await confirm({
+      title: 'Удалить профиль?',
+      message: `Профиль «${displayProfileName || loadedProfileName}» будет удалён безвозвратно.`,
+    });
+    if (!ok) return;
+    await apiFetch(`/api/v1/scripts/${id}/load/profile/${loadedProfileId}/delete`, { method: 'POST' });
+    setSelectedProfIds((prev) => {
+      if (!prev.has(loadedProfileId)) return prev;
+      const next = new Set(prev);
+      next.delete(loadedProfileId);
+      return next;
+    });
+    setSearchParams({});
+    qc.invalidateQueries({ queryKey: ['script-load', id] });
+    invalidateScheduleCatalogCaches();
+    toast.success('Профиль удалён');
+  };
+
+  const handleWriteCurrentToBase = async () => {
+    setActionsMenuOpen(false);
+    const ok = await confirm({
+      title: 'Записать настройки в базовый профиль?',
+      message: `Базовая нагрузка скрипта будет перезаписана параметрами из «${displayProfileName || 'текущего профиля'}».`,
+      confirmText: 'Перезаписать базовый',
+      variant: 'warning',
+    });
+    if (!ok) return;
+    await handleSaveBase();
+  };
 
   const handleLaunchClick = async () => {
     const targetUrl = loadedProfileId
       ? `/scripts/${script.id}/run?profile=${loadedProfileId}`
       : `/scripts/${script.id}/run`;
-    if (!dirty) {
+    if (!hasUnsavedChanges) {
       void requestGuardedNavigate(targetUrl, navigate);
       return;
     }
     const saveFirst = await confirm({
       title: 'Сохранить изменения перед запуском?',
       message:
-        'В конструкторе нагрузки есть несохранённые правки. Сохранить их сейчас, чтобы запуск прошёл с актуальными параметрами?',
-      confirmText: 'Сохранить и перейти к запуску',
+        'Есть несохранённые правки. Сохранить их сейчас, чтобы запуск прошёл с актуальными параметрами?',
+      confirmText: 'Сохранить и запустить',
       variant: 'primary',
     });
     if (!saveFirst) return;
-    if (loadedProfileId || profileName.trim()) {
-      const savedPid = await handleSaveProfile();
+    if (loadedProfileId) {
+      const savedPid = await handleSaveProfile(false);
       if (savedPid) {
         navigate(`/scripts/${script.id}/run?profile=${savedPid}`);
+      }
+    } else if (!dirty && isRawConfigDirty && plan?.configJson) {
+      const ok = await handleSaveRawConfig();
+      if (ok) {
+        navigate(`/scripts/${script.id}/run`);
       }
     } else {
       const ok = await handleSaveBase();
@@ -2345,21 +2591,17 @@ function LoadStudioPageInner() {
   };
 
   return (
-    <div className="space-y-4 pb-20">
-      <ScriptHead
-        script={script}
-        rightActions={
-          canEdit ? (
-            <Button variant="success" size="sm" loading={saving} onClick={handleLaunchClick}>
-              <Play className="h-3.5 w-3.5 fill-current" />
-              {loadedProfileName ? 'Запустить профиль' : 'Запустить'}
-            </Button>
-          ) : undefined
-        }
-      />
+    <div className="space-y-4 pb-10">
+      <ScriptHead script={script} />
+
+      <datalist id="load-profile-folders-datalist">
+        {folderNames.map((fn) => (
+          <option key={fn} value={fn} />
+        ))}
+      </datalist>
 
       {visiblePlanErrors.length > 0 && (
-        <div className="rounded-xl border border-rose-200 bg-rose-50 px-4 py-2.5 text-xs text-rose-800 space-y-1">
+        <div className="rounded-xl border border-rose-200 bg-rose-50 dark:border-rose-500/35 dark:bg-rose-500/10 px-4 py-2.5 text-xs text-rose-800 dark:text-rose-200 space-y-1">
           {visiblePlanErrors.map((e: string, i: number) => (
             <div key={i}>• {e}</div>
           ))}
@@ -2367,1307 +2609,383 @@ function LoadStudioPageInner() {
       )}
 
       {plan?.warnings?.length > 0 && (
-        <div className="rounded-xl border border-amber-200 bg-amber-50 px-4 py-2.5 text-xs text-amber-900 space-y-1">
+        <div className="rounded-xl border border-amber-200 bg-amber-50 dark:border-amber-500/35 dark:bg-amber-500/10 px-4 py-2.5 text-xs text-amber-900 dark:text-amber-200 space-y-1">
           {plan.warnings.map((w: string, i: number) => (
             <div key={i} className="flex items-start gap-1.5">
-              <AlertTriangle className="h-3.5 w-3.5 text-amber-600 shrink-0 mt-0.5" />
+              <AlertTriangle className="h-3.5 w-3.5 text-amber-600 dark:text-amber-400 shrink-0 mt-0.5" />
               <span>{w}</span>
             </div>
           ))}
         </div>
       )}
 
-      {/* Верхняя панель профилей нагрузки + быстрые якоря */}
-      <Card className="p-3 space-y-2.5">
-        <div className="flex flex-wrap items-center justify-between gap-3">
-          <div className="flex flex-wrap items-center gap-2">
-            <button
-              type="button"
-              onClick={() => setProfilesModalOpen(true)}
-              className="inline-flex items-center gap-2 rounded-xl border border-slate-300 bg-slate-50 px-3 py-1.5 text-sm font-semibold text-slate-800 hover:bg-slate-100 cursor-pointer"
-            >
-              <Layers className="h-4 w-4 text-indigo-600" />
-              <span>
-                {loadedProfileName
-                  ? loadedProfileFolder
-                    ? `${loadedProfileFolder} / ${loadedProfileName}`
-                    : `Профиль: ${loadedProfileName}`
-                  : '★ Базовый профиль скрипта'}
-              </span>
-              <Badge variant="info">{profiles.length}</Badge>
-              <ChevronDown className="h-3.5 w-3.5 text-slate-400" />
-            </button>
-
-            {canEdit && (
-              <div className="flex flex-wrap items-center gap-1.5">
-                <Input
-                  value={profileName}
-                  onChange={(e) => {
-                    setProfileName(e.target.value);
-                    setDirty(true);
-                  }}
-                  placeholder="Название профиля…"
-                  className="h-8 text-xs w-48"
-                />
-                <Input
-                  list="load-profile-folders-datalist"
-                  value={profileFolder}
-                  onChange={(e) => {
-                    setProfileFolder(e.target.value);
-                    setDirty(true);
-                  }}
-                  placeholder="Папка (необяз.)"
-                  title="Папка профиля (можно выбрать существующую или ввести новую)"
-                  className="h-8 text-xs w-40"
-                />
-                <datalist id="load-profile-folders-datalist">
-                  {folderNames.map((fn) => (
-                    <option key={fn} value={fn} />
-                  ))}
-                </datalist>
-                <Button variant="outline" size="sm" loading={saving} onClick={() => void handleSaveProfile(false)}>
-                  <Save className="h-3.5 w-3.5 text-emerald-600" />
-                  Сохранить профиль
-                </Button>
-                {loadedProfileId != null && (
-                  <Button
-                    variant="outline"
-                    size="sm"
-                    loading={saving}
-                    onClick={() => void handleSaveProfile(true)}
-                    title="Создать новый профиль с текущими настройками, не перезаписывая открытый профиль"
-                  >
-                    <Plus className="h-3.5 w-3.5 text-indigo-600" />
-                    Сохранить как новый
-                  </Button>
-                )}
-              </div>
-            )}
-          </div>
-
-          <div className="flex flex-wrap items-center gap-2">
-            <div className="flex items-center gap-1.5 text-xs text-slate-600">
-              <span>Генераторов:</span>
-              <FormulaInput
-                value={generatorCount}
-                integer
-                min={1}
-                disabled={!canEdit}
-                onChange={(v) => {
-                  if (!canEdit) return;
-                  setGeneratorCount(Math.max(1, Math.min(200, v)));
-                  setDirty(true);
-                }}
-                className="w-20"
-              />
-              {canEdit && loadedProfileId == null && profiles.length > 0 && (
-                <button
-                  type="button"
-                  title="Отправить число генераторов во все или выбранные профили"
-                  onClick={() => openPushFor('generators')}
-                  className="inline-flex items-center gap-1 rounded-md border border-indigo-200 dark:border-indigo-500/40 bg-indigo-50/70 dark:bg-indigo-500/15 px-2 py-1 text-[11px] font-medium text-indigo-700 dark:text-indigo-200 hover:bg-indigo-100 dark:hover:bg-indigo-500/25 cursor-pointer"
-                >
-                  <Send className="h-3 w-3" />
-                  В профили
-                </button>
-              )}
-            </div>
-            <Button variant="outline" size="sm" onClick={() => setImportModalOpen(true)}>
-              {canEdit ? <ArrowDownUp className="h-3.5 w-3.5" /> : <Download className="h-3.5 w-3.5" />}
-              {canEdit ? 'Импорт / экспорт' : 'Экспорт JSON'}
-            </Button>
-          </div>
-        </div>
-
-        {/* Навигация по разделам */}
-        <div className="flex flex-wrap items-center gap-1.5 pt-2 border-t border-slate-100 text-xs">
-          {[
-            { href: '#sec-chart', label: 'Профиль нагрузки' },
-            { href: '#sec-ops', label: `Операции (${kpiAndChart.activeCount}/${ops.length})` },
-            { href: '#sec-env', label: `Переменные (${envCount})` },
-            { href: '#sec-stop', label: `Автостоп и SLA (${(stop.customChecks || []).length})` },
-            ...(dataFiles.length > 0 ? [{ href: '#sec-data', label: `CSV данные (${dataFiles.length})` }] : []),
-            { href: '#sec-json', label: 'Итоговый JSON k6' },
-          ].map((nav) => (
-            <a
-              key={nav.href}
-              href={nav.href}
-              className="rounded-lg bg-slate-100/80 px-2.5 py-1 font-medium text-slate-600 hover:bg-indigo-50 hover:text-indigo-700 transition-colors"
-            >
-              {nav.label}
-            </a>
-          ))}
-          {canEdit && hasUnsavedChanges && (
-            <span className="ml-auto inline-flex items-center gap-1 rounded-full bg-amber-100 px-2.5 py-0.5 text-[11px] font-semibold text-amber-800">
-              ● Есть несохранённые правки (Ctrl+S)
-            </span>
-          )}
-        </div>
-      </Card>
-
-      {/* Быстрая адресная отправка разделов базового профиля во все или выбранные профили */}
-      {canEdit && loadedProfileId == null && profiles.length > 0 && (
-        <Card className="p-3 bg-indigo-50/40 dark:bg-indigo-500/10 border-indigo-200/70 dark:border-indigo-500/30">
-          <div className="flex flex-wrap items-center justify-between gap-2 text-xs">
-            <div className="flex flex-wrap items-center gap-2">
-              <Badge variant="info">
-                <Send className="h-3 w-3" />
-                Базовый профиль → в профили ({profiles.length})
-              </Badge>
-              <span className="text-slate-600 dark:text-slate-300">
-                Отправьте нужный раздел во все или выбранные профили (с добавлением/перезаписью или полной заменой):
-              </span>
-            </div>
-            <div className="flex flex-wrap items-center gap-1.5">
-              <Button variant="outline" size="xs" onClick={() => openPushFor('sla')}>
-                SLA операций
-              </Button>
-              <Button variant="outline" size="xs" onClick={() => openPushFor('env')}>
-                Переменные
-              </Button>
-              <Button variant="outline" size="xs" onClick={() => openPushFor('stop')}>
-                Автостоп и PromQL
-              </Button>
-              <Button size="xs" onClick={() => openPushFor()}>
-                <Send className="h-3.5 w-3.5" />
-                Настроить отправку…
-              </Button>
-            </div>
-          </div>
-        </Card>
-      )}
-
-      {/* Живой график + KPI + Общий прогрев */}
-      <div id="sec-chart" className="grid grid-cols-1 lg:grid-cols-12 gap-4 scroll-mt-4">
-        <Card className="lg:col-span-8 p-4 flex flex-col">
-          <div className="flex flex-wrap items-center justify-between gap-2 mb-3">
-            <div className="text-xs font-semibold text-slate-800 flex flex-wrap items-center gap-1.5">
-              <Activity className="h-4 w-4 text-indigo-600" />
-              Визуальный профиль нагрузки
-              {kpiAndChart.stepSpans.length >= 2 && (
-                <Badge variant="info">Ступеней: {kpiAndChart.stepSpans.length}</Badge>
-              )}
-              {kpiAndChart.warmupMin > 0 && (
-                <Badge variant="warning">Прогрев {warmupDur}</Badge>
-              )}
-            </div>
-            <div className="flex items-center gap-1.5">
-              {kpiAndChart.hasBothUnits && (
-                <div className="inline-flex rounded-lg border border-slate-200 bg-slate-50 p-0.5 text-[11px]">
-                  <button
-                    type="button"
-                    onClick={() => setChartUnitMode('rate')}
-                    className={`rounded-md px-2 py-0.5 font-semibold cursor-pointer ${
-                      kpiAndChart.effectiveMode === 'rate' ? 'bg-indigo-600 text-white' : 'text-slate-600'
-                    }`}
-                  >
-                    оп/с
-                  </button>
-                  <button
-                    type="button"
-                    onClick={() => setChartUnitMode('vu')}
-                    className={`rounded-md px-2 py-0.5 font-semibold cursor-pointer ${
-                      kpiAndChart.effectiveMode === 'vu' ? 'bg-indigo-600 text-white' : 'text-slate-600'
-                    }`}
-                  >
-                    VU
-                  </button>
-                </div>
-              )}
-              <Button variant="outline" size="xs" onClick={() => setChartStacked((v) => !v)}>
-                {chartStacked ? 'Суммарно (стек)' : 'Отдельные линии'}
-              </Button>
-            </div>
-          </div>
-          <div className="h-60 w-full">
-            {kpiAndChart.datasets.length === 0 ? (
-              <div className="h-full flex items-center justify-center text-xs text-slate-400">
-                Включите хотя бы одну операцию, чтобы увидеть кривую нагрузки
-              </div>
-            ) : (
-              <Line
-                key={`ld-chart-${isDark}`}
-                data={loadChartData}
-                plugins={[chartZonesPlugin]}
-                options={loadChartOptions}
-              />
-            )}
-          </div>
-        </Card>
-
-        <div className="lg:col-span-4 space-y-3">
-          <div className="grid grid-cols-2 gap-2.5">
-            <Card className="p-3">
-              <div className="text-[11px] text-slate-500">Активные операции</div>
-              <div className="text-lg font-bold text-slate-900 mt-0.5">
-                {kpiAndChart.activeCount} / {ops.length}
-              </div>
-              {generatorCount > 1 && (
-                <div className="text-[11px] text-indigo-600 mt-0.5">на {generatorCount} генераторах</div>
-              )}
-            </Card>
-            <Card className="p-3">
-              <div className="text-[11px] text-slate-500">
-                {kpiAndChart.peakRate > 0 ? 'Пик интенсивности (всего на кластер)' : 'Пик нагрузки (VU)'}
-              </div>
-              <div className="text-lg font-bold text-slate-900 mt-0.5">
-                {kpiAndChart.peakRate > 0
-                  ? `${kpiAndChart.peakRate} оп/с`
-                  : kpiAndChart.totalMaxVus > 0
-                  ? `${kpiAndChart.totalMaxVus} VU`
-                  : '—'}
-              </div>
-              {generatorCount > 1 && kpiAndChart.peakRate > 0 && (
-                <div className="text-[11px] text-slate-500 mt-0.5">
-                  ≈ {Math.round((kpiAndChart.peakRate / generatorCount) * 10) / 10} оп/с на ген.
-                </div>
-              )}
-            </Card>
-            <Card className="p-3">
-              <div className="text-[11px] text-slate-500">Общая длительность</div>
-              <div className="text-lg font-bold text-slate-900 mt-0.5">{fmtDurationSec(kpiAndChart.maxDurSec)}</div>
-              {warmupOn && <div className="text-[11px] text-amber-700 mt-0.5">вкл. прогрев {warmupDur}</div>}
-            </Card>
-            <Card className="p-3">
-              <div className="text-[11px] text-slate-500">Пул VU (всего)</div>
-              <div className="text-lg font-bold text-slate-900 mt-0.5">{kpiAndChart.totalMaxVus || '—'}</div>
-              {kpiAndChart.totalPreVus > 0 && (
-                <div className="text-[11px] text-slate-500 mt-0.5">preAlloc: {kpiAndChart.totalPreVus}</div>
-              )}
-            </Card>
-          </div>
-
-          <Card className="p-3.5 space-y-2.5">
-            <div className="flex items-center justify-between gap-2">
-              <Switch
-                checked={warmupOn}
-                disabled={!canEdit}
-                onChange={toggleGlobalWarmup}
-                label={
-                  <span className="inline-flex items-center gap-1 font-semibold text-xs">
-                    <Flame className="h-3.5 w-3.5 text-amber-500" />
-                    Общий прогрев
-                  </span>
-                }
-              />
-              <div className="flex items-center gap-1.5">
-                <Input
-                  value={warmupDur}
-                  disabled={!warmupOn || !canEdit}
-                  onChange={(e) => changeGlobalWarmupDur(e.target.value)}
-                  placeholder="2m"
-                  className="h-7 w-20 text-xs font-mono"
-                />
-                {canEdit && loadedProfileId == null && profiles.length > 0 && (
-                  <button
-                    type="button"
-                    title="Отправить настройку общего прогрева во все или выбранные профили"
-                    onClick={() => openPushFor('warmup')}
-                    className="inline-flex items-center gap-1 rounded-md border border-indigo-200 dark:border-indigo-500/40 bg-indigo-50/70 dark:bg-indigo-500/15 px-2 py-1 text-[11px] font-medium text-indigo-700 dark:text-indigo-200 hover:bg-indigo-100 dark:hover:bg-indigo-500/25 cursor-pointer"
-                  >
-                    <Send className="h-3 w-3" />
-                    В профили
-                  </button>
-                )}
-              </div>
-            </div>
-            {canEdit && (
-              <div className="flex items-center gap-1.5">
-                {['30s', '1m', '2m', '5m'].map((p) => (
-                  <button
-                    key={p}
-                    type="button"
-                    onClick={() => {
-                      if (!warmupOn) {
-                        setWarmupDur(p);
-                        setWarmupOn(true);
-                        setOps((prev) => prev.map((o) => applyWarmupTransitionToOp(o, true, p)));
-                        setDirty(true);
-                      } else {
-                        changeGlobalWarmupDur(p);
-                      }
-                    }}
-                    className={`rounded-md border px-2 py-0.5 text-[11px] font-mono cursor-pointer ${
-                      warmupOn && warmupDur === p
-                        ? 'border-amber-400 bg-amber-100 text-amber-900 font-semibold'
-                        : 'border-slate-200 bg-slate-50 text-slate-700 hover:bg-amber-50 hover:border-amber-300'
-                    }`}
-                  >
-                    {p}
-                  </button>
-                ))}
-              </div>
-            )}
-            <p className="text-[11px] text-slate-500 leading-snug">
-              Плавно выводит нагрузку с 0 до интенсивности 1-й ступени за указанную длительность. Ошибки и время ответа на прогреве не портят итоги и SLA ступеней.
-            </p>
-          </Card>
-        </div>
-      </div>
-
-      {/* Раздел 1: Операции и сценарии */}
-      <div id="sec-ops" className="space-y-2.5 scroll-mt-4">
-        <div className="flex flex-wrap items-center justify-between gap-2">
-          <h2 className="text-base font-bold text-slate-900">Операции и сценарии ({ops.length})</h2>
-          <div className="flex flex-wrap items-center gap-2">
-            {canEdit && loadedProfileId == null && profiles.length > 0 && (
-              <Button variant="secondary" size="xs" onClick={() => openPushFor('sla')}>
-                <Send className="h-3.5 w-3.5 text-indigo-600 dark:text-indigo-400" />
-                Отправить SLA в профили ({profiles.length})
-              </Button>
-            )}
-            <div className="inline-flex rounded-lg border border-slate-200 bg-white p-0.5 text-xs">
-              <button
-                type="button"
-                onClick={() => setOnlyEnabled(false)}
-                className={`rounded-md px-2.5 py-1 font-medium cursor-pointer ${
-                  !onlyEnabled ? 'bg-indigo-600 text-white' : 'text-slate-600 hover:bg-slate-100'
-                }`}
-              >
-                Все ({ops.length})
-              </button>
-              <button
-                type="button"
-                onClick={() => setOnlyEnabled(true)}
-                className={`rounded-md px-2.5 py-1 font-medium cursor-pointer ${
-                  onlyEnabled ? 'bg-indigo-600 text-white' : 'text-slate-600 hover:bg-slate-100'
-                }`}
-              >
-                Вкл. ({kpiAndChart.activeCount})
-              </button>
-            </div>
-            <Button variant="outline" size="xs" onClick={toggleCollapseAllOps}>
-              {anyExpandedOp ? (
-                <>
-                  <Minimize2 className="h-3.5 w-3.5" />
-                  Свернуть все
-                </>
-              ) : (
-                <>
-                  <Maximize2 className="h-3.5 w-3.5" />
-                  Развернуть все
-                </>
-              )}
-            </Button>
-            <Input
-              value={opSearch}
-              onChange={(e) => setOpSearch(e.target.value)}
-              placeholder="Фильтр операций…"
-              className="h-8 w-48 text-xs"
-            />
-          </div>
-        </div>
-
-        <div className="space-y-2.5">
-          {ops.map((op, idx) => {
-            if (onlyEnabled && !op.enabled) return null;
-            if (
-              opSearch.trim() &&
-              !`${op.name} ${op.execFn}`.toLowerCase().includes(opSearch.trim().toLowerCase())
-            ) {
-              return null;
-            }
-            const opIdentity = `${profileParam || 'base'}:${op.exec || op.execFn || idx}:${op._uid || idx}`;
-            return (
-              <LoadOperationCard
-                key={opIdentity}
-                stageKey={opIdentity}
-                canEdit={canEdit}
-                op={op}
-                idx={idx}
-                collapsed={!!collapsedOps[op._uid]}
-                advOpen={!!advScenarioOpen[op._uid]}
-                warmupOn={warmupOn}
-                warmupDur={warmupDur}
-                generatorCount={generatorCount}
-                hasCopiedScenario={!!copiedScenario}
-                canPushSlaToProfiles={canEdit && loadedProfileId == null && profiles.length > 0}
-                canRemove={canEdit && (execFnCounts[String(op.execFn || '')] || 0) > 1}
-                onToggleCollapse={toggleCollapseOp}
-                onToggleAdv={toggleAdvScenarioOp}
-                onUpdateOp={updateOp}
-                onUpdateScenario={updateScenario}
-                onUpdateScenarioKvRows={updateScenarioKvRows}
-                onSwitchExecutor={switchExecutor}
-                onCopyScenario={copyOpScenario}
-                onPasteScenario={pasteOpScenario}
-                onDuplicateOp={duplicateOp}
-                onRemoveOp={removeOp}
-                onOpenPushSla={openPushSla}
-              />
-            );
-          })}
-        </div>
-      </div>
-
-      {/* Раздел 2: Переменные окружения и секреты */}
-      <Card id="sec-env" className="scroll-mt-4">
-        <CardHeader>
-          <div className="flex flex-wrap items-center gap-2">
-            <span className="font-semibold text-sm">Переменные окружения и секреты ({envCount})</span>
-            <div className="inline-flex rounded-lg border border-slate-200 bg-slate-50 p-0.5 text-xs">
+      {/* Липкая панель управления профилем (Profile Command Bar) */}
+      <div className="sticky top-2 z-30 rounded-xl border border-slate-200/95 bg-white/95 dark:border-[#232e44] dark:bg-[#111723]/95 backdrop-blur-md px-3 py-2 shadow-sm">
+        <div className="flex flex-wrap items-center justify-between gap-2.5">
+          {/* Левая часть: выбор профиля с группировкой по папкам + индикатор изменений */}
+          <div className="flex flex-wrap items-center gap-2 min-w-0">
+            <div ref={profilePickerRef} className="relative">
               <button
                 type="button"
                 onClick={() => {
-                  if (envMode === 'raw') {
-                    const parsed = parseEnvText(envRawText);
-                    setEnvRows(parsed.length > 0 ? parsed : [{ k: '', v: '' }]);
-                    setEnvMode('table');
-                  }
+                  setActionsMenuOpen(false);
+                  setPickerSearch('');
+                  setProfilePickerOpen((v) => !v);
                 }}
-                className={`rounded-md px-2.5 py-0.5 font-medium cursor-pointer ${
-                  envMode === 'table' ? 'bg-indigo-600 text-white' : 'text-slate-600'
-                }`}
+                className="inline-flex items-center gap-2 rounded-lg border border-slate-200 bg-slate-50/80 px-2.5 py-1.5 text-xs font-semibold text-slate-900 hover:bg-slate-100 hover:border-slate-300 dark:border-[#2d3a54] dark:bg-[#151d2c] dark:text-slate-100 dark:hover:bg-[#1d273b] transition-colors cursor-pointer max-w-full"
               >
-                Таблица
-              </button>
-              <button
-                type="button"
-                onClick={() => {
-                  if (envMode === 'table') {
-                    setEnvRawText(formatEnvRows(envRows));
-                    setEnvMode('raw');
-                  }
-                }}
-                className={`rounded-md px-2.5 py-0.5 font-medium cursor-pointer ${
-                  envMode === 'raw' ? 'bg-indigo-600 text-white' : 'text-slate-600'
-                }`}
-              >
-                .env Текст
-              </button>
-            </div>
-          </div>
-
-          {canEdit && (
-            <div className="flex flex-wrap items-center gap-2">
-              {loadedProfileId == null && profiles.length > 0 && (
-                <Button variant="secondary" size="xs" onClick={() => openPushFor('env')}>
-                  <Send className="h-3.5 w-3.5 text-indigo-600 dark:text-indigo-400" />
-                  Отправить в профили ({profiles.length})
-                </Button>
-              )}
-              <Link to="/secrets" className="text-xs text-indigo-600 hover:underline inline-flex items-center gap-1">
-                <KeyRound className="h-3.5 w-3.5" />
-                Хранилище секретов
-                <ExternalLink className="h-3 w-3" />
-              </Link>
-              {envMode === 'table' && (
-                <Button
-                  variant="outline"
-                  size="xs"
-                  onClick={() => {
-                    setEnvRows((prev) => [...prev, { k: '', v: '' }]);
-                    setDirty(true);
-                  }}
-                >
-                  <Plus className="h-3.5 w-3.5" />
-                  Переменная
-                </Button>
-              )}
-            </div>
-          )}
-        </CardHeader>
-        <CardBody className="space-y-2.5">
-          {canEdit && secretNames.length > 0 && (
-            <div className="flex flex-wrap items-center gap-1.5 text-xs">
-              <span className="text-slate-500">
-                Секреты (клик подставит в выбранное поле или добавит строку):
-              </span>
-              {secretNames.map((sn: string) => (
-                <button
-                  key={sn}
-                  type="button"
-                  onMouseDown={(e) => e.preventDefault()}
-                  onClick={() => insertSecretToken(sn)}
-                  className="rounded-md border border-slate-200 bg-slate-50 px-2 py-0.5 font-mono text-[11px] text-slate-700 hover:border-indigo-300 hover:bg-indigo-50 hover:text-indigo-700 cursor-pointer"
-                >
-                  {`\${secret:${sn}}`}
-                </button>
-              ))}
-            </div>
-          )}
-
-          {envMode === 'table' ? (
-            <div className="space-y-2">
-              {envRows.map((row, rIdx) => (
-                <div key={rIdx} className="flex items-center gap-2">
-                  <Input
-                    value={row.k}
-                    disabled={!canEdit}
-                    onFocus={() => setFocusedEnvRowIdx(rIdx)}
-                    onChange={(e) => {
-                      setEnvRows((prev) => prev.map((it, i) => (i === rIdx ? { ...it, k: e.target.value } : it)));
-                      setDirty(true);
-                    }}
-                    placeholder="BASE_URL"
-                    className="h-8 w-64 font-mono text-xs"
-                  />
-                  <Input
-                    value={row.v}
-                    disabled={!canEdit}
-                    onFocus={() => setFocusedEnvRowIdx(rIdx)}
-                    onChange={(e) => {
-                      setEnvRows((prev) => prev.map((it, i) => (i === rIdx ? { ...it, v: e.target.value } : it)));
-                      setDirty(true);
-                    }}
-                    placeholder="https://... или ${secret:NAME}"
-                    className="h-8 flex-1 font-mono text-xs"
-                  />
-                  {canEdit && (
-                    <Button
-                      variant="ghost"
-                      size="icon"
-                      onClick={() => {
-                        setEnvRows((prev) => {
-                          const next = prev.filter((_, i) => i !== rIdx);
-                          return next.length > 0 ? next : [{ k: '', v: '' }];
-                        });
-                        setDirty(true);
-                      }}
-                    >
-                      <X className="h-4 w-4 text-slate-400 hover:text-rose-600" />
-                    </Button>
+                {loadedProfileId == null ? (
+                  <Star className="h-3.5 w-3.5 text-amber-500 fill-amber-500 shrink-0" />
+                ) : (
+                  <Layers className="h-3.5 w-3.5 text-indigo-600 dark:text-indigo-400 shrink-0" />
+                )}
+                <span className="truncate max-w-[260px]">
+                  {loadedProfileId == null ? (
+                    'Базовый профиль'
+                  ) : displayProfileFolder ? (
+                    <>
+                      <span className="font-normal text-slate-500 dark:text-slate-400">
+                        {displayProfileFolder} /{' '}
+                      </span>
+                      {displayProfileName}
+                    </>
+                  ) : (
+                    displayProfileName
                   )}
-                </div>
-              ))}
-            </div>
-          ) : (
-            <Textarea
-              rows={6}
-              disabled={!canEdit}
-              value={envRawText}
-              onChange={(e) => {
-                setEnvRawText(e.target.value);
-                setDirty(true);
-              }}
-              placeholder={'BASE_URL=https://stand.example\nAPI_TOKEN=${secret:API_TOKEN}'}
-              className="font-mono text-xs"
-            />
-          )}
-        </CardBody>
-      </Card>
-
-      {/* Раздел 3: Автостоп и кастомные проверки Prometheus */}
-      <Card id="sec-stop" className="scroll-mt-4 border-slate-300/90 shadow-xs">
-        <CardHeader className="bg-slate-50/80 border-b border-slate-200">
-          <div className="flex flex-wrap items-center gap-2.5">
-            <div className="flex h-7 w-7 items-center justify-center rounded-lg bg-indigo-600 text-white shadow-2xs">
-              <ShieldAlert className="h-4 w-4" />
-            </div>
-            <div>
-              <div className="font-bold text-sm text-slate-900">Автостоп и метрики SLA Prometheus</div>
-              <div className="text-[11px] text-slate-600">
-                Серверная защита прогона по метрикам k6 и целевой инфраструктуры
-              </div>
-            </div>
-          </div>
-          <div className="flex flex-wrap items-center gap-2">
-            {canEdit && loadedProfileId == null && profiles.length > 0 && (
-              <Button variant="secondary" size="xs" onClick={() => openPushFor('stop')}>
-                <Send className="h-3.5 w-3.5 text-indigo-600 dark:text-indigo-400" />
-                Отправить в профили ({profiles.length})
-              </Button>
-            )}
-            <Badge variant="info">
-              Реакция ≈ {stopEtaSec} с ({stop.consecutive ?? 4} × 15 с)
-            </Badge>
-          </div>
-        </CardHeader>
-
-        <CardBody className="space-y-5 text-xs">
-          <fieldset disabled={!canEdit} className="contents">
-          {/* Общие параметры срабатывания ВСЕГО автостопа (включая +1 контрольную ступень) */}
-          <div className="flex flex-wrap items-center justify-between gap-4 rounded-xl border border-indigo-200/80 bg-indigo-50/45 px-4 py-3">
-            <div className="space-y-0.5 min-w-[240px] flex-1">
-              <Switch
-                checked={stop.extraStepOnMaxSearch !== false}
-                onChange={(v) => {
-                  setStop({ ...stop, extraStepOnMaxSearch: v });
-                  setDirty(true);
-                }}
-                label={
-                  <span className="text-xs font-bold text-slate-900">
-                    +1 контрольная ступень при срабатывании автостопа
-                  </span>
-                }
-              />
-              <p className="text-[11px] text-slate-600 pl-10">
-                Действует для <b>всех</b> критериев ниже и PromQL-правил: на ступенчатом тесте после пробоя ступени N проходит ещё ступень N+1 для фиксации деградации и останавливает прогон.
-              </p>
-            </div>
-
-            <div className="flex flex-wrap items-center gap-3">
-              <div className="flex items-center gap-1.5 rounded-lg border border-slate-200 bg-white px-2.5 py-1.5">
-                <span className="font-medium text-slate-700">Окно оценки:</span>
-                <FormulaInput
-                  value={stop.windowSec ?? 60}
-                  integer
-                  min={15}
-                  onChange={(v) => {
-                    setStop({ ...stop, windowSec: Math.max(15, v) });
-                    setDirty(true);
-                  }}
-                  suffix="с"
-                  className="w-24"
-                />
-              </div>
-              <div className="flex items-center gap-1.5 rounded-lg border border-slate-200 bg-white px-2.5 py-1.5">
-                <span className="font-medium text-slate-700">Проверок подряд:</span>
-                <FormulaInput
-                  value={stop.consecutive ?? 4}
-                  integer
-                  min={1}
-                  onChange={(v) => {
-                    setStop({ ...stop, consecutive: Math.max(1, v) });
-                    setDirty(true);
-                  }}
-                  suffix="раз"
-                  className="w-24"
-                />
-              </div>
-            </div>
-          </div>
-
-          {/* 4 карточки встроенных критериев k6 с чётким контрастом включено/выключено */}
-          <div className="grid grid-cols-1 md:grid-cols-2 lg:grid-cols-4 gap-3">
-            {/* 1. Падение интенсивности */}
-            <div
-              className={`rounded-xl border p-3.5 space-y-2.5 transition-colors ${
-                stop.rateEnabled
-                  ? 'border-indigo-300 bg-white shadow-2xs ring-1 ring-indigo-500/10'
-                  : 'border-slate-200 bg-slate-50/80 opacity-70'
-              }`}
-            >
-              <div className="flex items-center justify-between gap-2">
-                <Switch
-                  checked={!!stop.rateEnabled}
-                  onChange={(v) => {
-                    setStop({ ...stop, rateEnabled: v });
-                    setDirty(true);
-                  }}
-                  label={<span className="text-xs font-bold text-slate-900">Падение интенсивности</span>}
-                />
-              </div>
-              <div className="flex items-center justify-between gap-2 pt-0.5">
-                <span className="text-slate-600 font-medium">Мин. от плана:</span>
-                <FormulaInput
-                  disabled={!stop.rateEnabled}
-                  value={stop.minRatePct ?? 90}
-                  min={1}
-                  onChange={(v) => {
-                    setStop({ ...stop, minRatePct: v });
-                    setDirty(true);
-                  }}
-                  suffix="%"
-                  className="w-24"
-                />
-              </div>
-              <div className="text-[11px] text-slate-500 leading-snug">
-                Остановка, если фактический RPS не дотягивает до целевого плана.
-              </div>
-            </div>
-
-            {/* 2. Дроп операций в моменте */}
-            <div
-              className={`rounded-xl border p-3.5 space-y-2.5 transition-colors ${
-                stop.droppedEnabled
-                  ? 'border-indigo-300 bg-white shadow-2xs ring-1 ring-indigo-500/10'
-                  : 'border-slate-200 bg-slate-50/80 opacity-70'
-              }`}
-            >
-              <div className="flex items-center justify-between gap-2">
-                <Switch
-                  checked={!!stop.droppedEnabled}
-                  onChange={(v) => {
-                    setStop({ ...stop, droppedEnabled: v });
-                    setDirty(true);
-                  }}
-                  label={<span className="text-xs font-bold text-slate-900">Дроп операций в моменте</span>}
-                />
-              </div>
-              <div className="flex items-center justify-between gap-2 pt-0.5">
-                <span className="text-slate-600 font-medium">Макс. доля сейчас:</span>
-                <FormulaInput
-                  disabled={!stop.droppedEnabled}
-                  value={stop.maxDroppedPct ?? 1}
-                  min={0}
-                  onChange={(v) => {
-                    setStop({ ...stop, maxDroppedPct: v });
-                    setDirty(true);
-                  }}
-                  suffix="%"
-                  className="w-24"
-                />
-              </div>
-              <div className="text-[11px] text-slate-500 leading-snug">
-                Смотрит мгновенную скорость пропусков k6 за текущий 15с тик, а не сумму с начала теста.
-              </div>
-            </div>
-
-            {/* 3. Превышение времени ответа */}
-            <div
-              className={`rounded-xl border p-3.5 space-y-2.5 transition-colors ${
-                stop.percentileEnabled
-                  ? 'border-indigo-300 bg-white shadow-2xs ring-1 ring-indigo-500/10'
-                  : 'border-slate-200 bg-slate-50/80 opacity-70'
-              }`}
-            >
-              <div className="flex items-center justify-between gap-2">
-                <Switch
-                  checked={!!stop.percentileEnabled}
-                  onChange={(v) => {
-                    setStop({ ...stop, percentileEnabled: v });
-                    setDirty(true);
-                  }}
-                  label={<span className="text-xs font-bold text-slate-900">Деградация времени ответа</span>}
-                />
-              </div>
-              <div className="flex items-center justify-between gap-2 pt-0.5">
-                <span className="text-slate-600 font-medium">Множитель к SLA:</span>
-                <FormulaInput
-                  disabled={!stop.percentileEnabled || !canEdit}
-                  value={stop.slaMultiplier ?? 1.5}
-                  min={1}
-                  onChange={(v) => {
-                    setStop({ ...stop, slaMultiplier: v });
-                    setDirty(true);
-                  }}
-                  suffix="×"
-                  className="w-24"
-                />
-              </div>
-              <div className="text-[11px] text-slate-500 leading-snug">
-                Сравнивает перцентиль операции с её порогом SLA × множитель.
-              </div>
-            </div>
-
-            {/* 4. Превышение % ошибок */}
-            <div
-              className={`rounded-xl border p-3.5 space-y-2.5 transition-colors ${
-                stop.errorsEnabled
-                  ? 'border-indigo-300 bg-white shadow-2xs ring-1 ring-indigo-500/10'
-                  : 'border-slate-200 bg-slate-50/80 opacity-70'
-              }`}
-            >
-              <div className="flex items-center justify-between gap-2">
-                <Switch
-                  checked={!!stop.errorsEnabled}
-                  onChange={(v) => {
-                    setStop({ ...stop, errorsEnabled: v });
-                    setDirty(true);
-                  }}
-                  label={<span className="text-xs font-bold text-slate-900">Превышение % ошибок</span>}
-                />
-              </div>
-              <div className="pt-0.5">
-                <span className="inline-flex items-center rounded-md border border-slate-200 bg-slate-50 px-2 py-1 font-mono text-[11px] font-semibold text-slate-800">
-                  {errSlaSummary}
                 </span>
-              </div>
-              <div className="text-[11px] text-slate-500 leading-snug">
-                Индивидуальный порог ошибок задаётся в блоке SLA каждой операции выше.
-              </div>
-            </div>
-          </div>
+                <Badge variant="neutral">{profiles.length}</Badge>
+                <ChevronDown className="h-3.5 w-3.5 text-slate-400 shrink-0" />
+              </button>
 
-          {/* Кастомные PromQL проверки */}
-          <div className="rounded-xl border border-slate-200 bg-slate-50/60 p-4 space-y-3">
-            <div className="flex flex-wrap items-center justify-between gap-2">
-              <div>
-                <div className="font-bold text-sm text-slate-900">
-                  Инфраструктурные и прикладные метрики Prometheus
-                </div>
-              </div>
-              {canEdit && (
-              <div className="flex flex-wrap items-center gap-1.5">
-                {scriptCharts.some((c: any) => Array.isArray(c.queries) && c.queries.some((q: any) => q?.promql?.trim())) && (
-                  <Select
-                    value=""
-                    onChange={(e) => {
-                      const raw = e.target.value;
-                      if (!raw) return;
-                      const sepIdx = raw.lastIndexOf(':');
-                      const chartId = sepIdx >= 0 ? raw.slice(0, sepIdx) : raw;
-                      const qIdx = sepIdx >= 0 ? Number(raw.slice(sepIdx + 1)) : 0;
-                      const ch = scriptCharts.find((c: any) => String(c.id) === chartId);
-                      if (!ch) return;
-                      const validQueries = (ch.queries || []).filter((q: any) => q?.promql?.trim());
-                      const targetQuery = ch.queries?.[qIdx] || validQueries[0];
-                      if (!targetQuery) return;
-
-                      const mergedVars = buildMergedChartVars(chartVarsMap, ch.variables);
-                      const { promql: expandedPromql, unresolvedVars } = expandChartPromqlWithValues(
-                        targetQuery.promql || '',
-                        mergedVars
-                      );
-                      const baseTitle = expandChartTitleWithValues(ch.name || '', mergedVars);
-                      let ruleName = baseTitle;
-                      if (validQueries.length > 1) {
-                        const legendClean = expandChartTitleWithValues(targetQuery.legend || '', mergedVars)
-                          .replace(/\{\{\s*[A-Za-z0-9_]+\s*\}\}/g, '')
-                          .replace(/^[\s\-–—:|/]+|[\s\-–—:|/]+$/g, '')
-                          .trim();
-                        ruleName = legendClean
-                          ? `${baseTitle} — ${legendClean}`
-                          : `${baseTitle} (запрос #${qIdx + 1})`;
-                      }
-
-                      setStop({
-                        ...stop,
-                        customChecks: [
-                          ...(stop.customChecks || []),
-                          {
-                            name: ruleName,
-                            promql: expandedPromql,
-                            sourceId: normalizeSourceId(targetQuery.sourceId),
-                            cmp: 'LTE',
-                            threshold: 80,
-                            unit: ch.unit || '%',
-                            agg: 'WORST',
-                            stepSla: true,
-                            autoStop: false,
-                          },
-                        ],
-                      });
-                      setDirty(true);
-                      if (unresolvedVars.length > 0) {
-                        toast.warning(
-                          `Не заданы значения переменных: ${unresolvedVars.map((v) => `$${v}`).join(', ')} — укажите значения меток в PromQL вручную`
-                        );
-                      }
-                    }}
-                    className="h-8 text-xs w-56 bg-white"
-                  >
-                    <option value="">+ Из графика скрипта…</option>
-                    {scriptCharts.map((c: any) => {
-                      const indexedQueries = (c.queries || [])
-                        .map((q: any, idx: number) => ({ q, idx }))
-                        .filter(({ q }: { q: any }) => q?.promql?.trim());
-                      if (indexedQueries.length === 0) return null;
-                      const mergedVars = buildMergedChartVars(chartVarsMap, c.variables);
-                      const resolvedTitle = expandChartTitleWithValues(c.name || '', mergedVars);
-                      if (indexedQueries.length === 1) {
-                        const onlyIdx = indexedQueries[0].idx;
-                        return (
-                          <option key={c.id} value={`${c.id}:${onlyIdx}`}>
-                            {resolvedTitle}
-                          </option>
-                        );
-                      }
-                      return (
-                        <optgroup key={c.id} label={resolvedTitle}>
-                          {indexedQueries.map(({ q, idx }: { q: any; idx: number }) => {
-                            const legendClean = expandChartTitleWithValues(q.legend || '', mergedVars)
-                              .replace(/\{\{\s*[A-Za-z0-9_]+\s*\}\}/g, '')
-                              .replace(/^[\s\-–—:|/]+|[\s\-–—:|/]+$/g, '')
-                              .trim();
-                            const optLabel = legendClean
-                              ? `${resolvedTitle} — ${legendClean}`
-                              : `${resolvedTitle} (запрос #${idx + 1})`;
-                            return (
-                              <option key={`${c.id}:${idx}`} value={`${c.id}:${idx}`}>
-                                {optLabel}
-                              </option>
-                            );
-                          })}
-                        </optgroup>
-                      );
-                    })}
-                  </Select>
-                )}
-
-                <Button
-                  variant="primary"
-                  size="xs"
-                  onClick={() => {
-                    setStop({
-                      ...stop,
-                      customChecks: [
-                        ...(stop.customChecks || []),
-                        { name: '', promql: '', cmp: 'LTE', threshold: 80, unit: '%', agg: 'WORST', stepSla: true, autoStop: false },
-                      ],
-                    });
-                    setDirty(true);
-                  }}
-                >
-                  <Plus className="h-3.5 w-3.5" />
-                  Своё правило PromQL
-                </Button>
-              </div>
-              )}
-            </div>
-
-            {(!stop.customChecks || stop.customChecks.length === 0) ? (
-              <div className="rounded-xl border border-dashed border-slate-300 bg-white/80 px-4 py-4 text-center text-xs text-slate-500">
-                Правила Prometheus не заданы.
-              </div>
-            ) : (
-              <div className="space-y-3">
-                {(stop.customChecks || []).map((cc: any, cIdx: number) => {
-                  const isSla = cc.stepSla !== false;
-                  const isAutoStop = !!cc.autoStop;
-                  const neitherActive = !isSla && !isAutoStop;
-                  return (
-                    <div
-                      key={cIdx}
-                      className="rounded-xl border border-slate-300/90 bg-white p-3.5 shadow-2xs space-y-2.5"
-                    >
-                      <div className="flex flex-wrap items-end gap-2.5">
-                        <div className="flex-1 min-w-[200px]">
-                          <label className="block text-[11px] font-semibold text-slate-600 mb-1">
-                            Название правила #{cIdx + 1}
-                          </label>
-                          <Input
-                            value={cc.name || ''}
-                            onChange={(e) => {
-                              const next = [...stop.customChecks];
-                              next[cIdx] = { ...next[cIdx], name: e.target.value };
-                              setStop({ ...stop, customChecks: next });
-                              setDirty(true);
-                            }}
-                            placeholder="Например: Утилизация CPU серверов"
-                            className="h-8 text-xs font-medium bg-white"
-                          />
-                        </div>
-
-                        <div className="w-24">
-                          <label className="block text-[11px] font-semibold text-slate-600 mb-1">Норма</label>
-                          <Select
-                            value={cc.cmp || 'LTE'}
-                            onChange={(e) => {
-                              const next = [...stop.customChecks];
-                              next[cIdx] = { ...next[cIdx], cmp: e.target.value };
-                              setStop({ ...stop, customChecks: next });
-                              setDirty(true);
-                            }}
-                            className="h-8 text-xs font-semibold bg-white"
+              {profilePickerOpen && (
+                <div className="absolute left-0 mt-1.5 w-88 sm:w-96 rounded-xl border border-slate-200 bg-white shadow-xl dark:border-[#2a3650] dark:bg-[#131a28] z-40 overflow-hidden">
+                  {profiles.length > 3 && (
+                    <div className="p-2 border-b border-slate-100 dark:border-[#1e283c]">
+                      <div className="relative">
+                        <Search className="h-3.5 w-3.5 text-slate-400 absolute left-2.5 top-1/2 -translate-y-1/2 pointer-events-none" />
+                        <Input
+                          autoFocus
+                          value={pickerSearch}
+                          onChange={(e) => setPickerSearch(e.target.value)}
+                          placeholder="Быстрый переход к профилю…"
+                          className="h-7.5 pl-8 pr-7 text-xs"
+                        />
+                        {pickerSearch && (
+                          <button
+                            type="button"
+                            onClick={() => setPickerSearch('')}
+                            className="absolute right-2 top-1/2 -translate-y-1/2 text-slate-400 hover:text-slate-600 dark:hover:text-slate-200 cursor-pointer"
                           >
-                            <option value="LTE">≤ (не выше)</option>
-                            <option value="LT">&lt; (строго ниже)</option>
-                            <option value="GTE">≥ (не ниже)</option>
-                            <option value="GT">&gt; (строго выше)</option>
-                          </Select>
-                        </div>
-
-                        <div className="w-28">
-                          <label className="block text-[11px] font-semibold text-slate-600 mb-1">Порог</label>
-                          <FormulaInput
-                            value={cc.threshold ?? 80}
-                            onChange={(v) => {
-                              const next = [...stop.customChecks];
-                              next[cIdx] = { ...next[cIdx], threshold: v };
-                              setStop({ ...stop, customChecks: next });
-                              setDirty(true);
-                            }}
-                            className="w-full"
-                          />
-                        </div>
-
-                        <div className="w-20">
-                          <label className="block text-[11px] font-semibold text-slate-600 mb-1">Ед. изм.</label>
-                          <Input
-                            value={cc.unit || ''}
-                            onChange={(e) => {
-                              const next = [...stop.customChecks];
-                              next[cIdx] = { ...next[cIdx], unit: e.target.value };
-                              setStop({ ...stop, customChecks: next });
-                              setDirty(true);
-                            }}
-                            placeholder="%, мс…"
-                            className="h-8 text-xs bg-white"
-                          />
-                        </div>
-
-                        <div className="w-44">
-                          <label className="block text-[11px] font-semibold text-slate-600 mb-1">За ступень</label>
-                          <Select
-                            value={(cc.agg || 'WORST').toUpperCase()}
-                            onChange={(e) => {
-                              const next = [...stop.customChecks];
-                              next[cIdx] = { ...next[cIdx], agg: e.target.value };
-                              setStop({ ...stop, customChecks: next });
-                              setDirty(true);
-                            }}
-                            className="h-8 text-xs font-medium bg-white"
-                            title="Как агрегировать точки метрики на полке удержания ступени"
-                          >
-                            <option value="WORST">Худшее за ступень</option>
-                            <option value="AVG">Среднее за ступень</option>
-                            <option value="P95">95-й перцентиль (p95)</option>
-                            <option value="LAST">На конец ступени</option>
-                          </Select>
-                        </div>
-
-                        <div className="flex items-center gap-2 pb-0.5">
-                          <label
-                            className={`inline-flex items-center gap-1.5 rounded-lg border px-2.5 py-1.5 text-xs font-semibold cursor-pointer select-none transition-colors ${
-                              isSla
-                                ? 'border-emerald-300 bg-emerald-50 text-emerald-900'
-                                : 'border-slate-200 bg-slate-50 text-slate-500'
-                            }`}
-                          >
-                            <input
-                              type="checkbox"
-                              checked={isSla}
-                              onChange={(e) => {
-                                const next = [...stop.customChecks];
-                                next[cIdx] = { ...next[cIdx], stepSla: e.target.checked };
-                                setStop({ ...stop, customChecks: next });
-                                setDirty(true);
-                              }}
-                              className="accent-emerald-600"
-                            />
-                            SLA ступени
-                          </label>
-
-                          <label
-                            className={`inline-flex items-center gap-1.5 rounded-lg border px-2.5 py-1.5 text-xs font-semibold cursor-pointer select-none transition-colors ${
-                              isAutoStop
-                                ? 'border-rose-300 bg-rose-50 text-rose-900'
-                                : 'border-slate-200 bg-slate-50 text-slate-500'
-                            }`}
-                          >
-                            <input
-                              type="checkbox"
-                              checked={isAutoStop}
-                              onChange={(e) => {
-                                const next = [...stop.customChecks];
-                                next[cIdx] = { ...next[cIdx], autoStop: e.target.checked };
-                                setStop({ ...stop, customChecks: next });
-                                setDirty(true);
-                              }}
-                              className="accent-rose-600"
-                            />
-                            Автостоп
-                          </label>
-                        </div>
-
-                        {canEdit && (
-                          <Button
-                            variant="ghost"
-                            size="icon"
-                            className="ml-auto shrink-0"
-                            title="Удалить правило"
-                            onClick={() => {
-                              setStop({
-                                ...stop,
-                                customChecks: stop.customChecks.filter((_: any, i: number) => i !== cIdx),
-                              });
-                              setDirty(true);
-                            }}
-                          >
-                            <X className="h-4 w-4 text-rose-500" />
-                          </Button>
+                            <X className="h-3.5 w-3.5" />
+                          </button>
                         )}
                       </div>
-
-                      {neitherActive && (
-                        <div className="text-[11px] text-slate-600 dark:text-slate-300 bg-slate-100/80 dark:bg-[#1b2438] border border-slate-200 dark:border-[#31405e] rounded-lg px-2.5 py-1">
-                          Режим «Только наблюдение»: метрика не влияет на SLA ступени и автостоп, фактическое значение выводится справочно в прогоне и отчёте.
-                        </div>
-                      )}
-
-                      <PromqlEditor
-                        rows={2}
-                        disabled={!canEdit}
-                        value={cc.promql || ''}
-                        onChange={(val) => {
-                          const next = [...stop.customChecks];
-                          next[cIdx] = { ...next[cIdx], promql: val };
-                          setStop({ ...stop, customChecks: next });
-                          setDirty(true);
-                        }}
-                        scriptId={id}
-                        sourceId={cc.sourceId ?? null}
-                        onSourceChange={
-                          canEdit
-                            ? (sid) => {
-                                const next = [...stop.customChecks];
-                                next[cIdx] = { ...next[cIdx], sourceId: sid };
-                                setStop({ ...stop, customChecks: next });
-                                setDirty(true);
-                              }
-                            : undefined
-                        }
-                        variables={Object.keys(chartVarsMap)}
-                        varValues={chartVarsMap}
-                        allowMacros={true}
-                        showToolbar={true}
-                        showTestButton={canEdit}
-                        placeholder="100 - (avg by (instance) (rate(node_cpu_seconds_total{mode='idle'}[{range}])) * 100)"
-                      />
                     </div>
-                  );
-                })}
-              </div>
+                  )}
+
+                  <div className="max-h-80 overflow-y-auto py-1 divide-y divide-slate-100 dark:divide-[#1e283c]">
+                    {!pickerSearch.trim() && (
+                      <div className="px-1.5 py-1">
+                        <button
+                          type="button"
+                          onClick={() => void handleSelectProfile(null)}
+                          className={cn(
+                            'flex w-full items-center justify-between gap-2 rounded-lg px-2.5 py-1.5 text-xs transition-colors cursor-pointer',
+                            loadedProfileId == null
+                              ? 'bg-indigo-50 text-indigo-900 font-semibold dark:bg-indigo-500/20 dark:text-indigo-100'
+                              : 'text-slate-700 hover:bg-slate-50 dark:text-slate-200 dark:hover:bg-[#1a2336]'
+                          )}
+                        >
+                          <span className="inline-flex items-center gap-2 truncate">
+                            <Star className="h-3.5 w-3.5 text-amber-500 fill-amber-500 shrink-0" />
+                            <span>Базовый профиль скрипта</span>
+                          </span>
+                          {loadedProfileId == null && <Check className="h-3.5 w-3.5 text-indigo-600 dark:text-indigo-300 shrink-0" />}
+                        </button>
+                      </div>
+                    )}
+
+                    {pickerGroups.length === 0 ? (
+                      <div className="px-3 py-5 text-center text-xs text-slate-400 dark:text-slate-500">
+                        {profiles.length === 0 ? 'Сохранённых профилей пока нет' : 'Профили не найдены'}
+                      </div>
+                    ) : (
+                      <div className="px-1.5 py-1 space-y-1.5">
+                        {pickerGroups.map((grp) => (
+                          <div key={grp.folder || '__root__'} className="space-y-0.5">
+                            {(grp.folder || folderNames.length > 0) && (
+                              <div className="flex items-center gap-1 px-2 pt-1 text-[10px] font-semibold uppercase tracking-wider text-slate-400 dark:text-slate-500">
+                                <Folder className="h-3 w-3 text-amber-500/80 shrink-0" />
+                                <span className="truncate">{grp.folder || 'Без папки'}</span>
+                              </div>
+                            )}
+                            {grp.items.map((p: any) => {
+                              const isCur = loadedProfileId === p.id;
+                              const meta = summarizeProfileData(p.data, activeFnSet);
+                              return (
+                                <button
+                                  key={p.id}
+                                  type="button"
+                                  onClick={() => void handleSelectProfile(p.id)}
+                                  className={cn(
+                                    'flex w-full items-center justify-between gap-2 rounded-lg px-2.5 py-1.5 text-xs transition-colors cursor-pointer',
+                                    isCur
+                                      ? 'bg-indigo-50 text-indigo-900 font-semibold dark:bg-indigo-500/20 dark:text-indigo-100'
+                                      : 'text-slate-700 hover:bg-slate-50 dark:text-slate-200 dark:hover:bg-[#1a2336]'
+                                  )}
+                                >
+                                  <span className="truncate text-left">{p.name}</span>
+                                  <span className="inline-flex items-center gap-1.5 text-[11px] font-mono tabular-nums text-slate-400 dark:text-slate-400 shrink-0">
+                                    {meta.peakRate > 0
+                                      ? `${meta.peakRate} оп/с`
+                                      : meta.peakVu > 0
+                                      ? `${meta.peakVu} VU`
+                                      : `${meta.opsCnt} оп.`}
+                                    {meta.maxDurSec > 0 && <span>· {fmtDurationSec(meta.maxDurSec)}</span>}
+                                    {isCur && <Check className="h-3.5 w-3.5 text-indigo-600 dark:text-indigo-300" />}
+                                  </span>
+                                </button>
+                              );
+                            })}
+                          </div>
+                        ))}
+                      </div>
+                    )}
+                  </div>
+
+                  <div className="flex items-center justify-between gap-2 border-t border-slate-100 dark:border-[#1e283c] bg-slate-50/70 dark:bg-[#0f1522] px-2.5 py-2">
+                    <button
+                      type="button"
+                      onClick={() => {
+                        setProfilePickerOpen(false);
+                        setProfilesModalOpen(true);
+                      }}
+                      className="text-xs font-medium text-indigo-600 dark:text-indigo-400 hover:underline cursor-pointer"
+                    >
+                      Все профили и папки ({profiles.length})…
+                    </button>
+                    {canEdit && (
+                      <Button variant="outline" size="xs" onClick={openCreateProfileModal}>
+                        <Plus className="h-3 w-3" />
+                        Создать
+                      </Button>
+                    )}
+                  </div>
+                </div>
+              )}
+            </div>
+
+            {canEdit && hasUnsavedChanges && (
+              <Badge variant="warning" dot title="Есть несохранённые правки (Ctrl+S)">
+                Не сохранено
+              </Badge>
             )}
           </div>
-          </fieldset>
-        </CardBody>
-      </Card>
 
-      {/* Раздел 4: Тестовые данные CSV */}
-      {dataFiles.length > 0 && (
-        <Card id="sec-data" className="scroll-mt-4">
-          <CardHeader>
-            <span className="font-semibold text-sm">Тестовые данные ({dataFiles.length})</span>
-            {canEdit && loadedProfileId == null && profiles.length > 0 && (
-              <Button variant="secondary" size="xs" onClick={() => openPushFor('data')}>
-                <Send className="h-3.5 w-3.5 text-indigo-600 dark:text-indigo-400" />
-                Отправить в профили ({profiles.length})
+          {/* Центр: переключатель режимов Конструктор / Эксперт (k6 JSON) */}
+          <SegmentedControl<'constructor' | 'expert'>
+            size="sm"
+            value={studioMode}
+            onChange={setStudioMode}
+            options={[
+              { value: 'constructor', label: 'Конструктор' },
+              {
+                value: 'expert',
+                label: 'Эксперт (k6 JSON)',
+                count: plan?.overridePaths?.length ? plan.overridePaths.length : undefined,
+              },
+            ]}
+          />
+
+          {/* Правая часть: + Профиль, компактное меню Действия ▾, Сохранить, Запустить → */}
+          <div className="flex flex-wrap items-center gap-1.5">
+            {canEdit && (
+              <Button
+                variant="outline"
+                size="sm"
+                onClick={openCreateProfileModal}
+                title="Сохранить текущие параметры как новый профиль"
+              >
+                <Plus className="h-3.5 w-3.5 text-indigo-600 dark:text-indigo-400" />
+                Профиль
               </Button>
             )}
-          </CardHeader>
-          <CardBody className="p-0">
-            <fieldset disabled={!canEdit} className="contents">
-            <table className="w-full text-xs">
-              <thead className="bg-slate-50 text-slate-500 border-b border-slate-100">
-                <tr>
-                  <th className="text-left px-4 py-2">Файл</th>
-                  <th className="text-left px-3 py-2">Режим деления</th>
-                  <th className="text-center px-3 py-2">Заголовок</th>
-                  <th className="text-center px-4 py-2">Расходуется</th>
-                </tr>
-              </thead>
-              <tbody className="divide-y divide-slate-100">
-                {dataFiles.map((df, dIdx) => (
-                  <tr key={df.path}>
-                    <td className="px-4 py-2 font-mono">{df.path}</td>
-                    <td className="px-3 py-2">
-                      <Select
-                        value={df.mode || 'SHARED'}
-                        onChange={(e) => {
-                          setDataFiles((prev) =>
-                            prev.map((it, i) => (i === dIdx ? { ...it, mode: e.target.value } : it))
-                          );
-                          setDirty(true);
-                        }}
-                        className="h-7 w-44 text-xs"
-                      >
-                        <option value="SHARED">Общий (на всех одинаковый)</option>
-                        <option value="SPLIT">Нарезка по генераторам</option>
-                      </Select>
-                    </td>
-                    <td className="px-3 py-2 text-center">
-                      <input
-                        type="checkbox"
-                        checked={!!df.hasHeader}
-                        onChange={(e) => {
-                          setDataFiles((prev) =>
-                            prev.map((it, i) => (i === dIdx ? { ...it, hasHeader: e.target.checked } : it))
-                          );
-                          setDirty(true);
-                        }}
-                      />
-                    </td>
-                    <td className="px-4 py-2 text-center">
-                      <input
-                        type="checkbox"
-                        checked={!!df.consumed}
-                        onChange={(e) => {
-                          setDataFiles((prev) =>
-                            prev.map((it, i) => (i === dIdx ? { ...it, consumed: e.target.checked } : it))
-                          );
-                          setDirty(true);
-                        }}
-                      />
-                    </td>
-                  </tr>
-                ))}
-              </tbody>
-            </table>
-            </fieldset>
-          </CardBody>
-        </Card>
-      )}
 
-      {/* Раздел 5: Итоговый конфиг k6 и расчёт ресурсов */}
-      <Card id="sec-json" className="scroll-mt-4">
-        <div
-          onClick={() => setAdvOpen((v) => !v)}
-          className="flex items-center justify-between px-4 py-3 cursor-pointer hover:bg-slate-50/70"
-        >
-          <div className="flex items-center gap-2 font-semibold text-sm text-slate-800">
-            {advOpen ? <ChevronDown className="h-4 w-4" /> : <ChevronRight className="h-4 w-4" />}
-            Итоговый конфиг k6 и требования к ресурсам
-            {plan?.overridePaths?.length > 0 && (
-              <Badge variant="warning">ручных правок: {plan.overridePaths.length}</Badge>
+            <div ref={actionsMenuRef} className="relative">
+              <Button
+                variant="outline"
+                size="sm"
+                onClick={() => {
+                  setProfilePickerOpen(false);
+                  setActionsMenuOpen((v) => !v);
+                }}
+              >
+                Действия
+                <ChevronDown className="h-3.5 w-3.5 opacity-70" />
+              </Button>
+
+              {actionsMenuOpen && (
+                <div className="absolute right-0 mt-1.5 w-64 rounded-xl border border-slate-200 bg-white py-1 shadow-xl dark:border-[#2a3650] dark:bg-[#131a28] z-40 text-xs">
+                  <button
+                    type="button"
+                    onClick={() => {
+                      setActionsMenuOpen(false);
+                      setProfilesModalOpen(true);
+                    }}
+                    className="flex w-full items-center gap-2 px-3 py-1.5 text-left text-slate-700 hover:bg-slate-50 dark:text-slate-200 dark:hover:bg-[#1c263a] cursor-pointer"
+                  >
+                    <Layers className="h-3.5 w-3.5 text-slate-400 shrink-0" />
+                    <span className="tabular-nums">Все профили и папки ({profiles.length})…</span>
+                  </button>
+
+                  {canEdit && loadedProfileId != null && (
+                    <>
+                      <button
+                        type="button"
+                        onClick={() => {
+                          setActionsMenuOpen(false);
+                          setRenameModal({
+                            id: loadedProfileId,
+                            name: displayProfileName || loadedProfileName || '',
+                            folder: displayProfileFolder,
+                          });
+                        }}
+                        className="flex w-full items-center gap-2 px-3 py-1.5 text-left text-slate-700 hover:bg-slate-50 dark:text-slate-200 dark:hover:bg-[#1c263a] cursor-pointer"
+                      >
+                        <Pencil className="h-3.5 w-3.5 text-slate-400 shrink-0" />
+                        <span>Переименовать / папка…</span>
+                      </button>
+
+                      <button
+                        type="button"
+                        onClick={() => {
+                          setActionsMenuOpen(false);
+                          void handleSaveProfile(true);
+                        }}
+                        className="flex w-full items-center gap-2 px-3 py-1.5 text-left text-slate-700 hover:bg-slate-50 dark:text-slate-200 dark:hover:bg-[#1c263a] cursor-pointer"
+                      >
+                        <Copy className="h-3.5 w-3.5 text-slate-400 shrink-0" />
+                        <span>Дублировать профиль</span>
+                      </button>
+
+                      <button
+                        type="button"
+                        onClick={() => void handleWriteCurrentToBase()}
+                        className="flex w-full items-center gap-2 px-3 py-1.5 text-left text-slate-700 hover:bg-slate-50 dark:text-slate-200 dark:hover:bg-[#1c263a] cursor-pointer"
+                      >
+                        <Star className="h-3.5 w-3.5 text-amber-500 shrink-0" />
+                        <span>Записать в базовый профиль…</span>
+                      </button>
+                    </>
+                  )}
+
+                  {canEdit && loadedProfileId == null && profiles.length > 0 && (
+                    <button
+                      type="button"
+                      onClick={() => openPushFor()}
+                      className="flex w-full items-center gap-2 px-3 py-1.5 text-left text-slate-700 hover:bg-slate-50 dark:text-slate-200 dark:hover:bg-[#1c263a] cursor-pointer"
+                    >
+                      <Send className="h-3.5 w-3.5 text-indigo-600 dark:text-indigo-400 shrink-0" />
+                      <span className="tabular-nums">Раздать базовый ({profiles.length})…</span>
+                    </button>
+                  )}
+
+                  {canEdit && (
+                    <button
+                      type="button"
+                      onClick={() => {
+                        setActionsMenuOpen(false);
+                        const sid = Number(id);
+                        setBatchInitialItems(
+                          loadedProfileId
+                            ? [{ scriptId: sid, profileId: Number(loadedProfileId), repeatCount: 1 }]
+                            : []
+                        );
+                        setBatchSchedOpen(true);
+                      }}
+                      className="flex w-full items-center gap-2 px-3 py-1.5 text-left text-slate-700 hover:bg-slate-50 dark:text-slate-200 dark:hover:bg-[#1c263a] cursor-pointer"
+                    >
+                      <CalendarPlus className="h-3.5 w-3.5 text-slate-400 shrink-0" />
+                      <span>Пакетно в расписание…</span>
+                    </button>
+                  )}
+
+                  <button
+                    type="button"
+                    onClick={() => {
+                      setActionsMenuOpen(false);
+                      setImportModalOpen(true);
+                    }}
+                    className="flex w-full items-center gap-2 px-3 py-1.5 text-left text-slate-700 hover:bg-slate-50 dark:text-slate-200 dark:hover:bg-[#1c263a] cursor-pointer"
+                  >
+                    {canEdit ? (
+                      <ArrowDownUp className="h-3.5 w-3.5 text-slate-400 shrink-0" />
+                    ) : (
+                      <Download className="h-3.5 w-3.5 text-slate-400 shrink-0" />
+                    )}
+                    <span>{canEdit ? 'Импорт / экспорт JSON…' : 'Экспорт профилей JSON…'}</span>
+                  </button>
+
+                  {canEdit && loadedProfileId != null && (
+                    <>
+                      <div className="my-1 border-t border-slate-100 dark:border-[#1e283c]" />
+                      <button
+                        type="button"
+                        onClick={() => void handleDeleteLoadedProfile()}
+                        className="flex w-full items-center gap-2 px-3 py-1.5 text-left text-rose-600 hover:bg-rose-50 dark:text-rose-400 dark:hover:bg-rose-500/15 cursor-pointer"
+                      >
+                        <Trash2 className="h-3.5 w-3.5 shrink-0" />
+                        <span>Удалить профиль…</span>
+                      </button>
+                    </>
+                  )}
+                </div>
+              )}
+            </div>
+
+            {canEdit && (
+              <>
+                <Button
+                  variant={hasUnsavedChanges ? 'primary' : 'outline'}
+                  size="sm"
+                  loading={saving}
+                  onClick={() => saveActionRef.current()}
+                  title="Сохранить изменения (Ctrl+S)"
+                >
+                  <Save className="h-3.5 w-3.5" />
+                  Сохранить
+                </Button>
+                <Button variant="success" size="sm" loading={saving} onClick={() => void handleLaunchClick()}>
+                  <Play className="h-3.5 w-3.5 fill-current" />
+                  Запустить
+                  <ArrowRight className="h-3.5 w-3.5" />
+                </Button>
+              </>
             )}
           </div>
         </div>
-        {advOpen && (
-          <CardBody className="border-t border-slate-100 space-y-3">
-            {loadedProfileId != null && (
-              <div className="rounded-lg border border-amber-200 bg-amber-50 dark:border-amber-500/40 dark:bg-amber-950/30 px-3 py-2 text-xs text-amber-900 dark:text-amber-200 flex items-center gap-2">
-                <AlertTriangle className="h-3.5 w-3.5 text-amber-600 shrink-0" />
-                <span>
-                  Ручные переопределения сырого JSON k6 действуют только для <b>базовой нагрузки скрипта</b> и отключены при открытом профиле «{loadedProfileName}».
-                </span>
-              </div>
-            )}
-            <div className="flex flex-wrap items-center justify-between gap-2">
-              <div className="flex flex-wrap items-center gap-2">
-                {canEdit && plan?.configJson && (
-                  <Button
-                    size="xs"
-                    disabled={loadedProfileId != null}
-                    title={
-                      loadedProfileId != null
-                        ? 'Переключитесь на базовый профиль, чтобы редактировать сырой JSON k6'
-                        : undefined
-                    }
-                    onClick={() => void handleSaveRawConfig()}
-                  >
-                    Сохранить правки JSON
-                  </Button>
-                )}
-                {canEdit && !loadedProfileId && plan?.overridePaths?.length > 0 && (
-                  <Button
-                    variant="outline"
-                    size="xs"
-                    onClick={async () => {
-                      try {
-                        const res = await apiFetch(`/api/v1/scripts/${id}/load/k6-config/reset`, { method: 'POST' });
-                        toast.success(res.message);
-                        isRawConfigDirtyRef.current = false;
-                        setEditedConfig(res.plan?.configJson || '');
-                        qc.setQueryData(['script-load', id, profileParam], res);
-                      } catch (err: any) {
-                        toast.error(err.message);
-                      }
-                    }}
-                  >
-                    Сбросить к расчётному
-                  </Button>
-                )}
-                {editedConfig && (
-                  <Button
-                    variant="outline"
-                    size="xs"
-                    onClick={() => {
-                      navigator.clipboard?.writeText(editedConfig);
-                      toast.success('JSON конфиг скопирован');
-                    }}
-                  >
-                    <Copy className="h-3.5 w-3.5" />
-                    Копировать JSON
-                  </Button>
-                )}
-                {plan?.configJson && (
-                  <a
-                    download
-                    href={`/scripts/${script.id}/config.json${
-                      loadedProfileId ? `?profile=${loadedProfileId}` : ''
-                    }`}
-                  >
-                    <Button type="button" variant="outline" size="xs">
-                      <Download className="h-3.5 w-3.5" />
-                      Скачать config.json
-                    </Button>
-                  </a>
-                )}
-              </div>
+      </div>
 
+      {studioMode === 'expert' ? (
+        /* Режим Эксперт (сырой конфиг k6 JSON и расчёт ресурсов) */
+        <Card id="sec-json">
+          <CardHeader>
+            <div className="flex flex-wrap items-center gap-2">
+              <span className="text-sm font-semibold text-slate-900 dark:text-slate-100">
+                Расчётный конфиг k6 (JSON)
+              </span>
+              {plan?.overridePaths?.length > 0 && (
+                <Badge variant="warning" dot>
+                  Ручных переопределений: {plan.overridePaths.length}
+                </Badge>
+              )}
+              {isRawConfigDirty && (
+                <Badge variant="warning" dot>
+                  JSON изменён
+                </Badge>
+              )}
+            </div>
+            <div className="flex flex-wrap items-center gap-1.5">
               {canEdit && (
                 <Button
                   variant="outline"
@@ -3688,25 +3006,103 @@ function LoadStudioPageInner() {
                     }
                   }}
                 >
-                  Рассчитать (k6 inspect --execution-requirements)
+                  Оценить ресурсы (k6 inspect)
+                </Button>
+              )}
+              {editedConfig && (
+                <Button
+                  variant="outline"
+                  size="xs"
+                  onClick={() => {
+                    navigator.clipboard?.writeText(editedConfig);
+                    toast.success('JSON конфиг скопирован');
+                  }}
+                >
+                  <Copy className="h-3.5 w-3.5" />
+                  Копировать
+                </Button>
+              )}
+              {plan?.configJson && (
+                <a
+                  download
+                  href={`/scripts/${script.id}/config.json${loadedProfileId ? `?profile=${loadedProfileId}` : ''}`}
+                >
+                  <Button type="button" variant="outline" size="xs">
+                    <Download className="h-3.5 w-3.5" />
+                    config.json
+                  </Button>
+                </a>
+              )}
+              {canEdit && !loadedProfileId && plan?.overridePaths?.length > 0 && (
+                <Button
+                  variant="outline"
+                  size="xs"
+                  onClick={async () => {
+                    try {
+                      const res = await apiFetch(`/api/v1/scripts/${id}/load/k6-config/reset`, { method: 'POST' });
+                      toast.success(res.message);
+                      isRawConfigDirtyRef.current = false;
+                      setEditedConfig(res.plan?.configJson || '');
+                      qc.setQueryData(['script-load', id, profileParam], res);
+                    } catch (err: any) {
+                      toast.error(err.message);
+                    }
+                  }}
+                >
+                  Сбросить к расчётному
+                </Button>
+              )}
+              {canEdit && plan?.configJson && !loadedProfileId && (
+                <Button size="xs" loading={saving} onClick={() => void handleSaveRawConfig()}>
+                  <Save className="h-3.5 w-3.5" />
+                  Сохранить JSON
                 </Button>
               )}
             </div>
+          </CardHeader>
+
+          <CardBody className="space-y-3">
+            {dirty && (
+              <div className="rounded-lg border border-indigo-200 bg-indigo-50/70 dark:border-indigo-500/35 dark:bg-indigo-500/10 px-3 py-2 text-xs text-indigo-900 dark:text-indigo-200 flex items-center justify-between gap-2">
+                <span>
+                  В конструкторе есть несохранённые правки — сохраните нагрузку, чтобы пересобрать JSON конфиг k6.
+                </span>
+                <Button
+                  size="xs"
+                  loading={saving}
+                  onClick={() => {
+                    if (loadedProfileId) void handleSaveProfile(false);
+                    else void handleSaveBase();
+                  }}
+                >
+                  Сохранить и пересобрать
+                </Button>
+              </div>
+            )}
+
+            {loadedProfileId != null && (
+              <div className="rounded-lg border border-amber-200 bg-amber-50 dark:border-amber-500/35 dark:bg-amber-950/30 px-3 py-2 text-xs text-amber-900 dark:text-amber-200 flex items-center gap-2">
+                <AlertTriangle className="h-3.5 w-3.5 text-amber-600 dark:text-amber-400 shrink-0" />
+                <span>
+                  Прямое переопределение JSON доступно для <b>базового профиля</b>; для профиля «{displayProfileName}» конфиг открыт в режиме просмотра.
+                </span>
+              </div>
+            )}
 
             {reqInfo && (
-              <div className="rounded-lg bg-slate-100 px-3 py-2 text-xs text-slate-700 flex gap-6">
+              <div className="rounded-lg border border-slate-200 dark:border-[#232e44] bg-slate-50 dark:bg-[#0d1320] px-3 py-2 text-xs text-slate-700 dark:text-slate-200 flex flex-wrap gap-6 tabular-nums">
                 <span>
                   Максимум VU: <b>{reqInfo.maxVus}</b>
                 </span>
                 <span>
-                  Общая длительность: <b>{reqInfo.totalDuration}</b>
+                  Расчётная длительность: <b>{reqInfo.totalDuration}</b>
                 </span>
               </div>
             )}
 
             {!plan?.configJson && !editedConfig ? (
-              <div className="rounded-xl border border-dashed border-slate-300 dark:border-[#32405f] bg-slate-50/70 dark:bg-[#101624] px-4 py-8 text-center text-xs text-slate-500 dark:text-slate-400">
-                Сохраните нагрузку, чтобы увидеть расчётный JSON конфиг k6
+              <div className="rounded-xl border border-dashed border-slate-300 dark:border-[#2d3a54] bg-slate-50/70 dark:bg-[#0d1320] px-4 py-10 text-center text-xs text-slate-500 dark:text-slate-400">
+                Сохраните профиль нагрузки, чтобы сгенерировать JSON конфиг k6
               </div>
             ) : (
               <MonacoEditor
@@ -3714,7 +3110,7 @@ function LoadStudioPageInner() {
                 onChange={setEditedConfig}
                 language="json"
                 readOnly={!!loadedProfileId || !canEdit || !plan?.configJson}
-                height="340px"
+                height="500px"
                 onSaveShortcut={() => {
                   if (!loadedProfileId && canEdit && plan?.configJson) {
                     void handleSaveRawConfig();
@@ -3723,52 +3119,1368 @@ function LoadStudioPageInner() {
               />
             )}
           </CardBody>
-        )}
-      </Card>
-
-      {/* Липкая нижняя панель сохранения */}
-      {canEdit && (
-        <div className="fixed bottom-0 left-0 right-0 z-30 border-t border-slate-200 dark:border-[#2c3955] bg-white/95 dark:bg-[#141a27]/95 backdrop-blur-xs px-4 py-2.5 shadow-lg">
-          <div className="mx-auto max-w-[1600px] flex flex-wrap items-center justify-between gap-2">
-            <div className="flex flex-wrap items-center gap-2">
-              {loadedProfileId ? (
-                <>
-                  <Button variant="primary" size="sm" loading={saving} onClick={() => void handleSaveProfile(false)}>
-                    <Save className="h-4 w-4" />
-                    Сохранить профиль «{profileName || loadedProfileName}»
-                  </Button>
-                  <Button
-                    variant="outline"
-                    size="sm"
-                    loading={saving}
-                    onClick={() => void handleSaveProfile(true)}
-                    title="Создать новый профиль с текущими настройками, не перезаписывая открытый профиль"
-                  >
-                    <Plus className="h-4 w-4 text-indigo-600" />
-                    Сохранить как новый
-                  </Button>
-                  <Button variant="outline" size="sm" loading={saving} onClick={() => void handleSaveBase()}>
-                    Записать в базовую нагрузку
-                  </Button>
-                </>
-              ) : (
-                <Button variant="primary" size="sm" loading={saving} onClick={() => void handleSaveBase()}>
-                  <Save className="h-4 w-4" />
-                  {profiles.length > 0 ? 'Сохранить базовую нагрузку' : 'Сохранить нагрузку'}
-                </Button>
-              )}
-              <span className="text-xs text-slate-400 hidden sm:inline">
-                {hasUnsavedChanges ? 'Есть несохранённые изменения · Ctrl+S' : 'Все изменения сохранены'}
-              </span>
-            </div>
-            <Link to={`/scripts/${script.id}`}>
-              <Button variant="ghost" size="sm">
-                К скрипту
-              </Button>
-            </Link>
+        </Card>
+      ) : (
+        /* Режим Конструктор: Первичная рабочая зона + Прогрессивное раскрытие */
+        <>
+          {/* Компактная сводная телеметрия профиля */}
+          <div id="sec-chart" className="grid grid-cols-2 lg:grid-cols-4 gap-3 scroll-mt-16">
+            <KpiTile
+              label="Длительность"
+              value={fmtDurationSec(kpiAndChart.maxDurSec)}
+              tone={warmupOn ? 'warning' : 'neutral'}
+              meta={warmupOn ? `вкл. прогрев ${warmupDur}` : 'без прогрева'}
+            />
+            <KpiTile
+              label="Ступеней"
+              value={kpiAndChart.stepSpans.length > 0 ? kpiAndChart.stepSpans.length : 1}
+              tone={kpiAndChart.stepSpans.length >= 2 ? 'accent' : 'neutral'}
+              meta={`активно ${kpiAndChart.activeCount} из ${ops.length} оп.`}
+            />
+            <KpiTile
+              label="Пик оп/с"
+              value={kpiAndChart.peakRate > 0 ? `${kpiAndChart.peakRate}` : '—'}
+              tone={kpiAndChart.peakRate > 0 ? 'accent' : 'neutral'}
+              meta={
+                generatorCount > 1 && kpiAndChart.peakRate > 0
+                  ? `≈ ${Math.round((kpiAndChart.peakRate / generatorCount) * 10) / 10} оп/с × ${generatorCount} ген.`
+                  : 'суммарно на кластер'
+              }
+            />
+            <KpiTile
+              label="Оценка VU"
+              value={kpiAndChart.totalMaxVus || '—'}
+              tone="neutral"
+              meta={
+                kpiAndChart.totalPreVus > 0
+                  ? `preAlloc: ${kpiAndChart.totalPreVus} · ген.: ${generatorCount}`
+                  : `генераторов: ${generatorCount}`
+              }
+            />
           </div>
-        </div>
+
+          {/* Интерактивный график профиля нагрузки */}
+          <Card>
+            <CardHeader className="flex-wrap">
+              <div className="flex flex-wrap items-center gap-2">
+                <span className="text-sm font-semibold text-slate-900 dark:text-slate-100">
+                  График профиля нагрузки
+                </span>
+                {kpiAndChart.stepSpans.length >= 2 && (
+                  <Badge variant="info">Ступеней: {kpiAndChart.stepSpans.length}</Badge>
+                )}
+                {kpiAndChart.warmupMin > 0 && (
+                  <Badge variant="warning">Прогрев {warmupDur}</Badge>
+                )}
+              </div>
+
+              <div className="flex flex-wrap items-center gap-2">
+                {/* Быстрое управление прогревом и генераторами прямо над графиком */}
+                <div className="inline-flex items-center gap-1.5 rounded-lg border border-slate-200/90 dark:border-[#232e44] bg-slate-50/70 dark:bg-[#0d1320] px-2 py-1 text-xs">
+                  <Switch
+                    checked={warmupOn}
+                    disabled={!canEdit}
+                    onChange={toggleGlobalWarmup}
+                    label={
+                      <span className="inline-flex items-center gap-1 text-xs font-medium text-slate-700 dark:text-slate-300">
+                        <Flame className="h-3.5 w-3.5 text-amber-500" />
+                        Прогрев
+                      </span>
+                    }
+                  />
+                  {warmupOn && (
+                    <Input
+                      value={warmupDur}
+                      disabled={!canEdit}
+                      onChange={(e) => changeGlobalWarmupDur(e.target.value)}
+                      placeholder="2m"
+                      className="h-6.5 w-16 px-1.5 text-xs font-mono tabular-nums"
+                    />
+                  )}
+                </div>
+
+                <div className="inline-flex items-center gap-1.5 rounded-lg border border-slate-200/90 dark:border-[#232e44] bg-slate-50/70 dark:bg-[#0d1320] px-2 py-0.5 text-xs">
+                  <span className="text-slate-500 dark:text-slate-400">Ген.:</span>
+                  <FormulaInput
+                    value={generatorCount}
+                    integer
+                    min={1}
+                    disabled={!canEdit}
+                    onChange={(v) => {
+                      if (!canEdit) return;
+                      setGeneratorCount(Math.max(1, Math.min(200, v)));
+                      setDirty(true);
+                    }}
+                    className="w-15"
+                    inputClassName="h-6.5 py-0.5 text-center"
+                  />
+                </div>
+
+                {kpiAndChart.hasBothUnits && (
+                  <SegmentedControl<'rate' | 'vu'>
+                    size="xs"
+                    value={kpiAndChart.effectiveMode}
+                    onChange={setChartUnitMode}
+                    options={[
+                      { value: 'rate', label: 'оп/с' },
+                      { value: 'vu', label: 'VU' },
+                    ]}
+                  />
+                )}
+
+                <SegmentedControl<'stack' | 'lines'>
+                  size="xs"
+                  value={chartStacked ? 'stack' : 'lines'}
+                  onChange={(m) => setChartStacked(m === 'stack')}
+                  options={[
+                    { value: 'stack', label: 'Стек' },
+                    { value: 'lines', label: 'Линии' },
+                  ]}
+                />
+              </div>
+            </CardHeader>
+
+            <CardBody className="pt-3">
+              <div className="h-56 w-full">
+                {kpiAndChart.datasets.length === 0 ? (
+                  <div className="h-full flex items-center justify-center text-xs text-slate-400 dark:text-slate-500">
+                    Включите хотя бы одну операцию, чтобы построить профиль нагрузки
+                  </div>
+                ) : (
+                  <Line
+                    key={`ld-chart-${isDark}`}
+                    data={loadChartData}
+                    plugins={[chartZonesPlugin]}
+                    options={loadChartOptions}
+                  />
+                )}
+              </div>
+            </CardBody>
+          </Card>
+
+          {/* Первичная таблица: Операции, ступени и пороги SLA */}
+          <Card id="sec-ops" className="scroll-mt-16 overflow-hidden">
+            <CardHeader className="flex-wrap">
+              <div className="flex items-center gap-2">
+                <span className="text-sm font-semibold text-slate-900 dark:text-slate-100">
+                  Операции и пороги SLA
+                </span>
+                <Badge variant="info">
+                  {kpiAndChart.activeCount} / {ops.length}
+                </Badge>
+              </div>
+
+              <div className="flex flex-wrap items-center gap-2">
+                {canEdit && loadedProfileId == null && profiles.length > 0 && (
+                  <Button variant="outline" size="xs" onClick={() => openPushFor('sla')}>
+                    <Send className="h-3 w-3 text-indigo-600 dark:text-indigo-400" />
+                    SLA в профили
+                  </Button>
+                )}
+
+                <SegmentedControl<'all' | 'enabled'>
+                  size="xs"
+                  value={onlyEnabled ? 'enabled' : 'all'}
+                  onChange={(v) => setOnlyEnabled(v === 'enabled')}
+                  options={[
+                    { value: 'all', label: 'Все', count: ops.length },
+                    { value: 'enabled', label: 'Активные', count: kpiAndChart.activeCount },
+                  ]}
+                />
+
+                <Button variant="outline" size="xs" onClick={toggleCollapseAllOps}>
+                  {anyExpandedOp ? (
+                    <>
+                      <Minimize2 className="h-3.5 w-3.5" />
+                      Свернуть ступени
+                    </>
+                  ) : (
+                    <>
+                      <Maximize2 className="h-3.5 w-3.5" />
+                      Развернуть ступени
+                    </>
+                  )}
+                </Button>
+
+                <div className="relative">
+                  <Search className="h-3.5 w-3.5 text-slate-400 absolute left-2.5 top-1/2 -translate-y-1/2 pointer-events-none" />
+                  <Input
+                    value={opSearch}
+                    onChange={(e) => setOpSearch(e.target.value)}
+                    placeholder="Фильтр операций…"
+                    className="h-7.5 w-44 pl-8 pr-7 text-xs"
+                  />
+                  {opSearch && (
+                    <button
+                      type="button"
+                      onClick={() => setOpSearch('')}
+                      className="absolute right-2 top-1/2 -translate-y-1/2 text-slate-400 hover:text-slate-600 dark:hover:text-slate-200 cursor-pointer"
+                    >
+                      <X className="h-3.5 w-3.5" />
+                    </button>
+                  )}
+                </div>
+              </div>
+            </CardHeader>
+
+            <div className="overflow-x-auto">
+              <table className="w-full text-xs">
+                <thead className="bg-slate-50/90 dark:bg-[#0d1320] text-[11px] uppercase tracking-wider text-slate-500 dark:text-slate-400 border-b border-slate-200/80 dark:border-[#1e283c]">
+                  <tr>
+                    <th className="px-3 py-2 text-left font-semibold">Сценарий / функция</th>
+                    <th className="px-2 py-2 text-left font-semibold">Режим k6</th>
+                    <th className="px-2 py-2 text-left font-semibold">Нагрузка</th>
+                    <th className="px-2 py-2 text-left font-semibold">Длит.</th>
+                    <th className="px-2 py-2 text-left font-semibold">Отклик SLA</th>
+                    <th className="px-2 py-2 text-left font-semibold">Ошибки SLA</th>
+                    <th className="px-3 py-2 text-right font-semibold">Действия</th>
+                  </tr>
+                </thead>
+                <tbody className="divide-y divide-slate-100 dark:divide-[#1e283c]">
+                  {ops.map((op, idx) => {
+                    if (onlyEnabled && !op.enabled) return null;
+                    if (
+                      opSearch.trim() &&
+                      !`${op.name} ${op.execFn}`.toLowerCase().includes(opSearch.trim().toLowerCase())
+                    ) {
+                      return null;
+                    }
+                    const opIdentity = `${profileParam || 'base'}:${op.exec || op.execFn || idx}:${op._uid || idx}`;
+                    return (
+                      <LoadOperationRow
+                        key={opIdentity}
+                        stageKey={opIdentity}
+                        canEdit={canEdit}
+                        op={op}
+                        idx={idx}
+                        collapsed={!!collapsedOps[op._uid]}
+                        advOpen={!!advScenarioOpen[op._uid]}
+                        warmupDur={warmupDur}
+                        generatorCount={generatorCount}
+                        hasCopiedScenario={!!copiedScenario}
+                        canRemove={canEdit && (execFnCounts[String(op.execFn || '')] || 0) > 1}
+                        onToggleCollapse={toggleCollapseOp}
+                        onToggleAdv={toggleAdvScenarioOp}
+                        onUpdateOp={updateOp}
+                        onUpdateScenario={updateScenario}
+                        onUpdateScenarioKvRows={updateScenarioKvRows}
+                        onSwitchExecutor={switchExecutor}
+                        onCopyScenario={copyOpScenario}
+                        onPasteScenario={pasteOpScenario}
+                        onDuplicateOp={duplicateOp}
+                        onRemoveOp={removeOp}
+                      />
+                    );
+                  })}
+                </tbody>
+              </table>
+            </div>
+          </Card>
+
+          {/* Вторичные секции конфигурации (прогрессивное раскрытие) */}
+          <div className="space-y-3">
+            {/* 1. Переменные окружения (ENV) */}
+            <Card id="sec-env" className="scroll-mt-16">
+              <div
+                onClick={() => setSecOpen((p) => ({ ...p, env: !p.env }))}
+                className={cn(
+                  'flex flex-wrap items-center justify-between gap-3 px-4 py-2.5 cursor-pointer select-none hover:bg-slate-50/70 dark:hover:bg-[#151d2c]/60 transition-colors rounded-xl',
+                  secOpen.env && 'rounded-b-none border-b border-slate-100 dark:border-[#1e283c]'
+                )}
+              >
+                <div className="flex flex-wrap items-center gap-2 min-w-0">
+                  {secOpen.env ? (
+                    <ChevronDown className="h-4 w-4 text-slate-400 shrink-0" />
+                  ) : (
+                    <ChevronRight className="h-4 w-4 text-slate-400 shrink-0" />
+                  )}
+                  <span className="text-sm font-semibold text-slate-900 dark:text-slate-100">
+                    Переменные окружения (ENV)
+                  </span>
+                  <Badge variant={envCount > 0 ? 'info' : 'neutral'}>{envCount}</Badge>
+                  {!secOpen.env && envPreviewKeys && (
+                    <span className="text-xs font-mono text-slate-400 dark:text-slate-500 truncate max-w-md">
+                      {envPreviewKeys}
+                      {envCount > 4 ? '…' : ''}
+                    </span>
+                  )}
+                </div>
+
+                <div className="flex flex-wrap items-center gap-2" onClick={(e) => e.stopPropagation()}>
+                  {secOpen.env && (
+                    <SegmentedControl<'table' | 'raw'>
+                      size="xs"
+                      value={envMode}
+                      onChange={(nextMode) => {
+                        if (nextMode === 'table' && envMode === 'raw') {
+                          const parsed = parseEnvText(envRawText);
+                          setEnvRows(parsed.length > 0 ? parsed : [{ k: '', v: '' }]);
+                        } else if (nextMode === 'raw' && envMode === 'table') {
+                          setEnvRawText(formatEnvRows(envRows));
+                        }
+                        setEnvMode(nextMode);
+                      }}
+                      options={[
+                        { value: 'table', label: 'Таблица' },
+                        { value: 'raw', label: '.env текст' },
+                      ]}
+                    />
+                  )}
+                  {canEdit && loadedProfileId == null && profiles.length > 0 && (
+                    <Button variant="outline" size="xs" onClick={() => openPushFor('env')}>
+                      <Send className="h-3 w-3 text-indigo-600 dark:text-indigo-400" />
+                      В профили
+                    </Button>
+                  )}
+                  {canEdit && (
+                    <Link
+                      to="/secrets"
+                      className="inline-flex items-center gap-1 rounded-md px-2 py-1 text-xs font-medium text-indigo-600 dark:text-indigo-400 hover:bg-indigo-50 dark:hover:bg-indigo-500/15"
+                    >
+                      <KeyRound className="h-3.5 w-3.5" />
+                      Секреты
+                      <ExternalLink className="h-3 w-3" />
+                    </Link>
+                  )}
+                  {canEdit && secOpen.env && envMode === 'table' && (
+                    <Button
+                      variant="outline"
+                      size="xs"
+                      onClick={() => {
+                        setEnvRows((prev) => [...prev, { k: '', v: '' }]);
+                        setDirty(true);
+                      }}
+                    >
+                      <Plus className="h-3.5 w-3.5" />
+                      Переменная
+                    </Button>
+                  )}
+                </div>
+              </div>
+
+              {secOpen.env && (
+                <CardBody className="space-y-2.5">
+                  {canEdit && secretNames.length > 0 && (
+                    <div className="flex flex-wrap items-center gap-1.5 text-xs">
+                      <span className="text-slate-500 dark:text-slate-400">Подставить секрет:</span>
+                      {secretNames.map((sn: string) => (
+                        <button
+                          key={sn}
+                          type="button"
+                          onMouseDown={(e) => e.preventDefault()}
+                          onClick={() => insertSecretToken(sn)}
+                          className="rounded-md border border-slate-200 dark:border-[#2d3a54] bg-slate-50 dark:bg-[#0d1320] px-2 py-0.5 font-mono text-[11px] text-slate-700 dark:text-slate-200 hover:border-indigo-300 hover:text-indigo-600 dark:hover:border-indigo-400 dark:hover:text-indigo-300 cursor-pointer"
+                        >
+                          {`\${secret:${sn}}`}
+                        </button>
+                      ))}
+                    </div>
+                  )}
+
+                  {envMode === 'table' ? (
+                    <div className="space-y-1.5">
+                      {envRows.map((row, rIdx) => (
+                        <div key={rIdx} className="flex items-center gap-2">
+                          <Input
+                            value={row.k}
+                            disabled={!canEdit}
+                            onFocus={() => setFocusedEnvRowIdx(rIdx)}
+                            onChange={(e) => {
+                              setEnvRows((prev) =>
+                                prev.map((it, i) => (i === rIdx ? { ...it, k: e.target.value } : it))
+                              );
+                              setDirty(true);
+                            }}
+                            placeholder="BASE_URL"
+                            className="h-8 w-60 font-mono text-xs"
+                          />
+                          <Input
+                            value={row.v}
+                            disabled={!canEdit}
+                            onFocus={() => setFocusedEnvRowIdx(rIdx)}
+                            onChange={(e) => {
+                              setEnvRows((prev) =>
+                                prev.map((it, i) => (i === rIdx ? { ...it, v: e.target.value } : it))
+                              );
+                              setDirty(true);
+                            }}
+                            placeholder="https://... или ${secret:NAME}"
+                            className="h-8 flex-1 font-mono text-xs"
+                          />
+                          {canEdit && (
+                            <Button
+                              variant="ghost"
+                              size="icon"
+                              onClick={() => {
+                                setEnvRows((prev) => {
+                                  const next = prev.filter((_, i) => i !== rIdx);
+                                  return next.length > 0 ? next : [{ k: '', v: '' }];
+                                });
+                                setDirty(true);
+                              }}
+                            >
+                              <X className="h-4 w-4 text-slate-400 hover:text-rose-600 dark:hover:text-rose-400" />
+                            </Button>
+                          )}
+                        </div>
+                      ))}
+                    </div>
+                  ) : (
+                    <Textarea
+                      rows={6}
+                      disabled={!canEdit}
+                      value={envRawText}
+                      onChange={(e) => {
+                        setEnvRawText(e.target.value);
+                        setDirty(true);
+                      }}
+                      placeholder={'BASE_URL=https://stand.example\nAPI_TOKEN=${secret:API_TOKEN}'}
+                      className="font-mono text-xs"
+                    />
+                  )}
+                </CardBody>
+              )}
+            </Card>
+
+            {/* 2. Проверки Prometheus (SLA и Автостоп) */}
+            <Card id="sec-stop" className="scroll-mt-16">
+              <div
+                onClick={() => setSecOpen((p) => ({ ...p, stop: !p.stop }))}
+                className={cn(
+                  'flex flex-wrap items-center justify-between gap-3 px-4 py-2.5 cursor-pointer select-none hover:bg-slate-50/70 dark:hover:bg-[#151d2c]/60 transition-colors rounded-xl',
+                  secOpen.stop && 'rounded-b-none border-b border-slate-100 dark:border-[#1e283c]'
+                )}
+              >
+                <div className="flex flex-wrap items-center gap-2">
+                  {secOpen.stop ? (
+                    <ChevronDown className="h-4 w-4 text-slate-400 shrink-0" />
+                  ) : (
+                    <ChevronRight className="h-4 w-4 text-slate-400 shrink-0" />
+                  )}
+                  <span className="text-sm font-semibold text-slate-900 dark:text-slate-100">
+                    Проверки Prometheus и автостоп
+                  </span>
+                  <Badge variant={totalActiveChecks > 0 ? 'success' : 'neutral'} dot={totalActiveChecks > 0}>
+                    {totalActiveChecks} активных
+                  </Badge>
+                  {promChecks.length > 0 && <Badge variant="info">PromQL · {promChecks.length}</Badge>}
+                  <Badge variant="neutral">Реакция ≈ {stopEtaSec} с</Badge>
+                </div>
+
+                <div className="flex items-center gap-2" onClick={(e) => e.stopPropagation()}>
+                  {canEdit && loadedProfileId == null && profiles.length > 0 && (
+                    <Button variant="outline" size="xs" onClick={() => openPushFor('stop')}>
+                      <Send className="h-3 w-3 text-indigo-600 dark:text-indigo-400" />
+                      В профили
+                    </Button>
+                  )}
+                </div>
+              </div>
+
+              {secOpen.stop && (
+                <CardBody className="space-y-4 text-xs">
+                  <fieldset disabled={!canEdit} className="contents">
+                    {/* Тайминги оценки и контрольная ступень */}
+                    <div className="flex flex-wrap items-center justify-between gap-3 rounded-xl border border-slate-200 dark:border-[#232e44] bg-slate-50/70 dark:bg-[#0d1320] px-3.5 py-2.5">
+                      <Switch
+                        checked={stop.extraStepOnMaxSearch !== false}
+                        onChange={(v) => {
+                          setStop({ ...stop, extraStepOnMaxSearch: v });
+                          setDirty(true);
+                        }}
+                        label={
+                          <span className="text-xs font-medium text-slate-800 dark:text-slate-200">
+                            +1 контрольная ступень после пробоя SLA при поиске максимума
+                          </span>
+                        }
+                      />
+
+                      <div className="flex flex-wrap items-center gap-3">
+                        <div className="inline-flex items-center gap-1.5">
+                          <span className="text-slate-500 dark:text-slate-400">Окно оценки:</span>
+                          <FormulaInput
+                            value={stop.windowSec ?? 60}
+                            integer
+                            min={15}
+                            onChange={(v) => {
+                              setStop({ ...stop, windowSec: Math.max(15, v) });
+                              setDirty(true);
+                            }}
+                            suffix="с"
+                            className="w-20"
+                          />
+                        </div>
+                        <div className="inline-flex items-center gap-1.5">
+                          <span className="text-slate-500 dark:text-slate-400">Подряд (×15 с):</span>
+                          <FormulaInput
+                            value={stop.consecutive ?? 4}
+                            integer
+                            min={1}
+                            onChange={(v) => {
+                              setStop({ ...stop, consecutive: Math.max(1, v) });
+                              setDirty(true);
+                            }}
+                            suffix="раз"
+                            className="w-20"
+                          />
+                        </div>
+                      </div>
+                    </div>
+
+                    {/* 4 встроенных критерия автостопа k6 */}
+                    <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-4 gap-2.5">
+                      <div
+                        className={cn(
+                          'rounded-xl border p-3 space-y-2 transition-colors',
+                          stop.rateEnabled
+                            ? 'border-indigo-300 bg-white dark:border-indigo-500/45 dark:bg-[#151d2c]'
+                            : 'border-slate-200 bg-slate-50/70 opacity-65 dark:border-[#232e44] dark:bg-[#0d1320]'
+                        )}
+                      >
+                        <Switch
+                          checked={!!stop.rateEnabled}
+                          onChange={(v) => {
+                            setStop({ ...stop, rateEnabled: v });
+                            setDirty(true);
+                          }}
+                          label={<span className="text-xs font-semibold text-slate-900 dark:text-slate-100">Падение RPS</span>}
+                        />
+                        <div className="flex items-center justify-between gap-2">
+                          <span className="text-slate-500 dark:text-slate-400">Мин. от плана</span>
+                          <FormulaInput
+                            disabled={!stop.rateEnabled}
+                            value={stop.minRatePct ?? 90}
+                            min={1}
+                            onChange={(v) => {
+                              setStop({ ...stop, minRatePct: v });
+                              setDirty(true);
+                            }}
+                            suffix="%"
+                            className="w-22"
+                          />
+                        </div>
+                      </div>
+
+                      <div
+                        className={cn(
+                          'rounded-xl border p-3 space-y-2 transition-colors',
+                          stop.droppedEnabled
+                            ? 'border-indigo-300 bg-white dark:border-indigo-500/45 dark:bg-[#151d2c]'
+                            : 'border-slate-200 bg-slate-50/70 opacity-65 dark:border-[#232e44] dark:bg-[#0d1320]'
+                        )}
+                      >
+                        <Switch
+                          checked={!!stop.droppedEnabled}
+                          onChange={(v) => {
+                            setStop({ ...stop, droppedEnabled: v });
+                            setDirty(true);
+                          }}
+                          label={<span className="text-xs font-semibold text-slate-900 dark:text-slate-100">Дроп итераций</span>}
+                        />
+                        <div className="flex items-center justify-between gap-2">
+                          <span className="text-slate-500 dark:text-slate-400">Макс. за тик</span>
+                          <FormulaInput
+                            disabled={!stop.droppedEnabled}
+                            value={stop.maxDroppedPct ?? 1}
+                            min={0}
+                            onChange={(v) => {
+                              setStop({ ...stop, maxDroppedPct: v });
+                              setDirty(true);
+                            }}
+                            suffix="%"
+                            className="w-22"
+                          />
+                        </div>
+                      </div>
+
+                      <div
+                        className={cn(
+                          'rounded-xl border p-3 space-y-2 transition-colors',
+                          stop.percentileEnabled
+                            ? 'border-indigo-300 bg-white dark:border-indigo-500/45 dark:bg-[#151d2c]'
+                            : 'border-slate-200 bg-slate-50/70 opacity-65 dark:border-[#232e44] dark:bg-[#0d1320]'
+                        )}
+                      >
+                        <Switch
+                          checked={!!stop.percentileEnabled}
+                          onChange={(v) => {
+                            setStop({ ...stop, percentileEnabled: v });
+                            setDirty(true);
+                          }}
+                          label={<span className="text-xs font-semibold text-slate-900 dark:text-slate-100">Деградация отклика</span>}
+                        />
+                        <div className="flex items-center justify-between gap-2">
+                          <span className="text-slate-500 dark:text-slate-400">Множитель SLA</span>
+                          <FormulaInput
+                            disabled={!stop.percentileEnabled || !canEdit}
+                            value={stop.slaMultiplier ?? 1.5}
+                            min={1}
+                            onChange={(v) => {
+                              setStop({ ...stop, slaMultiplier: v });
+                              setDirty(true);
+                            }}
+                            suffix="×"
+                            className="w-22"
+                          />
+                        </div>
+                      </div>
+
+                      <div
+                        className={cn(
+                          'rounded-xl border p-3 space-y-2 transition-colors',
+                          stop.errorsEnabled
+                            ? 'border-indigo-300 bg-white dark:border-indigo-500/45 dark:bg-[#151d2c]'
+                            : 'border-slate-200 bg-slate-50/70 opacity-65 dark:border-[#232e44] dark:bg-[#0d1320]'
+                        )}
+                      >
+                        <Switch
+                          checked={!!stop.errorsEnabled}
+                          onChange={(v) => {
+                            setStop({ ...stop, errorsEnabled: v });
+                            setDirty(true);
+                          }}
+                          label={<span className="text-xs font-semibold text-slate-900 dark:text-slate-100">Превышение ошибок</span>}
+                        />
+                        <div className="pt-0.5">
+                          <span className="inline-flex items-center rounded-md border border-slate-200 dark:border-[#2d3a54] bg-slate-50 dark:bg-[#0b0f18] px-2 py-1 font-mono tabular-nums text-[11px] font-medium text-slate-700 dark:text-slate-200">
+                            {errSlaSummary}
+                          </span>
+                        </div>
+                      </div>
+                    </div>
+
+                    {/* Кастомные PromQL проверки */}
+                    <div className="space-y-2.5 pt-1">
+                      <div className="flex flex-wrap items-center justify-between gap-2">
+                        <span className="text-xs font-semibold text-slate-800 dark:text-slate-200">
+                          Правила Prometheus (PromQL)
+                        </span>
+                        {canEdit && (
+                          <div className="flex flex-wrap items-center gap-1.5">
+                            {scriptCharts.some(
+                              (c: any) => Array.isArray(c.queries) && c.queries.some((q: any) => q?.promql?.trim())
+                            ) && (
+                              <Select
+                                value=""
+                                onChange={(e) => {
+                                  const raw = e.target.value;
+                                  if (!raw) return;
+                                  const sepIdx = raw.lastIndexOf(':');
+                                  const chartId = sepIdx >= 0 ? raw.slice(0, sepIdx) : raw;
+                                  const qIdx = sepIdx >= 0 ? Number(raw.slice(sepIdx + 1)) : 0;
+                                  const ch = scriptCharts.find((c: any) => String(c.id) === chartId);
+                                  if (!ch) return;
+                                  const validQueries = (ch.queries || []).filter((q: any) => q?.promql?.trim());
+                                  const targetQuery = ch.queries?.[qIdx] || validQueries[0];
+                                  if (!targetQuery) return;
+
+                                  const mergedVars = buildMergedChartVars(chartVarsMap, ch.variables);
+                                  const { promql: expandedPromql, unresolvedVars } = expandChartPromqlWithValues(
+                                    targetQuery.promql || '',
+                                    mergedVars
+                                  );
+                                  const baseTitle = expandChartTitleWithValues(ch.name || '', mergedVars);
+                                  let ruleName = baseTitle;
+                                  if (validQueries.length > 1) {
+                                    const legendClean = expandChartTitleWithValues(targetQuery.legend || '', mergedVars)
+                                      .replace(/\{\{\s*[A-Za-z0-9_]+\s*\}\}/g, '')
+                                      .replace(/^[\s\-–—:|/]+|[\s\-–—:|/]+$/g, '')
+                                      .trim();
+                                    ruleName = legendClean
+                                      ? `${baseTitle} — ${legendClean}`
+                                      : `${baseTitle} (запрос #${qIdx + 1})`;
+                                  }
+
+                                  setStop({
+                                    ...stop,
+                                    customChecks: [
+                                      ...(stop.customChecks || []),
+                                      {
+                                        name: ruleName,
+                                        promql: expandedPromql,
+                                        sourceId: normalizeSourceId(targetQuery.sourceId),
+                                        cmp: 'LTE',
+                                        threshold: 80,
+                                        unit: ch.unit || '%',
+                                        agg: 'WORST',
+                                        stepSla: true,
+                                        autoStop: false,
+                                      },
+                                    ],
+                                  });
+                                  setDirty(true);
+                                  if (unresolvedVars.length > 0) {
+                                    toast.warning(
+                                      `Не заданы значения переменных: ${unresolvedVars.map((v) => `$${v}`).join(', ')} — укажите значения меток в PromQL вручную`
+                                    );
+                                  }
+                                }}
+                                className="h-7.5 text-xs w-52 py-1"
+                              >
+                                <option value="">+ Из графика скрипта…</option>
+                                {scriptCharts.map((c: any) => {
+                                  const indexedQueries = (c.queries || [])
+                                    .map((q: any, idx: number) => ({ q, idx }))
+                                    .filter(({ q }: { q: any }) => q?.promql?.trim());
+                                  if (indexedQueries.length === 0) return null;
+                                  const mergedVars = buildMergedChartVars(chartVarsMap, c.variables);
+                                  const resolvedTitle = expandChartTitleWithValues(c.name || '', mergedVars);
+                                  if (indexedQueries.length === 1) {
+                                    const onlyIdx = indexedQueries[0].idx;
+                                    return (
+                                      <option key={c.id} value={`${c.id}:${onlyIdx}`}>
+                                        {resolvedTitle}
+                                      </option>
+                                    );
+                                  }
+                                  return (
+                                    <optgroup key={c.id} label={resolvedTitle}>
+                                      {indexedQueries.map(({ q, idx }: { q: any; idx: number }) => {
+                                        const legendClean = expandChartTitleWithValues(q.legend || '', mergedVars)
+                                          .replace(/\{\{\s*[A-Za-z0-9_]+\s*\}\}/g, '')
+                                          .replace(/^[\s\-–—:|/]+|[\s\-–—:|/]+$/g, '')
+                                          .trim();
+                                        const optLabel = legendClean
+                                          ? `${resolvedTitle} — ${legendClean}`
+                                          : `${resolvedTitle} (запрос #${idx + 1})`;
+                                        return (
+                                          <option key={`${c.id}:${idx}`} value={`${c.id}:${idx}`}>
+                                            {optLabel}
+                                          </option>
+                                        );
+                                      })}
+                                    </optgroup>
+                                  );
+                                })}
+                              </Select>
+                            )}
+
+                            <Button
+                              variant="outline"
+                              size="xs"
+                              onClick={() => {
+                                setStop({
+                                  ...stop,
+                                  customChecks: [
+                                    ...(stop.customChecks || []),
+                                    {
+                                      name: '',
+                                      promql: '',
+                                      cmp: 'LTE',
+                                      threshold: 80,
+                                      unit: '%',
+                                      agg: 'WORST',
+                                      stepSla: true,
+                                      autoStop: false,
+                                    },
+                                  ],
+                                });
+                                setDirty(true);
+                              }}
+                            >
+                              <Plus className="h-3.5 w-3.5" />
+                              Правило PromQL
+                            </Button>
+                          </div>
+                        )}
+                      </div>
+
+                      {promChecks.length === 0 ? (
+                        <div className="rounded-xl border border-dashed border-slate-200 dark:border-[#232e44] bg-slate-50/50 dark:bg-[#0d1320] px-4 py-3 text-center text-xs text-slate-500 dark:text-slate-400">
+                          Пользовательские правила PromQL не добавлены
+                        </div>
+                      ) : (
+                        <div className="space-y-2.5">
+                          {promChecks.map((cc: any, cIdx: number) => {
+                            const isSla = cc.stepSla !== false;
+                            const isAutoStop = !!cc.autoStop;
+                            const neitherActive = !isSla && !isAutoStop;
+                            return (
+                              <div
+                                key={cIdx}
+                                className="rounded-xl border border-slate-200 dark:border-[#232e44] bg-slate-50/40 dark:bg-[#0d1320] p-3 space-y-2"
+                              >
+                                <div className="flex flex-wrap items-center gap-2">
+                                  <span className="font-mono tabular-nums text-[11px] font-semibold text-slate-400">
+                                    #{cIdx + 1}
+                                  </span>
+                                  <Input
+                                    value={cc.name || ''}
+                                    onChange={(e) => {
+                                      const next = [...stop.customChecks];
+                                      next[cIdx] = { ...next[cIdx], name: e.target.value };
+                                      setStop({ ...stop, customChecks: next });
+                                      setDirty(true);
+                                    }}
+                                    placeholder="Название метрики (например, CPU серверов)"
+                                    className="h-7.5 flex-1 min-w-[180px] text-xs font-medium"
+                                  />
+
+                                  <Select
+                                    value={cc.cmp || 'LTE'}
+                                    onChange={(e) => {
+                                      const next = [...stop.customChecks];
+                                      next[cIdx] = { ...next[cIdx], cmp: e.target.value };
+                                      setStop({ ...stop, customChecks: next });
+                                      setDirty(true);
+                                    }}
+                                    className="h-7.5 w-24 px-2 py-1 text-xs font-semibold"
+                                  >
+                                    <option value="LTE">≤ норма</option>
+                                    <option value="LT">&lt; норма</option>
+                                    <option value="GTE">≥ норма</option>
+                                    <option value="GT">&gt; норма</option>
+                                  </Select>
+
+                                  <FormulaInput
+                                    value={cc.threshold ?? 80}
+                                    onChange={(v) => {
+                                      const next = [...stop.customChecks];
+                                      next[cIdx] = { ...next[cIdx], threshold: v };
+                                      setStop({ ...stop, customChecks: next });
+                                      setDirty(true);
+                                    }}
+                                    title="Пороговое значение"
+                                    className="w-24"
+                                  />
+
+                                  <Input
+                                    value={cc.unit || ''}
+                                    onChange={(e) => {
+                                      const next = [...stop.customChecks];
+                                      next[cIdx] = { ...next[cIdx], unit: e.target.value };
+                                      setStop({ ...stop, customChecks: next });
+                                      setDirty(true);
+                                    }}
+                                    placeholder="%, мс"
+                                    title="Единица измерения"
+                                    className="h-7.5 w-16 px-2 text-xs"
+                                  />
+
+                                  <Select
+                                    value={(cc.agg || 'WORST').toUpperCase()}
+                                    onChange={(e) => {
+                                      const next = [...stop.customChecks];
+                                      next[cIdx] = { ...next[cIdx], agg: e.target.value };
+                                      setStop({ ...stop, customChecks: next });
+                                      setDirty(true);
+                                    }}
+                                    className="h-7.5 w-38 px-2 py-1 text-xs"
+                                    title="Агрегация точек за ступень"
+                                  >
+                                    <option value="WORST">Худшее за ступень</option>
+                                    <option value="AVG">Среднее за ступень</option>
+                                    <option value="P95">p95 за ступень</option>
+                                    <option value="LAST">На конец ступени</option>
+                                  </Select>
+
+                                  <label
+                                    className={cn(
+                                      'inline-flex items-center gap-1.5 rounded-lg border px-2 py-1 text-xs font-medium cursor-pointer select-none transition-colors',
+                                      isSla
+                                        ? 'border-emerald-300 bg-emerald-50 text-emerald-900 dark:border-emerald-500/40 dark:bg-emerald-500/15 dark:text-emerald-200'
+                                        : 'border-slate-200 bg-white text-slate-500 dark:border-[#2d3a54] dark:bg-[#111723] dark:text-slate-400'
+                                    )}
+                                  >
+                                    <input
+                                      type="checkbox"
+                                      checked={isSla}
+                                      onChange={(e) => {
+                                        const next = [...stop.customChecks];
+                                        next[cIdx] = { ...next[cIdx], stepSla: e.target.checked };
+                                        setStop({ ...stop, customChecks: next });
+                                        setDirty(true);
+                                      }}
+                                      className="accent-emerald-600"
+                                    />
+                                    SLA
+                                  </label>
+
+                                  <label
+                                    className={cn(
+                                      'inline-flex items-center gap-1.5 rounded-lg border px-2 py-1 text-xs font-medium cursor-pointer select-none transition-colors',
+                                      isAutoStop
+                                        ? 'border-rose-300 bg-rose-50 text-rose-900 dark:border-rose-500/40 dark:bg-rose-500/15 dark:text-rose-200'
+                                        : 'border-slate-200 bg-white text-slate-500 dark:border-[#2d3a54] dark:bg-[#111723] dark:text-slate-400'
+                                    )}
+                                  >
+                                    <input
+                                      type="checkbox"
+                                      checked={isAutoStop}
+                                      onChange={(e) => {
+                                        const next = [...stop.customChecks];
+                                        next[cIdx] = { ...next[cIdx], autoStop: e.target.checked };
+                                        setStop({ ...stop, customChecks: next });
+                                        setDirty(true);
+                                      }}
+                                      className="accent-rose-600"
+                                    />
+                                    Автостоп
+                                  </label>
+
+                                  {canEdit && (
+                                    <Button
+                                      variant="ghost"
+                                      size="icon"
+                                      className="ml-auto shrink-0"
+                                      title="Удалить правило"
+                                      onClick={() => {
+                                        setStop({
+                                          ...stop,
+                                          customChecks: stop.customChecks.filter((_: any, i: number) => i !== cIdx),
+                                        });
+                                        setDirty(true);
+                                      }}
+                                    >
+                                      <X className="h-4 w-4 text-rose-500" />
+                                    </Button>
+                                  )}
+                                </div>
+
+                                {neitherActive && (
+                                  <div className="text-[11px] text-slate-500 dark:text-slate-400 bg-white/80 dark:bg-[#111723] border border-slate-200 dark:border-[#232e44] rounded-lg px-2.5 py-1">
+                                    Только наблюдение: значение фиксируется в прогоне и отчёте без влияния на SLA и автостоп.
+                                  </div>
+                                )}
+
+                                <PromqlEditor
+                                  rows={2}
+                                  disabled={!canEdit}
+                                  value={cc.promql || ''}
+                                  onChange={(val) => {
+                                    const next = [...stop.customChecks];
+                                    next[cIdx] = { ...next[cIdx], promql: val };
+                                    setStop({ ...stop, customChecks: next });
+                                    setDirty(true);
+                                  }}
+                                  scriptId={id}
+                                  sourceId={cc.sourceId ?? null}
+                                  onSourceChange={
+                                    canEdit
+                                      ? (sid) => {
+                                          const next = [...stop.customChecks];
+                                          next[cIdx] = { ...next[cIdx], sourceId: sid };
+                                          setStop({ ...stop, customChecks: next });
+                                          setDirty(true);
+                                        }
+                                      : undefined
+                                  }
+                                  variables={Object.keys(chartVarsMap)}
+                                  varValues={chartVarsMap}
+                                  allowMacros={true}
+                                  showToolbar={true}
+                                  showTestButton={canEdit}
+                                  placeholder="100 - (avg by (instance) (rate(node_cpu_seconds_total{mode='idle'}[{range}])) * 100)"
+                                />
+                              </div>
+                            );
+                          })}
+                        </div>
+                      )}
+                    </div>
+                  </fieldset>
+                </CardBody>
+              )}
+            </Card>
+
+            {/* 3. Тестовые данные / файлы */}
+            <Card id="sec-data" className="scroll-mt-16">
+              <div
+                onClick={() => setSecOpen((p) => ({ ...p, data: !p.data }))}
+                className={cn(
+                  'flex flex-wrap items-center justify-between gap-3 px-4 py-2.5 cursor-pointer select-none hover:bg-slate-50/70 dark:hover:bg-[#151d2c]/60 transition-colors rounded-xl',
+                  secOpen.data && 'rounded-b-none border-b border-slate-100 dark:border-[#1e283c]'
+                )}
+              >
+                <div className="flex items-center gap-2">
+                  {secOpen.data ? (
+                    <ChevronDown className="h-4 w-4 text-slate-400 shrink-0" />
+                  ) : (
+                    <ChevronRight className="h-4 w-4 text-slate-400 shrink-0" />
+                  )}
+                  <span className="text-sm font-semibold text-slate-900 dark:text-slate-100">
+                    Тестовые данные и файлы
+                  </span>
+                  <Badge variant={dataFiles.length > 0 ? 'info' : 'neutral'}>{dataFiles.length}</Badge>
+                </div>
+
+                {canEdit && loadedProfileId == null && profiles.length > 0 && dataFiles.length > 0 && (
+                  <div onClick={(e) => e.stopPropagation()}>
+                    <Button variant="outline" size="xs" onClick={() => openPushFor('data')}>
+                      <Send className="h-3 w-3 text-indigo-600 dark:text-indigo-400" />
+                      В профили
+                    </Button>
+                  </div>
+                )}
+              </div>
+
+              {secOpen.data && (
+                <CardBody className={dataFiles.length > 0 ? 'p-0' : ''}>
+                  {dataFiles.length === 0 ? (
+                    <div className="text-xs text-slate-500 dark:text-slate-400">
+                      CSV-файлы данных не подключены к скрипту. Загрузите файлы во вкладке кода скрипта, чтобы настроить нарезку по генераторам.
+                    </div>
+                  ) : (
+                    <fieldset disabled={!canEdit} className="contents">
+                      <table className="w-full text-xs">
+                        <thead className="bg-slate-50 dark:bg-[#0d1320] text-[11px] uppercase tracking-wider text-slate-500 dark:text-slate-400 border-b border-slate-100 dark:border-[#1e283c]">
+                          <tr>
+                            <th className="text-left px-4 py-2 font-semibold">Файл</th>
+                            <th className="text-left px-3 py-2 font-semibold">Распределение</th>
+                            <th className="text-center px-3 py-2 font-semibold">Заголовок CSV</th>
+                            <th className="text-center px-4 py-2 font-semibold">Одноразовый расход</th>
+                          </tr>
+                        </thead>
+                        <tbody className="divide-y divide-slate-100 dark:divide-[#1e283c]">
+                          {dataFiles.map((df, dIdx) => (
+                            <tr key={df.path} className="hover:bg-slate-50/50 dark:hover:bg-[#151d2c]/40">
+                              <td className="px-4 py-2 font-mono text-slate-800 dark:text-slate-200">{df.path}</td>
+                              <td className="px-3 py-2">
+                                <Select
+                                  value={df.mode || 'SHARED'}
+                                  onChange={(e) => {
+                                    setDataFiles((prev) =>
+                                      prev.map((it, i) => (i === dIdx ? { ...it, mode: e.target.value } : it))
+                                    );
+                                    setDirty(true);
+                                  }}
+                                  className="h-7.5 w-48 py-1 text-xs"
+                                >
+                                  <option value="SHARED">Общий (одинаковый на всех)</option>
+                                  <option value="SPLIT">Нарезка по генераторам</option>
+                                </Select>
+                              </td>
+                              <td className="px-3 py-2 text-center">
+                                <input
+                                  type="checkbox"
+                                  checked={!!df.hasHeader}
+                                  onChange={(e) => {
+                                    setDataFiles((prev) =>
+                                      prev.map((it, i) => (i === dIdx ? { ...it, hasHeader: e.target.checked } : it))
+                                    );
+                                    setDirty(true);
+                                  }}
+                                  className="accent-indigo-600"
+                                />
+                              </td>
+                              <td className="px-4 py-2 text-center">
+                                <input
+                                  type="checkbox"
+                                  checked={!!df.consumed}
+                                  onChange={(e) => {
+                                    setDataFiles((prev) =>
+                                      prev.map((it, i) => (i === dIdx ? { ...it, consumed: e.target.checked } : it))
+                                    );
+                                    setDirty(true);
+                                  }}
+                                  className="accent-indigo-600"
+                                />
+                              </td>
+                            </tr>
+                          ))}
+                        </tbody>
+                      </table>
+                    </fieldset>
+                  )}
+                </CardBody>
+              )}
+            </Card>
+
+            {/* 4. Дополнительные параметры запуска и теги */}
+            <Card id="sec-runtime" className="scroll-mt-16">
+              <div
+                onClick={() => setSecOpen((p) => ({ ...p, runtime: !p.runtime }))}
+                className={cn(
+                  'flex flex-wrap items-center justify-between gap-3 px-4 py-2.5 cursor-pointer select-none hover:bg-slate-50/70 dark:hover:bg-[#151d2c]/60 transition-colors rounded-xl',
+                  secOpen.runtime && 'rounded-b-none border-b border-slate-100 dark:border-[#1e283c]'
+                )}
+              >
+                <div className="flex flex-wrap items-center gap-2">
+                  {secOpen.runtime ? (
+                    <ChevronDown className="h-4 w-4 text-slate-400 shrink-0" />
+                  ) : (
+                    <ChevronRight className="h-4 w-4 text-slate-400 shrink-0" />
+                  )}
+                  <span className="text-sm font-semibold text-slate-900 dark:text-slate-100">
+                    Дополнительные параметры запуска и теги
+                  </span>
+                  <Badge variant="neutral">Генераторов · {generatorCount}</Badge>
+                  {warmupOn && <Badge variant="warning">Прогрев · {warmupDur}</Badge>}
+                  {totalScenarioAdvCount > 0 && (
+                    <Badge variant="info">Тайминги и теги · {totalScenarioAdvCount}</Badge>
+                  )}
+                </div>
+              </div>
+
+              {secOpen.runtime && (
+                <CardBody className="space-y-4 text-xs">
+                  <div className="grid grid-cols-1 md:grid-cols-2 gap-3">
+                    {/* Генераторы кластера */}
+                    <div className="rounded-xl border border-slate-200 dark:border-[#232e44] bg-slate-50/60 dark:bg-[#0d1320] p-3 space-y-2">
+                      <div className="flex items-center justify-between gap-2">
+                        <span className="font-semibold text-slate-900 dark:text-slate-100">
+                          Генераторы нагрузки (кластер)
+                        </span>
+                        {canEdit && loadedProfileId == null && profiles.length > 0 && (
+                          <Button variant="outline" size="xs" onClick={() => openPushFor('generators')}>
+                            <Send className="h-3 w-3 text-indigo-600 dark:text-indigo-400" />
+                            В профили
+                          </Button>
+                        )}
+                      </div>
+                      <div className="flex items-center gap-2">
+                        <FormulaInput
+                          value={generatorCount}
+                          integer
+                          min={1}
+                          disabled={!canEdit}
+                          onChange={(v) => {
+                            if (!canEdit) return;
+                            setGeneratorCount(Math.max(1, Math.min(200, v)));
+                            setDirty(true);
+                          }}
+                          className="w-24"
+                        />
+                        <span className="text-slate-500 dark:text-slate-400">
+                          Интенсивность (оп/с) делится поровну между генераторами
+                        </span>
+                      </div>
+                    </div>
+
+                    {/* Общий прогрев */}
+                    <div className="rounded-xl border border-slate-200 dark:border-[#232e44] bg-slate-50/60 dark:bg-[#0d1320] p-3 space-y-2">
+                      <div className="flex items-center justify-between gap-2">
+                        <Switch
+                          checked={warmupOn}
+                          disabled={!canEdit}
+                          onChange={toggleGlobalWarmup}
+                          label={
+                            <span className="inline-flex items-center gap-1 font-semibold text-xs text-slate-900 dark:text-slate-100">
+                              <Flame className="h-3.5 w-3.5 text-amber-500" />
+                              Общий прогрев до 1-й ступени
+                            </span>
+                          }
+                        />
+                        {canEdit && loadedProfileId == null && profiles.length > 0 && (
+                          <Button variant="outline" size="xs" onClick={() => openPushFor('warmup')}>
+                            <Send className="h-3 w-3 text-indigo-600 dark:text-indigo-400" />
+                            В профили
+                          </Button>
+                        )}
+                      </div>
+                      <div className="flex flex-wrap items-center gap-1.5">
+                        <Input
+                          value={warmupDur}
+                          disabled={!warmupOn || !canEdit}
+                          onChange={(e) => changeGlobalWarmupDur(e.target.value)}
+                          placeholder="2m"
+                          className="h-7.5 w-20 px-2 text-xs font-mono tabular-nums"
+                        />
+                        {canEdit &&
+                          ['30s', '1m', '2m', '5m'].map((p) => (
+                            <button
+                              key={p}
+                              type="button"
+                              onClick={() => {
+                                if (!warmupOn) {
+                                  setWarmupDur(p);
+                                  setWarmupOn(true);
+                                  setOps((prev) => prev.map((o) => applyWarmupTransitionToOp(o, true, p)));
+                                  setDirty(true);
+                                } else {
+                                  changeGlobalWarmupDur(p);
+                                }
+                              }}
+                              className={cn(
+                                'rounded-md border px-2 py-1 text-[11px] font-mono tabular-nums cursor-pointer transition-colors',
+                                warmupOn && warmupDur === p
+                                  ? 'border-amber-400 bg-amber-100 text-amber-900 font-semibold dark:border-amber-400/60 dark:bg-amber-500/20 dark:text-amber-200'
+                                  : 'border-slate-200 bg-white text-slate-600 hover:border-amber-300 dark:border-[#2d3a54] dark:bg-[#111723] dark:text-slate-300'
+                              )}
+                            >
+                              {p}
+                            </button>
+                          ))}
+                      </div>
+                    </div>
+                  </div>
+
+                  {/* Сводная таблица таймингов старта и тегов сценариев k6 */}
+                  {ops.length > 0 && (
+                    <fieldset disabled={!canEdit} className="space-y-2">
+                      <div className="text-[11px] font-semibold uppercase tracking-wider text-slate-500 dark:text-slate-400">
+                        Задержки старта и теги метрик по сценариям
+                      </div>
+                      <div className="overflow-x-auto rounded-xl border border-slate-200 dark:border-[#232e44]">
+                        <table className="w-full text-xs">
+                          <thead className="bg-slate-50 dark:bg-[#0d1320] text-[11px] text-slate-500 dark:text-slate-400 border-b border-slate-100 dark:border-[#1e283c]">
+                            <tr>
+                              <th className="px-3 py-2 text-left font-semibold">Сценарий</th>
+                              <th className="px-2 py-2 text-left font-semibold">startTime</th>
+                              <th className="px-2 py-2 text-left font-semibold">gracefulStop</th>
+                              <th className="px-3 py-2 text-left font-semibold">Теги метрик (key=value)</th>
+                            </tr>
+                          </thead>
+                          <tbody className="divide-y divide-slate-100 dark:divide-[#1e283c]">
+                            {ops.map((op, idx) => {
+                              const sc = op.scenario || {};
+                              const tagsRows: { k: string; v: string }[] = Array.isArray(op._tagsRows)
+                                ? op._tagsRows
+                                : Object.entries(sc.tags || {}).map(([k, v]) => ({ k, v: String(v ?? '') }));
+                              return (
+                                <tr key={op._uid || idx} className={cn(!op.enabled && 'opacity-55')}>
+                                  <td className="px-3 py-2 font-medium text-slate-800 dark:text-slate-200">
+                                    <div className="flex items-center gap-2">
+                                      <span
+                                        className="h-2 w-2 rounded-full shrink-0"
+                                        style={{ backgroundColor: COLORS[idx % COLORS.length] }}
+                                      />
+                                      <span>{op.name || op.execFn}</span>
+                                    </div>
+                                  </td>
+                                  <td className="px-2 py-2">
+                                    <Input
+                                      value={sc.startTime ?? ''}
+                                      onChange={(e) => updateScenario(idx, { startTime: e.target.value })}
+                                      placeholder="0s"
+                                      className="h-7.5 w-24 px-2 font-mono tabular-nums text-xs"
+                                    />
+                                  </td>
+                                  <td className="px-2 py-2">
+                                    <Input
+                                      value={sc.gracefulStop ?? ''}
+                                      onChange={(e) => updateScenario(idx, { gracefulStop: e.target.value })}
+                                      placeholder="30s"
+                                      className="h-7.5 w-24 px-2 font-mono tabular-nums text-xs"
+                                    />
+                                  </td>
+                                  <td className="px-3 py-2">
+                                    <div className="flex flex-wrap items-center gap-1.5">
+                                      {tagsRows.map((tr, tIdx) => (
+                                        <div key={tIdx} className="inline-flex items-center gap-1">
+                                          <Input
+                                            value={tr.k}
+                                            onChange={(e) =>
+                                              updateScenarioKvRows(
+                                                idx,
+                                                'tags',
+                                                tagsRows.map((r, ri) => (ri === tIdx ? { ...r, k: e.target.value } : r))
+                                              )
+                                            }
+                                            placeholder="tag"
+                                            className="h-7 w-24 px-2 font-mono text-xs"
+                                          />
+                                          <Input
+                                            value={tr.v}
+                                            onChange={(e) =>
+                                              updateScenarioKvRows(
+                                                idx,
+                                                'tags',
+                                                tagsRows.map((r, ri) => (ri === tIdx ? { ...r, v: e.target.value } : r))
+                                              )
+                                            }
+                                            placeholder="val"
+                                            className="h-7 w-28 px-2 font-mono text-xs"
+                                          />
+                                          {canEdit && (
+                                            <button
+                                              type="button"
+                                              onClick={() =>
+                                                updateScenarioKvRows(
+                                                  idx,
+                                                  'tags',
+                                                  tagsRows.filter((_, ri) => ri !== tIdx)
+                                                )
+                                              }
+                                              className="text-slate-400 hover:text-rose-600 dark:hover:text-rose-400 cursor-pointer"
+                                            >
+                                              <X className="h-3.5 w-3.5" />
+                                            </button>
+                                          )}
+                                        </div>
+                                      ))}
+                                      {canEdit && (
+                                        <Button
+                                          variant="outline"
+                                          size="xs"
+                                          onClick={() =>
+                                            updateScenarioKvRows(idx, 'tags', [...tagsRows, { k: '', v: '' }])
+                                          }
+                                        >
+                                          <Plus className="h-3 w-3" />
+                                          Тег
+                                        </Button>
+                                      )}
+                                    </div>
+                                  </td>
+                                </tr>
+                              );
+                            })}
+                          </tbody>
+                        </table>
+                      </div>
+                    </fieldset>
+                  )}
+                </CardBody>
+              )}
+            </Card>
+          </div>
+        </>
       )}
+
+      {/* Модальное окно создания нового профиля */}
+      <Modal
+        open={!!createProfileModal}
+        onClose={() => setCreateProfileModal(null)}
+        title="Создать профиль нагрузки"
+        maxWidth="max-w-sm"
+      >
+        {createProfileModal && (
+          <form
+            className="space-y-3"
+            onSubmit={async (e) => {
+              e.preventDefault();
+              const savedPid = await handleSaveProfile(true, createProfileModal);
+              if (savedPid) {
+                setCreateProfileModal(null);
+              }
+            }}
+          >
+            <div>
+              <label className="block text-xs font-medium text-slate-700 dark:text-slate-300 mb-1">
+                Название профиля *
+              </label>
+              <Input
+                autoFocus
+                required
+                value={createProfileModal.name}
+                onChange={(e) => setCreateProfileModal({ ...createProfileModal, name: e.target.value })}
+                placeholder="Например: Поиск максимума 5 ступеней"
+              />
+            </div>
+            <div>
+              <label className="block text-xs font-medium text-slate-700 dark:text-slate-300 mb-1">
+                Папка (необязательно)
+              </label>
+              <Input
+                list="load-profile-folders-datalist"
+                value={createProfileModal.folder}
+                onChange={(e) => setCreateProfileModal({ ...createProfileModal, folder: e.target.value })}
+                placeholder="Без папки"
+              />
+            </div>
+            <div className="flex justify-end gap-2 pt-1">
+              <Button variant="outline" size="sm" onClick={() => setCreateProfileModal(null)}>
+                Отмена
+              </Button>
+              <Button type="submit" size="sm" loading={saving}>
+                <Save className="h-3.5 w-3.5" />
+                Создать и сохранить
+              </Button>
+            </div>
+          </form>
+        )}
+      </Modal>
 
       {/* Модальное окно выбора и массового управления профилями и папками */}
       <Modal
@@ -3779,9 +4491,11 @@ function LoadStudioPageInner() {
       >
         <div className="grid grid-cols-1 lg:grid-cols-12 gap-4">
           {/* Левая панель папок профилей */}
-          <div className="lg:col-span-3 space-y-2 border-b lg:border-b-0 lg:border-r border-slate-200 pb-3 lg:pb-0 lg:pr-3">
+          <div className="lg:col-span-3 space-y-2 border-b lg:border-b-0 lg:border-r border-slate-200 dark:border-[#232e44] pb-3 lg:pb-0 lg:pr-3">
             <div className="flex items-center justify-between">
-              <span className="text-[11px] font-bold uppercase tracking-wider text-slate-500">Папки</span>
+              <span className="text-[11px] font-bold uppercase tracking-wider text-slate-500 dark:text-slate-400">
+                Папки
+              </span>
               {canEdit && (
                 <button
                   type="button"
@@ -3789,7 +4503,7 @@ function LoadStudioPageInner() {
                     setCreatingFolder(true);
                     setNewFolderInput('');
                   }}
-                  className="inline-flex items-center gap-1 rounded-md px-1.5 py-0.5 text-[11px] font-semibold text-indigo-600 hover:bg-indigo-50 cursor-pointer"
+                  className="inline-flex items-center gap-1 rounded-md px-1.5 py-0.5 text-[11px] font-semibold text-indigo-600 dark:text-indigo-400 hover:bg-indigo-50 dark:hover:bg-indigo-500/15 cursor-pointer"
                 >
                   <FolderPlus className="h-3.5 w-3.5" />
                   Создать
@@ -3827,7 +4541,7 @@ function LoadStudioPageInner() {
                 <button
                   type="button"
                   onClick={() => setCreatingFolder(false)}
-                  className="p-1 text-slate-400 hover:text-slate-600 cursor-pointer"
+                  className="p-1 text-slate-400 hover:text-slate-600 dark:hover:text-slate-200 cursor-pointer"
                 >
                   <X className="h-3.5 w-3.5" />
                 </button>
@@ -3838,11 +4552,12 @@ function LoadStudioPageInner() {
               <button
                 type="button"
                 onClick={() => setActiveFolderFilter('__all__')}
-                className={`flex w-full items-center justify-between rounded-lg px-2.5 py-1.5 text-xs font-medium transition-colors cursor-pointer ${
+                className={cn(
+                  'flex w-full items-center justify-between rounded-lg px-2.5 py-1.5 text-xs font-medium transition-colors cursor-pointer tabular-nums',
                   activeFolderFilter === '__all__'
-                    ? 'bg-indigo-600 text-white font-semibold'
-                    : 'text-slate-700 hover:bg-slate-100'
-                }`}
+                    ? 'bg-indigo-600 text-white font-semibold dark:bg-indigo-500'
+                    : 'text-slate-700 hover:bg-slate-100 dark:text-slate-200 dark:hover:bg-[#1c263a]'
+                )}
               >
                 <span className="flex items-center gap-1.5 truncate">
                   <Layers className="h-3.5 w-3.5 shrink-0" />
@@ -3854,11 +4569,12 @@ function LoadStudioPageInner() {
               <button
                 type="button"
                 onClick={() => setActiveFolderFilter('__root__')}
-                className={`flex w-full items-center justify-between rounded-lg px-2.5 py-1.5 text-xs font-medium transition-colors cursor-pointer ${
+                className={cn(
+                  'flex w-full items-center justify-between rounded-lg px-2.5 py-1.5 text-xs font-medium transition-colors cursor-pointer tabular-nums',
                   activeFolderFilter === '__root__'
-                    ? 'bg-indigo-600 text-white font-semibold'
-                    : 'text-slate-700 hover:bg-slate-100'
-                }`}
+                    ? 'bg-indigo-600 text-white font-semibold dark:bg-indigo-500'
+                    : 'text-slate-700 hover:bg-slate-100 dark:text-slate-200 dark:hover:bg-[#1c263a]'
+                )}
               >
                 <span className="flex items-center gap-1.5 truncate">
                   <FolderOpen className="h-3.5 w-3.5 shrink-0" />
@@ -3872,19 +4588,22 @@ function LoadStudioPageInner() {
                 return (
                   <div
                     key={fn}
-                    className={`group flex items-center justify-between rounded-lg px-2.5 py-1.5 text-xs transition-colors ${
-                      isSel ? 'bg-indigo-600 text-white font-semibold' : 'text-slate-700 hover:bg-slate-100'
-                    }`}
+                    className={cn(
+                      'group flex items-center justify-between rounded-lg px-2.5 py-1.5 text-xs transition-colors',
+                      isSel
+                        ? 'bg-indigo-600 text-white font-semibold dark:bg-indigo-500'
+                        : 'text-slate-700 hover:bg-slate-100 dark:text-slate-200 dark:hover:bg-[#1c263a]'
+                    )}
                   >
                     <button
                       type="button"
                       onClick={() => setActiveFolderFilter(fn)}
                       className="flex items-center gap-1.5 truncate flex-1 text-left cursor-pointer"
                     >
-                      <Folder className={`h-3.5 w-3.5 shrink-0 ${isSel ? 'text-white' : 'text-amber-500'}`} />
+                      <Folder className={cn('h-3.5 w-3.5 shrink-0', isSel ? 'text-white' : 'text-amber-500')} />
                       <span className="truncate">{fn}</span>
                     </button>
-                    <div className="flex items-center gap-1 shrink-0">
+                    <div className="flex items-center gap-1 shrink-0 tabular-nums">
                       {canEdit && (
                         <>
                           <button
@@ -3901,9 +4620,12 @@ function LoadStudioPageInner() {
                               );
                               setBatchSchedOpen(true);
                             }}
-                            className={`opacity-0 group-hover:opacity-100 rounded p-0.5 cursor-pointer ${
-                              isSel ? 'hover:bg-indigo-500 text-white' : 'hover:bg-slate-200 text-indigo-600'
-                            }`}
+                            className={cn(
+                              'opacity-0 group-hover:opacity-100 rounded p-0.5 cursor-pointer',
+                              isSel
+                                ? 'hover:bg-indigo-500 text-white'
+                                : 'hover:bg-slate-200 dark:hover:bg-[#27344f] text-indigo-600 dark:text-indigo-400'
+                            )}
                           >
                             <CalendarPlus className="h-3 w-3" />
                           </button>
@@ -3914,9 +4636,12 @@ function LoadStudioPageInner() {
                               ev.stopPropagation();
                               setRenameFolderModal({ oldFolder: fn, newFolder: fn });
                             }}
-                            className={`opacity-0 group-hover:opacity-100 rounded p-0.5 cursor-pointer ${
-                              isSel ? 'hover:bg-indigo-500 text-white' : 'hover:bg-slate-200 text-slate-500'
-                            }`}
+                            className={cn(
+                              'opacity-0 group-hover:opacity-100 rounded p-0.5 cursor-pointer',
+                              isSel
+                                ? 'hover:bg-indigo-500 text-white'
+                                : 'hover:bg-slate-200 dark:hover:bg-[#27344f] text-slate-500 dark:text-slate-300'
+                            )}
                           >
                             <Pencil className="h-3 w-3" />
                           </button>
@@ -3930,7 +4655,7 @@ function LoadStudioPageInner() {
             </div>
           </div>
 
-          {/* Правая часть: поиск, массовые операции и карточки профилей (умная сортировка) */}
+          {/* Правая часть: поиск, массовые операции и карточки профилей */}
           <div className="lg:col-span-9 space-y-3">
             {profiles.length > 0 && (
               <div className="flex flex-wrap items-center gap-2.5">
@@ -3939,12 +4664,12 @@ function LoadStudioPageInner() {
                   <Input
                     value={profSearch}
                     onChange={(e) => setProfSearch(e.target.value)}
-                    placeholder="Поиск по названию или папке (умная сортировка 1, 2, 10)…"
+                    placeholder="Поиск по названию или папке…"
                     className="pl-9 h-8 text-xs"
                   />
                 </div>
                 {canEdit && (
-                  <label className="inline-flex items-center gap-1.5 text-xs text-slate-600 cursor-pointer select-none">
+                  <label className="inline-flex items-center gap-1.5 text-xs text-slate-600 dark:text-slate-300 cursor-pointer select-none tabular-nums">
                     <input
                       type="checkbox"
                       checked={filteredProfiles.length > 0 && filteredProfiles.every((p: any) => selectedProfIds.has(p.id))}
@@ -3964,6 +4689,7 @@ function LoadStudioPageInner() {
                   <Button
                     variant="secondary"
                     size="xs"
+                    className="tabular-nums"
                     onClick={() => {
                       const sid = Number(id);
                       const initial =
@@ -3982,12 +4708,13 @@ function LoadStudioPageInner() {
                 )}
 
                 {canEdit && selectedProfIds.size > 0 && (
-                  <div className="flex flex-wrap items-center gap-1.5 w-full rounded-xl border border-indigo-200 bg-indigo-50/60 px-3 py-2">
-                    <span className="text-xs font-semibold text-indigo-950 mr-1">
+                  <div className="flex flex-wrap items-center gap-1.5 w-full rounded-xl border border-indigo-200 dark:border-indigo-500/35 bg-indigo-50/60 dark:bg-indigo-500/15 px-3 py-2">
+                    <span className="text-xs font-semibold text-indigo-950 dark:text-indigo-100 mr-1 tabular-nums">
                       Выбрано: {selectedProfIds.size}
                     </span>
                     <Button
                       size="xs"
+                      className="tabular-nums"
                       onClick={() => {
                         const sid = Number(id);
                         const orderedSelected = sortProfilesSmart<any>(
@@ -4006,8 +4733,8 @@ function LoadStudioPageInner() {
                       list="load-profile-folders-datalist"
                       value={moveFolderTarget}
                       onChange={(e) => setMoveFolderTarget(e.target.value)}
-                      placeholder="Имя папки (пусто = без папки)"
-                      className="h-7 text-xs w-52 bg-white"
+                      placeholder="Имя папки (пусто = корень)"
+                      className="h-7.5 text-xs w-52"
                     />
                     <Button
                       variant="outline"
@@ -4035,7 +4762,7 @@ function LoadStudioPageInner() {
                     <Button
                       variant="danger"
                       size="xs"
-                      className="ml-auto"
+                      className="ml-auto tabular-nums"
                       onClick={async () => {
                         const ids = Array.from(selectedProfIds);
                         const ok = await confirm({
@@ -4076,17 +4803,22 @@ function LoadStudioPageInner() {
                   setSearchParams({});
                   setProfilesModalOpen(false);
                 }}
-                className={`flex items-center justify-between rounded-xl border p-3 cursor-pointer transition-colors ${
-                  loadedProfileId == null ? 'border-indigo-500 bg-indigo-50/50' : 'border-slate-200 hover:bg-slate-50'
-                }`}
+                className={cn(
+                  'flex items-center justify-between rounded-xl border p-3 cursor-pointer transition-colors',
+                  loadedProfileId == null
+                    ? 'border-indigo-500 bg-indigo-50/50 dark:border-indigo-400 dark:bg-indigo-500/15'
+                    : 'border-slate-200 hover:bg-slate-50 dark:border-[#232e44] dark:bg-[#111723] dark:hover:bg-[#151d2c]'
+                )}
               >
                 <div>
-                  <div className="text-sm font-semibold text-slate-900 flex items-center gap-1.5">
+                  <div className="text-sm font-semibold text-slate-900 dark:text-slate-100 flex items-center gap-1.5">
                     <Star className="h-4 w-4 text-amber-500 fill-amber-500" />
                     Базовый профиль скрипта
                     {loadedProfileId == null && <Badge variant="info">Открыт</Badge>}
                   </div>
-                  <div className="text-xs text-slate-500">Основная нагрузка скрипта по умолчанию</div>
+                  <div className="text-xs text-slate-500 dark:text-slate-400">
+                    Основная нагрузка скрипта по умолчанию
+                  </div>
                 </div>
                 {loadedProfileId != null && (
                   <Button variant="outline" size="xs">
@@ -4097,7 +4829,7 @@ function LoadStudioPageInner() {
             )}
 
             {filteredProfiles.length === 0 ? (
-              <div className="rounded-xl border border-dashed border-slate-200 py-8 text-center text-xs text-slate-400">
+              <div className="rounded-xl border border-dashed border-slate-200 dark:border-[#232e44] py-8 text-center text-xs text-slate-400 dark:text-slate-500">
                 В выбранной папке нет подходящих профилей
               </div>
             ) : (
@@ -4109,9 +4841,12 @@ function LoadStudioPageInner() {
                   return (
                     <div
                       key={p.id}
-                      className={`rounded-xl border p-3 space-y-2 transition-colors ${
-                        isCur ? 'border-indigo-500 bg-indigo-50/40' : 'border-slate-200 bg-white hover:border-slate-300'
-                      }`}
+                      className={cn(
+                        'rounded-xl border p-3 space-y-2 transition-colors',
+                        isCur
+                          ? 'border-indigo-500 bg-indigo-50/40 dark:border-indigo-400 dark:bg-indigo-500/15'
+                          : 'border-slate-200 bg-white hover:border-slate-300 dark:border-[#232e44] dark:bg-[#111723] dark:hover:border-[#344668]'
+                      )}
                     >
                       <div className="flex items-start justify-between gap-2">
                         <div className="flex items-center gap-2 min-w-0">
@@ -4144,7 +4879,7 @@ function LoadStudioPageInner() {
                           )}
                           <div className="min-w-0">
                             {p.folder && activeFolderFilter === '__all__' && (
-                              <div className="flex items-center gap-1 text-[10px] font-medium text-amber-700">
+                              <div className="flex items-center gap-1 text-[10px] font-medium text-amber-700 dark:text-amber-300">
                                 <Folder className="h-3 w-3 text-amber-500 shrink-0" />
                                 <span className="truncate">{p.folder}</span>
                               </div>
@@ -4159,7 +4894,7 @@ function LoadStudioPageInner() {
                                 setSearchParams({ profile: String(p.id) });
                                 setProfilesModalOpen(false);
                               }}
-                              className="font-semibold text-sm text-slate-900 hover:text-indigo-600 truncate block text-left cursor-pointer"
+                              className="font-semibold text-sm text-slate-900 dark:text-slate-100 hover:text-indigo-600 dark:hover:text-indigo-400 truncate block text-left cursor-pointer"
                             >
                               {p.name}
                             </button>
@@ -4168,28 +4903,27 @@ function LoadStudioPageInner() {
                         {isCur && <Badge variant="info">Открыт</Badge>}
                       </div>
 
-                      {/* Метрики профиля */}
-                      <div className="flex flex-wrap items-center gap-1.5 text-[11px] text-slate-600">
+                      <div className="flex flex-wrap items-center gap-1.5 text-[11px] text-slate-600 dark:text-slate-300 tabular-nums">
                         <Badge variant="neutral">{meta.opsCnt} оп.</Badge>
                         {meta.peakRate > 0 && <Badge variant="info">{meta.peakRate} оп/с</Badge>}
                         {meta.peakVu > 0 && <Badge variant="neutral">{meta.peakVu} VU</Badge>}
-                        {meta.maxDurSec > 0 && <span>⏱ {fmtDurationSec(meta.maxDurSec)}</span>}
-                        {meta.warmup && <Badge variant="warning">🔥 {meta.warmup}</Badge>}
+                        {meta.maxDurSec > 0 && <span>{fmtDurationSec(meta.maxDurSec)}</span>}
+                        {meta.warmup && <Badge variant="warning">Прогрев {meta.warmup}</Badge>}
                         {meta.envCnt > 0 && <span>· env: {meta.envCnt}</span>}
                         {meta.gens > 1 && <span>· ген: {meta.gens}</span>}
                       </div>
 
-                      <div className="text-[11px] text-slate-400 flex flex-wrap items-center gap-1.5">
+                      <div className="text-[11px] text-slate-400 dark:text-slate-500 flex flex-wrap items-center gap-1.5 tabular-nums">
                         {p.lastRunAt && (
-                          <span className="text-emerald-700 font-medium">
-                            ▶ зап.: {fmtShortDate(p.lastRunAt)} ({p.runCount})
+                          <span className="text-emerald-700 dark:text-emerald-400 font-medium">
+                            зап.: {fmtShortDate(p.lastRunAt)} ({p.runCount})
                           </span>
                         )}
                         {p.updatedAt && <span>изм.: {fmtShortDate(p.updatedAt)}</span>}
                         {p.updatedBy && <span>· {p.updatedBy}</span>}
                       </div>
 
-                      <div className="flex items-center gap-1 pt-1 border-t border-slate-100">
+                      <div className="flex items-center gap-1 pt-1.5 border-t border-slate-100 dark:border-[#1e283c]">
                         <Button
                           variant="outline"
                           size="xs"
@@ -4209,12 +4943,12 @@ function LoadStudioPageInner() {
                           <>
                             <Link to={`/scripts/${script.id}/run?profile=${p.id}`}>
                               <Button variant="outline" size="xs" title="Запустить">
-                                <Play className="h-3.5 w-3.5 text-emerald-600 fill-emerald-600" />
+                                <Play className="h-3.5 w-3.5 text-emerald-600 dark:text-emerald-400 fill-current" />
                               </Button>
                             </Link>
                             <Link to={`/scripts/${script.id}/run?profile=${p.id}#schedule`}>
                               <Button variant="outline" size="xs" title="Запланировать">
-                                <CalendarPlus className="h-3.5 w-3.5 text-indigo-600" />
+                                <CalendarPlus className="h-3.5 w-3.5 text-indigo-600 dark:text-indigo-400" />
                               </Button>
                             </Link>
                             <Button
@@ -4302,18 +5036,21 @@ function LoadStudioPageInner() {
                 if (activeFolderFilter === renameFolderModal.oldFolder) {
                   setActiveFolderFilter(nf || '__all__');
                 }
+                if (displayProfileFolder === renameFolderModal.oldFolder) {
+                  setProfileFolder(nf);
+                }
                 setRenameFolderModal(null);
                 qc.invalidateQueries({ queryKey: ['script-load', id] });
                 invalidateScheduleCatalogCaches();
-                toast.success(nf ? `Папка переименована в «${nf}»` : 'Папка расформирована (профили перенесены в корень)');
+                toast.success(nf ? `Папка переименована в «${nf}»` : 'Папка расформирована');
               } catch (err: any) {
                 toast.error(err.message);
               }
             }}
           >
             <div>
-              <label className="block text-xs font-medium text-slate-700 mb-1">
-                Новое имя папки (оставьте пустым, чтобы убрать папку у профилей)
+              <label className="block text-xs font-medium text-slate-700 dark:text-slate-300 mb-1">
+                Новое имя папки (пусто — убрать папку у профилей)
               </label>
               <Input
                 autoFocus
@@ -4342,10 +5079,16 @@ function LoadStudioPageInner() {
             onSubmit={async (e) => {
               e.preventDefault();
               try {
+                const nextName = renameModal.name.trim();
+                const nextFolder = renameModal.folder.trim();
                 await apiFetch(`/api/v1/scripts/${id}/load/profile/${renameModal.id}/rename`, {
                   method: 'POST',
-                  body: { name: renameModal.name.trim(), folder: renameModal.folder.trim() },
+                  body: { name: nextName, folder: nextFolder },
                 });
+                if (loadedProfileId === renameModal.id) {
+                  setProfileName(nextName);
+                  setProfileFolder(nextFolder);
+                }
                 setRenameModal(null);
                 qc.invalidateQueries({ queryKey: ['script-load', id] });
                 invalidateScheduleCatalogCaches();
@@ -4356,7 +5099,9 @@ function LoadStudioPageInner() {
             }}
           >
             <div>
-              <label className="block text-xs font-medium text-slate-700 mb-1">Название профиля *</label>
+              <label className="block text-xs font-medium text-slate-700 dark:text-slate-300 mb-1">
+                Название профиля *
+              </label>
               <Input
                 autoFocus
                 required
@@ -4365,7 +5110,7 @@ function LoadStudioPageInner() {
               />
             </div>
             <div>
-              <label className="block text-xs font-medium text-slate-700 mb-1">Папка</label>
+              <label className="block text-xs font-medium text-slate-700 dark:text-slate-300 mb-1">Папка</label>
               <Input
                 list="load-profile-folders-datalist"
                 value={renameModal.folder}
@@ -4429,13 +5174,13 @@ function LoadStudioPageInner() {
             }
           }}
         >
-          <div className="flex flex-wrap items-center justify-between gap-2 rounded-lg bg-slate-50 border border-slate-200 p-2.5">
-            <span>Скачать все сохранённые профили этого скрипта в JSON:</span>
+          <div className="flex flex-wrap items-center justify-between gap-2 rounded-lg bg-slate-50 dark:bg-[#0d1320] border border-slate-200 dark:border-[#232e44] p-2.5">
+            <span className="text-slate-700 dark:text-slate-300">Скачать сохранённые профили скрипта:</span>
             <div className="flex items-center gap-1.5">
               <a href={`/scripts/${script.id}/load.json`} download>
                 <Button type="button" variant="outline" size="xs">
                   <Download className="h-3.5 w-3.5" />
-                  Базовая нагрузка (.json)
+                  Базовая (.json)
                 </Button>
               </a>
               <a href={`/scripts/${script.id}/load/profiles.json`} download>
@@ -4461,15 +5206,16 @@ function LoadStudioPageInner() {
                   const f = e.dataTransfer.files?.[0];
                   if (f) setImportFile(f);
                 }}
-                className={`rounded-xl border-2 border-dashed p-3 text-center transition-colors ${
+                className={cn(
+                  'rounded-xl border-2 border-dashed p-3 text-center transition-colors',
                   importDragOver
-                    ? 'border-indigo-500 bg-indigo-50/60'
-                    : 'border-slate-300 bg-slate-50/40 hover:border-indigo-300'
-                }`}
+                    ? 'border-indigo-500 bg-indigo-50/60 dark:bg-indigo-500/15'
+                    : 'border-slate-300 dark:border-[#2d3a54] bg-slate-50/40 dark:bg-[#0d1320] hover:border-indigo-300'
+                )}
               >
                 <label className="cursor-pointer flex flex-col items-center gap-1">
-                  <Upload className="h-5 w-5 text-indigo-600" />
-                  <span className="font-medium text-slate-700">
+                  <Upload className="h-5 w-5 text-indigo-600 dark:text-indigo-400" />
+                  <span className="font-medium text-slate-700 dark:text-slate-200 tabular-nums">
                     {importFile
                       ? `Выбран файл: ${importFile.name} (${Math.round(importFile.size / 1024)} КБ)`
                       : 'Перетащите JSON-файл профилей сюда или нажмите для выбора'}
@@ -4485,13 +5231,13 @@ function LoadStudioPageInner() {
 
               <div>
                 <div className="flex items-center justify-between mb-1">
-                  <label className="font-medium text-slate-700">Или вставьте JSON-текст</label>
+                  <label className="font-medium text-slate-700 dark:text-slate-300">Или вставьте JSON</label>
                   <button
                     type="button"
                     onClick={() => setImportJson(EXAMPLE_IMPORT_JSON)}
-                    className="text-indigo-600 hover:underline cursor-pointer"
+                    className="text-indigo-600 dark:text-indigo-400 hover:underline cursor-pointer"
                   >
-                    Вставить полный пример
+                    Вставить пример
                   </button>
                 </div>
                 <Textarea
@@ -4503,49 +5249,55 @@ function LoadStudioPageInner() {
                 />
               </div>
 
-              <div className="rounded-xl border border-slate-200 p-3 space-y-2.5 bg-slate-50/60">
+              <div className="rounded-xl border border-slate-200 dark:border-[#232e44] p-3 space-y-2.5 bg-slate-50/60 dark:bg-[#0d1320]">
                 <Switch
                   checked={importSeq}
                   onChange={setImportSeq}
                   label={
-                    <span className="text-xs font-medium">
-                      Сразу поставить импортированные профили последовательно в расписание
+                    <span className="text-xs font-medium text-slate-800 dark:text-slate-200">
+                      Поставить импортированные профили последовательно в расписание
                     </span>
                   }
                 />
                 {importSeq && (
                   <div className="grid grid-cols-1 sm:grid-cols-3 gap-2.5 pt-1">
                     <div>
-                      <label className="block text-[11px] text-slate-600 mb-0.5">Старт 1-го прогона</label>
+                      <label className="block text-[11px] text-slate-600 dark:text-slate-400 mb-0.5">
+                        Старт 1-го прогона
+                      </label>
                       <Input
                         type="datetime-local"
                         value={importRunAt}
                         onChange={(e) => setImportRunAt(e.target.value)}
-                        className="h-7 text-xs bg-white"
+                        className="h-7.5 text-xs tabular-nums"
                       />
                       <span className="text-[10px] text-slate-400">Пусто — ближайшее окно</span>
                     </div>
                     <div>
-                      <label className="block text-[11px] text-slate-600 mb-0.5">Сколько раз повторить</label>
+                      <label className="block text-[11px] text-slate-600 dark:text-slate-400 mb-0.5">
+                        Повторов каждого
+                      </label>
                       <Input
                         type="number"
                         min={1}
                         max={50}
                         value={importCount}
                         onChange={(e) => setImportCount(e.target.value)}
-                        placeholder="По 1 разу каждый"
-                        className="h-7 text-xs bg-white"
+                        placeholder="По 1 разу"
+                        className="h-7.5 text-xs tabular-nums"
                       />
                     </div>
                     <div>
-                      <label className="block text-[11px] text-slate-600 mb-0.5">Пауза между прогонами, мин</label>
+                      <label className="block text-[11px] text-slate-600 dark:text-slate-400 mb-0.5">
+                        Пауза между прогонами, мин
+                      </label>
                       <Input
                         type="number"
                         min={5}
                         max={120}
                         value={importGap}
                         onChange={(e) => setImportGap(Number(e.target.value))}
-                        className="h-7 text-xs bg-white"
+                        className="h-7.5 text-xs tabular-nums"
                       />
                     </div>
                     <div className="sm:col-span-3">
@@ -4553,7 +5305,7 @@ function LoadStudioPageInner() {
                         checked={importShift}
                         onChange={setImportShift}
                         label={
-                          <span className="text-xs text-slate-700">
+                          <span className="text-xs text-slate-700 dark:text-slate-300">
                             Раздвинуть чужие слоты в расписании при пересечении
                           </span>
                         }

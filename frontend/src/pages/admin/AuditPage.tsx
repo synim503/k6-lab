@@ -1,9 +1,20 @@
-import React, { useEffect, useState } from 'react';
+import { useEffect, useMemo, useState } from 'react';
 import { useQuery } from '@tanstack/react-query';
-import { ChevronLeft, ChevronRight, FileSearch, Search } from 'lucide-react';
+import { Check, ChevronLeft, ChevronRight, Copy, FileSearch, RotateCcw, Search } from 'lucide-react';
+import { toast } from 'sonner';
 import { apiFetch } from '@/lib/api';
 import { fmtDateTime } from '@/lib/utils';
-import { Badge, Button, Card, EmptyState, Input, Modal, Spinner } from '@/components/ui/primitives';
+import {
+  Badge,
+  Button,
+  Card,
+  EmptyState,
+  Input,
+  Modal,
+  PageHeader,
+  Select,
+  Spinner,
+} from '@/components/ui/primitives';
 
 interface AuditLogItem {
   id: number;
@@ -23,11 +34,32 @@ interface AuditResponse {
   totalElements: number;
 }
 
+function auditActionVariant(action: string) {
+  const upper = action.toUpperCase();
+  if (upper.includes('DELETE') || upper.includes('REVOKE') || upper.includes('STOP') || upper.includes('FAIL')) {
+    return 'danger' as const;
+  }
+  if (upper.includes('CREATE') || upper.includes('START') || upper.includes('UPLOAD') || upper.includes('RESTORE')) {
+    return 'success' as const;
+  }
+  if (upper.includes('LOGIN') || upper.includes('AUTH') || upper.includes('TOKEN')) {
+    return 'info' as const;
+  }
+  if (upper.includes('UPDATE') || upper.includes('EDIT') || upper.includes('REGEN') || upper.includes('RESET')) {
+    return 'warning' as const;
+  }
+  return 'neutral' as const;
+}
+
 export function AuditPage() {
   const [inputQ, setInputQ] = useState('');
   const [q, setQ] = useState('');
+  const [userFilter, setUserFilter] = useState('ALL');
+  const [actionFilter, setActionFilter] = useState('ALL');
+  const [entityFilter, setEntityFilter] = useState('ALL');
   const [page, setPage] = useState(0);
   const [selected, setSelected] = useState<AuditLogItem | null>(null);
+  const [copiedJson, setCopiedJson] = useState(false);
 
   useEffect(() => {
     const t = setTimeout(() => {
@@ -46,75 +78,232 @@ export function AuditPage() {
     },
   });
 
-  if (isLoading && !data) return <Spinner label="Загрузка журнала аудита…" />;
-
   const items = data?.items || [];
 
+  const userOptions = useMemo(
+    () => Array.from(new Set(items.map((a) => a.username || 'system'))).sort(),
+    [items]
+  );
+  const actionOptions = useMemo(
+    () => Array.from(new Set(items.map((a) => a.action))).sort(),
+    [items]
+  );
+  const entityOptions = useMemo(
+    () => Array.from(new Set(items.map((a) => a.entityType).filter(Boolean) as string[])).sort(),
+    [items]
+  );
+
+  const filteredItems = useMemo(
+    () =>
+      items.filter((a) => {
+        const u = a.username || 'system';
+        if (userFilter !== 'ALL' && u !== userFilter) return false;
+        if (actionFilter !== 'ALL' && a.action !== actionFilter) return false;
+        if (entityFilter !== 'ALL' && (a.entityType || '') !== entityFilter) return false;
+        return true;
+      }),
+    [items, userFilter, actionFilter, entityFilter]
+  );
+
+  const hasFilters =
+    inputQ.trim() !== '' || userFilter !== 'ALL' || actionFilter !== 'ALL' || entityFilter !== 'ALL';
+
+  const resetFilters = () => {
+    setInputQ('');
+    setQ('');
+    setUserFilter('ALL');
+    setActionFilter('ALL');
+    setEntityFilter('ALL');
+    setPage(0);
+  };
+
+  const handleCopyJson = async () => {
+    if (!selected?.details) return;
+    const json = JSON.stringify(selected.details, null, 2);
+    try {
+      if (navigator.clipboard && window.isSecureContext) {
+        await navigator.clipboard.writeText(json);
+      } else {
+        const ta = document.createElement('textarea');
+        ta.value = json;
+        ta.style.position = 'fixed';
+        ta.style.left = '-9999px';
+        document.body.appendChild(ta);
+        ta.focus();
+        ta.select();
+        document.execCommand('copy');
+        document.body.removeChild(ta);
+      }
+      setCopiedJson(true);
+      toast.success('JSON деталей скопирован');
+      setTimeout(() => setCopiedJson(false), 1800);
+    } catch {
+      toast.error('Не удалось скопировать JSON');
+    }
+  };
+
+  if (isLoading && !data) return <Spinner label="Загрузка журнала аудита…" />;
+
   return (
-    <div className="space-y-5">
-      <div className="flex flex-wrap items-center justify-between gap-3">
-        <div>
-          <h1 className="text-xl font-bold text-slate-900">Журнал аудита</h1>
-          <p className="text-xs text-slate-500 mt-0.5">
-            Все действия пользователей и администраторов (всего записей: {data?.totalElements ?? 0})
-          </p>
-        </div>
-        <div className="relative w-72">
+    <div className="space-y-4">
+      <PageHeader
+        title="Журнал аудита"
+        badge={<Badge variant="neutral">{data?.totalElements ?? 0} записей</Badge>}
+      />
+
+      {/* Однострочная панель поиска и фильтрации */}
+      <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-12 gap-2.5 items-center">
+        <div className="relative lg:col-span-5">
           <Search className="h-3.5 w-3.5 text-slate-400 absolute left-2.5 top-1/2 -translate-y-1/2" />
           <Input
             value={inputQ}
             onChange={(e) => setInputQ(e.target.value)}
-            placeholder="Поиск по пользователю, действию, IP…"
-            className="pl-8 h-8 text-xs"
+            placeholder="Поиск по пользователю, действию, объекту, IP…"
+            className="h-8 pl-8 text-xs"
           />
+        </div>
+        <div className="lg:col-span-2">
+          <Select
+            value={userFilter}
+            onChange={(e) => setUserFilter(e.target.value)}
+            className="h-8 text-xs py-1"
+          >
+            <option value="ALL">Все пользователи</option>
+            {userOptions.map((u) => (
+              <option key={u} value={u}>
+                {u}
+              </option>
+            ))}
+          </Select>
+        </div>
+        <div className="lg:col-span-2">
+          <Select
+            value={actionFilter}
+            onChange={(e) => setActionFilter(e.target.value)}
+            className="h-8 text-xs py-1"
+          >
+            <option value="ALL">Все действия</option>
+            {actionOptions.map((act) => (
+              <option key={act} value={act}>
+                {act}
+              </option>
+            ))}
+          </Select>
+        </div>
+        <div className="lg:col-span-2">
+          <Select
+            value={entityFilter}
+            onChange={(e) => setEntityFilter(e.target.value)}
+            className="h-8 text-xs py-1"
+          >
+            <option value="ALL">Все объекты</option>
+            {entityOptions.map((ent) => (
+              <option key={ent} value={ent}>
+                {ent}
+              </option>
+            ))}
+          </Select>
+        </div>
+        <div className="lg:col-span-1 flex justify-end">
+          <Button
+            variant="outline"
+            size="sm"
+            disabled={!hasFilters}
+            onClick={resetFilters}
+            className="h-8 w-full lg:w-auto"
+            title="Сбросить фильтры"
+          >
+            <RotateCcw className="h-3.5 w-3.5" />
+            <span className="lg:hidden">Сбросить</span>
+          </Button>
         </div>
       </div>
 
       <Card className="overflow-hidden">
-        {items.length === 0 ? (
-          <EmptyState icon={<FileSearch className="h-6 w-6" />} title="Записей не найдено" />
+        {filteredItems.length === 0 ? (
+          <EmptyState
+            icon={<FileSearch className="h-5 w-5" />}
+            title="Записей не найдено"
+            description={hasFilters ? 'Попробуйте ослабить или сбросить параметры фильтрации.' : undefined}
+            action={
+              hasFilters ? (
+                <Button variant="outline" size="xs" onClick={resetFilters}>
+                  Сбросить фильтры
+                </Button>
+              ) : undefined
+            }
+          />
         ) : (
           <div className="overflow-x-auto">
-            <table className="w-full text-sm">
-              <thead className="bg-slate-50 border-b border-slate-200 text-xs text-slate-500">
+            <table className="w-full text-xs">
+              <thead className="border-b border-slate-200/90 bg-slate-50/80 text-[11px] uppercase tracking-wider text-slate-500 dark:border-[#232e44] dark:bg-[#151d2e] dark:text-slate-400">
                 <tr>
-                  <th className="px-4 py-2.5 text-left font-medium">Время</th>
-                  <th className="px-3 py-2.5 text-left font-medium">Пользователь</th>
-                  <th className="px-3 py-2.5 text-left font-medium">Действие</th>
-                  <th className="px-3 py-2.5 text-left font-medium">Объект</th>
-                  <th className="px-3 py-2.5 text-left font-medium">IP</th>
-                  <th className="px-4 py-2.5 text-left font-medium">Детали</th>
+                  <th className="px-4 py-2.5 text-left font-semibold">Время</th>
+                  <th className="px-3 py-2.5 text-left font-semibold">Пользователь</th>
+                  <th className="px-3 py-2.5 text-left font-semibold">Действие</th>
+                  <th className="px-3 py-2.5 text-left font-semibold">Объект</th>
+                  <th className="px-3 py-2.5 text-left font-semibold">IP-адрес</th>
+                  <th className="px-4 py-2.5 text-left font-semibold">Детали</th>
                 </tr>
               </thead>
-              <tbody className="divide-y divide-slate-100">
-                {items.map((a) => (
-                  <tr key={a.id} className="hover:bg-slate-50/70 text-xs">
-                    <td className="px-4 py-2.5 text-slate-500 whitespace-nowrap">{fmtDateTime(a.ts)}</td>
-                    <td className="px-3 py-2.5 font-medium text-slate-900">{a.username || 'system'}</td>
-                    <td className="px-3 py-2.5">
-                      <Badge variant="default" className="font-mono">
-                        {a.action}
-                      </Badge>
-                    </td>
-                    <td className="px-3 py-2.5 font-mono text-slate-600">
-                      {a.entityType ? `${a.entityType}${a.entityId ? ` #${a.entityId}` : ''}` : '—'}
-                    </td>
-                    <td className="px-3 py-2.5 font-mono text-slate-500">{a.ip || '—'}</td>
-                    <td className="px-4 py-2.5">
-                      {a.details && Object.keys(a.details).length > 0 ? (
+              <tbody className="divide-y divide-slate-100 dark:divide-[#1e283c]">
+                {filteredItems.map((a) => {
+                  const userLabel = a.username || 'system';
+                  return (
+                    <tr
+                      key={a.id}
+                      className="hover:bg-slate-50/70 dark:hover:bg-[#161f33]/70 transition-colors"
+                    >
+                      <td className="px-4 py-2.5 font-mono text-slate-500 dark:text-slate-400 tabular-nums whitespace-nowrap">
+                        {fmtDateTime(a.ts)}
+                      </td>
+                      <td className="px-3 py-2.5 whitespace-nowrap">
                         <button
                           type="button"
-                          onClick={() => setSelected(a)}
-                          className="font-mono text-indigo-600 hover:underline truncate max-w-xs block text-left cursor-pointer"
+                          onClick={() => setInputQ(userLabel)}
+                          className="font-mono font-medium text-slate-900 hover:text-indigo-600 dark:text-slate-100 dark:hover:text-indigo-400 cursor-pointer"
+                          title={`Искать действия ${userLabel}`}
                         >
-                          {JSON.stringify(a.details)}
+                          {userLabel}
                         </button>
-                      ) : (
-                        <span className="text-slate-400">—</span>
-                      )}
-                    </td>
-                  </tr>
-                ))}
+                      </td>
+                      <td className="px-3 py-2.5 whitespace-nowrap">
+                        <button
+                          type="button"
+                          onClick={() => setInputQ(a.action)}
+                          className="cursor-pointer"
+                          title={`Искать ${a.action}`}
+                        >
+                          <Badge variant={auditActionVariant(a.action)} className="font-mono">
+                            {a.action}
+                          </Badge>
+                        </button>
+                      </td>
+                      <td className="px-3 py-2.5 font-mono text-slate-600 dark:text-slate-300 whitespace-nowrap">
+                        {a.entityType ? `${a.entityType}${a.entityId ? ` #${a.entityId}` : ''}` : '—'}
+                      </td>
+                      <td className="px-3 py-2.5 font-mono text-slate-500 dark:text-slate-400 tabular-nums whitespace-nowrap">
+                        {a.ip || '—'}
+                      </td>
+                      <td className="px-4 py-2.5">
+                        {a.details && Object.keys(a.details).length > 0 ? (
+                          <button
+                            type="button"
+                            onClick={() => {
+                              setCopiedJson(false);
+                              setSelected(a);
+                            }}
+                            className="max-w-xs truncate rounded border border-slate-200/80 bg-slate-50 px-2 py-0.5 font-mono text-[11px] text-indigo-700 hover:border-indigo-300 dark:border-[#243047] dark:bg-[#0b0f18] dark:text-indigo-300 dark:hover:border-indigo-500/50 block text-left cursor-pointer"
+                          >
+                            {JSON.stringify(a.details)}
+                          </button>
+                        ) : (
+                          <span className="text-slate-400 dark:text-slate-500">—</span>
+                        )}
+                      </td>
+                    </tr>
+                  );
+                })}
               </tbody>
             </table>
           </div>
@@ -122,7 +311,7 @@ export function AuditPage() {
       </Card>
 
       {(data?.totalPages ?? 0) > 1 && (
-        <div className="flex items-center justify-between text-xs text-slate-600">
+        <div className="flex items-center justify-between text-xs text-slate-600 dark:text-slate-400 tabular-nums">
           <span>
             Страница {(data?.page ?? 0) + 1} из {data?.totalPages}
           </span>
@@ -153,13 +342,43 @@ export function AuditPage() {
         open={!!selected}
         onClose={() => setSelected(null)}
         title={`Запись аудита #${selected?.id || ''}`}
+        footer={
+          selected?.details ? (
+            <>
+              <Button variant="outline" size="sm" onClick={() => void handleCopyJson()}>
+                {copiedJson ? <Check className="h-3.5 w-3.5 text-emerald-500" /> : <Copy className="h-3.5 w-3.5" />}
+                {copiedJson ? 'Скопировано' : 'Копировать JSON'}
+              </Button>
+              <Button size="sm" onClick={() => setSelected(null)}>
+                Закрыть
+              </Button>
+            </>
+          ) : undefined
+        }
       >
         {selected && (
-          <div className="space-y-2 text-xs">
-            <div className="text-slate-600">
-              <strong>{selected.username || 'system'}</strong> · {selected.action} · {fmtDateTime(selected.ts)}
+          <div className="space-y-3 text-xs">
+            <div className="flex flex-wrap items-center justify-between gap-2 rounded-lg border border-slate-200/90 bg-slate-50 px-3 py-2 dark:border-[#243047] dark:bg-[#0b0f18]">
+              <div className="flex flex-wrap items-center gap-2">
+                <span className="font-mono font-semibold text-slate-900 dark:text-slate-100">
+                  {selected.username || 'system'}
+                </span>
+                <Badge variant={auditActionVariant(selected.action)} className="font-mono">
+                  {selected.action}
+                </Badge>
+                {selected.entityType && (
+                  <code className="font-mono text-slate-600 dark:text-slate-300">
+                    {selected.entityType}
+                    {selected.entityId ? ` #${selected.entityId}` : ''}
+                  </code>
+                )}
+              </div>
+              <span className="font-mono text-slate-500 dark:text-slate-400 tabular-nums">
+                {fmtDateTime(selected.ts)}
+                {selected.ip ? ` · ${selected.ip}` : ''}
+              </span>
             </div>
-            <pre className="rounded-xl bg-slate-950 text-slate-100 p-3 font-mono overflow-x-auto">
+            <pre className="rounded-lg border border-slate-200/90 bg-slate-50 p-3 font-mono text-xs text-slate-900 overflow-x-auto leading-relaxed dark:border-[#243047] dark:bg-[#0b0f18] dark:text-slate-100">
               {JSON.stringify(selected.details, null, 2)}
             </pre>
           </div>

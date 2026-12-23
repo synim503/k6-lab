@@ -10,9 +10,13 @@ import {
   CardHeader,
   EmptyState,
   Input,
+  KpiTile,
   Modal,
+  PageHeader,
+  SegmentedControl,
   Select,
   Spinner,
+  StatusDot,
   Switch,
   Textarea,
 } from '@/components/ui/primitives';
@@ -23,27 +27,25 @@ import { ScheduleTimeline } from '@/components/schedule/ScheduleTimeline';
 import { HostKeyConfirmModal } from '@/components/shared/HostKeyConfirmModal';
 import { useConfirm } from '@/components/ui/ConfirmContext';
 import { useAuth } from '@/context/AuthContext';
-import { fmtDateTime, fmtShortDate, groupProfilesByFolder } from '@/lib/utils';
+import { cn, fmtDateTime, fmtShortDate, groupProfilesByFolder } from '@/lib/utils';
 import type { HostKeyPromptState, ScriptScheduleDto, ScriptScheduleProfileDto } from '@/types/domain';
 import {
   AlertTriangle,
   ArrowDown,
-  ArrowRight,
   ArrowUp,
   CalendarClock,
+  ChevronDown,
   ChevronsDown,
   ChevronsUp,
-  Clock,
+  Download,
   FastForward,
-  Filter,
+  FileUp,
   GripVertical,
-  Hourglass,
   Layers,
   Pause,
   Pencil,
   Pin,
   Play,
-  PlayCircle,
   Plus,
   RotateCcw,
   Search,
@@ -56,6 +58,9 @@ import {
   Zap,
 } from 'lucide-react';
 import { toast } from 'sonner';
+
+type MainViewTab = 'queue' | 'timeline' | 'history' | 'guards';
+type HistoryStatusFilter = 'all' | 'started' | 'failed';
 
 function fmtCountdown(runAt?: string | null): string {
   if (!runAt) return 'скоро';
@@ -76,20 +81,45 @@ function fmtTimeOnly(val?: string | number | null): string {
   return d.toLocaleTimeString('ru-RU', { hour: '2-digit', minute: '2-digit' });
 }
 
+function downloadJsonFile(filename: string, payload: unknown) {
+  const json = JSON.stringify(payload, null, 2);
+  const blob = new Blob([json], { type: 'application/json;charset=utf-8' });
+  const url = URL.createObjectURL(blob);
+  const a = document.createElement('a');
+  a.href = url;
+  a.download = filename;
+  document.body.appendChild(a);
+  a.click();
+  document.body.removeChild(a);
+  URL.revokeObjectURL(url);
+}
+
+function todayStamp(): string {
+  const d = new Date();
+  const pad = (n: number) => String(n).padStart(2, '0');
+  return `${d.getFullYear()}-${pad(d.getMonth() + 1)}-${pad(d.getDate())}`;
+}
+
 export function SchedulePage() {
   const { isAdmin, canEdit } = useAuth();
   const confirm = useConfirm();
   const navigate = useNavigate();
   const qc = useQueryClient();
 
-  const [filter, setFilter] = useState<'all' | 'pending' | 'started' | 'other'>('all');
+  const [viewTab, setViewTab] = useState<MainViewTab>('queue');
+  const [historyFilter, setHistoryFilter] = useState<HistoryStatusFilter>('all');
+  const [showInlineTimeline, setShowInlineTimeline] = useState(false);
   const [search, setSearch] = useState('');
   const [selectedIds, setSelectedIds] = useState<Set<number>>(new Set());
   const [highlightId, setHighlightId] = useState<number | null>(null);
   const [dragScheduleId, setDragScheduleId] = useState<number | null>(null);
   const [dragOverId, setDragOverId] = useState<number | null>(null);
 
-  // Quick add modal
+  // Меню Импорт / Экспорт
+  const [ioMenuOpen, setIoMenuOpen] = useState(false);
+  const ioMenuRef = useRef<HTMLDivElement>(null);
+
+  // Одиночное планирование
   const [quickOpen, setQuickOpen] = useState(false);
   const [batchOpen, setBatchOpen] = useState(false);
   const [batchDefaultScriptId, setBatchDefaultScriptId] = useState<number | null>(null);
@@ -98,19 +128,24 @@ export function SchedulePage() {
   const [qmCount, setQmCount] = useState(1);
   const [qmPos, setQmPos] = useState<'auto' | 'front' | 'back'>('auto');
 
-  // Import schedule tests modal
+  // Импорт расписания (JSON)
   const [impOpen, setImpOpen] = useState(false);
   const [impJson, setImpJson] = useState('');
   const [impGapMin, setImpGapMin] = useState(5);
 
-  // Import profiles modal
+  // Импорт профилей нагрузки (JSON)
   const [impProfOpen, setImpProfOpen] = useState(false);
   const [impProfJson, setImpProfJson] = useState('');
   const [impProfSeq, setImpProfSeq] = useState(false);
   const [impProfRepeat, setImpProfRepeat] = useState('');
   const [impProfGap, setImpProfGap] = useState(5);
 
-  // Guard modal
+  // Импорт защит Guards (JSON)
+  const [impGuardsOpen, setImpGuardsOpen] = useState(false);
+  const [impGuardsJson, setImpGuardsJson] = useState('');
+  const [importingGuards, setImportingGuards] = useState(false);
+
+  // Модалка правила Guard
   const [guardModal, setGuardModal] = useState<any | null>(null);
   const guardModalRef = useRef<any | null>(null);
   guardModalRef.current = guardModal;
@@ -119,6 +154,24 @@ export function SchedulePage() {
   const [sshTestRes, setSshTestRes] = useState<any | null>(null);
   const [testingGuard, setTestingGuard] = useState(false);
   const [hostKeyPrompt, setHostKeyPrompt] = useState<HostKeyPromptState | null>(null);
+
+  useEffect(() => {
+    if (!ioMenuOpen) return;
+    const onPointerDown = (e: MouseEvent) => {
+      if (ioMenuRef.current && !ioMenuRef.current.contains(e.target as Node)) {
+        setIoMenuOpen(false);
+      }
+    };
+    const onKeyDown = (e: KeyboardEvent) => {
+      if (e.key === 'Escape') setIoMenuOpen(false);
+    };
+    document.addEventListener('mousedown', onPointerDown);
+    window.addEventListener('keydown', onKeyDown);
+    return () => {
+      document.removeEventListener('mousedown', onPointerDown);
+      window.removeEventListener('keydown', onKeyDown);
+    };
+  }, [ioMenuOpen]);
 
   const { data, isLoading } = useQuery({
     queryKey: ['schedule'],
@@ -142,8 +195,6 @@ export function SchedulePage() {
     qc.invalidateQueries({ queryKey: ['dashboard'] });
   };
 
-  const isActionPending = (url: string) => actionMut.isPending && actionMut.variables?.url === url;
-
   const actionMut = useMutation({
     mutationFn: ({ url, body }: { url: string; body?: any }) => apiFetch(url, { method: 'POST', body }),
     onSuccess: (res: any) => {
@@ -165,6 +216,8 @@ export function SchedulePage() {
       refresh();
     },
   });
+
+  const isActionPending = (url: string) => actionMut.isPending && actionMut.variables?.url === url;
 
   useEffect(() => {
     if (!Array.isArray(data?.items)) return;
@@ -203,16 +256,63 @@ export function SchedulePage() {
     return map;
   }, [pendingSorted]);
 
-  const startedItems = useMemo(
-    () => items.filter((i) => i.status === 'STARTED' || i.status === 'STARTING'),
+  // Вычисляем серийные повторы подряд идущих одинаковых (scriptId + profileId) записей в очереди
+  const repeatSeriesById = useMemo(() => {
+    const map = new Map<number, { idx: number; total: number }>();
+    let i = 0;
+    while (i < pendingSorted.length) {
+      const cur = pendingSorted[i];
+      const key = `${cur.scriptId}:${cur.profileId ?? 'base'}`;
+      let j = i + 1;
+      while (
+        j < pendingSorted.length &&
+        `${pendingSorted[j].scriptId}:${pendingSorted[j].profileId ?? 'base'}` === key
+      ) {
+        j++;
+      }
+      const len = j - i;
+      if (len > 1) {
+        for (let k = 0; k < len; k++) {
+          map.set(pendingSorted[i + k].id, { idx: k + 1, total: len });
+        }
+      }
+      i = j;
+    }
+    return map;
+  }, [pendingSorted]);
+
+  const upcomingItems = useMemo(
+    () =>
+      items
+        .filter((i) => i.pending || i.status === 'STARTING')
+        .slice()
+        .sort((a, b) => {
+          if (a.status === 'STARTING' && b.status !== 'STARTING') return -1;
+          if (b.status === 'STARTING' && a.status !== 'STARTING') return 1;
+          return new Date(a.runAt).getTime() - new Date(b.runAt).getTime();
+        }),
     [items]
   );
-  const failedItems = useMemo(() => items.filter((i) => i.status === 'FAILED'), [items]);
-  const otherItems = useMemo(
-    () => items.filter((i) => i.status === 'FAILED' || i.status === 'CANCELLED'),
+
+  const historyItems = useMemo(
+    () => items.filter((i) => !i.pending && i.status !== 'STARTING'),
     [items]
   );
-  const historyCount = items.filter((i) => !i.pending && i.status !== 'STARTING').length;
+  const startedHistoryItems = useMemo(
+    () => historyItems.filter((i) => i.status === 'STARTED'),
+    [historyItems]
+  );
+  const otherHistoryItems = useMemo(
+    () => historyItems.filter((i) => i.status === 'FAILED' || i.status === 'CANCELLED'),
+    [historyItems]
+  );
+  const historyCount = historyItems.length;
+
+  const enabledGuardsCount = useMemo(() => guards.filter((g) => g.enabled).length, [guards]);
+  const warnGuardsCount = useMemo(
+    () => guards.filter((g) => g.enabled && g.lastStatus && g.lastStatus !== 'OK').length,
+    [guards]
+  );
 
   const totalQueueMin = useMemo(() => {
     if (pendingSorted.length === 0) return 0;
@@ -237,32 +337,50 @@ export function SchedulePage() {
   const freeGenCount = generators.filter((g) => g.availableForRuns).length;
   const onlineGenCount = generators.filter((g) => g.status === 'ONLINE').length;
 
-  const visibleItems = useMemo(() => {
-    const q = search.trim().toLowerCase();
-    return items.filter((it) => {
-      if (filter === 'pending' && !it.pending) return false;
-      if (filter === 'started' && it.status !== 'STARTED' && it.status !== 'STARTING') return false;
-      if (filter === 'other' && it.status !== 'FAILED' && it.status !== 'CANCELLED') return false;
-      if (q) {
-        const hay = `${it.id} ${it.scriptName} ${it.profileName || ''} ${(it.generatorNames || []).join(' ')} ${
-          it.createdBy || ''
-        }`.toLowerCase();
-        if (!hay.includes(q)) return false;
-      }
-      return true;
-    });
-  }, [items, filter, search]);
+  const visibleTableItems = useMemo(() => {
+    const base =
+      viewTab === 'history'
+        ? historyFilter === 'started'
+          ? startedHistoryItems
+          : historyFilter === 'failed'
+            ? otherHistoryItems
+            : historyItems
+        : upcomingItems;
 
-  const visiblePending = useMemo(() => visibleItems.filter((i) => i.pending), [visibleItems]);
-  const visibleHistory = useMemo(() => visibleItems.filter((i) => !i.pending), [visibleItems]);
+    const q = search.trim().toLowerCase();
+    if (!q) return base;
+    return base.filter((it) => {
+      const hay = `${it.id} ${it.scriptName} ${it.profileName || ''} ${(it.generatorNames || []).join(' ')} ${
+        it.createdBy || ''
+      }`.toLowerCase();
+      return hay.includes(q);
+    });
+  }, [viewTab, historyFilter, startedHistoryItems, otherHistoryItems, historyItems, upcomingItems, search]);
+
+  const visibleGuards = useMemo(() => {
+    const q = search.trim().toLowerCase();
+    if (!q || viewTab !== 'guards') return guards;
+    return guards.filter((g: any) =>
+      `${g.name} ${g.promql || ''} ${g.hostSummary || ''}`.toLowerCase().includes(q)
+    );
+  }, [guards, search, viewTab]);
 
   const selectedPendingCount = useMemo(
     () => items.filter((i) => i.pending && selectedIds.has(i.id)).length,
     [items, selectedIds]
   );
 
+  const itemsRef = useRef<any[]>(items);
+  itemsRef.current = items;
+
   const handleJumpToRow = useCallback((scheduleId: number) => {
-    setFilter('all');
+    const target = itemsRef.current.find((i) => i.id === scheduleId);
+    if (target && !target.pending && target.status !== 'STARTING') {
+      setViewTab('history');
+      setHistoryFilter('all');
+    } else {
+      setViewTab('queue');
+    }
     setSearch('');
     setHighlightId(scheduleId);
     setTimeout(() => {
@@ -271,7 +389,6 @@ export function SchedulePage() {
     }, 60);
   }, []);
 
-  // Стабилизируем объект timeline между 5-секундными опросами, если полосы и генераторы не изменились (исключает лишние ре-рендеры таймлайна)
   const prevTimelineSnapRef = useRef<{ sig: string; val: any } | null>(null);
   const stableTimeline = useMemo(() => {
     const tl = data?.timeline;
@@ -279,7 +396,10 @@ export function SchedulePage() {
     const minuteBucket = Math.floor((tl.nowMs || 0) / 60_000);
     const genSig = (tl.generators || []).map((g: any) => `${g.id}:${g.online ? 1 : 0}:${g.slots}`).join(',');
     const barSig = (tl.bars || [])
-      .map((b: any) => `${b.kind}:${b.runId ?? ''}:${b.scheduleId ?? ''}:${b.generatorId ?? ''}:${b.from}:${b.to}:${b.status ?? ''}`)
+      .map(
+        (b: any) =>
+          `${b.kind}:${b.runId ?? ''}:${b.scheduleId ?? ''}:${b.generatorId ?? ''}:${b.from}:${b.to}:${b.status ?? ''}`
+      )
       .join(';');
     const sig = `${minuteBucket}|${genSig}|${barSig}`;
     if (prevTimelineSnapRef.current && prevTimelineSnapRef.current.sig === sig) {
@@ -388,6 +508,96 @@ export function SchedulePage() {
     actionMut.mutate({ url: '/api/v1/schedule/reorder', body: { ids: reordered } });
   };
 
+  const openQuickModal = () => {
+    const first = scripts[0];
+    if (first) {
+      setQmScriptId(String(first.id));
+      setQmProfileId('');
+      setQmCount(first.generatorCount || 1);
+    }
+    setQuickOpen(true);
+  };
+
+  const openNewGuardModal = () => {
+    setPromTestRes(null);
+    setSshTestRes(null);
+    setGuardModal({
+      id: null,
+      name: '',
+      enabled: true,
+      promql: '',
+      cmp: 'GT',
+      threshold: 80,
+      unit: '%',
+      runWhen: 'BEFORE_START',
+      sshHost: generators[0]?.host || '',
+      sshPort: 22,
+      sshCredentialId: sshCredentials[0]?.id || '',
+      useSudo: false,
+      script: '',
+      timeoutSec: 60,
+      cooldownSec: 60,
+      blockOnFail: true,
+    });
+  };
+
+  const handleExportScheduleJson = () => {
+    const source = pendingSorted.length > 0 ? pendingSorted : items;
+    if (source.length === 0) {
+      toast.error('Нет записей расписания для экспорта');
+      return;
+    }
+    const payload = source.map((it) => ({
+      script: it.scriptName,
+      ...(it.profileName ? { profile: it.profileName } : {}),
+      count: it.generatorCount || 1,
+      runAt: it.runAt,
+      shiftForward: Boolean(it.shiftForward),
+      ...(it.intensity && Object.keys(it.intensity).length > 0 ? { intensity: it.intensity } : {}),
+      ...(it.env && Object.keys(it.env).length > 0 ? { env: it.env } : {}),
+    }));
+    downloadJsonFile(`k6-schedule-${todayStamp()}.json`, payload);
+    toast.success(`Экспортировано записей: ${payload.length}`);
+  };
+
+  const handleExportGuardsJson = () => {
+    if (guards.length === 0) {
+      toast.error('Нет настроенных защит (Guards) для экспорта');
+      return;
+    }
+    const payload = guards.map((g: any) => ({
+      name: g.name,
+      enabled: g.enabled !== false,
+      promql: g.promql,
+      promSourceId: g.promSourceId ?? null,
+      cmp: g.cmp,
+      threshold: g.threshold,
+      unit: g.unit || '',
+      runWhen: g.runWhen || 'BEFORE_START',
+      sshHost: g.sshHost,
+      sshPort: g.sshPort || 22,
+      sshCredentialId: g.sshCredentialId ?? null,
+      useSudo: Boolean(g.useSudo),
+      script: g.script || '',
+      timeoutSec: g.timeoutSec ?? 60,
+      cooldownSec: g.cooldownSec ?? 60,
+      blockOnFail: Boolean(g.blockOnFail),
+    }));
+    downloadJsonFile(`k6-schedule-guards-${todayStamp()}.json`, payload);
+    toast.success(`Экспортировано правил Guards: ${payload.length}`);
+  };
+
+  const handleLoadFileIntoState = (file: File | undefined, setter: (text: string) => void) => {
+    if (!file) return;
+    const reader = new FileReader();
+    reader.onload = () => {
+      if (typeof reader.result === 'string') {
+        setter(reader.result);
+      }
+    };
+    reader.readAsText(file);
+  };
+
   if (isLoading || !data) return <Spinner label="Загрузка расписания…" />;
 
   const { paused, pauseReason } = data;
@@ -396,13 +606,14 @@ export function SchedulePage() {
 
   const renderScheduleRow = (it: any) => {
     const qPos = queueOrderById.get(it.id);
+    const repeatInfo = repeatSeriesById.get(it.id);
     const durMin = Math.max(1, Math.round((it.durationSec || 300) / 60));
     const startMs = new Date(it.runAt).getTime();
     const endIso = !Number.isNaN(startMs) ? new Date(startMs + durMin * 60_000).toISOString() : null;
     const isHighlighted = highlightId === it.id;
     const isFirstPending = qPos === 1;
     const isLastPending = qPos === pendingSorted.length;
-    const canDrag = canEdit && it.pending && !search.trim();
+    const canDrag = canEdit && it.pending && viewTab === 'queue' && !search.trim();
 
     const intensityEntries = Object.entries(it.intensity || {}).filter(
       ([, v]) => Number(v) !== 100 && Number.isFinite(Number(v))
@@ -434,23 +645,24 @@ export function SchedulePage() {
           setDragScheduleId(null);
           setDragOverId(null);
         }}
-        className={`transition-colors ${
+        className={cn(
+          'transition-colors',
           isHighlighted
-            ? 'bg-amber-50/90'
+            ? 'bg-amber-50/90 dark:bg-amber-500/15'
             : dragOverId === it.id
-            ? 'bg-indigo-50/80 ring-1 ring-inset ring-indigo-400'
-            : it.pending
-            ? 'bg-white hover:bg-slate-50/80'
-            : 'bg-slate-50/35 text-slate-600 hover:bg-slate-50/80'
-        }`}
+              ? 'bg-indigo-50/80 dark:bg-indigo-500/15 ring-1 ring-inset ring-indigo-500'
+              : it.pending || it.status === 'STARTING'
+                ? 'bg-white hover:bg-slate-50/80 dark:bg-[#111723] dark:hover:bg-[#161f30]'
+                : 'bg-slate-50/30 text-slate-600 hover:bg-slate-50/80 dark:bg-[#0e1420] dark:text-slate-300 dark:hover:bg-[#151d2c]'
+        )}
       >
-        {/* 1. Чекбокс + позиция / ID + ручка перетаскивания */}
-        <td className="px-3.5 py-3 whitespace-nowrap align-top">
+        {/* 1. Чекбокс + Позиция / ID + Ручка перетаскивания */}
+        <td className="px-3 py-2.5 whitespace-nowrap align-top tabular-nums">
           <div className="flex items-center gap-1.5">
             {canDrag ? (
               <span
-                title="Перетащите строку, чтобы изменить порядок очереди"
-                className="text-slate-300 hover:text-slate-500 cursor-grab active:cursor-grabbing"
+                title="Перетащите для смены позиции в очереди"
+                className="text-slate-300 hover:text-slate-500 dark:text-slate-600 dark:hover:text-slate-300 cursor-grab active:cursor-grabbing"
               >
                 <GripVertical className="h-3.5 w-3.5" />
               </span>
@@ -467,39 +679,123 @@ export function SchedulePage() {
                   else next.delete(it.id);
                   setSelectedIds(next);
                 }}
-                className="rounded border-slate-300 accent-indigo-600 cursor-pointer"
+                className="rounded border-slate-300 dark:border-[#334263] accent-indigo-600 cursor-pointer"
               />
             )}
             {qPos != null ? (
-              <span className="inline-flex h-5 min-w-[26px] items-center justify-center rounded-full bg-indigo-600 px-1.5 font-mono text-[11px] font-bold text-white shadow-2xs">
+              <span className="inline-flex h-5 min-w-[26px] items-center justify-center rounded-md bg-indigo-600 dark:bg-indigo-500 px-1.5 font-mono text-[11px] font-semibold text-white">
                 #{qPos}
               </span>
             ) : (
-              <span className="font-mono text-xs text-slate-400">#{it.id}</span>
+              <span className="font-mono text-xs text-slate-400 dark:text-slate-500">#{it.id}</span>
             )}
           </div>
         </td>
 
-        {/* 2. Окно времени + обратный отсчёт + режим автосдвига */}
-        <td className="px-3 py-3 whitespace-nowrap align-top">
-          <div className="flex items-center gap-1.5">
-            <span className={`text-xs font-semibold ${it.pending ? 'text-slate-900' : 'text-slate-700'}`}>
-              {fmtShortDate(it.runAt)}
-            </span>
-            {endIso && <span className="text-[11px] text-slate-400">→ {fmtTimeOnly(endIso)}</span>}
-            <span className="rounded-md border border-slate-200 bg-slate-100/80 px-1.5 py-0.5 font-mono text-[10px] font-medium text-slate-600">
-              ~{durMin} мин
-            </span>
+        {/* 2. Время старта */}
+        <td className="px-3 py-2.5 whitespace-nowrap align-top tabular-nums">
+          <div
+            className={cn(
+              'text-xs font-semibold',
+              it.pending ? 'text-slate-900 dark:text-slate-100' : 'text-slate-700 dark:text-slate-300'
+            )}
+          >
+            {fmtShortDate(it.runAt)}
           </div>
-
           {it.pending ? (
-            <div className="mt-1 flex items-center gap-2 text-[11px]">
-              <span className="inline-flex items-center gap-1 font-medium text-indigo-700">
-                <Clock className="h-3 w-3" />
-                {fmtCountdown(it.runAt)}
+            <div className="mt-0.5 text-[11px] font-medium text-indigo-600 dark:text-indigo-400">
+              {fmtCountdown(it.runAt)}
+            </div>
+          ) : it.finishedAt ? (
+            <div className="mt-0.5 text-[11px] text-slate-400 dark:text-slate-500">
+              финиш: {fmtShortDate(it.finishedAt)}
+            </div>
+          ) : null}
+        </td>
+
+        {/* 3. Длительность / Окно */}
+        <td className="px-3 py-2.5 whitespace-nowrap align-top tabular-nums">
+          <span className="inline-flex items-center rounded-md border border-slate-200/90 bg-slate-50 px-1.5 py-0.5 font-mono text-[11px] font-medium text-slate-700 dark:border-[#2a3650] dark:bg-[#151d2c] dark:text-slate-200">
+            ~{durMin} мин
+          </span>
+          {endIso && (
+            <div className="mt-0.5 font-mono text-[11px] text-slate-400 dark:text-slate-500">
+              {fmtTimeOnly(it.runAt)} → {fmtTimeOnly(endIso)}
+            </div>
+          )}
+        </td>
+
+        {/* 4. Скрипт и профиль */}
+        <td className="px-3 py-2.5 align-top">
+          <div className="flex flex-col items-start gap-1">
+            <Link
+              to={`/scripts/${it.scriptId}`}
+              className={cn(
+                'text-xs font-semibold hover:text-indigo-600 dark:hover:text-indigo-400 transition-colors',
+                it.pending ? 'text-slate-900 dark:text-slate-100' : 'text-slate-700 dark:text-slate-200'
+              )}
+            >
+              {it.scriptName}
+            </Link>
+            {it.profileName ? (
+              <Link
+                to={
+                  it.profileId
+                    ? `/scripts/${it.scriptId}/load?profile=${it.profileId}`
+                    : `/scripts/${it.scriptId}/load`
+                }
+                className="inline-flex items-center gap-1 rounded-md border border-slate-200/90 bg-white px-2 py-0.5 text-[11px] font-medium text-slate-700 hover:border-indigo-300 hover:text-indigo-700 dark:border-[#2a3650] dark:bg-[#151d2c] dark:text-slate-200 dark:hover:border-indigo-400"
+              >
+                <Layers className="h-3 w-3 text-indigo-500 dark:text-indigo-400 shrink-0" />
+                {it.profileName}
+              </Link>
+            ) : (
+              <span className="text-[11px] text-slate-400 dark:text-slate-500">Базовая нагрузка</span>
+            )}
+          </div>
+        </td>
+
+        {/* 5. Генераторы и переопределения */}
+        <td className="px-3 py-2.5 align-top text-xs">
+          <div className="flex flex-wrap items-center gap-1.5 tabular-nums">
+            <span className="inline-flex items-center gap-1 rounded-md border border-slate-200/90 bg-white px-2 py-0.5 text-[11px] font-medium text-slate-700 dark:border-[#2a3650] dark:bg-[#151d2c] dark:text-slate-200">
+              <Server className="h-3 w-3 text-slate-400 shrink-0" />
+              {it.generatorNames?.length > 0
+                ? it.generatorNames.join(', ')
+                : `Свободные ×${it.generatorCount || 1}`}
+            </span>
+
+            {intensityEntries.length > 0 && (
+              <span
+                title={intensityEntries.map(([k, v]) => `${k}: ${v}%`).join(', ')}
+                className="inline-flex items-center gap-0.5 rounded-md border border-amber-200 bg-amber-50 px-1.5 py-0.5 font-mono text-[10px] font-semibold text-amber-800 dark:border-amber-500/35 dark:bg-amber-500/15 dark:text-amber-200"
+              >
+                <Zap className="h-2.5 w-2.5" />
+                {intensityEntries.length === 1
+                  ? `${intensityEntries[0][1]}%`
+                  : `×${intensityEntries.length}`}
               </span>
-              <span className="text-slate-300">·</span>
-              {canEdit ? (
+            )}
+
+            {envKeys.length > 0 && (
+              <span
+                title={`Переменные окружения: ${envKeys.join(', ')}`}
+                className="rounded-md border border-indigo-200 bg-indigo-50/70 px-1.5 py-0.5 font-mono text-[10px] font-medium text-indigo-700 dark:border-indigo-400/35 dark:bg-indigo-500/15 dark:text-indigo-200"
+              >
+                env:{envKeys.length}
+              </span>
+            )}
+          </div>
+          {it.createdBy && (
+            <div className="text-[11px] text-slate-400 dark:text-slate-500 mt-0.5">{it.createdBy}</div>
+          )}
+        </td>
+
+        {/* 6. Повтор / Цепочка */}
+        <td className="px-3 py-2.5 whitespace-nowrap align-top tabular-nums">
+          <div className="flex flex-col items-start gap-1">
+            {it.pending ? (
+              canEdit ? (
                 <button
                   type="button"
                   onClick={() =>
@@ -510,183 +806,141 @@ export function SchedulePage() {
                   }
                   title={
                     it.shiftForward
-                      ? 'Автосдвиг включён: если генераторы освободятся раньше, тест сдвинется вперёд'
-                      : 'Время закреплено (нажмите, чтобы разрешить автосдвиг вперёд)'
+                      ? 'Автосдвиг в цепочке включён (нажмите, чтобы закрепить точное время)'
+                      : 'Время закреплено (нажмите, чтобы включить автосдвиг)'
                   }
-                  className={`inline-flex items-center gap-1 rounded px-1.5 py-0.5 transition-colors cursor-pointer ${
+                  className={cn(
+                    'inline-flex items-center gap-1 rounded-md px-2 py-0.5 text-[11px] font-medium transition-colors cursor-pointer ring-1 ring-inset',
                     it.shiftForward
-                      ? 'bg-indigo-50 text-indigo-700 font-medium hover:bg-indigo-100'
-                      : 'bg-slate-100 text-slate-600 hover:bg-slate-200'
-                  }`}
+                      ? 'bg-indigo-50 text-indigo-700 ring-indigo-200/80 hover:bg-indigo-100 dark:bg-indigo-500/15 dark:text-indigo-200 dark:ring-indigo-400/35'
+                      : 'bg-slate-100 text-slate-600 ring-slate-200/80 hover:bg-slate-200 dark:bg-[#1c263a] dark:text-slate-300 dark:ring-[#2e3c59]'
+                  )}
                 >
                   {it.shiftForward ? <FastForward className="h-3 w-3" /> : <Pin className="h-3 w-3" />}
-                  {it.shiftForward ? 'автосдвиг' : 'закреплён'}
+                  {it.shiftForward ? 'Автосдвиг' : 'Закреплён'}
                 </button>
               ) : (
-                <span
-                  className={`inline-flex items-center gap-1 rounded px-1.5 py-0.5 ${
-                    it.shiftForward ? 'bg-indigo-50 text-indigo-700 font-medium' : 'bg-slate-100 text-slate-600'
-                  }`}
-                >
-                  {it.shiftForward ? <FastForward className="h-3 w-3" /> : <Pin className="h-3 w-3" />}
-                  {it.shiftForward ? 'автосдвиг' : 'закреплён'}
-                </span>
-              )}
-            </div>
-          ) : (
-            it.finishedAt && (
-              <div className="mt-0.5 text-[11px] text-slate-400">завершён: {fmtShortDate(it.finishedAt)}</div>
-            )
-          )}
-        </td>
-
-        {/* 3. Скрипт и профиль нагрузки */}
-        <td className="px-3 py-3 align-top">
-          <div className="flex flex-col items-start gap-1">
-            <Link
-              to={`/scripts/${it.scriptId}`}
-              className={`font-semibold hover:text-indigo-600 transition-colors ${
-                it.pending ? 'text-slate-900' : 'text-slate-700'
-              }`}
-            >
-              {it.scriptName}
-            </Link>
-            {it.profileName ? (
-              <Link
-                to={it.profileId ? `/scripts/${it.scriptId}/load?profile=${it.profileId}` : `/scripts/${it.scriptId}/load`}
-                className="inline-flex items-center gap-1 rounded-md border border-slate-200 bg-white px-2 py-0.5 text-[11px] font-medium text-slate-700 hover:border-indigo-300 hover:text-indigo-700"
-              >
-                <Layers className="h-3 w-3 text-indigo-500 shrink-0" />
-                {it.profileName}
-              </Link>
+                <Badge variant={it.shiftForward ? 'info' : 'neutral'}>
+                  {it.shiftForward ? 'Автосдвиг' : 'Закреплён'}
+                </Badge>
+              )
             ) : (
-              <span className="text-[11px] text-slate-400">Базовая нагрузка скрипта</span>
+              <span className="text-[11px] text-slate-400 dark:text-slate-500">
+                {it.shiftForward ? 'Автосдвиг' : 'По времени'}
+              </span>
+            )}
+
+            {repeatInfo && (
+              <span className="font-mono text-[10px] font-medium text-slate-500 dark:text-slate-400">
+                Серия {repeatInfo.idx}/{repeatInfo.total}
+              </span>
             )}
           </div>
         </td>
 
-        {/* 4. Ресурсы, переопределения интенсивности и env */}
-        <td className="px-3 py-3 align-top text-xs">
-          <div className="flex flex-wrap items-center gap-1.5">
-            <span className="inline-flex items-center gap-1 rounded-md border border-slate-200 bg-white px-2 py-0.5 text-[11px] font-medium text-slate-700">
-              <Server className="h-3 w-3 text-slate-400 shrink-0" />
-              {it.generatorNames?.length > 0
-                ? it.generatorNames.join(', ')
-                : `Любые свободные ×${it.generatorCount || 1}`}
-            </span>
-
-            {intensityEntries.length > 0 && (
-              <span
-                title={intensityEntries.map(([k, v]) => `${k}: ${v}%`).join(', ')}
-                className="inline-flex items-center gap-0.5 rounded-md border border-amber-200 bg-amber-50 px-1.5 py-0.5 font-mono text-[10px] font-semibold text-amber-800"
-              >
-                <Zap className="h-2.5 w-2.5" />
-                {intensityEntries.length === 1
-                  ? `${intensityEntries[0][1]}%`
-                  : `интенс. ×${intensityEntries.length}`}
-              </span>
-            )}
-
-            {envKeys.length > 0 && (
-              <span
-                title={`Переопределены env: ${envKeys.join(', ')}`}
-                className="rounded-md border border-indigo-200 bg-indigo-50/70 px-1.5 py-0.5 font-mono text-[10px] font-medium text-indigo-700"
-              >
-                env: {envKeys.length}
-              </span>
-            )}
-          </div>
-          {it.createdBy && <div className="text-[11px] text-slate-400 mt-1">назначил: {it.createdBy}</div>}
-        </td>
-
-        {/* 5. Статус + аккуратное отображение причины сбоя */}
-        <td className="px-3 py-3 align-top">
+        {/* 7. Статус */}
+        <td className="px-3 py-2.5 align-top">
           <div className="space-y-1">
-            {it.status === 'PENDING' && <Badge variant="info">В очереди</Badge>}
-            {it.status === 'STARTING' && <Badge variant="warning">Запускается…</Badge>}
+            {it.status === 'PENDING' && (
+              <Badge variant="info" dot>
+                В очереди
+              </Badge>
+            )}
+            {it.status === 'STARTING' && (
+              <Badge variant="warning" dot pulse>
+                Запускается
+              </Badge>
+            )}
             {it.status === 'STARTED' && (
               <Link to={`/runs/${it.runId}`} className="inline-block">
-                <Badge variant="success" className="hover:brightness-95">
+                <Badge variant="success" dot className="hover:brightness-95">
                   Прогон #{it.runId} →
                 </Badge>
               </Link>
             )}
-            {it.status === 'FAILED' && <Badge variant="danger">Не запущен</Badge>}
-            {it.status === 'CANCELLED' && <Badge variant="default">Отменён</Badge>}
+            {it.status === 'FAILED' && (
+              <Badge variant="danger" dot>
+                Не запущен
+              </Badge>
+            )}
+            {it.status === 'CANCELLED' && (
+              <Badge variant="neutral" dot>
+                Отменён
+              </Badge>
+            )}
 
             {it.error && (
               <div
                 title={it.error}
-                className="flex items-start gap-1 max-w-[260px] rounded-md border border-rose-200 bg-rose-50/80 px-2 py-1 text-[11px] text-rose-800 leading-tight"
+                className="flex items-start gap-1 max-w-[240px] rounded-md border border-rose-200 bg-rose-50/80 dark:border-rose-500/35 dark:bg-rose-500/10 px-2 py-1 text-[11px] text-rose-800 dark:text-rose-200 leading-tight"
               >
-                <AlertTriangle className="h-3 w-3 text-rose-600 shrink-0 mt-0.5" />
+                <AlertTriangle className="h-3 w-3 text-rose-600 dark:text-rose-400 shrink-0 mt-0.5" />
                 <span className="line-clamp-2">{it.error}</span>
               </div>
             )}
           </div>
         </td>
 
-        {/* 6. Компактная группа управления очередью и действиями */}
-        <td className="px-4 py-3 text-right whitespace-nowrap align-top">
+        {/* 8. Действия */}
+        <td className="px-3.5 py-2.5 text-right whitespace-nowrap align-top">
           {!canEdit ? (
             <span className="text-xs text-slate-400">—</span>
           ) : it.pending ? (
-            <div className="inline-flex items-center gap-1.5">
+            <div className="inline-flex items-center gap-1">
               <Button
                 variant="outline"
                 size="xs"
                 loading={isActionPending(`/api/v1/schedule/${it.id}/start-now`)}
-                title="Запустить тест прямо сейчас без ожидания"
+                title="Запустить немедленно"
                 onClick={() => actionMut.mutate({ url: `/api/v1/schedule/${it.id}/start-now` })}
-                className="border-emerald-300 text-emerald-700 hover:bg-emerald-50"
+                className="border-emerald-300 text-emerald-700 hover:bg-emerald-50 dark:border-emerald-500/40 dark:text-emerald-300 dark:hover:bg-emerald-500/15"
               >
                 <Play className="h-3 w-3 fill-current" />
                 Старт
               </Button>
 
-              {/* Сгруппированный блок перемещения в очереди */}
-              <div className="inline-flex items-center rounded-lg border border-slate-200 bg-white overflow-hidden shadow-2xs">
+              <div className="inline-flex items-center rounded-lg border border-slate-200 bg-white dark:border-[#2d3a54] dark:bg-[#151d2c] overflow-hidden">
                 <button
                   type="button"
                   disabled={isFirstPending}
-                  title="В самое начало очереди"
+                  title="В начало очереди"
                   onClick={() =>
                     actionMut.mutate({ url: `/api/v1/schedule/${it.id}/move`, body: { position: 'front' } })
                   }
-                  className="p-1.5 text-slate-500 hover:bg-slate-100 hover:text-slate-800 disabled:opacity-30 disabled:pointer-events-none border-r border-slate-100 cursor-pointer"
+                  className="p-1.5 text-slate-500 hover:bg-slate-100 hover:text-slate-900 dark:text-slate-400 dark:hover:bg-[#1e283d] dark:hover:text-white disabled:opacity-30 disabled:pointer-events-none border-r border-slate-200/80 dark:border-[#2d3a54] cursor-pointer"
                 >
                   <ChevronsUp className="h-3.5 w-3.5" />
                 </button>
                 <button
                   type="button"
                   disabled={isFirstPending}
-                  title="На одну позицию выше"
+                  title="Выше"
                   onClick={() =>
                     actionMut.mutate({ url: `/api/v1/schedule/${it.id}/move`, body: { position: 'up' } })
                   }
-                  className="p-1.5 text-slate-500 hover:bg-slate-100 hover:text-slate-800 disabled:opacity-30 disabled:pointer-events-none border-r border-slate-100 cursor-pointer"
+                  className="p-1.5 text-slate-500 hover:bg-slate-100 hover:text-slate-900 dark:text-slate-400 dark:hover:bg-[#1e283d] dark:hover:text-white disabled:opacity-30 disabled:pointer-events-none border-r border-slate-200/80 dark:border-[#2d3a54] cursor-pointer"
                 >
                   <ArrowUp className="h-3.5 w-3.5" />
                 </button>
                 <button
                   type="button"
                   disabled={isLastPending}
-                  title="На одну позицию ниже"
+                  title="Ниже"
                   onClick={() =>
                     actionMut.mutate({ url: `/api/v1/schedule/${it.id}/move`, body: { position: 'down' } })
                   }
-                  className="p-1.5 text-slate-500 hover:bg-slate-100 hover:text-slate-800 disabled:opacity-30 disabled:pointer-events-none border-r border-slate-100 cursor-pointer"
+                  className="p-1.5 text-slate-500 hover:bg-slate-100 hover:text-slate-900 dark:text-slate-400 dark:hover:bg-[#1e283d] dark:hover:text-white disabled:opacity-30 disabled:pointer-events-none border-r border-slate-200/80 dark:border-[#2d3a54] cursor-pointer"
                 >
                   <ArrowDown className="h-3.5 w-3.5" />
                 </button>
                 <button
                   type="button"
                   disabled={isLastPending}
-                  title="В самый конец очереди"
+                  title="В конец очереди"
                   onClick={() =>
                     actionMut.mutate({ url: `/api/v1/schedule/${it.id}/move`, body: { position: 'back' } })
                   }
-                  className="p-1.5 text-slate-500 hover:bg-slate-100 hover:text-slate-800 disabled:opacity-30 disabled:pointer-events-none cursor-pointer"
+                  className="p-1.5 text-slate-500 hover:bg-slate-100 hover:text-slate-900 dark:text-slate-400 dark:hover:bg-[#1e283d] dark:hover:text-white disabled:opacity-30 disabled:pointer-events-none cursor-pointer"
                 >
                   <ChevronsDown className="h-3.5 w-3.5" />
                 </button>
@@ -696,22 +950,22 @@ export function SchedulePage() {
                 type="button"
                 title="Отменить запуск"
                 onClick={() => actionMut.mutate({ url: `/api/v1/schedule/${it.id}/cancel` })}
-                className="rounded-lg border border-transparent p-1.5 text-slate-400 hover:border-rose-200 hover:bg-rose-50 hover:text-rose-600 transition-colors cursor-pointer"
+                className="rounded-lg border border-transparent p-1.5 text-slate-400 hover:border-rose-200 hover:bg-rose-50 hover:text-rose-600 dark:hover:border-rose-500/40 dark:hover:bg-rose-500/15 dark:hover:text-rose-300 transition-colors cursor-pointer"
               >
                 <X className="h-4 w-4" />
               </button>
             </div>
           ) : (
-            <div className="inline-flex items-center rounded-lg border border-slate-200 bg-white overflow-hidden shadow-2xs">
+            <div className="inline-flex items-center rounded-lg border border-slate-200 bg-white dark:border-[#2d3a54] dark:bg-[#151d2c] overflow-hidden">
               <button
                 type="button"
                 title="Поставить первым в очередь"
                 onClick={() =>
                   actionMut.mutate({ url: `/api/v1/schedule/${it.id}/requeue`, body: { position: 'front' } })
                 }
-                className="inline-flex items-center gap-1 px-2 py-1 text-xs font-medium text-slate-700 hover:bg-indigo-50 hover:text-indigo-700 border-r border-slate-200 cursor-pointer"
+                className="inline-flex items-center gap-1 px-2 py-1 text-xs font-medium text-slate-700 hover:bg-indigo-50 hover:text-indigo-700 dark:text-slate-200 dark:hover:bg-indigo-500/20 dark:hover:text-indigo-200 border-r border-slate-200 dark:border-[#2d3a54] cursor-pointer"
               >
-                <ChevronsUp className="h-3.5 w-3.5 text-indigo-600" />
+                <ChevronsUp className="h-3.5 w-3.5 text-indigo-600 dark:text-indigo-400" />
                 В начало
               </button>
               <button
@@ -720,9 +974,9 @@ export function SchedulePage() {
                 onClick={() =>
                   actionMut.mutate({ url: `/api/v1/schedule/${it.id}/requeue`, body: { position: 'back' } })
                 }
-                className="inline-flex items-center gap-1 px-2.5 py-1 text-xs font-medium text-slate-700 hover:bg-slate-100 cursor-pointer"
+                className="inline-flex items-center gap-1 px-2.5 py-1 text-xs font-medium text-slate-700 hover:bg-slate-100 dark:text-slate-200 dark:hover:bg-[#1e283d] cursor-pointer"
               >
-                <RotateCcw className="h-3 w-3 text-slate-500" />
+                <RotateCcw className="h-3 w-3 text-slate-500 dark:text-slate-400" />
                 Повторить
               </button>
             </div>
@@ -735,84 +989,169 @@ export function SchedulePage() {
   return (
     <div className="space-y-4">
       {/* Шапка страницы */}
-      <div className="flex flex-wrap items-center justify-between gap-3">
-        <div>
-          <div className="flex flex-wrap items-center gap-2.5">
-            <span className="inline-flex h-9 w-9 items-center justify-center rounded-xl bg-indigo-50 text-indigo-600 ring-1 ring-inset ring-indigo-100">
-              <CalendarClock className="h-4.5 w-4.5" />
-            </span>
-            <h1 className="text-xl font-bold text-slate-900">Расписание запусков</h1>
-            <span className="inline-flex items-center gap-1.5 rounded-full border border-slate-200 bg-white px-2.5 py-0.5 text-xs font-medium text-slate-700">
-              <span className={`h-2 w-2 rounded-full ${paused ? 'bg-rose-500' : 'bg-emerald-500'}`} />
-              {paused ? 'На паузе' : 'Активен'}
-            </span>
-          </div>
-          <p className="text-xs text-slate-500 mt-1">
-            Автоматический запуск тестов по расписанию с бронированием генераторов и контролем очереди.
-          </p>
-        </div>
-
-        {canEdit && (
-          <div className="flex flex-wrap items-center gap-2">
-            <Button
-              size="sm"
-              disabled={scripts.length === 0}
-              onClick={() => {
-                setBatchDefaultScriptId(null);
-                setBatchOpen(true);
-              }}
-            >
-              <Layers className="h-4 w-4" />
-              Пакет профилей
-            </Button>
-            <Button
-              variant="outline"
-              size="sm"
-              disabled={scripts.length === 0}
-              onClick={() => {
-                const first = scripts[0];
-                if (first) {
-                  setQmScriptId(String(first.id));
-                  setQmProfileId('');
-                  setQmCount(first.generatorCount || 1);
-                }
-                setQuickOpen(true);
-              }}
-            >
-              <Plus className="h-4 w-4" />
-              Один тест
-            </Button>
-            <Button variant="outline" size="sm" onClick={() => setImpOpen(true)}>
-              <Upload className="h-3.5 w-3.5" />
-              Импорт списка тестов
-            </Button>
-            <Button variant="outline" size="sm" onClick={() => setImpProfOpen(true)}>
-              <Layers className="h-3.5 w-3.5" />
-              Импорт профилей нагрузки
-            </Button>
-            {!paused && (
-              <Button
-                variant="warning"
-                size="sm"
-                onClick={() => actionMut.mutate({ url: '/api/v1/schedule/pause' })}
-              >
-                <Pause className="h-3.5 w-3.5" />
-                Поставить на паузу
-              </Button>
+      <PageHeader
+        title="Расписание и очередь"
+        badge={
+          <span
+            className={cn(
+              'inline-flex items-center gap-1.5 rounded-md px-2.5 py-0.5 text-xs font-medium ring-1 ring-inset',
+              paused
+                ? 'bg-amber-50/90 text-amber-800 ring-amber-200/90 dark:bg-amber-500/15 dark:text-amber-200 dark:ring-amber-400/35'
+                : 'bg-emerald-50/90 text-emerald-700 ring-emerald-200/90 dark:bg-emerald-500/15 dark:text-emerald-300 dark:ring-emerald-400/35'
             )}
-          </div>
-        )}
-      </div>
+          >
+            <StatusDot
+              tone={paused ? 'warning' : 'success'}
+              pulse={!paused && (activeRuns.length > 0 || pendingSorted.length > 0)}
+            />
+            {paused ? 'На паузе' : 'Очередь активна'}
+          </span>
+        }
+        actions={
+          <div className="flex flex-wrap items-center gap-2">
+            {canEdit && (
+              <>
+                <Button size="sm" disabled={scripts.length === 0} onClick={openQuickModal}>
+                  <Plus className="h-3.5 w-3.5" />
+                  Запланировать запуск
+                </Button>
 
-      {/* Баннер паузы */}
+                <Button
+                  variant="secondary"
+                  size="sm"
+                  disabled={scripts.length === 0}
+                  onClick={() => {
+                    setBatchDefaultScriptId(null);
+                    setBatchOpen(true);
+                  }}
+                >
+                  <Layers className="h-3.5 w-3.5" />
+                  Пакетная цепочка
+                </Button>
+
+                {paused ? (
+                  <Button
+                    variant="success"
+                    size="sm"
+                    loading={isActionPending('/api/v1/schedule/resume')}
+                    onClick={() => actionMut.mutate({ url: '/api/v1/schedule/resume' })}
+                  >
+                    <Play className="h-3.5 w-3.5 fill-current" />
+                    Возобновить
+                  </Button>
+                ) : (
+                  <Button
+                    variant="outline"
+                    size="sm"
+                    loading={isActionPending('/api/v1/schedule/pause')}
+                    onClick={() => actionMut.mutate({ url: '/api/v1/schedule/pause' })}
+                  >
+                    <Pause className="h-3.5 w-3.5" />
+                    Пауза
+                  </Button>
+                )}
+              </>
+            )}
+
+            {/* Компактное меню Импорт / Экспорт */}
+            <div ref={ioMenuRef} className="relative">
+              <Button
+                variant="outline"
+                size="sm"
+                onClick={() => setIoMenuOpen((v) => !v)}
+                aria-expanded={ioMenuOpen}
+              >
+                Импорт / Экспорт
+                <ChevronDown className={cn('h-3.5 w-3.5 transition-transform', ioMenuOpen && 'rotate-180')} />
+              </Button>
+
+              {ioMenuOpen && (
+                <div className="absolute right-0 mt-1.5 z-30 w-64 rounded-xl border border-slate-200 bg-white py-1.5 shadow-lg dark:border-[#2a3650] dark:bg-[#131a28] text-xs">
+                  <div className="px-3 py-1 text-[10px] font-semibold uppercase tracking-wider text-slate-400 dark:text-slate-500">
+                    Расписание и профили
+                  </div>
+                  <button
+                    type="button"
+                    onClick={() => {
+                      setIoMenuOpen(false);
+                      handleExportScheduleJson();
+                    }}
+                    className="w-full px-3 py-1.5 text-left flex items-center gap-2 text-slate-700 hover:bg-slate-50 dark:text-slate-200 dark:hover:bg-[#1c263a] cursor-pointer"
+                  >
+                    <Download className="h-3.5 w-3.5 text-slate-400" />
+                    Экспорт расписания (JSON)
+                  </button>
+                  {canEdit && (
+                    <>
+                      <button
+                        type="button"
+                        onClick={() => {
+                          setIoMenuOpen(false);
+                          setImpOpen(true);
+                        }}
+                        className="w-full px-3 py-1.5 text-left flex items-center gap-2 text-slate-700 hover:bg-slate-50 dark:text-slate-200 dark:hover:bg-[#1c263a] cursor-pointer"
+                      >
+                        <Upload className="h-3.5 w-3.5 text-slate-400" />
+                        Импорт расписания (JSON)
+                      </button>
+                      <button
+                        type="button"
+                        onClick={() => {
+                          setIoMenuOpen(false);
+                          setImpProfOpen(true);
+                        }}
+                        className="w-full px-3 py-1.5 text-left flex items-center gap-2 text-slate-700 hover:bg-slate-50 dark:text-slate-200 dark:hover:bg-[#1c263a] cursor-pointer"
+                      >
+                        <Layers className="h-3.5 w-3.5 text-slate-400" />
+                        Импорт профилей нагрузки
+                      </button>
+                    </>
+                  )}
+
+                  <div className="my-1 border-t border-slate-100 dark:border-[#222d43]" />
+                  <div className="px-3 py-1 text-[10px] font-semibold uppercase tracking-wider text-slate-400 dark:text-slate-500">
+                    Предстартовые защиты (Guards)
+                  </div>
+                  <button
+                    type="button"
+                    onClick={() => {
+                      setIoMenuOpen(false);
+                      handleExportGuardsJson();
+                    }}
+                    className="w-full px-3 py-1.5 text-left flex items-center gap-2 text-slate-700 hover:bg-slate-50 dark:text-slate-200 dark:hover:bg-[#1c263a] cursor-pointer"
+                  >
+                    <Download className="h-3.5 w-3.5 text-slate-400" />
+                    Экспорт правил Guards (JSON)
+                  </button>
+                  {isAdmin && (
+                    <button
+                      type="button"
+                      onClick={() => {
+                        setIoMenuOpen(false);
+                        setImpGuardsOpen(true);
+                      }}
+                      className="w-full px-3 py-1.5 text-left flex items-center gap-2 text-slate-700 hover:bg-slate-50 dark:text-slate-200 dark:hover:bg-[#1c263a] cursor-pointer"
+                    >
+                      <FileUp className="h-3.5 w-3.5 text-slate-400" />
+                      Импорт правил Guards (JSON)
+                    </button>
+                  )}
+                </div>
+              )}
+            </div>
+          </div>
+        }
+      />
+
+      {/* Баннер паузы очереди */}
       {paused && (
-        <div className="rounded-xl border border-amber-300 bg-amber-50 px-4 py-3 flex flex-wrap items-center justify-between gap-3 text-sm text-amber-950">
+        <div className="rounded-xl border border-amber-300/90 bg-amber-50/90 dark:border-amber-500/35 dark:bg-amber-500/10 px-4 py-2.5 flex flex-wrap items-center justify-between gap-3 text-xs text-amber-950 dark:text-amber-100">
           <div className="space-y-0.5">
             <div>
-              <strong>Планировщик на паузе.</strong> Новые запуски по расписанию не стартуют, записи ждут.{' '}
-              {activeRuns.length > 0 ? (
+              <strong>Очередь на паузе.</strong> Запланированные записи ожидают возобновления.{' '}
+              {activeRuns.length > 0 && (
                 <span>
-                  Идёт тест (
+                  Активный прогон (
                   {activeRuns.map((r: any, idx: number) => (
                     <React.Fragment key={r.id}>
                       {idx > 0 && ', '}
@@ -821,245 +1160,263 @@ export function SchedulePage() {
                       </Link>
                     </React.Fragment>
                   ))}
-                  ): он закончится сам.
+                  ) завершится штатно.
                 </span>
-              ) : (
-                <span>При снятии паузы первый тест из очереди запустится сразу, а остальные сдвинутся следом.</span>
               )}
             </div>
-            {pauseReason && <div className="text-xs font-semibold text-rose-700">Причина: {pauseReason}</div>}
+            {pauseReason && (
+              <div className="font-medium text-rose-700 dark:text-rose-300">Причина: {pauseReason}</div>
+            )}
           </div>
           {canEdit && (
             <Button
               variant="success"
-              size="sm"
+              size="xs"
+              loading={isActionPending('/api/v1/schedule/resume')}
               onClick={() => actionMut.mutate({ url: '/api/v1/schedule/resume' })}
             >
-              <Play className="h-3.5 w-3.5 fill-current" />
+              <Play className="h-3 w-3 fill-current" />
               Снять с паузы
             </Button>
           )}
         </div>
       )}
 
-      {/* Сводка KPI */}
+      {/* Компактная полоса KPI */}
       <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-4 gap-3">
-        <Card
-          onClick={() => setFilter('pending')}
-          className={`p-3.5 cursor-pointer transition-all hover:border-indigo-300 ${
-            filter === 'pending' ? 'ring-2 ring-indigo-500/30 border-indigo-400' : ''
-          }`}
-        >
-          <div className="flex items-center gap-1.5 text-xs text-slate-500">
-            <Hourglass className="h-3.5 w-3.5 text-indigo-600" />
-            <span>Ожидают в очереди</span>
-            <Filter className="h-3 w-3 ml-auto opacity-50" />
-          </div>
-          <div className="mt-1.5 text-2xl font-bold text-slate-900">
-            {pendingSorted.length}{' '}
-            {pendingSorted.length > 0 && (
-              <span className="text-sm font-normal text-slate-500">(~{totalQueueMin} мин)</span>
-            )}
-          </div>
-          <div className="mt-1 text-xs text-slate-500 truncate">
-            {pendingSorted.length > 0 ? (
-              <>
-                ближайший <span className="font-semibold text-slate-700">{fmtCountdown(pendingSorted[0].runAt)}</span>
-                {queueFinishAt && <> · финиш {fmtDateTime(queueFinishAt)}</>}
-              </>
-            ) : (
-              'очередь пуста'
-            )}
-          </div>
-        </Card>
+        <KpiTile
+          label="В очереди / Ожидают"
+          tone={pendingSorted.length > 0 ? 'accent' : 'neutral'}
+          onClick={() => setViewTab('queue')}
+          className="cursor-pointer hover:border-indigo-300 dark:hover:border-indigo-500/50"
+          rightSlot={
+            <Link
+              to="/generators"
+              onClick={(e) => e.stopPropagation()}
+              className="text-[11px] font-medium text-indigo-600 dark:text-indigo-400 hover:underline tabular-nums"
+            >
+              {freeGenCount}/{onlineGenCount} ген.
+            </Link>
+          }
+          value={
+            <span className="inline-flex items-baseline gap-2">
+              <span>{pendingSorted.length}</span>
+              {pendingSorted.length > 0 && (
+                <span className="text-xs font-normal text-slate-500 dark:text-slate-400">
+                  ~{totalQueueMin} мин
+                </span>
+              )}
+            </span>
+          }
+          meta={
+            pendingSorted.length > 0 && queueFinishAt
+              ? `Финиш окна: ${fmtDateTime(queueFinishAt)}`
+              : 'Ожидающих записей нет'
+          }
+        />
 
-        <Card className="p-3.5">
-          <div className="flex items-center gap-1.5 text-xs text-slate-500">
-            <PlayCircle className="h-3.5 w-3.5 text-emerald-600" />
-            <span>Идут сейчас</span>
-          </div>
-          <div className="mt-1.5 text-2xl font-bold text-slate-900">{activeRuns.length}</div>
-          <div className="mt-1 text-xs text-slate-500 truncate">
-            {activeRuns.length > 0
-              ? activeRuns.map((r: any, idx: number) => (
+        <KpiTile
+          label="Выполняется сейчас"
+          tone={activeRuns.length > 0 ? 'success' : 'neutral'}
+          activePulse={activeRuns.length > 0}
+          value={activeRuns.length}
+          meta={
+            activeRuns.length > 0 ? (
+              <span className="truncate block">
+                {activeRuns.map((r: any, idx: number) => (
                   <React.Fragment key={r.id}>
                     {idx > 0 && ', '}
-                    <Link to={`/runs/${r.id}`} className="text-indigo-600 hover:underline font-medium">
+                    <Link
+                      to={`/runs/${r.id}`}
+                      className="text-indigo-600 dark:text-indigo-400 hover:underline font-medium"
+                    >
                       #{r.id} {r.scriptName}
                     </Link>
                   </React.Fragment>
-                ))
-              : 'нет активных тестов'}
-          </div>
-        </Card>
+                ))}
+              </span>
+            ) : (
+              `Свободно генераторов: ${freeGenCount} из ${generators.length}`
+            )
+          }
+        />
 
-        <Link to="/generators" className="block group">
-          <Card className="h-full p-3.5 transition-all group-hover:border-indigo-300">
-            <div className="flex items-center gap-1.5 text-xs text-slate-500">
-              <Server className="h-3.5 w-3.5 text-indigo-600" />
-              <span>Генераторы</span>
-              <ArrowRight className="h-3.5 w-3.5 ml-auto opacity-50" />
-            </div>
-            <div className="mt-1.5 text-2xl font-bold text-slate-900">
-              {freeGenCount} <span className="text-sm font-normal text-slate-500">свободно</span>
-            </div>
-            <div className="mt-1 text-xs text-slate-500">
-              {onlineGenCount} из {generators.length} в сети
-            </div>
-          </Card>
-        </Link>
+        <KpiTile
+          label="Ближайший старт"
+          tone={
+            paused && pendingSorted.length > 0
+              ? 'warning'
+              : pendingSorted.length > 0
+                ? 'accent'
+                : 'neutral'
+          }
+          rightSlot={
+            paused && pendingSorted.length > 0 ? (
+              <Badge variant="warning" dot>
+                Пауза
+              </Badge>
+            ) : undefined
+          }
+          value={pendingSorted.length > 0 ? fmtCountdown(pendingSorted[0].runAt) : '—'}
+          meta={
+            pendingSorted.length > 0 ? (
+              <span className="truncate block">
+                {fmtShortDate(pendingSorted[0].runAt)} · {pendingSorted[0].scriptName}
+              </span>
+            ) : (
+              'Запланированных запусков нет'
+            )
+          }
+        />
 
-        <Card
-          onClick={() => setFilter('started')}
-          className={`p-3.5 cursor-pointer transition-all hover:border-indigo-300 ${
-            filter === 'started' ? 'ring-2 ring-indigo-500/30 border-indigo-400' : ''
-          }`}
-        >
-          <div className="flex items-center gap-1.5 text-xs text-slate-500">
-            <Clock className="h-3.5 w-3.5 text-indigo-600" />
-            <span>История расписания</span>
-            <Filter className="h-3 w-3 ml-auto opacity-50" />
-          </div>
-          <div className="mt-1.5 text-2xl font-bold text-slate-900">{startedItems.length}</div>
-          <div className="mt-1 text-xs text-slate-500">
-            запущено ·{' '}
-            <button
-              type="button"
-              onClick={(e) => {
-                e.stopPropagation();
-                setFilter('other');
-              }}
-              className={`hover:underline cursor-pointer ${
-                failedItems.length > 0 ? 'text-rose-600 font-semibold' : ''
-              }`}
-            >
-              {failedItems.length} с ошибкой
-            </button>
-          </div>
-        </Card>
+        <KpiTile
+          label="Предстартовые защиты (Guards)"
+          tone={warnGuardsCount > 0 ? 'warning' : enabledGuardsCount > 0 ? 'success' : 'neutral'}
+          onClick={() => setViewTab('guards')}
+          className="cursor-pointer hover:border-indigo-300 dark:hover:border-indigo-500/50"
+          value={`${enabledGuardsCount} / ${guards.length}`}
+          meta={
+            guards.length === 0
+              ? 'Правила не настроены'
+              : warnGuardsCount > 0
+                ? `Требуют внимания: ${warnGuardsCount}`
+                : `Активно проверок: ${enabledGuardsCount}`
+          }
+        />
       </div>
 
-      {/* Интерактивный прокручиваемый таймлайн занятости генераторов */}
-      <Card className="p-4">
-        <ScheduleTimeline
-          initialData={timeline}
-          defaultHours={12}
-          onJumpToScheduleRow={handleJumpToRow}
+      {/* Единая панель переключения режимов и фильтрации */}
+      <div className="flex flex-wrap items-center justify-between gap-2.5">
+        <SegmentedControl<MainViewTab>
+          value={viewTab}
+          onChange={(next) => {
+            setViewTab(next);
+            setSelectedIds(new Set());
+          }}
+          options={[
+            { value: 'queue', label: 'Предстоящие и очередь', count: upcomingItems.length },
+            { value: 'timeline', label: 'Таймлайн (Гант)' },
+            { value: 'history', label: 'История', count: historyCount },
+            {
+              value: 'guards',
+              label: 'Предстартовые защиты (Guards)',
+              count: guards.length > 0 ? enabledGuardsCount : 0,
+            },
+          ]}
         />
-      </Card>
 
-      {/* Очередь и история расписания */}
-      {items.length === 0 ? (
-        <Card>
-          <EmptyState
-            icon={<CalendarClock className="h-6 w-6" />}
-            title="Запланированных запусков пока нет"
-            description="Назначьте запуск любого скрипта с нужным профилем или загрузите пакетный список из JSON."
-            action={
-              canEdit ? (
-                <div className="flex flex-wrap justify-center gap-2">
-                  <Button
-                    size="sm"
-                    disabled={scripts.length === 0}
-                    onClick={() => {
-                      const first = scripts[0];
-                      if (first) {
-                        setQmScriptId(String(first.id));
-                        setQmProfileId('');
-                        setQmCount(first.generatorCount || 1);
-                      }
-                      setQuickOpen(true);
-                    }}
-                  >
-                    <Plus className="h-4 w-4" />
-                    Запланировать тест
-                  </Button>
-                  <Button variant="outline" size="sm" onClick={() => setImpOpen(true)}>
-                    <Upload className="h-3.5 w-3.5" />
-                    Импорт списка тестов
-                  </Button>
-                </div>
-              ) : undefined
-            }
+        <div className="flex flex-wrap items-center gap-2">
+          {viewTab === 'history' && (
+            <SegmentedControl<HistoryStatusFilter>
+              size="xs"
+              value={historyFilter}
+              onChange={setHistoryFilter}
+              options={[
+                { value: 'all', label: 'Все', count: historyItems.length },
+                { value: 'started', label: 'Запущены', count: startedHistoryItems.length },
+                { value: 'failed', label: 'Ошибки / Отмены', count: otherHistoryItems.length },
+              ]}
+            />
+          )}
+
+          {viewTab === 'queue' && (
+            <Button
+              variant={showInlineTimeline ? 'secondary' : 'outline'}
+              size="xs"
+              onClick={() => setShowInlineTimeline((v) => !v)}
+            >
+              {showInlineTimeline ? 'Скрыть Гант' : 'Гант над таблицей'}
+            </Button>
+          )}
+
+          {viewTab !== 'timeline' && (
+            <div className="relative w-56">
+              <Search className="h-3.5 w-3.5 text-slate-400 absolute left-2.5 top-1/2 -translate-y-1/2 pointer-events-none" />
+              <Input
+                value={search}
+                onChange={(e) => setSearch(e.target.value)}
+                placeholder={
+                  viewTab === 'guards'
+                    ? 'Поиск правила или PromQL…'
+                    : 'Скрипт, профиль, генератор…'
+                }
+                className="pl-8 pr-7 h-8 text-xs"
+              />
+              {search && (
+                <button
+                  type="button"
+                  onClick={() => setSearch('')}
+                  className="absolute right-2 top-1/2 -translate-y-1/2 text-slate-400 hover:text-slate-600 dark:hover:text-slate-200 cursor-pointer"
+                >
+                  <X className="h-3.5 w-3.5" />
+                </button>
+              )}
+            </div>
+          )}
+
+          {viewTab === 'queue' && canEdit && pendingSorted.length > 0 && (
+            <Button
+              variant="outline"
+              size="xs"
+              className="border-rose-200 text-rose-700 hover:bg-rose-50 dark:border-rose-500/35 dark:text-rose-300 dark:hover:bg-rose-500/15"
+              onClick={async () => {
+                const ok = await confirm({
+                  title: 'Отменить все ожидающие запуски?',
+                  message: `Все ожидающие записи в очереди (${pendingSorted.length}) будут отменены.`,
+                  confirmText: 'Отменить все',
+                });
+                if (ok) actionMut.mutate({ url: '/api/v1/schedule/cancel-all-pending' });
+              }}
+            >
+              Отменить очередь ({pendingSorted.length})
+            </Button>
+          )}
+
+          {viewTab === 'history' && canEdit && historyCount > 0 && (
+            <Button
+              variant="outline"
+              size="xs"
+              onClick={async () => {
+                const ok = await confirm({
+                  title: 'Очистить историю расписания?',
+                  message: `Будет удалено записей истории: ${historyCount}. Ожидающие в очереди запуски сохранятся.`,
+                  confirmText: 'Очистить',
+                });
+                if (ok) actionMut.mutate({ url: '/api/v1/schedule/clear-history' });
+              }}
+            >
+              Очистить историю ({historyCount})
+            </Button>
+          )}
+
+          {viewTab === 'guards' && isAdmin && (
+            <Button size="xs" onClick={openNewGuardModal}>
+              <Plus className="h-3.5 w-3.5" />
+              Добавить защиту
+            </Button>
+          )}
+        </div>
+      </div>
+
+      {/* РЕЖИМ: ТАЙМЛАЙН (либо закреплённый над таблицей очереди) */}
+      {(viewTab === 'timeline' || (viewTab === 'queue' && showInlineTimeline)) && (
+        <Card className="p-4">
+          <ScheduleTimeline
+            initialData={timeline}
+            defaultHours={12}
+            onJumpToScheduleRow={handleJumpToRow}
           />
         </Card>
-      ) : (
+      )}
+
+      {/* РЕЖИМ: ТАБЛИЦА ОЧЕРЕДИ ИЛИ ИСТОРИИ */}
+      {(viewTab === 'queue' || viewTab === 'history') && (
         <Card className="overflow-hidden">
-          <CardHeader className="flex-wrap gap-3 bg-slate-50/60">
-            <div className="flex flex-wrap items-center gap-2">
-              <div className="inline-flex rounded-xl bg-slate-200/70 p-0.5 text-xs">
-                {[
-                  { id: 'all', label: `Все (${items.length})` },
-                  { id: 'pending', label: `Очередь (${pendingSorted.length})` },
-                  { id: 'started', label: `Запущены (${startedItems.length})` },
-                  { id: 'other', label: `Отмены и ошибки (${otherItems.length})` },
-                ].map((t) => (
-                  <button
-                    key={t.id}
-                    type="button"
-                    onClick={() => setFilter(t.id as any)}
-                    className={`rounded-lg px-3 py-1 font-medium transition-colors cursor-pointer ${
-                      filter === t.id ? 'bg-white text-slate-900 shadow-2xs font-semibold' : 'text-slate-600 hover:text-slate-900'
-                    }`}
-                  >
-                    {t.label}
-                  </button>
-                ))}
-              </div>
-            </div>
-
-            <div className="flex flex-wrap items-center gap-2">
-              <div className="relative w-60">
-                <Search className="h-3.5 w-3.5 text-slate-400 absolute left-2.5 top-1/2 -translate-y-1/2" />
-                <Input
-                  value={search}
-                  onChange={(e) => setSearch(e.target.value)}
-                  placeholder="Скрипт, профиль, генератор…"
-                  className="pl-8 h-8 text-xs bg-white"
-                />
-              </div>
-              {canEdit && historyCount > 0 && (
-                <Button
-                  variant="outline"
-                  size="xs"
-                  onClick={async () => {
-                    const ok = await confirm({
-                      title: 'Очистить историю расписания?',
-                      message: `Будет удалено завершённых/отменённых записей: ${historyCount}. Ожидающие в очереди тесты останутся.`,
-                      confirmText: 'Очистить',
-                    });
-                    if (ok) actionMut.mutate({ url: '/api/v1/schedule/clear-history' });
-                  }}
-                >
-                  Очистить историю ({historyCount})
-                </Button>
-              )}
-              {canEdit && pendingSorted.length > 0 && (
-                <Button
-                  variant="outline"
-                  size="xs"
-                  className="border-rose-200 text-rose-700 hover:bg-rose-50"
-                  onClick={async () => {
-                    const ok = await confirm({
-                      title: 'Отменить ВСЕ ожидающие запуски?',
-                      message: `Все ожидающие записи в расписании (${pendingSorted.length}) будут отменены.`,
-                      confirmText: 'Отменить все',
-                    });
-                    if (ok) actionMut.mutate({ url: '/api/v1/schedule/cancel-all-pending' });
-                  }}
-                >
-                  Отменить очередь ({pendingSorted.length})
-                </Button>
-              )}
-            </div>
-          </CardHeader>
-
-          {/* Панель массовых операций */}
           {canEdit && selectedIds.size > 0 && (
-            <div className="flex flex-wrap items-center justify-between gap-2 bg-indigo-50/80 border-b border-indigo-200/70 px-4 py-2 text-xs">
-              <span className="font-semibold text-indigo-950">
-                Выбрано записей: {selectedIds.size}
-                {selectedPendingCount > 0 && ` (ожидают в очереди: ${selectedPendingCount})`}
+            <div className="flex flex-wrap items-center justify-between gap-2 bg-indigo-50/80 dark:bg-indigo-500/15 border-b border-indigo-200/70 dark:border-indigo-500/30 px-4 py-2 text-xs">
+              <span className="font-semibold text-indigo-950 dark:text-indigo-100 tabular-nums">
+                Выбрано: {selectedIds.size}
+                {selectedPendingCount > 0 && ` (в очереди: ${selectedPendingCount})`}
               </span>
               <div className="flex flex-wrap items-center gap-1.5">
                 <Button
@@ -1073,7 +1430,7 @@ export function SchedulePage() {
                   }
                 >
                   <ChevronsUp className="h-3.5 w-3.5" />
-                  В начало очереди
+                  В начало
                 </Button>
                 <Button
                   variant="outline"
@@ -1086,7 +1443,7 @@ export function SchedulePage() {
                   }
                 >
                   <ChevronsDown className="h-3.5 w-3.5" />
-                  В конец очереди
+                  В конец
                 </Button>
                 {selectedPendingCount > 0 && (
                   <Button
@@ -1101,82 +1458,93 @@ export function SchedulePage() {
                     }}
                   >
                     <X className="h-3.5 w-3.5" />
-                    Отменить ожидающие ({selectedPendingCount})
+                    Отменить ({selectedPendingCount})
                   </Button>
                 )}
                 <Button variant="ghost" size="xs" onClick={() => setSelectedIds(new Set())}>
-                  Снять выбор
+                  Сбросить
                 </Button>
               </div>
             </div>
           )}
 
-          {visibleItems.length === 0 ? (
-            <EmptyState icon={<CalendarClock className="h-6 w-6" />} title="Записей по выбранному фильтру нет" />
+          {visibleTableItems.length === 0 ? (
+            <EmptyState
+              icon={<CalendarClock className="h-5 w-5" />}
+              title={
+                search.trim()
+                  ? 'Записей по поисковому запросу нет'
+                  : viewTab === 'queue'
+                    ? 'Очередь запусков пуста'
+                    : 'История расписания пуста'
+              }
+              description={
+                !search.trim() && viewTab === 'queue'
+                  ? 'Добавьте одиночный запуск или сформируйте пакетную цепочку профилей.'
+                  : undefined
+              }
+              action={
+                !search.trim() && viewTab === 'queue' && canEdit ? (
+                  <div className="flex flex-wrap justify-center gap-2">
+                    <Button size="sm" disabled={scripts.length === 0} onClick={openQuickModal}>
+                      <Plus className="h-3.5 w-3.5" />
+                      Запланировать запуск
+                    </Button>
+                    <Button
+                      variant="outline"
+                      size="sm"
+                      disabled={scripts.length === 0}
+                      onClick={() => {
+                        setBatchDefaultScriptId(null);
+                        setBatchOpen(true);
+                      }}
+                    >
+                      <Layers className="h-3.5 w-3.5" />
+                      Пакетная цепочка
+                    </Button>
+                  </div>
+                ) : undefined
+              }
+            />
           ) : (
             <div className="overflow-x-auto">
               <table className="w-full text-sm">
-                <thead className="bg-slate-50/90 text-[11px] uppercase tracking-wider text-slate-500 border-b border-slate-200">
+                <thead className="bg-slate-50/90 dark:bg-[#151d2c] text-[11px] uppercase tracking-wider text-slate-500 dark:text-slate-400 border-b border-slate-200/90 dark:border-[#222d43]">
                   <tr>
-                    <th className="w-28 px-3.5 py-2.5 text-left font-semibold">
+                    <th className="w-24 px-3 py-2.5 text-left font-semibold">
                       <div className="flex items-center gap-1.5 pl-5">
                         {canEdit && (
                           <input
                             type="checkbox"
-                            checked={visibleItems.length > 0 && visibleItems.every((i: any) => selectedIds.has(i.id))}
+                            checked={
+                              visibleTableItems.length > 0 &&
+                              visibleTableItems.every((i: any) => selectedIds.has(i.id))
+                            }
                             onChange={(e) => {
                               const next = new Set(selectedIds);
-                              visibleItems.forEach((i: any) => {
+                              visibleTableItems.forEach((i: any) => {
                                 if (e.target.checked) next.add(i.id);
                                 else next.delete(i.id);
                               });
                               setSelectedIds(next);
                             }}
-                            className="rounded border-slate-300 accent-indigo-600 cursor-pointer"
+                            className="rounded border-slate-300 dark:border-[#334263] accent-indigo-600 cursor-pointer"
                           />
                         )}
                         <span>№</span>
                       </div>
                     </th>
-                    <th className="text-left font-semibold px-3 py-2.5">Окно запуска</th>
-                    <th className="text-left font-semibold px-3 py-2.5">Скрипт и профиль</th>
-                    <th className="text-left font-semibold px-3 py-2.5">Ресурсы и параметры</th>
-                    <th className="text-left font-semibold px-3 py-2.5">Статус</th>
-                    <th className="text-right font-semibold px-4 py-2.5">Управление</th>
+                    <th className="px-3 py-2.5 text-left font-semibold whitespace-nowrap">Время старта</th>
+                    <th className="px-3 py-2.5 text-left font-semibold whitespace-nowrap">Длительность / Окно</th>
+                    <th className="px-3 py-2.5 text-left font-semibold">Скрипт и профиль</th>
+                    <th className="px-3 py-2.5 text-left font-semibold">Генераторы</th>
+                    <th className="px-3 py-2.5 text-left font-semibold whitespace-nowrap">Повтор / Цепочка</th>
+                    <th className="px-3 py-2.5 text-left font-semibold">Статус</th>
+                    <th className="px-3.5 py-2.5 text-right font-semibold">Действия</th>
                   </tr>
                 </thead>
-                <tbody className="divide-y divide-slate-100">
-                  {filter === 'all' && visiblePending.length > 0 && visibleHistory.length > 0 ? (
-                    <>
-                      <tr className="bg-indigo-50/45 border-y border-indigo-100/80">
-                        <td colSpan={6} className="px-4 py-1.5 text-[11px] font-bold uppercase tracking-wider text-indigo-900">
-                          <div className="flex items-center justify-between">
-                            <span className="inline-flex items-center gap-1.5">
-                              <span className="h-2 w-2 rounded-full bg-indigo-600" />
-                              Активная очередь ожидания ({visiblePending.length})
-                            </span>
-                            {!search.trim() && visiblePending.length > 1 && (
-                              <span className="font-normal normal-case text-indigo-700/80">
-                                Перетаскивайте строки за ⋮⋮ для смены порядка
-                              </span>
-                            )}
-                          </div>
-                        </td>
-                      </tr>
-                      {visiblePending.map(renderScheduleRow)}
-                      <tr className="bg-slate-100/80 border-y border-slate-200/80">
-                        <td colSpan={6} className="px-4 py-1.5 text-[11px] font-bold uppercase tracking-wider text-slate-600">
-                          <span className="inline-flex items-center gap-1.5">
-                            <span className="h-2 w-2 rounded-full bg-slate-400" />
-                            Запущенные, отменённые и завершённые ({visibleHistory.length})
-                          </span>
-                        </td>
-                      </tr>
-                      {visibleHistory.map(renderScheduleRow)}
-                    </>
-                  ) : (
-                    visibleItems.map(renderScheduleRow)
-                  )}
+                <tbody className="divide-y divide-slate-100 dark:divide-[#1e283c]">
+                  {visibleTableItems.map(renderScheduleRow)}
                 </tbody>
               </table>
             </div>
@@ -1184,140 +1552,157 @@ export function SchedulePage() {
         </Card>
       )}
 
-      {/* Автопроверки метрик Prometheus + SSH */}
-      <Card>
-        <CardHeader>
-          <div className="flex items-center gap-2 font-semibold text-sm text-slate-900">
-            <ShieldAlert className="h-4 w-4 text-indigo-600" />
-            Автопроверки метрик Prometheus и SSH-действия ({guards.length})
-          </div>
-          {isAdmin && (
-            <Button
-              variant="outline"
-              size="xs"
-              onClick={() => {
-                setPromTestRes(null);
-                setSshTestRes(null);
-                setGuardModal({
-                  id: null,
-                  name: '',
-                  enabled: true,
-                  promql: '',
-                  cmp: 'GT',
-                  threshold: 80,
-                  unit: '%',
-                  runWhen: 'BEFORE_START',
-                  sshHost: generators[0]?.host || '',
-                  sshPort: 22,
-                  sshCredentialId: sshCredentials[0]?.id || '',
-                  useSudo: false,
-                  script: '',
-                  timeoutSec: 60,
-                  cooldownSec: 60,
-                  blockOnFail: true,
-                });
-              }}
-            >
-              <Plus className="h-3.5 w-3.5" />
-              Добавить правило
-            </Button>
-          )}
-        </CardHeader>
-        <CardBody className="p-0">
-          {guards.length === 0 ? (
-            <div className="py-8 text-center text-xs text-slate-400">
-              Правила автопроверки метрик перед/после запуска не настроены
+      {/* РЕЖИМ: ПРЕДСТАРТОВЫЕ ЗАЩИТЫ (GUARDS) */}
+      {viewTab === 'guards' && (
+        <Card>
+          <CardHeader>
+            <div className="flex items-center gap-2 text-sm font-semibold text-slate-900 dark:text-slate-100">
+              <ShieldAlert className="h-4 w-4 text-indigo-600 dark:text-indigo-400" />
+              <span>Проверки метрик Prometheus и SSH-действия</span>
+              <Badge variant={enabledGuardsCount > 0 ? 'success' : 'neutral'} dot={enabledGuardsCount > 0}>
+                {enabledGuardsCount} актив. / {guards.length}
+              </Badge>
             </div>
-          ) : (
-            <div className="divide-y divide-slate-100">
-              {guards.map((g: any) => (
-                <div key={g.id} className="p-4 flex flex-wrap items-center justify-between gap-3">
-                  <div className="space-y-1 min-w-0">
-                    <div className="flex flex-wrap items-center gap-2">
-                      <Switch
-                        checked={g.enabled}
-                        disabled={!isAdmin}
-                        onChange={(v) =>
-                          actionMut.mutate({ url: `/api/v1/schedule/guards/${g.id}/toggle`, body: { enabled: v } })
-                        }
-                      />
-                      <span className="font-semibold text-sm text-slate-900">{g.name}</span>
-                      <Badge variant="default">{g.runWhenTitle}</Badge>
-                      <Badge variant="info">{g.thresholdText}</Badge>
-                      {g.promSourceId && (
-                        <Badge variant="default" title="Источник Prometheus">
-                          Prometheus: {promSourceName(promSources, g.promSourceId)}
-                        </Badge>
-                      )}
-                      {g.lastStatusTitle && (
-                        <Badge variant={g.lastStatus === 'OK' ? 'success' : 'warning'}>{g.lastStatusTitle}</Badge>
-                      )}
-                      {g.lastValueText && (
-                        <span className="font-mono text-xs text-slate-600">факт: {g.lastValueText}</span>
-                      )}
+            <div className="flex items-center gap-1.5">
+              {guards.length > 0 && (
+                <Button variant="outline" size="xs" onClick={handleExportGuardsJson}>
+                  <Download className="h-3 w-3" />
+                  Экспорт JSON
+                </Button>
+              )}
+              {isAdmin && (
+                <Button variant="outline" size="xs" onClick={() => setImpGuardsOpen(true)}>
+                  <FileUp className="h-3 w-3" />
+                  Импорт JSON
+                </Button>
+              )}
+            </div>
+          </CardHeader>
+          <CardBody className="p-0">
+            {visibleGuards.length === 0 ? (
+              <EmptyState
+                icon={<ShieldAlert className="h-5 w-5" />}
+                title={
+                  search.trim()
+                    ? 'Правила по запросу не найдены'
+                    : 'Предстартовые защиты (Guards) не настроены'
+                }
+                description={
+                  !search.trim()
+                    ? 'Добавьте проверку PromQL и SSH-скрипт для контроля инфраструктуры до или после запуска.'
+                    : undefined
+                }
+                action={
+                  !search.trim() && isAdmin ? (
+                    <Button size="sm" onClick={openNewGuardModal}>
+                      <Plus className="h-3.5 w-3.5" />
+                      Добавить защиту
+                    </Button>
+                  ) : undefined
+                }
+              />
+            ) : (
+              <div className="divide-y divide-slate-100 dark:divide-[#1e283c]">
+                {visibleGuards.map((g: any) => (
+                  <div
+                    key={g.id}
+                    className="p-4 flex flex-wrap items-center justify-between gap-3 hover:bg-slate-50/50 dark:hover:bg-[#151d2c]/60 transition-colors"
+                  >
+                    <div className="space-y-1.5 min-w-0">
+                      <div className="flex flex-wrap items-center gap-2">
+                        <Switch
+                          checked={g.enabled}
+                          disabled={!isAdmin}
+                          onChange={(v) =>
+                            actionMut.mutate({ url: `/api/v1/schedule/guards/${g.id}/toggle`, body: { enabled: v } })
+                          }
+                        />
+                        <span className="font-semibold text-sm text-slate-900 dark:text-slate-100">{g.name}</span>
+                        <Badge variant="neutral">{g.runWhenTitle}</Badge>
+                        <Badge variant="info">{g.thresholdText}</Badge>
+                        {g.promSourceId && (
+                          <Badge variant="neutral" title="Источник Prometheus">
+                            Prometheus: {promSourceName(promSources, g.promSourceId)}
+                          </Badge>
+                        )}
+                        {g.lastStatusTitle && (
+                          <Badge variant={g.lastStatus === 'OK' ? 'success' : 'warning'} dot>
+                            {g.lastStatusTitle}
+                          </Badge>
+                        )}
+                        {g.lastValueText && (
+                          <span className="font-mono text-xs text-slate-600 dark:text-slate-300 tabular-nums">
+                            факт: {g.lastValueText}
+                          </span>
+                        )}
+                      </div>
+                      <div className="text-xs font-mono text-slate-600 dark:text-slate-300 truncate max-w-3xl rounded bg-slate-50 dark:bg-[#0b0f18] border border-slate-200/80 dark:border-[#222d43] px-2 py-1">
+                        {g.promql}
+                      </div>
+                      <div className="text-[11px] text-slate-400 dark:text-slate-500 tabular-nums">
+                        SSH: {g.hostSummary}
+                        {g.lastCheckedAt && ` · проверено ${fmtShortDate(g.lastCheckedAt)}`}
+                      </div>
                     </div>
-                    <div className="text-xs font-mono text-slate-500 truncate max-w-2xl">{g.promql}</div>
-                    <div className="text-xs text-slate-400">
-                      SSH: {g.hostSummary}
-                      {g.lastCheckedAt && ` · проверено ${fmtShortDate(g.lastCheckedAt)}`}
-                    </div>
+
+                    {isAdmin && (
+                      <div className="flex items-center gap-1.5">
+                        <Button
+                          variant="outline"
+                          size="xs"
+                          loading={isActionPending(`/api/v1/schedule/guards/${g.id}/check`)}
+                          onClick={() => actionMut.mutate({ url: `/api/v1/schedule/guards/${g.id}/check` })}
+                        >
+                          Проверить
+                        </Button>
+                        <Button
+                          variant="outline"
+                          size="xs"
+                          loading={isActionPending(`/api/v1/schedule/guards/${g.id}/run-ssh`)}
+                          onClick={() => actionMut.mutate({ url: `/api/v1/schedule/guards/${g.id}/run-ssh` })}
+                        >
+                          <Terminal className="h-3.5 w-3.5" />
+                          SSH
+                        </Button>
+                        <Button
+                          variant="ghost"
+                          size="icon"
+                          title="Редактировать правило"
+                          onClick={() => {
+                            setPromTestRes(null);
+                            setSshTestRes(null);
+                            setGuardModal({ ...g });
+                          }}
+                        >
+                          <Pencil className="h-4 w-4" />
+                        </Button>
+                        <Button
+                          variant="ghost"
+                          size="icon"
+                          title="Удалить правило"
+                          loading={isActionPending(`/api/v1/schedule/guards/${g.id}/delete`)}
+                          onClick={async () => {
+                            const ok = await confirm({
+                              title: 'Удалить автопроверку?',
+                              message: `Удалить правило «${g.name}»?`,
+                            });
+                            if (ok) actionMut.mutate({ url: `/api/v1/schedule/guards/${g.id}/delete` });
+                          }}
+                        >
+                          <Trash2 className="h-4 w-4 text-rose-500" />
+                        </Button>
+                      </div>
+                    )}
                   </div>
+                ))}
+              </div>
+            )}
+          </CardBody>
+        </Card>
+      )}
 
-                  {isAdmin && (
-                    <div className="flex items-center gap-1.5">
-                      <Button
-                        variant="outline"
-                        size="xs"
-                        loading={isActionPending(`/api/v1/schedule/guards/${g.id}/check`)}
-                        onClick={() => actionMut.mutate({ url: `/api/v1/schedule/guards/${g.id}/check` })}
-                      >
-                        Проверить
-                      </Button>
-                      <Button
-                        variant="outline"
-                        size="xs"
-                        loading={isActionPending(`/api/v1/schedule/guards/${g.id}/run-ssh`)}
-                        onClick={() => actionMut.mutate({ url: `/api/v1/schedule/guards/${g.id}/run-ssh` })}
-                      >
-                        <Terminal className="h-3.5 w-3.5" />
-                        SSH
-                      </Button>
-                      <Button
-                        variant="ghost"
-                        size="icon"
-                        onClick={() => {
-                          setPromTestRes(null);
-                          setSshTestRes(null);
-                          setGuardModal({ ...g });
-                        }}
-                      >
-                        <Pencil className="h-4 w-4" />
-                      </Button>
-                      <Button
-                        variant="ghost"
-                        size="icon"
-                        loading={isActionPending(`/api/v1/schedule/guards/${g.id}/delete`)}
-                        onClick={async () => {
-                          const ok = await confirm({
-                            title: 'Удалить автопроверку?',
-                            message: `Удалить правило «${g.name}»?`,
-                          });
-                          if (ok) actionMut.mutate({ url: `/api/v1/schedule/guards/${g.id}/delete` });
-                        }}
-                      >
-                        <Trash2 className="h-4 w-4 text-rose-500" />
-                      </Button>
-                    </div>
-                  )}
-                </div>
-              ))}
-            </div>
-          )}
-        </CardBody>
-      </Card>
-
-      {/* Быстрая постановка в очередь */}
-      <Modal open={quickOpen} onClose={() => setQuickOpen(false)} title="Запланировать тест">
+      {/* Одиночная постановка в расписание */}
+      <Modal open={quickOpen} onClose={() => setQuickOpen(false)} title="Запланировать запуск">
         <form
           className="space-y-3 text-xs"
           onSubmit={async (e) => {
@@ -1334,14 +1719,14 @@ export function SchedulePage() {
               });
               setQuickOpen(false);
               refresh();
-              toast.success('Добавлено в расписание');
+              toast.success('Запуск добавлен в расписание');
             } catch (err: any) {
               toast.error(err.message);
             }
           }}
         >
           <div>
-            <label className="block font-medium text-slate-700 mb-1">Скрипт *</label>
+            <label className="block font-medium text-slate-700 dark:text-slate-200 mb-1">Скрипт *</label>
             <Select
               required
               value={qmScriptId}
@@ -1362,7 +1747,7 @@ export function SchedulePage() {
           </div>
           {(selectedScriptObj?.profiles?.length ?? 0) > 0 && (
             <div>
-              <label className="block font-medium text-slate-700 mb-1">Профиль нагрузки</label>
+              <label className="block font-medium text-slate-700 dark:text-slate-200 mb-1">Профиль нагрузки</label>
               <Select
                 value={qmProfileId}
                 onChange={(e) => {
@@ -1382,10 +1767,10 @@ export function SchedulePage() {
                   }
                 }}
               >
-                <option value="">Нагрузка скрипта (как сохранена)</option>
+                <option value="">Базовая нагрузка скрипта</option>
                 {groupProfilesByFolder<ScriptScheduleProfileDto>(selectedScriptObj?.profiles || []).map((grp) =>
                   grp.folder ? (
-                    <optgroup key={grp.folder} label={`📁 ${grp.folder}`}>
+                    <optgroup key={grp.folder} label={grp.folder}>
                       {grp.items.map((p) => (
                         <option key={p.id} value={p.id}>
                           {p.name}
@@ -1407,14 +1792,20 @@ export function SchedulePage() {
           )}
           <div className="grid grid-cols-2 gap-3">
             <div>
-              <label className="block font-medium text-slate-700 mb-1">Генераторов</label>
-              <Input type="number" min={1} value={qmCount} onChange={(e) => setQmCount(Number(e.target.value))} />
+              <label className="block font-medium text-slate-700 dark:text-slate-200 mb-1">Генераторов</label>
+              <Input
+                type="number"
+                min={1}
+                value={qmCount}
+                onChange={(e) => setQmCount(Number(e.target.value))}
+                className="tabular-nums"
+              />
             </div>
             <div>
-              <label className="block font-medium text-slate-700 mb-1">Позиция</label>
+              <label className="block font-medium text-slate-700 dark:text-slate-200 mb-1">Размещение</label>
               <Select value={qmPos} onChange={(e) => setQmPos(e.target.value as any)}>
-                <option value="auto">Ближайшее авто</option>
-                <option value="front">В начало (после текущего)</option>
+                <option value="auto">Ближайшее авто-окно</option>
+                <option value="front">В начало очереди</option>
                 <option value="back">В конец очереди</option>
               </Select>
             </div>
@@ -1429,7 +1820,7 @@ export function SchedulePage() {
               }}
               className="text-indigo-600 dark:text-indigo-400 hover:underline mr-auto cursor-pointer font-medium"
             >
-              Несколько профилей (пакетно) →
+              Пакетная цепочка →
             </button>
             <Button variant="outline" size="sm" onClick={() => setQuickOpen(false)}>
               Отмена
@@ -1441,8 +1832,13 @@ export function SchedulePage() {
         </form>
       </Modal>
 
-      {/* Импорт списка тестов JSON */}
-      <Modal open={impOpen} onClose={() => setImpOpen(false)} title="Импорт списка тестов (JSON)" maxWidth="max-w-xl">
+      {/* Импорт расписания (JSON) */}
+      <Modal
+        open={impOpen}
+        onClose={() => setImpOpen(false)}
+        title="Импорт расписания (JSON)"
+        maxWidth="max-w-xl"
+      >
         <form
           className="space-y-3 text-xs"
           onSubmit={async (e) => {
@@ -1461,6 +1857,22 @@ export function SchedulePage() {
             }
           }}
         >
+          <div className="flex items-center justify-between">
+            <span className="font-medium text-slate-700 dark:text-slate-200">Массив запусков JSON</span>
+            <label className="inline-flex items-center gap-1 text-indigo-600 dark:text-indigo-400 hover:underline cursor-pointer font-medium">
+              <FileUp className="h-3.5 w-3.5" />
+              <span>Загрузить .json</span>
+              <input
+                type="file"
+                accept=".json,application/json"
+                className="hidden"
+                onChange={(e) => {
+                  handleLoadFileIntoState(e.target.files?.[0], setImpJson);
+                  e.target.value = '';
+                }}
+              />
+            </label>
+          </div>
           <Textarea
             rows={8}
             required
@@ -1470,13 +1882,15 @@ export function SchedulePage() {
             className="font-mono text-xs"
           />
           <div>
-            <label className="block font-medium text-slate-700 mb-1">Пауза между тестами (мин)</label>
+            <label className="block font-medium text-slate-700 dark:text-slate-200 mb-1">
+              Буфер между запусками (мин)
+            </label>
             <Input
               type="number"
               min={1}
               value={impGapMin}
               onChange={(e) => setImpGapMin(Number(e.target.value) || 5)}
-              className="w-32"
+              className="w-32 tabular-nums"
             />
           </div>
           <div className="flex justify-end gap-2">
@@ -1490,7 +1904,7 @@ export function SchedulePage() {
         </form>
       </Modal>
 
-      {/* Импорт профилей нагрузки */}
+      {/* Импорт профилей нагрузки (JSON) */}
       <Modal
         open={impProfOpen}
         onClose={() => setImpProfOpen(false)}
@@ -1524,39 +1938,61 @@ export function SchedulePage() {
             }
           }}
         >
+          <div className="flex items-center justify-between">
+            <span className="font-medium text-slate-700 dark:text-slate-200">Описания профилей JSON</span>
+            <label className="inline-flex items-center gap-1 text-indigo-600 dark:text-indigo-400 hover:underline cursor-pointer font-medium">
+              <FileUp className="h-3.5 w-3.5" />
+              <span>Загрузить .json</span>
+              <input
+                type="file"
+                accept=".json,application/json"
+                className="hidden"
+                onChange={(e) => {
+                  handleLoadFileIntoState(e.target.files?.[0], setImpProfJson);
+                  e.target.value = '';
+                }}
+              />
+            </label>
+          </div>
           <Textarea
             rows={8}
             required
             value={impProfJson}
             onChange={(e) => setImpProfJson(e.target.value)}
-            placeholder='[{"script": "my-script", "name": "100% Max", "folder": "Регресс", ...}]'
+            placeholder='[{"script": "my-script", "name": "100% Max", "folder": "Регресс"}]'
             className="font-mono text-xs"
           />
           <Switch
             checked={impProfSeq}
             onChange={setImpProfSeq}
-            label={<span className="text-xs">Сразу поставить импортированные профили последовательно в расписание</span>}
+            label={<span className="text-xs">Поставить импортированные профили последовательно в очередь</span>}
           />
           {impProfSeq && (
             <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
               <div>
-                <label className="block font-medium text-slate-700 mb-1">Сколько раз повторить каждый профиль</label>
+                <label className="block font-medium text-slate-700 dark:text-slate-200 mb-1">
+                  Повторов каждого профиля
+                </label>
                 <Input
                   type="number"
                   min={1}
                   max={50}
                   value={impProfRepeat}
                   onChange={(e) => setImpProfRepeat(e.target.value)}
-                  placeholder="По 1 разу каждый"
+                  placeholder="1"
+                  className="tabular-nums"
                 />
               </div>
               <div>
-                <label className="block font-medium text-slate-700 mb-1">Пауза между прогонами (мин)</label>
+                <label className="block font-medium text-slate-700 dark:text-slate-200 mb-1">
+                  Буфер между запусками (мин)
+                </label>
                 <Input
                   type="number"
                   min={5}
                   value={impProfGap}
                   onChange={(e) => setImpProfGap(Number(e.target.value) || 5)}
+                  className="tabular-nums"
                 />
               </div>
             </div>
@@ -1572,11 +2008,115 @@ export function SchedulePage() {
         </form>
       </Modal>
 
-      {/* Модалка правила Guard с редактором PromQL и пресетами */}
+      {/* Импорт защит Guards (JSON) */}
+      <Modal
+        open={impGuardsOpen}
+        onClose={() => setImpGuardsOpen(false)}
+        title="Импорт правил Guards (JSON)"
+        maxWidth="max-w-xl"
+      >
+        <form
+          className="space-y-3 text-xs"
+          onSubmit={async (e) => {
+            e.preventDefault();
+            let parsed: any;
+            try {
+              parsed = JSON.parse(impGuardsJson);
+            } catch {
+              toast.error('Некорректный формат JSON');
+              return;
+            }
+            const list = Array.isArray(parsed) ? parsed : [parsed];
+            if (list.length === 0) {
+              toast.error('JSON не содержит правил Guards');
+              return;
+            }
+            setImportingGuards(true);
+            try {
+              let created = 0;
+              const fallbackCredId = sshCredentials[0]?.id ? Number(sshCredentials[0].id) : 0;
+              for (const raw of list) {
+                if (!raw || !raw.name || !raw.promql) continue;
+                await apiFetch('/api/v1/schedule/guards', {
+                  method: 'POST',
+                  body: {
+                    id: null,
+                    name: String(raw.name),
+                    enabled: raw.enabled !== false,
+                    promql: String(raw.promql),
+                    promSourceId: raw.promSourceId ? Number(raw.promSourceId) : null,
+                    cmp: raw.cmp || 'GT',
+                    threshold: Number.isFinite(Number(raw.threshold)) ? Number(raw.threshold) : 80,
+                    unit: raw.unit ?? '%',
+                    runWhen: raw.runWhen || 'BEFORE_START',
+                    sshHost: raw.sshHost || generators[0]?.host || '127.0.0.1:22',
+                    sshPort: Number(raw.sshPort || 22),
+                    sshCredentialId: raw.sshCredentialId ? Number(raw.sshCredentialId) : fallbackCredId,
+                    useSudo: Boolean(raw.useSudo),
+                    script: String(raw.script || 'echo ok'),
+                    timeoutSec: Number(raw.timeoutSec || 60),
+                    cooldownSec: Number(raw.cooldownSec ?? 60),
+                    blockOnFail: raw.blockOnFail !== false,
+                  },
+                });
+                created += 1;
+              }
+              if (created === 0) {
+                toast.error('Не найдено валидных правил с полями name и promql');
+                return;
+              }
+              toast.success(`Импортировано правил Guards: ${created}`);
+              setImpGuardsOpen(false);
+              setImpGuardsJson('');
+              setViewTab('guards');
+              refresh();
+            } catch (err: any) {
+              toast.error(err?.message || 'Ошибка импорта правил Guards');
+            } finally {
+              setImportingGuards(false);
+            }
+          }}
+        >
+          <div className="flex items-center justify-between">
+            <span className="font-medium text-slate-700 dark:text-slate-200">Массив правил Guards JSON</span>
+            <label className="inline-flex items-center gap-1 text-indigo-600 dark:text-indigo-400 hover:underline cursor-pointer font-medium">
+              <FileUp className="h-3.5 w-3.5" />
+              <span>Загрузить .json</span>
+              <input
+                type="file"
+                accept=".json,application/json"
+                className="hidden"
+                onChange={(e) => {
+                  handleLoadFileIntoState(e.target.files?.[0], setImpGuardsJson);
+                  e.target.value = '';
+                }}
+              />
+            </label>
+          </div>
+          <Textarea
+            rows={8}
+            required
+            value={impGuardsJson}
+            onChange={(e) => setImpGuardsJson(e.target.value)}
+            placeholder='[{"name": "Диск генератора", "promql": "...", "cmp": "GT", "threshold": 85, "unit": "%"}]'
+            className="font-mono text-xs"
+          />
+          <div className="flex justify-end gap-2">
+            <Button variant="outline" size="sm" onClick={() => setImpGuardsOpen(false)} disabled={importingGuards}>
+              Отмена
+            </Button>
+            <Button type="submit" size="sm" loading={importingGuards}>
+              Импортировать
+            </Button>
+          </div>
+        </form>
+      </Modal>
+
+      {/* Модалка правила Guard с редактором PromQL */}
       <Modal
         open={!!guardModal}
         onClose={() => setGuardModal(null)}
-        title={guardModal?.id ? 'Редактировать автопроверку' : 'Новая автопроверка Prometheus + SSH'}
+        title={guardModal?.id ? 'Редактировать защиту (Guard)' : 'Новая предстартовая защита (Guard)'}
         maxWidth="max-w-2xl"
       >
         {guardModal && (
@@ -1606,7 +2146,7 @@ export function SchedulePage() {
           >
             <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
               <div>
-                <label className="block font-medium text-slate-700 mb-1">Название *</label>
+                <label className="block font-medium text-slate-700 dark:text-slate-200 mb-1">Название *</label>
                 <Input
                   required
                   value={guardModal.name}
@@ -1614,7 +2154,7 @@ export function SchedulePage() {
                 />
               </div>
               <div>
-                <label className="block font-medium text-slate-700 mb-1">Когда проверять</label>
+                <label className="block font-medium text-slate-700 dark:text-slate-200 mb-1">Этап проверки</label>
                 <Select
                   value={guardModal.runWhen}
                   onChange={(e) => setGuardModal({ ...guardModal, runWhen: e.target.value })}
@@ -1628,12 +2168,12 @@ export function SchedulePage() {
 
             <div>
               <div className="flex justify-between mb-1">
-                <label className="font-medium text-slate-700">PromQL запрос *</label>
+                <label className="font-medium text-slate-700 dark:text-slate-200">PromQL запрос *</label>
                 <button
                   type="button"
                   disabled={testingGuard || !guardModal.promql?.trim()}
                   onClick={() => void runGuardPromqlTest()}
-                  className="text-indigo-600 hover:underline disabled:opacity-40 cursor-pointer"
+                  className="text-indigo-600 dark:text-indigo-400 hover:underline disabled:opacity-40 cursor-pointer"
                 >
                   Проверить с порогом Guard
                 </button>
@@ -1654,11 +2194,12 @@ export function SchedulePage() {
               />
               {promTestRes && (
                 <div
-                  className={`mt-1.5 rounded-lg border p-2 text-[11px] ${
+                  className={cn(
+                    'mt-1.5 rounded-lg border p-2 text-[11px]',
                     promTestRes.ok
-                      ? 'border-slate-200 bg-slate-50 text-slate-800'
-                      : 'border-rose-200 bg-rose-50 text-rose-700'
-                  }`}
+                      ? 'border-slate-200 bg-slate-50 text-slate-800 dark:border-[#2d3a54] dark:bg-[#151d2c] dark:text-slate-200'
+                      : 'border-rose-200 bg-rose-50 text-rose-700 dark:border-rose-500/35 dark:bg-rose-500/15 dark:text-rose-200'
+                  )}
                 >
                   {promTestRes.ok ? (
                     promTestRes.message
@@ -1671,7 +2212,7 @@ export function SchedulePage() {
 
             <div className="grid grid-cols-3 gap-2">
               <div>
-                <label className="block font-medium text-slate-700 mb-1">Условие срабатывания</label>
+                <label className="block font-medium text-slate-700 dark:text-slate-200 mb-1">Условие</label>
                 <Select value={guardModal.cmp} onChange={(e) => setGuardModal({ ...guardModal, cmp: e.target.value })}>
                   <option value="GT">&gt; (выше)</option>
                   <option value="GTE">≥ (не ниже)</option>
@@ -1680,23 +2221,29 @@ export function SchedulePage() {
                 </Select>
               </div>
               <div>
-                <label className="block font-medium text-slate-700 mb-1">Порог</label>
+                <label className="block font-medium text-slate-700 dark:text-slate-200 mb-1">Порог</label>
                 <Input
                   type="number"
                   step="any"
                   value={guardModal.threshold}
                   onChange={(e) => setGuardModal({ ...guardModal, threshold: Number(e.target.value) })}
+                  className="tabular-nums"
                 />
               </div>
               <div>
-                <label className="block font-medium text-slate-700 mb-1">Ед. изм.</label>
-                <Input value={guardModal.unit} onChange={(e) => setGuardModal({ ...guardModal, unit: e.target.value })} />
+                <label className="block font-medium text-slate-700 dark:text-slate-200 mb-1">Ед. изм.</label>
+                <Input
+                  value={guardModal.unit}
+                  onChange={(e) => setGuardModal({ ...guardModal, unit: e.target.value })}
+                />
               </div>
             </div>
 
             <div className="grid grid-cols-3 gap-2">
               <div className="col-span-2">
-                <label className="block font-medium text-slate-700 mb-1">SSH хосты (через запятую) *</label>
+                <label className="block font-medium text-slate-700 dark:text-slate-200 mb-1">
+                  SSH хосты (через запятую) *
+                </label>
                 <Input
                   required
                   value={guardModal.sshHost}
@@ -1734,7 +2281,7 @@ export function SchedulePage() {
                             });
                           }
                         }}
-                        className="rounded border border-slate-200 bg-white px-1.5 py-0 text-[10px] text-slate-600 hover:border-indigo-300 hover:text-indigo-700 cursor-pointer"
+                        className="rounded border border-slate-200 bg-white dark:border-[#2d3a54] dark:bg-[#151d2c] px-1.5 py-0 text-[10px] text-slate-600 dark:text-slate-300 hover:border-indigo-300 hover:text-indigo-700 dark:hover:border-indigo-400 cursor-pointer"
                       >
                         + {g.name}
                       </button>
@@ -1743,7 +2290,7 @@ export function SchedulePage() {
                 )}
               </div>
               <div>
-                <label className="block font-medium text-slate-700 mb-1">SSH-учётка *</label>
+                <label className="block font-medium text-slate-700 dark:text-slate-200 mb-1">SSH-учётка *</label>
                 <Select
                   required
                   value={guardModal.sshCredentialId}
@@ -1761,12 +2308,14 @@ export function SchedulePage() {
 
             <div>
               <div className="flex justify-between mb-1">
-                <label className="font-medium text-slate-700">SSH-скрипт при превышении порога *</label>
+                <label className="font-medium text-slate-700 dark:text-slate-200">
+                  SSH-скрипт при срабатывании порога *
+                </label>
                 <button
                   type="button"
                   disabled={testingGuard}
                   onClick={() => void runGuardSshTest()}
-                  className="text-indigo-600 hover:underline cursor-pointer"
+                  className="text-indigo-600 dark:text-indigo-400 hover:underline cursor-pointer"
                 >
                   Тест SSH
                 </button>
@@ -1782,11 +2331,12 @@ export function SchedulePage() {
                 <div className="mt-1.5 space-y-1.5">
                   {(sshTestRes.error || sshTestRes.message) && (
                     <div
-                      className={`rounded-lg border px-2.5 py-1.5 text-[11px] ${
+                      className={cn(
+                        'rounded-lg border px-2.5 py-1.5 text-[11px]',
                         sshTestRes.ok
-                          ? 'border-emerald-200 bg-emerald-50 text-emerald-800'
-                          : 'border-rose-200 bg-rose-50 text-rose-700'
-                      }`}
+                          ? 'border-emerald-200 bg-emerald-50 text-emerald-800 dark:border-emerald-500/35 dark:bg-emerald-500/15 dark:text-emerald-200'
+                          : 'border-rose-200 bg-rose-50 text-rose-700 dark:border-rose-500/35 dark:bg-rose-500/15 dark:text-rose-200'
+                      )}
                     >
                       {sshTestRes.ok ? sshTestRes.message : sshTestRes.error || sshTestRes.message}
                       {sshTestRes.exitCode != null && ` (код выхода: ${sshTestRes.exitCode})`}
@@ -1803,21 +2353,23 @@ export function SchedulePage() {
 
             <div className="grid grid-cols-2 gap-3">
               <div>
-                <label className="block font-medium text-slate-700 mb-1">Таймаут SSH (сек)</label>
+                <label className="block font-medium text-slate-700 dark:text-slate-200 mb-1">Таймаут SSH (сек)</label>
                 <Input
                   type="number"
                   min={5}
                   value={guardModal.timeoutSec ?? 60}
                   onChange={(e) => setGuardModal({ ...guardModal, timeoutSec: Number(e.target.value) || 60 })}
+                  className="tabular-nums"
                 />
               </div>
               <div>
-                <label className="block font-medium text-slate-700 mb-1">Кулдаун между запусками SSH (сек)</label>
+                <label className="block font-medium text-slate-700 dark:text-slate-200 mb-1">Кулдаун SSH (сек)</label>
                 <Input
                   type="number"
                   min={0}
                   value={guardModal.cooldownSec ?? 60}
                   onChange={(e) => setGuardModal({ ...guardModal, cooldownSec: Number(e.target.value) || 0 })}
+                  className="tabular-nums"
                 />
               </div>
             </div>
@@ -1826,12 +2378,12 @@ export function SchedulePage() {
               <Switch
                 checked={guardModal.enabled !== false}
                 onChange={(v) => setGuardModal({ ...guardModal, enabled: v })}
-                label={<span className="text-xs">Правило включено</span>}
+                label={<span className="text-xs">Правило активно</span>}
               />
               <Switch
                 checked={!!guardModal.useSudo}
                 onChange={(v) => setGuardModal({ ...guardModal, useSudo: v })}
-                label={<span className="text-xs">Выполнять через sudo</span>}
+                label={<span className="text-xs">Через sudo</span>}
               />
               <Switch
                 checked={!!guardModal.blockOnFail}
@@ -1862,7 +2414,7 @@ export function SchedulePage() {
         }}
       />
 
-      {/* Пакетное добавление профилей в планировщик */}
+      {/* Пакетная цепочка запусков */}
       <BatchScheduleModal
         open={batchOpen}
         onClose={() => setBatchOpen(false)}

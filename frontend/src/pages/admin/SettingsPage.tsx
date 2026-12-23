@@ -1,4 +1,4 @@
-import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
+import { type MutableRefObject, useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { useSearchParams } from 'react-router-dom';
 import { useMutation, useQuery, useQueryClient } from '@tanstack/react-query';
 import { toast } from 'sonner';
@@ -6,11 +6,9 @@ import {
   Activity,
   CheckCircle2,
   Maximize2,
-  Palette,
   RotateCcw,
   Save,
-  Server,
-  Sliders,
+  Undo2,
   XCircle,
 } from 'lucide-react';
 import { apiFetch } from '@/lib/api';
@@ -21,9 +19,13 @@ import {
   CardBody,
   CardHeader,
   Input,
+  KpiTile,
   Modal,
+  PageHeader,
+  SegmentedControl,
   Select,
   Spinner,
+  StatusDot,
   Switch,
   Textarea,
 } from '@/components/ui/primitives';
@@ -58,7 +60,6 @@ interface SettingsResponse {
       summary?: string;
       steps?: DiagStep[];
     } | null;
-    /** Шаги идущего прогона (сервер отдаёт массив шагов, а не строку). */
     progress?: DiagStep[] | null;
   };
   connectedGenerators: { id: number; name: string }[];
@@ -89,19 +90,24 @@ interface SettingsResponse {
   metricNamesJson: string;
 }
 
+type SettingsTab = 'prom' | 'https' | 'reports' | 'storage';
+
+function normalizeSettingsTab(raw: string | null): SettingsTab {
+  if (raw === 'https') return 'https';
+  if (raw === 'reports' || raw === 'charts' || raw === 'names') return 'reports';
+  if (raw === 'storage' || raw === 'limits') return 'storage';
+  return 'prom';
+}
+
 export function SettingsPage() {
   const qc = useQueryClient();
   const [searchParams, setSearchParams] = useSearchParams();
-  const initialTab = (searchParams.get('tab') as 'prom' | 'https' | 'charts' | 'limits' | 'names') || 'prom';
-  const [tab, setTab] = useState<'prom' | 'https' | 'charts' | 'limits' | 'names'>(
-    ['prom', 'https', 'charts', 'limits', 'names'].includes(initialTab) ? initialTab : 'prom'
-  );
+  const [tab, setTab] = useState<SettingsTab>(() => normalizeSettingsTab(searchParams.get('tab')));
   const hydratedRef = useRef(false);
   const [hydrated, setHydrated] = useState(false);
 
   useEffect(() => {
-    const rawTab = searchParams.get('tab') as 'prom' | 'https' | 'charts' | 'limits' | 'names' | null;
-    const nextTab = rawTab && ['prom', 'https', 'charts', 'limits', 'names'].includes(rawTab) ? rawTab : 'prom';
+    const nextTab = normalizeSettingsTab(searchParams.get('tab'));
     setTab((prev) => (prev === nextTab ? prev : nextTab));
   }, [searchParams]);
 
@@ -132,7 +138,7 @@ export function SettingsPage() {
   const [naturalDim, setNaturalDim] = useState<{ w: number; h: number } | null>(null);
   const [zoomPreviewOpen, setZoomPreviewOpen] = useState(false);
 
-  // Limits & metrics state
+  // Limits & storage state
   const [logLinesPerSec, setLogLinesPerSec] = useState(200);
   const [retentionLogDays, setRetentionLogDays] = useState(30);
   const [retentionMetricsDays, setRetentionMetricsDays] = useState(7);
@@ -296,7 +302,8 @@ export function SettingsPage() {
   const isNamesDirtyRef = useRef(false);
   isNamesDirtyRef.current = isNamesDirty;
 
-  const isDirty = isPromDirty || isChartsDirty || isLimitsDirty || isNamesDirty;
+  const isReportsDirty = isChartsDirty || isNamesDirty;
+  const isDirty = isPromDirty || isReportsDirty || isLimitsDirty;
   useUnsavedChangesGuard(isDirty);
 
   useEffect(() => {
@@ -326,7 +333,7 @@ export function SettingsPage() {
 
   const syncSectionAfterSave = async (
     applySection: (d: SettingsResponse) => void,
-    dirtyRefToClear: React.MutableRefObject<boolean>,
+    dirtyRefToClear: MutableRefObject<boolean>,
     res?: any
   ) => {
     dirtyRefToClear.current = false;
@@ -372,11 +379,13 @@ export function SettingsPage() {
 
   const diagMut = useMutation({
     mutationFn: (restart: boolean) =>
-      apiFetch<{ ok: boolean; started?: boolean; restarted?: boolean; message?: string }>('/api/v1/settings/diagnostics', {
-        method: 'POST',
-        body: { generatorId: Number(diagGenId), async: true, restart },
-      }),
-    // Сразу показываем, что проверка (пере)запущена: старый результат скрывается, появляется живой прогресс
+      apiFetch<{ ok: boolean; started?: boolean; restarted?: boolean; message?: string }>(
+        '/api/v1/settings/diagnostics',
+        {
+          method: 'POST',
+          body: { generatorId: Number(diagGenId), async: true, restart },
+        }
+      ),
     onMutate: (restart: boolean) => {
       qc.setQueryData<SettingsResponse>(['settings'], (old) =>
         old
@@ -385,7 +394,13 @@ export function SettingsPage() {
               diagnostics: {
                 ...old.diagnostics,
                 running: true,
-                progress: [{ name: 'Старт', ok: true, detail: restart ? 'Перезапуск проверки…' : 'Запуск проверки…' }],
+                progress: [
+                  {
+                    name: 'Старт',
+                    ok: true,
+                    detail: restart ? 'Перезапуск проверки…' : 'Запуск проверки…',
+                  },
+                ],
               },
             }
           : old
@@ -393,7 +408,7 @@ export function SettingsPage() {
     },
     onSuccess: (r, restart) => {
       if (r.started === false) toast.info(r.message || 'Проверка уже выполняется');
-      else if (r.restarted || restart) toast.info('Проверка перезапущена — предыдущая прервана');
+      else if (r.restarted || restart) toast.info('Проверка перезапущена');
       else toast.info('Диагностика запущена — шаги обновляются в реальном времени');
       qc.invalidateQueries({ queryKey: ['settings'] });
     },
@@ -422,7 +437,7 @@ export function SettingsPage() {
         },
       }),
     onSuccess: async (res) => {
-      toast.success('Оформление графиков отчёта сохранено');
+      toast.success('Параметры рендеринга отчётов сохранены');
       await syncSectionAfterSave(applyChartsFromServer, isChartsDirtyRef, res);
     },
     onError: (e: Error) => toast.error(e.message),
@@ -451,7 +466,7 @@ export function SettingsPage() {
         },
       }),
     onSuccess: async (res) => {
-      toast.success('Лимиты и фильтрация метрик сохранены');
+      toast.success('Параметры хранения и фильтрации сохранены');
       await syncSectionAfterSave(applyLimitsFromServer, isLimitsDirtyRef, res);
     },
     onError: (e: Error) => toast.error(e.message),
@@ -469,6 +484,45 @@ export function SettingsPage() {
     },
     onError: (e: Error) => toast.error(e.message),
   });
+
+  const [savingAll, setSavingAll] = useState(false);
+
+  const handleSaveAllDirty = async () => {
+    if (!isDirty) return;
+    setSavingAll(true);
+    try {
+      if (isPromDirty) await promMut.mutateAsync();
+      if (isChartsDirty) await chartMut.mutateAsync();
+      if (isNamesDirty) await namesMut.mutateAsync();
+      if (isLimitsDirty) await limitsMut.mutateAsync();
+    } catch {
+      // ошибки отображаются соответствующими мутациями
+    } finally {
+      setSavingAll(false);
+    }
+  };
+
+  const handleRevertAllDirty = () => {
+    if (!data) return;
+    isPromDirtyRef.current = false;
+    isChartsDirtyRef.current = false;
+    isLimitsDirtyRef.current = false;
+    isNamesDirtyRef.current = false;
+    applyPromFromServer(data);
+    applyChartsFromServer(data);
+    applyLimitsFromServer(data);
+    applyNamesFromServer(data);
+    toast.info('Несохранённые изменения отменены');
+  };
+
+  const dirtySectionLabels = useMemo(() => {
+    const list: string[] = [];
+    if (isPromDirty) list.push('Prometheus');
+    if (isChartsDirty) list.push('Графики');
+    if (isNamesDirty) list.push('Словарь метрик');
+    if (isLimitsDirty) list.push('Хранилище');
+    return list;
+  }, [isPromDirty, isChartsDirty, isNamesDirty, isLimitsDirty]);
 
   const rawPreviewUrl = useMemo(() => {
     const sp = new URLSearchParams({
@@ -515,545 +569,779 @@ export function SettingsPage() {
     return () => window.clearTimeout(timer);
   }, [rawPreviewUrl, data]);
 
-  if (isLoading && !data) return <Spinner label="Загрузка системных настроек…" />;
+  if (isLoading && !data) return <Spinner label="Загрузка настроек платформы…" />;
 
   const diagRunning = !!data?.diagnostics?.running;
+  const isAnyMutating =
+    savingAll || promMut.isPending || chartMut.isPending || limitsMut.isPending || namesMut.isPending;
+
+  const handleSelectTab = (next: SettingsTab) => {
+    setTab(next);
+    setSearchParams(next === 'prom' ? {} : { tab: next }, { replace: true });
+  };
 
   return (
-    <div className="space-y-5">
-      <div className="flex flex-wrap items-center justify-between gap-3">
-        <div>
-          <h1 className="text-xl font-bold text-slate-900">Системные настройки</h1>
-          <p className="text-xs text-slate-500 mt-0.5">
-            Prometheus / VictoriaMetrics, сквозная диагностика, стиль графиков отчёта, хранение и словарь метрик
-          </p>
-        </div>
-
-        <div className="flex flex-wrap items-center gap-2 text-xs">
-          {data?.agentPort && (
-            <Badge variant="neutral">
-              <Server className="h-3 w-3" />
-              Порт агентов: {data.agentPort}
+    <div className="space-y-4">
+      <PageHeader
+        title="Настройки платформы"
+        badge={
+          <div className="flex flex-wrap items-center gap-1.5">
+            {data?.agentPort && <Badge variant="neutral">Агенты :{data.agentPort}</Badge>}
+            <Badge
+              variant={diagRunning ? 'info' : data?.diagnostics.passed ? 'success' : 'warning'}
+              dot
+              pulse={diagRunning}
+            >
+              {diagRunning
+                ? 'Диагностика…'
+                : data?.diagnostics.passed
+                  ? 'Контур метрик подтверждён'
+                  : 'Диагностика не подтверждена'}
             </Badge>
-          )}
-          {data?.requireDiagnostics !== undefined && (
-            <Badge variant={data.requireDiagnostics ? 'info' : 'warning'}>
-              {data.requireDiagnostics
-                ? 'Запуск тестов требует диагностики'
-                : 'Проверка диагностики отключена (dev)'}
-            </Badge>
-          )}
-        </div>
-      </div>
-
-      {/* Вкладки */}
-      <div className="flex flex-wrap gap-1.5">
-        {(
-          [
-            ['prom', 'Prometheus и диагностика'],
-            ['https', 'HTTPS и сертификаты'],
-            ['charts', 'Графики отчёта'],
-            ['limits', 'Метрики и хранение'],
-            ['names', 'Словарь имён метрик'],
-          ] as const
-        ).map(([tabId, title]) => (
-          <button
-            key={tabId}
-            type="button"
-            onClick={() => {
-              setTab(tabId);
-              setSearchParams(tabId === 'prom' ? {} : { tab: tabId }, { replace: true });
-            }}
-            className={`px-3.5 py-1.5 rounded-lg text-xs font-medium transition-colors cursor-pointer ${
-              tab === tabId
-                ? 'bg-indigo-600 text-white'
-                : 'bg-white border border-slate-200 text-slate-700 hover:bg-slate-50'
-            }`}
-          >
-            {title}
-          </button>
-        ))}
-      </div>
-
-      {tab === 'https' && <HttpsTlsCard />}
-
-      {tab === 'prom' && (
-        <div className="grid grid-cols-1 lg:grid-cols-3 gap-5">
-          <Card className="lg:col-span-2">
-            <CardHeader>
-              <div className="font-semibold text-sm text-slate-900">
-                Подключение к Prometheus / VictoriaMetrics
-              </div>
-            </CardHeader>
-            <CardBody className="space-y-3.5">
-              <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
-                <div>
-                  <label className="block text-xs font-medium text-slate-700 mb-1">
-                    Remote Write URL (для агентов)
-                  </label>
-                  <Input
-                    value={rwUrl}
-                    onChange={(e) => setRwUrl(e.target.value)}
-                    placeholder="http://prometheus:9090/api/v1/write"
-                    className="font-mono text-xs"
-                  />
-                </div>
-                <div>
-                  <label className="block text-xs font-medium text-slate-700 mb-1">
-                    Query Base URL (для админки)
-                  </label>
-                  <Input
-                    value={queryUrl}
-                    onChange={(e) => setQueryUrl(e.target.value)}
-                    placeholder="http://prometheus:9090"
-                    className="font-mono text-xs"
-                  />
-                </div>
-              </div>
-
-              <div className="grid grid-cols-1 sm:grid-cols-3 gap-3">
-                <div>
-                  <label className="block text-xs font-medium text-slate-700 mb-1">Авторизация</label>
-                  <Select value={authType} onChange={(e) => setAuthType(e.target.value as any)}>
-                    <option value="NONE">Без авторизации</option>
-                    <option value="BASIC">Basic Auth</option>
-                    <option value="BEARER">Bearer Token</option>
-                  </Select>
-                </div>
-                {authType === 'BASIC' && (
-                  <div>
-                    <label className="block text-xs font-medium text-slate-700 mb-1">Логин</label>
-                    <Input value={promUser} onChange={(e) => setPromUser(e.target.value)} />
-                  </div>
-                )}
-                {authType !== 'NONE' && (
-                  <div className={authType === 'BEARER' ? 'sm:col-span-2' : ''}>
-                    <label className="block text-xs font-medium text-slate-700 mb-1">
-                      {authType === 'BEARER' ? 'Токен' : 'Пароль'}{' '}
-                      {data?.prometheus.hasSecret && '(оставьте пустым, чтобы сохранить текущий)'}
-                    </label>
-                    <Input type="password" value={promSecret} onChange={(e) => setPromSecret(e.target.value)} />
-                  </div>
-                )}
-              </div>
-
-              <div className="grid grid-cols-1 sm:grid-cols-3 gap-3">
-                <div>
-                  <label className="block text-xs font-medium text-slate-700 mb-1">Режим гистограмм k6</label>
-                  <Select value={histogramMode} onChange={(e) => setHistogramMode(e.target.value as any)}>
-                    <option value="CLASSIC">CLASSIC (_bucket)</option>
-                    <option value="NATIVE">NATIVE Histograms</option>
-                  </Select>
-                </div>
-                <div>
-                  <label className="block text-xs font-medium text-slate-700 mb-1">
-                    Интервал отправки (5–60 сек)
-                  </label>
-                  <Input
-                    type="number"
-                    min={5}
-                    max={60}
-                    value={pushIntervalSec}
-                    onChange={(e) => setPushIntervalSec(Number(e.target.value))}
-                  />
-                </div>
-                <div>
-                  <label className="block text-xs font-medium text-slate-700 mb-1">Шаблон ссылки Grafana</label>
-                  <Input
-                    value={grafanaUrlTpl}
-                    onChange={(e) => setGrafanaUrlTpl(e.target.value)}
-                    placeholder="https://grafana/d/k6?var-testid={runId}"
-                    className="font-mono text-xs"
-                  />
-                </div>
-              </div>
-
-              <div className="flex justify-end pt-2">
-                <Button size="sm" loading={promMut.isPending} onClick={() => promMut.mutate()}>
-                  <Save className="h-3.5 w-3.5" />
-                  Сохранить Prometheus
-                </Button>
-              </div>
-            </CardBody>
-          </Card>
-
-          <Card>
-            <CardHeader>
-              <div className="font-semibold text-sm text-slate-900">Сквозная диагностика</div>
-              <Badge variant={diagRunning ? 'info' : data?.diagnostics.passed ? 'success' : 'warning'}>
-                {diagRunning ? 'Выполняется…' : data?.diagnostics.passed ? 'Пройдена' : 'Не подтверждена'}
+            {isDirty && (
+              <Badge variant="warning" dot>
+                Изменено: {dirtySectionLabels.join(', ')}
               </Badge>
-            </CardHeader>
-            <CardBody className="space-y-3">
-              <p className="text-xs text-slate-500">
-                Отправляет пробную метрику с выбранного онлайн-генератора в Remote Write и проверяет чтение через Query API.
-              </p>
-              <Select value={diagGenId} onChange={(e) => setDiagGenId(e.target.value)}>
-                <option value="">— Выберите онлайн-генератор —</option>
-                {data?.connectedGenerators.map((g) => (
-                  <option key={g.id} value={g.id}>
-                    {g.name}
-                  </option>
-                ))}
-              </Select>
-              <div className="flex gap-2">
-                <Button
-                  className="flex-1"
-                  size="sm"
-                  variant="secondary"
-                  disabled={!diagGenId || diagRunning || diagMut.isPending}
-                  loading={diagMut.isPending || diagRunning}
-                  onClick={() => diagMut.mutate(false)}
-                >
-                  <Activity className="h-3.5 w-3.5" />
-                  {diagRunning ? 'Проверка выполняется…' : data?.diagnostics.last ? 'Проверить ещё раз' : 'Запустить проверку'}
-                </Button>
-                {diagRunning && (
-                  <Button
-                    size="sm"
-                    variant="outline"
-                    disabled={!diagGenId || diagMut.isPending}
-                    title="Прервать текущую проверку и начать заново"
-                    onClick={() => diagMut.mutate(true)}
-                  >
-                    <RotateCcw className="h-3.5 w-3.5" />
-                    Перезапустить
-                  </Button>
-                )}
-              </div>
+            )}
+          </div>
+        }
+        actions={
+          <>
+            {isDirty && (
+              <Button variant="outline" size="sm" disabled={isAnyMutating} onClick={handleRevertAllDirty}>
+                <Undo2 className="h-3.5 w-3.5" />
+                Отменить изменения
+              </Button>
+            )}
+            <Button
+              variant="primary"
+              size="sm"
+              disabled={!isDirty}
+              loading={isAnyMutating}
+              onClick={() => void handleSaveAllDirty()}
+            >
+              <Save className="h-3.5 w-3.5" />
+              Сохранить настройки
+            </Button>
+          </>
+        }
+      >
+        <SegmentedControl<SettingsTab>
+          value={tab}
+          onChange={handleSelectTab}
+          options={[
+            {
+              value: 'prom',
+              label: (
+                <span className="inline-flex items-center gap-1.5">
+                  <span>Prometheus и метрики</span>
+                  {isPromDirty && <StatusDot tone="warning" className="h-1.5 w-1.5" />}
+                </span>
+              ),
+            },
+            {
+              value: 'https',
+              label: 'HTTPS и сертификаты',
+            },
+            {
+              value: 'reports',
+              label: (
+                <span className="inline-flex items-center gap-1.5">
+                  <span>Отчёты и выполнение</span>
+                  {isReportsDirty && <StatusDot tone="warning" className="h-1.5 w-1.5" />}
+                </span>
+              ),
+            },
+            {
+              value: 'storage',
+              label: (
+                <span className="inline-flex items-center gap-1.5">
+                  <span>Хранилище и обслуживание</span>
+                  {isLimitsDirty && <StatusDot tone="warning" className="h-1.5 w-1.5" />}
+                </span>
+              ),
+            },
+          ]}
+        />
+      </PageHeader>
 
-              {diagRunning && (
-                <div className="rounded-lg border border-indigo-200 bg-indigo-50 p-3 space-y-1.5 text-xs text-indigo-900">
-                  <div className="flex items-center gap-2 font-medium">
-                    <span className="h-2 w-2 rounded-full bg-indigo-500 animate-pulse" />
-                    Идёт проверка (обычно 30–60 с)
-                  </div>
-                  {(Array.isArray(data?.diagnostics?.progress) ? data!.diagnostics.progress! : []).map((s, idx) => (
-                    <div key={idx} className="flex items-start gap-2">
-                      {s.ok ? (
-                        <CheckCircle2 className="h-3.5 w-3.5 text-emerald-600 shrink-0 mt-0.5" />
-                      ) : (
-                        <XCircle className="h-3.5 w-3.5 text-rose-600 shrink-0 mt-0.5" />
-                      )}
-                      <div>
-                        <div className="font-medium">{s.name}</div>
-                        {s.detail && <div className="text-indigo-700/80 break-words">{s.detail}</div>}
-                      </div>
-                    </div>
-                  ))}
+      {/* Вкладка 1: Prometheus и метрики */}
+      {tab === 'prom' && (
+        <div className="space-y-4">
+          <div className="grid grid-cols-1 lg:grid-cols-12 gap-4 items-start">
+            <Card className="lg:col-span-7">
+              <CardHeader>
+                <div className="flex items-center gap-2">
+                  <span className="text-sm font-semibold text-slate-900 dark:text-slate-100">
+                    Основной Prometheus / VictoriaMetrics
+                  </span>
+                  {isPromDirty && (
+                    <Badge variant="warning" dot>
+                      Не сохранено
+                    </Badge>
+                  )}
                 </div>
-              )}
+                <Button
+                  size="xs"
+                  variant={isPromDirty ? 'primary' : 'outline'}
+                  disabled={!isPromDirty}
+                  loading={promMut.isPending}
+                  onClick={() => promMut.mutate()}
+                >
+                  <Save className="h-3 w-3" />
+                  Сохранить
+                </Button>
+              </CardHeader>
+              <CardBody className="space-y-3.5">
+                <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
+                  <div>
+                    <label className="block text-xs font-medium text-slate-700 dark:text-slate-300 mb-1">
+                      Remote Write URL (запись с агентов k6)
+                    </label>
+                    <Input
+                      value={rwUrl}
+                      onChange={(e) => setRwUrl(e.target.value)}
+                      placeholder="http://prometheus:9090/api/v1/write"
+                      className="font-mono text-xs"
+                    />
+                  </div>
+                  <div>
+                    <label className="block text-xs font-medium text-slate-700 dark:text-slate-300 mb-1">
+                      Query Base URL (чтение PromQL)
+                    </label>
+                    <Input
+                      value={queryUrl}
+                      onChange={(e) => setQueryUrl(e.target.value)}
+                      placeholder="http://prometheus:9090"
+                      className="font-mono text-xs"
+                    />
+                  </div>
+                </div>
 
-              {!diagRunning && data?.diagnostics.last && (
-                <div className="rounded-lg border border-slate-200 bg-slate-50 p-3 space-y-2 text-xs">
-                  <div className="font-medium text-slate-800">{data.diagnostics.last.summary}</div>
-                  {data.diagnostics.last.at && (
-                    <div className="text-slate-500">
-                      Проверено {new Date(data.diagnostics.last.at).toLocaleString('ru-RU')}
-                      {data.diagnostics.last.generator ? `, генератор ${data.diagnostics.last.generator}` : ''}
+                <div className="grid grid-cols-1 sm:grid-cols-3 gap-3">
+                  <div>
+                    <label className="block text-xs font-medium text-slate-700 dark:text-slate-300 mb-1">
+                      Авторизация
+                    </label>
+                    <Select
+                      value={authType}
+                      onChange={(e) => setAuthType(e.target.value as 'NONE' | 'BASIC' | 'BEARER')}
+                    >
+                      <option value="NONE">Без авторизации</option>
+                      <option value="BASIC">Basic Auth</option>
+                      <option value="BEARER">Bearer Token</option>
+                    </Select>
+                  </div>
+                  {authType === 'BASIC' && (
+                    <div>
+                      <label className="block text-xs font-medium text-slate-700 dark:text-slate-300 mb-1">
+                        Логин
+                      </label>
+                      <Input value={promUser} onChange={(e) => setPromUser(e.target.value)} />
                     </div>
                   )}
-                  {data.diagnostics.last.steps?.map((s, idx) => (
-                    <div key={idx} className="flex items-start gap-2">
-                      {s.ok ? (
-                        <CheckCircle2 className="h-3.5 w-3.5 text-emerald-600 shrink-0 mt-0.5" />
-                      ) : (
-                        <XCircle className="h-3.5 w-3.5 text-rose-600 shrink-0 mt-0.5" />
-                      )}
-                      <div>
-                        <div className="font-medium text-slate-700">{s.name}</div>
-                        {s.detail && <div className="text-slate-500 break-words">{s.detail}</div>}
-                      </div>
+                  {authType !== 'NONE' && (
+                    <div className={authType === 'BEARER' ? 'sm:col-span-2' : ''}>
+                      <label className="block text-xs font-medium text-slate-700 dark:text-slate-300 mb-1">
+                        {authType === 'BEARER' ? 'Bearer-токен' : 'Пароль'}{' '}
+                        {data?.prometheus.hasSecret && (
+                          <span className="font-normal text-slate-400">(пусто — не менять)</span>
+                        )}
+                      </label>
+                      <Input
+                        type="password"
+                        value={promSecret}
+                        onChange={(e) => setPromSecret(e.target.value)}
+                      />
                     </div>
-                  ))}
+                  )}
                 </div>
-              )}
-            </CardBody>
-          </Card>
 
-          <PromSourcesCard className="lg:col-span-3" />
+                <div className="grid grid-cols-1 sm:grid-cols-3 gap-3">
+                  <div>
+                    <label className="block text-xs font-medium text-slate-700 dark:text-slate-300 mb-1">
+                      Формат гистограмм k6
+                    </label>
+                    <Select
+                      value={histogramMode}
+                      onChange={(e) => setHistogramMode(e.target.value as 'CLASSIC' | 'NATIVE')}
+                    >
+                      <option value="CLASSIC">CLASSIC (_bucket)</option>
+                      <option value="NATIVE">NATIVE Histograms</option>
+                    </Select>
+                  </div>
+                  <div>
+                    <label className="block text-xs font-medium text-slate-700 dark:text-slate-300 mb-1">
+                      Интервал отправки (5–60 с)
+                    </label>
+                    <Input
+                      type="number"
+                      min={5}
+                      max={60}
+                      value={pushIntervalSec}
+                      onChange={(e) => setPushIntervalSec(Number(e.target.value))}
+                      className="tabular-nums"
+                    />
+                  </div>
+                  <div>
+                    <label className="block text-xs font-medium text-slate-700 dark:text-slate-300 mb-1">
+                      Шаблон ссылки Grafana
+                    </label>
+                    <Input
+                      value={grafanaUrlTpl}
+                      onChange={(e) => setGrafanaUrlTpl(e.target.value)}
+                      placeholder="https://grafana/d/k6?var-testid={runId}"
+                      className="font-mono text-xs"
+                    />
+                  </div>
+                </div>
+              </CardBody>
+            </Card>
+
+            <Card className="lg:col-span-5">
+              <CardHeader>
+                <span className="text-sm font-semibold text-slate-900 dark:text-slate-100">
+                  Сквозная проверка тракта метрик
+                </span>
+                <Badge
+                  variant={diagRunning ? 'info' : data?.diagnostics.passed ? 'success' : 'warning'}
+                  dot
+                  pulse={diagRunning}
+                >
+                  {diagRunning ? 'Выполняется' : data?.diagnostics.passed ? 'Пройдена' : 'Не подтверждена'}
+                </Badge>
+              </CardHeader>
+              <CardBody className="space-y-3">
+                <p className="text-xs text-slate-500 dark:text-slate-400">
+                  Неблокирующий тест: отправляет пробную метрику с онлайн-генератора в Remote Write и сверяет чтение по
+                  Query API.
+                </p>
+
+                <div className="flex flex-col sm:flex-row gap-2">
+                  <Select
+                    value={diagGenId}
+                    onChange={(e) => setDiagGenId(e.target.value)}
+                    className="sm:flex-1"
+                  >
+                    <option value="">— Выберите онлайн-генератор —</option>
+                    {data?.connectedGenerators.map((g) => (
+                      <option key={g.id} value={g.id}>
+                        {g.name}
+                      </option>
+                    ))}
+                  </Select>
+                  <div className="flex gap-1.5 shrink-0">
+                    <Button
+                      size="sm"
+                      variant="secondary"
+                      disabled={!diagGenId || diagRunning || diagMut.isPending}
+                      loading={diagMut.isPending || diagRunning}
+                      onClick={() => diagMut.mutate(false)}
+                    >
+                      <Activity className="h-3.5 w-3.5" />
+                      {diagRunning ? 'Проверка…' : 'Проверить'}
+                    </Button>
+                    {diagRunning && (
+                      <Button
+                        size="sm"
+                        variant="outline"
+                        disabled={!diagGenId || diagMut.isPending}
+                        title="Прервать текущую проверку и начать заново"
+                        onClick={() => diagMut.mutate(true)}
+                      >
+                        <RotateCcw className="h-3.5 w-3.5" />
+                      </Button>
+                    )}
+                  </div>
+                </div>
+
+                {diagRunning && (
+                  <div className="rounded-lg border border-slate-200/90 bg-slate-50 p-3 space-y-2 text-xs dark:border-[#243047] dark:bg-[#0b0f18]">
+                    <div className="flex items-center gap-2 font-medium text-indigo-700 dark:text-indigo-300">
+                      <StatusDot tone="info" pulse />
+                      <span>Выполняется фоновая проверка (30–60 с)…</span>
+                    </div>
+                    {(Array.isArray(data?.diagnostics?.progress) ? data!.diagnostics.progress! : []).map((s, idx) => (
+                      <div key={idx} className="flex items-start gap-2">
+                        {s.ok ? (
+                          <CheckCircle2 className="h-3.5 w-3.5 text-emerald-500 shrink-0 mt-0.5" />
+                        ) : (
+                          <XCircle className="h-3.5 w-3.5 text-rose-500 shrink-0 mt-0.5" />
+                        )}
+                        <div className="min-w-0">
+                          <div className="font-medium text-slate-900 dark:text-slate-100">{s.name}</div>
+                          {s.detail && (
+                            <div className="text-slate-500 dark:text-slate-400 break-words">{s.detail}</div>
+                          )}
+                        </div>
+                      </div>
+                    ))}
+                  </div>
+                )}
+
+                {!diagRunning && data?.diagnostics.last && (
+                  <div className="rounded-lg border border-slate-200/90 bg-slate-50 p-3 space-y-2 text-xs dark:border-[#243047] dark:bg-[#0b0f18]">
+                    <div className="flex flex-wrap items-center justify-between gap-2">
+                      <span className="font-semibold text-slate-900 dark:text-slate-100">
+                        {data.diagnostics.last.summary}
+                      </span>
+                      {data.diagnostics.last.at && (
+                        <span className="text-[11px] text-slate-500 dark:text-slate-400 tabular-nums">
+                          {new Date(data.diagnostics.last.at).toLocaleString('ru-RU')}
+                          {data.diagnostics.last.generator ? ` · ${data.diagnostics.last.generator}` : ''}
+                        </span>
+                      )}
+                    </div>
+                    {data.diagnostics.last.steps?.map((s, idx) => (
+                      <div key={idx} className="flex items-start gap-2">
+                        {s.ok ? (
+                          <CheckCircle2 className="h-3.5 w-3.5 text-emerald-500 shrink-0 mt-0.5" />
+                        ) : (
+                          <XCircle className="h-3.5 w-3.5 text-rose-500 shrink-0 mt-0.5" />
+                        )}
+                        <div className="min-w-0">
+                          <div className="font-medium text-slate-800 dark:text-slate-200">{s.name}</div>
+                          {s.detail && (
+                            <div className="text-slate-500 dark:text-slate-400 break-words">{s.detail}</div>
+                          )}
+                        </div>
+                      </div>
+                    ))}
+                  </div>
+                )}
+              </CardBody>
+            </Card>
+          </div>
+
+          <PromSourcesCard />
         </div>
       )}
 
-      {tab === 'charts' && (
-        <div className="grid grid-cols-1 lg:grid-cols-12 gap-5">
-          <Card className="lg:col-span-5">
-            <CardHeader>
-              <div className="flex items-center gap-2 font-semibold text-sm text-slate-900">
-                <Palette className="h-4 w-4 text-indigo-600" />
-                Стиль графиков отчёта (HTML / PDF / DOCX)
-              </div>
-            </CardHeader>
-            <CardBody className="space-y-3">
-              <div className="grid grid-cols-2 gap-3">
-                <div>
-                  <label className="block text-xs font-medium text-slate-700 mb-1">Тема</label>
-                  <Select value={theme} onChange={(e) => setTheme(e.target.value)}>
-                    <option value="DARK">Grafana Dark (Тёмная)</option>
-                    <option value="LIGHT">Светлая (Light)</option>
-                  </Select>
-                </div>
-                <div>
-                  <label className="block text-xs font-medium text-slate-700 mb-1">Положение легенды</label>
-                  <Select value={legend} onChange={(e) => setLegend(e.target.value)}>
-                    <option value="BOTTOM">Снизу</option>
-                    <option value="RIGHT">Справа</option>
-                    <option value="LEFT">Слева</option>
-                    <option value="NONE">Скрыть</option>
-                  </Select>
-                </div>
-              </div>
+      {/* Вкладка 2: HTTPS и сертификаты */}
+      {tab === 'https' && <HttpsTlsCard />}
 
-              <div className="grid grid-cols-3 gap-3">
-                <div>
-                  <label className="block text-xs font-medium text-slate-700 mb-1">Ширина (px)</label>
-                  <Input type="number" value={width} onChange={(e) => setWidth(Number(e.target.value))} />
+      {/* Вкладка 3: Отчёты и выполнение */}
+      {tab === 'reports' && (
+        <div className="space-y-4">
+          <div className="grid grid-cols-1 lg:grid-cols-12 gap-4 items-start">
+            <Card className="lg:col-span-5">
+              <CardHeader>
+                <div className="flex items-center gap-2">
+                  <span className="text-sm font-semibold text-slate-900 dark:text-slate-100">
+                    Рендеринг графиков отчёта (HTML / PDF / DOCX)
+                  </span>
+                  {isChartsDirty && (
+                    <Badge variant="warning" dot>
+                      Не сохранено
+                    </Badge>
+                  )}
                 </div>
-                <div>
-                  <label className="block text-xs font-medium text-slate-700 mb-1">Высота (px)</label>
-                  <Input type="number" value={height} onChange={(e) => setHeight(Number(e.target.value))} />
+              </CardHeader>
+              <CardBody className="space-y-3">
+                <div className="grid grid-cols-2 gap-3">
+                  <div>
+                    <label className="block text-xs font-medium text-slate-700 dark:text-slate-300 mb-1">
+                      Тема оформления
+                    </label>
+                    <Select value={theme} onChange={(e) => setTheme(e.target.value)}>
+                      <option value="DARK">Grafana Dark (Тёмная)</option>
+                      <option value="LIGHT">Light (Светлая)</option>
+                    </Select>
+                  </div>
+                  <div>
+                    <label className="block text-xs font-medium text-slate-700 dark:text-slate-300 mb-1">
+                      Положение легенды
+                    </label>
+                    <Select value={legend} onChange={(e) => setLegend(e.target.value)}>
+                      <option value="BOTTOM">Снизу</option>
+                      <option value="RIGHT">Справа</option>
+                      <option value="LEFT">Слева</option>
+                      <option value="NONE">Скрыть</option>
+                    </Select>
+                  </div>
                 </div>
-                <div>
-                  <label className="block text-xs font-medium text-slate-700 mb-1">Макс. серий</label>
-                  <Input type="number" value={maxLegend} onChange={(e) => setMaxLegend(Number(e.target.value))} />
-                </div>
-              </div>
 
-              <div className="grid grid-cols-2 gap-3">
-                <div>
-                  <label className="block text-xs font-medium text-slate-700 mb-1">Сортировка легенды</label>
-                  <Select value={sortBy} onChange={(e) => setSortBy(e.target.value)}>
-                    <option value="NONE">По имени</option>
-                    <option value="MAX">По Max</option>
-                    <option value="MEAN">По Mean</option>
-                    <option value="LAST">По Last</option>
-                  </Select>
+                <div className="grid grid-cols-3 gap-3">
+                  <div>
+                    <label className="block text-xs font-medium text-slate-700 dark:text-slate-300 mb-1">
+                      Ширина (px)
+                    </label>
+                    <Input
+                      type="number"
+                      value={width}
+                      onChange={(e) => setWidth(Number(e.target.value))}
+                      className="tabular-nums"
+                    />
+                  </div>
+                  <div>
+                    <label className="block text-xs font-medium text-slate-700 dark:text-slate-300 mb-1">
+                      Высота (px)
+                    </label>
+                    <Input
+                      type="number"
+                      value={height}
+                      onChange={(e) => setHeight(Number(e.target.value))}
+                      className="tabular-nums"
+                    />
+                  </div>
+                  <div>
+                    <label className="block text-xs font-medium text-slate-700 dark:text-slate-300 mb-1">
+                      Макс. серий
+                    </label>
+                    <Input
+                      type="number"
+                      value={maxLegend}
+                      onChange={(e) => setMaxLegend(Number(e.target.value))}
+                      className="tabular-nums"
+                    />
+                  </div>
                 </div>
-                <div>
-                  <label className="block text-xs font-medium text-slate-700 mb-1">Направление</label>
-                  <Select value={sortDir} onChange={(e) => setSortDir(e.target.value)}>
-                    <option value="DESC">По убыванию</option>
-                    <option value="ASC">По возрастанию</option>
-                  </Select>
+
+                <div className="grid grid-cols-2 gap-3">
+                  <div>
+                    <label className="block text-xs font-medium text-slate-700 dark:text-slate-300 mb-1">
+                      Сортировка легенды
+                    </label>
+                    <Select value={sortBy} onChange={(e) => setSortBy(e.target.value)}>
+                      <option value="NONE">По имени</option>
+                      <option value="MAX">По Max</option>
+                      <option value="MEAN">По Mean</option>
+                      <option value="LAST">По Last</option>
+                    </Select>
+                  </div>
+                  <div>
+                    <label className="block text-xs font-medium text-slate-700 dark:text-slate-300 mb-1">
+                      Направление
+                    </label>
+                    <Select value={sortDir} onChange={(e) => setSortDir(e.target.value)}>
+                      <option value="DESC">По убыванию</option>
+                      <option value="ASC">По возрастанию</option>
+                    </Select>
+                  </div>
                 </div>
-              </div>
 
-              <div className="space-y-2 pt-1">
-                <Switch
-                  checked={stats}
-                  onChange={setStats}
-                  label="Показывать таблицу Min / Mean / Max / Last в легенде"
-                />
-                <Switch
-                  checked={autoWidth}
-                  onChange={setAutoWidth}
-                  label="Авторасширение при длинных подписях серий"
-                />
-                <Switch
-                  checked={absoluteTime}
-                  onChange={setAbsoluteTime}
-                  label="Абсолютное время ЧЧ:ММ на оси X (вместо минут от старта)"
-                />
-                <Switch
-                  checked={skipWarmup}
-                  onChange={setSkipWarmup}
-                  label="Скрывать участок прогрева (warmup) на графиках"
-                />
-              </div>
+                <div className="space-y-2 pt-1">
+                  <Switch
+                    checked={stats}
+                    onChange={setStats}
+                    label="Таблица Min / Mean / Max / Last в легенде"
+                  />
+                  <Switch
+                    checked={autoWidth}
+                    onChange={setAutoWidth}
+                    label="Авторасширение холста при длинных подписях серий"
+                  />
+                  <Switch
+                    checked={absoluteTime}
+                    onChange={setAbsoluteTime}
+                    label="Абсолютное время ЧЧ:ММ на оси X вместо минут от старта"
+                  />
+                  <Switch
+                    checked={skipWarmup}
+                    onChange={setSkipWarmup}
+                    label="Исключать участок прогрева (warmup) на графиках отчёта"
+                  />
+                </div>
 
-              <div className="flex items-center justify-between pt-2 border-t border-slate-100">
+                <div className="flex items-center justify-between pt-2.5 border-t border-slate-100 dark:border-[#1e283c]">
+                  <Button
+                    variant="outline"
+                    size="xs"
+                    loading={resetChartMut.isPending}
+                    onClick={() => resetChartMut.mutate()}
+                  >
+                    <RotateCcw className="h-3 w-3" />
+                    Сбросить по умолчанию
+                  </Button>
+                  <Button
+                    size="xs"
+                    variant={isChartsDirty ? 'primary' : 'outline'}
+                    disabled={!isChartsDirty}
+                    loading={chartMut.isPending}
+                    onClick={() => chartMut.mutate()}
+                  >
+                    <Save className="h-3 w-3" />
+                    Сохранить стиль
+                  </Button>
+                </div>
+              </CardBody>
+            </Card>
+
+            <Card className="lg:col-span-7">
+              <CardHeader>
+                <div className="flex items-center gap-2">
+                  <span className="text-sm font-semibold text-slate-900 dark:text-slate-100">
+                    Предпросмотр серверного PNG-рендерера
+                  </span>
+                  {naturalDim && (
+                    <Badge variant="neutral">
+                      {naturalDim.w} × {naturalDim.h} px
+                    </Badge>
+                  )}
+                </div>
+                <div className="flex items-center gap-2">
+                  <SegmentedControl
+                    size="xs"
+                    value={String(seriesCount)}
+                    onChange={(v) => setSeriesCount(Number(v))}
+                    options={[
+                      { value: '4', label: '4 сер.' },
+                      { value: '6', label: '6 сер.' },
+                      { value: '12', label: '12 сер.' },
+                    ]}
+                  />
+                  <Button variant="ghost" size="xs" onClick={() => setZoomPreviewOpen(true)} title="На весь экран">
+                    <Maximize2 className="h-3.5 w-3.5" />
+                  </Button>
+                </div>
+              </CardHeader>
+              <CardBody className="flex items-center justify-center bg-slate-50/70 dark:bg-[#0b0f18]">
+                <img
+                  src={previewUrl}
+                  alt="Предпросмотр графика отчёта"
+                  onClick={() => setZoomPreviewOpen(true)}
+                  onLoad={(e) => {
+                    const img = e.currentTarget;
+                    if (img.naturalWidth && img.naturalHeight) {
+                      setNaturalDim({ w: img.naturalWidth, h: img.naturalHeight });
+                    }
+                  }}
+                  className="max-w-full rounded-lg border border-slate-200 dark:border-[#243047] cursor-zoom-in"
+                />
+              </CardBody>
+            </Card>
+          </div>
+
+          {/* Словарь человекочитаемых имён метрик и параметры допуска запусков */}
+          <div className="grid grid-cols-1 lg:grid-cols-12 gap-4 items-start">
+            <Card className="lg:col-span-8">
+              <CardHeader>
+                <div className="flex items-center gap-2">
+                  <span className="text-sm font-semibold text-slate-900 dark:text-slate-100">
+                    Словарь названий кастомных метрик в отчётах (JSON)
+                  </span>
+                  {isNamesDirty && (
+                    <Badge variant="warning" dot>
+                      Не сохранено
+                    </Badge>
+                  )}
+                </div>
                 <Button
-                  variant="outline"
-                  size="sm"
-                  loading={resetChartMut.isPending}
-                  onClick={() => resetChartMut.mutate()}
+                  size="xs"
+                  variant={isNamesDirty ? 'primary' : 'outline'}
+                  disabled={!isNamesDirty}
+                  loading={namesMut.isPending}
+                  onClick={() => namesMut.mutate()}
                 >
-                  <RotateCcw className="h-3.5 w-3.5" />
-                  По умолчанию
+                  <Save className="h-3 w-3" />
+                  Сохранить словарь
                 </Button>
-                <Button size="sm" loading={chartMut.isPending} onClick={() => chartMut.mutate()}>
-                  <Save className="h-3.5 w-3.5" />
-                  Сохранить стиль
-                </Button>
-              </div>
-            </CardBody>
-          </Card>
+              </CardHeader>
+              <CardBody className="space-y-2.5">
+                <p className="text-xs text-slate-500 dark:text-slate-400">
+                  Переопределяет отображаемые имена трендов и счётчиков k6 в сводных таблицах отчёта, например:{' '}
+                  <code className="font-mono">{'{"gateway_latency": "Задержка API-шлюза, мс"}'}</code>
+                </p>
+                <Textarea
+                  rows={7}
+                  className="font-mono text-xs"
+                  value={metricNamesJson}
+                  onChange={(e) => setMetricNamesJson(e.target.value)}
+                />
+              </CardBody>
+            </Card>
 
-          <Card className="lg:col-span-7">
-            <CardHeader>
-              <div className="flex items-center gap-2">
-                <span className="font-semibold text-sm text-slate-900">Живой предпросмотр рендерера</span>
-                {naturalDim && (
-                  <Badge variant="neutral">
-                    {naturalDim.w} × {naturalDim.h} px
+            <Card className="lg:col-span-4">
+              <CardHeader>
+                <span className="text-sm font-semibold text-slate-900 dark:text-slate-100">
+                  Режим выполнения тестов
+                </span>
+              </CardHeader>
+              <CardBody className="space-y-3 text-xs">
+                <div className="flex items-center justify-between gap-2 rounded-lg border border-slate-200/90 bg-slate-50 px-3 py-2.5 dark:border-[#243047] dark:bg-[#0b0f18]">
+                  <span className="text-slate-600 dark:text-slate-300">Допуск запусков по диагностике</span>
+                  <Badge variant={data?.requireDiagnostics ? 'info' : 'warning'} dot>
+                    {data?.requireDiagnostics ? 'Обязательна' : 'Отключена (dev)'}
                   </Badge>
-                )}
-              </div>
-              <div className="flex items-center gap-2">
-                <div className="inline-flex rounded-lg border border-slate-200 bg-slate-50 p-0.5 text-xs">
-                  {[4, 6, 12].map((cnt) => (
-                    <button
-                      key={cnt}
-                      type="button"
-                      onClick={() => setSeriesCount(cnt)}
-                      className={`rounded-md px-2 py-0.5 font-medium cursor-pointer ${
-                        seriesCount === cnt ? 'bg-indigo-600 text-white' : 'text-slate-600'
-                      }`}
-                    >
-                      {cnt} сер.
-                    </button>
-                  ))}
                 </div>
-                <Button variant="ghost" size="xs" onClick={() => setZoomPreviewOpen(true)}>
-                  <Maximize2 className="h-3.5 w-3.5" />
+                <div className="flex items-center justify-between gap-2 rounded-lg border border-slate-200/90 bg-slate-50 px-3 py-2.5 dark:border-[#243047] dark:bg-[#0b0f18]">
+                  <span className="text-slate-600 dark:text-slate-300">Порт подключения агентов</span>
+                  <code className="font-mono font-semibold text-slate-900 dark:text-slate-100 tabular-nums">
+                    {data?.agentPort ?? '—'}
+                  </code>
+                </div>
+                <div className="flex items-center justify-between gap-2 rounded-lg border border-slate-200/90 bg-slate-50 px-3 py-2.5 dark:border-[#243047] dark:bg-[#0b0f18]">
+                  <span className="text-slate-600 dark:text-slate-300">Активных онлайн-генераторов</span>
+                  <code className="font-mono font-semibold text-slate-900 dark:text-slate-100 tabular-nums">
+                    {data?.connectedGenerators.length ?? 0}
+                  </code>
+                </div>
+              </CardBody>
+            </Card>
+          </div>
+        </div>
+      )}
+
+      {/* Вкладка 4: Хранилище и обслуживание */}
+      {tab === 'storage' && (
+        <div className="space-y-4">
+          <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-4 gap-3">
+            <KpiTile
+              label="Ротация логов"
+              value={`${retentionLogDays} дн.`}
+              meta="Автоочистка файлов логов запусков"
+              tone="accent"
+            />
+            <KpiTile
+              label="Хранение снимков"
+              value={`${retentionMetricsDays} дн.`}
+              meta="Локальные сводки результатов БД"
+              tone="neutral"
+            />
+            <KpiTile
+              label="Поток логов с агента"
+              value={`${logLinesPerSec} стр/с`}
+              meta="Защита от переполнения диска"
+              tone="neutral"
+            />
+            <KpiTile
+              label="Генераторы онлайн"
+              value={data?.connectedGenerators.length ?? 0}
+              meta={data?.agentPort ? `TCP/HTTP порт агентов :${data.agentPort}` : 'Подключённые узлы k6'}
+              tone={(data?.connectedGenerators.length ?? 0) > 0 ? 'success' : 'warning'}
+            />
+          </div>
+
+          <div className="grid grid-cols-1 lg:grid-cols-12 gap-4 items-start">
+            <Card className="lg:col-span-5">
+              <CardHeader>
+                <div className="flex items-center gap-2">
+                  <span className="text-sm font-semibold text-slate-900 dark:text-slate-100">
+                    Политика хранения и ротации данных
+                  </span>
+                  {isLimitsDirty && (
+                    <Badge variant="warning" dot>
+                      Не сохранено
+                    </Badge>
+                  )}
+                </div>
+              </CardHeader>
+              <CardBody className="space-y-3.5">
+                <div>
+                  <label className="block text-xs font-medium text-slate-700 dark:text-slate-300 mb-1">
+                    Хранение логов запусков на диске (дней)
+                  </label>
+                  <Input
+                    type="number"
+                    min={1}
+                    value={retentionLogDays}
+                    onChange={(e) => setRetentionLogDays(Number(e.target.value))}
+                    className="tabular-nums"
+                  />
+                </div>
+                <div>
+                  <label className="block text-xs font-medium text-slate-700 dark:text-slate-300 mb-1">
+                    Хранение снимков результатов и телеметрии в БД (дней)
+                  </label>
+                  <Input
+                    type="number"
+                    min={1}
+                    value={retentionMetricsDays}
+                    onChange={(e) => setRetentionMetricsDays(Number(e.target.value))}
+                    className="tabular-nums"
+                  />
+                </div>
+                <div>
+                  <label className="block text-xs font-medium text-slate-700 dark:text-slate-300 mb-1">
+                    Лимит приёма строк лога в секунду с одного агента
+                  </label>
+                  <Input
+                    type="number"
+                    min={10}
+                    value={logLinesPerSec}
+                    onChange={(e) => setLogLinesPerSec(Number(e.target.value))}
+                    className="tabular-nums"
+                  />
+                </div>
+                <p className="text-[11px] text-slate-500 dark:text-slate-400 leading-relaxed">
+                  Фоновое обслуживание автоматически очищает устаревшие логи и снимки старше указанного срока хранения.
+                </p>
+              </CardBody>
+            </Card>
+
+            <Card className="lg:col-span-7">
+              <CardHeader>
+                <span className="text-sm font-semibold text-slate-900 dark:text-slate-100">
+                  Фильтрация метрик и защита кардинальности TSDB
+                </span>
+                <Button
+                  size="xs"
+                  variant={isLimitsDirty ? 'primary' : 'outline'}
+                  disabled={!isLimitsDirty}
+                  loading={limitsMut.isPending}
+                  onClick={() => limitsMut.mutate()}
+                >
+                  <Save className="h-3 w-3" />
+                  Сохранить параметры
                 </Button>
-              </div>
-            </CardHeader>
-            <CardBody className="flex items-center justify-center bg-slate-50/70">
-              <img
-                src={previewUrl}
-                alt="Предпросмотр графика отчёта"
-                onClick={() => setZoomPreviewOpen(true)}
-                onLoad={(e) => {
-                  const img = e.currentTarget;
-                  if (img.naturalWidth && img.naturalHeight) {
-                    setNaturalDim({ w: img.naturalWidth, h: img.naturalHeight });
-                  }
-                }}
-                className="max-w-full rounded-lg border border-slate-200 shadow-xs cursor-zoom-in"
-              />
-            </CardBody>
-          </Card>
+              </CardHeader>
+              <CardBody className="space-y-3.5">
+                <div className="space-y-1.5">
+                  <label className="block text-xs font-medium text-slate-700 dark:text-slate-300">
+                    Белый список метрик Remote Write (по одной маске на строку; пусто — отправлять все)
+                  </label>
+                  <Textarea
+                    rows={5}
+                    className="font-mono text-xs"
+                    value={allowMetrics}
+                    onChange={(e) => setAllowMetrics(e.target.value)}
+                    placeholder={'k6_http_req_*\nk6_vus*\ncustom_metric_*'}
+                  />
+                  {data?.limits?.essentialMetrics && data.limits.essentialMetrics.length > 0 && (
+                    <div className="flex flex-wrap items-center gap-1.5 pt-0.5 text-[11px] text-slate-500 dark:text-slate-400">
+                      <span>Обязательные системные метрики (всегда включены):</span>
+                      {data.limits.essentialMetrics.map((em) => (
+                        <code
+                          key={em}
+                          className="rounded border border-slate-200/80 bg-slate-50 px-1.5 py-0.5 font-mono text-[11px] text-slate-700 dark:border-[#243047] dark:bg-[#0b0f18] dark:text-slate-300"
+                        >
+                          {em}
+                        </code>
+                      ))}
+                    </div>
+                  )}
+                </div>
+
+                <div className="space-y-2 pt-1">
+                  <Switch
+                    checked={onlyNeededHistograms}
+                    onChange={setOnlyNeededHistograms}
+                    label="Отправлять бакеты гистограмм только для метрик, используемых в отчёте и SLA"
+                  />
+                  <Switch
+                    checked={urlNameTag}
+                    onChange={setUrlNameTag}
+                    label="Сохранять тег name (URL запроса) на HTTP-метриках (отключите при негруппированных динамических ID)"
+                  />
+                </div>
+              </CardBody>
+            </Card>
+          </div>
         </div>
       )}
 
       <Modal
         open={zoomPreviewOpen}
         onClose={() => setZoomPreviewOpen(false)}
-        title={`Предпросмотр рендерера (${naturalDim ? `${naturalDim.w} × ${naturalDim.h} px` : ''})`}
+        title={`Предпросмотр рендерера${naturalDim ? ` (${naturalDim.w} × ${naturalDim.h} px)` : ''}`}
         maxWidth="max-w-6xl"
       >
-        <img src={previewUrl} alt="Zoom preview" className="w-full h-auto rounded-lg border border-slate-200" />
+        <img
+          src={previewUrl}
+          alt="Предпросмотр графика отчёта"
+          className="w-full h-auto rounded-lg border border-slate-200 dark:border-[#243047]"
+        />
       </Modal>
-
-      {tab === 'limits' && (
-        <Card>
-          <CardHeader>
-            <div className="flex items-center gap-2 font-semibold text-sm text-slate-900">
-              <Sliders className="h-4 w-4 text-indigo-600" />
-              Хранение логов и фильтрация метрик k6
-            </div>
-          </CardHeader>
-          <CardBody className="space-y-4">
-            <div className="grid grid-cols-1 sm:grid-cols-3 gap-4">
-              <div>
-                <label className="block text-xs font-medium text-slate-700 mb-1">
-                  Лимит строк лога / сек с агента
-                </label>
-                <Input
-                  type="number"
-                  min={10}
-                  value={logLinesPerSec}
-                  onChange={(e) => setLogLinesPerSec(Number(e.target.value))}
-                />
-              </div>
-              <div>
-                <label className="block text-xs font-medium text-slate-700 mb-1">
-                  Хранение логов запусков (дней)
-                </label>
-                <Input
-                  type="number"
-                  min={1}
-                  value={retentionLogDays}
-                  onChange={(e) => setRetentionLogDays(Number(e.target.value))}
-                />
-              </div>
-              <div>
-                <label className="block text-xs font-medium text-slate-700 mb-1">
-                  Хранение снимков результатов (дней)
-                </label>
-                <Input
-                  type="number"
-                  min={1}
-                  value={retentionMetricsDays}
-                  onChange={(e) => setRetentionMetricsDays(Number(e.target.value))}
-                />
-              </div>
-            </div>
-
-            <div className="space-y-2">
-              <label className="block text-xs font-medium text-slate-700">
-                Белый список метрик для Remote Write (по одной маске на строку, пусто = отправлять все)
-              </label>
-              <Textarea
-                rows={5}
-                className="font-mono text-xs"
-                value={allowMetrics}
-                onChange={(e) => setAllowMetrics(e.target.value)}
-                placeholder={'k6_http_req_*\nk6_vus*\ncustom_metric_*'}
-              />
-              {data?.limits?.essentialMetrics && data.limits.essentialMetrics.length > 0 && (
-                <div className="flex flex-wrap items-center gap-1.5 text-[11px] text-slate-500">
-                  <span>Всегда отправляются автоматически (нужны админке):</span>
-                  {data.limits.essentialMetrics.map((em) => (
-                    <code key={em} className="rounded bg-slate-100 px-1.5 py-0.5 text-slate-700">
-                      {em}
-                    </code>
-                  ))}
-                </div>
-              )}
-            </div>
-
-            <div className="space-y-2">
-              <Switch
-                checked={onlyNeededHistograms}
-                onChange={setOnlyNeededHistograms}
-                label="Отправлять бакеты гистограмм только для метрик, нужных отчёту и SLA"
-              />
-              <Switch
-                checked={urlNameTag}
-                onChange={setUrlNameTag}
-                label="Сохранять тег name (URL запроса) на HTTP-метриках (отключите при динамических ID в пути)"
-              />
-            </div>
-
-            <div className="flex justify-end">
-              <Button size="sm" loading={limitsMut.isPending} onClick={() => limitsMut.mutate()}>
-                <Save className="h-3.5 w-3.5" />
-                Сохранить параметры
-              </Button>
-            </div>
-          </CardBody>
-        </Card>
-      )}
-
-      {tab === 'names' && (
-        <Card>
-          <CardHeader>
-            <div className="font-semibold text-sm text-slate-900">
-              Человекочитаемые названия метрик в отчётах (JSON)
-            </div>
-          </CardHeader>
-          <CardBody className="space-y-3">
-            <p className="text-xs text-slate-500">
-              Переопределение отображаемых имён кастомных метрик k6 в итоговых таблицах отчёта (
-              <code>{'"my_trend": "Время ответа шлюза, мс"'}</code>).
-            </p>
-            <Textarea
-              rows={12}
-              className="font-mono text-xs"
-              value={metricNamesJson}
-              onChange={(e) => setMetricNamesJson(e.target.value)}
-            />
-            <div className="flex justify-end">
-              <Button size="sm" loading={namesMut.isPending} onClick={() => namesMut.mutate()}>
-                <Save className="h-3.5 w-3.5" />
-                Сохранить словарь
-              </Button>
-            </div>
-          </CardBody>
-        </Card>
-      )}
     </div>
   );
 }

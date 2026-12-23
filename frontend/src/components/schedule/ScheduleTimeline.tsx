@@ -2,7 +2,7 @@ import React, { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useSta
 import { Link } from 'react-router-dom';
 import { keepPreviousData, useQuery } from '@tanstack/react-query';
 import {
-  BarChart3,
+  AlertTriangle,
   ChevronLeft,
   ChevronRight,
   ChevronsLeft,
@@ -12,7 +12,8 @@ import {
   X,
 } from 'lucide-react';
 import { apiFetch } from '@/lib/api';
-import { Badge, Button } from '@/components/ui/primitives';
+import { Badge, Button, SegmentedControl, StatusDot } from '@/components/ui/primitives';
+import { cn } from '@/lib/utils';
 
 export interface TimelineGenerator {
   id: number;
@@ -52,7 +53,7 @@ export interface TimelineData {
   bars: TimelineBar[];
 }
 
-interface ScheduleTimelineProps {
+export interface ScheduleTimelineProps {
   /** Переданные данные (например, из /api/v1/schedule) либо будут загружены с endpointUrl */
   initialData?: TimelineData | null;
   /** URL подгрузки (например, /api/v1/schedule/timeline или /scripts/{id}/schedule/timeline?profile=...) */
@@ -79,15 +80,19 @@ const STEP_MS = 5 * 60_000;
 const LEAD_MS = 60_000;
 const RANGE_BUCKET_MS = 6 * 3_600_000;
 const MAX_HISTORY_CACHE_BARS = 1500;
+
 const SCALES = [
-  { h: 1, label: '1 ч' },
-  { h: 3, label: '3 ч' },
-  { h: 6, label: '6 ч' },
-  { h: 12, label: '12 ч' },
-  { h: 24, label: '24 ч' },
-  { h: 72, label: '3 дня' },
-  { h: 168, label: '7 дней' },
-];
+  { h: 6, label: '6ч' },
+  { h: 12, label: '12ч' },
+  { h: 24, label: '24ч' },
+  { h: 72, label: '3д' },
+  { h: 168, label: '7д' },
+] as const;
+
+const SCALE_OPTIONS = SCALES.map((s) => ({
+  value: String(s.h),
+  label: s.label,
+}));
 
 function pad(n: number): string {
   return n < 10 ? `0${n}` : `${n}`;
@@ -144,7 +149,6 @@ function analyzeIntervalsOnWindow(
   if (events.length === 0) {
     return { peak: 0, saturated: [] };
   }
-  // При равном t сначала освобождаем (-1), затем занимаем (+1), т.к. интервалы полуоткрытые [s, e)
   events.sort((a, b) => a.t - b.t || a.delta - b.delta);
 
   let cur = 0;
@@ -173,43 +177,49 @@ function analyzeIntervalsOnWindow(
   return { peak, saturated };
 }
 
-/**
- * Сплошная заливка с мягким вертикальным градиентом без узкой диагональной штриховки:
- * диагональный repeating-linear-gradient давал муар и мерцание при субпиксельном сдвиге шкалы.
- */
-function barVisualStyle(b: TimelineBar): { bg: string; borderCls: string; badgeLabel: string } {
+function barVisualStyle(
+  b: TimelineBar,
+  hasConflict = false
+): { cls: string; badgeLabel: string; badgeVariant: 'info' | 'warning' | 'success' | 'danger' | 'neutral' } {
+  if (hasConflict) {
+    return {
+      cls: 'bg-rose-600 text-white ring-2 ring-amber-300 dark:bg-rose-600 dark:ring-amber-300',
+      badgeLabel: 'Конфликт ресурсов',
+      badgeVariant: 'danger',
+    };
+  }
   if (b.kind === 'scheduled') {
     return {
-      bg: 'linear-gradient(180deg, #ea580c 0%, #c2410c 100%)',
-      borderCls: 'ring-1 ring-inset ring-orange-300/35',
+      cls: 'bg-amber-600 text-white ring-1 ring-inset ring-amber-700/35 dark:bg-amber-500/90 dark:text-slate-950 dark:font-semibold dark:ring-amber-300/40',
       badgeLabel: 'Запланирован',
+      badgeVariant: 'warning',
     };
   }
   if (b.historical) {
     if (b.status === 'FAILED') {
       return {
-        bg: 'linear-gradient(180deg, #ef4444 0%, #dc2626 100%)',
-        borderCls: 'ring-1 ring-inset ring-rose-300/30',
+        cls: 'bg-rose-600/85 text-white ring-1 ring-inset ring-rose-700/30 dark:bg-rose-500/75 dark:ring-rose-300/25',
         badgeLabel: 'Завершён с ошибкой',
+        badgeVariant: 'danger',
       };
     }
     if (b.status === 'STOPPED' || b.status === 'CANCELLED' || b.status === 'ABORTED') {
       return {
-        bg: 'linear-gradient(180deg, #64748b 0%, #475569 100%)',
-        borderCls: 'ring-1 ring-inset ring-slate-300/25',
+        cls: 'bg-slate-500/85 text-white ring-1 ring-inset ring-slate-600/30 dark:bg-slate-600/80 dark:ring-slate-400/25',
         badgeLabel: 'Остановлен',
+        badgeVariant: 'neutral',
       };
     }
     return {
-      bg: 'linear-gradient(180deg, #10b981 0%, #059669 100%)',
-      borderCls: 'ring-1 ring-inset ring-emerald-300/30',
+      cls: 'bg-emerald-600/85 text-white ring-1 ring-inset ring-emerald-700/30 dark:bg-emerald-600/75 dark:ring-emerald-300/25',
       badgeLabel: 'Завершён',
+      badgeVariant: 'success',
     };
   }
   return {
-    bg: 'linear-gradient(180deg, #6366f1 0%, #4f46e5 100%)',
-    borderCls: 'ring-1 ring-inset ring-indigo-300/40',
-    badgeLabel: 'Идёт сейчас',
+    cls: 'bg-indigo-600 text-white ring-1 ring-inset ring-indigo-700/35 dark:bg-indigo-500 dark:ring-indigo-300/35',
+    badgeLabel: 'Выполняется',
+    badgeVariant: 'info',
   };
 }
 
@@ -225,11 +235,9 @@ export const ScheduleTimeline = React.memo(function ScheduleTimeline({
   onSelectLocalAt,
   onJumpToScheduleRow,
 }: ScheduleTimelineProps) {
-  const [hours, setHours] = useState(defaultHours);
-  /**
-   * null = режим слежения за «сейчас»;
-   * число = зафиксированный пользователем старт видимого окна (чтобы фоновый опрос не дёргал шкалу при сдвиге).
-   */
+  const [hours, setHours] = useState<number>(() =>
+    SCALES.some((s) => s.h === defaultHours) ? defaultHours : 12
+  );
   const [pinnedStartMs, setPinnedStartMs] = useState<number | null>(null);
   const [shownKey, setShownKey] = useState<string | null>(null);
   const [hoveredBar, setHoveredBar] = useState<TimelineBar | null>(null);
@@ -248,9 +256,9 @@ export const ScheduleTimeline = React.memo(function ScheduleTimeline({
     if (!box) return;
     const x = clientX - box.left;
     const y = clientY - box.top;
-    const maxLeft = Math.max(12, (box.width || 600) - 290);
+    const maxLeft = Math.max(12, (box.width || 600) - 296);
     const left = Math.min(Math.max(12, x + 12), maxLeft);
-    const top = Math.max(8, y - 84);
+    const top = Math.max(8, y - 88);
     hoverCoordsRef.current = { left, top };
     if (tooltipRef.current) {
       tooltipRef.current.style.left = `${left}px`;
@@ -265,9 +273,7 @@ export const ScheduleTimeline = React.memo(function ScheduleTimeline({
     }
   }, [hoveredBar]);
 
-  // Замораживаем базовые данные на время перетаскивания, чтобы 5-секундный фоновый пуллинг не вызывал рывков
   const frozenBaseRef = useRef<TimelineData | null | undefined>(null);
-  // Ограниченный кэш исторических полос в чистом состоянии (очищается при смене endpointUrl)
   const [historyBarsMap, setHistoryBarsMap] = useState<Map<string, TimelineBar>>(() => new Map());
 
   useEffect(() => {
@@ -299,7 +305,6 @@ export const ScheduleTimeline = React.memo(function ScheduleTimeline({
   const w0 = pinnedStartMs !== null ? pinnedStartMs : defaultStartMs;
   const w1 = w0 + spanMs;
 
-  // Отложенный (debounced) расчёт диапазона подгрузки истории — не спамит запросами во время перетаскивания
   const [debouncedBounds, setDebouncedBounds] = useState<{ from: number; to: number; active: boolean }>({
     from: 0,
     to: 0,
@@ -382,19 +387,15 @@ export const ScheduleTimeline = React.memo(function ScheduleTimeline({
 
   const ticks = useMemo(() => {
     const stepMs =
-      hours <= 1
-        ? 600_000
-        : hours <= 3
-          ? 1_800_000
-          : hours <= 6
-            ? 3_600_000
-            : hours <= 12
-              ? 7_200_000
-              : hours <= 24
-                ? 10_800_000
-                : hours <= 72
-                  ? 43_200_000
-                  : 86_400_000;
+      hours <= 6
+        ? 3_600_000
+        : hours <= 12
+          ? 7_200_000
+          : hours <= 24
+            ? 10_800_000
+            : hours <= 72
+              ? 43_200_000
+              : 86_400_000;
     const mid = new Date(w0);
     mid.setHours(0, 0, 0, 0);
     let t = mid.getTime() + Math.ceil((w0 - mid.getTime()) / stepMs) * stepMs;
@@ -405,7 +406,6 @@ export const ScheduleTimeline = React.memo(function ScheduleTimeline({
 
   const pct = useCallback((ms: number) => ((ms - w0) / spanMs) * 100, [w0, spanMs]);
 
-  // Предварительная группировка полос по генераторам один раз при обновлении данных (вместо .filter на каждый кадр сдвига)
   const { poolRows, barsByGenerator } = useMemo(() => {
     const pools: TimelineBar[] = [];
     const byGen = new Map<number, TimelineBar[]>();
@@ -427,6 +427,123 @@ export const ScheduleTimeline = React.memo(function ScheduleTimeline({
     return { poolRows: pools, barsByGenerator: byGen };
   }, [data?.bars]);
 
+  // Автоматическое обнаружение конфликтов слотов генераторов и перегрузки общего пула
+  const conflictsByBarKey = useMemo(() => {
+    const map = new Map<string, string>();
+    if (!data?.bars?.length) return map;
+
+    const genById = new Map<number, TimelineGenerator>();
+    let totalOnlineSlots = 0;
+    for (const g of data.generators) {
+      genById.set(g.id, g);
+      if (g.online) {
+        totalOnlineSlots += Math.max(1, g.slots || 1);
+      }
+    }
+
+    for (const [genId, gBars] of barsByGenerator.entries()) {
+      const gen = genById.get(genId);
+      const activeBars = gBars.filter((b) => !b.historical);
+      if (activeBars.length === 0) continue;
+
+      if (gen && !gen.online) {
+        for (const b of activeBars) {
+          if (b.kind === 'scheduled') {
+            map.set(barUniqueKey(b), `Генератор «${gen.name}» не в сети`);
+          }
+        }
+      }
+
+      const slots = Math.max(1, gen?.slots || 1);
+      if (activeBars.length > slots) {
+        const ivs = activeBars.map((b) => ({ from: b.from, to: barBusyEnd(b) }));
+        let minFrom = Infinity;
+        let maxTo = -Infinity;
+        for (const iv of ivs) {
+          if (iv.from < minFrom) minFrom = iv.from;
+          if (iv.to > maxTo) maxTo = iv.to;
+        }
+        const { saturated: overbooked } = analyzeIntervalsOnWindow(ivs, minFrom, maxTo, slots + 1);
+        if (overbooked.length > 0) {
+          for (const b of activeBars) {
+            const bEnd = barBusyEnd(b);
+            if (overbooked.some((ov) => b.from < ov.to && bEnd > ov.from) && !map.has(barUniqueKey(b))) {
+              map.set(barUniqueKey(b), `Пересечение запусков на «${gen?.name || `#${genId}`}»`);
+            }
+          }
+        }
+      }
+    }
+
+    const clusterEvents: { t: number; delta: number }[] = [];
+    const activeCandidates: TimelineBar[] = [];
+    const seenPoolIds = new Set<number>();
+
+    for (const b of data.bars) {
+      if (b.historical) continue;
+      const bEnd = barBusyEnd(b);
+      if (bEnd <= b.from) continue;
+      if (b.generatorId == null) {
+        if (b.scheduleId != null && seenPoolIds.has(b.scheduleId)) continue;
+        if (b.scheduleId != null) seenPoolIds.add(b.scheduleId);
+        const demand = Math.max(1, b.count || 1);
+        clusterEvents.push({ t: b.from, delta: demand }, { t: bEnd, delta: -demand });
+        activeCandidates.push(b);
+      } else {
+        clusterEvents.push({ t: b.from, delta: 1 }, { t: bEnd, delta: -1 });
+        activeCandidates.push(b);
+      }
+    }
+
+    if (clusterEvents.length > 0) {
+      clusterEvents.sort((a, b) => a.t - b.t || a.delta - b.delta);
+      let curDemand = 0;
+      let overStart: number | null = null;
+      const overWindows: { from: number; to: number }[] = [];
+
+      for (let i = 0; i < clusterEvents.length; ) {
+        const t = clusterEvents[i].t;
+        const prev = curDemand;
+        while (i < clusterEvents.length && clusterEvents[i].t === t) {
+          curDemand += clusterEvents[i].delta;
+          i++;
+        }
+        if (prev <= totalOnlineSlots && curDemand > totalOnlineSlots) {
+          overStart = t;
+        } else if (prev > totalOnlineSlots && curDemand <= totalOnlineSlots && overStart !== null) {
+          if (t > overStart) overWindows.push({ from: overStart, to: t });
+          overStart = null;
+        }
+      }
+
+      if (overWindows.length > 0) {
+        for (const b of activeCandidates) {
+          if (b.kind !== 'scheduled') continue;
+          const bKey = barUniqueKey(b);
+          if (map.has(bKey)) continue;
+          const bEnd = barBusyEnd(b);
+          if (overWindows.some((ov) => b.from < ov.to && bEnd > ov.from)) {
+            map.set(bKey, `Недостаточно слотов в пуле (доступно ${totalOnlineSlots})`);
+          }
+        }
+      }
+    }
+
+    return map;
+  }, [data, barsByGenerator]);
+
+  const conflictCount = useMemo(() => {
+    if (conflictsByBarKey.size === 0 || !data?.bars) return 0;
+    const uniq = new Set<string>();
+    for (const b of data.bars) {
+      const k = barUniqueKey(b);
+      if (conflictsByBarKey.has(k)) {
+        uniq.add(b.scheduleId != null ? `s:${b.scheduleId}` : b.runId != null ? `r:${b.runId}` : k);
+      }
+    }
+    return uniq.size;
+  }, [conflictsByBarKey, data?.bars]);
+
   const freeAt = useCallback(
     (startMs: number) => {
       if (!data) {
@@ -442,7 +559,6 @@ export const ScheduleTimeline = React.memo(function ScheduleTimeline({
       const freeIds = new Set<number>();
       let online = 0;
 
-      // События изменения доступности кластера в окне [startMs, busyEndMs)
       const deltaMap = new Map<number, { freeDelta: number; poolDelta: number }>();
       const addClusterDelta = (t: number, freeDelta: number, poolDelta: number) => {
         const entry = deltaMap.get(t);
@@ -555,7 +671,6 @@ export const ScheduleTimeline = React.memo(function ScheduleTimeline({
     return { left: full.left + labelCol, width: Math.max(1, full.width - labelCol) };
   }, []);
 
-  // Актуальные параметры в ref, чтобы обработчики pointermove/wheel никогда не пересоздавались на каждом пикселе сдвига
   const stateRef = useRef({
     w0,
     spanMs,
@@ -597,19 +712,21 @@ export const ScheduleTimeline = React.memo(function ScheduleTimeline({
     };
   }, []);
 
-  const pickTimeFromClientX = useCallback((clientX: number, cachedRect?: { left: number; width: number } | null) => {
-    const { w0: curW0, spanMs: curSpan, interactive: isInter, onSelectLocalAt: cb } = stateRef.current;
-    if (!isInter || !cb) return;
-    const rect = cachedRect || measureTrackRect();
-    if (!rect || rect.width <= 0) return;
-    const frac = Math.min(1, Math.max(0, (clientX - rect.left) / rect.width));
-    const rawMs = Math.round((curW0 + frac * curSpan) / STEP_MS) * STEP_MS;
-    const clamped = Math.max(rawMs, ceil5(Date.now() + LEAD_MS));
-    setExtraWarn(null);
-    cb(toLocalDatetimeValue(clamped));
-  }, [measureTrackRect]);
+  const pickTimeFromClientX = useCallback(
+    (clientX: number, cachedRect?: { left: number; width: number } | null) => {
+      const { w0: curW0, spanMs: curSpan, interactive: isInter, onSelectLocalAt: cb } = stateRef.current;
+      if (!isInter || !cb) return;
+      const rect = cachedRect || measureTrackRect();
+      if (!rect || rect.width <= 0) return;
+      const frac = Math.min(1, Math.max(0, (clientX - rect.left) / rect.width));
+      const rawMs = Math.round((curW0 + frac * curSpan) / STEP_MS) * STEP_MS;
+      const clamped = Math.max(rawMs, ceil5(Date.now() + LEAD_MS));
+      setExtraWarn(null);
+      cb(toLocalDatetimeValue(clamped));
+    },
+    [measureTrackRect]
+  );
 
-  // Плавное перетаскивание шкалы через rAF без переподписки listener'ов на каждом кадре
   useEffect(() => {
     if (!pickingTime && !panning) return;
 
@@ -643,7 +760,6 @@ export const ScheduleTimeline = React.memo(function ScheduleTimeline({
     };
   }, [pickingTime, panning, pickTimeFromClientX, schedulePinnedUpdate]);
 
-  // Нативный non-passive обработчик колеса/тачпада с rAF-коалесингом (исключает предупреждения passive event и рывки)
   useEffect(() => {
     const el = canvasBoxRef.current;
     if (!el) return;
@@ -714,7 +830,7 @@ export const ScheduleTimeline = React.memo(function ScheduleTimeline({
       }
     }
     const needN = pickedGeneratorIds.length > 0 ? pickedGeneratorIds.length : Math.max(1, neededCount || 1);
-    setExtraWarn(`В ближайшие 7 дней не нашлось окна, когда свободно ${needN} генераторов.`);
+    setExtraWarn(`В ближайшие 7 дней нет свободного окна на ${needN} ген.`);
   };
 
   const selectedBar = useMemo(() => {
@@ -746,14 +862,16 @@ export const ScheduleTimeline = React.memo(function ScheduleTimeline({
     if (r <= 0 || l >= 100 || r <= l) return null;
     const widthPct = Math.max(0.45, r - l);
     const key = b.runId ? `r${b.runId}` : `s${b.scheduleId}`;
+    const bKey = barUniqueKey(b);
+    const conflictMsg = conflictsByBarKey.get(bKey);
+    const hasConflict = Boolean(conflictMsg);
     const isSel = shownKey === key;
-    const vis = barVisualStyle(b);
+    const vis = barVisualStyle(b, hasConflict);
 
     return (
       <div
-        key={barUniqueKey(b)}
+        key={bKey}
         onPointerDown={(e) => {
-          // Если зажат Shift — позволяем тянуть шкалу даже поверх полосы
           if (e.shiftKey) return;
           e.stopPropagation();
         }}
@@ -781,15 +899,17 @@ export const ScheduleTimeline = React.memo(function ScheduleTimeline({
         style={{
           left: `${l}%`,
           width: `${Math.min(100 - l, widthPct)}%`,
-          background: vis.bg,
         }}
-        className={`absolute top-[3px] bottom-[3px] z-10 rounded px-1.5 text-[11px] leading-[22px] font-medium text-white truncate select-none ${
-          vis.borderCls
-        } ${panning || pickingTime ? 'pointer-events-none' : 'cursor-pointer hover:brightness-110'} ${
-          b.historical ? 'opacity-85' : 'shadow-2xs'
-        } ${isSel ? 'ring-2 ring-slate-900 dark:ring-white z-20 opacity-100' : ''}`}
+        className={cn(
+          'absolute top-[3px] bottom-[3px] z-10 flex items-center gap-1 rounded-[4px] px-1.5 text-[11px] leading-none font-medium truncate select-none transition-opacity',
+          vis.cls,
+          panning || pickingTime ? 'pointer-events-none' : 'cursor-pointer hover:brightness-105',
+          b.historical && 'opacity-80',
+          isSel && 'ring-2 ring-slate-900 dark:ring-white z-20 opacity-100'
+        )}
       >
-        {customText || b.label}
+        {hasConflict && <AlertTriangle className="h-3 w-3 shrink-0 text-amber-200" />}
+        <span className="truncate">{customText || b.label}</span>
       </div>
     );
   };
@@ -799,121 +919,117 @@ export const ScheduleTimeline = React.memo(function ScheduleTimeline({
   const nowVisible = !!data && data.nowMs >= w0 && data.nowMs <= w1;
   const nowLeftPct = data ? pct(data.nowMs) : 0;
 
+  const hoveredConflict = hoveredBar ? conflictsByBarKey.get(barUniqueKey(hoveredBar)) : null;
+  const selectedConflict = selectedBar ? conflictsByBarKey.get(barUniqueKey(selectedBar)) : null;
+
   return (
-    <div ref={containerRef} className="relative space-y-2">
-      {/* Шапка таймлайна с навигацией по времени и масштабом */}
+    <div ref={containerRef} className="relative space-y-2.5">
+      {/* Шапка таймлайна: окно дат, индикатор конфликтов, навигация и масштаб */}
       <div className="flex flex-wrap items-center justify-between gap-2">
         <div className="flex flex-wrap items-center gap-2">
-          <div className="text-sm font-semibold text-slate-900 dark:text-slate-100 flex items-center gap-1.5">
-            <BarChart3 className="h-4 w-4 text-indigo-600 dark:text-indigo-400" />
-            <span>Занятость генераторов</span>
-          </div>
-          <span className="rounded-md bg-slate-100 dark:bg-[#1f2940] px-2 py-0.5 font-mono text-[11px] font-medium text-slate-700 dark:text-slate-200 tabular-nums">
+          <span className="text-xs font-semibold uppercase tracking-wider text-slate-500 dark:text-slate-400">
+            Таймлайн генераторов
+          </span>
+          <span className="rounded-md border border-slate-200/90 bg-slate-50 px-2 py-0.5 font-mono text-[11px] font-medium text-slate-700 dark:border-[#243047] dark:bg-[#151d2c] dark:text-slate-200 tabular-nums">
             {dm(w0)} — {dm(w1)}
           </span>
-          <span className="hidden xl:inline text-[11px] text-slate-400 dark:text-slate-500">
-            {interactive ? 'клик — старт · Shift+тянуть — прокрутка' : 'тяните мышью или Shift+колесо для прокрутки'}
-          </span>
+          {conflictCount > 0 && (
+            <Badge variant="danger" dot>
+              Конфликтов: {conflictCount}
+            </Badge>
+          )}
         </div>
 
         <div className="flex flex-wrap items-center gap-1.5">
-          {/* Кнопки прокрутки по времени */}
-          <div className="inline-flex items-center rounded-lg border border-slate-300 dark:border-[#344262] bg-white dark:bg-[#182032] overflow-hidden">
+          {/* Сдвиг окна по времени */}
+          <div className="inline-flex items-center rounded-lg border border-slate-200/95 bg-white dark:border-[#243047] dark:bg-[#151d2c] overflow-hidden">
             <button
               type="button"
-              title="Назад на целый экран"
+              title="Назад на экран"
               onClick={() => shiftWindow(-1)}
-              className="px-1.5 py-1 text-slate-600 dark:text-slate-300 hover:bg-slate-50 dark:hover:bg-[#232f48] border-r border-slate-200 dark:border-[#2d3a56] cursor-pointer"
+              className="px-1.5 py-1 text-slate-500 hover:bg-slate-100 hover:text-slate-900 dark:text-slate-400 dark:hover:bg-[#1e283d] dark:hover:text-white border-r border-slate-200/80 dark:border-[#243047] cursor-pointer"
             >
               <ChevronsLeft className="h-3.5 w-3.5" />
             </button>
             <button
               type="button"
-              title="Назад на четверть окна"
+              title="Назад на 25%"
               onClick={() => shiftWindow(-0.25)}
-              className="px-1.5 py-1 text-slate-600 dark:text-slate-300 hover:bg-slate-50 dark:hover:bg-[#232f48] border-r border-slate-200 dark:border-[#2d3a56] cursor-pointer"
+              className="px-1.5 py-1 text-slate-500 hover:bg-slate-100 hover:text-slate-900 dark:text-slate-400 dark:hover:bg-[#1e283d] dark:hover:text-white border-r border-slate-200/80 dark:border-[#243047] cursor-pointer"
             >
               <ChevronLeft className="h-3.5 w-3.5" />
             </button>
             <button
               type="button"
               onClick={handleResetToNow}
-              className={`inline-flex items-center gap-1 px-2.5 py-1 text-xs font-medium border-r border-slate-200 dark:border-[#2d3a56] transition-colors cursor-pointer ${
+              className={cn(
+                'inline-flex items-center gap-1 px-2.5 py-1 text-[11px] font-medium border-r border-slate-200/80 dark:border-[#243047] transition-colors cursor-pointer',
                 isPanned
-                  ? 'bg-indigo-50 text-indigo-700 dark:bg-indigo-500/20 dark:text-indigo-200 font-semibold hover:bg-indigo-100 dark:hover:bg-indigo-500/30'
-                  : 'text-slate-600 dark:text-slate-300 hover:bg-slate-50 dark:hover:bg-[#232f48]'
-              }`}
+                  ? 'bg-indigo-50 text-indigo-700 font-semibold hover:bg-indigo-100 dark:bg-indigo-500/20 dark:text-indigo-200 dark:hover:bg-indigo-500/30'
+                  : 'text-slate-600 hover:bg-slate-100 dark:text-slate-300 dark:hover:bg-[#1e283d]'
+              )}
             >
               <Crosshair className="h-3 w-3" />
               Сейчас
             </button>
             <button
               type="button"
-              title="Вперёд на четверть окна"
+              title="Вперёд на 25%"
               onClick={() => shiftWindow(0.25)}
-              className="px-1.5 py-1 text-slate-600 dark:text-slate-300 hover:bg-slate-50 dark:hover:bg-[#232f48] border-r border-slate-200 dark:border-[#2d3a56] cursor-pointer"
+              className="px-1.5 py-1 text-slate-500 hover:bg-slate-100 hover:text-slate-900 dark:text-slate-400 dark:hover:bg-[#1e283d] dark:hover:text-white border-r border-slate-200/80 dark:border-[#243047] cursor-pointer"
             >
               <ChevronRight className="h-3.5 w-3.5" />
             </button>
             <button
               type="button"
-              title="Вперёд на целый экран"
+              title="Вперёд на экран"
               onClick={() => shiftWindow(1)}
-              className="px-1.5 py-1 text-slate-600 dark:text-slate-300 hover:bg-slate-50 dark:hover:bg-[#232f48] cursor-pointer"
+              className="px-1.5 py-1 text-slate-500 hover:bg-slate-100 hover:text-slate-900 dark:text-slate-400 dark:hover:bg-[#1e283d] dark:hover:text-white cursor-pointer"
             >
               <ChevronsRight className="h-3.5 w-3.5" />
             </button>
           </div>
 
-          {/* Переключатель масштаба */}
-          <div className="inline-flex rounded-lg border border-slate-300 dark:border-[#344262] bg-white dark:bg-[#182032] overflow-hidden">
-            {SCALES.map((s) => (
-              <button
-                key={s.h}
-                type="button"
-                onClick={() => setHours(s.h)}
-                className={`px-2 py-1 text-xs font-medium transition-colors border-r last:border-r-0 border-slate-200 dark:border-[#2d3a56] cursor-pointer ${
-                  hours === s.h
-                    ? 'bg-slate-800 text-white dark:bg-indigo-500 dark:text-white'
-                    : 'text-slate-600 dark:text-slate-300 hover:bg-slate-50 dark:hover:bg-[#232f48]'
-                }`}
-              >
-                {s.label}
-              </button>
-            ))}
-          </div>
+          {/* Горизонт масштаба */}
+          <SegmentedControl
+            size="xs"
+            value={String(hours)}
+            onChange={(next) => setHours(Number(next))}
+            options={SCALE_OPTIONS}
+          />
 
           {interactive && (
-            <Button variant="outline" size="xs" onClick={handleFindNextFree} className="border-indigo-300 text-indigo-700 dark:text-indigo-300">
+            <Button variant="outline" size="xs" onClick={handleFindNextFree}>
               <Search className="h-3 w-3" />
-              Ближайшее свободное
+              Ближайшее окно
             </Button>
           )}
         </div>
       </div>
 
-      {/* Полотно таймлайна */}
+      {/* Инженерное полотно Ганта */}
       <div
         ref={canvasBoxRef}
-        className="rounded-xl border border-slate-200 dark:border-[#2b3752] bg-white dark:bg-[#111724] p-1 select-none overflow-hidden"
+        className="rounded-xl border border-slate-200/95 bg-white dark:border-[#232e44] dark:bg-[#0d121d] select-none overflow-hidden"
       >
         {!data ? (
-          <div className="p-3 text-xs text-slate-400">
-            {isError ? 'Не удалось загрузить занятость генераторов.' : 'Загрузка…'}
+          <div className="px-4 py-6 text-center text-xs text-slate-400 dark:text-slate-500">
+            {isError ? 'Не удалось загрузить занятость генераторов.' : 'Загрузка шкалы занятости…'}
           </div>
         ) : (
           <div ref={trackAreaRef} className="relative max-h-[520px] overflow-y-auto text-xs">
-            {/* Верхняя ось времени */}
+            {/* Верхняя липкая шкала времени */}
             <div
               onPointerDown={(e) => {
                 if (e.button !== 0 && e.pointerType === 'mouse') return;
                 beginTrackDrag(e.clientX, 'pan');
               }}
-              className={`sticky top-0 z-20 flex h-[28px] items-stretch bg-slate-50/95 dark:bg-[#182032]/95 border-b border-slate-200 dark:border-[#2b3752] ${
+              className={cn(
+                'sticky top-0 z-20 flex h-7 items-stretch bg-slate-50/95 dark:bg-[#131a29]/95 border-b border-slate-200/90 dark:border-[#232e44]',
                 panning ? 'cursor-grabbing' : 'cursor-grab'
-              }`}
+              )}
             >
-              <div className="w-40 sm:w-48 shrink-0 px-2 pt-1.5 text-[11px] font-semibold text-slate-500 dark:text-slate-400 border-r border-slate-200/80 dark:border-[#2b3752]">
+              <div className="w-40 sm:w-48 shrink-0 px-2.5 flex items-center text-[11px] font-semibold uppercase tracking-wider text-slate-500 dark:text-slate-400 border-r border-slate-200/90 dark:border-[#232e44]">
                 Генератор
               </div>
               <div className="relative flex-1 min-w-0 overflow-hidden">
@@ -921,7 +1037,7 @@ export const ScheduleTimeline = React.memo(function ScheduleTimeline({
                   <div
                     key={`axis-tick-${idx}`}
                     style={{ left: `${pct(t)}%` }}
-                    className="absolute top-1.5 -translate-x-1/2 text-[11px] font-medium text-slate-600 dark:text-slate-300 whitespace-nowrap tabular-nums pointer-events-none"
+                    className="absolute inset-y-0 flex items-center -translate-x-1/2 text-[11px] font-mono font-medium text-slate-500 dark:text-slate-400 whitespace-nowrap tabular-nums pointer-events-none"
                   >
                     {hours >= 24 ? dm(t) : hm(t)}
                   </div>
@@ -929,15 +1045,15 @@ export const ScheduleTimeline = React.memo(function ScheduleTimeline({
                 {nowVisible && (
                   <div
                     style={{ left: `${nowLeftPct}%` }}
-                    className="absolute top-0.5 -translate-x-1/2 rounded bg-rose-600 px-1 py-0 text-[9px] font-bold text-white shadow-2xs pointer-events-none"
+                    className="absolute top-1 -translate-x-1/2 rounded-xs bg-rose-600 px-1.5 py-px text-[9px] font-semibold uppercase tracking-wide text-white pointer-events-none"
                   >
-                    сейчас
+                    Сейчас
                   </div>
                 )}
               </div>
             </div>
 
-            {/* Область строк с единым общим слоем вертикальной сетки (в 10 раз меньше DOM-узлов при сдвиге) */}
+            {/* Дорожки генераторов со сквозной сеткой */}
             <div
               onPointerDown={(e) => {
                 if (e.button !== 0 && e.pointerType === 'mouse') return;
@@ -947,39 +1063,40 @@ export const ScheduleTimeline = React.memo(function ScheduleTimeline({
                   beginTrackDrag(e.clientX, 'pick');
                 }
               }}
-              className={`relative ${
+              className={cn(
+                'relative touch-none',
                 interactive ? 'cursor-crosshair' : panning ? 'cursor-grabbing' : 'cursor-grab'
-              } touch-none`}
+              )}
             >
-              {/* Единый сквозной слой сетки и маркера «сейчас» поверх дорожек */}
               {(poolRows.length > 0 || data.generators.length > 0) && (
                 <div className="pointer-events-none absolute inset-y-0 left-40 sm:left-48 right-0 z-[5] overflow-hidden">
                   {ticks.map((t, idx) => (
                     <div
                       key={`grid-line-${idx}`}
                       style={{ left: `${pct(t)}%` }}
-                      className="absolute inset-y-0 w-px bg-slate-200/80 dark:bg-[#243049]"
+                      className="absolute inset-y-0 w-px bg-slate-200/75 dark:bg-[#1e283c]"
                     />
                   ))}
                   {nowVisible && (
                     <div
                       style={{ left: `${nowLeftPct}%` }}
-                      className="absolute inset-y-0 w-[2px] bg-rose-600/85 z-20"
+                      className="absolute inset-y-0 w-px bg-rose-500 dark:bg-rose-400 z-20"
                     />
                   )}
                 </div>
               )}
 
-              {/* Запланированные «любые свободные» */}
+              {/* Строки пула («любые свободные») */}
               {poolRows.map((b) => (
-                <div key={`pool-${b.scheduleId}`} className="flex h-[28px] items-stretch">
+                <div key={`pool-${b.scheduleId}`} className="flex h-8 items-stretch">
                   <div
-                    className="w-40 sm:w-48 shrink-0 truncate px-2 pt-1.5 font-semibold text-amber-700 dark:text-amber-300 border-r border-slate-200/70 dark:border-[#2b3752] bg-amber-50/30 dark:bg-amber-500/10"
-                    title="Запись расписания займёт любые свободные генераторы на момент старта"
+                    className="w-40 sm:w-48 shrink-0 truncate px-2.5 flex items-center gap-1.5 text-[11px] font-medium text-amber-800 dark:text-amber-300 border-r border-b border-slate-200/80 dark:border-[#1f293d] bg-amber-50/45 dark:bg-amber-500/10 tabular-nums"
+                    title="Запись займёт любые свободные генераторы в момент старта"
                   >
-                    любые свободные ×{b.count}
+                    <StatusDot tone="warning" className="h-1.5 w-1.5" />
+                    <span className="truncate">Пул свободных ×{b.count}</span>
                   </div>
-                  <div className="relative flex-1 min-w-0 bg-slate-50/90 dark:bg-[#131b2b] border-b border-slate-200/70 dark:border-[#232e46] overflow-hidden">
+                  <div className="relative flex-1 min-w-0 bg-amber-50/15 dark:bg-[#101624] border-b border-slate-200/80 dark:border-[#1f293d] overflow-hidden">
                     {renderBar(b, `${b.label} · ×${b.count}`)}
                   </div>
                 </div>
@@ -987,31 +1104,40 @@ export const ScheduleTimeline = React.memo(function ScheduleTimeline({
 
               {/* Строки конкретных генераторов */}
               {data.generators.length === 0 ? (
-                <div className="p-3 text-xs text-slate-400">Серверов нет.</div>
+                <div className="px-4 py-5 text-center text-xs text-slate-400 dark:text-slate-500">
+                  Генераторы не зарегистрированы
+                </div>
               ) : (
                 data.generators.map((g) => {
                   const rowBars = barsByGenerator.get(g.id) || [];
                   return (
-                    <div key={g.id} className="flex h-[28px] items-stretch">
+                    <div key={g.id} className="flex h-8 items-stretch">
                       <div
-                        className={`w-40 sm:w-48 shrink-0 truncate px-2 pt-1.5 font-medium text-slate-700 dark:text-slate-200 border-r border-slate-200/70 dark:border-[#2b3752] flex items-center gap-1.5 ${
-                          g.online ? 'bg-white dark:bg-[#141c2c]' : 'opacity-60 bg-slate-100 dark:bg-[#0e1420]'
-                        }`}
+                        className={cn(
+                          'w-40 sm:w-48 shrink-0 px-2.5 flex items-center justify-between gap-1.5 border-r border-b border-slate-200/80 dark:border-[#1f293d]',
+                          g.online
+                            ? 'bg-white text-slate-800 dark:bg-[#111723] dark:text-slate-200'
+                            : 'bg-slate-100/80 text-slate-400 dark:bg-[#0b0f18] dark:text-slate-500'
+                        )}
                         title={`${g.name}${g.online ? '' : ' (не в сети / обслуживание)'}`}
                       >
-                        <span
-                          className={`h-1.5 w-1.5 rounded-full shrink-0 ${
-                            g.online ? 'bg-emerald-500' : 'bg-slate-400'
-                          }`}
-                        />
-                        <span className="truncate">{g.name}</span>
+                        <div className="flex items-center gap-1.5 min-w-0">
+                          <StatusDot tone={g.online ? 'success' : 'neutral'} className="h-1.5 w-1.5" />
+                          <span className="truncate font-medium text-xs">{g.name}</span>
+                        </div>
+                        {g.slots > 1 && (
+                          <span className="text-[10px] font-mono text-slate-400 dark:text-slate-500 tabular-nums shrink-0">
+                            ×{g.slots}
+                          </span>
+                        )}
                       </div>
                       <div
-                        className={`relative flex-1 min-w-0 border-b border-slate-200/70 dark:border-[#232e46] overflow-hidden ${
+                        className={cn(
+                          'relative flex-1 min-w-0 border-b border-slate-200/80 dark:border-[#1f293d] overflow-hidden',
                           g.online
-                            ? 'bg-slate-50/70 dark:bg-[#121928]'
-                            : 'bg-slate-100/90 dark:bg-[#0c111b]'
-                        }`}
+                            ? 'bg-white dark:bg-[#0e1420]'
+                            : 'bg-slate-100/70 dark:bg-[#090d14]'
+                        )}
                       >
                         {rowBars.map((b) => renderBar(b))}
                       </div>
@@ -1020,7 +1146,7 @@ export const ScheduleTimeline = React.memo(function ScheduleTimeline({
                 })
               )}
 
-              {/* Оверлей выбранного интервала в режиме планирования */}
+              {/* Оверлей выбранного интервала в интерактивном режиме */}
               {interactive && selectionState && selectionState.r > 0 && selectionState.l < 100 && (
                 <div className="pointer-events-none absolute inset-y-0 left-40 sm:left-48 right-0 z-[15] overflow-hidden">
                   <div
@@ -1028,11 +1154,12 @@ export const ScheduleTimeline = React.memo(function ScheduleTimeline({
                       left: `${Math.max(0, selectionState.l)}%`,
                       width: `${Math.min(100, selectionState.r) - Math.max(0, selectionState.l)}%`,
                     }}
-                    className={`absolute inset-y-0 rounded border-2 ${
+                    className={cn(
+                      'absolute inset-y-0 border-x-2',
                       selectionState.ok
-                        ? 'border-emerald-600 bg-emerald-500/20'
-                        : 'border-rose-600 bg-rose-500/20'
-                    }`}
+                        ? 'border-emerald-500 bg-emerald-500/15'
+                        : 'border-rose-500 bg-rose-500/15'
+                    )}
                   />
                 </div>
               )}
@@ -1041,7 +1168,7 @@ export const ScheduleTimeline = React.memo(function ScheduleTimeline({
         )}
       </div>
 
-      {/* Всплывающий тултип при наведении на полосу (координаты двигаются через DOM ref без ререндера сетки) */}
+      {/* Всплывающий тултип */}
       {hoveredBar && !panning && !pickingTime && (
         <div
           ref={tooltipRef}
@@ -1049,184 +1176,194 @@ export const ScheduleTimeline = React.memo(function ScheduleTimeline({
             left: hoverCoordsRef.current.left,
             top: hoverCoordsRef.current.top,
           }}
-          className="pointer-events-none absolute z-40 w-72 rounded-xl bg-slate-900/95 px-3 py-2 text-[11px] text-slate-100 shadow-xl ring-1 ring-white/10 space-y-1"
+          className="pointer-events-none absolute z-40 w-72 rounded-lg border border-slate-700/90 bg-slate-900/95 dark:border-[#2d3a54] dark:bg-[#0b0f18]/95 px-3 py-2 text-[11px] text-slate-100 shadow-md space-y-1"
         >
           <div className="flex items-center justify-between gap-2">
-            <span className="font-bold text-white truncate">{hoveredBar.script}</span>
-            <span className="rounded bg-white/15 px-1.5 py-0.5 text-[10px] font-medium shrink-0">
-              {barVisualStyle(hoveredBar).badgeLabel}
+            <span className="font-semibold text-white truncate">{hoveredBar.script}</span>
+            <span className="rounded bg-white/10 px-1.5 py-0.5 text-[10px] font-medium shrink-0">
+              {barVisualStyle(hoveredBar, Boolean(hoveredConflict)).badgeLabel}
             </span>
           </div>
+          {hoveredConflict && (
+            <div className="flex items-center gap-1 text-amber-300 font-medium">
+              <AlertTriangle className="h-3 w-3 shrink-0" />
+              <span>{hoveredConflict}</span>
+            </div>
+          )}
           {hoveredBar.profile && <div className="text-indigo-200 truncate">Профиль: {hoveredBar.profile}</div>}
-          <div className="font-mono text-slate-300">
+          <div className="font-mono text-slate-300 tabular-nums">
             {dm(hoveredBar.from)} — {dm(hoveredBar.to)} (~
             {Math.max(1, Math.round((hoveredBar.to - hoveredBar.from) / 60_000))} мин)
           </div>
-          {hoveredBar.genNames && <div className="text-slate-300 truncate">Серверы: {hoveredBar.genNames}</div>}
-          {hoveredBar.by && <div className="text-slate-400">Назначил: {hoveredBar.by}</div>}
+          {hoveredBar.genNames && <div className="text-slate-300 truncate">Генераторы: {hoveredBar.genNames}</div>}
+          {hoveredBar.by && <div className="text-slate-400">Автор: {hoveredBar.by}</div>}
         </div>
       )}
 
-      {/* Подсказка проверки доступности генераторов */}
+      {/* Интерактивный статус проверки окна */}
       {interactive && data && (
-        <div className="text-xs">
+        <div className="text-xs tabular-nums">
           {selectionState ? (
             selectionState.ok ? (
               <span className="text-emerald-700 dark:text-emerald-400 font-medium">
                 ✓ {dm(selectionState.startMs)} — {hm(selectionState.runEnd)} (~{Math.round(durationSecVal / 60)} мин):
-                свободно {selectionState.avail} из {selectionState.online} генераторов в сети, нужно {selectionState.need}
-                {selectionState.pool > 0 ? ` (уже запланировано на это время: ${selectionState.pool})` : ''}.
-                {(selectionState.r < 0 || selectionState.l > 100) && ' (выбранное время вне текущего экрана)'}
+                доступно {selectionState.avail} из {selectionState.online} ген. (требуется {selectionState.need}
+                {selectionState.pool > 0 ? `, в пуле забронировано: ${selectionState.pool}` : ''}).
+                {(selectionState.r < 0 || selectionState.l > 100) && ' [вне текущего экрана]'}
               </span>
             ) : (
               <span className="text-rose-600 dark:text-rose-400 font-medium">
                 ✗ {dm(selectionState.startMs)} — {hm(selectionState.runEnd)} (~{Math.round(durationSecVal / 60)} мин):{' '}
                 {selectionState.bad.length > 0
-                  ? `заняты или не в сети: ${selectionState.bad
+                  ? `недоступны: ${selectionState.bad
                       .map((gid) => data.generators.find((g) => g.id === gid)?.name || `#${gid}`)
                       .join(', ')}`
-                  : `свободно ${selectionState.avail}, нужно ${selectionState.need}${
-                      selectionState.pool > 0 ? ` (запланировано другими запусками: ${selectionState.pool})` : ''
+                  : `свободно ${selectionState.avail}, требуется ${selectionState.need}${
+                      selectionState.pool > 0 ? ` (в пуле: ${selectionState.pool})` : ''
                     }`}
-                . Запуск будет пропущен — выберите другое время или нажмите «Ближайшее свободное».
+                . Выберите другое окно или нажмите «Ближайшее окно».
               </span>
             )
           ) : queuePosition === 'front' ? (
             <span className="text-indigo-700 dark:text-indigo-300 font-medium">
-              Тест встанет в начало очереди сразу после текущего запуска (~{Math.round(durationSecVal / 60)} мин).
+              Встанет первым в очередь после текущего запуска (~{Math.round(durationSecVal / 60)} мин).
             </span>
           ) : queuePosition === 'back' ? (
             <span className="text-indigo-700 dark:text-indigo-300 font-medium">
-              Тест встанет в конец очереди после всех ожидающих (~{Math.round(durationSecVal / 60)} мин).
+              Встанет в конец очереди после всех ожидающих (~{Math.round(durationSecVal / 60)} мин).
             </span>
           ) : (
             <span className="text-slate-500 dark:text-slate-400">
-              Время не выбрано — подберётся ближайшее свободное окно. Длительность: ~{Math.round(durationSecVal / 60)} мин.
+              Кликните по шкале для выбора старта (~{Math.round(durationSecVal / 60)} мин) или оставьте автоподбор.
             </span>
           )}
           {extraWarn && <div className="text-amber-700 dark:text-amber-400 mt-0.5">{extraWarn}</div>}
         </div>
       )}
 
-      {/* Легенда */}
-      <div className="flex flex-wrap items-center gap-3.5 text-[11px] text-slate-500 dark:text-slate-400">
-        <span className="inline-flex items-center gap-1">
-          <i className="inline-block w-3.5 h-2.5 rounded-[2px] bg-indigo-600" />
-          идёт сейчас
-        </span>
-        <span className="inline-flex items-center gap-1">
-          <i className="inline-block w-3.5 h-2.5 rounded-[2px] bg-orange-600" />
-          запланирован
-        </span>
-        <span className="inline-flex items-center gap-1">
-          <i className="inline-block w-3.5 h-2.5 rounded-[2px] bg-emerald-600 opacity-85" />
-          завершён (история)
-        </span>
-        <span className="inline-flex items-center gap-1">
-          <i className="inline-block w-3.5 h-2.5 rounded-[2px] border border-slate-300 dark:border-[#344262] bg-slate-200 dark:bg-[#0c111b]" />
-          не в сети / обслуживание
-        </span>
-        {interactive && (
-          <span className="inline-flex items-center gap-1">
-            <i className="inline-block w-3.5 h-2.5 rounded-[2px] border-2 border-emerald-600 bg-emerald-500/25" />
-            ваш запуск
+      {/* Компактная легенда + подсказка навигации */}
+      <div className="flex flex-wrap items-center justify-between gap-2 text-[11px] text-slate-500 dark:text-slate-400">
+        <div className="flex flex-wrap items-center gap-3">
+          <span className="inline-flex items-center gap-1.5">
+            <i className="inline-block w-3 h-2 rounded-[2px] bg-indigo-600 dark:bg-indigo-500" />
+            выполняется
           </span>
-        )}
-        <span className="inline-flex items-center gap-1">
-          <i className="inline-block w-[3px] h-2.5 rounded-[1px] bg-rose-600" />
-          сейчас
+          <span className="inline-flex items-center gap-1.5">
+            <i className="inline-block w-3 h-2 rounded-[2px] bg-amber-600 dark:bg-amber-500" />
+            в очереди
+          </span>
+          <span className="inline-flex items-center gap-1.5">
+            <i className="inline-block w-3 h-2 rounded-[2px] bg-emerald-600/85" />
+            завершён
+          </span>
+          <span className="inline-flex items-center gap-1.5">
+            <i className="inline-block w-3 h-2 rounded-[2px] bg-rose-600 ring-1 ring-amber-300" />
+            конфликт / ошибка
+          </span>
+          {interactive && (
+            <span className="inline-flex items-center gap-1.5">
+              <i className="inline-block w-3 h-2 rounded-[2px] border border-emerald-500 bg-emerald-500/20" />
+              выбранное окно
+            </span>
+          )}
+          <span className="inline-flex items-center gap-1.5">
+            <i className="inline-block w-px h-2.5 bg-rose-500" />
+            сейчас
+          </span>
+        </div>
+        <span className="hidden lg:inline text-[11px] text-slate-400 dark:text-slate-500">
+          {interactive ? 'Клик — выбор времени · Shift+перетаскивание — панорама' : 'Перетаскивание или Shift+колесо — панорама · Ctrl+колесо — масштаб'}
         </span>
       </div>
 
-      {/* Карточка подробностей выбранной полосы */}
+      {/* Инспектор выбранного блока */}
       {selectedBar && (
-        <div className="rounded-xl border border-slate-200 dark:border-[#2c3854] bg-slate-50/80 dark:bg-[#151d2e] px-3.5 py-2.5 text-xs">
+        <div className="rounded-xl border border-slate-200/95 bg-slate-50/70 dark:border-[#232e44] dark:bg-[#111723] px-3.5 py-2.5 text-xs">
           <div className="flex items-center justify-between gap-2 mb-2">
-            <div className="flex items-center gap-2">
-              <Badge
-                variant={
-                  selectedBar.kind === 'scheduled'
-                    ? 'warning'
-                    : selectedBar.historical
-                      ? selectedBar.status === 'FAILED'
-                        ? 'danger'
-                        : 'success'
-                      : 'info'
-                }
-              >
-                {barVisualStyle(selectedBar).badgeLabel}
+            <div className="flex flex-wrap items-center gap-2">
+              <Badge variant={barVisualStyle(selectedBar, Boolean(selectedConflict)).badgeVariant} dot>
+                {barVisualStyle(selectedBar, Boolean(selectedConflict)).badgeLabel}
               </Badge>
               <strong className="text-slate-900 dark:text-slate-100">{selectedBar.script}</strong>
+              {selectedConflict && (
+                <span className="inline-flex items-center gap-1 text-[11px] font-medium text-rose-600 dark:text-rose-400">
+                  <AlertTriangle className="h-3.5 w-3.5" />
+                  {selectedConflict}
+                </span>
+              )}
             </div>
             <button
               type="button"
               onClick={() => setShownKey(null)}
-              className="rounded p-1 text-slate-400 hover:bg-slate-200 dark:hover:bg-[#25314a] hover:text-slate-700 dark:hover:text-slate-200 cursor-pointer"
+              className="rounded-md p-1 text-slate-400 hover:bg-slate-200/70 hover:text-slate-700 dark:hover:bg-[#1e283d] dark:hover:text-slate-200 cursor-pointer"
               aria-label="Закрыть"
             >
               <X className="h-3.5 w-3.5" />
             </button>
           </div>
-          <dl className="grid grid-cols-[135px_1fr] gap-x-3 gap-y-1">
-            <dt className="text-slate-500 dark:text-slate-400 font-medium">Профиль нагрузки</dt>
-            <dd className="text-slate-800 dark:text-slate-200">{selectedBar.profile || 'нагрузка скрипта'}</dd>
+          <dl className="grid grid-cols-[130px_1fr] gap-x-3 gap-y-1">
+            <dt className="text-slate-500 dark:text-slate-400">Профиль</dt>
+            <dd className="text-slate-800 dark:text-slate-200 font-medium">{selectedBar.profile || 'Базовая нагрузка'}</dd>
 
-            <dt className="text-slate-500 dark:text-slate-400 font-medium">Интервал</dt>
-            <dd className="text-slate-800 dark:text-slate-200">
+            <dt className="text-slate-500 dark:text-slate-400">Интервал</dt>
+            <dd className="text-slate-800 dark:text-slate-200 font-mono tabular-nums">
               {dm(selectedBar.from)} — {dm(selectedBar.to)} (~
               {Math.max(1, Math.round((selectedBar.to - selectedBar.from) / 60_000))} мин)
             </dd>
 
             {!!selectedBar.genCount && (
               <>
-                <dt className="text-slate-500 dark:text-slate-400 font-medium">Генераторов</dt>
-                <dd className="text-slate-800 dark:text-slate-200">
+                <dt className="text-slate-500 dark:text-slate-400">Генераторы</dt>
+                <dd className="text-slate-800 dark:text-slate-200 tabular-nums">
                   {selectedBar.genCount}
-                  {selectedBar.genNames ? `: ${selectedBar.genNames}` : ' (любые свободные на момент старта)'}
+                  {selectedBar.genNames ? `: ${selectedBar.genNames}` : ' (из свободного пула)'}
                 </dd>
               </>
             )}
 
             {selectedBar.intensity && (
               <>
-                <dt className="text-slate-500 dark:text-slate-400 font-medium">Интенсивность</dt>
-                <dd className="text-slate-800 dark:text-slate-200 font-mono">{selectedBar.intensity}</dd>
+                <dt className="text-slate-500 dark:text-slate-400">Интенсивность</dt>
+                <dd className="text-slate-800 dark:text-slate-200 font-mono tabular-nums">{selectedBar.intensity}</dd>
               </>
             )}
 
             {selectedBar.env && (
               <>
-                <dt className="text-slate-500 dark:text-slate-400 font-medium">Переменные</dt>
+                <dt className="text-slate-500 dark:text-slate-400">Переменные</dt>
                 <dd className="text-slate-800 dark:text-slate-200 font-mono whitespace-pre-wrap">{selectedBar.env}</dd>
               </>
             )}
 
             {selectedBar.by && (
               <>
-                <dt className="text-slate-500 dark:text-slate-400 font-medium">Назначил</dt>
+                <dt className="text-slate-500 dark:text-slate-400">Назначил</dt>
                 <dd className="text-slate-800 dark:text-slate-200">{selectedBar.by}</dd>
               </>
             )}
 
             {(selectedBar.runId || selectedBar.scheduleId) && (
               <>
-                <dt className="text-slate-500 dark:text-slate-400 font-medium">Переход</dt>
+                <dt className="text-slate-500 dark:text-slate-400">Действие</dt>
                 <dd>
                   {selectedBar.runId ? (
-                    <Link to={`/runs/${selectedBar.runId}`} className="text-indigo-600 dark:text-indigo-400 hover:underline font-semibold">
-                      Открыть отчёт запуска #{selectedBar.runId} →
+                    <Link
+                      to={`/runs/${selectedBar.runId}`}
+                      className="text-indigo-600 dark:text-indigo-400 hover:underline font-medium"
+                    >
+                      Открыть прогон #{selectedBar.runId} →
                     </Link>
                   ) : selectedBar.scheduleId ? (
                     onJumpToScheduleRow ? (
                       <button
                         type="button"
                         onClick={() => onJumpToScheduleRow(selectedBar.scheduleId!)}
-                        className="text-indigo-600 dark:text-indigo-400 hover:underline font-semibold cursor-pointer"
+                        className="text-indigo-600 dark:text-indigo-400 hover:underline font-medium cursor-pointer"
                       >
-                        Перейти к строке #{selectedBar.scheduleId} в очереди ↓
+                        К записи #{selectedBar.scheduleId} в таблице ↓
                       </button>
                     ) : (
-                      <Link to="/schedule" className="text-indigo-600 dark:text-indigo-400 hover:underline font-semibold">
+                      <Link to="/schedule" className="text-indigo-600 dark:text-indigo-400 hover:underline font-medium">
                         Запись расписания #{selectedBar.scheduleId}
                       </Link>
                     )

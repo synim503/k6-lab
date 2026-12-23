@@ -1,19 +1,30 @@
-import React, { useEffect, useMemo, useState } from 'react';
+import { useEffect, useMemo, useState } from 'react';
 import { Link } from 'react-router-dom';
 import { useMutation, useQuery, useQueryClient } from '@tanstack/react-query';
 import { toast } from 'sonner';
 import { apiFetch } from '@/lib/api';
 import { useAuth } from '@/context/AuthContext';
 import { useConfirm } from '@/components/ui/ConfirmContext';
-import { Badge, Button, Card, CardBody, CardHeader, Input, Spinner } from '@/components/ui/primitives';
+import {
+  Badge,
+  Button,
+  Card,
+  CardBody,
+  CardHeader,
+  EmptyState,
+  Input,
+  PageHeader,
+  SegmentedControl,
+  Select,
+  Spinner,
+  Switch,
+  Textarea,
+} from '@/components/ui/primitives';
 import {
   ArrowLeft,
-  Bot,
   Check,
   Copy,
   Download,
-  Eye,
-  KeyRound,
   Lock,
   Play,
   Plus,
@@ -21,8 +32,6 @@ import {
   Search,
   Settings,
   ShieldAlert,
-  ShieldCheck,
-  Sparkles,
   Terminal,
   Trash2,
 } from 'lucide-react';
@@ -84,24 +93,26 @@ interface McpInfoResponse {
   resources: { uri: string; name: string; description: string; mimeType: string }[];
 }
 
+type ClientSnippetTab = 'cursor' | 'claude' | 'vscode' | 'antigravity' | 'curl';
+
 const ROLE_LABELS: Record<string, string> = {
   VIEWER: 'VIEWER · Только чтение и аналитика',
-  USER: 'USER · Инженер НТ (запуски, скрипты, отчёты)',
+  USER: 'USER · Запуски, скрипты, отчёты',
   ADMIN: 'ADMIN · Полный доступ + инфраструктура',
 };
 
-const CATEGORY_META: Record<string, { label: string }> = {
-  all: { label: 'Все инструменты' },
-  analytics: { label: 'Аналитика и отчёты' },
-  runs: { label: 'Управление запусками' },
-  constructor: { label: 'Конструктор тестов' },
-  infra: { label: 'Инфраструктура' },
+const CATEGORY_META: Record<string, string> = {
+  all: 'Все',
+  analytics: 'Аналитика',
+  runs: 'Запуски',
+  constructor: 'Конструктор',
+  infra: 'Инфра',
 };
 
 function roleBadgeVariant(role: string) {
   if (role === 'ADMIN') return 'danger' as const;
   if (role === 'USER') return 'info' as const;
-  return 'default' as const;
+  return 'neutral' as const;
 }
 
 function fmtDateTime(iso?: string | null): string {
@@ -130,7 +141,7 @@ export function McpPage() {
   const [copiedKey, setCopiedKey] = useState<string | null>(null);
   const [preferHttps, setPreferHttps] = useState<boolean>(true);
 
-  const [clientTab, setClientTab] = useState<'antigravity' | 'cursor' | 'claude' | 'sse' | 'curl'>('antigravity');
+  const [clientTab, setClientTab] = useState<ClientSnippetTab>('cursor');
   const [toolCategory, setToolCategory] = useState<string>('all');
   const [toolSearch, setToolSearch] = useState('');
   const [selectedToolName, setSelectedToolName] = useState<string>('k6lab_overview');
@@ -216,7 +227,7 @@ export function McpPage() {
     onSuccess: (res) => {
       setFreshRawToken(res.rawToken);
       setTokenName('');
-      toast.success('API-токен выпущен — скопируйте его, повторно секрет не отображается');
+      toast.success('API-токен выпущен — скопируйте его сейчас');
       qc.invalidateQueries({ queryKey: ['mcp-info'] });
     },
     onError: (err: any) => toast.error(err?.message || 'Не удалось создать токен'),
@@ -313,10 +324,10 @@ export function McpPage() {
     return (
       <Card className="p-6 max-w-xl mx-auto mt-6 space-y-4">
         <div className="space-y-1">
-          <div className="text-base font-semibold text-rose-700">
-            Не удалось загрузить параметры MCP и API-токенов
+          <div className="text-base font-semibold text-rose-700 dark:text-rose-300">
+            Не удалось загрузить параметры MCP-сервера
           </div>
-          <div className="text-xs text-slate-600">{(error as Error)?.message || String(error)}</div>
+          <div className="text-xs text-slate-600 dark:text-slate-400">{(error as Error)?.message || String(error)}</div>
         </div>
         <div className="flex flex-wrap items-center gap-2">
           <Button size="sm" loading={isFetching} onClick={() => void refetch()}>
@@ -335,7 +346,7 @@ export function McpPage() {
   }
 
   if (isLoading || !data) {
-    return <Spinner label="Загрузка параметров встроенного MCP-сервера…" />;
+    return <Spinner label="Загрузка параметров MCP-сервера…" />;
   }
 
   const hasHttpsEndpoint = !!data.httpsActive && !!data.httpsStreamableUrl;
@@ -349,29 +360,12 @@ export function McpPage() {
   const curlTlsFlag = useHttps ? '--cacert k6-lab-root-ca.crt ' : '';
   const tokenPlaceholder = freshRawToken || 'k6lab_<ВАШ_API_ТОКЕН>';
   const availableCount = data.tools.filter((t) => t.available).length;
+  const activeTokensCount = data.tokens.filter((t) => t.active).length;
 
-  const clientSnippets: Record<typeof clientTab, { title: string; hint: string; code: string }> = {
-    antigravity: {
-      title: 'Antigravity (~/.gemini/config/mcp_config.json)',
-      hint: 'Подключение по современному транспорту Streamable HTTP (/mcp) с заголовком Authorization.',
-      code: JSON.stringify(
-        {
-          mcpServers: {
-            'k6-lab': {
-              serverUrl: httpUrl,
-              headers: {
-                Authorization: `Bearer ${tokenPlaceholder}`,
-              },
-            },
-          },
-        },
-        null,
-        2
-      ),
-    },
+  const clientSnippets: Record<ClientSnippetTab, { file: string; hint: string; code: string }> = {
     cursor: {
-      title: 'Cursor / Windsurf (.cursor/mcp.json)',
-      hint: 'Положите файл в корень проекта (.cursor/mcp.json) или в глобальные настройки MCP в IDE.',
+      file: '.cursor/mcp.json · ~/.codeium/windsurf/mcp_config.json',
+      hint: 'Streamable HTTP транспорт с заголовком Authorization.',
       code: JSON.stringify(
         {
           mcpServers: {
@@ -388,19 +382,37 @@ export function McpPage() {
       ),
     },
     claude: {
-      title: 'Claude Code CLI / VS Code',
-      hint: 'Выполните команду в терминале для глобальной регистрации (-s user) удалённого HTTP MCP-сервера k6-lab.',
+      file: 'Claude Code CLI · Claude Desktop',
+      hint: 'Регистрация удалённого HTTP MCP-сервера в глобальном профиле пользователя (-s user).',
       code: `claude mcp add -s user --transport http k6-lab "${httpUrl}" --header "Authorization: Bearer ${tokenPlaceholder}"`,
     },
-    sse: {
-      title: 'Continue / клиенты HTTP+SSE (2024-11-05)',
-      hint: 'Для клиентов, использующих классический двухканальный транспорт SSE (/mcp/sse).',
+    vscode: {
+      file: 'GigaCode · VS Code (.vscode/mcp.json) · Continue (SSE)',
+      hint: `Streamable HTTP (${httpUrl}) или классический SSE (${sseUrl}).`,
+      code: JSON.stringify(
+        {
+          servers: {
+            'k6-lab': {
+              type: 'http',
+              url: httpUrl,
+              headers: {
+                Authorization: `Bearer ${tokenPlaceholder}`,
+              },
+            },
+          },
+        },
+        null,
+        2
+      ),
+    },
+    antigravity: {
+      file: '~/.gemini/config/mcp_config.json',
+      hint: 'Прямое подключение агента Antigravity по Streamable HTTP (поле serverUrl).',
       code: JSON.stringify(
         {
           mcpServers: {
             'k6-lab': {
-              transport: 'sse',
-              url: sseUrl,
+              serverUrl: httpUrl,
               headers: {
                 Authorization: `Bearer ${tokenPlaceholder}`,
               },
@@ -412,10 +424,10 @@ export function McpPage() {
       ),
     },
     curl: {
-      title: 'Быстрая проверка из терминала (cURL)',
+      file: 'JSON-RPC 2.0 over HTTP · cURL',
       hint: useHttps
-        ? 'Скачайте k6-lab-root-ca.crt (или используйте -k для пропуска проверки самоподписанного CA).'
-        : 'Прямой JSON-RPC 2.0 запрос списка доступных инструментов или сводки стенда.',
+        ? 'Используйте скачанный k6-lab-root-ca.crt (или флаг -k для самоподписанного сертификата).'
+        : 'Прямой вызов MCP-инструмента k6lab_overview; этот же Bearer-токен подходит к /api/v1/**.',
       code: `curl -sS ${curlTlsFlag}-X POST "${httpUrl}" \\\n  -H "Authorization: Bearer ${tokenPlaceholder}" \\\n  -H "Content-Type: application/json" \\\n  -d '{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"k6lab_overview","arguments":{}}}'`,
     },
   };
@@ -424,149 +436,189 @@ export function McpPage() {
 
   return (
     <div className="space-y-4">
-      {/* Шапка раздела */}
-      <div className="flex flex-wrap items-start justify-between gap-3">
-        <div className="flex items-start gap-3">
-          <span className="inline-flex h-10 w-10 items-center justify-center rounded-xl bg-indigo-50 text-indigo-600 ring-1 ring-inset ring-indigo-100 dark:bg-indigo-500/15 dark:text-indigo-300 dark:ring-indigo-400/30 shrink-0">
-            <Bot className="h-5 w-5" />
-          </span>
-          <div>
-            <div className="flex flex-wrap items-center gap-2">
-              <h1 className="text-xl font-bold text-slate-900 dark:text-slate-100">Встроенный MCP-сервер и API-токены</h1>
-              <Badge variant="success">Встроен в k6-lab</Badge>
-              <Badge variant="info">MCP {data.protocolVersion}</Badge>
-              {hasHttpsEndpoint && (
-                <Badge variant="success">
-                  <ShieldCheck className="h-3 w-3" />
-                  HTTPS :{data.httpsPort}
-                </Badge>
-              )}
-            </div>
-            <p className="text-xs text-slate-500 dark:text-slate-400 mt-0.5">
-              Прямое подключение ИИ-агентов и IDE к скриптам, песочнице k6, запускам, SLA ступеней, PromQL-источникам и отчётам без внешних прокси.
-            </p>
+      <PageHeader
+        title="MCP-сервер для ИИ-агентов"
+        badge={
+          <div className="flex flex-wrap items-center gap-1.5">
+            <Badge variant="info">MCP {data.protocolVersion}</Badge>
+            {hasHttpsEndpoint && (
+              <Badge variant="success" dot>
+                HTTPS :{data.httpsPort}
+              </Badge>
+            )}
+            <Badge variant={roleBadgeVariant(data.userRole)}>
+              {data.userRole} · {availableCount}/{data.tools.length} инстр.
+            </Badge>
           </div>
-        </div>
-
-        <div className="flex flex-wrap items-center gap-2 text-xs">
-          {hasHttpsEndpoint && (
-            <div className="inline-flex items-center rounded-lg border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-800 p-0.5">
-              <button
-                type="button"
-                onClick={() => setPreferHttps(true)}
-                className={`inline-flex items-center gap-1 rounded-md px-2.5 py-1 text-xs font-medium cursor-pointer transition-colors ${
-                  useHttps
-                    ? 'bg-emerald-600 text-white'
-                    : 'text-slate-600 dark:text-slate-300 hover:text-slate-900'
-                }`}
-              >
-                <Lock className="h-3 w-3" />
-                HTTPS (:{data.httpsPort})
-              </button>
-              <button
-                type="button"
-                onClick={() => setPreferHttps(false)}
-                className={`rounded-md px-2.5 py-1 text-xs font-medium cursor-pointer transition-colors ${
-                  !useHttps
-                    ? 'bg-indigo-600 text-white'
-                    : 'text-slate-600 dark:text-slate-300 hover:text-slate-900'
-                }`}
-              >
-                HTTP
-              </button>
-            </div>
-          )}
-          {data.rootCaDownloadUrl && (
-            <a
-              href={data.rootCaDownloadUrl}
-              download="k6-lab-root-ca.crt"
-              className="inline-flex items-center gap-1.5 rounded-lg border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-800 px-2.5 py-1.5 text-xs font-medium text-slate-700 dark:text-slate-200 hover:bg-slate-50 dark:hover:bg-slate-700"
-              title="Скачать автосгенерированный корневой сертификат CA сервера"
-            >
-              <Download className="h-3.5 w-3.5" />
-              Root CA (.crt)
-            </a>
-          )}
-          {isAdmin && (
-            <Link
-              to="/settings?tab=https"
-              className="inline-flex items-center gap-1.5 rounded-lg border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-800 px-2.5 py-1.5 text-xs font-medium text-slate-700 dark:text-slate-200 hover:bg-slate-50 dark:hover:bg-slate-700"
-              title="Управление SAN и перевыпуск сертификата сервера"
-            >
-              <Settings className="h-3.5 w-3.5" />
-              Сертификаты HTTPS
-            </Link>
-          )}
-          <Badge variant={roleBadgeVariant(data.userRole)}>
-            Ваша роль: {data.userRole} ({availableCount}/{data.tools.length} инстр.)
-          </Badge>
-        </div>
-      </div>
-
-      {/* Адреса встроенного MCP-сервера */}
-      <div className="grid grid-cols-1 lg:grid-cols-2 gap-3">
-        <Card className="p-3.5 flex items-center justify-between gap-3">
-          <div className="min-w-0">
-            <div className="text-[11px] font-semibold uppercase tracking-wide text-indigo-600 dark:text-indigo-400">
-              Streamable HTTP (рекомендуется)
-            </div>
-            <div className="font-mono text-xs text-slate-900 dark:text-slate-100 truncate mt-0.5">{httpUrl}</div>
-            <div className="text-[11px] text-slate-500 mt-0.5">
-              Единая точка `POST /mcp` · Antigravity, Cursor, Claude Code, MCP SDK
-            </div>
-          </div>
-          <Button
-            variant="outline"
-            size="sm"
-            onClick={() => void copyText('http-url', httpUrl, 'URL Streamable HTTP скопирован')}
-          >
-            {copiedKey === 'http-url' ? <Check className="h-3.5 w-3.5 text-emerald-600" /> : <Copy className="h-3.5 w-3.5" />}
-            Копировать
-          </Button>
-        </Card>
-
-        <Card className="p-3.5 flex items-center justify-between gap-3">
-          <div className="min-w-0">
-            <div className="text-[11px] font-semibold uppercase tracking-wide text-slate-500 dark:text-slate-400">
-              HTTP + SSE (совместимость 2024-11-05)
-            </div>
-            <div className="font-mono text-xs text-slate-900 dark:text-slate-100 truncate mt-0.5">{sseUrl}</div>
-            <div className="text-[11px] text-slate-500 mt-0.5">
-              Поток `GET /mcp/sse` + `POST /mcp/messages` · также токен подходит к REST `/api/v1/**`
-            </div>
-          </div>
-          <Button variant="outline" size="sm" onClick={() => void copyText('sse-url', sseUrl, 'URL SSE скопирован')}>
-            {copiedKey === 'sse-url' ? <Check className="h-3.5 w-3.5 text-emerald-600" /> : <Copy className="h-3.5 w-3.5" />}
-            Копировать
-          </Button>
-        </Card>
-      </div>
-
-      {/* Блок 1: Выпуск и управление API-токенами */}
-      <Card>
-        <CardHeader>
-          <div className="flex items-center gap-2">
-            <KeyRound className="h-4 w-4 text-indigo-600 dark:text-indigo-400" />
-            <span className="text-sm font-semibold">Персональные API-токены</span>
-            <Badge variant="default">{data.tokens.filter((t) => t.active).length} активных</Badge>
-          </div>
-          {isAdmin && (
-            <label className="inline-flex items-center gap-1.5 text-xs text-slate-600 dark:text-slate-300 cursor-pointer select-none">
-              <input
-                type="checkbox"
-                checked={showAllUsersTokens}
-                onChange={(e) => setShowAllUsersTokens(e.target.checked)}
+        }
+        actions={
+          <>
+            {hasHttpsEndpoint && (
+              <SegmentedControl
+                size="xs"
+                value={useHttps ? 'https' : 'http'}
+                onChange={(v) => setPreferHttps(v === 'https')}
+                options={[
+                  { value: 'https', label: `HTTPS :${data.httpsPort}` },
+                  { value: 'http', label: 'HTTP' },
+                ]}
               />
-              <span>Показать токены всех пользователей</span>
-            </label>
+            )}
+            {data.rootCaDownloadUrl && (
+              <a
+                href={data.rootCaDownloadUrl}
+                download="k6-lab-root-ca.crt"
+                className="inline-flex h-8 items-center gap-1.5 rounded-lg border border-slate-200 bg-white px-3 text-xs font-medium text-slate-700 hover:bg-slate-50 dark:border-[#2d3a54] dark:bg-[#151d2c] dark:text-slate-200 dark:hover:bg-[#1d273b] transition-colors"
+              >
+                <Download className="h-3.5 w-3.5" />
+                Root CA (.crt)
+              </a>
+            )}
+            {isAdmin && (
+              <Link
+                to="/settings?tab=https"
+                className="inline-flex h-8 items-center gap-1.5 rounded-lg border border-slate-200 bg-white px-3 text-xs font-medium text-slate-700 hover:bg-slate-50 dark:border-[#2d3a54] dark:bg-[#151d2c] dark:text-slate-200 dark:hover:bg-[#1d273b] transition-colors"
+              >
+                <Settings className="h-3.5 w-3.5" />
+                TLS / SAN
+              </Link>
+            )}
+          </>
+        }
+      />
+
+      {/* Точки подключения + конфигурация клиентов */}
+      <Card>
+        <CardBody className="space-y-4">
+          <div className="grid grid-cols-1 lg:grid-cols-2 gap-3">
+            <div className="flex items-center justify-between gap-3 rounded-lg border border-slate-200/90 bg-slate-50 px-3.5 py-2.5 dark:border-[#243047] dark:bg-[#0b0f18]">
+              <div className="min-w-0">
+                <div className="flex items-center gap-2">
+                  <span className="text-[10px] font-semibold uppercase tracking-wider text-indigo-600 dark:text-indigo-400">
+                    Streamable HTTP
+                  </span>
+                  <span className="text-[10px] text-slate-400 font-mono">POST /mcp</span>
+                </div>
+                <div className="mt-0.5 truncate font-mono text-xs font-medium text-slate-900 dark:text-slate-100">
+                  {httpUrl}
+                </div>
+              </div>
+              <Button
+                variant="outline"
+                size="xs"
+                onClick={() => void copyText('http-url', httpUrl, 'URL Streamable HTTP скопирован')}
+              >
+                {copiedKey === 'http-url' ? (
+                  <Check className="h-3 w-3 text-emerald-500" />
+                ) : (
+                  <Copy className="h-3 w-3" />
+                )}
+                Копировать
+              </Button>
+            </div>
+
+            <div className="flex items-center justify-between gap-3 rounded-lg border border-slate-200/90 bg-slate-50 px-3.5 py-2.5 dark:border-[#243047] dark:bg-[#0b0f18]">
+              <div className="min-w-0">
+                <div className="flex items-center gap-2">
+                  <span className="text-[10px] font-semibold uppercase tracking-wider text-slate-500 dark:text-slate-400">
+                    HTTP + SSE (Legacy 2024-11-05)
+                  </span>
+                  <span className="text-[10px] text-slate-400 font-mono">GET /mcp/sse</span>
+                </div>
+                <div className="mt-0.5 truncate font-mono text-xs font-medium text-slate-900 dark:text-slate-100">
+                  {sseUrl}
+                </div>
+              </div>
+              <Button
+                variant="outline"
+                size="xs"
+                onClick={() => void copyText('sse-url', sseUrl, 'URL SSE скопирован')}
+              >
+                {copiedKey === 'sse-url' ? (
+                  <Check className="h-3 w-3 text-emerald-500" />
+                ) : (
+                  <Copy className="h-3 w-3" />
+                )}
+                Копировать
+              </Button>
+            </div>
+          </div>
+
+          <div className="space-y-2.5 pt-1 border-t border-slate-100 dark:border-[#1e283c]">
+            <div className="flex flex-wrap items-center justify-between gap-2">
+              <SegmentedControl<ClientSnippetTab>
+                size="xs"
+                value={clientTab}
+                onChange={setClientTab}
+                options={[
+                  { value: 'cursor', label: 'Cursor / Windsurf' },
+                  { value: 'claude', label: 'Claude Code / Desktop' },
+                  { value: 'vscode', label: 'GigaCode / VS Code' },
+                  { value: 'antigravity', label: 'Antigravity' },
+                  { value: 'curl', label: 'HTTP / cURL' },
+                ]}
+              />
+              <div className="flex items-center gap-2">
+                {freshRawToken && (
+                  <Badge variant="success" dot>
+                    Выпущенный токен подставлен
+                  </Badge>
+                )}
+                <Button
+                  variant="outline"
+                  size="xs"
+                  onClick={() => void copyText(`snip-${clientTab}`, activeSnippet.code, 'Конфигурация скопирована')}
+                >
+                  {copiedKey === `snip-${clientTab}` ? (
+                    <Check className="h-3 w-3 text-emerald-500" />
+                  ) : (
+                    <Copy className="h-3 w-3" />
+                  )}
+                  Копировать конфиг
+                </Button>
+              </div>
+            </div>
+
+            <div className="flex flex-wrap items-baseline justify-between gap-2 text-xs">
+              <code className="font-mono text-[11px] font-medium text-slate-700 dark:text-slate-300">
+                {activeSnippet.file}
+              </code>
+              <span className="text-[11px] text-slate-500 dark:text-slate-400">{activeSnippet.hint}</span>
+            </div>
+
+            <pre className="rounded-lg border border-slate-200/90 bg-slate-50 p-3 font-mono text-xs text-slate-900 overflow-x-auto leading-relaxed dark:border-[#243047] dark:bg-[#0b0f18] dark:text-slate-100">
+              {activeSnippet.code}
+            </pre>
+          </div>
+        </CardBody>
+      </Card>
+
+      {/* Персональные API-токены */}
+      <Card className="overflow-hidden">
+        <CardHeader className="flex-wrap">
+          <div className="flex items-center gap-2">
+            <span className="text-sm font-semibold text-slate-900 dark:text-slate-100">
+              Персональные токены доступа (PAT)
+            </span>
+            <Badge variant={activeTokensCount > 0 ? 'success' : 'neutral'} dot={activeTokensCount > 0}>
+              {activeTokensCount} активных
+            </Badge>
+          </div>
+          {isAdmin && (
+            <Switch
+              checked={showAllUsersTokens}
+              onChange={setShowAllUsersTokens}
+              label={<span className="text-xs">Токены всех пользователей</span>}
+            />
           )}
         </CardHeader>
+
         <CardBody className="space-y-3.5">
           <form
             onSubmit={(e) => {
               e.preventDefault();
               if (!tokenName.trim()) {
-                toast.error('Укажите название токена (например, Antigravity или Cursor)');
+                toast.error('Укажите название токена');
                 return;
               }
               createTokenMut.mutate();
@@ -574,147 +626,152 @@ export function McpPage() {
             className="grid grid-cols-1 md:grid-cols-12 gap-2.5 items-end"
           >
             <div className="md:col-span-5">
-              <label className="block text-[11px] font-medium text-slate-600 dark:text-slate-300 mb-1">
-                Название токена (клиент / назначение)
+              <label className="block text-xs font-medium text-slate-700 dark:text-slate-300 mb-1">
+                Назначение / клиент
               </label>
               <Input
                 value={tokenName}
                 onChange={(e) => setTokenName(e.target.value)}
-                placeholder="Например: Antigravity IDE, Аналитик SLA, CI-пайплайн"
+                placeholder="Cursor IDE, Claude Code, CI-пайплайн…"
                 maxLength={120}
               />
             </div>
             <div className="md:col-span-4">
-              <label className="block text-[11px] font-medium text-slate-600 dark:text-slate-300 mb-1">
-                Предел прав токена
+              <label className="block text-xs font-medium text-slate-700 dark:text-slate-300 mb-1">
+                Предел полномочий
               </label>
-              <select
+              <Select
                 value={tokenRole}
                 onChange={(e) => setTokenRole(e.target.value as 'VIEWER' | 'USER' | 'ADMIN')}
-                className="h-9 w-full rounded-lg border border-slate-300 dark:border-[#344262] bg-white dark:bg-[#0f1626] px-2.5 text-xs text-slate-900 dark:text-slate-100"
               >
                 {data.allowedTokenRoles.map((r) => (
                   <option key={r} value={r}>
                     {ROLE_LABELS[r] || r}
                   </option>
                 ))}
-              </select>
+              </Select>
             </div>
             <div className="md:col-span-2">
-              <label className="block text-[11px] font-medium text-slate-600 dark:text-slate-300 mb-1">
+              <label className="block text-xs font-medium text-slate-700 dark:text-slate-300 mb-1">
                 Срок действия
               </label>
-              <select
-                value={expiresDays}
-                onChange={(e) => setExpiresDays(e.target.value)}
-                className="h-9 w-full rounded-lg border border-slate-300 dark:border-[#344262] bg-white dark:bg-[#0f1626] px-2.5 text-xs text-slate-900 dark:text-slate-100"
-              >
+              <Select value={expiresDays} onChange={(e) => setExpiresDays(e.target.value)}>
                 <option value="7">7 дней</option>
                 <option value="30">30 дней</option>
                 <option value="90">90 дней</option>
                 <option value="365">1 год</option>
                 <option value="0">Бессрочно</option>
-              </select>
+              </Select>
             </div>
             <div className="md:col-span-1">
               <Button type="submit" className="w-full" loading={createTokenMut.isPending}>
                 <Plus className="h-4 w-4" />
-                Создать
+                Выпустить
               </Button>
             </div>
           </form>
 
           {freshRawToken && (
-            <div className="rounded-xl border border-emerald-300 bg-emerald-50/90 dark:border-emerald-500/50 dark:bg-emerald-950/35 p-3 space-y-2">
+            <div className="rounded-lg bg-emerald-50/80 p-3 space-y-2 ring-1 ring-inset ring-emerald-200/90 dark:bg-emerald-500/10 dark:ring-emerald-400/30">
               <div className="flex flex-wrap items-center justify-between gap-2">
-                <span className="text-xs font-semibold text-emerald-950 dark:text-emerald-200 flex items-center gap-1.5">
-                  <Sparkles className="h-4 w-4 text-emerald-600 dark:text-emerald-400" />
-                  Новый токен выпущен — сохраните его сейчас (в БД хранится только SHA-256 хеш, токен уже подставлен в примеры ниже)
+                <span className="text-xs font-semibold text-emerald-900 dark:text-emerald-200">
+                  Токен выпущен — сохраните секрет сейчас (в БД хранится только SHA-256 хеш)
                 </span>
                 <div className="flex items-center gap-1.5">
                   <Button
                     variant="success"
                     size="xs"
-                    onClick={() => void copyText('fresh-tok', freshRawToken, 'Секрет API-токена скопирован')}
+                    onClick={() => void copyText('fresh-tok', freshRawToken, 'API-токен скопирован')}
                   >
-                    {copiedKey === 'fresh-tok' ? <Check className="h-3.5 w-3.5" /> : <Copy className="h-3.5 w-3.5" />}
-                    Скопировать токен
+                    {copiedKey === 'fresh-tok' ? <Check className="h-3 w-3" /> : <Copy className="h-3 w-3" />}
+                    Скопировать
                   </Button>
                   <Button variant="ghost" size="xs" onClick={() => setFreshRawToken(null)}>
                     Скрыть
                   </Button>
                 </div>
               </div>
-              <code className="block rounded-lg bg-white dark:bg-[#0c1220] border border-emerald-200 dark:border-emerald-800 px-3 py-2 font-mono text-xs text-slate-900 dark:text-emerald-200 break-all select-all">
+              <code className="block rounded-md border border-emerald-200/80 bg-white px-3 py-2 font-mono text-xs text-slate-900 break-all select-all dark:border-emerald-500/30 dark:bg-[#0b0f18] dark:text-emerald-200">
                 {freshRawToken}
               </code>
             </div>
           )}
 
-          <div className="overflow-x-auto border border-slate-200 dark:border-[#2a3652] rounded-lg">
+          <div className="overflow-x-auto rounded-lg border border-slate-200/90 dark:border-[#232e44]">
             <table className="w-full text-xs">
-              <thead className="bg-slate-50 dark:bg-[#192235] text-slate-500 dark:text-slate-400 border-b border-slate-200 dark:border-[#2a3652]">
+              <thead className="border-b border-slate-200/90 bg-slate-50/80 text-[11px] uppercase tracking-wider text-slate-500 dark:border-[#232e44] dark:bg-[#151d2e] dark:text-slate-400">
                 <tr>
-                  <th className="px-3 py-2 text-left font-medium">Название</th>
-                  <th className="px-3 py-2 text-left font-medium">Префикс</th>
-                  {showAllUsersTokens && isAdmin && <th className="px-3 py-2 text-left font-medium">Владелец</th>}
-                  <th className="px-3 py-2 text-left font-medium">Права</th>
-                  <th className="px-3 py-2 text-left font-medium">Создан / Истекает</th>
-                  <th className="px-3 py-2 text-left font-medium">Последний вызов</th>
-                  <th className="px-3 py-2 text-left font-medium">Статус</th>
-                  <th className="px-3 py-2 text-right font-medium">Действия</th>
+                  <th className="px-3.5 py-2.5 text-left font-semibold">Название</th>
+                  <th className="px-3 py-2.5 text-left font-semibold">Префикс</th>
+                  {showAllUsersTokens && isAdmin && <th className="px-3 py-2.5 text-left font-semibold">Владелец</th>}
+                  <th className="px-3 py-2.5 text-left font-semibold">Роль</th>
+                  <th className="px-3 py-2.5 text-left font-semibold">Создан / Срок</th>
+                  <th className="px-3 py-2.5 text-left font-semibold">Последнее обращение</th>
+                  <th className="px-3 py-2.5 text-left font-semibold">Статус</th>
+                  <th className="px-3.5 py-2.5 text-right font-semibold">Действие</th>
                 </tr>
               </thead>
-              <tbody className="divide-y divide-slate-100 dark:divide-[#232e47]">
+              <tbody className="divide-y divide-slate-100 dark:divide-[#1e283c]">
                 {data.tokens.length === 0 ? (
                   <tr>
-                    <td colSpan={8} className="px-3 py-4 text-center text-slate-400">
-                      У вас пока нет выпущенных API-токенов. Создайте токен выше для подключения ИИ-агента.
+                    <td colSpan={8} className="px-4 py-6 text-center text-slate-400 dark:text-slate-500">
+                      API-токены ещё не выпущены. Создайте токен выше для авторизации MCP-клиентов.
                     </td>
                   </tr>
                 ) : (
                   data.tokens.map((t) => (
-                    <tr key={t.id} className={!t.active ? 'opacity-55' : 'hover:bg-slate-50/70 dark:hover:bg-[#192236]/50'}>
-                      <td className="px-3 py-2 font-semibold text-slate-900 dark:text-slate-100">{t.name}</td>
-                      <td className="px-3 py-2 font-mono text-slate-600 dark:text-slate-300">{t.tokenPrefix}…</td>
+                    <tr
+                      key={t.id}
+                      className={
+                        !t.active
+                          ? 'opacity-55'
+                          : 'hover:bg-slate-50/70 dark:hover:bg-[#161f33]/70 transition-colors'
+                      }
+                    >
+                      <td className="px-3.5 py-2.5 font-semibold text-slate-900 dark:text-slate-100">{t.name}</td>
+                      <td className="px-3 py-2.5 font-mono text-slate-600 dark:text-slate-300">{t.tokenPrefix}…</td>
                       {showAllUsersTokens && isAdmin && (
-                        <td className="px-3 py-2 font-medium">{t.username}</td>
+                        <td className="px-3 py-2.5 font-medium text-slate-800 dark:text-slate-200">{t.username}</td>
                       )}
-                      <td className="px-3 py-2">
+                      <td className="px-3 py-2.5">
                         <Badge variant={roleBadgeVariant(t.effectiveRole)}>{t.effectiveRole}</Badge>
                       </td>
-                      <td className="px-3 py-2 text-slate-500">
+                      <td className="px-3 py-2.5 text-slate-500 dark:text-slate-400 tabular-nums whitespace-nowrap">
                         <div>{fmtDateTime(t.createdAt)}</div>
                         <div className="text-[11px]">
                           {t.expiresAt ? `до ${fmtDateTime(t.expiresAt)}` : 'бессрочный'}
                         </div>
                       </td>
-                      <td className="px-3 py-2 text-slate-500">
+                      <td className="px-3 py-2.5 text-slate-500 dark:text-slate-400 tabular-nums whitespace-nowrap">
                         {t.lastUsedAt ? (
                           <>
                             <div>{fmtDateTime(t.lastUsedAt)}</div>
                             {t.lastUsedIp && <div className="font-mono text-[10px]">{t.lastUsedIp}</div>}
                           </>
                         ) : (
-                          'ещё не использовался'
+                          '—'
                         )}
                       </td>
-                      <td className="px-3 py-2">
+                      <td className="px-3 py-2.5 whitespace-nowrap">
                         {t.revokedAt ? (
-                          <Badge variant="default">отозван</Badge>
+                          <Badge variant="neutral">Отозван</Badge>
                         ) : t.active ? (
-                          <Badge variant="success">активен</Badge>
+                          <Badge variant="success" dot>
+                            Активен
+                          </Badge>
                         ) : (
-                          <Badge variant="warning">истёк</Badge>
+                          <Badge variant="warning" dot>
+                            Истёк
+                          </Badge>
                         )}
                       </td>
-                      <td className="px-3 py-2 text-right">
+                      <td className="px-3.5 py-2.5 text-right whitespace-nowrap">
                         {!t.revokedAt && (
                           <Button
                             variant="ghost"
                             size="xs"
                             loading={revokeTokenMut.isPending && revokeTokenMut.variables === t.id}
-                            className="text-rose-600 hover:text-rose-700"
+                            className="text-rose-600 hover:text-rose-700 dark:text-rose-400"
                             onClick={async () => {
                               const ok = await confirm({
                                 title: 'Отозвать API-токен?',
@@ -739,151 +796,118 @@ export function McpPage() {
         </CardBody>
       </Card>
 
-      {/* Блок 2: Готовые конфиги подключения для агентов */}
-      <Card>
-        <CardHeader className="flex-wrap">
-          <div className="flex items-center gap-2">
-            <Terminal className="h-4 w-4 text-indigo-600 dark:text-indigo-400" />
-            <span className="text-sm font-semibold">Быстрое подключение клиента</span>
-          </div>
-          <div className="inline-flex flex-wrap rounded-lg border border-slate-200 dark:border-[#2e3b59] bg-slate-100/80 dark:bg-[#111726] p-0.5 gap-0.5">
-            {(
-              [
-                ['antigravity', 'Antigravity'],
-                ['cursor', 'Cursor / Windsurf'],
-                ['claude', 'Claude Code'],
-                ['sse', 'Continue (SSE)'],
-                ['curl', 'cURL'],
-              ] as const
-            ).map(([k, label]) => (
-              <button
-                key={k}
-                type="button"
-                onClick={() => setClientTab(k)}
-                className={`px-2.5 py-1 rounded-md text-xs font-medium cursor-pointer transition-colors ${
-                  clientTab === k
-                    ? 'bg-indigo-600 text-white shadow-2xs'
-                    : 'text-slate-600 dark:text-slate-300 hover:text-slate-900 dark:hover:text-white'
-                }`}
-              >
-                {label}
-              </button>
-            ))}
-          </div>
-        </CardHeader>
-        <CardBody className="space-y-2">
-          <div className="flex flex-wrap items-center justify-between gap-2">
-            <div>
-              <div className="text-xs font-semibold text-slate-800 dark:text-slate-200">{activeSnippet.title}</div>
-              <div className="text-[11px] text-slate-500">{activeSnippet.hint}</div>
-            </div>
-            <Button
-              variant="outline"
-              size="xs"
-              onClick={() => void copyText(`snip-${clientTab}`, activeSnippet.code, 'Конфигурация скопирована')}
-            >
-              {copiedKey === `snip-${clientTab}` ? (
-                <Check className="h-3.5 w-3.5 text-emerald-600" />
-              ) : (
-                <Copy className="h-3.5 w-3.5" />
-              )}
-              Копировать конфиг
-            </Button>
-          </div>
-          <pre className="rounded-xl bg-slate-950 text-slate-100 p-3.5 text-xs font-mono overflow-x-auto leading-relaxed">
-            {activeSnippet.code}
-          </pre>
-        </CardBody>
-      </Card>
-
-      {/* Блок 3: Каталог 27 MCP-инструментов + живая песочница проверки */}
+      {/* Каталог инструментов k6lab_* + интерактивная песочница */}
       <div className="grid grid-cols-1 xl:grid-cols-12 gap-4 items-start">
-        {/* Левая колонка: список инструментов */}
         <Card className="xl:col-span-7 overflow-hidden">
           <CardHeader className="flex-wrap gap-2">
-            <div className="flex flex-wrap items-center gap-1">
-              {Object.entries(CATEGORY_META).map(([catKey, meta]) => (
-                <button
-                  key={catKey}
-                  type="button"
-                  onClick={() => setToolCategory(catKey)}
-                  className={`px-2.5 py-1 rounded-md text-xs font-medium cursor-pointer transition-colors ${
-                    toolCategory === catKey
-                      ? 'bg-indigo-600 text-white'
-                      : 'text-slate-600 dark:text-slate-300 hover:bg-slate-100 dark:hover:bg-[#222d44]'
-                  }`}
-                >
-                  {meta.label}{' '}
-                  <span className="opacity-75 font-mono text-[10px]">({categoryCounts[catKey] || 0})</span>
-                </button>
-              ))}
-            </div>
+            <SegmentedControl
+              size="xs"
+              value={toolCategory}
+              onChange={setToolCategory}
+              options={Object.entries(CATEGORY_META).map(([catKey, label]) => ({
+                value: catKey,
+                label,
+                count: categoryCounts[catKey] || 0,
+              }))}
+            />
             <div className="relative w-full sm:w-56 ml-auto">
               <Search className="h-3.5 w-3.5 text-slate-400 absolute left-2.5 top-1/2 -translate-y-1/2" />
               <Input
                 value={toolSearch}
                 onChange={(e) => setToolSearch(e.target.value)}
-                placeholder="Поиск инструмента…"
+                placeholder="Поиск k6lab_*…"
                 className="h-8 pl-8 text-xs"
               />
             </div>
           </CardHeader>
 
-          <div className="divide-y divide-slate-100 dark:divide-[#232e47] max-h-[640px] overflow-y-auto">
-            {filteredTools.map((tool) => {
-              const isSelected = selectedTool?.name === tool.name;
-              return (
-                <div
-                  key={tool.name}
-                  onClick={() => setSelectedToolName(tool.name)}
-                  className={`p-3 cursor-pointer transition-colors ${
-                    isSelected
-                      ? 'bg-indigo-50/85 dark:bg-indigo-950/35 border-l-4 border-l-indigo-600'
-                      : 'hover:bg-slate-50/80 dark:hover:bg-[#192236]/50'
-                  }`}
-                >
-                  <div className="flex flex-wrap items-center justify-between gap-2">
-                    <div className="flex flex-wrap items-center gap-1.5">
-                      <code className="font-mono text-xs font-bold text-indigo-700 dark:text-indigo-300">
-                        {tool.name}
-                      </code>
-                      <span className="text-xs font-medium text-slate-800 dark:text-slate-200">— {tool.title}</span>
-                    </div>
-                    <div className="flex items-center gap-1.5">
-                      {tool.readOnly ? (
-                        <Badge variant="default">
-                          <Eye className="h-3 w-3 mr-0.5 inline" />
-                          чтение
-                        </Badge>
-                      ) : tool.destructive ? (
-                        <Badge variant="warning">управление</Badge>
-                      ) : (
-                        <Badge variant="info">запись</Badge>
-                      )}
-                      <Badge variant={roleBadgeVariant(tool.minRole)}>{tool.minRole}+</Badge>
-                      {!tool.available && (
-                        <span title="Недоступно для вашей текущей роли">
-                          <Lock className="h-3.5 w-3.5 text-slate-400" />
-                        </span>
-                      )}
-                    </div>
-                  </div>
-                  <p className="text-xs text-slate-600 dark:text-slate-400 mt-1 leading-relaxed">{tool.description}</p>
-                </div>
-              );
-            })}
-          </div>
+          {filteredTools.length === 0 ? (
+            <EmptyState
+              icon={<Terminal className="h-5 w-5" />}
+              title="Инструменты не найдены"
+              description="Измените категорию или поисковый запрос."
+            />
+          ) : (
+            <div className="max-h-[620px] overflow-y-auto overflow-x-auto">
+              <table className="w-full text-xs">
+                <thead className="sticky top-0 z-10 border-b border-slate-200/90 bg-slate-50/95 text-[11px] uppercase tracking-wider text-slate-500 backdrop-blur-xs dark:border-[#232e44] dark:bg-[#151d2e]/95 dark:text-slate-400">
+                  <tr>
+                    <th className="px-3.5 py-2.5 text-left font-semibold">Инструмент</th>
+                    <th className="px-3 py-2.5 text-left font-semibold">Описание</th>
+                    <th className="px-3 py-2.5 text-left font-semibold">Режим</th>
+                    <th className="px-3.5 py-2.5 text-right font-semibold">Роль</th>
+                  </tr>
+                </thead>
+                <tbody className="divide-y divide-slate-100 dark:divide-[#1e283c]">
+                  {filteredTools.map((tool) => {
+                    const isSelected = selectedTool?.name === tool.name;
+                    return (
+                      <tr
+                        key={tool.name}
+                        onClick={() => setSelectedToolName(tool.name)}
+                        className={`cursor-pointer transition-colors ${
+                          isSelected
+                            ? 'bg-indigo-50/80 dark:bg-indigo-500/15'
+                            : 'hover:bg-slate-50/70 dark:hover:bg-[#161f33]/70'
+                        }`}
+                      >
+                        <td className="px-3.5 py-2.5 whitespace-nowrap align-top">
+                          <code className="font-mono text-xs font-semibold text-indigo-700 dark:text-indigo-300">
+                            {tool.name}
+                          </code>
+                        </td>
+                        <td className="px-3 py-2.5 align-top max-w-md">
+                          <div
+                            className="truncate text-slate-800 dark:text-slate-200 font-medium"
+                            title={`${tool.title} — ${tool.description}`}
+                          >
+                            {tool.title}
+                          </div>
+                          <div
+                            className="truncate text-[11px] text-slate-500 dark:text-slate-400"
+                            title={tool.description}
+                          >
+                            {tool.description}
+                          </div>
+                        </td>
+                        <td className="px-3 py-2.5 whitespace-nowrap align-top">
+                          {tool.readOnly ? (
+                            <Badge variant="neutral">чтение</Badge>
+                          ) : tool.destructive ? (
+                            <Badge variant="warning">управление</Badge>
+                          ) : (
+                            <Badge variant="info">запись</Badge>
+                          )}
+                        </td>
+                        <td className="px-3.5 py-2.5 text-right whitespace-nowrap align-top">
+                          <span className="inline-flex items-center gap-1">
+                            {!tool.available && (
+                              <span title="Недоступно для вашей текущей роли">
+                                <Lock className="h-3 w-3 text-slate-400" />
+                              </span>
+                            )}
+                            <Badge variant={roleBadgeVariant(tool.minRole)}>{tool.minRole}+</Badge>
+                          </span>
+                        </td>
+                      </tr>
+                    );
+                  })}
+                </tbody>
+              </table>
+            </div>
+          )}
         </Card>
 
-        {/* Правая колонка: Интерактивная проверка выбранного MCP-инструмента */}
+        {/* Интерактивная проверка выбранного MCP-инструмента */}
         <Card className="xl:col-span-5 sticky top-18">
           <CardHeader>
             <div className="min-w-0">
-              <div className="text-xs font-semibold text-slate-900 dark:text-slate-100 flex items-center gap-1.5">
-                <Play className="h-3.5 w-3.5 text-indigo-600 dark:text-indigo-400 shrink-0" />
-                <span className="truncate">Проверка инструмента: {selectedTool?.name}</span>
+              <div className="flex items-center gap-1.5 text-xs font-semibold text-slate-900 dark:text-slate-100">
+                <span className="truncate font-mono">{selectedTool?.name || 'Песочница MCP'}</span>
               </div>
-              <div className="text-[11px] text-slate-500 truncate mt-0.5">{selectedTool?.title}</div>
+              <div className="text-[11px] text-slate-500 dark:text-slate-400 truncate mt-0.5">
+                {selectedTool?.title}
+              </div>
             </div>
             {selectedTool && (
               <Button
@@ -901,19 +925,24 @@ export function McpPage() {
 
           {selectedTool && (
             <CardBody className="space-y-3">
+              <p className="text-xs text-slate-600 dark:text-slate-400 leading-relaxed">
+                {selectedTool.description}
+              </p>
+
               {!selectedTool.available && (
-                <div className="rounded-lg border border-amber-300 bg-amber-50 dark:border-amber-700 dark:bg-amber-950/35 px-3 py-2 text-xs text-amber-900 dark:text-amber-200 flex items-center gap-2">
-                  <ShieldAlert className="h-4 w-4 shrink-0" />
-                  <span>Для вызова этого инструмента требуется роль {selectedTool.minRole}.</span>
+                <div className="flex items-center gap-2 rounded-lg bg-amber-50/80 px-3 py-2 text-xs text-amber-900 ring-1 ring-inset ring-amber-200/80 dark:bg-amber-500/10 dark:text-amber-200 dark:ring-amber-400/25">
+                  <ShieldAlert className="h-4 w-4 shrink-0 text-amber-600 dark:text-amber-400" />
+                  <span>Требуется роль {selectedTool.minRole}.</span>
                 </div>
               )}
 
-              {/* Схема параметров */}
               {selectedTool.inputSchema?.properties &&
                 Object.keys(selectedTool.inputSchema.properties).length > 0 && (
                   <div className="space-y-1">
-                    <div className="text-[11px] font-semibold text-slate-600 dark:text-slate-300">Параметры схемы:</div>
-                    <div className="rounded-lg border border-slate-200 dark:border-[#2a3652] bg-slate-50/70 dark:bg-[#101624] p-2.5 max-h-40 overflow-y-auto space-y-1.5 text-[11px]">
+                    <div className="text-[11px] font-semibold text-slate-600 dark:text-slate-300">
+                      Схема аргументов
+                    </div>
+                    <div className="max-h-36 overflow-y-auto rounded-lg border border-slate-200/90 bg-slate-50 p-2.5 space-y-1 text-[11px] dark:border-[#243047] dark:bg-[#0b0f18]">
                       {Object.entries(selectedTool.inputSchema.properties).map(([pName, pMeta]) => {
                         const isReq = selectedTool.inputSchema.required?.includes(pName);
                         return (
@@ -922,7 +951,7 @@ export function McpPage() {
                               {pName}
                             </code>
                             <span className="text-slate-400 font-mono"> ({pMeta.type || 'object'})</span>
-                            {isReq && <span className="text-rose-600 font-semibold ml-1">*</span>}
+                            {isReq && <span className="text-rose-500 font-semibold ml-1">*</span>}
                             {pMeta.description && (
                               <span className="text-slate-600 dark:text-slate-400"> — {pMeta.description}</span>
                             )}
@@ -936,32 +965,32 @@ export function McpPage() {
               <div>
                 <div className="flex items-center justify-between mb-1">
                   <label className="text-[11px] font-semibold text-slate-600 dark:text-slate-300">
-                    Аргументы вызова (JSON)
+                    JSON аргументов
                   </label>
                   <button
                     type="button"
                     onClick={() =>
                       setPlaygroundArgsText(JSON.stringify(selectedTool.exampleArgs || {}, null, 2))
                     }
-                    className="text-[11px] text-indigo-600 hover:underline cursor-pointer"
+                    className="text-[11px] font-medium text-indigo-600 dark:text-indigo-400 hover:underline cursor-pointer"
                   >
                     Сбросить пример
                   </button>
                 </div>
-                <textarea
+                <Textarea
                   rows={5}
                   value={playgroundArgsText}
                   onChange={(e) => setPlaygroundArgsText(e.target.value)}
                   spellCheck={false}
-                  className="w-full rounded-lg border border-slate-300 dark:border-[#344262] bg-white dark:bg-[#0c1220] p-2.5 font-mono text-xs text-slate-900 dark:text-slate-100 focus:outline-none focus:ring-2 focus:ring-indigo-500/40"
+                  className="font-mono text-xs"
                 />
               </div>
 
               {playgroundResult && (
                 <div className="space-y-1.5">
                   <div className="flex flex-wrap items-center justify-between gap-2 text-[11px]">
-                    <span className="font-semibold text-slate-600 dark:text-slate-300">
-                      Ответ `{playgroundResult.tool}`
+                    <span className="font-semibold text-slate-600 dark:text-slate-300 tabular-nums">
+                      Ответ <code className="font-mono">{playgroundResult.tool}</code>
                       {playgroundResult.elapsedMs > 0 ? ` · ${playgroundResult.elapsedMs} мс` : ''}
                     </span>
                     <div className="flex items-center gap-2.5">
@@ -1013,17 +1042,17 @@ export function McpPage() {
                       <button
                         type="button"
                         onClick={() => void copyText('pg-out', playgroundResult.text, 'Ответ скопирован')}
-                        className="text-indigo-600 hover:underline cursor-pointer"
+                        className="font-medium text-indigo-600 dark:text-indigo-400 hover:underline cursor-pointer"
                       >
-                        Копировать ответ
+                        Копировать
                       </button>
                     </div>
                   </div>
                   <pre
-                    className={`rounded-xl p-3 text-xs font-mono overflow-auto max-h-80 leading-relaxed ${
+                    className={`rounded-lg p-3 text-xs font-mono overflow-auto max-h-80 leading-relaxed border ${
                       playgroundResult.error
-                        ? 'bg-rose-950 text-rose-200 border border-rose-700'
-                        : 'bg-slate-950 text-emerald-200'
+                        ? 'bg-rose-950/90 text-rose-200 border-rose-700/70'
+                        : 'bg-slate-950 text-emerald-200 border-slate-800'
                     }`}
                   >
                     {playgroundResult.text}

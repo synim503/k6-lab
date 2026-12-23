@@ -15,21 +15,30 @@ import {
 import { Bar, Line } from 'react-chartjs-2';
 import {
   ArrowLeft,
-  BarChart3,
   Check,
   Clipboard,
   Download,
   ExternalLink,
   GitCompare,
-  Layers,
   Star,
-  TrendingUp,
 } from 'lucide-react';
 import { toast } from 'sonner';
 import { apiFetch } from '@/lib/api';
 import { useTheme } from '@/context/ThemeContext';
 import { UNIFIED_CHART_COLORS, hexToRgba } from '@/lib/chartTheme';
-import { Badge, Button, Card, CardBody, CardHeader, EmptyState, Select, Spinner } from '@/components/ui/primitives';
+import {
+  Badge,
+  Button,
+  Card,
+  CardBody,
+  CardHeader,
+  EmptyState,
+  KpiTile,
+  PageHeader,
+  SegmentedControl,
+  Select,
+  Spinner,
+} from '@/components/ui/primitives';
 import {
   cn,
   conclusionVariant,
@@ -70,7 +79,7 @@ const KPI_ROWS: KpiRowSpec[] = [
   },
   {
     key: 'peakRps',
-    label: 'Пик RPS',
+    label: 'Пиковый RPS',
     unit: 'оп/с',
     polarity: 'higher',
     kind: 'rps',
@@ -105,14 +114,14 @@ const KPI_ROWS: KpiRowSpec[] = [
   },
   {
     key: 'errorPct',
-    label: '% ошибок',
+    label: 'Доля ошибок',
     unit: '%',
     polarity: 'lower',
     kind: 'pct',
   },
   {
     key: 'dropped',
-    label: 'Dropped iterations',
+    label: 'Пропущенные итерации (dropped)',
     unit: '',
     polarity: 'lower',
     kind: 'int',
@@ -148,10 +157,9 @@ function computeDelta(
   const diff = c - b;
 
   if (Math.abs(diff) < 1e-6) {
-    return { text: '0%', tone: 'neutral' };
+    return { text: '0.0%', tone: 'neutral' };
   }
 
-  // Особый случай, когда базовое значение равно 0 (например, 0% ошибок или 0 dropped)
   if (Math.abs(b) < 1e-6) {
     if (kind === 'pct') {
       const sign = diff > 0 ? '+' : '';
@@ -178,7 +186,6 @@ function computeDelta(
   const pctStr = `${sign}${pct.toFixed(1)}%`;
 
   if (polarity === 'lower') {
-    // Для задержек и ошибок: отрицательная дельта = ускорение/улучшение (зелёный), > +5% = регрессия (красный)
     if (pct <= -1) {
       return {
         text: pctStr,
@@ -199,7 +206,6 @@ function computeDelta(
     return { text: pctStr, tone: 'neutral' };
   }
 
-  // Для RPS / maxOkRps: положительная дельта = рост производительности (зелёный), отрицательная = деградация (красный)
   if (pct >= 1) {
     return { text: pctStr, tone: 'good' };
   }
@@ -213,18 +219,18 @@ function DeltaPill({ delta }: { delta: DeltaInfo | null }) {
   if (!delta) return null;
   const cls =
     delta.tone === 'good'
-      ? 'bg-emerald-50 text-emerald-700 border-emerald-200 dark:bg-emerald-950/40 dark:text-emerald-300 dark:border-emerald-500/30'
+      ? 'bg-emerald-50/90 text-emerald-700 ring-emerald-200/90 dark:bg-emerald-500/15 dark:text-emerald-300 dark:ring-emerald-400/30'
       : delta.tone === 'bad'
-        ? 'bg-rose-50 text-rose-700 border-rose-200 dark:bg-rose-950/40 dark:text-rose-300 dark:border-rose-500/30'
+        ? 'bg-rose-50/90 text-rose-700 ring-rose-200/90 dark:bg-rose-500/15 dark:text-rose-200 dark:ring-rose-400/30'
         : delta.tone === 'warn'
-          ? 'bg-amber-50 text-amber-700 border-amber-200 dark:bg-amber-950/40 dark:text-amber-300 dark:border-amber-500/30'
-          : 'bg-slate-100 text-slate-600 border-slate-200 dark:bg-slate-800 dark:text-slate-300 dark:border-slate-700';
+          ? 'bg-amber-50/90 text-amber-800 ring-amber-200/90 dark:bg-amber-500/15 dark:text-amber-200 dark:ring-amber-400/30'
+          : 'bg-slate-100 text-slate-600 ring-slate-200/90 dark:bg-[#1c263a] dark:text-slate-300 dark:ring-[#2e3c59]';
 
   return (
     <span
       title={delta.tooltip}
       className={cn(
-        'inline-flex items-center rounded-md border px-1.5 py-0.5 font-mono text-[10px] font-semibold leading-none whitespace-nowrap',
+        'inline-flex items-center rounded px-1.5 py-0.5 font-mono text-[10px] font-semibold leading-none ring-1 ring-inset tabular-nums whitespace-nowrap',
         cls
       )}
     >
@@ -271,7 +277,6 @@ export function RunsComparePage() {
 
   const runs = useMemo<CompareRunDto[]>(() => data?.runs || [], [data]);
 
-  // Автовыбор базового прогона: сначала помеченный ★ Эталон, иначе самый ранний прогон
   useEffect(() => {
     if (runs.length === 0) return;
     setBaselineId((prev) => {
@@ -293,13 +298,11 @@ export function RunsComparePage() {
     [runs, baselineId]
   );
 
-  // Упорядочиваем колонки так, чтобы выбранный Базовый прогон шёл первой колонкой для удобного чтения дельт слева направо
   const orderedRuns = useMemo(() => {
     if (!baselineRun) return runs;
     return [baselineRun, ...runs.filter((r) => r.id !== baselineRun.id)];
   }, [runs, baselineRun]);
 
-  // Все уникальные операции по всем сравниваемым прогонам
   const allOperationNames = useMemo(() => {
     const names = new Set<string>();
     for (const r of orderedRuns) {
@@ -322,7 +325,6 @@ export function RunsComparePage() {
     return outer;
   }, [orderedRuns]);
 
-  // Ступени нагрузки по всем сравниваемым прогонам
   const allStepsMeta = useMemo(() => {
     const byNo = new Map<number, string>();
     for (const r of orderedRuns) {
@@ -352,7 +354,43 @@ export function RunsComparePage() {
     return outer;
   }, [orderedRuns]);
 
-  // Данные графика №1: Операции (Grouped Bar Chart)
+  const summaryTelemetry = useMemo(() => {
+    if (!baselineRun) return null;
+    const candidate = orderedRuns.length > 1 ? orderedRuns[orderedRuns.length - 1] : baselineRun;
+    const isSelf = candidate.id === baselineRun.id;
+    const dAvgRps = !isSelf ? computeDelta(candidate.avgRps, baselineRun.avgRps, 'higher', 'rps') : null;
+    const dP95 = !isSelf ? computeDelta(candidate.p95Ms, baselineRun.p95Ms, 'lower', 'ms') : null;
+    const dErr = !isSelf ? computeDelta(candidate.errorPct, baselineRun.errorPct, 'lower', 'pct') : null;
+
+    let regressedOps = 0;
+    let improvedOps = 0;
+    let slaFailedOps = 0;
+    const baseMap = opMapByRun.get(baselineRun.id);
+    const candMap = opMapByRun.get(candidate.id);
+
+    for (const opName of allOperationNames) {
+      const cOp = candMap?.get(opName);
+      const bOp = baseMap?.get(opName);
+      if (cOp?.slaOk === false) slaFailedOps += 1;
+      if (!isSelf && cOp && bOp) {
+        const dp = computeDelta(cOp.p95Ms, bOp.p95Ms, 'lower', 'ms');
+        if (dp?.tone === 'bad') regressedOps += 1;
+        else if (dp?.tone === 'good') improvedOps += 1;
+      }
+    }
+
+    return {
+      candidate,
+      isSelf,
+      dAvgRps,
+      dP95,
+      dErr,
+      regressedOps,
+      improvedOps,
+      slaFailedOps,
+    };
+  }, [baselineRun, orderedRuns, opMapByRun, allOperationNames]);
+
   const opBarChartData = useMemo(() => {
     return {
       labels: allOperationNames,
@@ -407,9 +445,9 @@ export function RunsComparePage() {
           position: 'bottom',
           labels: {
             color: isDark ? '#e2e8f0' : '#334155',
-            boxWidth: 12,
-            boxHeight: 12,
-            padding: 14,
+            boxWidth: 10,
+            boxHeight: 10,
+            padding: 12,
             font: { size: 11, weight: 500 },
           },
         },
@@ -424,7 +462,6 @@ export function RunsComparePage() {
     };
   }, [isDark, opChartMetric]);
 
-  // Данные графика №2: Фактический RPS и p95 по ступеням нагрузки
   const stepLineChartData = useMemo(() => {
     const labels = allStepsMeta.map((s) => s.label);
     const datasets: any[] = [];
@@ -443,9 +480,9 @@ export function RunsComparePage() {
           }),
           borderColor: color,
           backgroundColor: hexToRgba(color, 0.14),
-          borderWidth: 2.2,
-          pointRadius: 3.5,
-          pointHoverRadius: 5,
+          borderWidth: 2,
+          pointRadius: 3,
+          pointHoverRadius: 4.5,
           tension: 0.15,
           yAxisID: 'y',
         });
@@ -462,9 +499,9 @@ export function RunsComparePage() {
           backgroundColor: hexToRgba(color, 0.08),
           borderDash: stepChartMode === 'both' ? [5, 4] : undefined,
           borderWidth: 2,
-          pointRadius: 3.5,
+          pointRadius: 3,
           pointStyle: stepChartMode === 'both' ? 'rectRot' : 'circle',
-          pointHoverRadius: 5,
+          pointHoverRadius: 4.5,
           tension: 0.15,
           yAxisID: stepChartMode === 'both' ? 'y1' : 'y',
         });
@@ -526,8 +563,8 @@ export function RunsComparePage() {
           position: 'bottom',
           labels: {
             color: isDark ? '#e2e8f0' : '#334155',
-            boxWidth: 12,
-            boxHeight: 12,
+            boxWidth: 10,
+            boxHeight: 10,
             padding: 12,
             font: { size: 11, weight: 500 },
           },
@@ -556,7 +593,6 @@ export function RunsComparePage() {
     lines.push(`- **Сформировано:** ${new Date().toLocaleString('ru-RU')}`);
     lines.push('');
 
-    // 1. Паспорт прогонов
     lines.push('## 1. Паспорт сравниваемых прогонов');
     lines.push('');
     lines.push('| Прогон | Скрипт / Версия | Профиль | Генераторов | Длительность | Вердикт |');
@@ -573,8 +609,7 @@ export function RunsComparePage() {
     }
     lines.push('');
 
-    // 2. Сводная матрица KPI и дельт
-    lines.push('## 2. Сводная матрица KPI (Executive Delta Matrix)');
+    lines.push('## 2. Сводная матрица KPI');
     lines.push('');
     const colHeaders = orderedRuns.map((r) =>
       r.id === baselineRun.id
@@ -598,7 +633,6 @@ export function RunsComparePage() {
     }
     lines.push('');
 
-    // 3. Пооперационное сравнение
     if (allOperationNames.length > 0) {
       lines.push('## 3. Сравнение по операциям (SLA и задержки)');
       lines.push('');
@@ -637,7 +671,7 @@ export function RunsComparePage() {
     try {
       await navigator.clipboard.writeText(md);
       setCopiedMd(true);
-      toast.success('Markdown-сравнение скопировано для Jira / Confluence / PR');
+      toast.success('Markdown-сравнение скопировано');
       setTimeout(() => setCopiedMd(false), 2200);
     } catch {
       const ta = document.createElement('textarea');
@@ -666,20 +700,34 @@ export function RunsComparePage() {
     URL.revokeObjectURL(url);
   }, [buildMarkdownComparison, orderedRuns]);
 
+  const breadcrumbsNode = (
+    <nav className="inline-flex items-center gap-1.5">
+      <Link to="/runs" className="hover:text-slate-900 dark:hover:text-slate-100 transition-colors">
+        Запуски
+      </Link>
+      <span>/</span>
+      <span className="text-slate-700 dark:text-slate-300 font-medium">Сравнение прогонов</span>
+    </nav>
+  );
+
   if (idsList.length === 0) {
     return (
       <div className="space-y-4">
-        <div className="flex items-center gap-2">
-          <Button variant="outline" size="sm" onClick={() => navigate('/runs')}>
-            <ArrowLeft className="h-3.5 w-3.5" />
-            К списку запусков
-          </Button>
-        </div>
+        <PageHeader
+          breadcrumbs={breadcrumbsNode}
+          title="Сравнение прогонов"
+          actions={
+            <Button variant="outline" size="sm" onClick={() => navigate('/runs')}>
+              <ArrowLeft className="h-3.5 w-3.5" />
+              К списку запусков
+            </Button>
+          }
+        />
         <Card>
           <EmptyState
-            icon={<GitCompare className="h-6 w-6" />}
+            icon={<GitCompare className="h-5 w-5" />}
             title="Не выбраны прогоны для сравнения"
-            description="Отметьте от 2 до 6 прогонов галочками в списке запусков или на странице скрипта и нажмите «Сравнить прогоны»."
+            description="Отметьте от 2 до 6 прогонов в журнале запусков и нажмите «Сравнить прогоны»."
           />
         </Card>
       </div>
@@ -693,15 +741,19 @@ export function RunsComparePage() {
   if (error || orderedRuns.length === 0) {
     return (
       <div className="space-y-4">
-        <div className="flex items-center gap-2">
-          <Button variant="outline" size="sm" onClick={() => navigate('/runs')}>
-            <ArrowLeft className="h-3.5 w-3.5" />
-            К списку запусков
-          </Button>
-        </div>
+        <PageHeader
+          breadcrumbs={breadcrumbsNode}
+          title="Сравнение прогонов"
+          actions={
+            <Button variant="outline" size="sm" onClick={() => navigate('/runs')}>
+              <ArrowLeft className="h-3.5 w-3.5" />
+              К списку запусков
+            </Button>
+          }
+        />
         <Card>
           <EmptyState
-            icon={<GitCompare className="h-6 w-6" />}
+            icon={<GitCompare className="h-5 w-5" />}
             title="Не удалось загрузить сравнение прогонов"
             description={(error as any)?.message || 'Проверьте корректность ID прогонов в адресной строке.'}
           />
@@ -711,82 +763,145 @@ export function RunsComparePage() {
   }
 
   return (
-    <div className="space-y-5">
-      {/* Шапка студии сравнения */}
-      <div className="flex flex-wrap items-start justify-between gap-3">
-        <div className="space-y-1">
-          <div className="flex items-center gap-2">
-            <Button variant="ghost" size="xs" onClick={() => navigate(-1)}>
-              <ArrowLeft className="h-3.5 w-3.5" />
-              Назад
+    <div className="space-y-4">
+      <PageHeader
+        breadcrumbs={breadcrumbsNode}
+        title="Сравнение прогонов"
+        badge={<Badge variant="neutral">{orderedRuns.length} прог.</Badge>}
+        actions={
+          <div className="flex flex-wrap items-center gap-2">
+            <div className="inline-flex items-center gap-2 rounded-lg border border-slate-200 bg-white px-2.5 py-1 dark:border-[#2d3a54] dark:bg-[#111723]">
+              <span className="text-xs font-medium text-slate-500 dark:text-slate-400 whitespace-nowrap">
+                База:
+              </span>
+              <Select
+                value={String(baselineRun?.id ?? '')}
+                onChange={(e: React.ChangeEvent<HTMLSelectElement>) => setBaselineId(Number(e.target.value))}
+                className="h-7 text-xs w-52 border-0 bg-transparent px-1.5 py-0 focus:ring-0"
+              >
+                {runs.map((r) => (
+                  <option key={r.id} value={r.id}>
+                    #{r.id}
+                    {r.baseline ? ' ★ Эталон' : ''}
+                    {r.versionNumber != null ? ` · v${r.versionNumber}` : ''}
+                    {r.profileName ? ` · ${r.profileName}` : ''}
+                  </option>
+                ))}
+              </Select>
+            </div>
+
+            <Button variant="outline" size="sm" onClick={handleDownloadMarkdown} title="Скачать .md отчёт">
+              <Download className="h-3.5 w-3.5" />
+              .md
             </Button>
-            <span className="text-xs text-slate-400">/</span>
-            <Link to="/runs" className="text-xs text-indigo-600 hover:underline">
-              Все запуски
-            </Link>
+            <Button variant="primary" size="sm" onClick={handleCopyMarkdown}>
+              {copiedMd ? <Check className="h-3.5 w-3.5" /> : <Clipboard className="h-3.5 w-3.5" />}
+              Скопировать Markdown
+            </Button>
           </div>
-          <h1 className="text-xl font-bold text-slate-900 dark:text-slate-100 flex items-center gap-2">
-            <GitCompare className="h-5 w-5 text-indigo-600 dark:text-indigo-400" />
-            Сравнение прогонов ({orderedRuns.length})
-          </h1>
-          <p className="text-xs text-slate-500 dark:text-slate-400">
-            Дельта-анализ пропускной способности, перцентилей отклика p50–p99, ошибок и выполнения SLA относительно базового прогона
-          </p>
+        }
+      />
+
+      {/* Сводные KPI-плитки по последнему сравниваемому прогону относительно базы */}
+      {summaryTelemetry && baselineRun && (
+        <div className="grid grid-cols-1 sm:grid-cols-2 xl:grid-cols-4 gap-3">
+          <KpiTile
+            label={`Средний RPS (#${summaryTelemetry.candidate.id})`}
+            value={`${fmtMetricVal(summaryTelemetry.candidate.avgRps, 'rps')} оп/с`}
+            rightSlot={<DeltaPill delta={summaryTelemetry.dAvgRps} />}
+            meta={`База #${baselineRun.id}: ${fmtMetricVal(baselineRun.avgRps, 'rps')} · Пик: ${fmtMetricVal(
+              summaryTelemetry.candidate.peakRps,
+              'rps'
+            )}`}
+            tone={
+              summaryTelemetry.dAvgRps?.tone === 'good'
+                ? 'success'
+                : summaryTelemetry.dAvgRps?.tone === 'bad'
+                  ? 'danger'
+                  : 'accent'
+            }
+          />
+
+          <KpiTile
+            label={`Отклик p95 (#${summaryTelemetry.candidate.id})`}
+            value={`${fmtMetricVal(summaryTelemetry.candidate.p95Ms, 'ms')} мс`}
+            rightSlot={<DeltaPill delta={summaryTelemetry.dP95} />}
+            meta={`База #${baselineRun.id}: ${fmtMetricVal(baselineRun.p95Ms, 'ms')} мс · p99: ${fmtMetricVal(
+              summaryTelemetry.candidate.p99Ms,
+              'ms'
+            )} мс`}
+            tone={
+              summaryTelemetry.dP95?.tone === 'good'
+                ? 'success'
+                : summaryTelemetry.dP95?.tone === 'bad'
+                  ? 'danger'
+                  : summaryTelemetry.dP95?.tone === 'warn'
+                    ? 'warning'
+                    : 'neutral'
+            }
+          />
+
+          <KpiTile
+            label={`Доля ошибок (#${summaryTelemetry.candidate.id})`}
+            value={fmtMetricVal(summaryTelemetry.candidate.errorPct, 'pct')}
+            rightSlot={<DeltaPill delta={summaryTelemetry.dErr} />}
+            meta={`База #${baselineRun.id}: ${fmtMetricVal(baselineRun.errorPct, 'pct')} · Dropped: ${fmtMetricVal(
+              summaryTelemetry.candidate.dropped,
+              'int'
+            )}`}
+            tone={
+              (summaryTelemetry.candidate.errorPct ?? 0) > 1 || summaryTelemetry.dErr?.tone === 'bad'
+                ? 'danger'
+                : summaryTelemetry.dErr?.tone === 'good'
+                  ? 'success'
+                  : 'neutral'
+            }
+          />
+
+          <KpiTile
+            label="Регрессии и SLA операций"
+            value={
+              summaryTelemetry.regressedOps === 0
+                ? '0 регрессий'
+                : `${summaryTelemetry.regressedOps} из ${allOperationNames.length} оп.`
+            }
+            rightSlot={
+              <Badge variant={summaryTelemetry.slaFailedOps > 0 ? 'danger' : 'success'} dot>
+                {summaryTelemetry.slaFailedOps > 0 ? `SLA fail: ${summaryTelemetry.slaFailedOps}` : 'SLA OK'}
+              </Badge>
+            }
+            meta={`Ускорений p95: ${summaryTelemetry.improvedOps} · #${summaryTelemetry.candidate.id} vs #${baselineRun.id}`}
+            tone={
+              summaryTelemetry.regressedOps > 0 || summaryTelemetry.slaFailedOps > 0
+                ? 'danger'
+                : summaryTelemetry.improvedOps > 0
+                  ? 'success'
+                  : 'neutral'
+            }
+          />
         </div>
+      )}
 
-        <div className="flex flex-wrap items-center gap-2">
-          <div className="flex items-center gap-2 rounded-xl border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-900 px-3 py-1.5">
-            <span className="text-xs font-medium text-slate-600 dark:text-slate-300 whitespace-nowrap">
-              Базовый (Baseline):
-            </span>
-            <Select
-              value={String(baselineRun?.id ?? '')}
-              onChange={(e) => setBaselineId(Number(e.target.value))}
-              className="h-7 text-xs w-56"
-            >
-              {runs.map((r) => (
-                <option key={r.id} value={r.id}>
-                  #{r.id}
-                  {r.baseline ? ' ★ Эталон' : ''}
-                  {r.versionNumber != null ? ` · v${r.versionNumber}` : ''}
-                  {r.profileName ? ` · ${r.profileName}` : ''}
-                </option>
-              ))}
-            </Select>
-          </div>
-
-          <Button variant="outline" size="sm" onClick={handleDownloadMarkdown} title="Скачать .md файл сравнения">
-            <Download className="h-3.5 w-3.5" />
-            .md
-          </Button>
-          <Button variant="primary" size="sm" onClick={handleCopyMarkdown}>
-            {copiedMd ? <Check className="h-3.5 w-3.5" /> : <Clipboard className="h-3.5 w-3.5" />}
-            Скопировать Markdown-сравнение
-          </Button>
-        </div>
-      </div>
-
-      {/* 1. Сводная матрица KPI (Executive KPI Delta Matrix) */}
-      <Card>
+      {/* 1. Сводная матрица KPI и дельт */}
+      <Card className="overflow-hidden">
         <CardHeader>
-          <div className="flex items-center gap-2 font-semibold text-sm text-slate-900 dark:text-slate-100">
-            <TrendingUp className="h-4 w-4 text-indigo-600 dark:text-indigo-400" />
-            Сводная матрица KPI и отклонений (Executive Delta Matrix)
-          </div>
-          <div className="flex flex-wrap items-center gap-2 text-[11px] text-slate-500">
-            <span className="inline-flex items-center gap-1">
+          <span className="text-sm font-semibold text-slate-900 dark:text-slate-100">
+            Сводная матрица KPI и отклонений
+          </span>
+          <div className="flex flex-wrap items-center gap-3 text-[11px] text-slate-500 dark:text-slate-400">
+            <span className="inline-flex items-center gap-1.5">
               <span className="h-2 w-2 rounded-full bg-emerald-500" /> улучшение
             </span>
-            <span className="inline-flex items-center gap-1">
-              <span className="h-2 w-2 rounded-full bg-rose-500" /> регрессия (&gt; +5% задержки / падение RPS)
+            <span className="inline-flex items-center gap-1.5">
+              <span className="h-2 w-2 rounded-full bg-rose-500" /> регрессия (&gt; +5% задержки / снижение RPS)
             </span>
           </div>
         </CardHeader>
         <CardBody className="p-0 overflow-x-auto">
-          <table className="w-full text-xs border-collapse">
+          <table className="w-full text-xs border-collapse tabular-nums">
             <thead>
-              <tr className="border-b border-slate-200 dark:border-slate-800 bg-slate-50/80 dark:bg-slate-900/60">
-                <th className="text-left px-4 py-3 font-semibold text-slate-700 dark:text-slate-300 min-w-[220px] sticky left-0 bg-slate-50 dark:bg-slate-900 z-10">
+              <tr className="border-b border-slate-200/90 bg-slate-50/90 dark:border-[#1e283c] dark:bg-[#0d1320]">
+                <th className="text-left px-4 py-2.5 font-semibold text-slate-600 dark:text-slate-300 min-w-[215px] sticky left-0 bg-slate-50 dark:bg-[#0d1320] z-10">
                   Показатель
                 </th>
                 {orderedRuns.map((r, idx) => {
@@ -796,35 +911,30 @@ export function RunsComparePage() {
                   return (
                     <th
                       key={r.id}
-                      className={cn(
-                        'text-left px-4 py-3 min-w-[205px] align-top border-l border-slate-100 dark:border-slate-800',
-                        isBase && 'bg-indigo-50/60 dark:bg-indigo-950/25'
-                      )}
+                      className="text-left px-4 py-2.5 min-w-[200px] align-top border-l border-slate-100 dark:border-[#1e283c]"
                     >
                       <div className="flex items-center justify-between gap-1.5">
                         <div className="flex items-center gap-1.5">
                           <span
-                            className="h-2.5 w-2.5 rounded-full shrink-0"
+                            className="h-2 w-2 rounded-full shrink-0"
                             style={{ backgroundColor: color }}
                           />
                           <Link
                             to={`/runs/${r.id}`}
-                            className="font-mono text-sm font-bold text-indigo-700 dark:text-indigo-300 hover:underline inline-flex items-center gap-1"
+                            className="font-mono text-xs font-bold text-indigo-700 dark:text-indigo-300 hover:underline inline-flex items-center gap-1"
                           >
                             #{r.id}
                             <ExternalLink className="h-3 w-3 opacity-70" />
                           </Link>
-                          {r.versionNumber != null && (
-                            <Badge variant="default">v{r.versionNumber}</Badge>
-                          )}
+                          {r.versionNumber != null && <Badge variant="neutral">v{r.versionNumber}</Badge>}
                         </div>
                         {isBase ? (
-                          <Badge variant="purple">База</Badge>
+                          <Badge variant="info">База</Badge>
                         ) : (
                           <button
                             type="button"
                             onClick={() => setBaselineId(r.id)}
-                            className="text-[10px] font-normal text-slate-400 hover:text-indigo-600 cursor-pointer"
+                            className="text-[10px] font-medium text-slate-400 hover:text-indigo-600 dark:hover:text-indigo-300 cursor-pointer"
                             title="Сделать этот прогон базовым столбцом сравнения"
                           >
                             сделать базой
@@ -832,18 +942,21 @@ export function RunsComparePage() {
                         )}
                       </div>
 
-                      <div className="mt-1 font-medium text-slate-800 dark:text-slate-200 truncate" title={r.scriptName}>
+                      <div
+                        className="mt-1 font-medium text-slate-800 dark:text-slate-200 truncate"
+                        title={r.scriptName}
+                      >
                         {r.scriptName}
                       </div>
 
                       <div className="mt-1 flex flex-wrap items-center gap-1">
                         {r.baseline && (
-                          <span className="inline-flex items-center gap-0.5 rounded border border-amber-300 dark:border-amber-500/40 bg-amber-50 dark:bg-amber-950/40 px-1.5 py-0.5 text-[10px] font-semibold text-amber-800 dark:text-amber-200">
+                          <Badge variant="warning">
                             <Star className="h-2.5 w-2.5 fill-current" />
                             Эталон
-                          </span>
+                          </Badge>
                         )}
-                        {r.profileName && <Badge variant="info">{r.profileName}</Badge>}
+                        {r.profileName && <Badge variant="neutral">{r.profileName}</Badge>}
                         {r.conclusion ? (
                           <Badge variant={conclusionVariant(r.conclusion)}>{r.conclusion}</Badge>
                         ) : (
@@ -851,8 +964,8 @@ export function RunsComparePage() {
                         )}
                       </div>
 
-                      <div className="mt-1 text-[11px] font-normal text-slate-400">
-                        {fmtShortDate(r.startedAt)} · ⏱ {fmtDurationSec(r.durationSec)}
+                      <div className="mt-1 text-[11px] font-normal text-slate-400 dark:text-slate-500">
+                        {fmtShortDate(r.startedAt)} · {fmtDurationSec(r.durationSec)}
                         {r.generatorCount ? ` · ${r.generatorCount} ген.` : ''}
                       </div>
                     </th>
@@ -860,14 +973,16 @@ export function RunsComparePage() {
                 })}
               </tr>
             </thead>
-            <tbody className="divide-y divide-slate-100 dark:divide-slate-800">
+            <tbody className="divide-y divide-slate-100 dark:divide-[#1a2336]">
               {KPI_ROWS.map((row) => {
                 const baseVal = baselineRun ? (baselineRun[row.key] as number | null | undefined) : null;
                 return (
-                  <tr key={String(row.key)} className="hover:bg-slate-50/70 dark:hover:bg-slate-800/40">
-                    <td className="px-4 py-2.5 font-medium text-slate-700 dark:text-slate-300 sticky left-0 bg-white dark:bg-slate-900 z-10">
-                      <div>{row.label}</div>
-                      {row.unit && <div className="text-[10px] text-slate-400">ед. изм.: {row.unit}</div>}
+                  <tr key={String(row.key)} className="hover:bg-slate-50/70 dark:hover:bg-[#151e30]">
+                    <td className="px-4 py-2 font-medium text-slate-700 dark:text-slate-300 sticky left-0 bg-white dark:bg-[#111723] z-10">
+                      <div className="flex items-baseline justify-between gap-2">
+                        <span>{row.label}</span>
+                        {row.unit && <span className="text-[10px] text-slate-400">{row.unit}</span>}
+                      </div>
                     </td>
                     {orderedRuns.map((r) => {
                       const isBase = r.id === baselineRun?.id;
@@ -877,13 +992,10 @@ export function RunsComparePage() {
                       return (
                         <td
                           key={r.id}
-                          className={cn(
-                            'px-4 py-2.5 border-l border-slate-100 dark:border-slate-800 font-mono',
-                            isBase && 'bg-indigo-50/30 dark:bg-indigo-950/15'
-                          )}
+                          className="px-4 py-2 border-l border-slate-100 dark:border-[#1e283c] font-mono tabular-nums"
                         >
                           <div className="flex items-center justify-between gap-2">
-                            <span className="text-sm font-semibold text-slate-900 dark:text-slate-100">
+                            <span className="text-[13px] font-semibold text-slate-900 dark:text-slate-100">
                               {formatted}
                               {formatted !== '—' && row.unit && row.kind !== 'pct' && (
                                 <span className="ml-1 text-[11px] font-normal text-slate-400">{row.unit}</span>
@@ -903,42 +1015,28 @@ export function RunsComparePage() {
       </Card>
 
       {/* 2. Графики наложения (По операциям + По ступеням нагрузки) */}
-      <div className="grid grid-cols-1 xl:grid-cols-2 gap-5">
+      <div className="grid grid-cols-1 xl:grid-cols-2 gap-4">
         <Card>
           <CardHeader>
-            <div className="flex items-center gap-2 font-semibold text-sm text-slate-900 dark:text-slate-100">
-              <BarChart3 className="h-4 w-4 text-indigo-600 dark:text-indigo-400" />
+            <span className="text-sm font-semibold text-slate-900 dark:text-slate-100">
               Сравнение по операциям сценария
-            </div>
-            <div className="flex items-center gap-1">
-              {(
-                [
-                  { id: 'p95Ms', label: 'p95 мс' },
-                  { id: 'p99Ms', label: 'p99 мс' },
-                  { id: 'avgRps', label: 'Средний RPS' },
-                ] as const
-              ).map((m) => (
-                <button
-                  key={m.id}
-                  type="button"
-                  onClick={() => setOpChartMetric(m.id)}
-                  className={cn(
-                    'rounded-lg px-2.5 py-1 text-xs font-medium transition-colors cursor-pointer',
-                    opChartMetric === m.id
-                      ? 'bg-indigo-600 text-white'
-                      : 'bg-slate-100 dark:bg-slate-800 text-slate-600 dark:text-slate-300 hover:bg-slate-200'
-                  )}
-                >
-                  {m.label}
-                </button>
-              ))}
-            </div>
+            </span>
+            <SegmentedControl<'p95Ms' | 'p99Ms' | 'avgRps'>
+              size="xs"
+              value={opChartMetric}
+              onChange={setOpChartMetric}
+              options={[
+                { value: 'p95Ms', label: 'p95 мс' },
+                { value: 'p99Ms', label: 'p99 мс' },
+                { value: 'avgRps', label: 'Средний RPS' },
+              ]}
+            />
           </CardHeader>
           <CardBody>
             {allOperationNames.length === 0 ? (
               <EmptyState title="Пооперационные метрики отсутствуют" />
             ) : (
-              <div className="h-72">
+              <div className="h-68">
                 <Bar data={opBarChartData} options={opBarChartOptions} />
               </div>
             )}
@@ -947,33 +1045,19 @@ export function RunsComparePage() {
 
         <Card>
           <CardHeader>
-            <div className="flex items-center gap-2 font-semibold text-sm text-slate-900 dark:text-slate-100">
-              <Layers className="h-4 w-4 text-indigo-600 dark:text-indigo-400" />
-              Фактический RPS и p95 по ступеням нагрузки
-            </div>
-            <div className="flex items-center gap-1">
-              {(
-                [
-                  { id: 'both', label: 'RPS + p95' },
-                  { id: 'rps', label: 'Только RPS' },
-                  { id: 'p95', label: 'Только p95' },
-                ] as const
-              ).map((m) => (
-                <button
-                  key={m.id}
-                  type="button"
-                  onClick={() => setStepChartMode(m.id)}
-                  className={cn(
-                    'rounded-lg px-2.5 py-1 text-xs font-medium transition-colors cursor-pointer',
-                    stepChartMode === m.id
-                      ? 'bg-indigo-600 text-white'
-                      : 'bg-slate-100 dark:bg-slate-800 text-slate-600 dark:text-slate-300 hover:bg-slate-200'
-                  )}
-                >
-                  {m.label}
-                </button>
-              ))}
-            </div>
+            <span className="text-sm font-semibold text-slate-900 dark:text-slate-100">
+              RPS и p95 по ступеням нагрузки
+            </span>
+            <SegmentedControl<'both' | 'rps' | 'p95'>
+              size="xs"
+              value={stepChartMode}
+              onChange={setStepChartMode}
+              options={[
+                { value: 'both', label: 'RPS + p95' },
+                { value: 'rps', label: 'Только RPS' },
+                { value: 'p95', label: 'Только p95' },
+              ]}
+            />
           </CardHeader>
           <CardBody>
             {allStepsMeta.length === 0 ? (
@@ -982,7 +1066,7 @@ export function RunsComparePage() {
                 description="Сравниваемые прогоны выполнялись с постоянным профилем без многоступенчатой лестницы."
               />
             ) : (
-              <div className="h-72">
+              <div className="h-68">
                 <Line data={stepLineChartData} options={stepLineChartOptions} />
               </div>
             )}
@@ -990,57 +1074,57 @@ export function RunsComparePage() {
         </Card>
       </div>
 
-      {/* 3. Детальная пооперационная таблица SLA и перцентилей */}
+      {/* 3. Детальная пооперационная матрица регрессий */}
       {allOperationNames.length > 0 && (
-        <Card>
+        <Card className="overflow-hidden">
           <CardHeader>
-            <div className="font-semibold text-sm text-slate-900 dark:text-slate-100">
-              Детальное сравнение по операциям (SLA, RPS, p95, p99, % ошибок)
-            </div>
-            <span className="text-xs text-slate-500">операций: {allOperationNames.length}</span>
+            <span className="text-sm font-semibold text-slate-900 dark:text-slate-100">
+              Пооперационная матрица регрессий (SLA, RPS, p50, p95, p99, ошибки)
+            </span>
+            <Badge variant="neutral">{allOperationNames.length} оп.</Badge>
           </CardHeader>
           <CardBody className="p-0 overflow-x-auto">
-            <table className="w-full text-xs border-collapse">
+            <table className="w-full text-xs border-collapse tabular-nums">
               <thead>
-                <tr className="border-b border-slate-200 dark:border-slate-800 bg-slate-50/80 dark:bg-slate-900/60">
-                  <th className="text-left px-4 py-2.5 font-semibold text-slate-700 dark:text-slate-300 min-w-[190px] sticky left-0 bg-slate-50 dark:bg-slate-900 z-10">
-                    Операция / SLA
+                <tr className="border-b border-slate-200/90 bg-slate-50/90 dark:border-[#1e283c] dark:bg-[#0d1320]">
+                  <th className="text-left px-4 py-2.5 font-semibold text-slate-600 dark:text-slate-300 min-w-[190px] sticky left-0 bg-slate-50 dark:bg-[#0d1320] z-10">
+                    Операция / порог SLA
                   </th>
                   {orderedRuns.map((r) => {
                     const isBase = r.id === baselineRun?.id;
                     return (
                       <th
                         key={r.id}
-                        className={cn(
-                          'text-left px-4 py-2.5 font-semibold text-slate-700 dark:text-slate-200 min-w-[240px] border-l border-slate-100 dark:border-slate-800',
-                          isBase && 'bg-indigo-50/60 dark:bg-indigo-950/25'
-                        )}
+                        className="text-left px-4 py-2.5 font-semibold text-slate-700 dark:text-slate-200 min-w-[235px] border-l border-slate-100 dark:border-[#1e283c]"
                       >
-                        #{r.id}
-                        {r.versionNumber != null ? ` · v${r.versionNumber}` : ''}
-                        {r.profileName ? ` · ${r.profileName}` : ''}
-                        {isBase ? ' [База]' : ''}
+                        <div className="flex items-center justify-between gap-2">
+                          <span className="font-mono">
+                            #{r.id}
+                            {r.versionNumber != null ? ` · v${r.versionNumber}` : ''}
+                            {r.profileName ? ` · ${r.profileName}` : ''}
+                          </span>
+                          {isBase && <Badge variant="info">База</Badge>}
+                        </div>
                       </th>
                     );
                   })}
                 </tr>
               </thead>
-              <tbody className="divide-y divide-slate-100 dark:divide-slate-800">
+              <tbody className="divide-y divide-slate-100 dark:divide-[#1a2336]">
                 {allOperationNames.map((opName) => {
                   const baseOp = baselineRun ? opMapByRun.get(baselineRun.id)?.get(opName) : undefined;
                   const sampleOp =
-                    baseOp ||
-                    orderedRuns.map((r) => opMapByRun.get(r.id)?.get(opName)).find(Boolean);
+                    baseOp || orderedRuns.map((r) => opMapByRun.get(r.id)?.get(opName)).find(Boolean);
 
                   return (
-                    <tr key={opName} className="hover:bg-slate-50/70 dark:hover:bg-slate-800/40 align-top">
-                      <td className="px-4 py-3 sticky left-0 bg-white dark:bg-slate-900 z-10">
+                    <tr key={opName} className="hover:bg-slate-50/70 dark:hover:bg-[#151e30] align-top">
+                      <td className="px-4 py-2.5 sticky left-0 bg-white dark:bg-[#111723] z-10">
                         <div className="font-semibold text-slate-900 dark:text-slate-100 break-all">
                           {opName}
                         </div>
                         {sampleOp?.slaThresholdMs != null && (
-                          <div className="mt-0.5 text-[11px] text-slate-400">
-                            Порог: p{sampleOp.slaPercentile || 95} ≤ {sampleOp.slaThresholdMs} мс
+                          <div className="mt-0.5 text-[11px] text-slate-400 dark:text-slate-500 tabular-nums">
+                            SLA: p{sampleOp.slaPercentile || 95} ≤ {sampleOp.slaThresholdMs} мс
                           </div>
                         )}
                       </td>
@@ -1052,10 +1136,7 @@ export function RunsComparePage() {
                           return (
                             <td
                               key={r.id}
-                              className={cn(
-                                'px-4 py-3 text-slate-400 border-l border-slate-100 dark:border-slate-800',
-                                isBase && 'bg-indigo-50/30 dark:bg-indigo-950/15'
-                              )}
+                              className="px-4 py-2.5 text-slate-400 dark:text-slate-500 border-l border-slate-100 dark:border-[#1e283c]"
                             >
                               Нет в прогоне
                             </td>
@@ -1066,63 +1147,70 @@ export function RunsComparePage() {
                         const dP95 = !isBase ? computeDelta(op.p95Ms, baseOp?.p95Ms, 'lower', 'ms') : null;
                         const dP99 = !isBase ? computeDelta(op.p99Ms, baseOp?.p99Ms, 'lower', 'ms') : null;
                         const dErr = !isBase ? computeDelta(op.errorPct, baseOp?.errorPct, 'lower', 'pct') : null;
+                        const avgOrMedMs = (op as any).avgMs ?? op.p50Ms;
+                        const baseAvgOrMedMs = baseOp ? ((baseOp as any).avgMs ?? baseOp.p50Ms) : null;
+                        const avgLabel = (op as any).avgMs != null ? 'avg' : 'p50';
+                        const dAvgMs = !isBase ? computeDelta(avgOrMedMs, baseAvgOrMedMs, 'lower', 'ms') : null;
 
                         return (
                           <td
                             key={r.id}
-                            className={cn(
-                              'px-4 py-3 border-l border-slate-100 dark:border-slate-800 space-y-1.5',
-                              isBase && 'bg-indigo-50/30 dark:bg-indigo-950/15'
-                            )}
+                            className="px-4 py-2.5 border-l border-slate-100 dark:border-[#1e283c] space-y-1 tabular-nums"
                           >
-                            <div className="flex items-center justify-between gap-2">
-                              <span className="text-[11px] text-slate-500">SLA:</span>
+                            <div className="flex items-center justify-between gap-2 pb-0.5">
+                              <span className="text-[11px] text-slate-400 dark:text-slate-500">Статус SLA</span>
                               {op.slaOk === false ? (
-                                <Badge variant="danger">SLA нарушен</Badge>
+                                <Badge variant="danger" dot>
+                                  SLA нарушен
+                                </Badge>
                               ) : op.slaOk === true ? (
-                                <Badge variant="success">SLA OK</Badge>
+                                <Badge variant="success" dot>
+                                  SLA OK
+                                </Badge>
                               ) : (
                                 <span className="text-slate-400">—</span>
                               )}
                             </div>
 
                             <div className="flex items-center justify-between gap-2 font-mono">
-                              <span className="text-[11px] font-sans text-slate-500">RPS:</span>
-                              <span className="inline-flex items-center gap-1.5 font-semibold text-slate-800 dark:text-slate-100">
+                              <span className="text-[11px] font-sans text-slate-500 dark:text-slate-400">RPS</span>
+                              <span className="inline-flex items-center gap-1.5 font-semibold text-slate-900 dark:text-slate-100">
                                 {fmtMetricVal(op.avgRps, 'rps')} оп/с
                                 {!isBase && <DeltaPill delta={dRps} />}
                               </span>
                             </div>
 
                             <div className="flex items-center justify-between gap-2 font-mono">
-                              <span className="text-[11px] font-sans text-slate-500">p95:</span>
-                              <span className="inline-flex items-center gap-1.5 font-semibold text-slate-800 dark:text-slate-100">
+                              <span className="text-[11px] font-sans text-slate-500 dark:text-slate-400">{avgLabel}</span>
+                              <span className="inline-flex items-center gap-1.5 font-medium text-slate-700 dark:text-slate-300">
+                                {fmtMetricVal(avgOrMedMs, 'ms')} мс
+                                {!isBase && <DeltaPill delta={dAvgMs} />}
+                              </span>
+                            </div>
+
+                            <div className="flex items-center justify-between gap-2 font-mono">
+                              <span className="text-[11px] font-sans text-slate-500 dark:text-slate-400">p95</span>
+                              <span className="inline-flex items-center gap-1.5 font-semibold text-slate-900 dark:text-slate-100">
                                 {fmtMetricVal(op.p95Ms, 'ms')} мс
                                 {!isBase && <DeltaPill delta={dP95} />}
                               </span>
                             </div>
 
                             <div className="flex items-center justify-between gap-2 font-mono">
-                              <span className="text-[11px] font-sans text-slate-500">p99:</span>
-                              <span className="inline-flex items-center gap-1.5 font-semibold text-slate-800 dark:text-slate-100">
+                              <span className="text-[11px] font-sans text-slate-500 dark:text-slate-400">p99</span>
+                              <span className="inline-flex items-center gap-1.5 font-semibold text-slate-900 dark:text-slate-100">
                                 {fmtMetricVal(op.p99Ms, 'ms')} мс
                                 {!isBase && <DeltaPill delta={dP99} />}
                               </span>
                             </div>
 
                             <div className="flex items-center justify-between gap-2 font-mono">
-                              <span className="text-[11px] font-sans text-slate-500">Ошибки:</span>
-                              <span className="inline-flex items-center gap-1.5 font-semibold text-slate-800 dark:text-slate-100">
+                              <span className="text-[11px] font-sans text-slate-500 dark:text-slate-400">Ошибки</span>
+                              <span className="inline-flex items-center gap-1.5 font-semibold text-slate-900 dark:text-slate-100">
                                 {fmtMetricVal(op.errorPct, 'pct')}
                                 {!isBase && <DeltaPill delta={dErr} />}
                               </span>
                             </div>
-
-                            {(op.p50Ms != null || op.p90Ms != null) && (
-                              <div className="pt-0.5 text-[10px] font-mono text-slate-400">
-                                p50: {fmtMetricVal(op.p50Ms, 'ms')} мс · p90: {fmtMetricVal(op.p90Ms, 'ms')} мс
-                              </div>
-                            )}
                           </td>
                         );
                       })}

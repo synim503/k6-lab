@@ -8,20 +8,21 @@ import {
   BookmarkPlus,
   CheckCircle2,
   Cpu,
-  Eye,
+  Maximize2,
   Pencil,
   Play,
   Plus,
   RotateCcw,
   Search,
   Share2,
+  ShieldCheck,
   Sliders,
   Sparkles,
   Trash2,
   X,
 } from 'lucide-react';
 import { apiFetch } from '@/lib/api';
-import { fmtDateTime, genStatusMeta } from '@/lib/utils';
+import { cn, fmtDateTime, genStatusMeta } from '@/lib/utils';
 import { useConfirm } from '@/components/ui/ConfirmContext';
 import {
   Badge,
@@ -32,6 +33,8 @@ import {
   EmptyState,
   Input,
   Modal,
+  PageHeader,
+  SegmentedControl,
   Select,
   Spinner,
 } from '@/components/ui/primitives';
@@ -183,20 +186,29 @@ interface TuningIndexResponse {
   keyDescriptions?: Record<string, string>;
 }
 
+type MainViewTab = 'hosts' | 'profiles' | 'history';
+type InspectorTab = 'findings' | 'changes' | 'sysctl';
+
 function fmtNum(v?: number | null, digits = 1): string {
   if (v == null || !Number.isFinite(v)) return '—';
   return Number.isInteger(v) ? String(v) : v.toFixed(digits);
 }
 
-export function TuningPage() {
+export function TuningPage(): React.ReactElement {
   const qc = useQueryClient();
   const confirm = useConfirm();
 
+  const [viewTab, setViewTab] = useState<MainViewTab>('hosts');
   const [selectedIds, setSelectedIds] = useState<number[]>([]);
   const [hostSearch, setHostSearch] = useState('');
   const [seconds, setSeconds] = useState('30');
   const [refHostId, setRefHostId] = useState('');
-  const [inspectRowId, setInspectRowId] = useState<number | null>(null);
+
+  // Side inspector & full modal state
+  const [activeHostId, setActiveHostId] = useState<number | null>(null);
+  const [inspectorTab, setInspectorTab] = useState<InspectorTab>('findings');
+  const [sysctlFilter, setSysctlFilter] = useState('');
+  const [inspectModalRowId, setInspectModalRowId] = useState<number | null>(null);
 
   // Unified Create / Edit Optimization Profile modal
   const [optEditorOpen, setOptEditorOpen] = useState(false);
@@ -236,17 +248,33 @@ export function TuningPage() {
       return next.length === prev.length ? prev : next;
     });
   }, [data?.rows]);
-  const inspectRow = useMemo(
-    () => (inspectRowId != null ? rows.find((r) => r.id === inspectRowId) ?? null : null),
-    [rows, inspectRowId]
+
+  useEffect(() => {
+    if (rows.length === 0) {
+      setActiveHostId(null);
+      return;
+    }
+    if (activeHostId == null || !rows.some((r) => r.id === activeHostId)) {
+      const preferred = rows.find((r) => r.profile || r.tuning) || rows[0];
+      setActiveHostId(preferred.id);
+    }
+  }, [rows, activeHostId]);
+
+  const activeHost = useMemo(
+    () => (activeHostId != null ? rows.find((r) => r.id === activeHostId) ?? null : null),
+    [rows, activeHostId]
   );
+
+  const inspectModalRow = useMemo(
+    () => (inspectModalRowId != null ? rows.find((r) => r.id === inspectModalRowId) ?? null : null),
+    [rows, inspectModalRowId]
+  );
+
   const allKeys = data?.allKeys || [];
   const keyDesc = data?.keyDescriptions || {};
 
-  const profiledRows = useMemo(
-    () => rows.filter((r) => r.profile?.status === 'DONE'),
-    [rows]
-  );
+  const profiledRows = useMemo(() => rows.filter((r) => r.profile?.status === 'DONE'), [rows]);
+  const tunedCount = useMemo(() => rows.filter((r) => r.tuned).length, [rows]);
 
   useEffect(() => {
     if (!refHostId && profiledRows.length > 0) {
@@ -330,10 +358,10 @@ export function TuningPage() {
   });
 
   const applyMut = useMutation({
-    mutationFn: () =>
+    mutationFn: (ids: number[]) =>
       apiFetch<{ messages: string[] }>('/api/v1/tuning/apply', {
         method: 'POST',
-        body: { generatorIds: selectedIds },
+        body: { generatorIds: ids },
       }),
     onSuccess: (res) => showMessages(res, 'Рекомендации применены'),
     onError: (e: Error) => toast.error(e.message),
@@ -350,12 +378,12 @@ export function TuningPage() {
   });
 
   const rollbackMut = useMutation({
-    mutationFn: () =>
+    mutationFn: (ids: number[]) =>
       apiFetch<{ messages: string[] }>('/api/v1/tuning/rollback', {
         method: 'POST',
-        body: { generatorIds: selectedIds },
+        body: { generatorIds: ids },
       }),
-    onSuccess: (res) => showMessages(res, 'Тюнинг откачен на выбранных хостах'),
+    onSuccess: (res) => showMessages(res, 'Тюнинг откачен'),
     onError: (e: Error) => toast.error(e.message),
   });
 
@@ -408,7 +436,7 @@ export function TuningPage() {
     onError: (e: Error) => toast.error(e.message),
   });
 
-  const openOptCreatorFromHost = (hostRow?: TuningRow) => {
+  const openOptCreatorFromHost = (hostRow?: TuningRow | null) => {
     setEditingOptId(null);
     const src = hostRow || profiledRows[0];
     const settings: { k: string; v: string }[] = [];
@@ -446,8 +474,7 @@ export function TuningPage() {
 
   if (isLoading && !data) return <Spinner label="Загрузка тюнинга хостов…" />;
 
-  const allSelected =
-    filteredRows.length > 0 && filteredRows.every((r) => selectedIds.includes(r.id));
+  const allSelected = filteredRows.length > 0 && filteredRows.every((r) => selectedIds.includes(r.id));
 
   const toggleOne = (id: number) => {
     setSelectedIds((prev) => (prev.includes(id) ? prev.filter((x) => x !== id) : [...prev, id]));
@@ -469,167 +496,121 @@ export function TuningPage() {
   const usedOptKeys = new Set(profSettingsRows.map((r) => r.k));
   const freeOptKeys = allKeys.filter((k) => !usedOptKeys.has(k));
 
+  const activeFindings = Array.isArray(activeHost?.profile?.findings) ? activeHost!.profile!.findings! : [];
+  const activeChanges = normalizeTuningChanges(activeHost?.tuning?.changes);
+  const activeSysctlEntries = Object.entries(activeHost?.profile?.metrics?.sysctl || {}).filter(([k, v]) => {
+    const q = sysctlFilter.trim().toLowerCase();
+    if (!q) return true;
+    return `${k} ${v}`.toLowerCase().includes(q);
+  });
+
   return (
-    <div className="space-y-5">
-      <div className="flex flex-wrap items-center justify-between gap-3">
-        <div className="flex items-center gap-3">
-          <Link to="/generators">
-            <Button variant="outline" size="icon">
-              <ArrowLeft className="h-4 w-4" />
-            </Button>
-          </Link>
-          <div>
-            <h1 className="text-xl font-bold text-slate-900">Тюнинг ОС генераторов</h1>
-            <p className="text-xs text-slate-500 mt-0.5">
-              Профилирование узких мест Linux (sysctl, порты, буферы TCP, governor, THP) с безопасным откатом
-            </p>
+    <div className="space-y-4">
+      <PageHeader
+        breadcrumbs={
+          <div className="inline-flex items-center gap-1.5">
+            <Link to="/generators" className="hover:text-slate-900 dark:hover:text-slate-100">
+              Генераторы
+            </Link>
+            <span>/</span>
+            <span className="text-slate-800 dark:text-slate-200 font-medium">Тюнинг ОС генераторов</span>
           </div>
-        </div>
-        <div className="flex flex-wrap items-center gap-2">
-          <Button variant="outline" size="sm" onClick={() => openOptCreatorFromHost(refRow)}>
-            <BookmarkPlus className="h-3.5 w-3.5" />
-            Создать профиль оптимизации
-          </Button>
-          {rows.some((r) => r.tuned) && (
-            <Button
-              variant="outline"
-              size="sm"
-              loading={rollbackAllMut.isPending}
-              onClick={handleRollbackAll}
-            >
-              <RotateCcw className="h-3.5 w-3.5" />
-              Откатить на всех
+        }
+        title="Тюнинг ОС генераторов"
+        badge={
+          <Badge variant={tunedCount > 0 ? 'success' : 'neutral'} dot={tunedCount > 0}>
+            Оптимизировано: {tunedCount} / {rows.length}
+          </Badge>
+        }
+        actions={
+          <div className="flex flex-wrap items-center gap-2">
+            <Button variant="outline" size="sm" onClick={() => openOptCreatorFromHost(activeHost || refRow)}>
+              <BookmarkPlus className="h-3.5 w-3.5" />
+              Новый профиль sysctl
             </Button>
-          )}
+            {tunedCount > 0 && (
+              <Button
+                variant="outline"
+                size="sm"
+                loading={rollbackAllMut.isPending}
+                onClick={handleRollbackAll}
+              >
+                <RotateCcw className="h-3.5 w-3.5" />
+                Откатить на всех
+              </Button>
+            )}
+            <Link to="/generators">
+              <Button variant="ghost" size="sm">
+                <ArrowLeft className="h-3.5 w-3.5" />
+                К генераторам
+              </Button>
+            </Link>
+          </div>
+        }
+      />
+
+      {/* Компактная строка безопасности sudo / белого списка */}
+      <div className="flex flex-wrap items-center justify-between gap-2 rounded-lg border border-slate-200/90 bg-slate-50/80 px-3.5 py-2 text-xs text-slate-600 dark:border-[#232e44] dark:bg-[#111723] dark:text-slate-300">
+        <div className="flex items-center gap-2 min-w-0">
+          <ShieldCheck className="h-3.5 w-3.5 text-indigo-600 dark:text-indigo-400 shrink-0" />
+          <span>
+            Параметры ядра (<code className="font-mono">sysctl</code>, THP, CPU governor) применяются через{' '}
+            <code className="font-mono">sudo</code> строго по белому списку с сохранением исходных значений для атомарного отката.
+          </span>
         </div>
+        <span className="font-mono text-[11px] text-slate-500 dark:text-slate-400 tabular-nums shrink-0">
+          Белый список: {allKeys.length} парам.
+        </span>
       </div>
 
-      {/* Карточка Эталонной настройки (когда есть запрофилированный хост) */}
-      {profiledRows.length > 0 && (
-        <Card className="border-indigo-200/80 bg-indigo-50/30">
-          <CardHeader>
-            <div className="flex flex-wrap items-center gap-2">
-              <Sparkles className="h-4 w-4 text-indigo-600" />
-              <span className="font-semibold text-sm text-slate-900">Эталонная настройка кластера</span>
-              <Select
-                value={refHostId}
-                onChange={(e) => setRefHostId(e.target.value)}
-                className="h-7 text-xs w-56 bg-white"
-              >
-                {profiledRows.map((r) => (
-                  <option key={r.id} value={r.id}>
-                    {r.name} ({r.host})
-                  </option>
-                ))}
-              </Select>
-            </div>
-            <div className="flex flex-wrap items-center gap-1.5">
-              {refSettingsFindings.length > 0 && (
-                <Button variant="outline" size="xs" onClick={() => openOptCreatorFromHost(refRow)}>
-                  <BookmarkPlus className="h-3.5 w-3.5" />
-                  Сохранить как профиль
-                </Button>
-              )}
-              <Button
-                size="xs"
-                disabled={!refHostId || targetIds.length === 0}
-                loading={rolloutMut.isPending}
-                onClick={async () => {
-                  if (targetIds.length === 0) return;
-                  const targetLabel =
-                    selectedIds.length > 0
-                      ? `выбранных хостах (${selectedIds.length})`
-                      : hostSearch.trim()
-                        ? `найденных хостах (${targetIds.length})`
-                        : `всех хостах кластера (${targetIds.length})`;
-                  const ok = await confirm({
-                    title: 'Раскатать эталонные настройки sysctl?',
-                    message: `Параметры ядра Linux с хоста «${refRow?.name || refHostId}» будут применены на ${targetLabel}.`,
-                    confirmText: 'Раскатать настройки',
-                    variant: 'warning',
-                  });
-                  if (ok) {
-                    rolloutMut.mutate({
-                      sourceId: Number(refHostId),
-                      ids: targetIds,
-                    });
-                  }
-                }}
-              >
-                <Share2 className="h-3.5 w-3.5" />
-                {selectedIds.length > 0
-                  ? `Раскатать на выбранные (${selectedIds.length})`
-                  : hostSearch.trim()
-                    ? `Раскатать на найденные (${targetIds.length})`
-                    : `Раскатать на все хосты (${targetIds.length})`}
-              </Button>
-            </div>
-          </CardHeader>
-          {refSettingsFindings.length > 0 ? (
-            <CardBody className="p-0 overflow-x-auto">
-              <table className="w-full text-xs">
-                <thead className="bg-white/70 text-slate-500 border-b border-indigo-100">
-                  <tr>
-                    <th className="text-left px-4 py-2 font-medium">Параметр ядра</th>
-                    <th className="text-left px-3 py-2 font-medium">Сейчас → Будет</th>
-                    <th className="text-left px-4 py-2 font-medium">Почему важно для нагрузки</th>
-                  </tr>
-                </thead>
-                <tbody className="divide-y divide-indigo-100/60 bg-white/50">
-                  {refSettingsFindings.map((f, idx) => (
-                    <tr key={idx}>
-                      <td className="px-4 py-2 font-mono font-semibold text-slate-800">{f.key}</td>
-                      <td className="px-3 py-2 font-mono whitespace-nowrap">
-                        <span className="text-slate-500">{f.current ?? '?'}</span> →{' '}
-                        <span className="font-bold text-emerald-700">{f.recommended}</span>
-                      </td>
-                      <td className="px-4 py-2 text-slate-600">{f.title}</td>
-                    </tr>
-                  ))}
-                </tbody>
-              </table>
-            </CardBody>
-          ) : (
-            <CardBody className="py-2.5 text-xs text-slate-600">
-              На выбранном эталонном хосте узких мест sysctl не обнаружено.
-            </CardBody>
-          )}
-        </Card>
-      )}
+      {/* Верхняя панель переключения представлений и групповых операций */}
+      <div className="flex flex-wrap items-center justify-between gap-2.5">
+        <SegmentedControl<MainViewTab>
+          size="xs"
+          value={viewTab}
+          onChange={setViewTab}
+          options={[
+            { value: 'hosts', label: 'Хосты и инспектор', count: rows.length },
+            { value: 'profiles', label: 'Профили и эталон', count: data?.optProfiles?.length ?? 0 },
+            { value: 'history', label: 'История изменений', count: data?.history?.length ?? 0 },
+          ]}
+        />
 
-      {/* Панель действий над хостами + поиск */}
-      <Card className="p-3.5">
-        <div className="flex flex-wrap items-center justify-between gap-3">
+        {viewTab !== 'history' && (
           <div className="flex flex-wrap items-center gap-2">
-            <span className="text-xs font-medium text-slate-600">
-              Выбрано: <strong className="text-slate-900">{selectedIds.length}</strong>
+            <span className="text-xs text-slate-500 dark:text-slate-400 tabular-nums">
+              Выбрано: <strong className="text-slate-900 dark:text-slate-100">{selectedIds.length}</strong>
             </span>
-            <div className="flex items-center gap-1.5 ml-2">
+
+            <div className="inline-flex items-center gap-1">
               <Input
                 type="number"
                 min={10}
                 max={300}
                 value={seconds}
                 onChange={(e) => setSeconds(e.target.value)}
-                className="w-20 h-8 text-xs"
+                title="Длительность окна профилирования, сек"
+                className="w-16 h-8 text-xs font-mono tabular-nums px-2"
               />
-              <span className="text-xs text-slate-500">сек</span>
-              <Button
-                size="sm"
-                disabled={targetIds.length === 0}
-                loading={profileMut.isPending}
-                onClick={() => {
-                  if (targetIds.length > 0) profileMut.mutate(targetIds);
-                }}
-              >
-                <Activity className="h-3.5 w-3.5" />
-                {selectedIds.length > 0
-                  ? `Профилировать (${selectedIds.length})`
-                  : hostSearch.trim()
-                    ? `Профилировать найденные (${targetIds.length})`
-                    : 'Профилировать все'}
-              </Button>
+              <span className="text-xs text-slate-400">с</span>
             </div>
+
+            <Button
+              size="sm"
+              disabled={targetIds.length === 0}
+              loading={profileMut.isPending}
+              onClick={() => {
+                if (targetIds.length > 0) profileMut.mutate(targetIds);
+              }}
+            >
+              <Activity className="h-3.5 w-3.5" />
+              {selectedIds.length > 0
+                ? `Профилировать (${selectedIds.length})`
+                : hostSearch.trim()
+                  ? `Профилировать (${targetIds.length})`
+                  : 'Профилировать все'}
+            </Button>
+
             <Button
               variant="success"
               size="sm"
@@ -642,12 +623,13 @@ export function TuningPage() {
                   confirmText: 'Применить',
                   variant: 'warning',
                 });
-                if (ok) applyMut.mutate();
+                if (ok) applyMut.mutate(selectedIds);
               }}
             >
               <CheckCircle2 className="h-3.5 w-3.5" />
-              Применить рекомендации
+              Применить
             </Button>
+
             <Button
               variant="outline"
               size="sm"
@@ -660,398 +642,837 @@ export function TuningPage() {
                   confirmText: 'Откатить',
                   variant: 'warning',
                 });
-                if (ok) rollbackMut.mutate();
+                if (ok) rollbackMut.mutate(selectedIds);
               }}
             >
               <RotateCcw className="h-3.5 w-3.5" />
-              Откатить выбранные
+              Откатить
             </Button>
-          </div>
 
-          <div className="relative w-60">
-            <Search className="h-3.5 w-3.5 text-slate-400 absolute left-2.5 top-1/2 -translate-y-1/2" />
-            <Input
-              value={hostSearch}
-              onChange={(e) => setHostSearch(e.target.value)}
-              placeholder="Поиск хоста…"
-              className="pl-8 h-8 text-xs"
-            />
-          </div>
-        </div>
-      </Card>
-
-      {/* Таблица хостов */}
-      <Card className="overflow-hidden">
-        {filteredRows.length === 0 ? (
-          <EmptyState
-            icon={<Sliders className="h-6 w-6" />}
-            title={rows.length === 0 ? 'Нет генераторов для тюнинга' : 'Ничего не найдено'}
-            description="Подключите генераторы нагрузки или сбросьте строку поиска."
-          />
-        ) : (
-          <div className="overflow-x-auto">
-            <table className="w-full text-sm">
-              <thead className="bg-slate-50 border-b border-slate-200 text-xs text-slate-500">
-                <tr>
-                  <th className="px-4 py-2.5 w-10 text-left">
-                    <input
-                      type="checkbox"
-                      checked={allSelected}
-                      onChange={() => {
-                        if (allSelected) {
-                          const visSet = new Set(filteredRows.map((r) => r.id));
-                          setSelectedIds((prev) => prev.filter((id) => !visSet.has(id)));
-                        } else {
-                          const next = new Set(selectedIds);
-                          filteredRows.forEach((r) => next.add(r.id));
-                          setSelectedIds(Array.from(next));
-                        }
-                      }}
-                      className="rounded border-slate-300"
-                    />
-                  </th>
-                  <th className="px-3 py-2.5 text-left font-medium">Хост</th>
-                  <th className="px-3 py-2.5 text-left font-medium">Статус</th>
-                  <th className="px-3 py-2.5 text-left font-medium">Последнее профилирование</th>
-                  <th className="px-3 py-2.5 text-left font-medium">Находки</th>
-                  <th className="px-3 py-2.5 text-left font-medium">Тюнинг</th>
-                  <th className="px-4 py-2.5 text-right font-medium">Отчёт ОС</th>
-                </tr>
-              </thead>
-              <tbody className="divide-y divide-slate-100">
-                {filteredRows.map((r) => {
-                  const gst = genStatusMeta(r.status);
-                  const findings = Array.isArray(r.profile?.findings) ? r.profile!.findings! : [];
-                  const critCount = findings.filter((f) => f.severity === 'CRIT').length;
-                  const warnCount = findings.filter((f) => f.severity === 'WARN').length;
-                  return (
-                    <tr key={r.id} className="hover:bg-slate-50/70">
-                      <td className="px-4 py-3">
-                        <input
-                          type="checkbox"
-                          checked={selectedIds.includes(r.id)}
-                          onChange={() => toggleOne(r.id)}
-                          className="rounded border-slate-300"
-                        />
-                      </td>
-                      <td className="px-3 py-3">
-                        <Link to={`/generators/${r.id}`} className="font-semibold text-slate-900 hover:text-indigo-600">
-                          {r.name}
-                        </Link>
-                        <div className="text-xs font-mono text-slate-500">{r.host}</div>
-                      </td>
-                      <td className="px-3 py-3">
-                        <Badge variant={gst.variant}>{gst.label}</Badge>
-                      </td>
-                      <td className="px-3 py-3 text-xs text-slate-600">
-                        {r.profile ? (
-                          <div>
-                            <Badge
-                              variant={
-                                r.profile.status === 'DONE'
-                                  ? 'success'
-                                  : r.profile.status === 'RUNNING'
-                                  ? 'info'
-                                  : 'danger'
-                              }
-                            >
-                              {r.profile.status}
-                            </Badge>
-                            <div className="text-[11px] text-slate-400 mt-0.5">{fmtDateTime(r.profile.startedAt)}</div>
-                          </div>
-                        ) : (
-                          <span className="text-slate-400">Не проводилось</span>
-                        )}
-                      </td>
-                      <td className="px-3 py-3 text-xs">
-                        {findings.length > 0 ? (
-                          <div className="flex flex-wrap gap-1">
-                            {critCount > 0 && <Badge variant="danger">CRIT: {critCount}</Badge>}
-                            {warnCount > 0 && <Badge variant="warning">WARN: {warnCount}</Badge>}
-                            {critCount === 0 && warnCount === 0 && (
-                              <Badge variant="info">INFO: {findings.length}</Badge>
-                            )}
-                          </div>
-                        ) : r.profile?.status === 'DONE' ? (
-                          <span className="text-emerald-600 font-medium">Оптимально</span>
-                        ) : (
-                          <span className="text-slate-400">—</span>
-                        )}
-                      </td>
-                      <td className="px-3 py-3 text-xs">
-                        {r.tuned ? (
-                          <div>
-                            <Badge variant="success">Применён</Badge>
-                            <div className="text-[11px] text-slate-400 mt-0.5">{fmtDateTime(r.tuning?.appliedAt)}</div>
-                          </div>
-                        ) : r.tuning?.status === 'ROLLED_BACK' ? (
-                          <Badge variant="default">Откачен</Badge>
-                        ) : (
-                          <span className="text-slate-400">Нет</span>
-                        )}
-                      </td>
-                      <td className="px-4 py-3 text-right">
-                        {(r.profile || r.tuning) && (
-                          <Button variant="outline" size="xs" onClick={() => setInspectRowId(r.id)}>
-                            <Eye className="h-3.5 w-3.5" />
-                            Метрики и sysctl
-                          </Button>
-                        )}
-                      </td>
-                    </tr>
-                  );
-                })}
-              </tbody>
-            </table>
+            <div className="relative w-52">
+              <Search className="h-3.5 w-3.5 text-slate-400 absolute left-2.5 top-1/2 -translate-y-1/2 pointer-events-none" />
+              <Input
+                value={hostSearch}
+                onChange={(e) => setHostSearch(e.target.value)}
+                placeholder="Поиск хоста…"
+                className="pl-8 h-8 text-xs"
+              />
+            </div>
           </div>
         )}
-      </Card>
+      </div>
 
-      {/* Сохранённые профили оптимизации с редактированием и раскаткой */}
-      {(data?.optProfiles?.length ?? 0) > 0 && (
-        <Card>
-          <CardHeader>
-            <div className="font-semibold text-sm text-slate-900">
-              Сохранённые профили оптимизации ({data!.optProfiles.length})
-            </div>
-          </CardHeader>
-          <div className="overflow-x-auto">
-            <table className="w-full text-sm">
-              <thead className="bg-slate-50 border-b border-slate-200 text-xs text-slate-500">
-                <tr>
-                  <th className="px-4 py-2 text-left font-medium">Название</th>
-                  <th className="px-3 py-2 text-left font-medium">Набор настроек</th>
-                  <th className="px-3 py-2 text-left font-medium">Автор</th>
-                  <th className="px-4 py-2 text-right font-medium">Действия</th>
-                </tr>
-              </thead>
-              <tbody className="divide-y divide-slate-100">
-                {data!.optProfiles.map((op) => {
-                  const keys = Object.keys(op.settings || {});
-                  return (
-                    <tr key={op.id} className="hover:bg-slate-50/70">
-                      <td className="px-4 py-2.5">
-                        <div className="font-semibold text-slate-900">{op.name}</div>
-                        {op.description && <div className="text-xs text-slate-500">{op.description}</div>}
-                      </td>
-                      <td className="px-3 py-2.5 text-xs">
-                        <Badge variant="info">{keys.length} парам.</Badge>
-                        <span className="ml-2 font-mono text-[11px] text-slate-500">
-                          {keys.slice(0, 3).join(', ')}
-                          {keys.length > 3 ? '…' : ''}
-                        </span>
-                      </td>
-                      <td className="px-3 py-2.5 text-xs text-slate-500">{op.createdBy}</td>
-                      <td className="px-4 py-2.5 text-right whitespace-nowrap space-x-1.5">
-                        <Button variant="outline" size="xs" onClick={() => openOptEditor(op)}>
-                          <Pencil className="h-3 w-3" />
-                          Править
-                        </Button>
-                        <Button
-                          variant="secondary"
-                          size="xs"
-                          disabled={targetIds.length === 0}
-                          loading={applyOptMut.isPending && applyOptMut.variables?.id === op.id}
-                          onClick={async () => {
-                            if (targetIds.length === 0) return;
-                            const targetLabel =
-                              selectedIds.length > 0
-                                ? `выбранные хосты (${selectedIds.length})`
-                                : hostSearch.trim()
-                                  ? `найденные хосты (${targetIds.length})`
-                                  : `все хосты кластера (${targetIds.length})`;
-                            const ok = await confirm({
-                              title: 'Раскатать профиль оптимизации?',
-                              message: `Профиль «${op.name}» (${keys.length} парам. sysctl) будет применён на ${targetLabel}.`,
-                              confirmText: 'Раскатать профиль',
-                              variant: 'warning',
-                            });
-                            if (ok) {
-                              applyOptMut.mutate({
-                                id: op.id,
-                                ids: targetIds,
-                              });
+      {/* ВКЛАДКА 1: Master-Detail (Таблица хостов + Инспектор sysctl / ulimit) */}
+      {viewTab === 'hosts' && (
+        <div className="grid grid-cols-1 xl:grid-cols-12 gap-4 items-start">
+          <Card className="xl:col-span-7 overflow-hidden">
+            {filteredRows.length === 0 ? (
+              <EmptyState
+                icon={<Sliders className="h-5 w-5" />}
+                title={rows.length === 0 ? 'Нет генераторов для тюнинга' : 'Ничего не найдено'}
+                description="Подключите генераторы нагрузки или сбросьте строку поиска."
+              />
+            ) : (
+              <div className="overflow-x-auto">
+                <table className="w-full text-sm">
+                  <thead className="border-b border-slate-200 bg-slate-50/80 text-[11px] uppercase tracking-wider text-slate-500 dark:border-[#1e283c] dark:bg-[#0e1420] dark:text-slate-400">
+                    <tr>
+                      <th className="px-3.5 py-2.5 w-9 text-left">
+                        <input
+                          type="checkbox"
+                          checked={allSelected}
+                          onChange={() => {
+                            if (allSelected) {
+                              const visSet = new Set(filteredRows.map((r) => r.id));
+                              setSelectedIds((prev) => prev.filter((id) => !visSet.has(id)));
+                            } else {
+                              const next = new Set(selectedIds);
+                              filteredRows.forEach((r) => next.add(r.id));
+                              setSelectedIds(Array.from(next));
                             }
                           }}
-                        >
-                          <Play className="h-3 w-3" />
-                          {selectedIds.length > 0
-                            ? `Раскатать (${selectedIds.length})`
-                            : hostSearch.trim()
-                              ? `Раскатать (${targetIds.length})`
-                              : 'Раскатать на все'}
-                        </Button>
-                        <Button
-                          variant="ghost"
-                          size="xs"
-                          loading={deleteOptMut.isPending && deleteOptMut.variables === op.id}
-                          onClick={async () => {
-                            const ok = await confirm({
-                              title: 'Удалить профиль оптимизации',
-                              message: `Удалить сохранённый профиль «${op.name}»?`,
-                              confirmText: 'Удалить',
-                            });
-                            if (ok) deleteOptMut.mutate(op.id);
-                          }}
-                        >
-                          <Trash2 className="h-3.5 w-3.5 text-rose-500" />
-                        </Button>
-                      </td>
+                          className="rounded border-slate-300"
+                        />
+                      </th>
+                      <th className="px-3 py-2.5 text-left font-semibold">Генератор</th>
+                      <th className="px-3 py-2.5 text-left font-semibold">Статус</th>
+                      <th className="px-3 py-2.5 text-left font-semibold">Замер ОС</th>
+                      <th className="px-3 py-2.5 text-left font-semibold">Узкие места</th>
+                      <th className="px-3.5 py-2.5 text-left font-semibold">Тюнинг</th>
                     </tr>
-                  );
-                })}
-              </tbody>
-            </table>
-          </div>
-        </Card>
-      )}
+                  </thead>
+                  <tbody className="divide-y divide-slate-100 dark:divide-[#1e283c]">
+                    {filteredRows.map((r) => {
+                      const gst = genStatusMeta(r.status);
+                      const findings = Array.isArray(r.profile?.findings) ? r.profile!.findings! : [];
+                      const critCount = findings.filter((f) => f.severity === 'CRIT').length;
+                      const warnCount = findings.filter((f) => f.severity === 'WARN').length;
+                      const isInspected = activeHost?.id === r.id;
 
-      {/* История применений с диффом было -> стало */}
-      {(data?.history?.length ?? 0) > 0 && (
-        <Card>
-          <CardHeader>
-            <div className="font-semibold text-sm text-slate-900">История изменений тюнинга</div>
-          </CardHeader>
-          <div className="overflow-x-auto">
-            <table className="w-full text-sm">
-              <thead className="bg-slate-50 border-b border-slate-200 text-xs text-slate-500">
-                <tr>
-                  <th className="px-4 py-2 text-left font-medium">Время</th>
-                  <th className="px-3 py-2 text-left font-medium">Генератор</th>
-                  <th className="px-3 py-2 text-left font-medium">Статус</th>
-                  <th className="px-3 py-2 text-left font-medium">Изменённые параметры</th>
-                  <th className="px-4 py-2 text-left font-medium">Кто / Примечание</th>
-                </tr>
-              </thead>
-              <tbody className="divide-y divide-slate-100">
-                {data!.history.map((h) => {
-                  const chList = normalizeTuningChanges(h.changes);
-                  return (
-                    <tr key={h.id} className="text-xs align-top">
-                      <td className="px-4 py-2 text-slate-500 whitespace-nowrap">{fmtDateTime(h.appliedAt)}</td>
-                      <td className="px-3 py-2 font-medium text-slate-800 whitespace-nowrap">{h.generatorName}</td>
-                      <td className="px-3 py-2">
-                        <Badge
-                          variant={
-                            h.status === 'APPLIED' ? 'success' : h.status === 'FAILED' ? 'danger' : 'default'
-                          }
+                      return (
+                        <tr
+                          key={r.id}
+                          onClick={() => setActiveHostId(r.id)}
+                          className={cn(
+                            'cursor-pointer transition-colors',
+                            isInspected
+                              ? 'bg-indigo-50/60 dark:bg-indigo-500/12'
+                              : 'hover:bg-slate-50/70 dark:hover:bg-[#151d2c]/70'
+                          )}
                         >
-                          {h.status}
+                          <td className="px-3.5 py-2.5" onClick={(e) => e.stopPropagation()}>
+                            <input
+                              type="checkbox"
+                              checked={selectedIds.includes(r.id)}
+                              onChange={() => toggleOne(r.id)}
+                              className="rounded border-slate-300"
+                            />
+                          </td>
+                          <td className="px-3 py-2.5">
+                            <div className="font-semibold text-slate-900 dark:text-slate-100">{r.name}</div>
+                            <div className="text-xs font-mono text-slate-500 dark:text-slate-400">{r.host}</div>
+                          </td>
+                          <td className="px-3 py-2.5">
+                            <Badge variant={gst.variant} dot>
+                              {gst.label}
+                            </Badge>
+                          </td>
+                          <td className="px-3 py-2.5 text-xs">
+                            {r.profile ? (
+                              <div>
+                                <Badge
+                                  variant={
+                                    r.profile.status === 'DONE'
+                                      ? 'success'
+                                      : r.profile.status === 'RUNNING'
+                                        ? 'info'
+                                        : 'danger'
+                                  }
+                                  dot={r.profile.status === 'RUNNING'}
+                                  pulse={r.profile.status === 'RUNNING'}
+                                >
+                                  {r.profile.status}
+                                </Badge>
+                                <div className="text-[11px] text-slate-400 mt-0.5 tabular-nums">
+                                  {fmtDateTime(r.profile.startedAt)}
+                                </div>
+                              </div>
+                            ) : (
+                              <span className="text-slate-400">Нет замера</span>
+                            )}
+                          </td>
+                          <td className="px-3 py-2.5 text-xs">
+                            {findings.length > 0 ? (
+                              <div className="flex flex-wrap gap-1">
+                                {critCount > 0 && <Badge variant="danger">CRIT {critCount}</Badge>}
+                                {warnCount > 0 && <Badge variant="warning">WARN {warnCount}</Badge>}
+                                {critCount === 0 && warnCount === 0 && (
+                                  <Badge variant="info">INFO {findings.length}</Badge>
+                                )}
+                              </div>
+                            ) : r.profile?.status === 'DONE' ? (
+                              <span className="text-emerald-600 dark:text-emerald-400 font-medium">Оптимально</span>
+                            ) : (
+                              <span className="text-slate-400">—</span>
+                            )}
+                          </td>
+                          <td className="px-3.5 py-2.5 text-xs">
+                            {r.tuned ? (
+                              <div>
+                                <Badge variant="success" dot>
+                                  Применён
+                                </Badge>
+                                <div className="text-[11px] text-slate-400 mt-0.5 tabular-nums">
+                                  {fmtDateTime(r.tuning?.appliedAt)}
+                                </div>
+                              </div>
+                            ) : r.tuning?.status === 'ROLLED_BACK' ? (
+                              <Badge variant="neutral">Откачен</Badge>
+                            ) : (
+                              <span className="text-slate-400">Нет</span>
+                            )}
+                          </td>
+                        </tr>
+                      );
+                    })}
+                  </tbody>
+                </table>
+              </div>
+            )}
+          </Card>
+
+          {/* Правая панель: Инспектор параметров ядра, sysctl и ulimit */}
+          <Card className="xl:col-span-5">
+            {!activeHost ? (
+              <EmptyState
+                icon={<Sliders className="h-5 w-5" />}
+                title="Выберите генератор"
+                description="Нажмите на строку хоста слева для просмотра метрик ядра, ulimit и параметров sysctl."
+              />
+            ) : (
+              <React.Fragment>
+                <CardHeader className="flex-wrap">
+                  <div className="min-w-0">
+                    <div className="flex items-center gap-2">
+                      <Link
+                        to={`/generators/${activeHost.id}`}
+                        className="font-semibold text-sm text-slate-900 hover:text-indigo-600 dark:text-slate-100 dark:hover:text-indigo-400 truncate"
+                      >
+                        {activeHost.name}
+                      </Link>
+                      {activeHost.tuned && (
+                        <Badge variant="success" dot>
+                          Тюнинг активен
                         </Badge>
-                      </td>
-                      <td className="px-3 py-2 font-mono text-[11px] text-slate-600 max-w-md">
-                        {chList.length > 0 ? (
-                          <div className="flex flex-wrap gap-x-3 gap-y-0.5">
-                            {chList.slice(0, 6).map((c) => {
-                              const prevVal = c.previous != null && c.previous !== '' ? c.previous : '?';
-                              const rawNext = c.applied != null && c.applied !== '' ? c.applied : c.requested;
-                              const nextVal = rawNext != null && rawNext !== '' ? rawNext : '?';
-                              return (
-                                <span key={c.key} className={c.ok === false ? 'text-rose-600' : undefined}>
-                                  <b>{c.key}</b>: {prevVal} → {nextVal}
-                                </span>
-                              );
-                            })}
-                            {chList.length > 6 && <span>+{chList.length - 6} ещё</span>}
-                          </div>
-                        ) : (
-                          '—'
-                        )}
-                      </td>
-                      <td className="px-4 py-2 text-slate-600">
-                        <div>{h.appliedBy}</div>
-                        {h.error && <div className="text-rose-600">{h.error}</div>}
-                      </td>
-                    </tr>
-                  );
-                })}
-              </tbody>
-            </table>
-          </div>
-        </Card>
-      )}
-
-      {/* Полный отчёт профилирования хоста (метрики ОС + находки + sysctl) */}
-      <Modal
-        open={!!inspectRow}
-        onClose={() => setInspectRowId(null)}
-        title={`Профиль ОС генератора — ${inspectRow?.name || ''} (${inspectRow?.host || ''})`}
-        maxWidth="max-w-4xl"
-      >
-        {inspectRow && (
-          <div className="space-y-4 text-xs">
-            {/* Сводка телеметрии ОС */}
-            {inspectRow.profile?.metrics && (() => {
-              const m = inspectRow.profile!.metrics!;
-              return (
-                <div className="grid grid-cols-2 md:grid-cols-4 gap-2.5">
-                  <div className="rounded-xl border border-slate-200 bg-slate-50 p-3 space-y-0.5">
-                    <div className="text-[11px] text-slate-500">CPU и ядро</div>
-                    <div className="font-bold text-sm text-slate-900">
-                      {m.cpus || '?'} ядер · busy {fmtNum(m.cpuBusyPct)}%
+                      )}
                     </div>
-                    <div className="text-[11px] text-slate-500">
-                      usr {fmtNum(m.cpuUserPct)}% · sys {fmtNum(m.cpuSystemPct)}% · sirq {fmtNum(m.cpuSoftirqPct)}%
-                    </div>
-                    <div className="text-[10px] font-mono text-slate-400 truncate">
-                      {m.kernel || ''} · gov: {m.governor || '?'}
-                    </div>
+                    <div className="font-mono text-xs text-slate-500 dark:text-slate-400">{activeHost.host}</div>
                   </div>
-
-                  <div className="rounded-xl border border-slate-200 bg-slate-50 p-3 space-y-0.5">
-                    <div className="text-[11px] text-slate-500">Память и THP</div>
-                    <div className="font-bold text-sm text-slate-900">
-                      {m.memTotalKb ? `${(m.memTotalKb / 1048576).toFixed(1)} ГБ` : '—'}
-                    </div>
-                    <div className="text-[11px] text-slate-500">
-                      свободно: {m.memAvailKb ? `${(m.memAvailKb / 1048576).toFixed(1)} ГБ` : '—'}
-                    </div>
-                    <div className="text-[10px] font-mono text-slate-400">THP: {m.thp || '?'}</div>
-                  </div>
-
-                  <div className="rounded-xl border border-slate-200 bg-slate-50 p-3 space-y-0.5">
-                    <div className="text-[11px] text-slate-500">Сеть ({m.iface || 'NIC'})</div>
-                    <div className="font-bold text-sm text-slate-900">
-                      ↓ {fmtNum(m.rxMbit)} / ↑ {fmtNum(m.txMbit)} Мбит/с
-                    </div>
-                    <div className="text-[11px] text-slate-500">
-                      линк: {m.speedMbit ? `${m.speedMbit} Мбит/с` : '—'} · drops: {m.nicDrops ?? 0}
-                    </div>
-                    <div className="text-[10px] font-mono text-slate-400">
-                      softnet drop: {m.softnetDropped ?? 0}
-                    </div>
-                  </div>
-
-                  <div className="rounded-xl border border-slate-200 bg-slate-50 p-3 space-y-0.5">
-                    <div className="text-[11px] text-slate-500">Стек TCP и сокеты</div>
-                    <div className="font-bold text-sm text-slate-900">
-                      inUse: {m.tcpInUse ?? '—'} · TW: {m.tcpTimeWait ?? '—'}
-                    </div>
-                    <div className="text-[11px] text-slate-500">
-                      retrans: {fmtNum(m.tcpRetransPct, 2)}% · out: {fmtNum(m.tcpOutSegsPerSec, 0)}/с
-                    </div>
-                    {m.conntrackMax != null && (
-                      <div className="text-[10px] font-mono text-slate-400">
-                        conntrack: {m.conntrackCount ?? 0} / {m.conntrackMax}
-                      </div>
+                  <div className="flex items-center gap-1.5">
+                    <Button
+                      variant="outline"
+                      size="xs"
+                      loading={profileMut.isPending}
+                      onClick={() => profileMut.mutate([activeHost.id])}
+                    >
+                      <Activity className="h-3 w-3" />
+                      Замер
+                    </Button>
+                    {activeFindings.some((f) => f.key && f.recommended) && (
+                      <Button
+                        variant="success"
+                        size="xs"
+                        loading={applyMut.isPending}
+                        onClick={async () => {
+                          const ok = await confirm({
+                            title: `Применить рекомендации на «${activeHost.name}»?`,
+                            message: 'Параметры sysctl будут обновлены с сохранением снимка для отката.',
+                            confirmText: 'Применить',
+                            variant: 'warning',
+                          });
+                          if (ok) applyMut.mutate([activeHost.id]);
+                        }}
+                      >
+                        Применить
+                      </Button>
+                    )}
+                    {activeHost.tuned && (
+                      <Button
+                        variant="outline"
+                        size="xs"
+                        loading={rollbackMut.isPending}
+                        onClick={async () => {
+                          const ok = await confirm({
+                            title: `Откатить тюнинг на «${activeHost.name}»?`,
+                            message: 'Исходные значения sysctl будут восстановлены.',
+                            confirmText: 'Откатить',
+                            variant: 'warning',
+                          });
+                          if (ok) rollbackMut.mutate([activeHost.id]);
+                        }}
+                      >
+                        Откат
+                      </Button>
+                    )}
+                    {(activeHost.profile || activeHost.tuning) && (
+                      <Button
+                        variant="ghost"
+                        size="xs"
+                        title="Открыть широкий отчёт"
+                        onClick={() => setInspectModalRowId(activeHost.id)}
+                      >
+                        <Maximize2 className="h-3.5 w-3.5" />
+                      </Button>
                     )}
                   </div>
-                </div>
-              );
-            })()}
+                </CardHeader>
 
-            {/* Процессы k6 во время замера */}
-            {inspectRow.profile?.metrics?.k6 && inspectRow.profile.metrics.k6.length > 0 && (
-              <div className="rounded-xl border border-slate-200 p-3 space-y-1.5">
-                <div className="font-semibold text-slate-700 flex items-center gap-1.5">
-                  <Cpu className="h-3.5 w-3.5 text-indigo-600" />
+                <CardBody className="space-y-3 text-xs">
+                  {activeHost.profile?.metrics &&
+                    (() => {
+                      const m = activeHost.profile!.metrics!;
+                      return (
+                        <div className="space-y-2.5">
+                          <div className="grid grid-cols-2 gap-2">
+                            <div className="rounded-lg border border-slate-200/90 bg-slate-50/70 px-3 py-2 dark:border-[#232e44] dark:bg-[#0e1420]">
+                              <div className="text-[10px] uppercase tracking-wider text-slate-400">CPU / Governor</div>
+                              <div className="font-semibold text-slate-900 dark:text-slate-100 tabular-nums mt-0.5">
+                                {m.cpus || '?'} ядер · busy {fmtNum(m.cpuBusyPct)}%
+                              </div>
+                              <div className="font-mono text-[11px] text-slate-500 dark:text-slate-400 truncate">
+                                gov: {m.governor || '?'} · sirq {fmtNum(m.cpuSoftirqPct)}%
+                              </div>
+                            </div>
+
+                            <div className="rounded-lg border border-slate-200/90 bg-slate-50/70 px-3 py-2 dark:border-[#232e44] dark:bg-[#0e1420]">
+                              <div className="text-[10px] uppercase tracking-wider text-slate-400">RAM / THP</div>
+                              <div className="font-semibold text-slate-900 dark:text-slate-100 tabular-nums mt-0.5">
+                                {m.memTotalKb ? `${(m.memTotalKb / 1048576).toFixed(1)} ГБ` : '—'} (своб.{' '}
+                                {m.memAvailKb ? `${(m.memAvailKb / 1048576).toFixed(1)}` : '—'})
+                              </div>
+                              <div className="font-mono text-[11px] text-slate-500 dark:text-slate-400">
+                                THP: {m.thp || '?'}
+                              </div>
+                            </div>
+
+                            <div className="rounded-lg border border-slate-200/90 bg-slate-50/70 px-3 py-2 dark:border-[#232e44] dark:bg-[#0e1420]">
+                              <div className="text-[10px] uppercase tracking-wider text-slate-400">
+                                Сеть ({m.iface || 'NIC'})
+                              </div>
+                              <div className="font-semibold text-slate-900 dark:text-slate-100 tabular-nums mt-0.5">
+                                ↓{fmtNum(m.rxMbit)} / ↑{fmtNum(m.txMbit)} Мбит/с
+                              </div>
+                              <div className="font-mono text-[11px] text-slate-500 dark:text-slate-400 tabular-nums">
+                                drops: {m.nicDrops ?? 0} · softnet: {m.softnetDropped ?? 0}
+                              </div>
+                            </div>
+
+                            <div className="rounded-lg border border-slate-200/90 bg-slate-50/70 px-3 py-2 dark:border-[#232e44] dark:bg-[#0e1420]">
+                              <div className="text-[10px] uppercase tracking-wider text-slate-400">TCP / Conntrack</div>
+                              <div className="font-semibold text-slate-900 dark:text-slate-100 tabular-nums mt-0.5">
+                                inUse {m.tcpInUse ?? '—'} · TW {m.tcpTimeWait ?? '—'}
+                              </div>
+                              <div className="font-mono text-[11px] text-slate-500 dark:text-slate-400 tabular-nums">
+                                retrans {fmtNum(m.tcpRetransPct, 2)}%
+                                {m.conntrackMax != null ? ` · ct ${m.conntrackCount ?? 0}/${m.conntrackMax}` : ''}
+                              </div>
+                            </div>
+                          </div>
+
+                          {m.k6 && m.k6.length > 0 && (
+                            <div className="flex flex-wrap items-center gap-1.5 rounded-lg border border-slate-200/90 bg-slate-50/70 px-2.5 py-1.5 dark:border-[#232e44] dark:bg-[#0e1420]">
+                              <Cpu className="h-3.5 w-3.5 text-indigo-500 shrink-0" />
+                              <span className="text-[11px] font-medium text-slate-600 dark:text-slate-300">
+                                Процессы k6:
+                              </span>
+                              {m.k6.map((proc) => (
+                                <span
+                                  key={proc.pid}
+                                  className="rounded bg-white px-2 py-0.5 font-mono text-[11px] text-slate-800 ring-1 ring-inset ring-slate-200 dark:bg-[#151d2c] dark:text-slate-200 dark:ring-[#2a3650] tabular-nums"
+                                >
+                                  PID {proc.pid}: FD {proc.fds} · ulimit {proc.soft}/{proc.hard}
+                                </span>
+                              ))}
+                            </div>
+                          )}
+                        </div>
+                      );
+                    })()}
+
+                  <SegmentedControl<InspectorTab>
+                    size="xs"
+                    value={inspectorTab}
+                    onChange={setInspectorTab}
+                    className="w-full"
+                    options={[
+                      { value: 'findings', label: 'Рекомендации', count: activeFindings.length },
+                      { value: 'changes', label: 'Тюнинг / Откат', count: activeChanges.length },
+                      {
+                        value: 'sysctl',
+                        label: 'Снимок sysctl',
+                        count: Object.keys(activeHost.profile?.metrics?.sysctl || {}).length,
+                      },
+                    ]}
+                  />
+
+                  {inspectorTab === 'findings' && (
+                    <div className="space-y-2 max-h-80 overflow-y-auto pr-0.5">
+                      {activeFindings.length === 0 ? (
+                        <div className="py-6 text-center text-slate-400">
+                          {activeHost.profile?.status === 'DONE'
+                            ? 'Узких мест ядра и сетевого стека не обнаружено.'
+                            : 'Запустите профилирование хоста для анализа параметров sysctl и ulimit.'}
+                        </div>
+                      ) : (
+                        activeFindings.map((f, i) => (
+                          <div
+                            key={i}
+                            className="rounded-lg border border-slate-200 p-2.5 space-y-1 dark:border-[#232e44]"
+                          >
+                            <div className="flex items-center justify-between gap-2">
+                              <span className="font-semibold text-slate-900 dark:text-slate-100">{f.title}</span>
+                              <Badge
+                                variant={
+                                  f.severity === 'CRIT' ? 'danger' : f.severity === 'WARN' ? 'warning' : 'info'
+                                }
+                              >
+                                {f.severity} · {f.area}
+                              </Badge>
+                            </div>
+                            <p className="text-slate-600 dark:text-slate-400 leading-relaxed">{f.detail}</p>
+                            {f.key && (
+                              <div className="rounded bg-slate-50 px-2 py-1 font-mono text-[11px] text-slate-800 dark:bg-[#0b0f18] dark:text-slate-200">
+                                {f.key}: <span className="text-slate-500">{f.current ?? '?'}</span> →{' '}
+                                <span className="font-semibold text-emerald-700 dark:text-emerald-400">
+                                  {f.recommended}
+                                </span>
+                              </div>
+                            )}
+                          </div>
+                        ))
+                      )}
+                    </div>
+                  )}
+
+                  {inspectorTab === 'changes' && (
+                    <div className="max-h-80 overflow-y-auto">
+                      {activeChanges.length === 0 ? (
+                        <div className="py-6 text-center text-slate-400">
+                          Активных или сохранённых изменений sysctl на этом хосте нет.
+                        </div>
+                      ) : (
+                        <div className="rounded-lg border border-slate-200 divide-y divide-slate-100 overflow-hidden dark:border-[#232e44] dark:divide-[#1e283c]">
+                          {activeChanges.map((c) => {
+                            const prevVal = c.previous != null && c.previous !== '' ? c.previous : '?';
+                            const rawNext = c.applied != null && c.applied !== '' ? c.applied : c.requested;
+                            const nextVal = rawNext != null && rawNext !== '' ? rawNext : '?';
+                            return (
+                              <div
+                                key={c.key}
+                                className={cn(
+                                  'px-2.5 py-1.5 flex flex-wrap items-center justify-between gap-2 font-mono text-[11px]',
+                                  c.ok === false
+                                    ? 'bg-rose-50/70 text-rose-700 dark:bg-rose-500/10 dark:text-rose-300'
+                                    : 'text-slate-700 dark:text-slate-200'
+                                )}
+                              >
+                                <span className="font-semibold">{c.key}</span>
+                                <span className="tabular-nums">
+                                  <span className="text-slate-400">{prevVal}</span> →{' '}
+                                  <strong className="text-emerald-700 dark:text-emerald-400">{nextVal}</strong>
+                                </span>
+                              </div>
+                            );
+                          })}
+                        </div>
+                      )}
+                    </div>
+                  )}
+
+                  {inspectorTab === 'sysctl' && (
+                    <div className="space-y-2">
+                      <Input
+                        value={sysctlFilter}
+                        onChange={(e) => setSysctlFilter(e.target.value)}
+                        placeholder="Фильтр по ключу sysctl…"
+                        className="h-7 text-xs font-mono"
+                      />
+                      {activeSysctlEntries.length === 0 ? (
+                        <div className="py-5 text-center text-slate-400">
+                          {activeHost.profile?.metrics?.sysctl
+                            ? 'Ключи не найдены по фильтру'
+                            : 'Снимок sysctl появится после профилирования хоста'}
+                        </div>
+                      ) : (
+                        <div className="max-h-72 overflow-y-auto rounded-lg border border-slate-200 divide-y divide-slate-100 dark:border-[#232e44] dark:divide-[#1e283c]">
+                          {activeSysctlEntries.map(([k, v]) => (
+                            <div
+                              key={k}
+                              className="px-2.5 py-1.5 flex items-center justify-between gap-2 font-mono text-[11px]"
+                            >
+                              <span className="text-slate-600 dark:text-slate-300 truncate">{k}</span>
+                              <span className="font-semibold text-slate-900 dark:text-slate-100 tabular-nums shrink-0">
+                                {v}
+                              </span>
+                            </div>
+                          ))}
+                        </div>
+                      )}
+                    </div>
+                  )}
+                </CardBody>
+              </React.Fragment>
+            )}
+          </Card>
+        </div>
+      )}
+
+      {/* ВКЛАДКА 2: Эталонная настройка кластера + Сохранённые профили sysctl */}
+      {viewTab === 'profiles' && (
+        <div className="space-y-4">
+          {profiledRows.length > 0 && (
+            <Card>
+              <CardHeader className="flex-wrap">
+                <div className="flex flex-wrap items-center gap-2">
+                  <Sparkles className="h-4 w-4 text-indigo-600 dark:text-indigo-400" />
+                  <span className="font-semibold text-sm text-slate-900 dark:text-slate-100">
+                    Эталонная настройка кластера
+                  </span>
+                  <Select
+                    value={refHostId}
+                    onChange={(e) => setRefHostId(e.target.value)}
+                    className="h-7 text-xs w-56"
+                  >
+                    {profiledRows.map((r) => (
+                      <option key={r.id} value={r.id}>
+                        {r.name} ({r.host})
+                      </option>
+                    ))}
+                  </Select>
+                </div>
+                <div className="flex flex-wrap items-center gap-1.5">
+                  {refSettingsFindings.length > 0 && (
+                    <Button variant="outline" size="xs" onClick={() => openOptCreatorFromHost(refRow)}>
+                      <BookmarkPlus className="h-3.5 w-3.5" />
+                      Сохранить как профиль
+                    </Button>
+                  )}
+                  <Button
+                    size="xs"
+                    disabled={!refHostId || targetIds.length === 0}
+                    loading={rolloutMut.isPending}
+                    onClick={async () => {
+                      if (targetIds.length === 0) return;
+                      const targetLabel =
+                        selectedIds.length > 0
+                          ? `выбранных хостах (${selectedIds.length})`
+                          : hostSearch.trim()
+                            ? `найденных хостах (${targetIds.length})`
+                            : `всех хостах кластера (${targetIds.length})`;
+                      const ok = await confirm({
+                        title: 'Раскатать эталонные настройки sysctl?',
+                        message: `Параметры ядра Linux с хоста «${refRow?.name || refHostId}» будут применены на ${targetLabel}.`,
+                        confirmText: 'Раскатать настройки',
+                        variant: 'warning',
+                      });
+                      if (ok) {
+                        rolloutMut.mutate({
+                          sourceId: Number(refHostId),
+                          ids: targetIds,
+                        });
+                      }
+                    }}
+                  >
+                    <Share2 className="h-3.5 w-3.5" />
+                    {selectedIds.length > 0
+                      ? `Раскатать на выбранные (${selectedIds.length})`
+                      : hostSearch.trim()
+                        ? `Раскатать на найденные (${targetIds.length})`
+                        : `Раскатать на все хосты (${targetIds.length})`}
+                  </Button>
+                </div>
+              </CardHeader>
+              {refSettingsFindings.length > 0 ? (
+                <div className="overflow-x-auto">
+                  <table className="w-full text-xs">
+                    <thead className="border-b border-slate-200 bg-slate-50/80 text-[11px] uppercase tracking-wider text-slate-500 dark:border-[#1e283c] dark:bg-[#0e1420] dark:text-slate-400">
+                      <tr>
+                        <th className="text-left px-4 py-2 font-semibold">Параметр ядра</th>
+                        <th className="text-left px-3 py-2 font-semibold">Сейчас → Будет</th>
+                        <th className="text-left px-4 py-2 font-semibold">Назначение</th>
+                      </tr>
+                    </thead>
+                    <tbody className="divide-y divide-slate-100 dark:divide-[#1e283c]">
+                      {refSettingsFindings.map((f, idx) => (
+                        <tr key={idx}>
+                          <td className="px-4 py-2 font-mono font-semibold text-slate-800 dark:text-slate-100">
+                            {f.key}
+                          </td>
+                          <td className="px-3 py-2 font-mono whitespace-nowrap tabular-nums">
+                            <span className="text-slate-500">{f.current ?? '?'}</span> →{' '}
+                            <span className="font-bold text-emerald-700 dark:text-emerald-400">{f.recommended}</span>
+                          </td>
+                          <td className="px-4 py-2 text-slate-600 dark:text-slate-300">{f.title}</td>
+                        </tr>
+                      ))}
+                    </tbody>
+                  </table>
+                </div>
+              ) : (
+                <CardBody className="py-3 text-xs text-slate-500 dark:text-slate-400">
+                  На выбранном эталонном хосте узких мест sysctl не обнаружено.
+                </CardBody>
+              )}
+            </Card>
+          )}
+
+          <Card className="overflow-hidden">
+            <CardHeader>
+              <span className="font-semibold text-sm text-slate-900 dark:text-slate-100">
+                Сохранённые профили sysctl ({data?.optProfiles?.length ?? 0})
+              </span>
+              <Button variant="outline" size="xs" onClick={() => openOptCreatorFromHost(activeHost || refRow)}>
+                <Plus className="h-3.5 w-3.5" />
+                Создать профиль
+              </Button>
+            </CardHeader>
+            {(data?.optProfiles?.length ?? 0) === 0 ? (
+              <EmptyState
+                icon={<BookmarkPlus className="h-5 w-5" />}
+                title="Нет сохранённых профилей"
+                description="Сохраните набор параметров sysctl, THP и governor для повторной раскатки на новые генераторы."
+                action={
+                  <Button size="sm" onClick={() => openOptCreatorFromHost(activeHost || refRow)}>
+                    <Plus className="h-3.5 w-3.5" />
+                    Создать первый профиль
+                  </Button>
+                }
+              />
+            ) : (
+              <div className="overflow-x-auto">
+                <table className="w-full text-sm">
+                  <thead className="border-b border-slate-200 bg-slate-50/80 text-[11px] uppercase tracking-wider text-slate-500 dark:border-[#1e283c] dark:bg-[#0e1420] dark:text-slate-400">
+                    <tr>
+                      <th className="px-4 py-2 text-left font-semibold">Профиль</th>
+                      <th className="px-3 py-2 text-left font-semibold">Параметры ядра</th>
+                      <th className="px-3 py-2 text-left font-semibold">Автор</th>
+                      <th className="px-4 py-2 text-right font-semibold">Действия</th>
+                    </tr>
+                  </thead>
+                  <tbody className="divide-y divide-slate-100 dark:divide-[#1e283c]">
+                    {data!.optProfiles.map((op) => {
+                      const entries = Object.entries(op.settings || {});
+                      return (
+                        <tr key={op.id} className="hover:bg-slate-50/70 dark:hover:bg-[#151d2c]/70">
+                          <td className="px-4 py-2.5">
+                            <div className="font-semibold text-slate-900 dark:text-slate-100">{op.name}</div>
+                            {op.description && (
+                              <div className="text-xs text-slate-500 dark:text-slate-400">{op.description}</div>
+                            )}
+                          </td>
+                          <td className="px-3 py-2.5 text-xs">
+                            <div className="flex flex-wrap items-center gap-1.5">
+                              <Badge variant="info">{entries.length} парам.</Badge>
+                              {entries.slice(0, 3).map(([k, v]) => (
+                                <span
+                                  key={k}
+                                  className="rounded bg-slate-100 px-1.5 py-0.5 font-mono text-[11px] text-slate-700 dark:bg-[#1c263a] dark:text-slate-300"
+                                >
+                                  {k}={v}
+                                </span>
+                              ))}
+                              {entries.length > 3 && (
+                                <span className="text-[11px] text-slate-400">+{entries.length - 3}</span>
+                              )}
+                            </div>
+                          </td>
+                          <td className="px-3 py-2.5 text-xs text-slate-500 dark:text-slate-400">{op.createdBy}</td>
+                          <td className="px-4 py-2.5 text-right whitespace-nowrap space-x-1.5">
+                            <Button variant="outline" size="xs" onClick={() => openOptEditor(op)}>
+                              <Pencil className="h-3 w-3" />
+                              Править
+                            </Button>
+                            <Button
+                              variant="secondary"
+                              size="xs"
+                              disabled={targetIds.length === 0}
+                              loading={applyOptMut.isPending && applyOptMut.variables?.id === op.id}
+                              onClick={async () => {
+                                if (targetIds.length === 0) return;
+                                const targetLabel =
+                                  selectedIds.length > 0
+                                    ? `выбранные хосты (${selectedIds.length})`
+                                    : hostSearch.trim()
+                                      ? `найденные хосты (${targetIds.length})`
+                                      : `все хосты кластера (${targetIds.length})`;
+                                const ok = await confirm({
+                                  title: 'Раскатать профиль оптимизации?',
+                                  message: `Профиль «${op.name}» (${entries.length} парам. sysctl) будет применён на ${targetLabel}.`,
+                                  confirmText: 'Раскатать профиль',
+                                  variant: 'warning',
+                                });
+                                if (ok) {
+                                  applyOptMut.mutate({
+                                    id: op.id,
+                                    ids: targetIds,
+                                  });
+                                }
+                              }}
+                            >
+                              <Play className="h-3 w-3" />
+                              {selectedIds.length > 0
+                                ? `Раскатать (${selectedIds.length})`
+                                : hostSearch.trim()
+                                  ? `Раскатать (${targetIds.length})`
+                                  : 'Раскатать на все'}
+                            </Button>
+                            <Button
+                              variant="ghost"
+                              size="xs"
+                              loading={deleteOptMut.isPending && deleteOptMut.variables === op.id}
+                              onClick={async () => {
+                                const ok = await confirm({
+                                  title: 'Удалить профиль оптимизации',
+                                  message: `Удалить сохранённый профиль «${op.name}»?`,
+                                  confirmText: 'Удалить',
+                                });
+                                if (ok) deleteOptMut.mutate(op.id);
+                              }}
+                            >
+                              <Trash2 className="h-3.5 w-3.5 text-rose-500" />
+                            </Button>
+                          </td>
+                        </tr>
+                      );
+                    })}
+                  </tbody>
+                </table>
+              </div>
+            )}
+          </Card>
+        </div>
+      )}
+
+      {/* ВКЛАДКА 3: История изменений тюнинга */}
+      {viewTab === 'history' && (
+        <Card className="overflow-hidden">
+          {(data?.history?.length ?? 0) === 0 ? (
+            <EmptyState
+              icon={<RotateCcw className="h-5 w-5" />}
+              title="История изменений пуста"
+              description="Здесь фиксируются все применения и откаты параметров sysctl с диффом «было → стало»."
+            />
+          ) : (
+            <div className="overflow-x-auto">
+              <table className="w-full text-sm">
+                <thead className="border-b border-slate-200 bg-slate-50/80 text-[11px] uppercase tracking-wider text-slate-500 dark:border-[#1e283c] dark:bg-[#0e1420] dark:text-slate-400">
+                  <tr>
+                    <th className="px-4 py-2.5 text-left font-semibold">Время</th>
+                    <th className="px-3 py-2.5 text-left font-semibold">Генератор</th>
+                    <th className="px-3 py-2.5 text-left font-semibold">Статус</th>
+                    <th className="px-3 py-2.5 text-left font-semibold">Изменённые параметры</th>
+                    <th className="px-4 py-2.5 text-left font-semibold">Инициатор / Примечание</th>
+                  </tr>
+                </thead>
+                <tbody className="divide-y divide-slate-100 dark:divide-[#1e283c]">
+                  {data!.history.map((h) => {
+                    const chList = normalizeTuningChanges(h.changes);
+                    return (
+                      <tr key={h.id} className="text-xs align-top hover:bg-slate-50/70 dark:hover:bg-[#151d2c]/70">
+                        <td className="px-4 py-2.5 text-slate-500 dark:text-slate-400 whitespace-nowrap tabular-nums">
+                          {fmtDateTime(h.appliedAt)}
+                        </td>
+                        <td className="px-3 py-2.5 font-semibold text-slate-900 dark:text-slate-100 whitespace-nowrap">
+                          {h.generatorName}
+                        </td>
+                        <td className="px-3 py-2.5">
+                          <Badge
+                            variant={
+                              h.status === 'APPLIED' ? 'success' : h.status === 'FAILED' ? 'danger' : 'neutral'
+                            }
+                            dot
+                          >
+                            {h.status}
+                          </Badge>
+                        </td>
+                        <td className="px-3 py-2.5 font-mono text-[11px] text-slate-700 dark:text-slate-300 max-w-xl">
+                          {chList.length > 0 ? (
+                            <div className="flex flex-wrap gap-x-3 gap-y-1">
+                              {chList.slice(0, 6).map((c) => {
+                                const prevVal = c.previous != null && c.previous !== '' ? c.previous : '?';
+                                const rawNext = c.applied != null && c.applied !== '' ? c.applied : c.requested;
+                                const nextVal = rawNext != null && rawNext !== '' ? rawNext : '?';
+                                return (
+                                  <span
+                                    key={c.key}
+                                    className={c.ok === false ? 'text-rose-600 dark:text-rose-400' : undefined}
+                                  >
+                                    <b>{c.key}</b>: {prevVal} → {nextVal}
+                                  </span>
+                                );
+                              })}
+                              {chList.length > 6 && (
+                                <span className="text-slate-400">+{chList.length - 6} ещё</span>
+                              )}
+                            </div>
+                          ) : (
+                            '—'
+                          )}
+                        </td>
+                        <td className="px-4 py-2.5 text-slate-600 dark:text-slate-400">
+                          <div>{h.appliedBy}</div>
+                          {h.error && <div className="text-rose-600 dark:text-rose-400 mt-0.5">{h.error}</div>}
+                        </td>
+                      </tr>
+                    );
+                  })}
+                </tbody>
+              </table>
+            </div>
+          )}
+        </Card>
+      )}
+
+      {/* Полный модальный отчёт профилирования хоста */}
+      <Modal
+        open={!!inspectModalRow}
+        onClose={() => setInspectModalRowId(null)}
+        title={`Профиль ОС генератора — ${inspectModalRow?.name || ''} (${inspectModalRow?.host || ''})`}
+        maxWidth="max-w-4xl"
+      >
+        {inspectModalRow && (
+          <div className="space-y-4 text-xs">
+            {inspectModalRow.profile?.metrics &&
+              (() => {
+                const m = inspectModalRow.profile!.metrics!;
+                return (
+                  <div className="grid grid-cols-2 md:grid-cols-4 gap-2.5">
+                    <div className="rounded-xl border border-slate-200 bg-slate-50 p-3 space-y-0.5 dark:border-[#232e44] dark:bg-[#0e1420]">
+                      <div className="text-[11px] text-slate-500 dark:text-slate-400">CPU и ядро</div>
+                      <div className="font-bold text-sm text-slate-900 dark:text-slate-100 tabular-nums">
+                        {m.cpus || '?'} ядер · busy {fmtNum(m.cpuBusyPct)}%
+                      </div>
+                      <div className="text-[11px] text-slate-500 dark:text-slate-400 tabular-nums">
+                        usr {fmtNum(m.cpuUserPct)}% · sys {fmtNum(m.cpuSystemPct)}% · sirq {fmtNum(m.cpuSoftirqPct)}%
+                      </div>
+                      <div className="text-[10px] font-mono text-slate-400 truncate">
+                        {m.kernel || ''} · gov: {m.governor || '?'}
+                      </div>
+                    </div>
+
+                    <div className="rounded-xl border border-slate-200 bg-slate-50 p-3 space-y-0.5 dark:border-[#232e44] dark:bg-[#0e1420]">
+                      <div className="text-[11px] text-slate-500 dark:text-slate-400">Память и THP</div>
+                      <div className="font-bold text-sm text-slate-900 dark:text-slate-100 tabular-nums">
+                        {m.memTotalKb ? `${(m.memTotalKb / 1048576).toFixed(1)} ГБ` : '—'}
+                      </div>
+                      <div className="text-[11px] text-slate-500 dark:text-slate-400 tabular-nums">
+                        свободно: {m.memAvailKb ? `${(m.memAvailKb / 1048576).toFixed(1)} ГБ` : '—'}
+                      </div>
+                      <div className="text-[10px] font-mono text-slate-400">THP: {m.thp || '?'}</div>
+                    </div>
+
+                    <div className="rounded-xl border border-slate-200 bg-slate-50 p-3 space-y-0.5 dark:border-[#232e44] dark:bg-[#0e1420]">
+                      <div className="text-[11px] text-slate-500 dark:text-slate-400">Сеть ({m.iface || 'NIC'})</div>
+                      <div className="font-bold text-sm text-slate-900 dark:text-slate-100 tabular-nums">
+                        ↓ {fmtNum(m.rxMbit)} / ↑ {fmtNum(m.txMbit)} Мбит/с
+                      </div>
+                      <div className="text-[11px] text-slate-500 dark:text-slate-400 tabular-nums">
+                        линк: {m.speedMbit ? `${m.speedMbit} Мбит/с` : '—'} · drops: {m.nicDrops ?? 0}
+                      </div>
+                      <div className="text-[10px] font-mono text-slate-400 tabular-nums">
+                        softnet drop: {m.softnetDropped ?? 0}
+                      </div>
+                    </div>
+
+                    <div className="rounded-xl border border-slate-200 bg-slate-50 p-3 space-y-0.5 dark:border-[#232e44] dark:bg-[#0e1420]">
+                      <div className="text-[11px] text-slate-500 dark:text-slate-400">Стек TCP и сокеты</div>
+                      <div className="font-bold text-sm text-slate-900 dark:text-slate-100 tabular-nums">
+                        inUse: {m.tcpInUse ?? '—'} · TW: {m.tcpTimeWait ?? '—'}
+                      </div>
+                      <div className="text-[11px] text-slate-500 dark:text-slate-400 tabular-nums">
+                        retrans: {fmtNum(m.tcpRetransPct, 2)}% · out: {fmtNum(m.tcpOutSegsPerSec, 0)}/с
+                      </div>
+                      {m.conntrackMax != null && (
+                        <div className="text-[10px] font-mono text-slate-400 tabular-nums">
+                          conntrack: {m.conntrackCount ?? 0} / {m.conntrackMax}
+                        </div>
+                      )}
+                    </div>
+                  </div>
+                );
+              })()}
+
+            {inspectModalRow.profile?.metrics?.k6 && inspectModalRow.profile.metrics.k6.length > 0 && (
+              <div className="rounded-xl border border-slate-200 p-3 space-y-1.5 dark:border-[#232e44]">
+                <div className="font-semibold text-slate-700 dark:text-slate-200 flex items-center gap-1.5">
+                  <Cpu className="h-3.5 w-3.5 text-indigo-600 dark:text-indigo-400" />
                   Процессы k6 в окне измерения
                 </div>
                 <div className="flex flex-wrap gap-2">
-                  {inspectRow.profile.metrics.k6.map((proc) => (
+                  {inspectModalRow.profile.metrics.k6.map((proc) => (
                     <span
                       key={proc.pid}
-                      className="rounded-lg bg-slate-100 px-2.5 py-1 font-mono text-[11px] text-slate-700"
+                      className="rounded-lg bg-slate-100 px-2.5 py-1 font-mono text-[11px] text-slate-700 dark:bg-[#1c263a] dark:text-slate-200 tabular-nums"
                     >
                       PID {proc.pid}: открыто FD <b>{proc.fds}</b> (ulimit {proc.soft} / {proc.hard})
                     </span>
@@ -1060,16 +1481,15 @@ export function TuningPage() {
               </div>
             )}
 
-            {/* Находки анализатора */}
-            {Array.isArray(inspectRow.profile?.findings) && inspectRow.profile!.findings!.length > 0 && (
+            {Array.isArray(inspectModalRow.profile?.findings) && inspectModalRow.profile!.findings!.length > 0 && (
               <div className="space-y-2">
-                <div className="font-semibold uppercase tracking-wide text-slate-500">
+                <div className="font-semibold uppercase tracking-wide text-slate-500 dark:text-slate-400">
                   Рекомендации и узкие места
                 </div>
-                {inspectRow.profile!.findings!.map((f, i) => (
-                  <div key={i} className="rounded-xl border border-slate-200 p-3 space-y-1">
+                {inspectModalRow.profile!.findings!.map((f, i) => (
+                  <div key={i} className="rounded-xl border border-slate-200 p-3 space-y-1 dark:border-[#232e44]">
                     <div className="flex items-center justify-between gap-2">
-                      <div className="font-semibold text-slate-900">{f.title}</div>
+                      <div className="font-semibold text-slate-900 dark:text-slate-100">{f.title}</div>
                       <Badge
                         variant={
                           f.severity === 'CRIT' ? 'danger' : f.severity === 'WARN' ? 'warning' : 'info'
@@ -1078,11 +1498,11 @@ export function TuningPage() {
                         {f.severity} · {f.area}
                       </Badge>
                     </div>
-                    <p className="text-slate-600">{f.detail}</p>
+                    <p className="text-slate-600 dark:text-slate-300">{f.detail}</p>
                     {f.key && (
-                      <div className="font-mono text-[11px] bg-slate-50 rounded px-2 py-1 text-slate-800">
+                      <div className="font-mono text-[11px] bg-slate-50 rounded px-2 py-1 text-slate-800 dark:bg-[#0b0f18] dark:text-slate-200">
                         {f.key}: <span className="text-slate-500">{f.current ?? '?'}</span> →{' '}
-                        <span className="text-emerald-700 font-semibold">{f.recommended}</span>
+                        <span className="text-emerald-700 dark:text-emerald-400 font-semibold">{f.recommended}</span>
                       </div>
                     )}
                   </div>
@@ -1090,61 +1510,64 @@ export function TuningPage() {
               </div>
             )}
 
-            {/* Снимок sysctl хоста */}
-            {inspectRow.profile?.metrics?.sysctl &&
-              Object.keys(inspectRow.profile.metrics.sysctl).length > 0 && (
-                <details className="rounded-xl border border-slate-200 overflow-hidden">
-                  <summary className="px-3 py-2 bg-slate-50 font-semibold text-slate-700 cursor-pointer">
-                    Текущие значения sysctl на хосте ({Object.keys(inspectRow.profile.metrics.sysctl).length})
+            {inspectModalRow.profile?.metrics?.sysctl &&
+              Object.keys(inspectModalRow.profile.metrics.sysctl).length > 0 && (
+                <details className="rounded-xl border border-slate-200 overflow-hidden dark:border-[#232e44]">
+                  <summary className="px-3 py-2 bg-slate-50 font-semibold text-slate-700 cursor-pointer dark:bg-[#0e1420] dark:text-slate-200">
+                    Текущие значения sysctl на хосте ({Object.keys(inspectModalRow.profile.metrics.sysctl).length})
                   </summary>
-                  <div className="max-h-56 overflow-y-auto divide-y divide-slate-100">
-                    {Object.entries(inspectRow.profile.metrics.sysctl).map(([k, v]) => (
+                  <div className="max-h-56 overflow-y-auto divide-y divide-slate-100 dark:divide-[#1e283c]">
+                    {Object.entries(inspectModalRow.profile.metrics.sysctl).map(([k, v]) => (
                       <div key={k} className="px-3 py-1.5 flex items-center justify-between font-mono text-[11px]">
-                        <span className="text-slate-700">{k}</span>
-                        <span className="text-slate-900 font-semibold">{v}</span>
+                        <span className="text-slate-700 dark:text-slate-300">{k}</span>
+                        <span className="text-slate-900 dark:text-slate-100 font-semibold tabular-nums">{v}</span>
                       </div>
                     ))}
                   </div>
                 </details>
               )}
 
-            {inspectRow.tuning?.changes && (() => {
-              const inspectChanges = normalizeTuningChanges(inspectRow.tuning.changes);
-              return (
-                <div>
-                  <div className="font-semibold uppercase tracking-wide text-slate-500 mb-1.5">
-                    Применённый тюнинг (с исходными значениями для отката)
-                  </div>
-                  {inspectChanges.length > 0 ? (
-                    <div className="rounded-xl border border-slate-200 divide-y divide-slate-100 overflow-hidden">
-                      {inspectChanges.map((c) => {
-                        const prevVal = c.previous != null && c.previous !== '' ? c.previous : '?';
-                        const rawNext = c.applied != null && c.applied !== '' ? c.applied : c.requested;
-                        const nextVal = rawNext != null && rawNext !== '' ? rawNext : '?';
-                        return (
-                          <div
-                            key={c.key}
-                            className={`px-3 py-1.5 flex flex-wrap items-center justify-between gap-2 font-mono text-[11px] ${
-                              c.ok === false ? 'bg-rose-50/70 text-rose-700' : 'bg-white text-slate-700'
-                            }`}
-                          >
-                            <b>{c.key}</b>
-                            <span>
-                              {prevVal} → <b>{nextVal}</b>
-                              {c.ok === false && c.requested ? ` (запрошено: ${c.requested})` : ''}
-                            </span>
-                          </div>
-                        );
-                      })}
+            {inspectModalRow.tuning?.changes &&
+              (() => {
+                const inspectChanges = normalizeTuningChanges(inspectModalRow.tuning.changes);
+                return (
+                  <div>
+                    <div className="font-semibold uppercase tracking-wide text-slate-500 dark:text-slate-400 mb-1.5">
+                      Применённый тюнинг (с исходными значениями для отката)
                     </div>
-                  ) : (
-                    <pre className="rounded-xl bg-slate-950 text-slate-100 p-3 font-mono text-xs overflow-x-auto">
-                      {JSON.stringify(inspectRow.tuning.changes, null, 2)}
-                    </pre>
-                  )}
-                </div>
-              );
-            })()}
+                    {inspectChanges.length > 0 ? (
+                      <div className="rounded-xl border border-slate-200 divide-y divide-slate-100 overflow-hidden dark:border-[#232e44] dark:divide-[#1e283c]">
+                        {inspectChanges.map((c) => {
+                          const prevVal = c.previous != null && c.previous !== '' ? c.previous : '?';
+                          const rawNext = c.applied != null && c.applied !== '' ? c.applied : c.requested;
+                          const nextVal = rawNext != null && rawNext !== '' ? rawNext : '?';
+                          return (
+                            <div
+                              key={c.key}
+                              className={cn(
+                                'px-3 py-1.5 flex flex-wrap items-center justify-between gap-2 font-mono text-[11px]',
+                                c.ok === false
+                                  ? 'bg-rose-50/70 text-rose-700 dark:bg-rose-500/10 dark:text-rose-300'
+                                  : 'text-slate-700 dark:text-slate-200'
+                              )}
+                            >
+                              <b>{c.key}</b>
+                              <span className="tabular-nums">
+                                {prevVal} → <b>{nextVal}</b>
+                                {c.ok === false && c.requested ? ` (запрошено: ${c.requested})` : ''}
+                              </span>
+                            </div>
+                          );
+                        })}
+                      </div>
+                    ) : (
+                      <pre className="rounded-xl bg-[#0b0f18] text-slate-100 p-3 font-mono text-xs overflow-x-auto">
+                        {JSON.stringify(inspectModalRow.tuning.changes, null, 2)}
+                      </pre>
+                    )}
+                  </div>
+                );
+              })()}
           </div>
         )}
       </Modal>
@@ -1178,7 +1601,7 @@ export function TuningPage() {
         <div className="space-y-3.5 text-xs">
           <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
             <div>
-              <label className="block font-medium text-slate-700 mb-1">Название профиля *</label>
+              <label className="block font-medium text-slate-700 dark:text-slate-300 mb-1">Название профиля *</label>
               <Input
                 value={profName}
                 onChange={(e) => setProfName(e.target.value)}
@@ -1186,7 +1609,7 @@ export function TuningPage() {
               />
             </div>
             <div>
-              <label className="block font-medium text-slate-700 mb-1">Описание</label>
+              <label className="block font-medium text-slate-700 dark:text-slate-300 mb-1">Описание</label>
               <Input
                 value={profDesc}
                 onChange={(e) => setProfDesc(e.target.value)}
@@ -1196,8 +1619,8 @@ export function TuningPage() {
           </div>
 
           {!editingOptId && profiledRows.length > 0 && (
-            <div className="flex flex-wrap items-center gap-2 rounded-lg border border-slate-200 bg-slate-50 px-3 py-2">
-              <span className="text-slate-600">Заполнить из рекомендаций запрофилированного хоста:</span>
+            <div className="flex flex-wrap items-center gap-2 rounded-lg border border-slate-200 bg-slate-50 px-3 py-2 dark:border-[#232e44] dark:bg-[#0e1420]">
+              <span className="text-slate-600 dark:text-slate-300">Заполнить из рекомендаций хоста:</span>
               <Select
                 value=""
                 onChange={(e) => {
@@ -1213,7 +1636,7 @@ export function TuningPage() {
                     toast.info('На этом хосте нет рекомендаций sysctl');
                   }
                 }}
-                className="h-7 text-xs w-56 bg-white"
+                className="h-7 text-xs w-56"
               >
                 <option value="">— выбрать хост —</option>
                 {profiledRows.map((r) => (
@@ -1225,12 +1648,14 @@ export function TuningPage() {
             </div>
           )}
 
-          {/* Таблица редактируемых параметров sysctl / sys.* */}
-          <div className="space-y-2 max-h-72 overflow-y-auto rounded-xl border border-slate-200 p-2.5 bg-slate-50/50">
+          <div className="space-y-2 max-h-72 overflow-y-auto rounded-xl border border-slate-200 p-2.5 bg-slate-50/50 dark:border-[#232e44] dark:bg-[#0e1420]">
             {profSettingsRows.map((row, idx) => (
-              <div key={row.k} className="flex flex-wrap items-center gap-2 rounded-lg bg-white border border-slate-200 px-2.5 py-1.5">
+              <div
+                key={row.k}
+                className="flex flex-wrap items-center gap-2 rounded-lg bg-white border border-slate-200 px-2.5 py-1.5 dark:bg-[#131a28] dark:border-[#243047]"
+              >
                 <div className="min-w-[210px] flex-1">
-                  <div className="font-mono font-semibold text-slate-800">{row.k}</div>
+                  <div className="font-mono font-semibold text-slate-800 dark:text-slate-100">{row.k}</div>
                   {keyDesc[row.k] && (
                     <div className="text-[10px] text-slate-400">{keyDesc[row.k]}</div>
                   )}
@@ -1280,9 +1705,7 @@ export function TuningPage() {
 
                 <button
                   type="button"
-                  onClick={() =>
-                    setProfSettingsRows((prev) => prev.filter((_, i) => i !== idx))
-                  }
+                  onClick={() => setProfSettingsRows((prev) => prev.filter((_, i) => i !== idx))}
                   className="text-slate-400 hover:text-rose-600 cursor-pointer"
                 >
                   <X className="h-3.5 w-3.5" />
@@ -1291,7 +1714,6 @@ export function TuningPage() {
             ))}
           </div>
 
-          {/* Добавление разрешённого параметра из списка allKeys */}
           {freeOptKeys.length > 0 && (
             <div className="flex flex-wrap items-center gap-2 pt-1">
               <Select
@@ -1328,10 +1750,7 @@ export function TuningPage() {
                     size="sm"
                     onClick={() => {
                       if (!newParamKey || !newParamVal.trim()) return;
-                      setProfSettingsRows((prev) => [
-                        ...prev,
-                        { k: newParamKey, v: newParamVal.trim() },
-                      ]);
+                      setProfSettingsRows((prev) => [...prev, { k: newParamKey, v: newParamVal.trim() }]);
                       setNewParamKey('');
                       setNewParamVal('');
                     }}

@@ -1,4 +1,4 @@
-import React, { useEffect, useMemo, useRef, useState } from 'react';
+import { useEffect, useMemo, useRef, useState } from 'react';
 import { useQuery } from '@tanstack/react-query';
 import {
   ArrowDown,
@@ -6,22 +6,28 @@ import {
   ArrowUpDown,
   CalendarClock,
   Check,
-  Clock,
+  Copy,
   Folder,
   GripVertical,
-  Layers,
   Plus,
-  Repeat,
   Search,
   Server,
   SlidersHorizontal,
-  Sparkles,
   Trash2,
   X,
 } from 'lucide-react';
 import { toast } from 'sonner';
 import { apiFetch } from '@/lib/api';
-import { Badge, Button, Input, Modal, Select, Switch } from '@/components/ui/primitives';
+import {
+  Badge,
+  Button,
+  Input,
+  Modal,
+  SegmentedControl,
+  Select,
+  StatusDot,
+  Switch,
+} from '@/components/ui/primitives';
 import { cn, fmtClockTime, fmtDurationSec, fmtShortDate, naturalCompare, sortProfilesSmart } from '@/lib/utils';
 
 export interface BatchCatalogProfile {
@@ -75,6 +81,20 @@ export interface BatchScheduleModalProps {
 }
 
 type PlacementMode = 'BACK' | 'FRONT' | 'AUTO' | 'AT_TIME';
+type GeneratorOverrideMode = 'profile' | 'count' | 'specific';
+
+const PLACEMENT_OPTIONS: { value: PlacementMode; label: string }[] = [
+  { value: 'BACK', label: 'В конец' },
+  { value: 'FRONT', label: 'В начало' },
+  { value: 'AUTO', label: 'Авто-окно' },
+  { value: 'AT_TIME', label: 'Ко времени' },
+];
+
+const GEN_MODE_OPTIONS: { value: GeneratorOverrideMode; label: string }[] = [
+  { value: 'profile', label: 'По профилю' },
+  { value: 'count', label: 'Количество' },
+  { value: 'specific', label: 'Серверы' },
+];
 
 function toLocalInputValue(date: Date): string {
   const pad = (n: number) => String(n).padStart(2, '0');
@@ -107,7 +127,6 @@ export function BatchScheduleModal({
   preloadedQueueItems,
   preloadedActiveRuns,
 }: BatchScheduleModalProps) {
-  // Подгружаем актуальное состояние очереди и каталог профилей с длительностями
   const catalogQuery = useQuery({
     queryKey: ['schedule-catalog-for-batch'],
     queryFn: () => apiFetch<any>('/api/v1/schedule'),
@@ -148,7 +167,7 @@ export function BatchScheduleModal({
   const [shiftForward, setShiftForward] = useState<boolean>(true);
 
   const [showAdvanced, setShowAdvanced] = useState<boolean>(false);
-  const [genMode, setGenMode] = useState<'profile' | 'count' | 'specific'>('profile');
+  const [genMode, setGenMode] = useState<GeneratorOverrideMode>('profile');
   const [genCount, setGenCount] = useState<number>(1);
   const [selectedGenIds, setSelectedGenIds] = useState<number[]>([]);
   const [scalePct, setScalePct] = useState<number>(100);
@@ -160,7 +179,6 @@ export function BatchScheduleModal({
   const initializedOpenRef = useRef<boolean>(false);
   const uiResetOpenRef = useRef<boolean>(false);
 
-  // Инициализация при открытии модального окна (не блокирует повторную подстановку initialItems, пока каталог ещё догружается и не все профили найдены в кэше)
   useEffect(() => {
     if (!open) {
       initializedOpenRef.current = false;
@@ -250,7 +268,6 @@ export function BatchScheduleModal({
     }
   }, [open, scripts, catalogQuery.isFetching, defaultScriptId, initialItems]);
 
-  // Если пришли уточнённые длительности с сервера уже после первичной инициализации — обновим их в очереди
   useEffect(() => {
     if (!open || scripts.length === 0) return;
     setQueue((prev) =>
@@ -313,7 +330,6 @@ export function BatchScheduleModal({
     });
   }, [sortedScriptProfiles, folderFilter, search]);
 
-  // Карта позиций уже добавленных профилей для мгновенной подсветки слева
   const queuedLookup = useMemo(() => {
     const map = new Map<string, { firstOrder: number; totalRuns: number }>();
     let runNumber = 0;
@@ -350,15 +366,13 @@ export function BatchScheduleModal({
     if (!currentScript) return;
     const validOnes = profilesToAdd.filter((p) => p.valid !== false);
     if (validOnes.length === 0) {
-      toast.error('Среди выбранных профилей нет готовых к запуску');
+      toast.error('Нет готовых к запуску профилей');
       return;
     }
     setQueue((prev) => {
       const existingKeys = new Set(prev.map((e) => `${e.scriptId}:${e.profileId ?? 'base'}`));
       const fresh = validOnes.filter((p) => !existingKeys.has(`${currentScript.id}:${p.id}`));
-      if (fresh.length === 0) {
-        return prev;
-      }
+      if (fresh.length === 0) return prev;
       return [...prev, ...fresh.map((p) => makeEntryFromProfile(currentScript, p))];
     });
   };
@@ -405,7 +419,10 @@ export function BatchScheduleModal({
           profileId: null,
           profileName: 'Базовая нагрузка скрипта',
           folder: '',
-          durationSec: currentScript.baseDurationSec && currentScript.baseDurationSec > 0 ? currentScript.baseDurationSec : 1800,
+          durationSec:
+            currentScript.baseDurationSec && currentScript.baseDurationSec > 0
+              ? currentScript.baseDurationSec
+              : 1800,
           generatorCount: Math.max(1, currentScript.generatorCount || 1),
           repeatCount: 1,
           valid: currentScript.baseOk !== false,
@@ -458,7 +475,6 @@ export function BatchScheduleModal({
     });
   };
 
-  // Расчёт стартового курсора и плановых слотов каждого элемента цепочки
   const timelinePreview = useMemo(() => {
     const nowMs = Date.now();
     const minLeadMs = nowMs + 60_000;
@@ -516,23 +532,23 @@ export function BatchScheduleModal({
       startMs = queueTailMs;
       contextHint =
         pendingQueueItems.length > 0
-          ? `После ${pendingQueueItems.length} ожидающих в очереди`
+          ? `После ${pendingQueueItems.length} зап. в очереди`
           : activeRuns.length > 0
-            ? 'Сразу после завершения активного прогона'
-            : 'Очередь свободна — старт через ~1 мин';
+            ? 'После активного прогона'
+            : 'Очередь свободна';
     } else if (placement === 'FRONT') {
       startMs = activeEndMs;
       contextHint =
         pendingQueueItems.length > 0
-          ? `Встанет первым · сдвинет ${pendingQueueItems.length} зап. очереди`
-          : 'Встанет первым в очередь';
+          ? `Первым (сдвинет ${pendingQueueItems.length})`
+          : 'Первым в очередь';
     } else if (placement === 'AUTO') {
       startMs = activeRuns.length > 0 ? activeEndMs : minLeadMs;
-      contextHint = 'Ближайшее свободное окно генераторов';
+      contextHint = 'Ближайшее свободное окно';
     } else if (placement === 'AT_TIME') {
       const parsed = customRunAt ? new Date(customRunAt).getTime() : NaN;
       startMs = Number.isFinite(parsed) ? Math.max(minLeadMs, parsed) : minLeadMs;
-      contextHint = 'Старт первого профиля зафиксирован ко времени';
+      contextHint = 'Фиксированный старт';
     }
 
     let cursorMs = startMs;
@@ -586,22 +602,22 @@ export function BatchScheduleModal({
 
   const handleSubmit = async () => {
     if (queue.length === 0) {
-      toast.error('Добавьте хотя бы один профиль в цепочку запуска');
+      toast.error('Добавьте хотя бы один профиль в цепочку');
       return;
     }
     if (hasInvalidInQueue) {
-      toast.error('Удалите из списка профили с ошибками перед отправкой в расписание');
+      toast.error('Удалите профили с ошибками из цепочки');
       return;
     }
     if (placement === 'AT_TIME') {
       const ts = customRunAt ? new Date(customRunAt).getTime() : NaN;
       if (!Number.isFinite(ts) || ts < Date.now() + 30_000) {
-        toast.error('Укажите корректное время старта в будущем (минимум через 30 секунд)');
+        toast.error('Укажите время старта минимум через 30 секунд');
         return;
       }
     }
     if (genMode === 'specific' && selectedGenIds.length === 0) {
-      toast.error('Выберите хотя бы один генератор или переключитесь в режим «По профилю»');
+      toast.error('Выберите хотя бы один генератор');
       return;
     }
 
@@ -630,7 +646,7 @@ export function BatchScheduleModal({
       onScheduled?.(res);
       onClose();
     } catch (err: any) {
-      toast.error(err?.message || 'Не удалось поставить серию в расписание');
+      toast.error(err?.message || 'Не удалось запланировать цепочку');
     } finally {
       setSubmitting(false);
     }
@@ -642,30 +658,29 @@ export function BatchScheduleModal({
       onClose={onClose}
       maxWidth="max-w-6xl"
       title={
-        <div className="flex items-center gap-2.5">
-          <Layers className="h-4.5 w-4.5 text-indigo-600 dark:text-indigo-400" />
-          <span>Пакетное добавление профилей в планировщик</span>
+        <div className="flex items-center gap-2">
+          <span>Пакетная цепочка запусков</span>
           {timelinePreview.totalRunsCount > 0 && (
-            <Badge variant="info">{timelinePreview.totalRunsCount} прог.</Badge>
+            <Badge variant="info" dot>
+              {timelinePreview.totalRunsCount} прог.
+            </Badge>
           )}
         </div>
       }
       footer={
         <div className="flex flex-wrap items-center justify-between gap-3 w-full">
-          <div className="text-xs text-slate-500 dark:text-slate-400 flex flex-wrap items-center gap-2">
+          <div className="text-xs text-slate-500 dark:text-slate-400 tabular-nums flex flex-wrap items-center gap-2">
             {timelinePreview.totalRunsCount > 0 ? (
               <>
-                <span className="font-medium text-slate-700 dark:text-slate-200">
+                <span className="font-semibold text-slate-800 dark:text-slate-100">
                   {fmtShortDate(timelinePreview.startMs)} → {fmtShortDate(timelinePreview.finishMs)}
                 </span>
                 <span>·</span>
-                <span>Всего {fmtDurationSec(timelinePreview.totalWallSec)}</span>
-                <span className="hidden sm:inline text-slate-400 dark:text-slate-500">
-                  ({timelinePreview.contextHint})
-                </span>
+                <span>Окно: {fmtDurationSec(timelinePreview.totalWallSec)}</span>
+                <span className="text-slate-400 dark:text-slate-500">({timelinePreview.contextHint})</span>
               </>
             ) : (
-              <span>Выберите профили слева (клик, Shift+клик или «+ Всю папку»)</span>
+              <span>Цепочка не сформирована</span>
             )}
           </div>
           <div className="flex items-center gap-2 ml-auto">
@@ -678,55 +693,100 @@ export function BatchScheduleModal({
               disabled={queue.length === 0 || hasInvalidInQueue}
               onClick={handleSubmit}
             >
-              <CalendarClock className="h-4 w-4" />
+              <CalendarClock className="h-3.5 w-3.5" />
               {timelinePreview.totalRunsCount > 0
-                ? `Поставить в расписание (${timelinePreview.totalRunsCount})`
-                : 'Поставить в расписание'}
+                ? `Запланировать цепочку (${timelinePreview.totalRunsCount})`
+                : 'Запланировать цепочку'}
             </Button>
           </div>
         </div>
       }
     >
-      <div className="space-y-4 text-xs">
-        {/* Двухпанельная рабочая область: Каталог профилей слева -> Цепочка запуска справа */}
-        <div className="grid grid-cols-1 lg:grid-cols-12 gap-4">
-          {/* ЛЕВАЯ КОЛОНКА: выбор скрипта, папок и профилей */}
-          <div className="lg:col-span-6 flex flex-col rounded-xl border border-slate-200 dark:border-[#2c3854] bg-slate-50/40 dark:bg-[#111724] overflow-hidden">
-            <div className="p-3 border-b border-slate-200/80 dark:border-[#253049] bg-white dark:bg-[#161e2f] space-y-2.5">
+      <div className="space-y-3.5 text-xs">
+        {/* Итоговая сводка длительности и финиша цепочки */}
+        <div className="grid grid-cols-2 sm:grid-cols-4 gap-2.5 rounded-xl border border-slate-200/95 bg-slate-50/70 dark:border-[#232e44] dark:bg-[#0e1420] px-3.5 py-2.5 tabular-nums">
+          <div>
+            <div className="text-[10px] font-semibold uppercase tracking-wider text-slate-500 dark:text-slate-400">
+              Старт цепочки
+            </div>
+            <div className="mt-0.5 text-xs font-semibold text-slate-900 dark:text-slate-100">
+              {queue.length > 0 ? fmtShortDate(timelinePreview.startMs) : '—'}
+            </div>
+            <div className="text-[11px] text-slate-500 dark:text-slate-400 truncate">
+              {timelinePreview.contextHint}
+            </div>
+          </div>
+          <div>
+            <div className="text-[10px] font-semibold uppercase tracking-wider text-slate-500 dark:text-slate-400">
+              Расчётный финиш
+            </div>
+            <div className="mt-0.5 text-xs font-semibold text-slate-900 dark:text-slate-100">
+              {queue.length > 0 ? fmtShortDate(timelinePreview.finishMs) : '—'}
+            </div>
+            <div className="text-[11px] text-slate-500 dark:text-slate-400">
+              Буфер: {gapMinutes} мин
+            </div>
+          </div>
+          <div>
+            <div className="text-[10px] font-semibold uppercase tracking-wider text-slate-500 dark:text-slate-400">
+              Длительность окна
+            </div>
+            <div className="mt-0.5 text-xs font-semibold text-indigo-700 dark:text-indigo-300">
+              {queue.length > 0 ? fmtDurationSec(timelinePreview.totalWallSec) : '0 мин'}
+            </div>
+            <div className="text-[11px] text-slate-500 dark:text-slate-400">
+              Нагрузка: {queue.length > 0 ? fmtDurationSec(timelinePreview.totalPureSec) : '0 мин'}
+            </div>
+          </div>
+          <div>
+            <div className="text-[10px] font-semibold uppercase tracking-wider text-slate-500 dark:text-slate-400">
+              Состав серии
+            </div>
+            <div className="mt-0.5 text-xs font-semibold text-slate-900 dark:text-slate-100">
+              {timelinePreview.totalRunsCount} прог.
+            </div>
+            <div className="text-[11px] text-slate-500 dark:text-slate-400">
+              Шагов: {queue.length}
+            </div>
+          </div>
+        </div>
+
+        {/* Двухколоночный планировщик: Каталог слева -> Таблица цепочки справа */}
+        <div className="grid grid-cols-1 lg:grid-cols-12 gap-3.5">
+          {/* ЛЕВАЯ КОЛОНКА: Каталог */}
+          <div className="lg:col-span-5 flex flex-col rounded-xl border border-slate-200/95 dark:border-[#232e44] bg-white dark:bg-[#111723] overflow-hidden">
+            <div className="p-2.5 border-b border-slate-200/80 dark:border-[#1e283c] space-y-2">
               <div className="flex items-center gap-2">
-                <div className="flex-1 min-w-0">
-                  <label className="block text-[11px] font-medium text-slate-500 dark:text-slate-400 mb-1">
-                    Скрипт (можно набирать серию из разных скриптов)
-                  </label>
-                  <Select
-                    value={activeScriptId}
-                    onChange={(e) => {
-                      setActiveScriptId(e.target.value);
-                      setFolderFilter('__ALL__');
-                      lastClickedProfileIdxRef.current = null;
-                    }}
-                    className="h-8 text-xs"
-                  >
-                    {scripts.map((s) => (
-                      <option key={s.id} value={s.id}>
-                        {s.name} ({s.profiles?.length || 0} проф.)
-                      </option>
-                    ))}
-                  </Select>
-                </div>
+                <span className="text-[11px] font-semibold uppercase tracking-wider text-slate-500 dark:text-slate-400 shrink-0">
+                  Скрипт
+                </span>
+                <Select
+                  value={activeScriptId}
+                  onChange={(e) => {
+                    setActiveScriptId(e.target.value);
+                    setFolderFilter('__ALL__');
+                    lastClickedProfileIdxRef.current = null;
+                  }}
+                  className="h-8 text-xs flex-1"
+                >
+                  {scripts.map((s) => (
+                    <option key={s.id} value={s.id}>
+                      {s.name} ({s.profiles?.length || 0})
+                    </option>
+                  ))}
+                </Select>
               </div>
 
-              {/* Папки скрипта + быстрое добавление папки целиком */}
               {folderStats.folders.length > 0 && (
-                <div className="flex flex-wrap items-center gap-1.5">
+                <div className="flex flex-wrap items-center gap-1">
                   <button
                     type="button"
                     onClick={() => setFolderFilter('__ALL__')}
                     className={cn(
-                      'px-2.5 py-1 rounded-md text-[11px] font-medium transition-colors cursor-pointer',
+                      'px-2 py-0.5 rounded-md text-[11px] font-medium transition-colors cursor-pointer tabular-nums',
                       folderFilter === '__ALL__'
                         ? 'bg-indigo-600 text-white dark:bg-indigo-500'
-                        : 'bg-slate-100 text-slate-700 hover:bg-slate-200 dark:bg-[#222d44] dark:text-slate-300 dark:hover:bg-[#2c3956]'
+                        : 'bg-slate-100 text-slate-700 hover:bg-slate-200 dark:bg-[#1c263a] dark:text-slate-300 dark:hover:bg-[#25324c]'
                     )}
                   >
                     Все ({folderStats.total})
@@ -736,41 +796,44 @@ export function BatchScheduleModal({
                       type="button"
                       onClick={() => setFolderFilter('__ROOT__')}
                       className={cn(
-                        'px-2.5 py-1 rounded-md text-[11px] font-medium transition-colors cursor-pointer',
+                        'px-2 py-0.5 rounded-md text-[11px] font-medium transition-colors cursor-pointer tabular-nums',
                         folderFilter === '__ROOT__'
                           ? 'bg-indigo-600 text-white dark:bg-indigo-500'
-                          : 'bg-slate-100 text-slate-700 hover:bg-slate-200 dark:bg-[#222d44] dark:text-slate-300 dark:hover:bg-[#2c3956]'
+                          : 'bg-slate-100 text-slate-700 hover:bg-slate-200 dark:bg-[#1c263a] dark:text-slate-300 dark:hover:bg-[#25324c]'
                       )}
                     >
-                      Без папки ({folderStats.rootCount})
+                      Корень ({folderStats.rootCount})
                     </button>
                   )}
                   {folderStats.folders.map((f) => {
                     const active = folderFilter === f.name;
                     return (
-                      <div key={f.name} className="inline-flex items-center rounded-md overflow-hidden border border-slate-200/80 dark:border-[#334263]">
+                      <div
+                        key={f.name}
+                        className="inline-flex items-center rounded-md overflow-hidden border border-slate-200/90 dark:border-[#2d3a54]"
+                      >
                         <button
                           type="button"
                           onClick={() => setFolderFilter(active ? '__ALL__' : f.name)}
                           className={cn(
-                            'inline-flex items-center gap-1 px-2 py-1 text-[11px] font-medium transition-colors cursor-pointer',
+                            'inline-flex items-center gap-1 px-2 py-0.5 text-[11px] font-medium transition-colors cursor-pointer tabular-nums',
                             active
                               ? 'bg-indigo-600 text-white dark:bg-indigo-500'
-                              : 'bg-white text-slate-700 hover:bg-slate-100 dark:bg-[#1d263a] dark:text-slate-200 dark:hover:bg-[#27334d]'
+                              : 'bg-white text-slate-700 hover:bg-slate-50 dark:bg-[#151d2c] dark:text-slate-200 dark:hover:bg-[#1e283d]'
                           )}
                         >
-                          <Folder className="h-3 w-3 opacity-80" />
-                          <span className="max-w-32 truncate">{f.name}</span>
-                          <span className="opacity-70">({f.count})</span>
+                          <Folder className="h-2.5 w-2.5 opacity-75" />
+                          <span className="max-w-28 truncate">{f.name}</span>
+                          <span className="opacity-70">{f.count}</span>
                         </button>
                         <button
                           type="button"
-                          title={`Добавить все профили папки «${f.name}» в очередь`}
+                          title={`Добавить папку «${f.name}»`}
                           onClick={() => {
                             const inFolder = sortedScriptProfiles.filter((p) => (p.folder || '').trim() === f.name);
                             addProfilesBulk(inFolder);
                           }}
-                          className="px-1.5 py-1 bg-indigo-50 text-indigo-700 hover:bg-indigo-100 dark:bg-indigo-500/20 dark:text-indigo-200 dark:hover:bg-indigo-500/35 text-[11px] font-semibold border-l border-slate-200/80 dark:border-[#334263] cursor-pointer"
+                          className="px-1.5 py-0.5 bg-slate-50 text-indigo-700 hover:bg-indigo-50 dark:bg-[#1c263a] dark:text-indigo-300 dark:hover:bg-indigo-500/25 text-[10px] font-semibold border-l border-slate-200/90 dark:border-[#2d3a54] cursor-pointer"
                         >
                           +Все
                         </button>
@@ -780,15 +843,14 @@ export function BatchScheduleModal({
                 </div>
               )}
 
-              {/* Поиск и массовое добавление отфильтрованных */}
-              <div className="flex items-center gap-2">
+              <div className="flex items-center gap-1.5">
                 <div className="relative flex-1">
                   <Search className="h-3.5 w-3.5 text-slate-400 absolute left-2.5 top-1/2 -translate-y-1/2 pointer-events-none" />
                   <Input
                     value={search}
                     onChange={(e) => setSearch(e.target.value)}
-                    placeholder="Поиск профиля (поддерживается Shift + клик для диапазона)…"
-                    className="h-8 pl-8 pr-7 text-xs"
+                    placeholder="Фильтр профилей (Shift+клик — диапазон)…"
+                    className="h-7.5 pl-8 pr-7 text-xs"
                   />
                   {search && (
                     <button
@@ -805,60 +867,51 @@ export function BatchScheduleModal({
                   size="xs"
                   disabled={visibleProfiles.length === 0}
                   onClick={() => addProfilesBulk(visibleProfiles)}
-                  title="Добавить все отображаемые ниже профили по порядку"
                 >
-                  <Plus className="h-3.5 w-3.5" />
-                  {folderFilter !== '__ALL__' && folderFilter !== '__ROOT__'
-                    ? `Всю папку (${visibleProfiles.length})`
-                    : `Все видимые (${visibleProfiles.length})`}
+                  <Plus className="h-3 w-3" />
+                  Все ({visibleProfiles.length})
                 </Button>
               </div>
             </div>
 
-            {/* Список профилей скрипта */}
-            <div className="flex-1 overflow-y-auto max-h-[340px] min-h-[240px] divide-y divide-slate-200/60 dark:divide-[#222c42]">
-              {/* Опция базовой нагрузки скрипта */}
+            {/* Список профилей */}
+            <div className="flex-1 overflow-y-auto max-h-[340px] min-h-[240px] divide-y divide-slate-100 dark:divide-[#1e283c]">
               {currentScript?.baseOk && folderFilter === '__ALL__' && !search.trim() && (
                 <div
                   onClick={handleToggleBaseLoad}
                   className={cn(
                     'px-3 py-2 flex items-center justify-between gap-2 cursor-pointer transition-colors select-none',
                     queuedLookup.has(`${currentScript.id}:base`)
-                      ? 'bg-indigo-50/80 dark:bg-indigo-500/15'
-                      : 'hover:bg-white dark:hover:bg-[#192235]'
+                      ? 'bg-indigo-50/75 dark:bg-indigo-500/15'
+                      : 'hover:bg-slate-50 dark:hover:bg-[#161f30]'
                   )}
                 >
-                  <div className="flex items-center gap-2.5 min-w-0">
+                  <div className="flex items-center gap-2 min-w-0">
                     <div
                       className={cn(
                         'h-4.5 w-4.5 rounded flex items-center justify-center border text-[10px] font-bold shrink-0',
                         queuedLookup.has(`${currentScript.id}:base`)
                           ? 'bg-indigo-600 border-indigo-600 text-white dark:bg-indigo-500 dark:border-indigo-400'
-                          : 'border-slate-300 bg-white dark:border-[#3c4b6e] dark:bg-[#0d121d]'
+                          : 'border-slate-300 bg-white dark:border-[#344466] dark:bg-[#0b0f18]'
                       )}
                     >
                       {queuedLookup.has(`${currentScript.id}:base`) && <Check className="h-3 w-3" />}
                     </div>
-                    <div className="min-w-0">
-                      <div className="font-medium text-slate-800 dark:text-slate-100 truncate flex items-center gap-1.5">
-                        <Sparkles className="h-3.5 w-3.5 text-amber-500 shrink-0" />
-                        <span>Базовая нагрузка скрипта</span>
-                      </div>
-                    </div>
+                    <span className="font-medium text-slate-800 dark:text-slate-100 truncate">
+                      Базовая нагрузка скрипта
+                    </span>
                   </div>
-                  <div className="flex items-center gap-2 shrink-0 text-[11px] text-slate-500 dark:text-slate-400">
-                    {currentScript.baseDurationSec ? (
-                      <span className="font-mono">{fmtDurationSec(currentScript.baseDurationSec)}</span>
-                    ) : null}
-                  </div>
+                  {currentScript.baseDurationSec ? (
+                    <span className="font-mono text-[11px] text-slate-500 dark:text-slate-400 tabular-nums shrink-0">
+                      {fmtDurationSec(currentScript.baseDurationSec)}
+                    </span>
+                  ) : null}
                 </div>
               )}
 
               {visibleProfiles.length === 0 ? (
-                <div className="py-12 px-4 text-center text-slate-400 dark:text-slate-500">
-                  {sortedScriptProfiles.length === 0
-                    ? 'У выбранного скрипта пока нет сохранённых профилей нагрузки'
-                    : 'Ничего не найдено по фильтру'}
+                <div className="py-12 px-4 text-center text-xs text-slate-400 dark:text-slate-500">
+                  {sortedScriptProfiles.length === 0 ? 'Профили нагрузки отсутствуют' : 'Нет совпадений'}
                 </div>
               ) : (
                 visibleProfiles.map((p, idx) => {
@@ -872,47 +925,44 @@ export function BatchScheduleModal({
                       key={p.id}
                       onClick={(e) => handleToggleProfile(p, idx, e.shiftKey)}
                       className={cn(
-                        'px-3 py-2 flex items-center justify-between gap-2 transition-colors select-none',
+                        'px-3 py-1.5 flex items-center justify-between gap-2 transition-colors select-none',
                         broken
-                          ? 'opacity-55 cursor-not-allowed bg-rose-50/30 dark:bg-rose-950/15'
+                          ? 'opacity-50 cursor-not-allowed bg-rose-50/30 dark:bg-rose-950/15'
                           : 'cursor-pointer',
                         !broken && isAdded
-                          ? 'bg-indigo-50/85 hover:bg-indigo-100/70 dark:bg-indigo-500/16 dark:hover:bg-indigo-500/24'
-                          : !broken && 'hover:bg-white dark:hover:bg-[#192235]'
+                          ? 'bg-indigo-50/80 hover:bg-indigo-100/60 dark:bg-indigo-500/15 dark:hover:bg-indigo-500/25'
+                          : !broken && 'hover:bg-slate-50 dark:hover:bg-[#161f30]'
                       )}
                     >
-                      <div className="flex items-center gap-2.5 min-w-0">
+                      <div className="flex items-center gap-2 min-w-0">
                         <div
                           className={cn(
-                            'h-5 min-w-5 px-1 rounded flex items-center justify-center border text-[10px] font-bold shrink-0 transition-colors',
+                            'h-4.5 min-w-4.5 px-1 rounded flex items-center justify-center border text-[10px] font-mono font-bold shrink-0 tabular-nums',
                             isAdded
                               ? 'bg-indigo-600 border-indigo-600 text-white dark:bg-indigo-500 dark:border-indigo-400'
-                              : 'border-slate-300 bg-white dark:border-[#3c4b6e] dark:bg-[#0d121d]'
+                              : 'border-slate-300 bg-white dark:border-[#344466] dark:bg-[#0b0f18]'
                           )}
                         >
                           {isAdded ? `#${info!.firstOrder}` : ''}
                         </div>
-                        <div className="min-w-0">
-                          <div className="font-medium text-slate-900 dark:text-slate-100 truncate flex items-center gap-1.5">
-                            <span className="truncate">{p.name}</span>
-                            {folderFilter === '__ALL__' && p.folder && (
-                              <span className="inline-flex items-center gap-0.5 rounded bg-slate-200/70 dark:bg-[#25314a] px-1.5 py-0.5 text-[10px] font-normal text-slate-600 dark:text-slate-300 shrink-0">
-                                <Folder className="h-2.5 w-2.5" />
-                                {p.folder}
-                              </span>
-                            )}
-                            {broken && <Badge variant="danger">Ошибка</Badge>}
-                          </div>
+                        <div className="min-w-0 flex items-center gap-1.5">
+                          <span className="font-medium text-slate-900 dark:text-slate-100 truncate">{p.name}</span>
+                          {folderFilter === '__ALL__' && p.folder && (
+                            <span className="inline-flex items-center gap-0.5 rounded bg-slate-100 dark:bg-[#1e283d] px-1.5 py-0.2 text-[10px] text-slate-500 dark:text-slate-400 shrink-0">
+                              {p.folder}
+                            </span>
+                          )}
+                          {broken && <Badge variant="danger">Ошибка</Badge>}
                         </div>
                       </div>
 
-                      <div className="flex items-center gap-2 shrink-0 text-[11px] text-slate-500 dark:text-slate-400">
+                      <div className="flex items-center gap-1.5 shrink-0 text-[11px] text-slate-500 dark:text-slate-400 tabular-nums">
                         {p.generatorCount && p.generatorCount > 1 ? (
-                          <span className="text-[10px] px-1.5 py-0.5 rounded bg-slate-100 dark:bg-[#202a40]">
-                            {p.generatorCount} ген.
+                          <span className="text-[10px] px-1.5 py-0.2 rounded bg-slate-100 dark:bg-[#1c263a]">
+                            ×{p.generatorCount}
                           </span>
                         ) : null}
-                        <span className="font-mono w-14 text-right">
+                        <span className="font-mono w-13 text-right">
                           {p.durationSec && p.durationSec > 0 ? fmtDurationSec(p.durationSec) : '—'}
                         </span>
                       </div>
@@ -923,365 +973,294 @@ export function BatchScheduleModal({
             </div>
           </div>
 
-          {/* ПРАВАЯ КОЛОНКА: сформированная цепочка запуска с расчётом времени каждого прогона */}
-          <div className="lg:col-span-6 flex flex-col rounded-xl border border-slate-200 dark:border-[#2c3854] bg-slate-50/40 dark:bg-[#111724] overflow-hidden">
-            <div className="p-3 border-b border-slate-200/80 dark:border-[#253049] bg-white dark:bg-[#161e2f] space-y-2.5">
-              <div className="flex flex-wrap items-center justify-between gap-2">
-                <div className="font-semibold text-slate-900 dark:text-slate-100 flex items-center gap-2">
-                  <span>Очередь выполнения серии</span>
-                  <Badge variant={queue.length > 0 ? 'info' : 'default'}>
-                    {queue.length} эл. / {timelinePreview.totalRunsCount} прог.
-                  </Badge>
-                </div>
-                {queue.length > 0 && (
-                  <div className="flex items-center gap-1">
-                    {queue.length > 1 && (
-                      <>
-                        <Button
-                          variant="outline"
-                          size="xs"
-                          onClick={sortQueueNatural}
-                          title="Отсортировать по имени и числам (1, 2, 10)"
-                        >
-                          А→Я
-                        </Button>
-                        <Button
-                          variant="outline"
-                          size="xs"
-                          onClick={reverseQueue}
-                          title="Развернуть порядок запуска в обратную сторону"
-                        >
-                          <ArrowUpDown className="h-3 w-3" />
-                          Реверс
-                        </Button>
-                      </>
-                    )}
-                    <Button
-                      variant="ghost"
-                      size="xs"
-                      onClick={() => setQueue([])}
-                      className="text-rose-600 hover:text-rose-700 dark:text-rose-400"
-                    >
-                      <Trash2 className="h-3.5 w-3.5" />
-                      Очистить
-                    </Button>
-                  </div>
-                )}
+          {/* ПРАВАЯ КОЛОНКА: Таблица шагов цепочки */}
+          <div className="lg:col-span-7 flex flex-col rounded-xl border border-slate-200/95 dark:border-[#232e44] bg-white dark:bg-[#111723] overflow-hidden">
+            <div className="px-3 py-2.5 border-b border-slate-200/80 dark:border-[#1e283c] flex flex-wrap items-center justify-between gap-2">
+              <div className="flex items-center gap-2">
+                <span className="font-semibold text-slate-900 dark:text-slate-100">Шаги цепочки</span>
+                <Badge variant={queue.length > 0 ? 'info' : 'neutral'}>{queue.length}</Badge>
               </div>
-
-              {/* Сводка расчётного окна всей серии */}
-              <div className="rounded-lg border border-indigo-200/70 bg-indigo-50/60 dark:border-indigo-500/30 dark:bg-indigo-500/10 px-3 py-2 flex flex-wrap items-center justify-between gap-2">
-                <div className="flex items-center gap-2 text-indigo-950 dark:text-indigo-100">
-                  <Clock className="h-4 w-4 text-indigo-600 dark:text-indigo-400 shrink-0" />
-                  {queue.length > 0 ? (
-                    <div>
-                      <div className="font-semibold">
-                        {fmtShortDate(timelinePreview.startMs)} → {fmtShortDate(timelinePreview.finishMs)}
-                      </div>
-                      <div className="text-[11px] text-indigo-700/80 dark:text-indigo-300/80">
-                        {timelinePreview.contextHint}
-                      </div>
-                    </div>
-                  ) : (
-                    <span className="text-slate-600 dark:text-slate-300">
-                      Добавьте профили слева — здесь сразу появится точный график стартов
-                    </span>
+              {queue.length > 0 && (
+                <div className="flex items-center gap-1">
+                  {queue.length > 1 && (
+                    <>
+                      <Button variant="outline" size="xs" onClick={sortQueueNatural} title="Естественная сортировка">
+                        А→Я
+                      </Button>
+                      <Button variant="outline" size="xs" onClick={reverseQueue} title="Обратный порядок">
+                        <ArrowUpDown className="h-3 w-3" />
+                        Реверс
+                      </Button>
+                    </>
                   )}
+                  <Button
+                    variant="ghost"
+                    size="xs"
+                    onClick={() => setQueue([])}
+                    className="text-rose-600 hover:text-rose-700 dark:text-rose-400"
+                  >
+                    <Trash2 className="h-3 w-3" />
+                    Очистить
+                  </Button>
                 </div>
-                {queue.length > 0 && (
-                  <div className="text-right text-[11px]">
-                    <div className="font-semibold text-indigo-950 dark:text-indigo-100">
-                      Общее окно: {fmtDurationSec(timelinePreview.totalWallSec)}
-                    </div>
-                    <div className="text-indigo-700/80 dark:text-indigo-300/80">
-                      Чистая нагрузка: {fmtDurationSec(timelinePreview.totalPureSec)}
-                    </div>
-                  </div>
-                )}
-              </div>
+              )}
             </div>
 
-            {/* Упорядоченный список с Drag-and-Drop и повторителями */}
-            <div className="flex-1 overflow-y-auto max-h-[340px] min-h-[240px] divide-y divide-slate-200/60 dark:divide-[#222c42]">
+            <div className="flex-1 overflow-y-auto max-h-[340px] min-h-[240px]">
               {queue.length === 0 ? (
-                <div className="h-full min-h-[220px] flex flex-col items-center justify-center px-6 text-center text-slate-400 dark:text-slate-500 gap-2">
-                  <Layers className="h-8 w-8 opacity-40" />
-                  <div className="font-medium text-slate-600 dark:text-slate-300">Серия пока пуста</div>
-                  <div className="max-w-xs text-[11px]">
-                    Кликайте по профилям слева, удерживайте <kbd className="px-1.5 py-0.5 rounded bg-slate-200 dark:bg-slate-800 text-slate-700 dark:text-slate-200">Shift</kbd> для выделения диапазона или нажмите «+Все» на нужной папке
-                  </div>
+                <div className="h-full min-h-[230px] flex flex-col items-center justify-center px-6 text-center text-slate-400 dark:text-slate-500">
+                  <div className="text-xs font-medium text-slate-600 dark:text-slate-300">Цепочка пуста</div>
+                  <div className="mt-1 text-[11px]">Выберите профили в каталоге слева</div>
                 </div>
               ) : (
-                queue.map((item, idx) => {
-                  const slot = timelinePreview.byUid.get(item.uid);
-                  const orderLabel =
-                    slot && slot.orderStart !== slot.orderEnd
-                      ? `${slot.orderStart}–${slot.orderEnd}`
-                      : String(slot?.orderStart ?? idx + 1);
+                <table className="w-full text-xs">
+                  <thead className="sticky top-0 z-10 bg-slate-50/95 dark:bg-[#151d2c]/95 text-[10px] font-semibold uppercase tracking-wider text-slate-500 dark:text-slate-400 border-b border-slate-200/80 dark:border-[#1e283c]">
+                    <tr>
+                      <th className="py-1.5 pl-2.5 pr-2 text-left w-16">Шаг</th>
+                      <th className="py-1.5 px-2 text-left">Профиль</th>
+                      <th className="py-1.5 px-2 text-left whitespace-nowrap">Окно</th>
+                      <th className="py-1.5 px-2 text-right whitespace-nowrap">Длит.</th>
+                      <th className="py-1.5 px-2 text-center whitespace-nowrap">Повтор</th>
+                      <th className="py-1.5 pl-2 pr-2.5 text-right w-24">Действия</th>
+                    </tr>
+                  </thead>
+                  <tbody className="divide-y divide-slate-100 dark:divide-[#1e283c]">
+                    {queue.map((item, idx) => {
+                      const slot = timelinePreview.byUid.get(item.uid);
+                      const orderLabel =
+                        slot && slot.orderStart !== slot.orderEnd
+                          ? `${slot.orderStart}–${slot.orderEnd}`
+                          : String(slot?.orderStart ?? idx + 1);
 
-                  return (
-                    <div
-                      key={item.uid}
-                      draggable
-                      onDragStart={() => setDragIdx(idx)}
-                      onDragOver={(e) => {
-                        e.preventDefault();
-                        if (dragOverIdx !== idx) setDragOverIdx(idx);
-                      }}
-                      onDrop={(e) => {
-                        e.preventDefault();
-                        if (dragIdx != null && dragIdx !== idx) {
-                          setQueue((prev) => {
-                            const copy = [...prev];
-                            const [moved] = copy.splice(dragIdx, 1);
-                            copy.splice(idx, 0, moved);
-                            return copy;
-                          });
-                        }
-                        setDragIdx(null);
-                        setDragOverIdx(null);
-                      }}
-                      onDragEnd={() => {
-                        setDragIdx(null);
-                        setDragOverIdx(null);
-                      }}
-                      className={cn(
-                        'px-2.5 py-2 flex items-center justify-between gap-2 bg-white/70 dark:bg-[#141b2a] hover:bg-white dark:hover:bg-[#192235] transition-colors',
-                        dragOverIdx === idx && dragIdx !== idx && 'ring-2 ring-inset ring-indigo-500 bg-indigo-50/40 dark:bg-indigo-500/15',
-                        !item.valid && 'bg-rose-50/60 dark:bg-rose-950/25'
-                      )}
-                    >
-                      <div className="flex items-center gap-2 min-w-0">
-                        <span
-                          className="text-slate-400 hover:text-slate-600 dark:hover:text-slate-200 cursor-grab active:cursor-grabbing shrink-0"
-                          title="Перетащите для смены порядка"
+                      return (
+                        <tr
+                          key={item.uid}
+                          draggable
+                          onDragStart={() => setDragIdx(idx)}
+                          onDragOver={(e) => {
+                            e.preventDefault();
+                            if (dragOverIdx !== idx) setDragOverIdx(idx);
+                          }}
+                          onDrop={(e) => {
+                            e.preventDefault();
+                            if (dragIdx != null && dragIdx !== idx) {
+                              setQueue((prev) => {
+                                const copy = [...prev];
+                                const [moved] = copy.splice(dragIdx, 1);
+                                copy.splice(idx, 0, moved);
+                                return copy;
+                              });
+                            }
+                            setDragIdx(null);
+                            setDragOverIdx(null);
+                          }}
+                          onDragEnd={() => {
+                            setDragIdx(null);
+                            setDragOverIdx(null);
+                          }}
+                          className={cn(
+                            'transition-colors hover:bg-slate-50/80 dark:hover:bg-[#161f30]',
+                            dragOverIdx === idx &&
+                              dragIdx !== idx &&
+                              'bg-indigo-50/60 dark:bg-indigo-500/15 ring-1 ring-inset ring-indigo-500',
+                            !item.valid && 'bg-rose-50/60 dark:bg-rose-950/25'
+                          )}
                         >
-                          <GripVertical className="h-3.5 w-3.5" />
-                        </span>
-                        <span className="inline-flex items-center justify-center min-w-6 h-5 px-1.5 rounded bg-slate-200/80 dark:bg-[#25314a] text-[10px] font-bold text-slate-700 dark:text-slate-200 shrink-0">
-                          {orderLabel}
-                        </span>
-                        <div className="min-w-0">
-                          <div className="font-medium text-slate-900 dark:text-slate-100 truncate flex items-center gap-1.5">
-                            {multiScriptInQueue && (
-                              <span className="px-1.5 py-0.5 rounded bg-indigo-100 text-indigo-800 dark:bg-indigo-500/25 dark:text-indigo-200 text-[10px] shrink-0">
-                                {item.scriptName}
+                          <td className="py-2 pl-2.5 pr-2 whitespace-nowrap">
+                            <div className="flex items-center gap-1.5">
+                              <span
+                                className="text-slate-300 hover:text-slate-500 dark:text-slate-600 dark:hover:text-slate-300 cursor-grab active:cursor-grabbing"
+                                title="Перетащить шаг"
+                              >
+                                <GripVertical className="h-3.5 w-3.5" />
                               </span>
-                            )}
-                            <span className="truncate">{item.profileName}</span>
-                            {!item.valid && <Badge variant="danger">Не готов</Badge>}
-                          </div>
-                          <div className="text-[11px] text-slate-500 dark:text-slate-400 flex items-center gap-2">
-                            {slot && (
-                              <span className="font-mono text-indigo-700 dark:text-indigo-300">
-                                {fmtClockTime(slot.startMs)} – {fmtClockTime(slot.endMs)}
+                              <span className="inline-flex items-center justify-center min-w-5 h-4.5 px-1 rounded bg-slate-100 dark:bg-[#1e283d] font-mono text-[10px] font-semibold text-slate-700 dark:text-slate-200 tabular-nums">
+                                {orderLabel}
                               </span>
-                            )}
-                            <span>·</span>
-                            <span>{fmtDurationSec(item.durationSec)}</span>
+                            </div>
+                          </td>
+
+                          <td className="py-2 px-2 max-w-[210px]">
+                            <div className="flex items-center gap-1.5 min-w-0">
+                              {multiScriptInQueue && (
+                                <span className="px-1.5 py-0.2 rounded bg-indigo-50 text-indigo-700 dark:bg-indigo-500/20 dark:text-indigo-200 text-[10px] font-medium shrink-0">
+                                  {item.scriptName}
+                                </span>
+                              )}
+                              <span className="font-medium text-slate-900 dark:text-slate-100 truncate">
+                                {item.profileName}
+                              </span>
+                              {!item.valid && <Badge variant="danger">Ошибка</Badge>}
+                            </div>
                             {item.folder && (
-                              <>
-                                <span>·</span>
-                                <span className="truncate max-w-28">📁 {item.folder}</span>
-                              </>
+                              <div className="text-[10px] text-slate-400 dark:text-slate-500 truncate">
+                                {item.folder}
+                              </div>
                             )}
-                          </div>
-                        </div>
-                      </div>
+                          </td>
 
-                      {/* Управление повторами, позицией и удалением */}
-                      <div className="flex items-center gap-1 shrink-0">
-                        <div
-                          className="inline-flex items-center rounded-md border border-slate-200 dark:border-[#32405f] bg-slate-50 dark:bg-[#0e1420]"
-                          title="Сколько раз подряд запустить этот профиль"
-                        >
-                          <button
-                            type="button"
-                            onClick={() => updateRepeat(item.uid, item.repeatCount - 1)}
-                            disabled={item.repeatCount <= 1}
-                            className="px-1.5 py-0.5 text-slate-500 hover:text-slate-900 dark:hover:text-white disabled:opacity-30 cursor-pointer"
-                          >
-                            −
-                          </button>
-                          <span
-                            className={cn(
-                              'px-1 text-[11px] font-mono font-semibold',
-                              item.repeatCount > 1
-                                ? 'text-indigo-600 dark:text-indigo-400'
-                                : 'text-slate-600 dark:text-slate-300'
-                            )}
-                          >
-                            {item.repeatCount}×
-                          </span>
-                          <button
-                            type="button"
-                            onClick={() => updateRepeat(item.uid, item.repeatCount + 1)}
-                            className="px-1.5 py-0.5 text-slate-500 hover:text-slate-900 dark:hover:text-white cursor-pointer"
-                          >
-                            +
-                          </button>
-                        </div>
+                          <td className="py-2 px-2 whitespace-nowrap font-mono text-[11px] text-indigo-700 dark:text-indigo-300 tabular-nums">
+                            {slot ? `${fmtClockTime(slot.startMs)}–${fmtClockTime(slot.endMs)}` : '—'}
+                          </td>
 
-                        <button
-                          type="button"
-                          onClick={() => duplicateEntry(idx)}
-                          title="Дублировать отдельной строкой (например, чтобы переставить в конец)"
-                          className="p-1 rounded text-slate-400 hover:text-indigo-600 hover:bg-slate-100 dark:hover:bg-[#25314a] dark:hover:text-indigo-300 cursor-pointer"
-                        >
-                          <Repeat className="h-3.5 w-3.5" />
-                        </button>
-                        <button
-                          type="button"
-                          onClick={() => moveItem(idx, -1)}
-                          disabled={idx === 0}
-                          title="Поднять выше"
-                          className="p-1 rounded text-slate-400 hover:text-slate-700 hover:bg-slate-100 dark:hover:bg-[#25314a] dark:hover:text-slate-100 disabled:opacity-25 cursor-pointer"
-                        >
-                          <ArrowUp className="h-3.5 w-3.5" />
-                        </button>
-                        <button
-                          type="button"
-                          onClick={() => moveItem(idx, 1)}
-                          disabled={idx === queue.length - 1}
-                          title="Опустить ниже"
-                          className="p-1 rounded text-slate-400 hover:text-slate-700 hover:bg-slate-100 dark:hover:bg-[#25314a] dark:hover:text-slate-100 disabled:opacity-25 cursor-pointer"
-                        >
-                          <ArrowDown className="h-3.5 w-3.5" />
-                        </button>
-                        <button
-                          type="button"
-                          onClick={() => setQueue((prev) => prev.filter((x) => x.uid !== item.uid))}
-                          title="Убрать из серии"
-                          className="p-1 rounded text-slate-400 hover:text-rose-600 hover:bg-rose-50 dark:hover:bg-rose-500/20 dark:hover:text-rose-300 cursor-pointer"
-                        >
-                          <X className="h-3.5 w-3.5" />
-                        </button>
-                      </div>
-                    </div>
-                  );
-                })
+                          <td className="py-2 px-2 text-right whitespace-nowrap font-mono text-[11px] text-slate-500 dark:text-slate-400 tabular-nums">
+                            {fmtDurationSec(item.durationSec)}
+                          </td>
+
+                          <td className="py-2 px-2 text-center whitespace-nowrap">
+                            <div className="inline-flex items-center rounded-md border border-slate-200 dark:border-[#2d3a54] bg-slate-50 dark:bg-[#0b0f18] tabular-nums">
+                              <button
+                                type="button"
+                                onClick={() => updateRepeat(item.uid, item.repeatCount - 1)}
+                                disabled={item.repeatCount <= 1}
+                                className="px-1.5 py-0.5 text-slate-500 hover:text-slate-900 dark:hover:text-white disabled:opacity-30 cursor-pointer"
+                              >
+                                −
+                              </button>
+                              <span
+                                className={cn(
+                                  'px-1 text-[11px] font-mono font-semibold',
+                                  item.repeatCount > 1
+                                    ? 'text-indigo-600 dark:text-indigo-400'
+                                    : 'text-slate-600 dark:text-slate-300'
+                                )}
+                              >
+                                {item.repeatCount}×
+                              </span>
+                              <button
+                                type="button"
+                                onClick={() => updateRepeat(item.uid, item.repeatCount + 1)}
+                                className="px-1.5 py-0.5 text-slate-500 hover:text-slate-900 dark:hover:text-white cursor-pointer"
+                              >
+                                +
+                              </button>
+                            </div>
+                          </td>
+
+                          <td className="py-2 pl-2 pr-2.5 text-right whitespace-nowrap">
+                            <div className="inline-flex items-center gap-0.5">
+                              <button
+                                type="button"
+                                onClick={() => duplicateEntry(idx)}
+                                title="Дублировать шаг"
+                                className="p-1 rounded text-slate-400 hover:text-indigo-600 hover:bg-slate-100 dark:hover:bg-[#1e283d] dark:hover:text-indigo-300 cursor-pointer"
+                              >
+                                <Copy className="h-3 w-3" />
+                              </button>
+                              <button
+                                type="button"
+                                onClick={() => moveItem(idx, -1)}
+                                disabled={idx === 0}
+                                title="Выше"
+                                className="p-1 rounded text-slate-400 hover:text-slate-700 hover:bg-slate-100 dark:hover:bg-[#1e283d] dark:hover:text-slate-100 disabled:opacity-25 cursor-pointer"
+                              >
+                                <ArrowUp className="h-3 w-3" />
+                              </button>
+                              <button
+                                type="button"
+                                onClick={() => moveItem(idx, 1)}
+                                disabled={idx === queue.length - 1}
+                                title="Ниже"
+                                className="p-1 rounded text-slate-400 hover:text-slate-700 hover:bg-slate-100 dark:hover:bg-[#1e283d] dark:hover:text-slate-100 disabled:opacity-25 cursor-pointer"
+                              >
+                                <ArrowDown className="h-3 w-3" />
+                              </button>
+                              <button
+                                type="button"
+                                onClick={() => setQueue((prev) => prev.filter((x) => x.uid !== item.uid))}
+                                title="Удалить"
+                                className="p-1 rounded text-slate-400 hover:text-rose-600 hover:bg-rose-50 dark:hover:bg-rose-500/20 dark:hover:text-rose-300 cursor-pointer"
+                              >
+                                <X className="h-3.5 w-3.5" />
+                              </button>
+                            </div>
+                          </td>
+                        </tr>
+                      );
+                    })}
+                  </tbody>
+                </table>
               )}
             </div>
           </div>
         </div>
 
-        {/* НИЖНЯЯ ПАНЕЛЬ НАСТРОЕК РАЗМЕЩЕНИЯ И ПАУЗ */}
-        <div className="rounded-xl border border-slate-200 dark:border-[#2c3854] bg-slate-50/60 dark:bg-[#121927] p-3.5 space-y-3">
-          <div className="grid grid-cols-1 md:grid-cols-12 gap-3 items-start">
-            {/* Режим размещения в очереди */}
-            <div className="md:col-span-7 space-y-1.5">
-              <label className="block font-semibold text-slate-700 dark:text-slate-200">
-                Куда поставить серию
-              </label>
-              <div className="flex flex-wrap gap-1.5">
-                {(
-                  [
-                    { id: 'BACK', label: 'В конец очереди', desc: 'После всех ожидающих' },
-                    { id: 'FRONT', label: 'В начало очереди', desc: 'Сдвинуть текущую очередь' },
-                    { id: 'AUTO', label: 'Авто-окно', desc: 'Первое свободное окно' },
-                    { id: 'AT_TIME', label: 'Ко времени…', desc: 'Точный старт 1-го теста' },
-                  ] as const
-                ).map((opt) => (
-                  <button
-                    key={opt.id}
-                    type="button"
-                    onClick={() => setPlacement(opt.id)}
-                    title={opt.desc}
-                    className={cn(
-                      'px-3 py-1.5 rounded-lg text-xs font-medium border transition-colors cursor-pointer',
-                      placement === opt.id
-                        ? 'bg-indigo-600 border-indigo-600 text-white dark:bg-indigo-500 dark:border-indigo-400'
-                        : 'bg-white border-slate-300 text-slate-700 hover:bg-slate-100 dark:bg-[#1b2437] dark:border-[#364566] dark:text-slate-200 dark:hover:bg-[#243049]'
-                    )}
-                  >
-                    {opt.label}
-                  </button>
-                ))}
-              </div>
+        {/* Компактная панель размещения, буфера и параметров ресурсов */}
+        <div className="rounded-xl border border-slate-200/95 dark:border-[#232e44] bg-slate-50/60 dark:bg-[#111723] p-3 space-y-2.5">
+          <div className="flex flex-wrap items-center justify-between gap-3">
+            <div className="flex flex-wrap items-center gap-2">
+              <span className="text-[11px] font-semibold uppercase tracking-wider text-slate-500 dark:text-slate-400">
+                Старт
+              </span>
+              <SegmentedControl
+                size="xs"
+                value={placement}
+                onChange={setPlacement}
+                options={PLACEMENT_OPTIONS}
+              />
 
               {placement === 'AT_TIME' && (
-                <div className="pt-1.5 flex flex-wrap items-center gap-1.5">
+                <div className="flex flex-wrap items-center gap-1">
                   <Input
                     type="datetime-local"
                     value={customRunAt}
                     onChange={(e) => setCustomRunAt(e.target.value)}
-                    className="h-8 w-48 text-xs font-mono"
+                    className="h-7.5 w-44 text-xs font-mono tabular-nums"
                   />
-                  <button
-                    type="button"
-                    onClick={() => setCustomRunAt(buildPresetLocalTime(20, 0))}
-                    className="px-2 py-1 rounded bg-slate-200/70 hover:bg-slate-200 dark:bg-[#232f47] dark:hover:bg-[#2d3c5a] text-[11px] cursor-pointer"
-                  >
-                    20:00
-                  </button>
-                  <button
-                    type="button"
-                    onClick={() => setCustomRunAt(buildPresetLocalTime(22, 0))}
-                    className="px-2 py-1 rounded bg-slate-200/70 hover:bg-slate-200 dark:bg-[#232f47] dark:hover:bg-[#2d3c5a] text-[11px] cursor-pointer"
-                  >
-                    22:00
-                  </button>
-                  <button
-                    type="button"
-                    onClick={() => setCustomRunAt(buildPresetLocalTime(1, 0))}
-                    className="px-2 py-1 rounded bg-slate-200/70 hover:bg-slate-200 dark:bg-[#232f47] dark:hover:bg-[#2d3c5a] text-[11px] cursor-pointer"
-                  >
-                    Ночью 01:00
-                  </button>
-                  <button
-                    type="button"
-                    onClick={() => setCustomRunAt(buildPresetLocalTime(9, 0, true))}
-                    className="px-2 py-1 rounded bg-slate-200/70 hover:bg-slate-200 dark:bg-[#232f47] dark:hover:bg-[#2d3c5a] text-[11px] cursor-pointer"
-                  >
-                    Завтра 09:00
-                  </button>
+                  {[
+                    { label: '20:00', fn: () => buildPresetLocalTime(20, 0) },
+                    { label: '22:00', fn: () => buildPresetLocalTime(22, 0) },
+                    { label: '01:00', fn: () => buildPresetLocalTime(1, 0) },
+                    { label: 'Завтра 09:00', fn: () => buildPresetLocalTime(9, 0, true) },
+                  ].map((preset) => (
+                    <button
+                      key={preset.label}
+                      type="button"
+                      onClick={() => setCustomRunAt(preset.fn())}
+                      className="px-2 py-1 rounded-md border border-slate-200 bg-white hover:bg-slate-50 dark:border-[#2d3a54] dark:bg-[#151d2c] dark:hover:bg-[#1e283d] text-[11px] font-mono tabular-nums cursor-pointer"
+                    >
+                      {preset.label}
+                    </button>
+                  ))}
                 </div>
               )}
             </div>
 
-            {/* Пауза между прогонами */}
-            <div className="md:col-span-5 space-y-1.5">
-              <label className="block font-semibold text-slate-700 dark:text-slate-200">
-                Пауза между прогонами (мин. 5 мин на остывание)
-              </label>
-              <div className="flex flex-wrap items-center gap-1.5">
-                {[5, 10, 15, 30].map((m) => (
-                  <button
-                    key={m}
-                    type="button"
-                    onClick={() => setGapMinutes(m)}
-                    className={cn(
-                      'px-2.5 py-1.5 rounded-lg text-xs font-medium border transition-colors cursor-pointer',
-                      gapMinutes === m
-                        ? 'bg-indigo-600 border-indigo-600 text-white dark:bg-indigo-500 dark:border-indigo-400'
-                        : 'bg-white border-slate-300 text-slate-700 hover:bg-slate-100 dark:bg-[#1b2437] dark:border-[#364566] dark:text-slate-200 dark:hover:bg-[#243049]'
-                    )}
-                  >
-                    {m} мин
-                  </button>
-                ))}
-                <Input
-                  type="number"
-                  min={5}
-                  max={1440}
-                  value={gapMinutes}
-                  onChange={(e) => setGapMinutes(Math.max(5, Number(e.target.value) || 5))}
-                  className="h-8 w-20 text-xs font-mono"
-                />
-              </div>
+            <div className="flex flex-wrap items-center gap-1.5">
+              <span className="text-[11px] font-semibold uppercase tracking-wider text-slate-500 dark:text-slate-400">
+                Буфер (мин)
+              </span>
+              {[5, 10, 15, 30].map((m) => (
+                <button
+                  key={m}
+                  type="button"
+                  onClick={() => setGapMinutes(m)}
+                  className={cn(
+                    'px-2 py-1 rounded-md text-xs font-mono font-medium border transition-colors cursor-pointer tabular-nums',
+                    gapMinutes === m
+                      ? 'bg-indigo-600 border-indigo-600 text-white dark:bg-indigo-500 dark:border-indigo-400'
+                      : 'bg-white border-slate-200 text-slate-700 hover:bg-slate-50 dark:bg-[#151d2c] dark:border-[#2d3a54] dark:text-slate-200'
+                  )}
+                >
+                  {m}
+                </button>
+              ))}
+              <Input
+                type="number"
+                min={5}
+                max={1440}
+                value={gapMinutes}
+                onChange={(e) => setGapMinutes(Math.max(5, Number(e.target.value) || 5))}
+                className="h-7.5 w-18 text-xs font-mono tabular-nums"
+              />
             </div>
           </div>
 
-          {/* Автосдвиг + кнопка раскрытия расширенных опций (генераторы, масштаб %) */}
-          <div className="pt-2 border-t border-slate-200/70 dark:border-[#243049] flex flex-wrap items-center justify-between gap-3">
+          <div className="pt-2 border-t border-slate-200/70 dark:border-[#1e283c] flex flex-wrap items-center justify-between gap-3">
             <Switch
               checked={shiftForward}
               onChange={setShiftForward}
-              label={
-                <span className="text-xs text-slate-700 dark:text-slate-300">
-                  Автосдвиг очереди (запускать следующий профиль раньше, если предыдущий остановился досрочно)
-                </span>
-              }
+              label={<span className="text-xs">Автосдвиг при досрочном завершении предыдущего шага</span>}
             />
 
             <button
@@ -1290,41 +1269,25 @@ export function BatchScheduleModal({
               className="inline-flex items-center gap-1.5 text-xs font-medium text-indigo-600 hover:text-indigo-700 dark:text-indigo-400 dark:hover:text-indigo-300 cursor-pointer"
             >
               <SlidersHorizontal className="h-3.5 w-3.5" />
-              {showAdvanced ? 'Скрыть доп. параметры' : 'Генераторы и масштаб интенсивности…'}
+              {showAdvanced ? 'Скрыть параметры ресурсов' : 'Генераторы и масштаб интенсивности'}
               {(genMode !== 'profile' || scalePct !== 100) && <Badge variant="warning">изменено</Badge>}
             </button>
           </div>
 
           {showAdvanced && (
-            <div className="pt-2.5 border-t border-slate-200/70 dark:border-[#243049] grid grid-cols-1 md:grid-cols-2 gap-4">
-              {/* Генераторы */}
+            <div className="pt-2.5 border-t border-slate-200/70 dark:border-[#1e283c] grid grid-cols-1 md:grid-cols-2 gap-4">
               <div className="space-y-2">
-                <label className="flex items-center gap-1.5 font-semibold text-slate-700 dark:text-slate-200">
-                  <Server className="h-3.5 w-3.5 text-slate-400" />
-                  Генераторы для серии
-                </label>
-                <div className="flex flex-wrap gap-1.5">
-                  {(
-                    [
-                      { id: 'profile', label: 'Как в профиле / скрипте' },
-                      { id: 'count', label: 'Задать количество' },
-                      { id: 'specific', label: 'Конкретные серверы' },
-                    ] as const
-                  ).map((m) => (
-                    <button
-                      key={m.id}
-                      type="button"
-                      onClick={() => setGenMode(m.id)}
-                      className={cn(
-                        'px-2.5 py-1 rounded-md text-[11px] font-medium border cursor-pointer',
-                        genMode === m.id
-                          ? 'bg-indigo-600 border-indigo-600 text-white dark:bg-indigo-500 dark:border-indigo-400'
-                          : 'bg-white border-slate-300 text-slate-700 dark:bg-[#1b2437] dark:border-[#364566] dark:text-slate-200'
-                      )}
-                    >
-                      {m.label}
-                    </button>
-                  ))}
+                <div className="flex items-center justify-between gap-2">
+                  <span className="inline-flex items-center gap-1.5 text-[11px] font-semibold uppercase tracking-wider text-slate-500 dark:text-slate-400">
+                    <Server className="h-3.5 w-3.5" />
+                    Генераторы
+                  </span>
+                  <SegmentedControl
+                    size="xs"
+                    value={genMode}
+                    onChange={setGenMode}
+                    options={GEN_MODE_OPTIONS}
+                  />
                 </div>
                 {genMode === 'count' && (
                   <div className="flex items-center gap-2">
@@ -1334,17 +1297,15 @@ export function BatchScheduleModal({
                       max={Math.max(1, generators.length || 50)}
                       value={genCount}
                       onChange={(e) => setGenCount(Math.max(1, Number(e.target.value) || 1))}
-                      className="h-8 w-24 text-xs font-mono"
+                      className="h-7.5 w-20 text-xs font-mono tabular-nums"
                     />
-                    <span className="text-[11px] text-slate-500 dark:text-slate-400">
-                      генераторов на каждый прогон серии
-                    </span>
+                    <span className="text-[11px] text-slate-500 dark:text-slate-400">на каждый запуск</span>
                   </div>
                 )}
                 {genMode === 'specific' && (
-                  <div className="flex flex-wrap gap-1.5 pt-0.5">
+                  <div className="flex flex-wrap gap-1.5">
                     {generators.length === 0 ? (
-                      <span className="text-slate-400">Нет зарегистрированных генераторов</span>
+                      <span className="text-slate-400">Нет доступных генераторов</span>
                     ) : (
                       generators.map((g: any) => {
                         const checked = selectedGenIds.includes(g.id);
@@ -1361,15 +1322,10 @@ export function BatchScheduleModal({
                               'inline-flex items-center gap-1.5 px-2.5 py-1 rounded-md text-[11px] border cursor-pointer',
                               checked
                                 ? 'bg-indigo-600 border-indigo-600 text-white dark:bg-indigo-500'
-                                : 'bg-white border-slate-300 text-slate-700 dark:bg-[#1b2437] dark:border-[#364566] dark:text-slate-200'
+                                : 'bg-white border-slate-200 text-slate-700 dark:bg-[#151d2c] dark:border-[#2d3a54] dark:text-slate-200'
                             )}
                           >
-                            <span
-                              className={cn(
-                                'h-2 w-2 rounded-full',
-                                g.status === 'ONLINE' ? 'bg-emerald-400' : 'bg-slate-400'
-                              )}
-                            />
+                            <StatusDot tone={g.status === 'ONLINE' ? 'success' : 'neutral'} className="h-1.5 w-1.5" />
                             <span>{g.name}</span>
                           </button>
                         );
@@ -1379,11 +1335,10 @@ export function BatchScheduleModal({
                 )}
               </div>
 
-              {/* Общий масштаб интенсивности */}
               <div className="space-y-2">
-                <label className="block font-semibold text-slate-700 dark:text-slate-200">
-                  Масштаб интенсивности всех операций (%)
-                </label>
+                <span className="block text-[11px] font-semibold uppercase tracking-wider text-slate-500 dark:text-slate-400">
+                  Масштаб интенсивности (%)
+                </span>
                 <div className="flex flex-wrap items-center gap-1.5">
                   {[50, 80, 100, 120, 150].map((p) => (
                     <button
@@ -1391,10 +1346,10 @@ export function BatchScheduleModal({
                       type="button"
                       onClick={() => setScalePct(p)}
                       className={cn(
-                        'px-2.5 py-1 rounded-md text-[11px] font-medium border cursor-pointer',
+                        'px-2 py-1 rounded-md text-[11px] font-mono font-medium border cursor-pointer tabular-nums',
                         scalePct === p
                           ? 'bg-indigo-600 border-indigo-600 text-white dark:bg-indigo-500 dark:border-indigo-400'
-                          : 'bg-white border-slate-300 text-slate-700 dark:bg-[#1b2437] dark:border-[#364566] dark:text-slate-200'
+                          : 'bg-white border-slate-200 text-slate-700 dark:bg-[#151d2c] dark:border-[#2d3a54] dark:text-slate-200'
                       )}
                     >
                       {p}%
@@ -1406,11 +1361,8 @@ export function BatchScheduleModal({
                     max={1000}
                     value={scalePct}
                     onChange={(e) => setScalePct(Math.max(1, Number(e.target.value) || 100))}
-                    className="h-8 w-20 text-xs font-mono"
+                    className="h-7.5 w-20 text-xs font-mono tabular-nums"
                   />
-                </div>
-                <div className="text-[11px] text-slate-500 dark:text-slate-400">
-                  100% — точная интенсивность каждого профиля без изменений. Переменные окружения берутся из каждого профиля индивидуально.
                 </div>
               </div>
             </div>

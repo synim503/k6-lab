@@ -1,4 +1,4 @@
-import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
+import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { Link, useNavigate, useParams } from 'react-router-dom';
 import { useMutation, useQuery, useQueryClient } from '@tanstack/react-query';
 import {
@@ -22,9 +22,12 @@ import {
   CardHeader,
   EmptyState,
   Input,
+  KpiTile,
   Modal,
+  SegmentedControl,
   Select,
   Spinner,
+  StatusDot,
 } from '@/components/ui/primitives';
 import { HostKeyConfirmModal } from '@/components/shared/HostKeyConfirmModal';
 import { useConfirm } from '@/components/ui/ConfirmContext';
@@ -42,7 +45,6 @@ import {
 } from '@/lib/utils';
 import type { HostKeyPromptState, ScriptTrendsResponse, TrendPointDto } from '@/types/domain';
 import {
-  Activity,
   AlertTriangle,
   ChevronLeft,
   ChevronRight,
@@ -51,13 +53,12 @@ import {
   FileUp,
   GitBranch,
   GitCompare,
-  Layers,
   ListPlus,
   Play,
   RefreshCw,
   RotateCcw,
+  Settings2,
   Square,
-  Trash2,
   TrendingUp,
   Upload,
   X,
@@ -65,6 +66,9 @@ import {
 import { toast } from 'sonner';
 
 ChartJS.register(CategoryScale, LinearScale, PointElement, LineElement, Filler, Tooltip, Legend);
+
+type TrendMetricView = 'all' | 'rps' | 'latency';
+type DetailBottomTab = 'versions' | 'operations';
 
 function hasActiveScriptRuns(d: any): boolean {
   return (
@@ -89,6 +93,9 @@ function ScriptDetailPageInner() {
   const [statusFilter, setStatusFilter] = useState('');
   const [selectedRunIds, setSelectedRunIds] = useState<number[]>([]);
   const [trendProfile, setTrendProfile] = useState('');
+  const [trendView, setTrendView] = useState<TrendMetricView>('all');
+  const [bottomTab, setBottomTab] = useState<DetailBottomTab>('versions');
+
   const [uploadOpen, setUploadOpen] = useState(false);
   const [uploadDragOver, setUploadDragOver] = useState(false);
   const [gitOpen, setGitOpen] = useState(false);
@@ -109,6 +116,7 @@ function ScriptDetailPageInner() {
   const [gitCommits, setGitCommits] = useState<any[] | null>(null);
   const [hostKeyPrompt, setHostKeyPrompt] = useState<HostKeyPromptState | null>(null);
   const [requeueingById, setRequeueingById] = useState<Record<number, 'front' | 'back' | undefined>>({});
+  const [rollingBackVid, setRollingBackVid] = useState<number | null>(null);
 
   const { data, isLoading } = useQuery({
     queryKey: ['script', id, page, size, statusFilter],
@@ -204,16 +212,18 @@ function ScriptDetailPageInner() {
     },
   });
 
-  const deleteMut = useMutation({
-    mutationFn: () => apiFetch(`/api/v1/scripts/${id}/delete`, { method: 'POST' }),
-    onSuccess: () => {
-      toast.success('Скрипт удалён');
+  const rollbackVerMut = useMutation({
+    mutationFn: (vid: number) => apiFetch(`/api/v1/scripts/${id}/versions/${vid}/rollback`, { method: 'POST' }),
+    onMutate: (vid) => setRollingBackVid(vid),
+    onSuccess: (res) => {
+      qc.invalidateQueries({ queryKey: ['script', id] });
       qc.invalidateQueries({ queryKey: ['scripts'] });
-      qc.invalidateQueries({ queryKey: ['dashboard'] });
-      qc.invalidateQueries({ queryKey: ['schedule'] });
-      navigate('/scripts');
+      qc.invalidateQueries({ queryKey: ['script-load', id] });
+      qc.invalidateQueries({ queryKey: ['script-run-init', id] });
+      toast.success(`Активирована версия v${res.version.number}`);
     },
     onError: (err: any) => toast.error(err.message),
+    onSettled: () => setRollingBackVid(null),
   });
 
   const toggleSelectRun = useCallback((runId: number) => {
@@ -262,29 +272,29 @@ function ScriptDetailPageInner() {
       labels: trendLabels,
       datasets: [
         {
-          label: 'Подтверждённый maxOkRps',
+          label: 'maxOkRps',
           data: sortedTrendPoints.map((pt) => (pt.maxOkRps != null ? Number(pt.maxOkRps) : null)),
           borderColor: '#10b981',
           backgroundColor: hexToRgba('#10b981', 0.14),
           fill: true,
-          borderWidth: 2.2,
+          borderWidth: 2,
           tension: 0.2,
-          pointRadius: sortedTrendPoints.map((pt) => (pt.baseline ? 7 : 3.5)),
-          pointHoverRadius: sortedTrendPoints.map((pt) => (pt.baseline ? 9 : 5.5)),
+          pointRadius: sortedTrendPoints.map((pt) => (pt.baseline ? 6.5 : 3)),
+          pointHoverRadius: sortedTrendPoints.map((pt) => (pt.baseline ? 8.5 : 5)),
           pointBackgroundColor: sortedTrendPoints.map((pt) => (pt.baseline ? '#fbbf24' : '#10b981')),
           pointBorderColor: sortedTrendPoints.map((pt) => (pt.baseline ? '#b45309' : '#10b981')),
-          pointBorderWidth: sortedTrendPoints.map((pt) => (pt.baseline ? 2.5 : 1.5)),
+          pointBorderWidth: sortedTrendPoints.map((pt) => (pt.baseline ? 2 : 1.5)),
         },
         {
           label: 'Средний RPS',
           data: sortedTrendPoints.map((pt) => (pt.avgRps != null ? Number(pt.avgRps) : null)),
           borderColor: '#6366f1',
           backgroundColor: hexToRgba('#6366f1', 0.08),
-          borderWidth: 2,
+          borderWidth: 1.8,
           borderDash: [4, 3],
           tension: 0.2,
-          pointRadius: sortedTrendPoints.map((pt) => (pt.baseline ? 6.5 : 3)),
-          pointHoverRadius: sortedTrendPoints.map((pt) => (pt.baseline ? 8.5 : 5)),
+          pointRadius: sortedTrendPoints.map((pt) => (pt.baseline ? 6 : 2.8)),
+          pointHoverRadius: sortedTrendPoints.map((pt) => (pt.baseline ? 8 : 4.5)),
           pointBackgroundColor: sortedTrendPoints.map((pt) => (pt.baseline ? '#fbbf24' : '#6366f1')),
           pointBorderColor: sortedTrendPoints.map((pt) => (pt.baseline ? '#b45309' : '#6366f1')),
           pointBorderWidth: sortedTrendPoints.map((pt) => (pt.baseline ? 2 : 1.5)),
@@ -303,14 +313,14 @@ function ScriptDetailPageInner() {
           borderColor: '#f59e0b',
           backgroundColor: hexToRgba('#f59e0b', 0.12),
           fill: true,
-          borderWidth: 2.2,
+          borderWidth: 2,
           tension: 0.2,
           yAxisID: 'y',
-          pointRadius: sortedTrendPoints.map((pt) => (pt.baseline ? 7 : 3.5)),
-          pointHoverRadius: sortedTrendPoints.map((pt) => (pt.baseline ? 9 : 5.5)),
+          pointRadius: sortedTrendPoints.map((pt) => (pt.baseline ? 6.5 : 3)),
+          pointHoverRadius: sortedTrendPoints.map((pt) => (pt.baseline ? 8.5 : 5)),
           pointBackgroundColor: sortedTrendPoints.map((pt) => (pt.baseline ? '#fbbf24' : '#f59e0b')),
           pointBorderColor: sortedTrendPoints.map((pt) => (pt.baseline ? '#78350f' : '#f59e0b')),
-          pointBorderWidth: sortedTrendPoints.map((pt) => (pt.baseline ? 2.5 : 1.5)),
+          pointBorderWidth: sortedTrendPoints.map((pt) => (pt.baseline ? 2 : 1.5)),
         },
         {
           label: 'p99, мс',
@@ -321,8 +331,8 @@ function ScriptDetailPageInner() {
           borderDash: [4, 3],
           tension: 0.2,
           yAxisID: 'y',
-          pointRadius: sortedTrendPoints.map((pt) => (pt.baseline ? 6 : 3)),
-          pointHoverRadius: sortedTrendPoints.map((pt) => (pt.baseline ? 8 : 5)),
+          pointRadius: sortedTrendPoints.map((pt) => (pt.baseline ? 6 : 2.8)),
+          pointHoverRadius: sortedTrendPoints.map((pt) => (pt.baseline ? 8 : 4.5)),
           pointBackgroundColor: sortedTrendPoints.map((pt) => (pt.baseline ? '#fbbf24' : '#8b5cf6')),
           pointBorderColor: sortedTrendPoints.map((pt) => (pt.baseline ? '#78350f' : '#8b5cf6')),
         },
@@ -331,11 +341,11 @@ function ScriptDetailPageInner() {
           data: sortedTrendPoints.map((pt) => (pt.errorPct != null ? Number(pt.errorPct) : null)),
           borderColor: '#ef4444',
           backgroundColor: hexToRgba('#ef4444', 0.1),
-          borderWidth: 2,
+          borderWidth: 1.8,
           tension: 0.2,
           yAxisID: 'y1',
-          pointRadius: sortedTrendPoints.map((pt) => (pt.baseline ? 6 : 3)),
-          pointHoverRadius: sortedTrendPoints.map((pt) => (pt.baseline ? 8 : 5)),
+          pointRadius: sortedTrendPoints.map((pt) => (pt.baseline ? 6 : 2.8)),
+          pointHoverRadius: sortedTrendPoints.map((pt) => (pt.baseline ? 8 : 4.5)),
           pointBackgroundColor: sortedTrendPoints.map((pt) => (pt.baseline ? '#fbbf24' : '#ef4444')),
           pointBorderColor: sortedTrendPoints.map((pt) => (pt.baseline ? '#78350f' : '#ef4444')),
         },
@@ -367,7 +377,7 @@ function ScriptDetailPageInner() {
           beginAtZero: true,
           grid: { color: gridColor },
           ticks: { color: tickColor, font: { size: 11 } },
-          title: { display: true, text: 'Интенсивность, оп/с', color: tickColor, font: { size: 11, weight: 500 } },
+          title: { display: true, text: 'оп/с', color: tickColor, font: { size: 11, weight: 500 } },
         },
       },
       plugins: {
@@ -432,7 +442,7 @@ function ScriptDetailPageInner() {
           beginAtZero: true,
           grid: { color: gridColor },
           ticks: { color: tickColor, font: { size: 11 } },
-          title: { display: true, text: 'Отклик p95 / p99, мс', color: tickColor, font: { size: 11, weight: 500 } },
+          title: { display: true, text: 'p95 / p99, мс', color: tickColor, font: { size: 11, weight: 500 } },
         },
         y1: {
           type: 'linear',
@@ -514,23 +524,35 @@ function ScriptDetailPageInner() {
     gitRepos = [],
   } = data;
 
+  const enabledOpsCount = activeOperations.filter((o: any) => o.enabled !== false).length;
+
+  const openGitImportModal = () => {
+    if (!gitRepos.length) {
+      navigate('/git-repos');
+      return;
+    }
+    const initRepo = script.gitRepoId ? String(script.gitRepoId) : String(gitRepos[0].id);
+    setGitRepoId(initRepo);
+    setGitRef(script.gitBranch || 'main');
+    setGitEntry(script.gitEntrypoint || latestVersion?.entrypoint || 'main.js');
+    const repoObj = gitRepos.find((r: any) => String(r.id) === initRepo);
+    if (repoObj?.cachedRefs) setGitRefs(repoObj.cachedRefs);
+    setGitOpen(true);
+  };
+
   return (
     <div className="space-y-4">
       <ScriptHead
         script={script}
         rightActions={
           canEdit ? (
-            <div className="flex flex-wrap items-center gap-2">
-              {latestVersion && (
-                <Link to={`/scripts/${script.id}/versions/${latestVersion.id}/edit`}>
-                  <Button variant="outline" size="sm">
-                    <Code2 className="h-3.5 w-3.5" />
-                    Редактировать код
-                  </Button>
-                </Link>
-              )}
+            <div className="flex flex-wrap items-center gap-1.5">
+              <Button variant="outline" size="sm" onClick={() => setUploadOpen(true)}>
+                <FileUp className="h-3.5 w-3.5" />
+                <span className="hidden sm:inline">Новая версия</span>
+              </Button>
               <Link to={`/scripts/${script.id}/run`}>
-                <Button variant="success" size="sm">
+                <Button variant="primary" size="sm">
                   <Play className="h-3.5 w-3.5 fill-current" />
                   Запустить
                 </Button>
@@ -540,232 +562,257 @@ function ScriptDetailPageInner() {
         }
       />
 
-      {/* Баннер активного запуска со стоп-кнопкой */}
+      {/* Активный прогон */}
       {activeRuns.length > 0 && (
-        <Card className="p-3.5 border-indigo-300 bg-indigo-50/70 flex flex-wrap items-center justify-between gap-3">
-          <div className="flex flex-wrap items-center gap-2.5 text-xs text-indigo-950">
-            <Activity className="h-4 w-4 text-indigo-600 animate-pulse" />
-            <span className="font-semibold">Сейчас выполняется прогон:</span>
+        <div className="rounded-xl border border-emerald-200 bg-emerald-50/80 dark:border-emerald-500/30 dark:bg-emerald-950/25 px-4 py-2.5 flex flex-wrap items-center justify-between gap-3">
+          <div className="flex flex-wrap items-center gap-2 text-xs text-emerald-950 dark:text-emerald-200">
+            <StatusDot tone="success" pulse />
+            <span className="font-semibold">Выполняется:</span>
             {activeRuns.map((ar: any) => (
               <Link
                 key={ar.id}
                 to={`/runs/${ar.id}`}
-                className="inline-flex items-center gap-1 rounded-lg bg-white border border-indigo-200 px-2.5 py-1 font-semibold text-indigo-700 hover:bg-indigo-100"
+                className="inline-flex items-center gap-1 rounded-md bg-white dark:bg-[#151d2c] border border-emerald-200 dark:border-emerald-500/30 px-2 py-0.5 font-mono font-semibold text-emerald-700 dark:text-emerald-300 hover:underline"
               >
-                #{ar.id} ({ar.status})
-                {ar.loadProfileName ? ` · ${ar.loadProfileName}` : ''} →
+                #{ar.id} ({ar.status}){ar.loadProfileName ? ` · ${ar.loadProfileName}` : ''} →
               </Link>
             ))}
           </div>
           {canEdit && (
-            <Button
-              variant="danger"
-              size="xs"
-              loading={stopActiveMut.isPending}
-              onClick={handleStopActiveRuns}
-            >
+            <Button variant="danger" size="xs" loading={stopActiveMut.isPending} onClick={handleStopActiveRuns}>
               <Square className="h-3 w-3 fill-current" />
               Остановить
             </Button>
           )}
-        </Card>
+        </div>
       )}
 
       {missingFiles.length > 0 && (
-        <div className="rounded-xl border border-amber-200 bg-amber-50 px-4 py-2.5 text-xs text-amber-900 flex items-center gap-2">
-          <AlertTriangle className="h-4 w-4 text-amber-600 shrink-0" />
+        <div className="rounded-xl border border-amber-200 bg-amber-50/80 dark:border-amber-500/30 dark:bg-amber-950/25 px-4 py-2 text-xs text-amber-900 dark:text-amber-200 flex items-center gap-2">
+          <AlertTriangle className="h-4 w-4 text-amber-600 dark:text-amber-400 shrink-0" />
           <span>
-            У некоторых старых версий ({missingFiles.length}) отсутствует zip-архив на диске — загрузите свежую версию перед запуском.
+            У старых версий ({missingFiles.length}) отсутствует zip-архив на диске — загрузите свежую версию перед запуском.
           </span>
         </div>
       )}
 
-      {/* Сводные карточки состояния скрипта (4 плитки) */}
+      {/* Компактная полоса метрик и метаданных */}
       <div className="grid grid-cols-2 lg:grid-cols-4 gap-3">
-        <Card className="p-3.5">
-          <div className="text-[11px] text-slate-500">Текущая версия</div>
-          <div className="text-base font-bold text-slate-900 mt-0.5">
-            {latestVersion ? `v${latestVersion.number}` : '—'}
-          </div>
-          <div className="text-[11px] text-slate-400 truncate mt-0.5">
-            {latestVersion ? `${latestVersion.entrypoint} · ${latestVersion.sourceLabel}` : 'Нет версий'}
-          </div>
-        </Card>
-        <Card className="p-3.5">
-          <div className="text-[11px] text-slate-500">Операции сценария</div>
-          <div className="text-base font-bold text-slate-900 mt-0.5">
-            {activeOperations.filter((o: any) => o.enabled !== false).length} активных
-          </div>
-          <div className="text-[11px] text-slate-400 mt-0.5">
-            экспортировано в JS: {latestVersion?.operationsCount ?? 0}
-          </div>
-        </Card>
-        <Card className="p-3.5">
-          <div className="text-[11px] text-slate-500">Профили нагрузки</div>
-          <div className="text-base font-bold text-slate-900 mt-0.5">
-            {profiles.length > 0 ? `${profiles.length} проф.` : loadDefined ? 'Базовый задан' : 'Не настроена'}
-          </div>
-          <div className="text-[11px] text-slate-400 mt-0.5">генераторов по умолч.: {script.generatorCount}</div>
-        </Card>
-        <Card className="p-3.5">
-          <div className="text-[11px] text-slate-500">Всего запусков</div>
-          <div className="text-base font-bold text-slate-900 mt-0.5">{runs.totalElements}</div>
-          <div className="text-[11px] text-slate-400 mt-0.5">
-            {runs.items?.[0] ? `посл. #${runs.items[0].id} (${runs.items[0].status})` : 'запусков не было'}
-          </div>
-        </Card>
+        <KpiTile
+          label="Активная версия"
+          tone="accent"
+          value={latestVersion ? <span className="font-mono">v{latestVersion.number}</span> : '—'}
+          meta={
+            latestVersion ? (
+              <span className="font-mono truncate block">
+                {latestVersion.entrypoint} · {latestVersion.sourceLabel}
+              </span>
+            ) : (
+              'Нет загруженных версий'
+            )
+          }
+          rightSlot={
+            latestVersion ? (
+              <Link
+                to={`/scripts/${script.id}/versions/${latestVersion.id}`}
+                className="text-[11px] font-medium text-indigo-600 dark:text-indigo-400 hover:underline"
+              >
+                Детали →
+              </Link>
+            ) : undefined
+          }
+        />
+
+        <KpiTile
+          label="Операции сценария"
+          value={enabledOpsCount}
+          meta={`экспорт в JS: ${latestVersion?.operationsCount ?? 0}`}
+          rightSlot={
+            activeOperations.length > 0 ? (
+              <button
+                type="button"
+                onClick={() => setBottomTab('operations')}
+                className="text-[11px] font-medium text-indigo-600 dark:text-indigo-400 hover:underline cursor-pointer"
+              >
+                SLA →
+              </button>
+            ) : undefined
+          }
+        />
+
+        <KpiTile
+          label="Профили нагрузки"
+          value={profiles.length > 0 ? profiles.length : loadDefined ? 'База' : '0'}
+          meta={`генераторов: ${script.generatorCount}`}
+          rightSlot={
+            <Link
+              to={`/scripts/${script.id}/load`}
+              className="text-[11px] font-medium text-indigo-600 dark:text-indigo-400 hover:underline"
+            >
+              Настроить →
+            </Link>
+          }
+        />
+
+        <KpiTile
+          label="Прогоны"
+          tone={activeRuns.length > 0 ? 'success' : 'neutral'}
+          activePulse={activeRuns.length > 0}
+          value={runs.totalElements}
+          meta={
+            runs.items?.[0]
+              ? `посл. #${runs.items[0].id} · ${fmtShortDate(runs.items[0].startedAt || runs.items[0].queuedAt)}`
+              : 'запусков не было'
+          }
+        />
       </div>
 
-      {/* Git-ветка и проверка обновлений */}
-      {script.gitRepoId && script.gitBranch && (
-        <Card className="p-3.5 flex flex-wrap items-center justify-between gap-3 bg-slate-50/70">
-          <div className="flex items-center gap-2 text-xs text-slate-700">
-            <GitBranch className="h-4 w-4 text-indigo-600" />
-            <span>
-              Привязан к Git: <b>{script.gitRepoName || `#${script.gitRepoId}`}</b> · ветка{' '}
-              <code className="font-semibold">{script.gitBranch}</code> ({script.gitEntrypoint})
-            </span>
-          </div>
-          {canEdit && (
-            <div className="flex items-center gap-2">
-              <Button variant="outline" size="xs" loading={gitCheckMut.isPending} onClick={() => gitCheckMut.mutate()}>
-                <RefreshCw className="h-3.5 w-3.5" />
-                Проверить коммиты
-              </Button>
-              <Button variant="primary" size="xs" loading={gitLatestMut.isPending} onClick={() => gitLatestMut.mutate()}>
-                Подтянуть последнюю версию
-              </Button>
+      {/* Единая компактная строка: Git-синхронизация и быстрый запуск профилей */}
+      {((script.gitRepoId && script.gitBranch) || (canEdit && gitRepos.length > 0) || recentProfiles.length > 0) && (
+        <div className="rounded-xl border border-slate-200/95 bg-white dark:border-[#232e44] dark:bg-[#111723] px-4 py-2.5 space-y-2">
+          <div className="flex flex-wrap items-center justify-between gap-2.5 text-xs">
+            <div className="flex flex-wrap items-center gap-2 min-w-0">
+              <GitBranch className="h-3.5 w-3.5 text-indigo-600 dark:text-indigo-400 shrink-0" />
+              {script.gitRepoId && script.gitBranch ? (
+                <>
+                  <span className="text-slate-600 dark:text-slate-300">
+                    Git:{' '}
+                    <b className="text-slate-900 dark:text-slate-100">
+                      {script.gitRepoName || `#${script.gitRepoId}`}
+                    </b>
+                  </span>
+                  <Badge variant="info" className="font-mono">
+                    {script.gitBranch}
+                  </Badge>
+                  {script.gitEntrypoint && (
+                    <code className="text-slate-500 dark:text-slate-400 font-mono">{script.gitEntrypoint}</code>
+                  )}
+                  {canEdit && (
+                    <div className="flex flex-wrap items-center gap-1.5 ml-1">
+                      <Button
+                        variant="outline"
+                        size="xs"
+                        loading={gitCheckMut.isPending}
+                        onClick={() => gitCheckMut.mutate()}
+                      >
+                        <RefreshCw className="h-3 w-3" />
+                        Проверить
+                      </Button>
+                      <Button
+                        variant="secondary"
+                        size="xs"
+                        loading={gitLatestMut.isPending}
+                        onClick={() => gitLatestMut.mutate()}
+                      >
+                        Подтянуть из Git
+                      </Button>
+                      <Button
+                        variant="ghost"
+                        size="xs"
+                        onClick={openGitImportModal}
+                        title="Изменить ветку или импортировать коммит из Git"
+                      >
+                        <Settings2 className="h-3.5 w-3.5" />
+                      </Button>
+                    </div>
+                  )}
+                </>
+              ) : (
+                canEdit && (
+                  <button
+                    type="button"
+                    onClick={openGitImportModal}
+                    className="text-indigo-600 dark:text-indigo-400 hover:underline font-medium cursor-pointer"
+                  >
+                    Привязать и импортировать из Git →
+                  </button>
+                )
+              )}
             </div>
-          )}
+
+            {recentProfiles.length > 0 && (
+              <div className="flex flex-wrap items-center gap-1.5">
+                <span className="text-slate-400 dark:text-slate-500">Профили:</span>
+                {recentProfiles.slice(0, 4).map((p: any) => (
+                  <span
+                    key={p.id}
+                    className="inline-flex items-center rounded-md border border-slate-200 dark:border-[#2d3a54] bg-slate-50 dark:bg-[#151d2c] overflow-hidden"
+                  >
+                    <Link
+                      to={`/scripts/${script.id}/load?profile=${p.id}`}
+                      className="px-2 py-0.5 font-medium text-slate-700 dark:text-slate-200 hover:text-indigo-600 dark:hover:text-indigo-400"
+                      title={p.lastRunAt ? `Последний запуск: ${fmtShortDate(p.lastRunAt)}` : undefined}
+                    >
+                      {p.folder ? `${p.folder}/${p.name}` : p.name}
+                    </Link>
+                    {canEdit && (
+                      <Link
+                        to={`/scripts/${script.id}/run?profile=${p.id}`}
+                        title={`Запустить профиль «${p.name}»`}
+                        className="border-l border-slate-200 dark:border-[#2d3a54] px-1.5 py-0.5 text-emerald-600 dark:text-emerald-400 hover:bg-emerald-50 dark:hover:bg-emerald-500/15"
+                      >
+                        <Play className="h-2.5 w-2.5 fill-current" />
+                      </Link>
+                    )}
+                  </span>
+                ))}
+              </div>
+            )}
+          </div>
+
           {gitCommits && gitCommits.length > 0 && (
-            <div className="w-full border-t border-slate-200 pt-2 mt-1 space-y-1">
-              <div className="text-xs font-semibold text-slate-700">Новые коммиты ({gitCommits.length}):</div>
+            <div className="border-t border-slate-100 dark:border-[#1e283c] pt-2 space-y-1">
+              <div className="flex items-center justify-between text-[11px] font-semibold text-slate-600 dark:text-slate-300">
+                <span>Новые коммиты в ветке ({gitCommits.length})</span>
+                <button
+                  type="button"
+                  onClick={() => setGitCommits(null)}
+                  className="text-slate-400 hover:text-slate-600 dark:hover:text-slate-200 cursor-pointer"
+                >
+                  Скрыть
+                </button>
+              </div>
               {gitCommits.slice(0, 6).map((c) => (
-                <div key={c.hash} className="text-xs text-slate-600 flex items-center gap-2">
-                  <code className="text-indigo-600">{c.hash.slice(0, 8)}</code>
+                <div key={c.hash} className="text-xs text-slate-600 dark:text-slate-300 flex items-center gap-2">
+                  <code className="font-mono text-indigo-600 dark:text-indigo-400">{c.hash.slice(0, 8)}</code>
                   <span className="truncate flex-1">{c.message}</span>
                   <span className="text-slate-400 shrink-0">{c.author}</span>
                 </div>
               ))}
             </div>
           )}
-        </Card>
+        </div>
       )}
 
-      {/* Карточка обзора нагрузки и сохранённых профилей (быстрый запуск в 1 клик) */}
+      {/* Тренды производительности */}
       <Card>
-        <CardHeader>
-          <div className="flex items-center gap-2 font-semibold text-sm text-slate-900">
-            <Layers className="h-4 w-4 text-indigo-600" />
-            Нагрузка и профили запуска
-          </div>
-          <Link to={`/scripts/${script.id}/load`}>
-            <Button variant="outline" size="xs">
-              Открыть конструктор нагрузки →
-            </Button>
-          </Link>
-        </CardHeader>
-        <CardBody className="space-y-3 text-xs">
-          {profiles.length > 0 && (
-            <div className="flex flex-wrap items-center justify-between gap-2">
-              {recentProfiles.length > 0 ? (
-                <div className="flex flex-wrap items-center gap-2">
-                  <span className="text-slate-500 font-medium">Последние запущенные:</span>
-                  {recentProfiles.map((p: any) => (
-                    <div
-                      key={p.id}
-                      className="inline-flex items-center rounded-lg border border-slate-200 bg-slate-50 overflow-hidden shadow-2xs"
-                    >
-                      <Link
-                        to={`/scripts/${script.id}/load?profile=${p.id}`}
-                        className="px-2.5 py-1 font-medium text-slate-800 hover:bg-slate-100 hover:text-indigo-600"
-                        title={p.lastRunAt ? `Последний запуск: ${fmtShortDate(p.lastRunAt)}` : undefined}
-                      >
-                        {p.folder ? `${p.folder} / ${p.name}` : p.name}
-                      </Link>
-                      {canEdit && (
-                        <Link
-                          to={`/scripts/${script.id}/run?profile=${p.id}`}
-                          title={`Запустить профиль «${p.name}»`}
-                          className="border-l border-slate-200 px-2 py-1 text-emerald-600 hover:bg-emerald-50"
-                        >
-                          <Play className="h-3 w-3 fill-current" />
-                        </Link>
-                      )}
-                    </div>
-                  ))}
-                </div>
-              ) : (
-                <span className="text-slate-500">
-                  Сохранено профилей нагрузки: <b className="text-slate-800">{profiles.length}</b> (запусков по ним ещё не было)
-                </span>
-              )}
-              {profiles.length > recentProfiles.length && (
-                <Link
-                  to={`/scripts/${script.id}/load`}
-                  className="text-indigo-600 hover:text-indigo-700 hover:underline font-medium shrink-0"
-                >
-                  Все профили ({profiles.length}) →
-                </Link>
-              )}
-            </div>
-          )}
-
-          {activeOperations.length > 0 ? (
-            <div className="overflow-x-auto rounded-lg border border-slate-100">
-              <table className="w-full text-xs">
-                <thead className="bg-slate-50 text-slate-500 border-b border-slate-100">
-                  <tr>
-                    <th className="text-left px-3 py-1.5 font-medium">Сценарий</th>
-                    <th className="text-left px-3 py-1.5 font-medium">Функция</th>
-                    <th className="text-left px-3 py-1.5 font-medium">Исполнитель k6</th>
-                    <th className="text-left px-3 py-1.5 font-medium">SLA</th>
-                  </tr>
-                </thead>
-                <tbody className="divide-y divide-slate-100">
-                  {activeOperations.map((op: any, idx: number) => (
-                    <tr key={idx} className={!op.enabled ? 'opacity-50' : ''}>
-                      <td className="px-3 py-1.5 font-semibold text-slate-800">{op.name}</td>
-                      <td className="px-3 py-1.5 font-mono text-indigo-700">{op.execFn}()</td>
-                      <td className="px-3 py-1.5 font-mono text-slate-600">{op.executor}</td>
-                      <td className="px-3 py-1.5 text-slate-600">
-                        p{op.slaPercentile || 95} ≤ {op.slaThresholdMs ?? 1000} мс · ош. ≤ {op.maxErrorPct ?? 1}%
-                      </td>
-                    </tr>
-                  ))}
-                </tbody>
-              </table>
-            </div>
-          ) : (
-            <div className="text-slate-400">
-              Базовая нагрузка ещё не сохранена — настройте её в{' '}
-              <Link to={`/scripts/${script.id}/load`} className="text-indigo-600 hover:underline">
-                конструкторе профилей
-              </Link>
-              .
-            </div>
-          )}
-        </CardBody>
-      </Card>
-
-      {/* Тренды производительности по истории запусков и версий */}
-      <Card>
-        <CardHeader>
-          <div className="flex flex-wrap items-center gap-2">
-            <TrendingUp className="h-4 w-4 text-indigo-600" />
+        <CardHeader className="flex-wrap">
+          <div className="flex items-center gap-2">
+            <TrendingUp className="h-4 w-4 text-indigo-600 dark:text-indigo-400" />
             <span className="font-semibold text-sm text-slate-900 dark:text-slate-100">
               Тренды производительности
             </span>
-            <span className="inline-flex items-center gap-1 rounded border border-amber-300 dark:border-amber-500/40 bg-amber-50 dark:bg-amber-950/40 px-1.5 py-0.5 text-[10px] font-semibold text-amber-800 dark:text-amber-200">
-              ★ — эталонный прогон (клик по точке открывает отчёт)
-            </span>
+            {sortedTrendPoints.length > 0 && (
+              <span className="text-xs text-slate-400 dark:text-slate-500 tabular-nums">
+                · {sortedTrendPoints.length} прог. (★ — эталон)
+              </span>
+            )}
           </div>
-          <div className="flex items-center gap-2">
-            <span className="text-xs text-slate-500 hidden sm:inline">Профиль:</span>
+          <div className="flex flex-wrap items-center gap-2">
+            <SegmentedControl
+              size="xs"
+              value={trendView}
+              onChange={setTrendView}
+              options={[
+                { value: 'all', label: 'Все' },
+                { value: 'rps', label: 'RPS' },
+                { value: 'latency', label: 'Отклик и ошибки' },
+              ]}
+            />
             <Select
               value={trendProfile}
               onChange={(e) => setTrendProfile(e.target.value)}
-              className="h-8 text-xs w-48"
+              className="h-7.5 text-xs w-44"
             >
               <option value="">Все профили</option>
               {(trendsData?.profiles || []).map((prof) => (
@@ -782,52 +829,62 @@ function ScriptDetailPageInner() {
           ) : sortedTrendPoints.length === 0 ? (
             <EmptyState
               icon={<TrendingUp className="h-5 w-5" />}
-              title="Недостаточно завершённых прогонов для построения трендов"
-              description="Запустите тест хотя бы один раз — здесь появятся графики динамики RPS, перцентилей p95/p99 и % ошибок от версии к версии."
+              title="Нет завершённых прогонов для построения трендов"
+              description="После завершения прогонов здесь отобразится динамика RPS, p95/p99 и доли ошибок."
             />
           ) : (
-            <div className="grid grid-cols-1 lg:grid-cols-2 gap-4">
-              <div className="rounded-xl border border-slate-100 dark:border-slate-800 p-3 space-y-2">
-                <div className="flex items-center justify-between text-xs">
-                  <span className="font-semibold text-slate-800 dark:text-slate-200">
-                    1. Интенсивность (maxOkRps и средний RPS)
-                  </span>
-                  <span className="text-[11px] text-slate-400">точек: {sortedTrendPoints.length}</span>
+            <div
+              className={cn(
+                'grid grid-cols-1 gap-4',
+                trendView === 'all' &&
+                  'lg:grid-cols-2 lg:gap-6 lg:divide-x lg:divide-slate-100 dark:lg:divide-[#1e283c]'
+              )}
+            >
+              {(trendView === 'all' || trendView === 'rps') && (
+                <div className="space-y-2">
+                  <div className="flex items-center justify-between text-xs">
+                    <span className="font-medium text-slate-700 dark:text-slate-300">
+                      Интенсивность (maxOkRps и средний RPS)
+                    </span>
+                    <span className="text-[11px] text-slate-400">клик по точке → отчёт</span>
+                  </div>
+                  <div className="h-52">
+                    <Line data={rpsTrendChartData} options={rpsTrendOptions} />
+                  </div>
                 </div>
-                <div className="h-56">
-                  <Line data={rpsTrendChartData} options={rpsTrendOptions} />
-                </div>
-              </div>
+              )}
 
-              <div className="rounded-xl border border-slate-100 dark:border-slate-800 p-3 space-y-2">
-                <div className="flex items-center justify-between text-xs">
-                  <span className="font-semibold text-slate-800 dark:text-slate-200">
-                    2. Время отклика (p95 / p99 мс) и % ошибок
-                  </span>
-                  <span className="text-[11px] text-slate-400">клик → отчёт прогона</span>
+              {(trendView === 'all' || trendView === 'latency') && (
+                <div className={cn('space-y-2', trendView === 'all' && 'lg:pl-6')}>
+                  <div className="flex items-center justify-between text-xs">
+                    <span className="font-medium text-slate-700 dark:text-slate-300">
+                      Время отклика (p95 / p99, мс) и % ошибок
+                    </span>
+                    <span className="text-[11px] text-slate-400">клик по точке → отчёт</span>
+                  </div>
+                  <div className="h-52">
+                    <Line data={latencyTrendChartData} options={latencyTrendOptions} />
+                  </div>
                 </div>
-                <div className="h-56">
-                  <Line data={latencyTrendChartData} options={latencyTrendOptions} />
-                </div>
-              </div>
+              )}
             </div>
           )}
         </CardBody>
       </Card>
 
-      {/* Закреплённая панель сравнения выбранных прогонов скрипта */}
-      {selectedRunIds.length > 0 && (
-        <div className="sticky top-2 z-20 rounded-xl border border-indigo-300 dark:border-indigo-500/40 bg-indigo-50/95 dark:bg-slate-900/95 backdrop-blur px-4 py-2.5 shadow-sm flex flex-wrap items-center justify-between gap-3">
+      {/* Панель сравнения выбранных прогонов (активируется при выборе ≥ 2 прогонов) */}
+      {selectedRunIds.length >= 2 && (
+        <div className="sticky top-2 z-20 rounded-xl border border-indigo-300 dark:border-indigo-500/40 bg-indigo-50/95 dark:bg-[#141c2e]/95 backdrop-blur px-4 py-2 shadow-sm flex flex-wrap items-center justify-between gap-3">
           <div className="flex flex-wrap items-center gap-2 text-xs">
             <GitCompare className="h-4 w-4 text-indigo-600 dark:text-indigo-400 shrink-0" />
             <span className="font-semibold text-slate-900 dark:text-slate-100">
-              Выбрано прогонов: {selectedRunIds.length}
+              Выбрано для сравнения:
             </span>
             <div className="flex flex-wrap items-center gap-1">
               {selectedRunIds.map((sid) => (
                 <span
                   key={sid}
-                  className="inline-flex items-center gap-1 rounded-md border border-indigo-200 dark:border-indigo-500/30 bg-white dark:bg-slate-800 px-2 py-0.5 font-mono text-[11px] font-semibold text-indigo-700 dark:text-indigo-300"
+                  className="inline-flex items-center gap-1 rounded-md border border-indigo-200 dark:border-indigo-500/35 bg-white dark:bg-[#1c263a] px-2 py-0.5 font-mono text-[11px] font-semibold text-indigo-700 dark:text-indigo-200"
                 >
                   #{sid}
                   <button
@@ -841,298 +898,426 @@ function ScriptDetailPageInner() {
                 </span>
               ))}
             </div>
-            {selectedRunIds.length < 2 && (
-              <span className="text-slate-500 dark:text-slate-400">
-                (выберите ещё минимум 1 прогон для сравнения, до 6)
-              </span>
-            )}
           </div>
           <div className="flex items-center gap-2">
             <Button variant="ghost" size="xs" onClick={() => setSelectedRunIds([])}>
               Сбросить
             </Button>
             <Button
+              variant="primary"
               size="xs"
-              disabled={selectedRunIds.length < 2}
               onClick={() => navigate(`/runs/compare?ids=${selectedRunIds.join(',')}`)}
             >
               <GitCompare className="h-3.5 w-3.5" />
-              Сравнить прогоны
+              Сравнить выбранные ({selectedRunIds.length})
             </Button>
           </div>
         </div>
       )}
 
-      <div className="grid grid-cols-1 lg:grid-cols-12 gap-5">
-        {/* История запусков скрипта с длительностью, вердиктом и повтором в очередь */}
-        <Card className="lg:col-span-7">
-          <CardHeader>
-            <div className="font-semibold text-sm text-slate-900">
-              Запуски скрипта <span className="text-slate-400 font-normal">({runs.totalElements})</span>
-            </div>
-            <div className="flex items-center gap-2">
-              <Select
-                value={statusFilter}
-                onChange={(e) => {
-                  setStatusFilter(e.target.value);
-                  setPage(0);
-                }}
-                className="h-8 text-xs w-40"
-              >
-                <option value="">Все статусы</option>
-                <option value="RUNNING">Выполняется</option>
-                <option value="QUEUED">В очереди</option>
-                <option value="FINISHED">Завершён</option>
-                <option value="FAILED">Ошибка</option>
-                <option value="ABORTED">Прерван</option>
-              </Select>
-              <Select
-                value={String(size)}
-                onChange={(e) => {
-                  setSize(Number(e.target.value));
-                  setPage(0);
-                }}
-                className="h-8 text-xs w-20"
-              >
-                <option value="10">10</option>
-                <option value="20">20</option>
-                <option value="50">50</option>
-              </Select>
-            </div>
-          </CardHeader>
-          <CardBody className="p-0">
-            {runs.items.length === 0 ? (
-              <EmptyState title="Запусков пока нет" />
-            ) : (
-              <>
-                <div className="divide-y divide-slate-100">
-                  {runs.items.map((r: any) => {
-                    const st = runStatusMeta(r.status, r.thresholdsFailed);
-                    const isSelected = selectedRunIds.includes(r.id);
-                    const durSec =
-                      r.startedAt && r.finishedAt
-                        ? Math.max(
-                            1,
-                            Math.round(
-                              (new Date(r.finishedAt).getTime() - new Date(r.startedAt).getTime()) / 1000
+      {/* Последние прогоны скрипта */}
+      <Card className="overflow-hidden">
+        <CardHeader className="flex-wrap">
+          <div className="flex items-center gap-2">
+            <span className="font-semibold text-sm text-slate-900 dark:text-slate-100">
+              Последние прогоны скрипта
+            </span>
+            <Badge variant="neutral">{runs.totalElements}</Badge>
+            {selectedRunIds.length === 1 && (
+              <span className="inline-flex items-center gap-1 text-xs text-slate-500 dark:text-slate-400">
+                · выбран #{selectedRunIds[0]} (отметьте ещё 1 для сравнения)
+                <button
+                  type="button"
+                  onClick={() => setSelectedRunIds([])}
+                  className="text-slate-400 hover:text-rose-500 cursor-pointer"
+                  aria-label="Сбросить выбор"
+                >
+                  <X className="h-3.5 w-3.5" />
+                </button>
+              </span>
+            )}
+          </div>
+          <div className="flex items-center gap-2">
+            <Select
+              value={statusFilter}
+              onChange={(e) => {
+                setStatusFilter(e.target.value);
+                setPage(0);
+              }}
+              className="h-7.5 text-xs w-38"
+            >
+              <option value="">Все статусы</option>
+              <option value="RUNNING">Выполняется</option>
+              <option value="QUEUED">В очереди</option>
+              <option value="FINISHED">Завершён</option>
+              <option value="FAILED">Ошибка</option>
+              <option value="ABORTED">Прерван</option>
+            </Select>
+            <Select
+              value={String(size)}
+              onChange={(e) => {
+                setSize(Number(e.target.value));
+                setPage(0);
+              }}
+              className="h-7.5 text-xs w-18"
+            >
+              <option value="10">10</option>
+              <option value="20">20</option>
+              <option value="50">50</option>
+            </Select>
+          </div>
+        </CardHeader>
+        <CardBody className="p-0">
+          {runs.items.length === 0 ? (
+            <EmptyState title="Прогонов пока нет" />
+          ) : (
+            <>
+              <div className="overflow-x-auto">
+                <table className="w-full text-sm">
+                  <thead className="bg-slate-50/80 dark:bg-[#151d2c] text-[11px] uppercase tracking-wider text-slate-500 dark:text-slate-400 border-b border-slate-200/90 dark:border-[#232e44]">
+                    <tr>
+                      <th className="w-9 px-3 py-2 text-center font-semibold" title="Выбор для сравнения (до 6)">
+                        Сравн.
+                      </th>
+                      <th className="text-left font-semibold px-3 py-2">Прогон</th>
+                      <th className="text-left font-semibold px-3 py-2">Статус / Вердикт</th>
+                      <th className="text-left font-semibold px-3 py-2">Профиль</th>
+                      <th className="text-left font-semibold px-3 py-2">Длительность</th>
+                      <th className="text-left font-semibold px-3 py-2">Запущен</th>
+                      <th className="text-right font-semibold px-4 py-2">Действия</th>
+                    </tr>
+                  </thead>
+                  <tbody className="divide-y divide-slate-100 dark:divide-[#1e283c]">
+                    {runs.items.map((r: any) => {
+                      const st = runStatusMeta(r.status, r.thresholdsFailed);
+                      const isSelected = selectedRunIds.includes(r.id);
+                      const durSec =
+                        r.startedAt && r.finishedAt
+                          ? Math.max(
+                              1,
+                              Math.round(
+                                (new Date(r.finishedAt).getTime() - new Date(r.startedAt).getTime()) / 1000
+                              )
                             )
-                          )
-                        : 0;
-                    return (
-                      <div
-                        key={r.id}
-                        className={cn(
-                          'flex items-center justify-between gap-3 px-4 py-2.5 hover:bg-slate-50',
-                          isSelected && 'bg-indigo-50/50 dark:bg-indigo-950/20'
-                        )}
-                      >
-                        <div className="flex items-center gap-2.5 min-w-0 flex-1">
-                          <label
-                            className="flex items-center cursor-pointer shrink-0"
-                            title="Выбрать прогон для сравнения (от 2 до 6)"
-                          >
+                          : 0;
+                      return (
+                        <tr
+                          key={r.id}
+                          className={cn(
+                            'hover:bg-slate-50/70 dark:hover:bg-[#161f31]/70 transition-colors',
+                            isSelected && 'bg-indigo-50/50 dark:bg-indigo-950/25'
+                          )}
+                        >
+                          <td className="px-3 py-2 text-center">
                             <input
                               type="checkbox"
                               checked={isSelected}
                               onChange={() => toggleSelectRun(r.id)}
-                              className="h-4 w-4 rounded border-slate-300 text-indigo-600 focus:ring-indigo-500 cursor-pointer"
+                              title="Выбрать прогон для сравнения (от 2 до 6)"
+                              className="h-3.5 w-3.5 rounded border-slate-300 dark:border-slate-600 text-indigo-600 focus:ring-indigo-500 cursor-pointer"
                             />
-                          </label>
+                          </td>
 
-                          <Link to={`/runs/${r.id}`} className="min-w-0 flex-1">
-                            <div className="flex flex-wrap items-center gap-2">
-                              <span className="font-semibold text-sm text-slate-900">#{r.id}</span>
-                              {r.baseline && (
-                                <span className="inline-flex items-center gap-1 rounded-md border border-amber-300 dark:border-amber-500/40 bg-amber-50 dark:bg-amber-950/40 px-1.5 py-0.5 text-[11px] font-semibold text-amber-800 dark:text-amber-200">
-                                  ★ Эталон
-                                </span>
-                              )}
-                              <Badge variant={st.variant}>{st.label}</Badge>
+                          <td className="px-3 py-2 whitespace-nowrap">
+                            <div className="flex items-center gap-1.5">
+                              <Link
+                                to={`/runs/${r.id}`}
+                                className="font-mono font-semibold text-slate-900 dark:text-slate-100 hover:text-indigo-600 dark:hover:text-indigo-400"
+                              >
+                                #{r.id}
+                              </Link>
+                              {r.baseline && <Badge variant="warning">★ Эталон</Badge>}
+                            </div>
+                          </td>
+
+                          <td className="px-3 py-2 whitespace-nowrap">
+                            <div className="flex items-center gap-1.5 flex-wrap">
+                              <Badge variant={st.variant} dot>
+                                {st.label}
+                              </Badge>
                               {r.conclusion && (
-                                <Badge variant={conclusionVariant(r.conclusion)}>
-                                  {r.conclusion}
-                                </Badge>
-                              )}
-                              {r.loadProfileName && <Badge variant="info">{r.loadProfileName}</Badge>}
-                              {durSec > 0 && (
-                                <span className="text-xs text-slate-400">⏱ {fmtDurationSec(durSec)}</span>
+                                <Badge variant={conclusionVariant(r.conclusion)}>{r.conclusion}</Badge>
                               )}
                             </div>
-                            <div className="text-xs text-slate-400 mt-0.5 truncate">
-                              {fmtShortDate(r.startedAt || r.queuedAt)}
-                              {r.createdBy ? ` · ${r.createdBy}` : ''}
-                              {r.stopReason ? ` · ${r.stopReason}` : ''}
+                            {r.stopReason && (
+                              <div className="text-[11px] text-slate-400 truncate max-w-[200px] mt-0.5">
+                                {r.stopReason}
+                              </div>
+                            )}
+                          </td>
+
+                          <td className="px-3 py-2 whitespace-nowrap text-xs">
+                            {r.loadProfileName ? (
+                              <Badge variant="info">{r.loadProfileName}</Badge>
+                            ) : (
+                              <span className="text-slate-400 dark:text-slate-500">Базовый</span>
+                            )}
+                          </td>
+
+                          <td className="px-3 py-2 whitespace-nowrap text-xs text-slate-600 dark:text-slate-300 tabular-nums">
+                            {durSec > 0 ? fmtDurationSec(durSec) : '—'}
+                          </td>
+
+                          <td className="px-3 py-2 whitespace-nowrap text-xs text-slate-500 dark:text-slate-400 tabular-nums">
+                            <div>{fmtShortDate(r.startedAt || r.queuedAt)}</div>
+                            {r.createdBy && <div className="text-[11px] text-slate-400">{r.createdBy}</div>}
+                          </td>
+
+                          <td className="px-4 py-2 text-right whitespace-nowrap">
+                            <div className="inline-flex items-center gap-1">
+                              {canEdit && (
+                                <>
+                                  <Button
+                                    variant="ghost"
+                                    size="xs"
+                                    loading={requeueingById[r.id] === 'back'}
+                                    disabled={Boolean(requeueingById[r.id])}
+                                    title="Поставить такой же прогон в конец очереди"
+                                    onClick={() => requeueMut.mutate({ runId: r.id, position: 'back' })}
+                                  >
+                                    <RotateCcw className="h-3.5 w-3.5" />
+                                    <span className="hidden xl:inline">В очередь</span>
+                                  </Button>
+                                  <Button
+                                    variant="ghost"
+                                    size="icon"
+                                    className="h-7 w-7"
+                                    loading={requeueingById[r.id] === 'front'}
+                                    disabled={Boolean(requeueingById[r.id])}
+                                    title="В начало очереди (сразу после текущего)"
+                                    onClick={() => requeueMut.mutate({ runId: r.id, position: 'front' })}
+                                  >
+                                    <ListPlus className="h-3.5 w-3.5 text-indigo-600 dark:text-indigo-400" />
+                                  </Button>
+                                </>
+                              )}
+                              <Link to={`/runs/${r.id}`}>
+                                <Button variant="outline" size="xs">
+                                  Отчёт
+                                </Button>
+                              </Link>
                             </div>
-                          </Link>
-                        </div>
+                          </td>
+                        </tr>
+                      );
+                    })}
+                  </tbody>
+                </table>
+              </div>
 
-                        <div className="flex items-center gap-1 shrink-0">
-                          {canEdit && (
-                            <>
-                              <Button
-                                variant="ghost"
-                                size="xs"
-                                loading={requeueingById[r.id] === 'back'}
-                                disabled={Boolean(requeueingById[r.id])}
-                                title="Поставить такой же прогон в конец очереди"
-                                onClick={() => requeueMut.mutate({ runId: r.id, position: 'back' })}
-                              >
-                                <RotateCcw className="h-3.5 w-3.5 text-slate-500" />
-                                В очередь
-                              </Button>
-                              <Button
-                                variant="ghost"
-                                size="icon"
-                                loading={requeueingById[r.id] === 'front'}
-                                disabled={Boolean(requeueingById[r.id])}
-                                title="В начало очереди (сразу после текущего)"
-                                onClick={() => requeueMut.mutate({ runId: r.id, position: 'front' })}
-                              >
-                                <ListPlus className="h-3.5 w-3.5 text-indigo-600" />
-                              </Button>
-                            </>
-                          )}
-                          <Link to={`/runs/${r.id}`}>
-                            <Button variant="outline" size="xs">
-                              Открыть
-                            </Button>
-                          </Link>
-                        </div>
-                      </div>
-                    );
-                  })}
-                </div>
-                {runs.totalPages > 1 && (
-                  <div className="flex items-center justify-between border-t border-slate-100 px-4 py-2.5 text-xs text-slate-500">
-                    <span>
-                      Стр. {runs.page + 1} из {runs.totalPages}
-                    </span>
-                    <div className="flex gap-1">
-                      <Button variant="outline" size="xs" disabled={runs.page <= 0} onClick={() => setPage((p) => p - 1)}>
-                        <ChevronLeft className="h-3.5 w-3.5" />
-                      </Button>
-                      <Button
-                        variant="outline"
-                        size="xs"
-                        disabled={runs.page + 1 >= runs.totalPages}
-                        onClick={() => setPage((p) => p + 1)}
-                      >
-                        <ChevronRight className="h-3.5 w-3.5" />
-                      </Button>
-                    </div>
-                  </div>
-                )}
-              </>
-            )}
-          </CardBody>
-        </Card>
-
-        {/* Версии скрипта и управление */}
-        <div className="lg:col-span-5 space-y-4">
-          <Card>
-            <CardHeader>
-              <div className="font-semibold text-sm text-slate-900">Версии ({versions.length})</div>
-              {canEdit && (
-                <div className="flex items-center gap-1.5">
-                  <Button variant="outline" size="xs" onClick={() => setUploadOpen(true)}>
-                    <FileUp className="h-3.5 w-3.5" />
-                    Загрузить
-                  </Button>
-                  {gitRepos.length > 0 && (
+              {runs.totalPages > 1 && (
+                <div className="flex items-center justify-between border-t border-slate-100 dark:border-[#1e283c] px-4 py-2.5 text-xs text-slate-500 dark:text-slate-400 tabular-nums">
+                  <span>
+                    Стр. {runs.page + 1} из {runs.totalPages}
+                  </span>
+                  <div className="flex gap-1">
                     <Button
                       variant="outline"
                       size="xs"
-                      onClick={() => {
-                        const initRepo = script.gitRepoId ? String(script.gitRepoId) : String(gitRepos[0].id);
-                        setGitRepoId(initRepo);
-                        setGitRef(script.gitBranch || 'main');
-                        setGitEntry(script.gitEntrypoint || latestVersion?.entrypoint || 'main.js');
-                        const repoObj = gitRepos.find((r: any) => String(r.id) === initRepo);
-                        if (repoObj?.cachedRefs) setGitRefs(repoObj.cachedRefs);
-                        setGitOpen(true);
-                      }}
+                      disabled={runs.page <= 0}
+                      onClick={() => setPage((p) => p - 1)}
                     >
-                      <GitBranch className="h-3.5 w-3.5" />
-                      Из Git
+                      <ChevronLeft className="h-3.5 w-3.5" />
                     </Button>
-                  )}
+                    <Button
+                      variant="outline"
+                      size="xs"
+                      disabled={runs.page + 1 >= runs.totalPages}
+                      onClick={() => setPage((p) => p + 1)}
+                    >
+                      <ChevronRight className="h-3.5 w-3.5" />
+                    </Button>
+                  </div>
                 </div>
               )}
-            </CardHeader>
-            <CardBody className="p-0 max-h-[480px] overflow-y-auto">
-              <div className="divide-y divide-slate-100">
-                {versions.map((v: any, idx: number) => (
-                  <div key={v.id} className="px-4 py-3 flex items-start justify-between gap-2 hover:bg-slate-50/70">
-                    <div className="min-w-0">
-                      <div className="flex items-center gap-2 flex-wrap">
-                        <Link
-                          to={`/scripts/${script.id}/versions/${v.id}`}
-                          className="font-semibold text-sm text-slate-900 hover:text-indigo-600"
-                        >
-                          Версия {v.number}
-                        </Link>
-                        {idx === 0 && <Badge variant="success">Текущая</Badge>}
-                        <Badge variant="default">{v.sourceLabel}</Badge>
-                        {!v.validForModel && <Badge variant="warning">Опции</Badge>}
-                        {v.hasFiles === false && <Badge variant="danger">Нет zip</Badge>}
-                      </div>
-                      <div className="text-xs text-slate-500 mt-0.5 truncate">
-                        <code>{v.entrypoint}</code> · {v.operationsCount} оп. · {fmtBytes(v.sizeBytes)}
-                      </div>
-                      {v.comment && <div className="text-xs text-slate-600 mt-0.5">{v.comment}</div>}
-                      <div className="text-[11px] text-slate-400 mt-0.5">
-                        {fmtShortDate(v.createdAt)} · {v.createdBy}
-                      </div>
-                    </div>
-                    <div className="flex items-center gap-1 shrink-0">
-                      {canEdit && (
-                        <Link to={`/scripts/${script.id}/versions/${v.id}/edit`} title="Открыть в редакторе">
-                          <Button variant="ghost" size="icon">
-                            <Code2 className="h-4 w-4" />
-                          </Button>
-                        </Link>
-                      )}
-                      {v.hasFiles !== false && (
-                        <a href={`/scripts/${script.id}/versions/${v.id}/download`} title="Скачать zip">
-                          <Button variant="ghost" size="icon">
-                            <Download className="h-4 w-4" />
-                          </Button>
-                        </a>
-                      )}
-                    </div>
-                  </div>
-                ))}
-              </div>
-            </CardBody>
-          </Card>
-
-          {canEdit && (
-            <Card className="p-4 border-rose-200/70 bg-rose-50/30 flex items-center justify-between gap-3">
-              <div>
-                <div className="text-xs font-semibold text-slate-800">Удаление скрипта</div>
-                <div className="text-xs text-slate-500">Удалит скрипт и все его версии без возможности возврата</div>
-              </div>
-              <Button
-                variant="danger"
-                size="sm"
-                loading={deleteMut.isPending}
-                onClick={async () => {
-                  const ok = await confirm({
-                    title: 'Удалить скрипт и все его версии?',
-                    message: `Скрипт «${script.name}» и все его версии будут удалены безвозвратно.`,
-                    confirmText: 'Удалить скрипт',
-                    variant: 'danger',
-                  });
-                  if (ok) deleteMut.mutate();
-                }}
-              >
-                <Trash2 className="h-3.5 w-3.5" />
-                Удалить
-              </Button>
-            </Card>
+            </>
           )}
-        </div>
-      </div>
+        </CardBody>
+      </Card>
+
+      {/* История версий (vN) и сводка операций / SLA */}
+      <Card className="overflow-hidden">
+        <CardHeader className="flex-wrap">
+          <SegmentedControl
+            size="xs"
+            value={bottomTab}
+            onChange={setBottomTab}
+            options={[
+              { value: 'versions', label: 'История версий', count: versions.length },
+              { value: 'operations', label: 'Операции и SLA', count: activeOperations.length },
+            ]}
+          />
+
+          <div className="flex items-center gap-1.5">
+            {bottomTab === 'versions' && canEdit && (
+              <>
+                <Button variant="outline" size="xs" onClick={() => setUploadOpen(true)}>
+                  <FileUp className="h-3.5 w-3.5" />
+                  Загрузить файл
+                </Button>
+                {gitRepos.length > 0 && (
+                  <Button variant="outline" size="xs" onClick={openGitImportModal}>
+                    <GitBranch className="h-3.5 w-3.5" />
+                    Из Git
+                  </Button>
+                )}
+              </>
+            )}
+            {bottomTab === 'operations' && (
+              <Link to={`/scripts/${script.id}/load`}>
+                <Button variant="outline" size="xs">
+                  Настроить профили и SLA →
+                </Button>
+              </Link>
+            )}
+          </div>
+        </CardHeader>
+
+        <CardBody className="p-0">
+          {bottomTab === 'versions' ? (
+            versions.length === 0 ? (
+              <EmptyState title="Версий пока нет" />
+            ) : (
+              <div className="overflow-x-auto max-h-[460px] overflow-y-auto">
+                <table className="w-full text-sm">
+                  <thead className="bg-slate-50/80 dark:bg-[#151d2c] text-[11px] uppercase tracking-wider text-slate-500 dark:text-slate-400 border-b border-slate-200/90 dark:border-[#232e44] sticky top-0 z-10">
+                    <tr>
+                      <th className="text-left font-semibold px-4 py-2">Версия</th>
+                      <th className="text-left font-semibold px-3 py-2">Entrypoint / Источник</th>
+                      <th className="text-left font-semibold px-3 py-2">Операции / Размер</th>
+                      <th className="text-left font-semibold px-3 py-2">Комментарий</th>
+                      <th className="text-left font-semibold px-3 py-2">Создана</th>
+                      <th className="text-right font-semibold px-4 py-2">Действия</th>
+                    </tr>
+                  </thead>
+                  <tbody className="divide-y divide-slate-100 dark:divide-[#1e283c]">
+                    {versions.map((v: any, idx: number) => (
+                      <tr
+                        key={v.id}
+                        className="hover:bg-slate-50/70 dark:hover:bg-[#161f31]/70 transition-colors"
+                      >
+                        <td className="px-4 py-2.5 whitespace-nowrap">
+                          <div className="flex items-center gap-1.5">
+                            <Link
+                              to={`/scripts/${script.id}/versions/${v.id}`}
+                              className="font-mono font-semibold text-slate-900 dark:text-slate-100 hover:text-indigo-600 dark:hover:text-indigo-400"
+                            >
+                              v{v.number}
+                            </Link>
+                            {idx === 0 && (
+                              <Badge variant="success" dot>
+                                Активна
+                              </Badge>
+                            )}
+                            {!v.validForModel && <Badge variant="warning">Опции</Badge>}
+                            {v.hasFiles === false && <Badge variant="danger">Нет zip</Badge>}
+                          </div>
+                        </td>
+
+                        <td className="px-3 py-2.5 whitespace-nowrap">
+                          <div className="flex items-center gap-1.5">
+                            <code className="font-mono text-xs text-slate-700 dark:text-slate-200">
+                              {v.entrypoint}
+                            </code>
+                            <Badge variant="neutral">{v.sourceLabel}</Badge>
+                          </div>
+                        </td>
+
+                        <td className="px-3 py-2.5 whitespace-nowrap text-xs text-slate-600 dark:text-slate-300 tabular-nums">
+                          {v.operationsCount} оп. · {fmtBytes(v.sizeBytes)}
+                        </td>
+
+                        <td className="px-3 py-2.5 text-xs text-slate-600 dark:text-slate-300 max-w-xs">
+                          <span className="line-clamp-1">{v.comment || '—'}</span>
+                        </td>
+
+                        <td className="px-3 py-2.5 whitespace-nowrap text-xs text-slate-500 dark:text-slate-400 tabular-nums">
+                          {fmtShortDate(v.createdAt)}
+                          {v.createdBy ? ` · ${v.createdBy}` : ''}
+                        </td>
+
+                        <td className="px-4 py-2.5 text-right whitespace-nowrap">
+                          <div className="inline-flex items-center gap-1">
+                            {canEdit && idx > 0 && v.hasFiles !== false && (
+                              <Button
+                                variant="ghost"
+                                size="xs"
+                                loading={rollingBackVid === v.id}
+                                onClick={() => rollbackVerMut.mutate(v.id)}
+                                title={`Создать новую активную версию из v${v.number}`}
+                              >
+                                <RotateCcw className="h-3.5 w-3.5" />
+                                Сделать активной
+                              </Button>
+                            )}
+                            {canEdit && v.hasFiles !== false && (
+                              <Link to={`/scripts/${script.id}/versions/${v.id}/edit`} title="Редактировать код">
+                                <Button variant="ghost" size="xs">
+                                  <Code2 className="h-3.5 w-3.5" />
+                                  <span className="hidden xl:inline">Код</span>
+                                </Button>
+                              </Link>
+                            )}
+                            {v.hasFiles !== false && (
+                              <a href={`/scripts/${script.id}/versions/${v.id}/download`} title="Скачать ZIP">
+                                <Button variant="ghost" size="icon" className="h-7 w-7">
+                                  <Download className="h-3.5 w-3.5" />
+                                </Button>
+                              </a>
+                            )}
+                            <Link to={`/scripts/${script.id}/versions/${v.id}`}>
+                              <Button variant="outline" size="xs">
+                                Детали
+                              </Button>
+                            </Link>
+                          </div>
+                        </td>
+                      </tr>
+                    ))}
+                  </tbody>
+                </table>
+              </div>
+            )
+          ) : activeOperations.length === 0 ? (
+            <EmptyState
+              title="Базовая нагрузка и операции ещё не настроены"
+              description="Откройте раздел «Нагрузка и профили», чтобы задать исполнители k6 и пороги SLA."
+              action={
+                <Link to={`/scripts/${script.id}/load`}>
+                  <Button variant="outline" size="xs">
+                    Перейти к настройке нагрузки
+                  </Button>
+                </Link>
+              }
+            />
+          ) : (
+            <div className="overflow-x-auto">
+              <table className="w-full text-xs">
+                <thead className="bg-slate-50/80 dark:bg-[#151d2c] text-[11px] uppercase tracking-wider text-slate-500 dark:text-slate-400 border-b border-slate-200/90 dark:border-[#232e44]">
+                  <tr>
+                    <th className="text-left font-semibold px-4 py-2">Сценарий</th>
+                    <th className="text-left font-semibold px-3 py-2">JS-функция</th>
+                    <th className="text-left font-semibold px-3 py-2">Исполнитель k6</th>
+                    <th className="text-left font-semibold px-4 py-2">Пороги SLA</th>
+                  </tr>
+                </thead>
+                <tbody className="divide-y divide-slate-100 dark:divide-[#1e283c]">
+                  {activeOperations.map((op: any, idx: number) => (
+                    <tr key={idx} className={!op.enabled ? 'opacity-50' : ''}>
+                      <td className="px-4 py-2.5 font-semibold text-slate-900 dark:text-slate-100">{op.name}</td>
+                      <td className="px-3 py-2.5 font-mono text-indigo-600 dark:text-indigo-400">{op.execFn}()</td>
+                      <td className="px-3 py-2.5 font-mono text-slate-600 dark:text-slate-300">{op.executor}</td>
+                      <td className="px-4 py-2.5 text-slate-600 dark:text-slate-300 tabular-nums">
+                        p{op.slaPercentile || 95} ≤ {op.slaThresholdMs ?? 1000} мс · ошибки ≤ {op.maxErrorPct ?? 1}%
+                      </td>
+                    </tr>
+                  ))}
+                </tbody>
+              </table>
+            </div>
+          )}
+        </CardBody>
+      </Card>
 
       {/* Модалка загрузки новой версии с Drag & Drop */}
       <Modal open={uploadOpen} onClose={() => setUploadOpen(false)} title="Загрузить новую версию">
@@ -1178,15 +1363,16 @@ function ScriptDetailPageInner() {
               const f = e.dataTransfer.files?.[0];
               if (f) setUpFile(f);
             }}
-            className={`rounded-xl border-2 border-dashed p-4 text-center transition-colors ${
+            className={cn(
+              'rounded-xl border-2 border-dashed p-4 text-center transition-colors',
               uploadDragOver
-                ? 'border-indigo-500 bg-indigo-50/60'
-                : 'border-slate-300 bg-slate-50/40 hover:border-indigo-300'
-            }`}
+                ? 'border-indigo-500 bg-indigo-50/60 dark:bg-indigo-500/15'
+                : 'border-slate-300 bg-slate-50/40 hover:border-indigo-300 dark:border-[#2d3a54] dark:bg-[#0d1320]'
+            )}
           >
             <label className="cursor-pointer flex flex-col items-center gap-1 text-xs">
-              <Upload className="h-5 w-5 text-indigo-600" />
-              <span className="font-medium text-slate-700">
+              <Upload className="h-5 w-5 text-indigo-600 dark:text-indigo-400" />
+              <span className="font-medium text-slate-700 dark:text-slate-200">
                 {upFile
                   ? `Выбран файл: ${upFile.name} (${fmtBytes(upFile.size)})`
                   : 'Перетащите .js / .ts / .zip сюда или нажмите для выбора'}
@@ -1200,17 +1386,18 @@ function ScriptDetailPageInner() {
             </label>
           </div>
           <div>
-            <label className="block text-xs font-medium text-slate-700 mb-1">
+            <label className="block text-xs font-medium text-slate-700 dark:text-slate-300 mb-1">
               Entrypoint {upFile?.name.toLowerCase().endsWith('.zip') ? '(для .zip архива)' : '(необязательно)'}
             </label>
             <Input
               value={upEntry}
               onChange={(e) => setUpEntry(e.target.value)}
               placeholder={latestVersion?.entrypoint || 'main.js'}
+              className="font-mono"
             />
           </div>
           <div>
-            <label className="block text-xs font-medium text-slate-700 mb-1">Комментарий</label>
+            <label className="block text-xs font-medium text-slate-700 dark:text-slate-300 mb-1">Комментарий</label>
             <Input value={upComment} onChange={(e) => setUpComment(e.target.value)} placeholder="Что изменилось" />
           </div>
           <div className="flex justify-end gap-2 pt-2">
@@ -1224,7 +1411,7 @@ function ScriptDetailPageInner() {
         </form>
       </Modal>
 
-      {/* Модалка импорта версии из Git с автодополнением веток */}
+      {/* Модалка импорта версии из Git */}
       <Modal open={gitOpen} onClose={() => setGitOpen(false)} title="Импортировать версию из Git">
         <form
           className="space-y-3"
@@ -1256,7 +1443,7 @@ function ScriptDetailPageInner() {
           }}
         >
           <div>
-            <label className="block text-xs font-medium text-slate-700 mb-1">Репозиторий</label>
+            <label className="block text-xs font-medium text-slate-700 dark:text-slate-300 mb-1">Репозиторий</label>
             <div className="flex gap-2">
               <Select
                 required
@@ -1288,12 +1475,15 @@ function ScriptDetailPageInner() {
           </div>
           <div className="grid grid-cols-2 gap-3">
             <div>
-              <label className="block text-xs font-medium text-slate-700 mb-1">Ветка / тег / коммит</label>
+              <label className="block text-xs font-medium text-slate-700 dark:text-slate-300 mb-1">
+                Ветка / тег / коммит
+              </label>
               <Input
                 required
                 list="script-git-refs-list"
                 value={gitRef}
                 onChange={(e) => setGitRef(e.target.value)}
+                className="font-mono"
               />
               <datalist id="script-git-refs-list">
                 {gitRefs.map((r: any) => (
@@ -1304,12 +1494,17 @@ function ScriptDetailPageInner() {
               </datalist>
             </div>
             <div>
-              <label className="block text-xs font-medium text-slate-700 mb-1">Entrypoint</label>
-              <Input required value={gitEntry} onChange={(e) => setGitEntry(e.target.value)} />
+              <label className="block text-xs font-medium text-slate-700 dark:text-slate-300 mb-1">Entrypoint</label>
+              <Input
+                required
+                value={gitEntry}
+                onChange={(e) => setGitEntry(e.target.value)}
+                className="font-mono"
+              />
             </div>
           </div>
           <div>
-            <label className="block text-xs font-medium text-slate-700 mb-1">Комментарий</label>
+            <label className="block text-xs font-medium text-slate-700 dark:text-slate-300 mb-1">Комментарий</label>
             <Input value={gitComment} onChange={(e) => setGitComment(e.target.value)} />
           </div>
           <div className="flex justify-end gap-2 pt-2">

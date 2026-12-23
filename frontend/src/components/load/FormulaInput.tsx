@@ -1,4 +1,5 @@
-import React, { useEffect, useState } from 'react';
+import { useEffect, useState } from 'react';
+import { cn } from '@/lib/utils';
 
 export function calcExpr(text: unknown): number {
   const src = String(text ?? '')
@@ -77,6 +78,7 @@ interface FormulaInputProps {
   placeholder?: string;
   title?: string;
   className?: string;
+  inputClassName?: string;
   suffix?: string;
   disabled?: boolean;
 }
@@ -87,8 +89,9 @@ export function FormulaInput({
   integer = false,
   min = 0,
   placeholder,
-  title = 'Можно вводить формулу: 150*1.2, 95+95, (100+20)/2',
+  title = 'Формула: 150*1.2, 95+95, (100+20)/2',
   className = '',
+  inputClassName = '',
   suffix,
   disabled = false,
 }: FormulaInputProps) {
@@ -120,8 +123,10 @@ export function FormulaInput({
     }
   };
 
+  const suffixPad = suffix ? (suffix.length > 2 ? 'pr-10' : 'pr-6.5') : '';
+
   return (
-    <div className={`relative inline-flex items-center ${className}`}>
+    <div className={cn('relative inline-flex items-center', className)}>
       <input
         type="text"
         inputMode="decimal"
@@ -147,21 +152,24 @@ export function FormulaInput({
             (e.target as HTMLInputElement).blur();
           }
         }}
-        className={`w-full rounded-lg border px-2.5 py-1 text-xs font-mono text-slate-900 dark:text-slate-100 placeholder:text-slate-400 dark:placeholder:text-slate-500 transition-colors focus:outline-none focus:ring-2 ${
+        className={cn(
+          'h-7.5 w-full rounded-lg border px-2 py-1 text-xs font-mono tabular-nums text-slate-900 dark:text-slate-100 placeholder:text-slate-400 dark:placeholder:text-slate-500 transition-colors focus:outline-none focus:ring-2 disabled:cursor-not-allowed disabled:bg-slate-50 disabled:opacity-55 dark:disabled:bg-[#111723]',
           raw.trim() !== '' && !valid
-            ? 'border-rose-300 bg-rose-50/40 dark:bg-rose-950/30 dark:border-rose-700 focus:ring-rose-500/30'
+            ? 'border-rose-300 bg-rose-50/40 dark:bg-rose-950/30 dark:border-rose-500/60 focus:ring-rose-500/25'
             : hasFormula && valid
-            ? 'border-indigo-300 bg-indigo-50/30 dark:bg-indigo-950/30 dark:border-indigo-700 focus:ring-indigo-500/30'
-            : 'border-slate-300 bg-white dark:bg-[#0a0e16] dark:border-[#354261] focus:border-indigo-500 dark:focus:border-indigo-400 focus:ring-indigo-500/20'
-        } ${suffix ? 'pr-12' : ''} disabled:opacity-50`}
+            ? 'border-indigo-300 bg-indigo-50/30 dark:bg-indigo-950/30 dark:border-indigo-500/60 focus:ring-indigo-500/25'
+            : 'border-slate-200 bg-white dark:bg-[#0b0f18] dark:border-[#2d3a54] focus:border-indigo-500 dark:focus:border-indigo-400 focus:ring-indigo-500/15',
+          suffixPad,
+          inputClassName
+        )}
       />
       {hasFormula && valid && normalized !== null && (
-        <span className="pointer-events-none absolute -top-2 right-1.5 rounded bg-indigo-600 px-1 py-0 text-[10px] font-mono font-semibold text-white shadow-xs">
+        <span className="pointer-events-none absolute -top-2 right-1 rounded bg-indigo-600 dark:bg-indigo-500 px-1 py-0 text-[10px] font-mono tabular-nums font-semibold text-white shadow-2xs">
           = {normalized}
         </span>
       )}
       {suffix && (
-        <span className="pointer-events-none absolute right-2 text-[10px] font-medium text-slate-400">
+        <span className="pointer-events-none absolute right-2 text-[10px] font-medium tabular-nums text-slate-400 dark:text-slate-500">
           {suffix}
         </span>
       )}

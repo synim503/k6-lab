@@ -120,7 +120,7 @@ const FORMAT_CARDS: {
     id: 'docx',
     title: 'Word',
     ext: '.docx',
-    desc: 'Редактируемый отчёт НТ с таблицами и графиками',
+    desc: 'Таблицы и PNG',
     accent: 'text-blue-600 dark:text-blue-400',
     icon: FileSpreadsheet,
   },
@@ -128,7 +128,7 @@ const FORMAT_CARDS: {
     id: 'pdf',
     title: 'PDF',
     ext: '.pdf',
-    desc: 'Альбомный A4 для рассылки и согласования',
+    desc: 'Альбомный A4',
     accent: 'text-rose-600 dark:text-rose-400',
     icon: FileText,
   },
@@ -136,7 +136,7 @@ const FORMAT_CARDS: {
     id: 'html',
     title: 'HTML',
     ext: '.html',
-    desc: 'Автономный файл с интерактивным зумом PNG',
+    desc: 'Автономный файл',
     accent: 'text-indigo-600 dark:text-indigo-400',
     icon: FileCode,
   },
@@ -144,7 +144,7 @@ const FORMAT_CARDS: {
     id: 'md',
     title: 'Markdown',
     ext: '.md',
-    desc: 'Готовые таблицы для Jira, Confluence и Git',
+    desc: 'Jira / Confluence',
     accent: 'text-emerald-600 dark:text-emerald-400',
     icon: FileDown,
   },
@@ -499,14 +499,12 @@ export function ReportExportStudioModal({
       onClose={onClose}
       maxWidth="max-w-7xl"
       title={
-        <div className="flex flex-wrap items-center gap-2.5">
-          <span className="inline-flex h-7 w-7 items-center justify-center rounded-lg bg-indigo-600 text-white shadow-xs">
-            <FileSpreadsheet className="h-4 w-4" />
-          </span>
-          <span>Мастер выгрузки отчёта · Запуск #{runId}</span>
+        <div className="flex flex-wrap items-center gap-2">
+          <FileSpreadsheet className="h-4 w-4 text-indigo-600 dark:text-indigo-400 shrink-0" />
+          <span className="tabular-nums">Мастер выгрузки отчёта · Запуск #{runId}</span>
           {isLive && (
-            <Badge variant="info" className="font-medium">
-              онлайн-срез выполняющегося теста
+            <Badge variant="info" dot pulse className="font-medium">
+              онлайн-срез
             </Badge>
           )}
         </div>
@@ -585,22 +583,24 @@ export function ReportExportStudioModal({
         </div>
       }
     >
-      <div className="grid grid-cols-1 lg:grid-cols-12 gap-4 items-start text-xs">
+      <div className="grid grid-cols-1 lg:grid-cols-12 gap-3.5 items-start text-xs">
         {/* ==================== ЛЕВАЯ КОЛОНКА: КОНСТРУКТОР ОТЧЁТА ==================== */}
-        <div className="lg:col-span-5 space-y-3.5 max-h-[73vh] overflow-y-auto pr-1">
+        <div className="lg:col-span-5 space-y-2.5 max-h-[68vh] overflow-y-auto pr-1">
           {/* ШАГ 1: ФОРМАТ И ЗАГОЛОВОК */}
-          <div className="rounded-xl border border-slate-200 dark:border-[#2c3854] bg-slate-50/50 dark:bg-[#161e2e] p-3 space-y-2.5">
+          <div className="rounded-xl border border-slate-200 dark:border-[#243047] bg-slate-50/50 dark:bg-[#131a28] p-2.5 space-y-2">
             <div className="flex items-center justify-between">
-              <span className="font-semibold text-slate-900 dark:text-slate-100 flex items-center gap-1.5">
-                <span className="inline-flex h-4.5 w-4.5 items-center justify-center rounded-full bg-indigo-600 text-[10px] font-bold text-white">
+              <span className="text-[11px] font-semibold uppercase tracking-wider text-slate-600 dark:text-slate-300 flex items-center gap-1.5">
+                <span className="inline-flex h-4 w-4 items-center justify-center rounded bg-slate-200/90 dark:bg-[#1e283d] text-[10px] font-bold text-slate-700 dark:text-slate-200 tabular-nums">
                   1
                 </span>
-                Формат и название документа
+                Формат
               </span>
-              <span className="text-[11px] text-slate-500 font-mono">{activeFormatMeta.ext}</span>
+              <span className="text-[11px] text-slate-500 dark:text-slate-400 font-mono tabular-nums">
+                {activeFormatMeta.title} ({activeFormatMeta.ext})
+              </span>
             </div>
 
-            <div className="grid grid-cols-2 gap-2">
+            <div className="grid grid-cols-2 sm:grid-cols-4 gap-1.5">
               {FORMAT_CARDS.map((f) => {
                 const Icon = f.icon;
                 const active = format === f.id;
@@ -609,83 +609,74 @@ export function ReportExportStudioModal({
                     key={f.id}
                     type="button"
                     onClick={() => setFormat(f.id)}
-                    className={`flex items-start gap-2.5 rounded-xl border p-2.5 text-left transition-all cursor-pointer ${
+                    className={`flex flex-col gap-0.5 rounded-lg border px-2.5 py-1.5 text-left transition-colors cursor-pointer ${
                       active
-                        ? 'border-indigo-500 bg-indigo-50/90 dark:bg-indigo-500/20 ring-1 ring-indigo-500/50 shadow-2xs'
-                        : 'border-slate-200 dark:border-[#2f3d5c] bg-white dark:bg-[#111724] hover:border-indigo-300'
+                        ? 'border-indigo-500 bg-white dark:bg-[#1b2538] ring-1 ring-indigo-500/40'
+                        : 'border-slate-200 dark:border-[#243047] bg-white dark:bg-[#0e1420] hover:border-slate-300 dark:hover:border-[#354668]'
                     }`}
                   >
-                    <Icon className={`h-4.5 w-4.5 mt-0.5 shrink-0 ${f.accent}`} />
-                    <div className="min-w-0">
-                      <div className="font-semibold text-slate-900 dark:text-slate-100 flex items-center gap-1">
-                        <span>{f.title}</span>
-                        <span className="text-[10px] font-mono text-slate-400">{f.ext}</span>
-                      </div>
-                      <div className="text-[11px] text-slate-500 dark:text-slate-400 leading-snug mt-0.5 line-clamp-2">
-                        {f.desc}
-                      </div>
+                    <div className="flex items-center gap-1.5 min-w-0">
+                      <Icon className={`h-3.5 w-3.5 shrink-0 ${f.accent}`} />
+                      <span className="font-semibold text-slate-900 dark:text-slate-100 truncate">{f.title}</span>
                     </div>
+                    <div className="text-[10px] text-slate-500 dark:text-slate-400 truncate">{f.desc}</div>
                   </button>
                 );
               })}
             </div>
 
-            <div>
-              <div className="flex items-center justify-between mb-1">
-                <label className="text-[11px] font-medium text-slate-600 dark:text-slate-300">
-                  Заголовок отчёта
-                </label>
-                {title.trim() && (
-                  <button
-                    type="button"
-                    onClick={() => setTitle('')}
-                    className="text-[11px] text-indigo-600 dark:text-indigo-400 hover:underline cursor-pointer"
-                  >
-                    По умолчанию
-                  </button>
-                )}
-              </div>
+            <div className="flex items-center gap-2">
               <Input
                 value={title}
                 onChange={(e) => setTitle(e.target.value)}
                 placeholder={defaultTitle}
-                className="h-8 text-xs bg-white"
+                aria-label="Заголовок отчёта"
+                className="h-7.5 text-xs bg-white dark:bg-[#0e1420]"
               />
+              {title.trim() && (
+                <button
+                  type="button"
+                  onClick={() => setTitle('')}
+                  className="text-[11px] text-slate-500 hover:text-indigo-600 dark:text-slate-400 dark:hover:text-indigo-400 whitespace-nowrap cursor-pointer"
+                >
+                  Сброс
+                </button>
+              )}
             </div>
           </div>
 
-          {/* ШАГ 2: ВРЕМЕННОЙ ДИАПАЗОН (ЧЕЛОВЕЧЕСКИЙ ВЫБОР) */}
-          <div className="rounded-xl border border-slate-200 dark:border-[#2c3854] bg-slate-50/50 dark:bg-[#161e2e] p-3 space-y-2.5">
+          {/* ШАГ 2: ВРЕМЕННОЙ ДИАПАЗОН */}
+          <div className="rounded-xl border border-slate-200 dark:border-[#243047] bg-slate-50/50 dark:bg-[#131a28] p-2.5 space-y-2">
             <div className="flex flex-wrap items-center justify-between gap-1.5">
-              <span className="font-semibold text-slate-900 dark:text-slate-100 flex items-center gap-1.5">
-                <span className="inline-flex h-4.5 w-4.5 items-center justify-center rounded-full bg-indigo-600 text-[10px] font-bold text-white">
+              <span className="text-[11px] font-semibold uppercase tracking-wider text-slate-600 dark:text-slate-300 flex items-center gap-1.5">
+                <span className="inline-flex h-4 w-4 items-center justify-center rounded bg-slate-200/90 dark:bg-[#1e283d] text-[10px] font-bold text-slate-700 dark:text-slate-200 tabular-nums">
                   2
                 </span>
-                Диапазон времени отчёта
+                Временное окно
               </span>
-              <Badge variant={isFullRange ? 'default' : 'info'}>
+              <Badge variant={isFullRange ? 'default' : 'info'} className="tabular-nums">
                 {isFullRange ? `Весь тест · ${fmtHumanSpan(windowDurationSec)}` : fmtHumanSpan(windowDurationSec)}
               </Badge>
             </div>
 
             {/* Наглядная мини-шкала прогона */}
-            <div className="rounded-lg border border-slate-200/80 dark:border-[#2b3752] bg-white dark:bg-[#101623] px-2.5 py-2 space-y-1.5">
+            <div className="rounded-lg border border-slate-200 dark:border-[#243047] bg-white dark:bg-[#0e1420] px-2.5 py-1.5 space-y-1">
               <div className="flex items-center justify-between text-[11px]">
-                <span className="font-mono font-semibold text-indigo-700 dark:text-indigo-300">
+                <span className="font-mono font-semibold text-slate-800 dark:text-slate-100 tabular-nums">
                   {fmtHumanRange(startMs, endMs)}
                 </span>
                 {!isFullRange && (
                   <button
                     type="button"
                     onClick={() => setClampedRange(effBaseStart, effBaseEnd, 'full')}
-                    className="inline-flex items-center gap-1 text-[11px] text-slate-500 hover:text-indigo-600 cursor-pointer"
+                    className="inline-flex items-center gap-1 text-[11px] text-slate-500 hover:text-indigo-600 dark:text-slate-400 dark:hover:text-indigo-400 cursor-pointer"
                   >
                     <RotateCcw className="h-3 w-3" />
                     Весь прогон
                   </button>
                 )}
               </div>
-              <div className="relative h-2.5 w-full rounded-full bg-slate-200/80 dark:bg-slate-800 overflow-hidden">
+              <div className="relative h-2 w-full rounded-full bg-slate-200/80 dark:bg-slate-800 overflow-hidden">
                 <div
                   className="absolute top-0 bottom-0 bg-slate-300/80 dark:bg-slate-700"
                   style={{
@@ -721,14 +712,14 @@ export function ReportExportStudioModal({
             </div>
 
             {/* Быстрые пресеты в 1 клик */}
-            <div className="flex flex-wrap items-center gap-1.5">
+            <div className="flex flex-wrap items-center gap-1">
               <button
                 type="button"
                 onClick={() => setClampedRange(effBaseStart, effBaseEnd, 'full')}
-                className={`px-2.5 py-1 rounded-lg border text-[11px] font-medium cursor-pointer transition-colors ${
+                className={`px-2 py-0.5 rounded-md border text-[11px] font-medium cursor-pointer transition-colors ${
                   activeRangeTag === 'full' || isFullRange
                     ? 'border-indigo-500 bg-indigo-600 text-white'
-                    : 'border-slate-200 dark:border-[#32405f] bg-white dark:bg-[#111724] text-slate-700 dark:text-slate-200 hover:border-indigo-400'
+                    : 'border-slate-200 dark:border-[#243047] bg-white dark:bg-[#0e1420] text-slate-700 dark:text-slate-200 hover:border-indigo-400'
                 }`}
               >
                 Весь прогон
@@ -738,10 +729,10 @@ export function ReportExportStudioModal({
                 <button
                   type="button"
                   onClick={() => setClampedRange(effBaseStart + warmupSec * 1000, effBaseEnd, 'skip_warmup')}
-                  className={`px-2.5 py-1 rounded-lg border text-[11px] font-medium cursor-pointer transition-colors ${
+                  className={`px-2 py-0.5 rounded-md border text-[11px] font-medium cursor-pointer transition-colors ${
                     activeRangeTag === 'skip_warmup'
                       ? 'border-indigo-500 bg-indigo-600 text-white'
-                      : 'border-slate-200 dark:border-[#32405f] bg-white dark:bg-[#111724] text-slate-700 dark:text-slate-200 hover:border-indigo-400'
+                      : 'border-slate-200 dark:border-[#243047] bg-white dark:bg-[#0e1420] text-slate-700 dark:text-slate-200 hover:border-indigo-400'
                   }`}
                 >
                   Без прогрева
@@ -754,14 +745,14 @@ export function ReportExportStudioModal({
                   onClick={() =>
                     setClampedRange(zoomedChartRangeMs.fromMs, zoomedChartRangeMs.toMs, 'zoom')
                   }
-                  className={`inline-flex items-center gap-1 px-2.5 py-1 rounded-lg border text-[11px] font-semibold cursor-pointer transition-colors ${
+                  className={`inline-flex items-center gap-1 px-2 py-0.5 rounded-md border text-[11px] font-medium tabular-nums cursor-pointer transition-colors ${
                     activeRangeTag === 'zoom'
                       ? 'border-indigo-500 bg-indigo-600 text-white'
-                      : 'border-indigo-300 dark:border-indigo-500/50 bg-indigo-50 dark:bg-indigo-950/50 text-indigo-800 dark:text-indigo-200 hover:bg-indigo-100'
+                      : 'border-indigo-400/60 dark:border-indigo-500/50 bg-white dark:bg-[#0e1420] text-indigo-700 dark:text-indigo-300 hover:border-indigo-500'
                   }`}
                 >
-                  <Sparkles className="h-3 w-3" />
-                  Участок с графиков ({fmtHumanRange(zoomedChartRangeMs.fromMs, zoomedChartRangeMs.toMs)})
+                  <Sparkles className="h-3 w-3 shrink-0" />
+                  <span>Участок ({fmtHumanRange(zoomedChartRangeMs.fromMs, zoomedChartRangeMs.toMs)})</span>
                 </button>
               )}
 
@@ -770,10 +761,10 @@ export function ReportExportStudioModal({
                   key={p.tag}
                   type="button"
                   onClick={() => setClampedRange(effBaseEnd - p.sec * 1000, effBaseEnd, p.tag)}
-                  className={`px-2 py-1 rounded-lg border text-[11px] font-medium cursor-pointer transition-colors ${
+                  className={`px-2 py-0.5 rounded-md border text-[11px] font-medium tabular-nums cursor-pointer transition-colors ${
                     activeRangeTag === p.tag
                       ? 'border-indigo-500 bg-indigo-600 text-white'
-                      : 'border-slate-200 dark:border-[#32405f] bg-white dark:bg-[#111724] text-slate-700 dark:text-slate-200 hover:border-indigo-400'
+                      : 'border-slate-200 dark:border-[#243047] bg-white dark:bg-[#0e1420] text-slate-700 dark:text-slate-200 hover:border-indigo-400'
                   }`}
                 >
                   {p.label}
@@ -783,10 +774,10 @@ export function ReportExportStudioModal({
               <button
                 type="button"
                 onClick={() => setClampedRange(effBaseStart - 300_000, effBaseEnd + 300_000, 'padding_5m')}
-                className={`px-2 py-1 rounded-lg border text-[11px] font-medium cursor-pointer transition-colors ${
+                className={`px-2 py-0.5 rounded-md border text-[11px] font-medium tabular-nums cursor-pointer transition-colors ${
                   activeRangeTag === 'padding_5m'
                     ? 'border-indigo-500 bg-indigo-600 text-white'
-                    : 'border-slate-200 dark:border-[#32405f] bg-white dark:bg-[#111724] text-slate-700 dark:text-slate-200 hover:border-indigo-400'
+                    : 'border-slate-200 dark:border-[#243047] bg-white dark:bg-[#0e1420] text-slate-700 dark:text-slate-200 hover:border-indigo-400'
                 }`}
                 title="Добавить 5 минут до старта и 5 минут после окончания прогона для отображения фона"
               >
@@ -796,11 +787,11 @@ export function ReportExportStudioModal({
 
             {/* Выбор по ступеням нагрузки */}
             {steps.length > 0 && (
-              <div className="pt-1.5 border-t border-slate-200/70 dark:border-[#26324c] space-y-1.5">
+              <div className="pt-1.5 border-t border-slate-200/80 dark:border-[#243047] space-y-1">
                 <div className="flex flex-wrap items-center justify-between gap-2">
                   <span className="text-[11px] font-medium text-slate-600 dark:text-slate-300 flex items-center gap-1">
                     <Layers className="h-3 w-3 text-indigo-500" />
-                    По ступеням нагрузки:
+                    Ступени:
                   </span>
                   <Switch
                     checked={stepHoldOnly}
@@ -816,34 +807,35 @@ export function ReportExportStudioModal({
                         }
                       }
                     }}
-                    label={<span className="text-[11px]">Только плато (без разгона)</span>}
+                    label={<span className="text-[11px]">Только плато</span>}
                   />
                 </div>
                 <div className="flex flex-wrap items-center gap-1">
                   {steps.map((st) => {
                     const tag = `step:${st.stepNo}`;
                     const active = activeRangeTag === tag;
+                    const stepS =
+                      stepHoldOnly && st.holdStartMs > 0
+                        ? st.holdStartMs
+                        : st.rampStartMs || st.holdStartMs;
+                    const rawStepE = st.holdEndMs > stepS ? st.holdEndMs : effBaseEnd;
+                    const stepE = isLive && rawStepE > effBaseEnd ? effBaseEnd : rawStepE;
+                    const stepDurSec = Math.max(0, Math.round((stepE - stepS) / 1000));
                     return (
                       <button
                         key={st.stepNo}
                         type="button"
-                        onClick={() => {
-                          const s =
-                            stepHoldOnly && st.holdStartMs > 0
-                              ? st.holdStartMs
-                              : st.rampStartMs || st.holdStartMs;
-                          const rawEnd = st.holdEndMs > s ? st.holdEndMs : effBaseEnd;
-                          const e = isLive && rawEnd > effBaseEnd ? effBaseEnd : rawEnd;
-                          setClampedRange(s, e, tag);
-                        }}
-                        className={`px-2 py-1 rounded-md border text-[11px] font-medium cursor-pointer transition-colors ${
+                        title={`${st.label}: ${fmtHumanRange(stepS, stepE)} (${fmtHumanSpan(stepDurSec)})`}
+                        onClick={() => setClampedRange(stepS, stepE, tag)}
+                        className={`px-2 py-0.5 rounded-md border text-[11px] font-medium tabular-nums cursor-pointer transition-colors ${
                           active
                             ? 'border-indigo-500 bg-indigo-600 text-white'
-                            : 'border-slate-200 dark:border-[#32405f] bg-white dark:bg-[#111724] text-slate-700 dark:text-slate-200 hover:border-indigo-400'
+                            : 'border-slate-200 dark:border-[#243047] bg-white dark:bg-[#0e1420] text-slate-700 dark:text-slate-200 hover:border-indigo-400'
                         }`}
                       >
-                        Ступень {st.stepNo}
-                        {st.levelPct != null ? ` (${Math.round(st.levelPct)}%)` : ''}
+                        С{st.stepNo}
+                        {st.levelPct != null ? ` ${Math.round(st.levelPct)}%` : ''}
+                        {stepDurSec > 0 ? ` · ${fmtHumanSpan(stepDurSec)}` : ''}
                       </button>
                     );
                   })}
@@ -852,10 +844,10 @@ export function ReportExportStudioModal({
             )}
 
             {/* Точные поля От / До с кнопками быстрой подстройки */}
-            <div className="grid grid-cols-1 sm:grid-cols-2 gap-2 pt-1.5 border-t border-slate-200/70 dark:border-[#26324c]">
+            <div className="grid grid-cols-1 sm:grid-cols-2 gap-2 pt-1.5 border-t border-slate-200/80 dark:border-[#243047]">
               <div className="space-y-1">
                 <div className="flex items-center justify-between text-[11px]">
-                  <span className="font-medium text-slate-600 dark:text-slate-300">От (начало окна)</span>
+                  <span className="font-medium text-slate-600 dark:text-slate-300">От</span>
                   {startOffsetSec !== 0 && (
                     <button
                       type="button"
@@ -874,7 +866,7 @@ export function ReportExportStudioModal({
                     const ms = fromDatetimeLocal(e.target.value);
                     if (ms != null) setClampedRange(ms, endMs, 'custom');
                   }}
-                  className="h-8 w-full rounded-lg border border-slate-300 dark:border-[#354261] bg-white dark:bg-[#0a0e16] px-2 text-[11px] font-mono text-slate-900 dark:text-slate-100"
+                  className="h-7.5 w-full rounded-lg border border-slate-200 dark:border-[#243047] bg-white dark:bg-[#0e1420] px-2 text-[11px] font-mono tabular-nums text-slate-900 dark:text-slate-100 focus:border-indigo-500 focus:outline-none"
                 />
                 <div className="flex items-center gap-1">
                   {([-300, -60, 60, 300] as const).map((d) => (
@@ -882,7 +874,7 @@ export function ReportExportStudioModal({
                       key={d}
                       type="button"
                       onClick={() => setClampedRange(startMs + d * 1000, endMs, 'custom')}
-                      className="flex-1 py-0.5 rounded border border-slate-200 dark:border-[#32405f] bg-white dark:bg-[#111724] hover:border-indigo-400 text-[10px] font-mono cursor-pointer"
+                      className="flex-1 py-0.5 rounded border border-slate-200 dark:border-[#243047] bg-white dark:bg-[#0e1420] hover:border-indigo-400 text-[10px] font-mono tabular-nums cursor-pointer"
                     >
                       {d > 0 ? `+${d / 60}м` : `−${Math.abs(d) / 60}м`}
                     </button>
@@ -893,7 +885,7 @@ export function ReportExportStudioModal({
               <div className="space-y-1">
                 <div className="flex items-center justify-between text-[11px]">
                   <span className="font-medium text-slate-600 dark:text-slate-300">
-                    До ({isLive ? 'срез / конец' : 'конец окна'})
+                    До ({isLive ? 'срез' : 'конец'})
                   </span>
                   {endOffsetSec !== 0 && (
                     <button
@@ -913,7 +905,7 @@ export function ReportExportStudioModal({
                     const ms = fromDatetimeLocal(e.target.value);
                     if (ms != null) setClampedRange(startMs, ms, 'custom');
                   }}
-                  className="h-8 w-full rounded-lg border border-slate-300 dark:border-[#354261] bg-white dark:bg-[#0a0e16] px-2 text-[11px] font-mono text-slate-900 dark:text-slate-100"
+                  className="h-7.5 w-full rounded-lg border border-slate-200 dark:border-[#243047] bg-white dark:bg-[#0e1420] px-2 text-[11px] font-mono tabular-nums text-slate-900 dark:text-slate-100 focus:border-indigo-500 focus:outline-none"
                 />
                 <div className="flex items-center gap-1">
                   {([-300, -60, 60, 300] as const).map((d) => (
@@ -921,7 +913,7 @@ export function ReportExportStudioModal({
                       key={d}
                       type="button"
                       onClick={() => setClampedRange(startMs, endMs + d * 1000, 'custom')}
-                      className="flex-1 py-0.5 rounded border border-slate-200 dark:border-[#32405f] bg-white dark:bg-[#111724] hover:border-indigo-400 text-[10px] font-mono cursor-pointer"
+                      className="flex-1 py-0.5 rounded border border-slate-200 dark:border-[#243047] bg-white dark:bg-[#0e1420] hover:border-indigo-400 text-[10px] font-mono tabular-nums cursor-pointer"
                     >
                       {d > 0 ? `+${d / 60}м` : `−${Math.abs(d) / 60}м`}
                     </button>
@@ -932,13 +924,13 @@ export function ReportExportStudioModal({
           </div>
 
           {/* ШАГ 3: РАЗДЕЛЫ И ГРАФИКИ */}
-          <div className="rounded-xl border border-slate-200 dark:border-[#2c3854] bg-slate-50/50 dark:bg-[#161e2e] p-3 space-y-2.5">
+          <div className="rounded-xl border border-slate-200 dark:border-[#243047] bg-slate-50/50 dark:bg-[#131a28] p-2.5 space-y-2">
             <div className="flex items-center justify-between">
-              <span className="font-semibold text-slate-900 dark:text-slate-100 flex items-center gap-1.5">
-                <span className="inline-flex h-4.5 w-4.5 items-center justify-center rounded-full bg-indigo-600 text-[10px] font-bold text-white">
+              <span className="text-[11px] font-semibold uppercase tracking-wider text-slate-600 dark:text-slate-300 flex items-center gap-1.5">
+                <span className="inline-flex h-4 w-4 items-center justify-center rounded bg-slate-200/90 dark:bg-[#1e283d] text-[10px] font-bold text-slate-700 dark:text-slate-200 tabular-nums">
                   3
                 </span>
-                Разделы и оформление графиков
+                Состав и ступени
               </span>
               <button
                 type="button"
@@ -952,11 +944,11 @@ export function ReportExportStudioModal({
                 }}
                 className="text-[11px] text-indigo-600 dark:text-indigo-400 hover:underline cursor-pointer"
               >
-                {SECTION_ITEMS.every((s) => sections[s.key] !== false) ? 'Только сводка и ступени' : 'Включить все разделы'}
+                {SECTION_ITEMS.every((s) => sections[s.key] !== false) ? 'Только сводка' : 'Все разделы'}
               </button>
             </div>
 
-            <div className="grid grid-cols-1 sm:grid-cols-2 gap-1.5">
+            <div className="grid grid-cols-1 sm:grid-cols-2 gap-1">
               {SECTION_ITEMS.map((sec) => {
                 if (format === 'md' && sec.key === 'charts') return null;
                 const checked = sections[sec.key] !== false;
@@ -964,10 +956,10 @@ export function ReportExportStudioModal({
                   <label
                     key={sec.key}
                     title={sec.hint}
-                    className={`flex items-center gap-2 rounded-lg border px-2.5 py-1.5 cursor-pointer transition-colors ${
+                    className={`flex items-center gap-2 rounded-lg border px-2 py-1 text-[11px] cursor-pointer transition-colors ${
                       checked
-                        ? 'border-indigo-300 dark:border-indigo-500/50 bg-white dark:bg-[#192338] text-slate-900 dark:text-slate-100 font-medium'
-                        : 'border-slate-200 dark:border-[#2b3752] bg-slate-100/60 dark:bg-[#101521] text-slate-500'
+                        ? 'border-indigo-500/60 dark:border-indigo-400/50 bg-white dark:bg-[#1b2538] text-slate-900 dark:text-slate-100 font-medium'
+                        : 'border-slate-200 dark:border-[#243047] bg-slate-100/60 dark:bg-[#0e1420] text-slate-500 dark:text-slate-400'
                     }`}
                   >
                     <input
@@ -979,8 +971,9 @@ export function ReportExportStudioModal({
                           [sec.key]: prev[sec.key] === false,
                         }))
                       }
+                      className="accent-indigo-600"
                     />
-                    <span className="truncate">
+                    <span className="truncate tabular-nums">
                       {sec.key === 'charts' && charts.length > 0
                         ? `Графики (${effectiveIncludedChartsCount}/${charts.length})`
                         : sec.label}
@@ -991,21 +984,21 @@ export function ReportExportStudioModal({
             </div>
 
             {format !== 'md' && sections.charts !== false && (
-              <div className="pt-2 border-t border-slate-200/70 dark:border-[#26324c] space-y-2.5">
+              <div className="pt-1.5 border-t border-slate-200/80 dark:border-[#243047] space-y-2">
                 {/* Фильтр категорий графиков */}
                 <div className="space-y-1">
                   <div className="flex items-center justify-between text-[11px]">
                     <span className="text-slate-600 dark:text-slate-300 font-medium flex items-center gap-1">
                       <BarChart3 className="h-3 w-3 text-indigo-500" />
-                      Категории графиков в файле:
+                      Категории графиков:
                     </span>
                     {charts.length > 0 && (
                       <button
                         type="button"
                         onClick={() => setChartsListOpen((v) => !v)}
-                        className="text-indigo-600 dark:text-indigo-400 hover:underline cursor-pointer font-medium"
+                        className="text-indigo-600 dark:text-indigo-400 hover:underline cursor-pointer font-medium tabular-nums"
                       >
-                        {chartsListOpen ? 'Свернуть список' : `Выбрать поштучно (${effectiveIncludedChartsCount}/${charts.length})`}
+                        {chartsListOpen ? 'Свернуть' : `Поштучно (${effectiveIncludedChartsCount}/${charts.length})`}
                       </button>
                     )}
                   </div>
@@ -1016,7 +1009,7 @@ export function ReportExportStudioModal({
                       className={`px-2 py-0.5 rounded-md border text-[11px] font-medium cursor-pointer ${
                         selectedCategories.length === 0
                           ? 'border-indigo-500 bg-indigo-600 text-white'
-                          : 'border-slate-200 dark:border-[#32405f] bg-white dark:bg-[#111724] text-slate-600 dark:text-slate-300'
+                          : 'border-slate-200 dark:border-[#243047] bg-white dark:bg-[#0e1420] text-slate-600 dark:text-slate-300'
                       }`}
                     >
                       Все
@@ -1035,7 +1028,7 @@ export function ReportExportStudioModal({
                           className={`px-2 py-0.5 rounded-md border text-[11px] font-medium cursor-pointer ${
                             active
                               ? 'border-indigo-500 bg-indigo-600 text-white'
-                              : 'border-slate-200 dark:border-[#32405f] bg-white dark:bg-[#111724] text-slate-600 dark:text-slate-300'
+                              : 'border-slate-200 dark:border-[#243047] bg-white dark:bg-[#0e1420] text-slate-600 dark:text-slate-300'
                           }`}
                         >
                           {cat.label}
@@ -1047,7 +1040,7 @@ export function ReportExportStudioModal({
 
                 {/* Поштучный выбор графиков */}
                 {chartsListOpen && charts.length > 0 && (
-                  <div className="rounded-lg border border-slate-200 dark:border-[#2e3b58] bg-white dark:bg-[#0f1522] p-2 space-y-1.5">
+                  <div className="rounded-lg border border-slate-200 dark:border-[#243047] bg-white dark:bg-[#0e1420] p-2 space-y-1.5">
                     <div className="flex items-center gap-1.5">
                       <div className="relative flex-1">
                         <Search className="h-3 w-3 text-slate-400 absolute left-2 top-1/2 -translate-y-1/2" />
@@ -1056,25 +1049,25 @@ export function ReportExportStudioModal({
                           value={chartSearch}
                           onChange={(e) => setChartSearch(e.target.value)}
                           placeholder="Фильтр по названию графика…"
-                          className="h-7 w-full rounded-md border border-slate-200 dark:border-[#354261] bg-slate-50 dark:bg-[#0a0e16] pl-6 pr-2 text-[11px]"
+                          className="h-7 w-full rounded-md border border-slate-200 dark:border-[#243047] bg-slate-50 dark:bg-[#0a0e16] pl-6 pr-2 text-[11px] text-slate-900 dark:text-slate-100 focus:border-indigo-500 focus:outline-none"
                         />
                       </div>
                       <button
                         type="button"
                         onClick={() => setExcludedCharts([])}
-                        className="px-2 py-1 rounded border border-slate-200 dark:border-[#32405f] text-[10px] hover:border-indigo-400 cursor-pointer"
+                        className="px-2 py-1 rounded border border-slate-200 dark:border-[#243047] text-[10px] hover:border-indigo-400 cursor-pointer"
                       >
                         Все
                       </button>
                       <button
                         type="button"
                         onClick={() => setExcludedCharts(charts.map((c) => c.title))}
-                        className="px-2 py-1 rounded border border-slate-200 dark:border-[#32405f] text-[10px] hover:border-indigo-400 cursor-pointer"
+                        className="px-2 py-1 rounded border border-slate-200 dark:border-[#243047] text-[10px] hover:border-indigo-400 cursor-pointer"
                       >
                         Ни одного
                       </button>
                     </div>
-                    <div className="max-h-36 overflow-y-auto divide-y divide-slate-100 dark:divide-[#1e273c]">
+                    <div className="max-h-32 overflow-y-auto divide-y divide-slate-100 dark:divide-[#1e283c]">
                       {visibleChartsForChecklist.map((ch) => {
                         const inc = !excludedSet.has(ch.title);
                         return (
@@ -1092,6 +1085,7 @@ export function ReportExportStudioModal({
                                     : [...prev, ch.title]
                                 )
                               }
+                              className="accent-indigo-600"
                             />
                             <span className="truncate flex-1" title={ch.title}>
                               {ch.title}
@@ -1106,7 +1100,7 @@ export function ReportExportStudioModal({
                 {/* Ось времени, прогрев и сортировка легенды */}
                 <div className="grid grid-cols-3 gap-1.5">
                   <div>
-                    <label className="block text-[10px] text-slate-500 mb-0.5">Ось времени</label>
+                    <label className="block text-[10px] text-slate-500 dark:text-slate-400 mb-0.5">Ось времени</label>
                     <Select
                       value={timeAxis}
                       onChange={(e) => setTimeAxis(e.target.value as any)}
@@ -1118,7 +1112,7 @@ export function ReportExportStudioModal({
                     </Select>
                   </div>
                   <div>
-                    <label className="block text-[10px] text-slate-500 mb-0.5">Прогрев</label>
+                    <label className="block text-[10px] text-slate-500 dark:text-slate-400 mb-0.5">Прогрев</label>
                     <Select
                       value={warmup}
                       onChange={(e) => setWarmup(e.target.value as any)}
@@ -1130,7 +1124,7 @@ export function ReportExportStudioModal({
                     </Select>
                   </div>
                   <div>
-                    <label className="block text-[10px] text-slate-500 mb-0.5">Легенда серий</label>
+                    <label className="block text-[10px] text-slate-500 dark:text-slate-400 mb-0.5">Легенда серий</label>
                     <Select
                       value={sortBy ? `${sortBy}:${sortDir || 'DESC'}` : ''}
                       onChange={(e) => {
@@ -1160,15 +1154,18 @@ export function ReportExportStudioModal({
         </div>
 
         {/* ==================== ПРАВАЯ КОЛОНКА: ЖИВОЙ ПРЕДПРОСМОТР ==================== */}
-        <div className="lg:col-span-7 flex flex-col rounded-xl border border-slate-200 dark:border-[#2c3854] bg-slate-50/70 dark:bg-[#111723] overflow-hidden h-[73vh]">
-          <div className="flex flex-wrap items-center justify-between gap-2 px-3.5 py-2 border-b border-slate-200 dark:border-[#28344e] bg-white dark:bg-[#172033]">
+        <div className="lg:col-span-7 flex flex-col rounded-xl border border-slate-200 dark:border-[#243047] bg-slate-50/70 dark:bg-[#131a28] overflow-hidden h-[68vh]">
+          <div className="flex flex-wrap items-center justify-between gap-2 px-3 py-1.5 border-b border-slate-200 dark:border-[#243047] bg-white dark:bg-[#131a28]">
             <div className="flex items-center gap-2 min-w-0">
               <Eye className="h-3.5 w-3.5 text-indigo-600 dark:text-indigo-400 shrink-0" />
-              <span className="font-semibold text-slate-800 dark:text-slate-100">
-                Предпросмотр документа
+              <span className="text-[11px] font-semibold uppercase tracking-wider text-slate-700 dark:text-slate-200">
+                Предпросмотр
+              </span>
+              <span className="hidden sm:inline font-mono text-[11px] text-slate-400 dark:text-slate-500 tabular-nums truncate">
+                {fmtHumanRange(startMs, endMs)}
               </span>
               {previewStale && (
-                <Badge variant="warning">параметры изменены</Badge>
+                <Badge variant="warning">изменено</Badge>
               )}
             </div>
 
@@ -1210,15 +1207,15 @@ export function ReportExportStudioModal({
           <div className="relative flex-1 bg-slate-100 dark:bg-[#0b0f18] overflow-hidden">
             {previewLoading && (
               <div className="absolute inset-0 z-10 flex items-center justify-center bg-white/75 dark:bg-slate-950/75 backdrop-blur-[1px]">
-                <div className="inline-flex items-center gap-2 rounded-xl border border-indigo-200 dark:border-indigo-800 bg-white dark:bg-[#172033] px-4 py-2.5 text-xs font-medium text-indigo-900 dark:text-indigo-200 shadow-md">
+                <div className="inline-flex items-center gap-2 rounded-xl border border-slate-200 dark:border-[#243047] bg-white dark:bg-[#131a28] px-4 py-2.5 text-xs font-medium text-slate-800 dark:text-slate-200 shadow-md">
                   <RefreshCw className="h-4 w-4 animate-spin text-indigo-600 dark:text-indigo-400" />
-                  Формируем предпросмотр отчёта с выбранным диапазоном…
+                  Формируем предпросмотр отчёта…
                 </div>
               </div>
             )}
 
             {format === 'md' ? (
-              <pre className="h-full w-full overflow-auto p-4 m-0 font-mono text-xs leading-relaxed text-slate-800 dark:text-slate-200 bg-white dark:bg-[#0e1420] whitespace-pre-wrap">
+              <pre className="h-full w-full overflow-auto p-4 m-0 font-mono text-xs leading-relaxed text-slate-800 dark:text-slate-200 bg-white dark:bg-[#0e1420] whitespace-pre-wrap tabular-nums">
                 {mdPreviewText || 'Загрузка Markdown-отчёта…'}
               </pre>
             ) : (

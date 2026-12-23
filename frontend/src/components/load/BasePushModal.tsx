@@ -1,6 +1,6 @@
-import React, { useEffect, useMemo, useRef, useState } from 'react';
+import { useEffect, useMemo, useRef, useState } from 'react';
 import { AlertTriangle, Check, Folder, Layers, RefreshCw, Replace, Search, Send, X } from 'lucide-react';
-import { Badge, Button, Input, Modal } from '@/components/ui/primitives';
+import { Badge, Button, Input, Modal, SegmentedControl } from '@/components/ui/primitives';
 import { cn, naturalCompare, sortProfilesSmart } from '@/lib/utils';
 
 export type BasePushSectionKey = 'sla' | 'env' | 'stop' | 'warmup' | 'data' | 'generators';
@@ -43,10 +43,10 @@ interface BasePushModalProps {
 
 const SECTION_META: { key: BasePushSectionKey; label: string; short: string }[] = [
   { key: 'sla', label: 'SLA операций (p90/p95/p99, % ошибок)', short: 'SLA операций' },
-  { key: 'env', label: 'Переменные окружения и секреты', short: 'Переменные (env)' },
+  { key: 'env', label: 'Переменные окружения и секреты', short: 'Переменные (ENV)' },
   { key: 'stop', label: 'Автостоп и метрики SLA Prometheus', short: 'Автостоп и PromQL' },
   { key: 'warmup', label: 'Общий прогрев', short: 'Прогрев' },
-  { key: 'data', label: 'Тестовые данные (CSV)', short: 'CSV данные' },
+  { key: 'data', label: 'Тестовые данные (CSV)', short: 'Файлы данных' },
   { key: 'generators', label: 'Число генераторов', short: 'Генераторы' },
 ];
 
@@ -138,33 +138,21 @@ export function BasePushModal({
 
   const mergeHint = useMemo(() => {
     const parts: string[] = [];
-    if (sections.env) {
-      parts.push('переменные: добавит новые ключи и обновит совпадающие, не трогая уникальные переменные профиля');
-    }
-    if (sections.sla) {
-      parts.push('SLA операций: обновит пороги у совпадающих операций, сохранив настройки остальных сценариев');
-    }
-    if (sections.stop) {
-      parts.push('автостоп и PromQL: обновит пороги и добавит/перезапишет правила PromQL по названию, сохранив уникальные правила профиля');
-    }
-    if (sections.data) {
-      parts.push('CSV: обновит совпадающие файлы данных, сохранив остальные');
-    }
-    if (parts.length === 0) {
-      return 'Применит выбранные параметры поверх текущих настроек целевых профилей.';
-    }
-    return parts.join('; ') + '.';
+    if (sections.env) parts.push('ENV: добавит и обновит ключи без удаления уникальных');
+    if (sections.sla) parts.push('SLA: обновит пороги совпадающих операций');
+    if (sections.stop) parts.push('Автостоп / PromQL: обновит правила по имени, сохранив уникальные');
+    if (sections.data) parts.push('Файлы: обновит совпадающие пути');
+    if (parts.length === 0) return 'Обновит совпадающие параметры, сохранив уникальные настройки профилей.';
+    return parts.join(' · ');
   }, [sections]);
 
   const replaceHint = useMemo(() => {
     const parts: string[] = [];
-    if (sections.env) parts.push('удалит из профилей все лишние переменные, которых нет в базовом профиле');
-    if (sections.stop) parts.push('полностью заменит список правил PromQL и автостопа копией из базы');
-    if (sections.sla) parts.push('приведёт SLA всех операций профиля строго к базовому профилю');
-    if (parts.length === 0) {
-      return 'Полностью перезапишет выбранные разделы значениями из базового профиля.';
-    }
-    return 'Полная замена: ' + parts.join('; ') + '.';
+    if (sections.env) parts.push('удалит лишние ENV-ключи');
+    if (sections.stop) parts.push('перезапишет автостоп и PromQL');
+    if (sections.sla) parts.push('приведёт SLA строго к базовому');
+    if (parts.length === 0) return 'Полностью заменит выбранные разделы значениями базового профиля.';
+    return `Строгая копия базы: ${parts.join(', ')}.`;
   }, [sections]);
 
   const toggleProfile = (id: number, idx: number, shiftKey: boolean) => {
@@ -214,9 +202,9 @@ export function BasePushModal({
   const modalTitle = useMemo(() => {
     if (activeSectionKeys.length === 1) {
       const one = SECTION_META.find((s) => s.key === activeSectionKeys[0]);
-      if (one) return `Отправить «${one.short}» из базового профиля`;
+      if (one) return `Раздать «${one.short}» из базового профиля`;
     }
-    return 'Отправить параметры базового профиля';
+    return 'Раздать параметры базового профиля';
   }, [activeSectionKeys]);
 
   return (
@@ -232,8 +220,8 @@ export function BasePushModal({
       }
       footer={
         <div className="flex flex-wrap items-center justify-between gap-2 w-full">
-          <span className="text-xs text-slate-500 dark:text-slate-400">
-            Базовый профиль будет автоматически сохранён перед отправкой
+          <span className="text-[11px] text-slate-500 dark:text-slate-400">
+            Базовый профиль сохраняется автоматически перед отправкой
           </span>
           <div className="flex items-center gap-2 ml-auto">
             <Button variant="outline" size="sm" onClick={onClose} disabled={loading}>
@@ -243,6 +231,7 @@ export function BasePushModal({
               size="sm"
               loading={loading}
               disabled={!canSubmit}
+              className="tabular-nums"
               onClick={() =>
                 onSubmit({
                   sections,
@@ -253,18 +242,18 @@ export function BasePushModal({
             >
               <Send className="h-3.5 w-3.5" />
               {targetScope === 'ALL'
-                ? `Отправить во все профили (${sortedProfiles.length})`
+                ? `Отправить во все (${sortedProfiles.length})`
                 : `Отправить в выбранные (${targetCount})`}
             </Button>
           </div>
         </div>
       }
     >
-      <div className="space-y-4 text-xs">
-        {/* 1. Что отправляем */}
-        <div className="space-y-2">
-          <div className="font-semibold text-slate-800 dark:text-slate-100">
-            1. Какие разделы отправить
+      <div className="space-y-3.5 text-xs">
+        {/* 1. Разделы */}
+        <div className="space-y-1.5">
+          <div className="text-[11px] font-semibold uppercase tracking-wider text-slate-500 dark:text-slate-400">
+            1. Разделы для синхронизации
           </div>
           <div className="flex flex-wrap gap-1.5">
             {SECTION_META.map((sec) => {
@@ -273,12 +262,13 @@ export function BasePushModal({
                 <button
                   key={sec.key}
                   type="button"
+                  title={sec.label}
                   onClick={() => setSections((prev) => ({ ...prev, [sec.key]: !prev[sec.key] }))}
                   className={cn(
-                    'inline-flex items-center gap-1.5 rounded-lg border px-3 py-1.5 text-xs font-medium transition-colors cursor-pointer',
+                    'inline-flex items-center gap-1.5 rounded-lg border px-2.5 py-1.5 text-xs font-medium transition-colors cursor-pointer',
                     checked
                       ? 'border-indigo-600 bg-indigo-600 text-white dark:border-indigo-400 dark:bg-indigo-500'
-                      : 'border-slate-300 bg-white text-slate-700 hover:bg-slate-50 dark:border-[#364566] dark:bg-[#1a2336] dark:text-slate-200 dark:hover:bg-[#232f48]'
+                      : 'border-slate-200 bg-white text-slate-700 hover:bg-slate-50 dark:border-[#232e44] dark:bg-[#111723] dark:text-slate-200 dark:hover:bg-[#1a2336]'
                   )}
                 >
                   <span
@@ -286,7 +276,7 @@ export function BasePushModal({
                       'h-3.5 w-3.5 rounded-sm flex items-center justify-center border',
                       checked
                         ? 'border-white/80 bg-white/20 text-white'
-                        : 'border-slate-300 dark:border-slate-500'
+                        : 'border-slate-300 dark:border-[#354463]'
                     )}
                   >
                     {checked && <Check className="h-2.5 w-2.5" />}
@@ -298,54 +288,50 @@ export function BasePushModal({
           </div>
         </div>
 
-        {/* 2. Режим записи: Добавить с перезаписью vs Заменить полностью */}
-        <div className="space-y-2">
-          <div className="font-semibold text-slate-800 dark:text-slate-100">
-            2. Режим обновления настроек в профилях
+        {/* 2. Режим обновления */}
+        <div className="space-y-1.5">
+          <div className="text-[11px] font-semibold uppercase tracking-wider text-slate-500 dark:text-slate-400">
+            2. Режим записи
           </div>
-          <div className="grid grid-cols-1 sm:grid-cols-2 gap-2.5">
+          <div className="grid grid-cols-1 sm:grid-cols-2 gap-2">
             <button
               type="button"
               onClick={() => setMode('MERGE')}
               className={cn(
-                'text-left rounded-xl border p-3 transition-all cursor-pointer space-y-1',
+                'text-left rounded-xl border p-2.5 transition-all cursor-pointer space-y-1',
                 mode === 'MERGE'
-                  ? 'border-indigo-600 bg-indigo-50/70 ring-2 ring-indigo-500/20 dark:border-indigo-400 dark:bg-indigo-500/15'
-                  : 'border-slate-200 bg-white hover:border-slate-300 dark:border-[#2e3b58] dark:bg-[#141b2a] dark:hover:border-[#41527a]'
+                  ? 'border-indigo-600 bg-indigo-50/70 ring-1 ring-indigo-500/20 dark:border-indigo-400 dark:bg-indigo-500/15'
+                  : 'border-slate-200 bg-white hover:border-slate-300 dark:border-[#232e44] dark:bg-[#111723] dark:hover:border-[#354668]'
               )}
             >
               <div className="flex items-center justify-between gap-2">
                 <span className="font-semibold text-slate-900 dark:text-slate-100 flex items-center gap-1.5">
                   <RefreshCw className="h-3.5 w-3.5 text-indigo-600 dark:text-indigo-400 shrink-0" />
-                  Добавить с перезаписью существующих
+                  Слияние (добавить и обновить)
                 </span>
-                {mode === 'MERGE' && <Badge variant="info">Выбрано</Badge>}
+                {mode === 'MERGE' && <Badge variant="info">Активно</Badge>}
               </div>
-              <p className="text-[11px] text-slate-600 dark:text-slate-300 leading-relaxed">
-                {mergeHint}
-              </p>
+              <p className="text-[11px] text-slate-500 dark:text-slate-400 leading-snug">{mergeHint}</p>
             </button>
 
             <button
               type="button"
               onClick={() => setMode('REPLACE')}
               className={cn(
-                'text-left rounded-xl border p-3 transition-all cursor-pointer space-y-1',
+                'text-left rounded-xl border p-2.5 transition-all cursor-pointer space-y-1',
                 mode === 'REPLACE'
-                  ? 'border-amber-500 bg-amber-50/70 ring-2 ring-amber-500/20 dark:border-amber-400 dark:bg-amber-500/15'
-                  : 'border-slate-200 bg-white hover:border-slate-300 dark:border-[#2e3b58] dark:bg-[#141b2a] dark:hover:border-[#41527a]'
+                  ? 'border-amber-500 bg-amber-50/70 ring-1 ring-amber-500/20 dark:border-amber-400 dark:bg-amber-500/15'
+                  : 'border-slate-200 bg-white hover:border-slate-300 dark:border-[#232e44] dark:bg-[#111723] dark:hover:border-[#354668]'
               )}
             >
               <div className="flex items-center justify-between gap-2">
                 <span className="font-semibold text-slate-900 dark:text-slate-100 flex items-center gap-1.5">
                   <Replace className="h-3.5 w-3.5 text-amber-600 dark:text-amber-400 shrink-0" />
-                  Заменить полностью
+                  Полная замена
                 </span>
-                {mode === 'REPLACE' && <Badge variant="warning">Выбрано</Badge>}
+                {mode === 'REPLACE' && <Badge variant="warning">Активно</Badge>}
               </div>
-              <p className="text-[11px] text-slate-600 dark:text-slate-300 leading-relaxed">
-                {replaceHint}
-              </p>
+              <p className="text-[11px] text-slate-500 dark:text-slate-400 leading-snug">{replaceHint}</p>
             </button>
           </div>
 
@@ -353,20 +339,20 @@ export function BasePushModal({
             baseSummary != null &&
             ((sections.stop && baseSummary.customChecksCount === 0) ||
               (sections.env && baseSummary.envCount === 0)) && (
-              <div className="flex flex-wrap items-center justify-between gap-2 rounded-lg border border-amber-300 dark:border-amber-500/40 bg-amber-50/80 dark:bg-amber-500/10 px-3 py-2 text-[11px] text-amber-900 dark:text-amber-200">
+              <div className="flex flex-wrap items-center justify-between gap-2 rounded-lg border border-amber-300 dark:border-amber-500/35 bg-amber-50/80 dark:bg-amber-500/10 px-3 py-1.5 text-[11px] text-amber-900 dark:text-amber-200">
                 <span className="flex items-center gap-1.5">
                   <AlertTriangle className="h-3.5 w-3.5 text-amber-600 dark:text-amber-400 shrink-0" />
-                  <span>
-                    В базовом профиле сейчас пусто (
-                    {sections.stop && baseSummary.customChecksCount === 0 ? '0 правил PromQL' : ''}
+                  <span className="tabular-nums">
+                    В базовом профиле пусто (
+                    {sections.stop && baseSummary.customChecksCount === 0 ? '0 PromQL' : ''}
                     {sections.stop &&
                     baseSummary.customChecksCount === 0 &&
                     sections.env &&
                     baseSummary.envCount === 0
                       ? ', '
                       : ''}
-                    {sections.env && baseSummary.envCount === 0 ? '0 переменных' : ''}
-                    ) — в режиме «Добавить с перезаписью» старые элементы в профилях не удалятся.
+                    {sections.env && baseSummary.envCount === 0 ? '0 ENV' : ''}
+                    ) — режим слияния не удалит старые записи.
                   </span>
                 </span>
                 <button
@@ -374,59 +360,42 @@ export function BasePushModal({
                   onClick={() => setMode('REPLACE')}
                   className="font-semibold text-amber-800 dark:text-amber-300 underline hover:no-underline cursor-pointer shrink-0"
                 >
-                  Выбрать «Заменить полностью»
+                  Включить полную замену
                 </button>
               </div>
             )}
         </div>
 
-        {/* 3. Куда отправить: во все профили или выбрать конкретные */}
-        <div className="space-y-2.5">
+        {/* 3. Целевые профили */}
+        <div className="space-y-2">
           <div className="flex flex-wrap items-center justify-between gap-2">
-            <div className="font-semibold text-slate-800 dark:text-slate-100">
-              3. Целевые профили
+            <div className="text-[11px] font-semibold uppercase tracking-wider text-slate-500 dark:text-slate-400">
+              3. Получатели
             </div>
-            <div className="inline-flex rounded-lg border border-slate-300 dark:border-[#344262] bg-slate-100/80 dark:bg-[#101624] p-0.5">
-              <button
-                type="button"
-                onClick={() => setTargetScope('ALL')}
-                className={cn(
-                  'rounded-md px-3 py-1 text-xs font-medium transition-colors cursor-pointer',
-                  targetScope === 'ALL'
-                    ? 'bg-white text-indigo-700 shadow-2xs font-semibold dark:bg-indigo-500 dark:text-white'
-                    : 'text-slate-600 hover:text-slate-900 dark:text-slate-300 dark:hover:text-white'
-                )}
-              >
-                Во все профили ({sortedProfiles.length})
-              </button>
-              <button
-                type="button"
-                onClick={() => setTargetScope('SELECTED')}
-                className={cn(
-                  'rounded-md px-3 py-1 text-xs font-medium transition-colors cursor-pointer',
-                  targetScope === 'SELECTED'
-                    ? 'bg-white text-indigo-700 shadow-2xs font-semibold dark:bg-indigo-500 dark:text-white'
-                    : 'text-slate-600 hover:text-slate-900 dark:text-slate-300 dark:hover:text-white'
-                )}
-              >
-                Выбрать конкретные ({selectedIds.size})
-              </button>
-            </div>
+            <SegmentedControl<'ALL' | 'SELECTED'>
+              size="xs"
+              value={targetScope}
+              onChange={setTargetScope}
+              options={[
+                { value: 'ALL', label: 'Все профили', count: sortedProfiles.length },
+                { value: 'SELECTED', label: 'Выбранные', count: selectedIds.size },
+              ]}
+            />
           </div>
 
           {targetScope === 'SELECTED' && (
-            <div className="rounded-xl border border-slate-200 dark:border-[#2c3854] bg-slate-50/50 dark:bg-[#111724] overflow-hidden">
-              <div className="p-2.5 border-b border-slate-200/80 dark:border-[#243049] bg-white dark:bg-[#161e2f] space-y-2">
+            <div className="rounded-xl border border-slate-200 dark:border-[#232e44] bg-slate-50/50 dark:bg-[#0d1320] overflow-hidden">
+              <div className="p-2.5 border-b border-slate-200/80 dark:border-[#1e283c] bg-white dark:bg-[#111723] space-y-2">
                 {folderStats.folders.length > 0 && (
                   <div className="flex flex-wrap items-center gap-1.5">
                     <button
                       type="button"
                       onClick={() => setFolderFilter('__ALL__')}
                       className={cn(
-                        'px-2 py-0.5 rounded-md text-[11px] font-medium cursor-pointer',
+                        'px-2 py-0.5 rounded-md text-[11px] font-medium tabular-nums cursor-pointer',
                         folderFilter === '__ALL__'
                           ? 'bg-indigo-600 text-white dark:bg-indigo-500'
-                          : 'bg-slate-100 text-slate-700 hover:bg-slate-200 dark:bg-[#222d44] dark:text-slate-300'
+                          : 'bg-slate-100 text-slate-700 hover:bg-slate-200 dark:bg-[#1c263a] dark:text-slate-300'
                       )}
                     >
                       Все ({sortedProfiles.length})
@@ -436,10 +405,10 @@ export function BasePushModal({
                         type="button"
                         onClick={() => setFolderFilter('__ROOT__')}
                         className={cn(
-                          'px-2 py-0.5 rounded-md text-[11px] font-medium cursor-pointer',
+                          'px-2 py-0.5 rounded-md text-[11px] font-medium tabular-nums cursor-pointer',
                           folderFilter === '__ROOT__'
                             ? 'bg-indigo-600 text-white dark:bg-indigo-500'
-                            : 'bg-slate-100 text-slate-700 hover:bg-slate-200 dark:bg-[#222d44] dark:text-slate-300'
+                            : 'bg-slate-100 text-slate-700 hover:bg-slate-200 dark:bg-[#1c263a] dark:text-slate-300'
                         )}
                       >
                         Без папки ({folderStats.rootCount})
@@ -451,16 +420,16 @@ export function BasePushModal({
                       return (
                         <div
                           key={f.name}
-                          className="inline-flex items-center rounded-md overflow-hidden border border-slate-200 dark:border-[#334263]"
+                          className="inline-flex items-center rounded-md overflow-hidden border border-slate-200 dark:border-[#2d3a54]"
                         >
                           <button
                             type="button"
                             onClick={() => setFolderFilter(folderFilter === f.name ? '__ALL__' : f.name)}
                             className={cn(
-                              'inline-flex items-center gap-1 px-2 py-0.5 text-[11px] font-medium cursor-pointer',
+                              'inline-flex items-center gap-1 px-2 py-0.5 text-[11px] font-medium tabular-nums cursor-pointer',
                               folderFilter === f.name
                                 ? 'bg-indigo-600 text-white dark:bg-indigo-500'
-                                : 'bg-white text-slate-700 hover:bg-slate-100 dark:bg-[#1d263a] dark:text-slate-200'
+                                : 'bg-white text-slate-700 hover:bg-slate-100 dark:bg-[#151d2c] dark:text-slate-200'
                             )}
                           >
                             <Folder className="h-3 w-3 opacity-80" />
@@ -469,16 +438,16 @@ export function BasePushModal({
                           </button>
                           <button
                             type="button"
-                            title={`Отметить/снять всю папку «${f.name}»`}
+                            title={`Отметить/снять папку «${f.name}»`}
                             onClick={() => toggleFolderAll(f.name)}
                             className={cn(
-                              'px-1.5 py-0.5 text-[10px] font-semibold border-l border-slate-200 dark:border-[#334263] cursor-pointer',
+                              'px-1.5 py-0.5 text-[10px] font-semibold border-l border-slate-200 dark:border-[#2d3a54] cursor-pointer',
                               allFolderChecked
                                 ? 'bg-emerald-600 text-white'
                                 : 'bg-indigo-50 text-indigo-700 hover:bg-indigo-100 dark:bg-indigo-500/20 dark:text-indigo-200'
                             )}
                           >
-                            {allFolderChecked ? '✓ Папка' : '+Папка'}
+                            {allFolderChecked ? '✓' : '+Все'}
                           </button>
                         </div>
                       );
@@ -492,14 +461,14 @@ export function BasePushModal({
                     <Input
                       value={search}
                       onChange={(e) => setSearch(e.target.value)}
-                      placeholder="Поиск профиля (Shift + клик для выбора диапазона)…"
-                      className="h-8 pl-8 pr-7 text-xs"
+                      placeholder="Фильтр профилей (Shift+клик — диапазон)…"
+                      className="h-7.5 pl-8 pr-7 text-xs"
                     />
                     {search && (
                       <button
                         type="button"
                         onClick={() => setSearch('')}
-                        className="absolute right-2 top-1/2 -translate-y-1/2 text-slate-400 hover:text-slate-600 cursor-pointer"
+                        className="absolute right-2 top-1/2 -translate-y-1/2 text-slate-400 hover:text-slate-600 dark:hover:text-slate-200 cursor-pointer"
                       >
                         <X className="h-3.5 w-3.5" />
                       </button>
@@ -508,6 +477,7 @@ export function BasePushModal({
                   <Button
                     variant="outline"
                     size="xs"
+                    className="tabular-nums"
                     disabled={visibleProfiles.length === 0}
                     onClick={() => {
                       setSelectedIds((prev) => {
@@ -527,9 +497,9 @@ export function BasePushModal({
                 </div>
               </div>
 
-              <div className="max-h-56 overflow-y-auto divide-y divide-slate-200/60 dark:divide-[#222c42]">
+              <div className="max-h-52 overflow-y-auto divide-y divide-slate-200/60 dark:divide-[#1e283c]">
                 {visibleProfiles.length === 0 ? (
-                  <div className="py-8 text-center text-slate-400">Профили не найдены</div>
+                  <div className="py-6 text-center text-slate-400 dark:text-slate-500">Профили не найдены</div>
                 ) : (
                   visibleProfiles.map((p, idx) => {
                     const checked = selectedIds.has(p.id);
@@ -551,33 +521,33 @@ export function BasePushModal({
                         key={p.id}
                         onClick={(e) => toggleProfile(p.id, idx, e.shiftKey)}
                         className={cn(
-                          'px-3 py-2 flex items-center justify-between gap-2 cursor-pointer select-none transition-colors',
+                          'px-3 py-1.5 flex items-center justify-between gap-2 cursor-pointer select-none transition-colors',
                           checked
-                            ? 'bg-indigo-50/85 dark:bg-indigo-500/18'
-                            : 'hover:bg-white dark:hover:bg-[#192235]'
+                            ? 'bg-indigo-50/85 dark:bg-indigo-500/15'
+                            : 'hover:bg-white dark:hover:bg-[#151d2c]'
                         )}
                       >
-                        <div className="flex items-center gap-2.5 min-w-0">
+                        <div className="flex items-center gap-2 min-w-0">
                           <div
                             className={cn(
-                              'h-4.5 w-4.5 rounded flex items-center justify-center border shrink-0',
+                              'h-4 w-4 rounded flex items-center justify-center border shrink-0',
                               checked
                                 ? 'bg-indigo-600 border-indigo-600 text-white dark:bg-indigo-500 dark:border-indigo-400'
-                                : 'border-slate-300 bg-white dark:border-[#3c4b6e] dark:bg-[#0d121d]'
+                                : 'border-slate-300 bg-white dark:border-[#354463] dark:bg-[#0b0f18]'
                             )}
                           >
-                            {checked && <Check className="h-3 w-3" />}
+                            {checked && <Check className="h-2.5 w-2.5" />}
                           </div>
                           <Layers className="h-3.5 w-3.5 text-slate-400 shrink-0" />
                           <span className="font-medium text-slate-900 dark:text-slate-100 truncate">{p.name}</span>
                           {folderFilter === '__ALL__' && p.folder && (
-                            <span className="inline-flex items-center gap-0.5 rounded bg-slate-200/70 dark:bg-[#25314a] px-1.5 py-0.5 text-[10px] text-slate-600 dark:text-slate-300 shrink-0">
+                            <span className="inline-flex items-center gap-0.5 rounded bg-slate-200/70 dark:bg-[#1c263a] px-1.5 py-0.5 text-[10px] text-slate-600 dark:text-slate-300 shrink-0">
                               <Folder className="h-2.5 w-2.5" />
                               {p.folder}
                             </span>
                           )}
                         </div>
-                        <div className="flex items-center gap-2 text-[11px] text-slate-500 dark:text-slate-400 shrink-0">
+                        <div className="flex items-center gap-2 text-[11px] text-slate-500 dark:text-slate-400 tabular-nums shrink-0">
                           {opsCnt > 0 && <span>оп: {opsCnt}</span>}
                           {envLines > 0 && <span>env: {envLines}</span>}
                         </div>

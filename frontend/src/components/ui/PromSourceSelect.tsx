@@ -1,5 +1,5 @@
 import { useQuery } from '@tanstack/react-query';
-import { Database } from 'lucide-react';
+import { AlertTriangle, Database } from 'lucide-react';
 import { apiFetch } from '@/lib/api';
 import { cn } from '@/lib/utils';
 
@@ -38,7 +38,7 @@ export function promSourceName(sources: PromSourceOption[], id: number | null | 
   return sources.find((s) => s.id === sid)?.name ?? `удалён (#${sid})`;
 }
 
-interface PromSourceSelectProps {
+export interface PromSourceSelectProps {
   value: number | null | undefined;
   onChange: (id: number | null) => void;
   disabled?: boolean;
@@ -52,43 +52,72 @@ interface PromSourceSelectProps {
  * Выбор источника Prometheus. Если дополнительных источников нет и правило ссылается на основной,
  * селектор скрыт, чтобы не перегружать формы.
  */
-export function PromSourceSelect({ value, onChange, disabled, className, alwaysVisible, compact }: PromSourceSelectProps) {
+export function PromSourceSelect({
+  value,
+  onChange,
+  disabled,
+  className,
+  alwaysVisible,
+  compact,
+}: PromSourceSelectProps) {
   const { sources } = usePromSources();
   const sid = normalizeSourceId(value);
   const missing = sid != null && sources.length > 0 && !sources.some((s) => s.id === sid);
   if (!alwaysVisible && !missing && sid == null && sources.filter((s) => !s.main).length === 0) {
     return null;
   }
+
   return (
     <label
       className={cn(
-        'inline-flex items-center gap-1.5 text-[11px] text-slate-600 dark:text-slate-300',
-        compact ? '' : 'rounded-md border border-slate-200 dark:border-[#323d56] bg-slate-50 dark:bg-[#121826] px-2 py-1',
+        'inline-flex items-center gap-1.5 text-[11px] transition-colors select-none',
+        compact
+          ? 'h-6 rounded-md border px-2'
+          : 'h-7.5 rounded-lg border px-2.5',
+        missing
+          ? 'border-rose-300 bg-rose-50/70 text-rose-700 dark:border-rose-500/50 dark:bg-rose-500/10 dark:text-rose-300'
+          : 'border-slate-200/95 bg-white text-slate-600 hover:border-slate-300 focus-within:border-indigo-500 focus-within:ring-2 focus-within:ring-indigo-500/15 dark:border-[#2d3a54] dark:bg-[#111723] dark:text-slate-300 dark:hover:border-[#3e5075] dark:focus-within:border-indigo-400',
+        disabled && 'opacity-60 cursor-not-allowed',
         className
       )}
-      title="Из какого Prometheus выполнять этот PromQL"
+      title="Из какого источника Prometheus / VictoriaMetrics выполнять PromQL"
     >
-      <Database className="h-3 w-3 shrink-0 text-indigo-500" />
-      <span className="shrink-0">Источник:</span>
+      {missing ? (
+        <AlertTriangle className="h-3 w-3 shrink-0 text-rose-500 dark:text-rose-400" />
+      ) : (
+        <Database className="h-3 w-3 shrink-0 text-indigo-500 dark:text-indigo-400" />
+      )}
+      {!compact && <span className="shrink-0 text-slate-500 dark:text-slate-400">Источник:</span>}
       <select
         value={sid == null ? '' : String(sid)}
         disabled={disabled}
         onChange={(e) => onChange(normalizeSourceId(e.target.value))}
         className={cn(
-          'min-w-0 max-w-[16rem] truncate rounded border bg-white dark:bg-[#0b0f17] px-1.5 py-0.5 text-[11px] font-medium text-slate-800 dark:text-slate-100 focus:outline-none focus:ring-2 focus:ring-indigo-500/20 cursor-pointer',
-          missing ? 'border-rose-400 text-rose-700' : 'border-slate-300 dark:border-[#323d56]'
+          'min-w-0 max-w-[15rem] truncate border-0 bg-white dark:bg-[#111723] py-0 pr-1 text-[11px] font-medium focus:outline-none',
+          disabled ? 'cursor-not-allowed' : 'cursor-pointer',
+          missing
+            ? 'text-rose-700 dark:text-rose-200 bg-transparent dark:bg-transparent'
+            : 'text-slate-800 dark:text-slate-100'
         )}
       >
         {sources.length === 0 && <option value="">Основной</option>}
         {sources.map((s) => (
-          <option key={s.id ?? 'main'} value={s.id == null ? '' : String(s.id)}>
-            {s.main ? 'Основной (k6 remote write)' : s.name}
+          <option key={s.id ?? 'main'} value={s.id == null ? '' : String(s.id)} className="bg-white dark:bg-[#111723]">
+            {s.main ? (compact ? 'Основной' : 'Основной (k6 remote write)') : s.name}
             {!s.queryable ? ' — не настроен' : ''}
           </option>
         ))}
-        {missing && <option value={String(sid)}>Удалённый источник #{sid}</option>}
+        {missing && (
+          <option value={String(sid)} className="bg-white dark:bg-[#111723]">
+            Удалённый источник #{sid}
+          </option>
+        )}
       </select>
-      {missing && <span className="text-rose-600">выберите другой</span>}
+      {missing && !compact && (
+        <span className="shrink-0 rounded bg-rose-100 px-1 py-0.2 text-[10px] font-semibold text-rose-700 dark:bg-rose-500/20 dark:text-rose-200">
+          не найден
+        </span>
+      )}
     </label>
   );
 }

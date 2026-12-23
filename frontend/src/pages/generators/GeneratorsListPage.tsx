@@ -5,18 +5,21 @@ import { toast } from 'sonner';
 import {
   Activity,
   AlertTriangle,
+  ArrowRight,
   ArrowUpDown,
-  Cpu,
   HardDrive,
   Network,
   Plus,
   RefreshCw,
+  RotateCcw,
   Search,
   Server,
   Sliders,
+  Tag,
+  Wrench,
 } from 'lucide-react';
 import { apiFetch } from '@/lib/api';
-import { fmtShortDate, genStatusMeta } from '@/lib/utils';
+import { cn, fmtShortDate, genStatusMeta } from '@/lib/utils';
 import { useAuth } from '@/context/AuthContext';
 import {
   Badge,
@@ -24,7 +27,10 @@ import {
   Card,
   EmptyState,
   Input,
+  KpiTile,
   Modal,
+  PageHeader,
+  SegmentedControl,
   Select,
   Spinner,
   Switch,
@@ -63,6 +69,12 @@ interface GeneratorItem {
   activeRuns: number;
   maxConcurrentRuns: number;
   lastHeartbeatAt?: string | null;
+  activeRunId?: number | null;
+  currentRunId?: number | null;
+  activeRunIds?: number[] | null;
+  tags?: string[] | string | null;
+  installMode?: string | null;
+  arch?: string | null;
 }
 
 interface SshCredOption {
@@ -91,16 +103,38 @@ interface GeneratorsListResponse {
 }
 
 type SortKey = 'name' | 'status' | 'cpu' | 'mem' | 'load' | 'disk';
+type StatusFilter = 'ALL' | 'ONLINE' | 'BUSY' | 'ISSUES' | 'MAINT';
 
-export function GeneratorsListPage() {
+function extractTags(raw?: string[] | string | null): string[] {
+  if (!raw) return [];
+  if (Array.isArray(raw)) {
+    return raw.map((t) => String(t).trim()).filter(Boolean);
+  }
+  return String(raw)
+    .split(/[,;\s]+/)
+    .map((t) => t.trim())
+    .filter(Boolean);
+}
+
+function getActiveRunIds(g: GeneratorItem): number[] {
+  if (Array.isArray(g.activeRunIds) && g.activeRunIds.length > 0) {
+    return g.activeRunIds.filter((n) => typeof n === 'number' && n > 0);
+  }
+  const single = g.activeRunId ?? g.currentRunId;
+  if (typeof single === 'number' && single > 0) return [single];
+  return [];
+}
+
+export function GeneratorsListPage(): React.ReactElement {
   const { isAdmin } = useAuth();
   const navigate = useNavigate();
   const [searchParams, setSearchParams] = useSearchParams();
   const qc = useQueryClient();
 
   const [search, setSearch] = useState('');
-  const [statusFilter, setStatusFilter] = useState<'ALL' | 'ONLINE' | 'BUSY' | 'OFFLINE' | 'ERROR' | 'MAINT'>('ALL');
+  const [statusFilter, setStatusFilter] = useState<StatusFilter>('ALL');
   const [onlyDrift, setOnlyDrift] = useState(false);
+  const [selectedTag, setSelectedTag] = useState<string | null>(null);
   const [sortBy, setSortBy] = useState<SortKey>('name');
   const [sortAsc, setSortAsc] = useState(true);
 
@@ -170,9 +204,50 @@ export function GeneratorsListPage() {
   const updateAllMut = useMutation({
     mutationFn: (force: boolean) => apiFetch(`/api/v1/generators/update-all?force=${force}`, { method: 'POST' }),
     onSuccess: (res: { count: number }) => {
-      toast.success(res.count > 0 ? `Запущено обновление на ${res.count} генераторах` : 'Нет свободных генераторов для обновления');
+      toast.success(
+        res.count > 0 ? `Запущено обновление на ${res.count} генераторах` : 'Нет свободных генераторов для обновления'
+      );
       qc.invalidateQueries({ queryKey: ['generators'] });
       if (res.count > 0) navigate('/deployments');
+    },
+    onError: (e: Error) => toast.error(e.message),
+  });
+
+  const rowUpdateMut = useMutation({
+    mutationFn: (gen: GeneratorItem) =>
+      gen.status === 'ERROR'
+        ? apiFetch<{ deploymentId: number }>(`/api/v1/generators/${gen.id}/redeploy?keepMode=true`, {
+            method: 'POST',
+          })
+        : apiFetch<{ deploymentId: number }>(`/api/v1/generators/${gen.id}/update`, {
+            method: 'POST',
+            body: { agentArtifactId: null, k6ArtifactId: null },
+          }),
+    onSuccess: (res, gen) => {
+      toast.success(gen.status === 'ERROR' ? 'Повторная установка запущена' : 'Обновление запущено');
+      qc.invalidateQueries({ queryKey: ['generators'] });
+      navigate(`/deployments/${res.deploymentId}`);
+    },
+    onError: (e: Error) => toast.error(e.message),
+  });
+
+  const rowRestartMut = useMutation({
+    mutationFn: (genId: number) =>
+      apiFetch<{ deploymentId: number }>(`/api/v1/generators/${genId}/restart`, { method: 'POST' }),
+    onSuccess: (res) => {
+      toast.success('Перезапуск агента запущен');
+      qc.invalidateQueries({ queryKey: ['generators'] });
+      navigate(`/deployments/${res.deploymentId}`);
+    },
+    onError: (e: Error) => toast.error(e.message),
+  });
+
+  const rowMaintMut = useMutation({
+    mutationFn: ({ id, on }: { id: number; on: boolean }) =>
+      apiFetch(`/api/v1/generators/${id}/maintenance`, { method: 'POST', body: { on } }),
+    onSuccess: () => {
+      toast.success('Режим обслуживания обновлён');
+      qc.invalidateQueries({ queryKey: ['generators'] });
     },
     onError: (e: Error) => toast.error(e.message),
   });
@@ -279,28 +354,62 @@ export function GeneratorsListPage() {
 
   const items = data?.items || [];
 
-  const counts = useMemo(() => {
+  const allTags = useMemo(() => {
+    const tagSet = new Set<string>();
+    items.forEach((g) => {
+      extractTags(g.tags).forEach((t) => tagSet.add(t));
+    });
+    return Array.from(tagSet).sort((a, b) => a.localeCompare(b, 'ru'));
+  }, [items]);
+
+  useEffect(() => {
+    if (selectedTag && !allTags.includes(selectedTag)) {
+      setSelectedTag(null);
+    }
+  }, [allTags, selectedTag]);
+
+  const summary = useMemo(() => {
+    const onlineFree = items.filter((g) => g.status === 'ONLINE' && !g.maintenance && !g.busy).length;
+    const busy = items.filter((g) => g.busy).length;
+    const offline = items.filter((g) => g.status === 'OFFLINE').length;
+    const error = items.filter((g) => g.status === 'ERROR').length;
+    const maint = items.filter((g) => g.maintenance).length;
+    const hotOrClock = items.filter((g) => g.cpuHot || g.clockBad).length;
+    const drift = data?.outdatedCount ?? items.filter((g) => g.hasDrift).length;
+    const activeSlots = items.reduce((acc, g) => acc + (g.activeRuns || 0), 0);
+    const totalSlots = items.reduce((acc, g) => acc + (g.maxConcurrentRuns || 0), 0);
+    const refAgent = items.find((g) => g.defaultAgent)?.defaultAgent || data?.agents.find((a) => a.isDefault)?.version;
+    const refK6 = items.find((g) => g.defaultK6)?.defaultK6 || data?.k6s.find((k) => k.isDefault)?.version;
+
     return {
       total: items.length,
-      online: items.filter((g) => g.status === 'ONLINE' && !g.maintenance && !g.busy).length,
-      busy: items.filter((g) => g.busy).length,
-      offline: items.filter((g) => g.status === 'OFFLINE').length,
-      error: items.filter((g) => g.status === 'ERROR').length,
-      maint: items.filter((g) => g.maintenance).length,
+      onlineFree,
+      busy,
+      offline,
+      error,
+      issues: offline + error,
+      maint,
+      hotOrClock,
+      drift,
+      activeSlots,
+      totalSlots,
+      refAgent,
+      refK6,
     };
-  }, [items]);
+  }, [items, data]);
 
   const filtered = useMemo(() => {
     const q = search.trim().toLowerCase();
     const list = items.filter((g) => {
       if (onlyDrift && !g.hasDrift) return false;
+      if (selectedTag && !extractTags(g.tags).includes(selectedTag)) return false;
       if (statusFilter === 'ONLINE' && !(g.status === 'ONLINE' && !g.maintenance && !g.busy)) return false;
       if (statusFilter === 'BUSY' && !g.busy) return false;
-      if (statusFilter === 'OFFLINE' && g.status !== 'OFFLINE') return false;
-      if (statusFilter === 'ERROR' && g.status !== 'ERROR') return false;
+      if (statusFilter === 'ISSUES' && g.status !== 'OFFLINE' && g.status !== 'ERROR') return false;
       if (statusFilter === 'MAINT' && !g.maintenance) return false;
       if (q) {
-        const hay = `${g.name} ${g.host} ${g.agentVersion || ''} ${g.k6Version || ''}`.toLowerCase();
+        const tagStr = extractTags(g.tags).join(' ');
+        const hay = `${g.name} ${g.host}:${g.sshPort} ${g.agentVersion || ''} ${g.k6Version || ''} ${tagStr}`.toLowerCase();
         if (!hay.includes(q)) return false;
       }
       return true;
@@ -331,22 +440,33 @@ export function GeneratorsListPage() {
       return sortAsc ? cmp : -cmp;
     });
     return list;
-  }, [items, search, statusFilter, onlyDrift, sortBy, sortAsc]);
+  }, [items, search, statusFilter, onlyDrift, selectedTag, sortBy, sortAsc]);
 
   if (isLoading && !data) return <Spinner label="Загрузка генераторов…" />;
 
+  const fleetBadgeVariant =
+    summary.total === 0
+      ? 'neutral'
+      : summary.issues > 0
+        ? 'warning'
+        : summary.onlineFree > 0 || summary.busy > 0
+          ? 'success'
+          : 'neutral';
+
   return (
-    <div className="space-y-5">
-      <div className="flex flex-wrap items-center justify-between gap-3">
-        <div>
-          <h1 className="text-xl font-bold text-slate-900">Генераторы нагрузки</h1>
-          <p className="text-xs text-slate-500 mt-0.5">
-            Серверы с агентом k6, телеметрия ресурсов в реальном времени и управление версиями
-          </p>
-        </div>
-        <div className="flex flex-wrap items-center gap-2">
-          {isAdmin && (
-            <>
+    <div className="space-y-4">
+      <PageHeader
+        title="Генераторы нагрузки"
+        badge={
+          <Badge variant={fleetBadgeVariant} dot pulse={summary.busy > 0}>
+            {summary.total === 0
+              ? 'Пул пуст'
+              : `${summary.onlineFree} свободны · ${summary.busy} в работе · ${summary.total} всего`}
+          </Badge>
+        }
+        actions={
+          isAdmin ? (
+            <React.Fragment>
               <Link to="/tuning">
                 <Button variant="outline" size="sm">
                   <Sliders className="h-3.5 w-3.5" />
@@ -356,10 +476,10 @@ export function GeneratorsListPage() {
               <Link to="/deployments">
                 <Button variant="outline" size="sm">
                   <Activity className="h-3.5 w-3.5" />
-                  Журнал операций
+                  Операции
                 </Button>
               </Link>
-              {(data?.outdatedCount ?? 0) > 0 ? (
+              {summary.drift > 0 ? (
                 <Button
                   variant="warning"
                   size="sm"
@@ -367,7 +487,7 @@ export function GeneratorsListPage() {
                   onClick={() => updateAllMut.mutate(false)}
                 >
                   <RefreshCw className="h-3.5 w-3.5" />
-                  Обновить устаревшие ({data?.outdatedCount})
+                  Обновить устаревшие ({summary.drift})
                 </Button>
               ) : (
                 items.length > 0 && (
@@ -378,170 +498,309 @@ export function GeneratorsListPage() {
                     onClick={() => updateAllMut.mutate(true)}
                   >
                     <RefreshCw className="h-3.5 w-3.5" />
-                    Обновить агент на всех
+                    Обновить все
                   </Button>
                 )
               )}
               <Button variant="primary" size="sm" onClick={openAddModal}>
-                <Plus className="h-4 w-4" />
-                Добавить сервер
+                <Plus className="h-3.5 w-3.5" />
+                Добавить генератор
               </Button>
-            </>
-          )}
+            </React.Fragment>
+          ) : undefined
+        }
+      />
+
+      {/* 4-колоночная сводка телеметрии пула */}
+      <div className="grid grid-cols-2 lg:grid-cols-4 gap-3">
+        <KpiTile
+          label="В сети / Свободны"
+          value={`${summary.onlineFree} / ${summary.total}`}
+          meta={`Свободно слотов: ${Math.max(0, summary.totalSlots - summary.activeSlots)} из ${summary.totalSlots}`}
+          tone={summary.onlineFree > 0 ? 'success' : 'neutral'}
+        />
+        <KpiTile
+          label="Заняты прогоном"
+          value={summary.busy}
+          meta={`Активных слотов: ${summary.activeSlots} / ${summary.totalSlots}`}
+          tone={summary.busy > 0 ? 'accent' : 'neutral'}
+          activePulse={summary.busy > 0}
+        />
+        <KpiTile
+          label="Требуют внимания / Оффлайн"
+          value={summary.issues}
+          meta={`Оффлайн: ${summary.offline} · Ошибки: ${summary.error}${
+            summary.maint > 0 ? ` · Обслуж.: ${summary.maint}` : ''
+          }${summary.hotOrClock > 0 ? ` · Перегрев/часы: ${summary.hotOrClock}` : ''}`}
+          tone={summary.issues > 0 ? 'danger' : summary.hotOrClock > 0 || summary.maint > 0 ? 'warning' : 'neutral'}
+        />
+        <KpiTile
+          label="Дрейф версий / Тюнинг"
+          value={summary.drift}
+          meta={`Эталон: агент ${summary.refAgent || '—'} · k6 ${summary.refK6 || '—'}`}
+          tone={summary.drift > 0 ? 'warning' : 'neutral'}
+          rightSlot={
+            isAdmin ? (
+              <Link
+                to="/tuning"
+                className="text-[11px] font-medium text-indigo-600 hover:text-indigo-700 dark:text-indigo-400 dark:hover:text-indigo-300"
+              >
+                Тюнинг →
+              </Link>
+            ) : undefined
+          }
+        />
+      </div>
+
+      {/* Однострочная панель фильтров */}
+      <div className="flex flex-wrap items-center justify-between gap-2.5">
+        <div className="flex flex-wrap items-center gap-2">
+          <div className="relative w-60 sm:w-64">
+            <Search className="h-3.5 w-3.5 text-slate-400 absolute left-2.5 top-1/2 -translate-y-1/2 pointer-events-none" />
+            <Input
+              value={search}
+              onChange={(e) => setSearch(e.target.value)}
+              placeholder="Поиск по имени, IP, версии…"
+              className="pl-8 h-8 text-xs"
+            />
+          </div>
+
+          <SegmentedControl<StatusFilter>
+            size="xs"
+            value={statusFilter}
+            onChange={setStatusFilter}
+            options={[
+              { value: 'ALL', label: 'Все', count: summary.total },
+              { value: 'ONLINE', label: 'В сети', count: summary.onlineFree },
+              { value: 'BUSY', label: 'Заняты', count: summary.busy },
+              { value: 'ISSUES', label: 'Не в сети / Ошибки', count: summary.issues },
+              { value: 'MAINT', label: 'Обслуживание', count: summary.maint },
+            ]}
+          />
+        </div>
+
+        <div className="flex flex-wrap items-center gap-1.5">
+          <button
+            type="button"
+            onClick={() => setOnlyDrift((v) => !v)}
+            className={cn(
+              'inline-flex items-center gap-1.5 rounded-md px-2.5 py-1 text-xs font-medium ring-1 ring-inset transition-colors cursor-pointer tabular-nums',
+              onlyDrift
+                ? 'bg-amber-500/15 text-amber-800 ring-amber-400/60 dark:bg-amber-500/20 dark:text-amber-200 dark:ring-amber-400/40'
+                : 'bg-white text-slate-600 ring-slate-200 hover:bg-slate-50 dark:bg-[#111723] dark:text-slate-300 dark:ring-[#243047] dark:hover:bg-[#182032]'
+            )}
+          >
+            <span>Дрейф версий</span>
+            <span className="rounded bg-slate-200/70 px-1.5 text-[10px] font-semibold dark:bg-[#1c263a]">
+              {summary.drift}
+            </span>
+          </button>
+
+          {allTags.map((tag) => {
+            const active = selectedTag === tag;
+            return (
+              <button
+                key={tag}
+                type="button"
+                onClick={() => setSelectedTag(active ? null : tag)}
+                className={cn(
+                  'inline-flex items-center gap-1 rounded-md px-2 py-1 text-xs font-medium ring-1 ring-inset transition-colors cursor-pointer',
+                  active
+                    ? 'bg-indigo-600 text-white ring-indigo-600 dark:bg-indigo-500 dark:ring-indigo-400'
+                    : 'bg-white text-slate-600 ring-slate-200 hover:bg-slate-50 dark:bg-[#111723] dark:text-slate-300 dark:ring-[#243047] dark:hover:bg-[#182032]'
+                )}
+              >
+                <Tag className="h-3 w-3 opacity-75" />
+                <span>{tag}</span>
+              </button>
+            );
+          })}
         </div>
       </div>
 
-      {/* Панель фильтров */}
-      <Card className="p-3">
-        <div className="flex flex-wrap items-center justify-between gap-3">
-          <div className="flex flex-wrap items-center gap-1.5">
-            {([
-              ['ALL', `Все (${counts.total})`],
-              ['ONLINE', `Свободны (${counts.online})`],
-              ['BUSY', `Заняты (${counts.busy})`],
-              ['OFFLINE', `Не в сети (${counts.offline})`],
-              ['ERROR', `Ошибки (${counts.error})`],
-              ['MAINT', `Обслуживание (${counts.maint})`],
-            ] as const).map(([key, label]) => (
-              <button
-                key={key}
-                type="button"
-                onClick={() => setStatusFilter(key)}
-                className={`px-2.5 py-1 rounded-lg text-xs font-medium transition-colors cursor-pointer ${
-                  statusFilter === key
-                    ? 'bg-indigo-600 text-white'
-                    : 'bg-slate-100 text-slate-600 hover:bg-slate-200'
-                }`}
-              >
-                {label}
-              </button>
-            ))}
-          </div>
-
-          <div className="flex flex-wrap items-center gap-3">
-            <Switch
-              checked={onlyDrift}
-              onChange={setOnlyDrift}
-              label={<span className="text-xs">Только устаревшие ({data?.outdatedCount ?? 0})</span>}
-            />
-            <div className="relative w-60">
-              <Search className="h-3.5 w-3.5 text-slate-400 absolute left-2.5 top-1/2 -translate-y-1/2" />
-              <Input
-                value={search}
-                onChange={(e) => setSearch(e.target.value)}
-                placeholder="Поиск по имени или IP…"
-                className="pl-8 h-8 text-xs"
-              />
-            </div>
-          </div>
-        </div>
-      </Card>
-
-      {/* Таблица генераторов */}
+      {/* Таблица пула генераторов */}
       <Card className="overflow-hidden">
         {filtered.length === 0 ? (
           <EmptyState
-            icon={<Server className="h-6 w-6" />}
+            icon={<Server className="h-5 w-5" />}
             title={items.length === 0 ? 'Нет подключённых генераторов' : 'Ничего не найдено по фильтру'}
             description={
               items.length === 0
-                ? 'Добавьте Linux-сервер по SSH — админка автоматически установит агент и k6.'
-                : 'Попробуйте сбросить фильтры поиска.'
+                ? 'Подключите Linux-хост по SSH — платформа автоматически установит агент и k6.'
+                : 'Сбросьте поиск или выберите другой фильтр статуса.'
             }
             action={
               items.length === 0 && isAdmin ? (
                 <Button size="sm" onClick={openAddModal}>
-                  <Plus className="h-4 w-4" />
-                  Добавить первый сервер
+                  <Plus className="h-3.5 w-3.5" />
+                  Добавить генератор
                 </Button>
-              ) : undefined
+              ) : (
+                <Button
+                  variant="outline"
+                  size="sm"
+                  onClick={() => {
+                    setSearch('');
+                    setStatusFilter('ALL');
+                    setOnlyDrift(false);
+                    setSelectedTag(null);
+                  }}
+                >
+                  Сбросить фильтры
+                </Button>
+              )
             }
           />
         ) : (
           <div className="overflow-x-auto">
             <table className="w-full text-sm">
-              <thead className="bg-slate-50 border-b border-slate-200 text-xs text-slate-500">
+              <thead className="border-b border-slate-200 bg-slate-50/80 text-[11px] uppercase tracking-wider text-slate-500 dark:border-[#1e283c] dark:bg-[#0e1420] dark:text-slate-400">
                 <tr>
-                  <th className="px-4 py-2.5 text-left font-medium">
-                    <button type="button" onClick={() => toggleSort('name')} className="inline-flex items-center gap-1 hover:text-slate-800 cursor-pointer">
-                      Сервер <ArrowUpDown className="h-3 w-3" />
+                  <th className="px-4 py-2.5 text-left font-semibold">
+                    <button
+                      type="button"
+                      onClick={() => toggleSort('name')}
+                      className="inline-flex items-center gap-1 hover:text-slate-900 dark:hover:text-slate-100 cursor-pointer"
+                    >
+                      Генератор <ArrowUpDown className="h-3 w-3" />
                     </button>
                   </th>
-                  <th className="px-3 py-2.5 text-left font-medium">
-                    <button type="button" onClick={() => toggleSort('status')} className="inline-flex items-center gap-1 hover:text-slate-800 cursor-pointer">
-                      Статус <ArrowUpDown className="h-3 w-3" />
+                  <th className="px-3 py-2.5 text-left font-semibold">
+                    <button
+                      type="button"
+                      onClick={() => toggleSort('status')}
+                      className="inline-flex items-center gap-1 hover:text-slate-900 dark:hover:text-slate-100 cursor-pointer"
+                    >
+                      Статус / Слоты <ArrowUpDown className="h-3 w-3" />
                     </button>
                   </th>
-                  <th className="px-3 py-2.5 text-left font-medium">
-                    <button type="button" onClick={() => toggleSort('cpu')} className="inline-flex items-center gap-1 hover:text-slate-800 cursor-pointer">
-                      CPU <ArrowUpDown className="h-3 w-3" />
+                  <th className="px-3 py-2.5 text-left font-semibold">
+                    <button
+                      type="button"
+                      onClick={() => toggleSort('cpu')}
+                      className="inline-flex items-center gap-1 hover:text-slate-900 dark:hover:text-slate-100 cursor-pointer"
+                    >
+                      CPU / Load <ArrowUpDown className="h-3 w-3" />
                     </button>
                   </th>
-                  <th className="px-3 py-2.5 text-left font-medium">
-                    <button type="button" onClick={() => toggleSort('mem')} className="inline-flex items-center gap-1 hover:text-slate-800 cursor-pointer">
+                  <th className="px-3 py-2.5 text-left font-semibold">
+                    <button
+                      type="button"
+                      onClick={() => toggleSort('mem')}
+                      className="inline-flex items-center gap-1 hover:text-slate-900 dark:hover:text-slate-100 cursor-pointer"
+                    >
                       RAM <ArrowUpDown className="h-3 w-3" />
                     </button>
                   </th>
-                  <th className="px-3 py-2.5 text-left font-medium">Сеть RX / TX</th>
-                  <th className="px-3 py-2.5 text-left font-medium">
-                    <button type="button" onClick={() => toggleSort('load')} className="inline-flex items-center gap-1 hover:text-slate-800 cursor-pointer">
-                      Load / Сокеты <ArrowUpDown className="h-3 w-3" />
+                  <th className="px-3 py-2.5 text-left font-semibold">
+                    <button
+                      type="button"
+                      onClick={() => toggleSort('disk')}
+                      className="inline-flex items-center gap-1 hover:text-slate-900 dark:hover:text-slate-100 cursor-pointer"
+                    >
+                      Сеть / Диск <ArrowUpDown className="h-3 w-3" />
                     </button>
                   </th>
-                  <th className="px-3 py-2.5 text-left font-medium">
-                    <button type="button" onClick={() => toggleSort('disk')} className="inline-flex items-center gap-1 hover:text-slate-800 cursor-pointer">
-                      Диск <ArrowUpDown className="h-3 w-3" />
-                    </button>
-                  </th>
-                  <th className="px-3 py-2.5 text-left font-medium">Агент / k6</th>
-                  <th className="px-4 py-2.5 text-right font-medium">Слоты</th>
+                  <th className="px-3 py-2.5 text-left font-semibold">Агент / k6</th>
+                  <th className="px-3 py-2.5 text-left font-semibold">Теги</th>
+                  <th className="px-4 py-2.5 text-right font-semibold">Действия</th>
                 </tr>
               </thead>
-              <tbody className="divide-y divide-slate-100">
+              <tbody className="divide-y divide-slate-100 dark:divide-[#1e283c]">
                 {filtered.map((g) => {
                   const st = genStatusMeta(g.status, g.maintenance, g.busy);
                   const cpu = g.cpu != null ? Math.round(g.cpu) : null;
                   const mem = g.memPct != null ? Math.round(g.memPct) : null;
+                  const tags = extractTags(g.tags);
+                  const runIds = getActiveRunIds(g);
+                  const isUpdatingThis = rowUpdateMut.isPending && rowUpdateMut.variables?.id === g.id;
+                  const isRestartingThis = rowRestartMut.isPending && rowRestartMut.variables === g.id;
+                  const isMaintThis = rowMaintMut.isPending && rowMaintMut.variables?.id === g.id;
+
                   return (
-                    <tr key={g.id} className="hover:bg-slate-50/70 transition-colors">
-                      <td className="px-4 py-3">
-                        <Link to={`/generators/${g.id}`} className="font-semibold text-slate-900 hover:text-indigo-600">
+                    <tr
+                      key={g.id}
+                      className="hover:bg-slate-50/70 dark:hover:bg-[#151d2c]/70 transition-colors"
+                    >
+                      <td className="px-4 py-2.5">
+                        <Link
+                          to={`/generators/${g.id}`}
+                          className="font-semibold text-slate-900 hover:text-indigo-600 dark:text-slate-100 dark:hover:text-indigo-400"
+                        >
                           {g.name}
                         </Link>
-                        <div className="text-xs text-slate-500 font-mono">
+                        <div className="text-xs text-slate-500 dark:text-slate-400 font-mono tabular-nums">
                           {g.host}:{g.sshPort}
                         </div>
                       </td>
-                      <td className="px-3 py-3">
-                        <div className="flex flex-wrap items-center gap-1">
-                          <Badge variant={st.variant}>{st.label}</Badge>
+
+                      <td className="px-3 py-2.5">
+                        <div className="flex flex-wrap items-center gap-1.5">
+                          <Badge variant={st.variant} dot pulse={g.busy}>
+                            {st.label}
+                          </Badge>
+                          {g.busy &&
+                            (runIds.length > 0 ? (
+                              runIds.map((rid) => (
+                                <Link
+                                  key={rid}
+                                  to={`/runs/${rid}`}
+                                  className="inline-flex items-center rounded-md bg-indigo-50 px-1.5 py-0.5 font-mono text-[11px] font-semibold text-indigo-700 ring-1 ring-inset ring-indigo-200 hover:bg-indigo-100 dark:bg-indigo-500/20 dark:text-indigo-200 dark:ring-indigo-400/35 tabular-nums"
+                                >
+                                  #{rid}
+                                </Link>
+                              ))
+                            ) : (
+                              <Link
+                                to="/runs"
+                                className="inline-flex items-center rounded-md bg-indigo-50 px-1.5 py-0.5 font-mono text-[11px] font-medium text-indigo-700 ring-1 ring-inset ring-indigo-200 hover:bg-indigo-100 dark:bg-indigo-500/20 dark:text-indigo-200 dark:ring-indigo-400/35 tabular-nums"
+                              >
+                                {g.activeRuns}/{g.maxConcurrentRuns} прогон
+                              </Link>
+                            ))}
+                          {!g.busy && (
+                            <span className="font-mono text-[11px] text-slate-500 dark:text-slate-400 tabular-nums">
+                              {g.activeRuns}/{g.maxConcurrentRuns}
+                            </span>
+                          )}
                           {g.clockBad && (
-                            <Badge variant="danger" className="text-[10px]">
-                              Рассинхрон {g.clockOffsetMs} мс
-                            </Badge>
+                            <Badge variant="danger">Часы {g.clockOffsetMs} мс</Badge>
                           )}
                           {!g.clockBad && g.clockWarn && (
-                            <Badge variant="warning" className="text-[10px]">
-                              Часы {g.clockOffsetMs} мс
-                            </Badge>
+                            <Badge variant="warning">Часы {g.clockOffsetMs} мс</Badge>
                           )}
                         </div>
                         {g.lastHeartbeatAt && (
-                          <div className="text-[11px] text-slate-400 mt-0.5">{fmtShortDate(g.lastHeartbeatAt)}</div>
+                          <div className="text-[11px] text-slate-400 dark:text-slate-500 mt-0.5 tabular-nums">
+                            HB: {fmtShortDate(g.lastHeartbeatAt)}
+                          </div>
                         )}
                       </td>
-                      <td className="px-3 py-3 w-32">
+
+                      <td className="px-3 py-2.5 w-32">
                         {cpu != null ? (
-                          <div>
+                          <div className="tabular-nums">
                             <div className="flex items-center justify-between text-xs mb-1">
-                              <span className={g.cpuHot ? 'font-semibold text-rose-600' : 'text-slate-700'}>{cpu}%</span>
-                              {g.cpuHot && <AlertTriangle className="h-3 w-3 text-rose-500" />}
+                              <span
+                                className={
+                                  g.cpuHot
+                                    ? 'font-semibold text-rose-600 dark:text-rose-400'
+                                    : 'font-medium text-slate-700 dark:text-slate-200'
+                                }
+                              >
+                                {cpu}%
+                              </span>
+                              <span className="font-mono text-[11px] text-slate-400 inline-flex items-center gap-0.5">
+                                {g.cpuHot && <AlertTriangle className="h-3 w-3 text-rose-500" />}
+                                {g.load1 != null ? `L:${g.load1.toFixed(2)}` : ''}
+                              </span>
                             </div>
-                            <div className="h-1.5 rounded-full bg-slate-100 overflow-hidden">
+                            <div className="h-1.5 rounded-full bg-slate-100 dark:bg-[#1c263a] overflow-hidden">
                               <div
-                                className={`h-full rounded-full ${
+                                className={cn(
+                                  'h-full rounded-full transition-all',
                                   cpu >= 85 ? 'bg-rose-500' : cpu >= 65 ? 'bg-amber-500' : 'bg-emerald-500'
-                                }`}
+                                )}
                                 style={{ width: `${Math.min(100, cpu)}%` }}
                               />
                             </div>
@@ -550,15 +809,24 @@ export function GeneratorsListPage() {
                           <span className="text-xs text-slate-400">—</span>
                         )}
                       </td>
-                      <td className="px-3 py-3 w-28">
+
+                      <td className="px-3 py-2.5 w-28">
                         {mem != null ? (
-                          <div>
-                            <div className="text-xs text-slate-700 mb-1">{mem}%</div>
-                            <div className="h-1.5 rounded-full bg-slate-100 overflow-hidden">
+                          <div className="tabular-nums">
+                            <div className="flex items-center justify-between text-xs mb-1">
+                              <span className="font-medium text-slate-700 dark:text-slate-200">{mem}%</span>
+                              {g.sockets != null && (
+                                <span className="font-mono text-[10px] text-slate-400" title="Активные сокеты">
+                                  {g.sockets} sock
+                                </span>
+                              )}
+                            </div>
+                            <div className="h-1.5 rounded-full bg-slate-100 dark:bg-[#1c263a] overflow-hidden">
                               <div
-                                className={`h-full rounded-full ${
+                                className={cn(
+                                  'h-full rounded-full transition-all',
                                   mem >= 88 ? 'bg-rose-500' : mem >= 70 ? 'bg-amber-500' : 'bg-indigo-500'
-                                }`}
+                                )}
                                 style={{ width: `${Math.min(100, mem)}%` }}
                               />
                             </div>
@@ -567,53 +835,129 @@ export function GeneratorsListPage() {
                           <span className="text-xs text-slate-400">—</span>
                         )}
                       </td>
-                      <td className="px-3 py-3 text-xs font-mono text-slate-600">
-                        {g.netRx || g.netTx ? (
-                          <div className="space-y-0.5">
-                            <div className="flex items-center gap-1">
-                              <Network className="h-3 w-3 text-emerald-500" /> {g.netRx || '0'}
+
+                      <td className="px-3 py-2.5 text-xs font-mono tabular-nums text-slate-600 dark:text-slate-300">
+                        <div className="space-y-0.5">
+                          {g.netRx || g.netTx ? (
+                            <div className="flex items-center gap-1.5 whitespace-nowrap">
+                              <Network className="h-3 w-3 text-emerald-500 shrink-0" />
+                              <span>↓{g.netRx || '0'}</span>
+                              <span className="text-slate-400">↑{g.netTx || '0'}</span>
                             </div>
-                            <div className="text-slate-400">↑ {g.netTx || '0'}</div>
-                          </div>
-                        ) : (
-                          <span className="text-slate-400">—</span>
-                        )}
+                          ) : (
+                            <div className="text-slate-400">сеть —</div>
+                          )}
+                          {g.diskFreeGb != null && (
+                            <div className="flex items-center gap-1 text-[11px] text-slate-500 dark:text-slate-400">
+                              <HardDrive className="h-3 w-3 shrink-0" />
+                              <span>{g.diskFreeGb.toFixed(1)} ГБ</span>
+                            </div>
+                          )}
+                        </div>
                       </td>
-                      <td className="px-3 py-3 text-xs text-slate-700">
-                        {g.load1 != null ? (
-                          <div>
-                            <span className="font-mono">{g.load1.toFixed(2)}</span>
-                            {g.sockets != null && (
-                              <div className="text-[11px] text-slate-400">сокетов: {g.sockets}</div>
+
+                      <td className="px-3 py-2.5 text-xs tabular-nums">
+                        <div className="flex items-center gap-1.5">
+                          <span className="font-mono text-slate-800 dark:text-slate-200">
+                            {g.agentVersion || '—'}
+                          </span>
+                          {g.agentDrift && <Badge variant="warning">устар.</Badge>}
+                        </div>
+                        <div className="flex items-center gap-1.5 text-slate-500 dark:text-slate-400 mt-0.5">
+                          <span className="font-mono">k6 {g.k6Version || '—'}</span>
+                          {g.k6Drift && <Badge variant="warning">устар.</Badge>}
+                        </div>
+                      </td>
+
+                      <td className="px-3 py-2.5 text-xs">
+                        {tags.length > 0 ? (
+                          <div className="flex flex-wrap gap-1 max-w-36">
+                            {tags.map((t) => (
+                              <Badge key={t} variant="neutral" className="px-1.5 py-0 text-[10px]">
+                                {t}
+                              </Badge>
+                            ))}
+                          </div>
+                        ) : g.installMode || g.arch ? (
+                          <div className="flex flex-wrap gap-1">
+                            {g.arch && (
+                              <span className="rounded bg-slate-100 px-1.5 py-0.5 font-mono text-[10px] text-slate-500 dark:bg-[#1c263a] dark:text-slate-400">
+                                {g.arch}
+                              </span>
+                            )}
+                            {g.installMode && (
+                              <span className="rounded bg-slate-100 px-1.5 py-0.5 font-mono text-[10px] text-slate-500 dark:bg-[#1c263a] dark:text-slate-400">
+                                {g.installMode}
+                              </span>
                             )}
                           </div>
                         ) : (
                           <span className="text-slate-400">—</span>
                         )}
                       </td>
-                      <td className="px-3 py-3 text-xs text-slate-700">
-                        {g.diskFreeGb != null ? (
-                          <span className="inline-flex items-center gap-1 font-mono">
-                            <HardDrive className="h-3 w-3 text-slate-400" />
-                            {g.diskFreeGb.toFixed(1)} ГБ
-                          </span>
-                        ) : (
-                          <span className="text-slate-400">—</span>
-                        )}
-                      </td>
-                      <td className="px-3 py-3 text-xs">
-                        <div className="flex items-center gap-1">
-                          <span className="font-mono text-slate-700">{g.agentVersion || '—'}</span>
-                          {g.agentDrift && <Badge variant="warning">устар.</Badge>}
+
+                      <td className="px-4 py-2.5 text-right whitespace-nowrap">
+                        <div className="inline-flex items-center justify-end gap-1">
+                          {isAdmin && (
+                            <>
+                              <Button
+                                variant={g.status === 'ERROR' ? 'primary' : g.hasDrift ? 'warning' : 'outline'}
+                                size="xs"
+                                disabled={g.busy}
+                                loading={isUpdatingThis}
+                                title={
+                                  g.status === 'ERROR'
+                                    ? 'Повторить установку по SSH'
+                                    : 'Установить / Обновить агент и k6'
+                                }
+                                onClick={() => rowUpdateMut.mutate(g)}
+                              >
+                                {g.status === 'ERROR' ? (
+                                  <>
+                                    <RotateCcw className="h-3 w-3" />
+                                    Установить
+                                  </>
+                                ) : (
+                                  <>
+                                    <RefreshCw className="h-3 w-3" />
+                                    Обновить
+                                  </>
+                                )}
+                              </Button>
+                              <Button
+                                variant="ghost"
+                                size="xs"
+                                disabled={g.busy}
+                                loading={isRestartingThis}
+                                title="Перезапустить службу агента"
+                                onClick={() => rowRestartMut.mutate(g.id)}
+                              >
+                                Перезапуск
+                              </Button>
+                              <Button
+                                variant={g.maintenance ? 'secondary' : 'ghost'}
+                                size="xs"
+                                loading={isMaintThis}
+                                title={
+                                  g.maintenance
+                                    ? 'Вывести из режима обслуживания'
+                                    : 'Перевести в режим обслуживания'
+                                }
+                                onClick={() => rowMaintMut.mutate({ id: g.id, on: !g.maintenance })}
+                              >
+                                <Wrench className="h-3 w-3" />
+                                <span className="hidden xl:inline">
+                                  {g.maintenance ? 'В строй' : 'Обслуж.'}
+                                </span>
+                              </Button>
+                            </>
+                          )}
+                          <Link to={`/generators/${g.id}`}>
+                            <Button variant="ghost" size="xs" title="Открыть карточку хоста">
+                              <ArrowRight className="h-3.5 w-3.5" />
+                            </Button>
+                          </Link>
                         </div>
-                        <div className="flex items-center gap-1 text-slate-500 mt-0.5">
-                          <Cpu className="h-3 w-3" />
-                          <span className="font-mono">k6 {g.k6Version || '—'}</span>
-                          {g.k6Drift && <Badge variant="warning">устар.</Badge>}
-                        </div>
-                      </td>
-                      <td className="px-4 py-3 text-right text-xs font-mono text-slate-700">
-                        {g.activeRuns} / {g.maxConcurrentRuns}
                       </td>
                     </tr>
                   );
@@ -669,60 +1013,59 @@ export function GeneratorsListPage() {
         }
       >
         <div className="space-y-4">
-          <div className="flex gap-1 rounded-lg bg-slate-100 p-1">
-            {([
-              ['quick', 'Быстрое добавление'],
-              ['bulk', 'Массовое добавление'],
-              ['advanced', 'Расширенная форма'],
-            ] as const).map(([id, title]) => (
-              <button
-                key={id}
-                type="button"
-                onClick={() => setAddTab(id)}
-                className={`flex-1 rounded-md py-1.5 text-xs font-medium transition-colors cursor-pointer ${
-                  addTab === id ? 'bg-white text-slate-900 shadow-2xs' : 'text-slate-600 hover:text-slate-900'
-                }`}
-              >
-                {title}
-              </button>
-            ))}
-          </div>
+          <SegmentedControl<'quick' | 'bulk' | 'advanced'>
+            value={addTab}
+            onChange={setAddTab}
+            className="w-full"
+            options={[
+              { value: 'quick', label: 'Быстрое добавление' },
+              { value: 'bulk', label: 'Массовое добавление' },
+              { value: 'advanced', label: 'Расширенная форма' },
+            ]}
+          />
 
           {addTab === 'quick' && (
             <div className="space-y-3">
               <div className="grid grid-cols-1 sm:grid-cols-3 gap-3">
                 <div className="sm:col-span-2">
-                  <label className="block text-xs font-medium text-slate-700 mb-1">IP или DNS хоста *</label>
+                  <label className="block text-xs font-medium text-slate-700 dark:text-slate-300 mb-1">
+                    IP или DNS хоста *
+                  </label>
                   <Input value={qHost} onChange={(e) => setQHost(e.target.value)} placeholder="10.0.1.25" />
                 </div>
                 <div>
-                  <label className="block text-xs font-medium text-slate-700 mb-1">SSH-порт</label>
+                  <label className="block text-xs font-medium text-slate-700 dark:text-slate-300 mb-1">SSH-порт</label>
                   <Input type="number" value={qPort} onChange={(e) => setQPort(e.target.value)} />
                 </div>
               </div>
               <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
                 <div>
-                  <label className="block text-xs font-medium text-slate-700 mb-1">Имя в админке (необязательно)</label>
+                  <label className="block text-xs font-medium text-slate-700 dark:text-slate-300 mb-1">
+                    Имя в админке (необязательно)
+                  </label>
                   <Input value={qName} onChange={(e) => setQName(e.target.value)} placeholder="По умолчанию = IP" />
                 </div>
                 <div>
-                  <label className="block text-xs font-medium text-slate-700 mb-1">Пользователь SSH *</label>
+                  <label className="block text-xs font-medium text-slate-700 dark:text-slate-300 mb-1">
+                    Пользователь SSH *
+                  </label>
                   <Input value={qUser} onChange={(e) => setQUser(e.target.value)} placeholder="root / ubuntu" />
                 </div>
               </div>
               <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
                 <div>
-                  <label className="block text-xs font-medium text-slate-700 mb-1">Режим установки на хосте</label>
-                  <Select
-                    value={qMode}
-                    onChange={(e) => setQMode(e.target.value as 'SYSTEM' | 'USER')}
-                  >
+                  <label className="block text-xs font-medium text-slate-700 dark:text-slate-300 mb-1">
+                    Режим установки на хосте
+                  </label>
+                  <Select value={qMode} onChange={(e) => setQMode(e.target.value as 'SYSTEM' | 'USER')}>
                     <option value="SYSTEM">Авто (с sudo — системный; нет прав — без sudo в ~/k6-agent)</option>
                     <option value="USER">Сразу без sudo (пользовательский, в ~/k6-agent)</option>
                   </Select>
                 </div>
                 <div>
-                  <label className="block text-xs font-medium text-slate-700 mb-1">Способ входа</label>
+                  <label className="block text-xs font-medium text-slate-700 dark:text-slate-300 mb-1">
+                    Способ входа
+                  </label>
                   <Select value={qAuthType} onChange={(e) => setQAuthType(e.target.value as 'PASSWORD' | 'KEY')}>
                     <option value="PASSWORD">Пароль</option>
                     <option value="KEY">Приватный SSH-ключ</option>
@@ -731,46 +1074,78 @@ export function GeneratorsListPage() {
               </div>
               {qMode === 'SYSTEM' ? (
                 <div>
-                  <label className="block text-xs font-medium text-slate-700 mb-1">Пароль sudo (если есть права sudo с паролем)</label>
-                  <Input type="password" value={qSudo} onChange={(e) => setQSudo(e.target.value)} placeholder="Оставьте пустым — если прав нет, агент встанет без sudo" />
+                  <label className="block text-xs font-medium text-slate-700 dark:text-slate-300 mb-1">
+                    Пароль sudo (если требуется пароль)
+                  </label>
+                  <Input
+                    type="password"
+                    value={qSudo}
+                    onChange={(e) => setQSudo(e.target.value)}
+                    placeholder="Оставьте пустым — если прав нет, агент встанет без sudo"
+                  />
                 </div>
               ) : (
                 <div>
-                  <label className="block text-xs font-medium text-slate-700 mb-1">Каталог установки (необязательно)</label>
+                  <label className="block text-xs font-medium text-slate-700 dark:text-slate-300 mb-1">
+                    Каталог установки (необязательно)
+                  </label>
                   <Input
                     value={qDir}
                     onChange={(e) => setQDir(e.target.value)}
-                    placeholder="~/k6-agent (или например /data/k6-agent)"
+                    placeholder="~/k6-agent (или /data/k6-agent)"
                     className="font-mono text-xs"
                   />
-                  <p className="text-[11px] text-emerald-700 mt-1">
+                  <p className="text-[11px] text-emerald-700 dark:text-emerald-400 mt-1">
                     Права root / sudo не нужны: агент и k6 устанавливаются от имени SSH-пользователя с автозапуском.
                   </p>
                 </div>
               )}
               {qAuthType === 'PASSWORD' ? (
                 <div>
-                  <label className="block text-xs font-medium text-slate-700 mb-1">Пароль SSH</label>
+                  <label className="block text-xs font-medium text-slate-700 dark:text-slate-300 mb-1">
+                    Пароль SSH
+                  </label>
                   <Input type="password" value={qPassword} onChange={(e) => setQPassword(e.target.value)} />
                 </div>
               ) : (
                 <div className="space-y-2">
                   <div>
-                    <label className="block text-xs font-medium text-slate-700 mb-1">Приватный ключ (PEM / OpenSSH)</label>
-                    <Textarea rows={4} className="font-mono text-xs" value={qKey} onChange={(e) => setQKey(e.target.value)} placeholder="-----BEGIN OPENSSH PRIVATE KEY-----" />
+                    <label className="block text-xs font-medium text-slate-700 dark:text-slate-300 mb-1">
+                      Приватный ключ (PEM / OpenSSH)
+                    </label>
+                    <Textarea
+                      rows={4}
+                      className="font-mono text-xs"
+                      value={qKey}
+                      onChange={(e) => setQKey(e.target.value)}
+                      placeholder="-----BEGIN OPENSSH PRIVATE KEY-----"
+                    />
                   </div>
                   <div>
-                    <label className="block text-xs font-medium text-slate-700 mb-1">Passphrase ключа</label>
-                    <Input type="password" value={qPassphrase} onChange={(e) => setQPassphrase(e.target.value)} placeholder="Если ключ защищён паролем" />
+                    <label className="block text-xs font-medium text-slate-700 dark:text-slate-300 mb-1">
+                      Passphrase ключа
+                    </label>
+                    <Input
+                      type="password"
+                      value={qPassphrase}
+                      onChange={(e) => setQPassphrase(e.target.value)}
+                      placeholder="Если ключ защищён паролем"
+                    />
                   </div>
                 </div>
               )}
               <div>
-                <label className="block text-xs font-medium text-slate-700 mb-1">WebSocket URL админки для агента</label>
+                <label className="block text-xs font-medium text-slate-700 dark:text-slate-300 mb-1">
+                  WebSocket URL админки для агента
+                </label>
                 <Input value={qServerUrl} onChange={(e) => setQServerUrl(e.target.value)} className="font-mono text-xs" />
               </div>
               {qMode === 'SYSTEM' && (
-                <Switch checked={qTuneOs} onChange={setQTuneOs} label="Применить базовый сетевой тюнинг Linux (ulimit / sysctl)" />
+                <Switch
+                  checked={qTuneOs}
+                  onChange={setQTuneOs}
+                  label="Применить базовый сетевой тюнинг Linux (ulimit / sysctl)"
+                />
               )}
             </div>
           )}
@@ -779,8 +1154,8 @@ export function GeneratorsListPage() {
             <div className="space-y-3">
               <div>
                 <div className="flex items-center justify-between mb-1">
-                  <label className="text-xs font-medium text-slate-700">
-                    Список хостов (по одному на строку: <code>host[:port] [имя]</code>) *
+                  <label className="text-xs font-medium text-slate-700 dark:text-slate-300">
+                    Список хостов (по одному на строку: <code className="font-mono">host[:port] [имя]</code>) *
                   </label>
                   <Badge variant={bulkParsedCount > 0 ? 'info' : 'neutral'}>
                     Распознано хостов: {bulkParsedCount}
@@ -796,7 +1171,9 @@ export function GeneratorsListPage() {
               </div>
               <div className="grid grid-cols-1 sm:grid-cols-3 gap-3">
                 <div>
-                  <label className="block text-xs font-medium text-slate-700 mb-1">SSH-учётка *</label>
+                  <label className="block text-xs font-medium text-slate-700 dark:text-slate-300 mb-1">
+                    SSH-учётка *
+                  </label>
                   <Select value={bCredId} onChange={(e) => setBCredId(e.target.value)}>
                     <option value="">— Выберите учётку —</option>
                     {data?.sshCredentials.map((c) => (
@@ -807,11 +1184,15 @@ export function GeneratorsListPage() {
                   </Select>
                 </div>
                 <div>
-                  <label className="block text-xs font-medium text-slate-700 mb-1">Порт по умолч.</label>
+                  <label className="block text-xs font-medium text-slate-700 dark:text-slate-300 mb-1">
+                    Порт по умолч.
+                  </label>
                   <Input type="number" value={bDefaultPort} onChange={(e) => setBDefaultPort(e.target.value)} />
                 </div>
                 <div>
-                  <label className="block text-xs font-medium text-slate-700 mb-1">Режим установки</label>
+                  <label className="block text-xs font-medium text-slate-700 dark:text-slate-300 mb-1">
+                    Режим установки
+                  </label>
                   <Select value={bMode} onChange={(e) => setBMode(e.target.value as 'SYSTEM' | 'USER')}>
                     <option value="SYSTEM">Авто / SYSTEM (если нет sudo — ставит в ~/k6-agent)</option>
                     <option value="USER">USER (сразу без sudo, в ~/k6-agent)</option>
@@ -819,7 +1200,9 @@ export function GeneratorsListPage() {
                 </div>
               </div>
               <div>
-                <label className="block text-xs font-medium text-slate-700 mb-1">WebSocket URL админки</label>
+                <label className="block text-xs font-medium text-slate-700 dark:text-slate-300 mb-1">
+                  WebSocket URL админки
+                </label>
                 <Input value={bServerUrl} onChange={(e) => setBServerUrl(e.target.value)} className="font-mono text-xs" />
               </div>
               {bMode === 'SYSTEM' && (
@@ -832,21 +1215,25 @@ export function GeneratorsListPage() {
             <div className="space-y-3">
               <div className="grid grid-cols-1 sm:grid-cols-3 gap-3">
                 <div>
-                  <label className="block text-xs font-medium text-slate-700 mb-1">Имя генератора</label>
+                  <label className="block text-xs font-medium text-slate-700 dark:text-slate-300 mb-1">
+                    Имя генератора
+                  </label>
                   <Input value={aName} onChange={(e) => setAName(e.target.value)} placeholder="gen-01" />
                 </div>
                 <div>
-                  <label className="block text-xs font-medium text-slate-700 mb-1">Хост *</label>
+                  <label className="block text-xs font-medium text-slate-700 dark:text-slate-300 mb-1">Хост *</label>
                   <Input value={aHost} onChange={(e) => setAHost(e.target.value)} placeholder="10.0.1.15" />
                 </div>
                 <div>
-                  <label className="block text-xs font-medium text-slate-700 mb-1">SSH-порт</label>
+                  <label className="block text-xs font-medium text-slate-700 dark:text-slate-300 mb-1">SSH-порт</label>
                   <Input type="number" value={aPort} onChange={(e) => setAPort(e.target.value)} />
                 </div>
               </div>
               <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
                 <div>
-                  <label className="block text-xs font-medium text-slate-700 mb-1">SSH-учётка *</label>
+                  <label className="block text-xs font-medium text-slate-700 dark:text-slate-300 mb-1">
+                    SSH-учётка *
+                  </label>
                   <Select value={aCredId} onChange={(e) => setACredId(e.target.value)}>
                     <option value="">— Выберите учётку —</option>
                     {data?.sshCredentials.map((c) => (
@@ -857,7 +1244,9 @@ export function GeneratorsListPage() {
                   </Select>
                 </div>
                 <div>
-                  <label className="block text-xs font-medium text-slate-700 mb-1">Режим установки</label>
+                  <label className="block text-xs font-medium text-slate-700 dark:text-slate-300 mb-1">
+                    Режим установки
+                  </label>
                   <Select value={aMode} onChange={(e) => setAMode(e.target.value as 'SYSTEM' | 'USER')}>
                     <option value="SYSTEM">Авто / SYSTEM (если нет sudo — ставит в ~/k6-agent)</option>
                     <option value="USER">USER (сразу без sudo)</option>
@@ -866,7 +1255,9 @@ export function GeneratorsListPage() {
               </div>
               <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
                 <div>
-                  <label className="block text-xs font-medium text-slate-700 mb-1">Каталог установки (опц.)</label>
+                  <label className="block text-xs font-medium text-slate-700 dark:text-slate-300 mb-1">
+                    Каталог установки (опц.)
+                  </label>
                   <Input
                     value={aDir}
                     onChange={(e) => setADir(e.target.value)}
@@ -875,13 +1266,23 @@ export function GeneratorsListPage() {
                   />
                 </div>
                 <div>
-                  <label className="block text-xs font-medium text-slate-700 mb-1">Макс. параллельных запусков</label>
-                  <Input type="number" min={1} max={16} value={aMaxRuns} onChange={(e) => setAMaxRuns(e.target.value)} />
+                  <label className="block text-xs font-medium text-slate-700 dark:text-slate-300 mb-1">
+                    Макс. параллельных запусков
+                  </label>
+                  <Input
+                    type="number"
+                    min={1}
+                    max={16}
+                    value={aMaxRuns}
+                    onChange={(e) => setAMaxRuns(e.target.value)}
+                  />
                 </div>
               </div>
               <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
                 <div>
-                  <label className="block text-xs font-medium text-slate-700 mb-1">Дистрибутив агента</label>
+                  <label className="block text-xs font-medium text-slate-700 dark:text-slate-300 mb-1">
+                    Дистрибутив агента
+                  </label>
                   <Select value={aAgentId} onChange={(e) => setAAgentId(e.target.value)}>
                     <option value="">По умолчанию для архитектуры</option>
                     {data?.agents.map((d) => (
@@ -892,7 +1293,9 @@ export function GeneratorsListPage() {
                   </Select>
                 </div>
                 <div>
-                  <label className="block text-xs font-medium text-slate-700 mb-1">Дистрибутив k6</label>
+                  <label className="block text-xs font-medium text-slate-700 dark:text-slate-300 mb-1">
+                    Дистрибутив k6
+                  </label>
                   <Select value={aK6Id} onChange={(e) => setAK6Id(e.target.value)}>
                     <option value="">По умолчанию (полная сборка xk6: Kafka, SQL, MQTT, SSE)</option>
                     {data?.k6s.map((d) => (
@@ -906,7 +1309,9 @@ export function GeneratorsListPage() {
                 </div>
               </div>
               <div>
-                <label className="block text-xs font-medium text-slate-700 mb-1">WebSocket URL админки</label>
+                <label className="block text-xs font-medium text-slate-700 dark:text-slate-300 mb-1">
+                  WebSocket URL админки
+                </label>
                 <Input value={aServerUrl} onChange={(e) => setAServerUrl(e.target.value)} className="font-mono text-xs" />
               </div>
               {aMode === 'SYSTEM' && (

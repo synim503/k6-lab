@@ -2,7 +2,7 @@ import React, { useEffect, useMemo, useRef, useState } from 'react';
 import { useQuery } from '@tanstack/react-query';
 import { apiFetch } from '@/lib/api';
 import { cn } from '@/lib/utils';
-import { AlertCircle, Play, X } from 'lucide-react';
+import { AlertCircle, CheckCircle2, Play, Sparkles, X } from 'lucide-react';
 import { PromSourceSelect, normalizeSourceId } from '@/components/ui/PromSourceSelect';
 
 interface SuggestionItem {
@@ -332,6 +332,7 @@ export function PromqlEditor({
   const sid = normalizeSourceId(sourceId);
   const sourceQs = sid != null ? `sourceId=${sid}` : '';
   const innerRef = useRef<HTMLTextAreaElement | null>(null);
+  const listRef = useRef<HTMLDivElement | null>(null);
   const blurTimerRef = useRef<number | null>(null);
   const testAbortRef = useRef<AbortController | null>(null);
   const [focused, setFocused] = useState(false);
@@ -340,6 +341,10 @@ export function PromqlEditor({
   const [activeIdx, setActiveIdx] = useState(0);
   const [testing, setTesting] = useState(false);
   const [testResult, setTestResult] = useState<any | null>(null);
+
+  useEffect(() => {
+    setTestResult(null);
+  }, [sid]);
 
   useEffect(() => {
     return () => {
@@ -456,7 +461,6 @@ export function PromqlEditor({
     // mode === 'expr': показываем подсказки при вводе >= 1 символа
     if (q.length < 1) return [];
     const fnMatches = PROMQL_FUNCTIONS.filter((f) => f.value.toLowerCase().includes(q));
-    const metricMatches: SuggestionItem[] = [];
     const prefixMetrics: SuggestionItem[] = [];
     const subMetrics: SuggestionItem[] = [];
     for (const m of allMetrics) {
@@ -468,7 +472,6 @@ export function PromqlEditor({
         subMetrics.push({ value: m.name, insertText: m.name, kind: 'metric', detail: m.detail });
       }
     }
-    metricMatches.push(...prefixMetrics, ...subMetrics);
 
     const varItems: SuggestionItem[] = variables
       .filter((v) => v.toLowerCase().includes(q))
@@ -488,6 +491,12 @@ export function PromqlEditor({
   useEffect(() => {
     setActiveIdx(0);
   }, [ctx?.word, ctx?.mode, suggestions.length]);
+
+  useEffect(() => {
+    if (!listRef.current || suggestions.length === 0) return;
+    const activeEl = listRef.current.children[activeIdx] as HTMLElement | undefined;
+    activeEl?.scrollIntoView({ block: 'nearest' });
+  }, [activeIdx, suggestions.length]);
 
   const refreshCursor = (el: HTMLTextAreaElement) => {
     const pos = el.selectionStart ?? el.value.length;
@@ -509,6 +518,24 @@ export function PromqlEditor({
         el.setSelectionRange(nextCursor, nextCursor);
         setDismissed(false);
         setCtx(analyzeCursor(next, nextCursor, allowMacros));
+      }
+    });
+  };
+
+  const insertTokenAtCursor = (token: string) => {
+    if (disabled) return;
+    const el = innerRef.current;
+    const start = el?.selectionStart ?? value.length;
+    const end = el?.selectionEnd ?? start;
+    const next = value.slice(0, start) + token + value.slice(end);
+    onChange(next);
+    const nextPos = start + token.length;
+    requestAnimationFrame(() => {
+      const target = innerRef.current;
+      if (target) {
+        target.focus();
+        target.setSelectionRange(nextPos, nextPos);
+        setCtx(analyzeCursor(next, nextPos, allowMacros));
       }
     });
   };
@@ -584,182 +611,278 @@ export function PromqlEditor({
 
   const bracketError = useMemo(() => (value.trim() ? checkBrackets(value) : null), [value]);
 
+  const usedVarSet = useMemo(() => {
+    const set = new Set<string>();
+    if (!value || variables.length === 0) return set;
+    for (const v of variables) {
+      if (value.includes(`$${v}`) || value.includes(`\${${v}}`) || value.includes(`[[${v}]]`)) {
+        set.add(v);
+      }
+    }
+    return set;
+  }, [value, variables]);
+
   const kindBadge = (kind: SuggestionItem['kind']) => {
+    const base = 'w-11 text-center rounded px-1 py-0.5 font-mono text-[10px] font-semibold shrink-0';
     switch (kind) {
       case 'fn':
-        return <span className="rounded bg-indigo-100 px-1.5 py-0.5 text-[10px] font-semibold text-indigo-700 shrink-0">fn</span>;
+        return <span className={cn(base, 'bg-indigo-50 text-indigo-700 dark:bg-indigo-500/20 dark:text-indigo-300')}>fn</span>;
       case 'agg':
-        return <span className="rounded bg-purple-100 px-1.5 py-0.5 text-[10px] font-semibold text-purple-700 shrink-0">agg</span>;
+        return <span className={cn(base, 'bg-purple-50 text-purple-700 dark:bg-purple-500/20 dark:text-purple-300')}>agg</span>;
       case 'kw':
-        return <span className="rounded bg-amber-100 px-1.5 py-0.5 text-[10px] font-semibold text-amber-800 shrink-0">kw</span>;
+        return <span className={cn(base, 'bg-amber-50 text-amber-800 dark:bg-amber-500/20 dark:text-amber-300')}>kw</span>;
       case 'label':
-        return <span className="rounded bg-sky-100 px-1.5 py-0.5 text-[10px] font-semibold text-sky-700 shrink-0">label</span>;
+        return <span className={cn(base, 'bg-sky-50 text-sky-700 dark:bg-sky-500/20 dark:text-sky-300')}>label</span>;
       case 'var':
-        return <span className="rounded bg-emerald-100 px-1.5 py-0.5 text-[10px] font-semibold text-emerald-700 shrink-0">$var</span>;
+        return <span className={cn(base, 'bg-emerald-50 text-emerald-700 dark:bg-emerald-500/20 dark:text-emerald-300')}>$var</span>;
       case 'range':
-        return <span className="rounded bg-slate-200 px-1.5 py-0.5 text-[10px] font-semibold text-slate-700 shrink-0">range</span>;
+        return <span className={cn(base, 'bg-slate-200/80 text-slate-700 dark:bg-[#1e283d] dark:text-slate-300')}>range</span>;
       default:
-        return <span className="rounded bg-slate-100 px-1.5 py-0.5 text-[10px] font-semibold text-slate-600 shrink-0">metric</span>;
+        return <span className={cn(base, 'bg-slate-100 text-slate-600 dark:bg-[#182133] dark:text-slate-400')}>metric</span>;
     }
   };
+
+  const visibleVariables = variables.slice(0, 8);
+  const hiddenVarCount = Math.max(0, variables.length - visibleVariables.length);
+  const hasFooterItems =
+    showToolbar &&
+    !disabled &&
+    (Boolean(bracketError) ||
+      visibleVariables.length > 0 ||
+      focused ||
+      (showTestButton && Boolean(value.trim())));
 
   return (
     <div className={cn('space-y-1.5', className)}>
       {onSourceChange && (
-        <PromSourceSelect
-          value={sid}
-          disabled={disabled}
-          onChange={(id) => {
-            testAbortRef.current?.abort();
-            setTesting(false);
-            setTestResult(null);
-            onSourceChange(id);
-          }}
-        />
+        <div className="flex items-center">
+          <PromSourceSelect
+            value={sid}
+            disabled={disabled}
+            onChange={(id) => {
+              testAbortRef.current?.abort();
+              setTesting(false);
+              setTestResult(null);
+              onSourceChange(id);
+            }}
+          />
+        </div>
       )}
+
       <div className="relative">
-        <textarea
-          ref={(el) => {
-            innerRef.current = el;
-            textareaRef?.(el);
-          }}
-          rows={rows}
-          disabled={disabled}
-          value={value}
-          spellCheck={false}
-          placeholder={placeholder}
-          onFocus={(e) => {
-            if (blurTimerRef.current !== null) {
-              window.clearTimeout(blurTimerRef.current);
-              blurTimerRef.current = null;
-            }
-            setFocused(true);
-            setDismissed(false);
-            refreshCursor(e.currentTarget);
-          }}
-          onBlur={() => {
-            if (blurTimerRef.current !== null) {
-              window.clearTimeout(blurTimerRef.current);
-            }
-            blurTimerRef.current = window.setTimeout(() => {
-              blurTimerRef.current = null;
-              setFocused(false);
-            }, 180);
-          }}
-          onClick={(e) => {
-            setDismissed(false);
-            refreshCursor(e.currentTarget);
-          }}
-          onKeyUp={(e) => {
-            if (!['ArrowDown', 'ArrowUp', 'Enter', 'Tab', 'Escape'].includes(e.key)) {
-              refreshCursor(e.currentTarget);
-            }
-          }}
-          onKeyDown={handleKeyDown}
-          onChange={(e) => {
-            const next = e.target.value;
-            onChange(next);
-            setDismissed(false);
-            const pos = e.target.selectionStart ?? next.length;
-            setCtx(analyzeCursor(next, pos, allowMacros));
-          }}
+        <div
           className={cn(
-            'w-full rounded-lg border bg-white dark:bg-[#0b0f17] px-3 py-2 font-mono text-xs text-slate-900 dark:text-slate-100 placeholder:text-slate-400 dark:placeholder:text-slate-500 transition-colors focus:outline-none focus:ring-2 resize-y',
+            'rounded-lg border bg-white dark:bg-[#0b0f18] transition-colors',
             bracketError
-              ? 'border-amber-400 focus:border-amber-500 focus:ring-amber-500/20'
-              : 'border-slate-300 dark:border-[#323d56] focus:border-indigo-500 dark:focus:border-indigo-400 focus:ring-indigo-500/20',
-            disabled && 'bg-slate-100 dark:bg-slate-900 opacity-60 cursor-not-allowed'
+              ? 'border-amber-400/90 focus-within:border-amber-500 focus-within:ring-2 focus-within:ring-amber-500/15 dark:border-amber-500/60'
+              : 'border-slate-200/95 hover:border-slate-300 focus-within:border-indigo-500 focus-within:ring-2 focus-within:ring-indigo-500/15 dark:border-[#2d3a54] dark:hover:border-[#3b4c6e] dark:focus-within:border-indigo-400',
+            disabled && 'bg-slate-50 dark:bg-[#111723] opacity-60 cursor-not-allowed'
           )}
-        />
+        >
+          <textarea
+            ref={(el) => {
+              innerRef.current = el;
+              textareaRef?.(el);
+            }}
+            rows={rows}
+            disabled={disabled}
+            value={value}
+            spellCheck={false}
+            placeholder={placeholder}
+            onFocus={(e) => {
+              if (blurTimerRef.current !== null) {
+                window.clearTimeout(blurTimerRef.current);
+                blurTimerRef.current = null;
+              }
+              setFocused(true);
+              setDismissed(false);
+              refreshCursor(e.currentTarget);
+            }}
+            onBlur={() => {
+              if (blurTimerRef.current !== null) {
+                window.clearTimeout(blurTimerRef.current);
+              }
+              blurTimerRef.current = window.setTimeout(() => {
+                blurTimerRef.current = null;
+                setFocused(false);
+              }, 180);
+            }}
+            onClick={(e) => {
+              setDismissed(false);
+              refreshCursor(e.currentTarget);
+            }}
+            onKeyUp={(e) => {
+              if (!['ArrowDown', 'ArrowUp', 'Enter', 'Tab', 'Escape'].includes(e.key)) {
+                refreshCursor(e.currentTarget);
+              }
+            }}
+            onKeyDown={handleKeyDown}
+            onChange={(e) => {
+              const next = e.target.value;
+              onChange(next);
+              setDismissed(false);
+              const pos = e.target.selectionStart ?? next.length;
+              setCtx(analyzeCursor(next, pos, allowMacros));
+            }}
+            className={cn(
+              'block w-full rounded-lg bg-transparent px-3 py-2 font-mono text-[12.5px] leading-[1.55] tracking-[-0.01em] text-slate-900 dark:text-slate-100 placeholder:text-slate-400 dark:placeholder:text-slate-500 focus:outline-none resize-y',
+              disabled && 'cursor-not-allowed'
+            )}
+          />
+
+          {hasFooterItems && (
+            <div className="flex flex-wrap items-center justify-between gap-1.5 border-t border-slate-100 bg-slate-50/70 px-2.5 py-1 text-[11px] rounded-b-lg dark:border-[#1e283c] dark:bg-[#111723]/80">
+              <div className="flex flex-wrap items-center gap-1 min-w-0">
+                {bracketError ? (
+                  <span className="inline-flex items-center gap-1 rounded border border-amber-200/90 bg-amber-50 px-1.5 py-0.5 font-medium text-amber-700 dark:border-amber-400/30 dark:bg-amber-500/15 dark:text-amber-300">
+                    <AlertCircle className="h-3 w-3 shrink-0" />
+                    {bracketError}
+                  </span>
+                ) : (
+                  focused && (
+                    <span className="inline-flex items-center gap-1 text-[10px] text-slate-400 dark:text-slate-500 mr-1">
+                      <Sparkles className="h-2.5 w-2.5 text-indigo-400" />
+                      <span>Ctrl+Space — автодополнение</span>
+                      {allowMacros && <span className="hidden sm:inline font-mono">· {'{range}'} · {'{run_id}'}</span>}
+                    </span>
+                  )
+                )}
+
+                {visibleVariables.map((v) => {
+                  const active = usedVarSet.has(v);
+                  const val = varValues?.[v];
+                  return (
+                    <button
+                      key={v}
+                      type="button"
+                      onMouseDown={(e) => {
+                        e.preventDefault();
+                        insertTokenAtCursor(`$${v}`);
+                      }}
+                      title={val ? `$${v} = ${val} (клик — вставить в запрос)` : `Вставить $${v}`}
+                      className={cn(
+                        'inline-flex items-center gap-1 rounded px-1.5 py-0.2 font-mono text-[10.5px] transition-colors cursor-pointer',
+                        active
+                          ? 'bg-emerald-50 text-emerald-700 ring-1 ring-inset ring-emerald-200/90 dark:bg-emerald-500/15 dark:text-emerald-300 dark:ring-emerald-400/30'
+                          : 'bg-white text-slate-600 ring-1 ring-inset ring-slate-200/90 hover:text-indigo-700 hover:ring-indigo-300 dark:bg-[#151d2c] dark:text-slate-300 dark:ring-[#2d3a54] dark:hover:text-indigo-300 dark:hover:ring-indigo-400/40'
+                      )}
+                    >
+                      <span>${v}</span>
+                    </button>
+                  );
+                })}
+                {hiddenVarCount > 0 && (
+                  <span className="text-[10px] text-slate-400 dark:text-slate-500 tabular-nums">
+                    +{hiddenVarCount}
+                  </span>
+                )}
+              </div>
+
+              {showTestButton && value.trim() && (
+                <button
+                  type="button"
+                  disabled={testing}
+                  onClick={handleTestQuery}
+                  className="inline-flex items-center gap-1 rounded-md border border-slate-200 bg-white px-2 py-0.5 text-[11px] font-medium text-slate-700 hover:border-indigo-300 hover:bg-indigo-50/70 hover:text-indigo-700 disabled:opacity-40 cursor-pointer shrink-0 ml-auto dark:border-[#2d3a54] dark:bg-[#151d2c] dark:text-slate-200 dark:hover:border-indigo-500/50 dark:hover:bg-indigo-500/15 dark:hover:text-indigo-300 transition-colors"
+                >
+                  <Play className="h-2.5 w-2.5 fill-current text-indigo-500 dark:text-indigo-400" />
+                  {testing ? 'Запрос…' : 'Проверить PromQL'}
+                </button>
+              )}
+            </div>
+          )}
+        </div>
 
         {/* Выпадающее меню автодополнения */}
         {suggestions.length > 0 && (
-          <div className="absolute left-0 right-0 top-full z-30 mt-1 max-h-56 overflow-y-auto rounded-xl border border-slate-200 dark:border-[#2e3850] bg-white dark:bg-[#151a28] shadow-xl divide-y divide-slate-100 dark:divide-[#232b3e]">
-            {suggestions.map((s, idx) => (
-              <button
-                key={`${s.kind}-${s.value}`}
-                type="button"
-                onMouseDown={(e) => {
-                  e.preventDefault();
-                  applySuggestion(s);
-                }}
-                onMouseEnter={() => setActiveIdx(idx)}
-                className={cn(
-                  'flex w-full items-center justify-between gap-3 px-2.5 py-1.5 text-left text-xs transition-colors cursor-pointer',
-                  idx === activeIdx
-                    ? 'bg-indigo-50 dark:bg-indigo-500/20 text-indigo-900 dark:text-indigo-200'
-                    : 'text-slate-800 dark:text-slate-200 hover:bg-slate-50 dark:hover:bg-[#1d2436]'
-                )}
-              >
-                <div className="flex items-center gap-2 min-w-0">
-                  {kindBadge(s.kind)}
-                  <code className="font-mono font-medium truncate">{s.value}</code>
-                </div>
-                {s.detail && <span className="text-[11px] text-slate-400 truncate max-w-[48%]">{s.detail}</span>}
-              </button>
-            ))}
+          <div className="absolute left-0 right-0 top-full z-30 mt-1 overflow-hidden rounded-xl border border-slate-200 bg-white shadow-xl dark:border-[#2d3a54] dark:bg-[#111723]">
+            <div
+              ref={listRef}
+              className="max-h-56 overflow-y-auto divide-y divide-slate-100 dark:divide-[#1e283c]"
+            >
+              {suggestions.map((s, idx) => (
+                <button
+                  key={`${s.kind}-${s.value}`}
+                  type="button"
+                  onMouseDown={(e) => {
+                    e.preventDefault();
+                    applySuggestion(s);
+                  }}
+                  onMouseEnter={() => setActiveIdx(idx)}
+                  className={cn(
+                    'flex w-full items-center justify-between gap-3 px-2.5 py-1.5 text-left text-xs transition-colors cursor-pointer',
+                    idx === activeIdx
+                      ? 'bg-indigo-50/90 text-indigo-950 dark:bg-indigo-500/20 dark:text-indigo-100'
+                      : 'text-slate-800 hover:bg-slate-50 dark:text-slate-200 dark:hover:bg-[#182132]'
+                  )}
+                >
+                  <div className="flex items-center gap-2 min-w-0">
+                    {kindBadge(s.kind)}
+                    <code className="font-mono text-[12px] font-medium truncate">{s.value}</code>
+                  </div>
+                  {s.detail && (
+                    <span className="text-[11px] text-slate-400 dark:text-slate-500 truncate max-w-[46%]">
+                      {s.detail}
+                    </span>
+                  )}
+                </button>
+              ))}
+            </div>
+            <div className="flex items-center justify-between border-t border-slate-100 bg-slate-50/80 px-2.5 py-1 text-[10px] text-slate-400 dark:border-[#1e283c] dark:bg-[#0d121c] dark:text-slate-500">
+              <span>↑↓ выбор · Tab / Enter вставить · Esc закрыть</span>
+              <span className="tabular-nums">{suggestions.length} вар.</span>
+            </div>
           </div>
         )}
       </div>
-
-      {/* Лаконичная строка ошибки скобок и живой проверки без панели вставок и подсказок */}
-      {showToolbar && !disabled && (bracketError || (showTestButton && value.trim())) && (
-        <div className="flex flex-wrap items-center justify-end gap-2 text-[11px]">
-          {bracketError && (
-            <span className="inline-flex items-center gap-1 text-amber-700 bg-amber-50 border border-amber-200 rounded px-1.5 py-0.5 mr-auto">
-              <AlertCircle className="h-3 w-3 shrink-0" />
-              {bracketError}
-            </span>
-          )}
-          {showTestButton && value.trim() && (
-            <button
-              type="button"
-              disabled={testing}
-              onClick={handleTestQuery}
-              className="inline-flex items-center gap-1 rounded-md border border-indigo-200 bg-indigo-50/80 px-2 py-0.5 font-medium text-indigo-700 hover:bg-indigo-100 disabled:opacity-40 cursor-pointer"
-            >
-              <Play className="h-2.5 w-2.5 fill-current" />
-              {testing ? 'Запрос…' : 'Проверить PromQL'}
-            </button>
-          )}
-        </div>
-      )}
 
       {/* Результат живой проверки PromQL */}
       {testResult && (
         <div
           className={cn(
-            'rounded-lg border px-3 py-2 text-xs space-y-1',
-            testResult.ok ? 'border-emerald-200 bg-emerald-50/70 text-emerald-950' : 'border-rose-200 bg-rose-50 text-rose-900'
+            'rounded-lg border px-3 py-2 text-xs space-y-1.5',
+            testResult.ok
+              ? 'border-emerald-200/90 bg-emerald-50/60 text-emerald-950 dark:border-emerald-500/35 dark:bg-[#111723] dark:text-emerald-200'
+              : 'border-rose-200/90 bg-rose-50/70 text-rose-900 dark:border-rose-500/40 dark:bg-[#111723] dark:text-rose-200'
           )}
         >
           <div className="flex items-center justify-between gap-2">
-            <span className="font-semibold">
-              {testResult.ok
-                ? `Prometheus${testResult.source && testResult.source !== 'Основной' ? ` «${testResult.source}»` : ''} ответил: серий ${testResult.count ?? 0}`
-                : `Ошибка PromQL: ${testResult.error || testResult.message || 'Ошибка выполнения запроса'}`}
+            <span className="inline-flex items-center gap-1.5 font-medium tabular-nums">
+              {testResult.ok ? (
+                <CheckCircle2 className="h-3.5 w-3.5 shrink-0 text-emerald-600 dark:text-emerald-400" />
+              ) : (
+                <AlertCircle className="h-3.5 w-3.5 shrink-0 text-rose-600 dark:text-rose-400" />
+              )}
+              <span>
+                {testResult.ok
+                  ? `Prometheus${testResult.source && testResult.source !== 'Основной' ? ` «${testResult.source}»` : ''} · серий: ${testResult.count ?? 0}`
+                  : `Ошибка PromQL: ${testResult.error || testResult.message || 'Ошибка выполнения запроса'}`}
+              </span>
             </span>
             <button
               type="button"
               onClick={() => setTestResult(null)}
-              className="rounded p-0.5 text-slate-400 hover:text-slate-700 cursor-pointer"
+              className="rounded p-0.5 text-slate-400 hover:text-slate-700 dark:hover:text-slate-200 cursor-pointer"
+              aria-label="Скрыть результат проверки"
             >
               <X className="h-3.5 w-3.5" />
             </button>
           </div>
           {testResult.query && testResult.query !== value && (
-            <div className="text-[11px] text-slate-600 font-mono break-all">Запрос: {testResult.query}</div>
+            <div className="rounded bg-white/70 px-2 py-1 font-mono text-[11px] text-slate-600 break-all dark:bg-[#0b0f18] dark:text-slate-300">
+              {testResult.query}
+            </div>
           )}
           {testResult.ok && Array.isArray(testResult.samples) && testResult.samples.length > 0 && (
-            <div className="max-h-28 overflow-y-auto divide-y divide-emerald-200/60 pt-1">
+            <div className="max-h-28 overflow-y-auto divide-y divide-emerald-200/60 dark:divide-[#1e283c] pt-0.5">
               {testResult.samples.slice(0, 8).map((s: any, idx: number) => {
                 const lbls = Object.entries(s.labels || {})
                   .map(([k, v]) => `${k}="${v}"`)
                   .join(', ');
                 return (
                   <div key={idx} className="flex items-center justify-between gap-3 py-0.5 font-mono text-[11px]">
-                    <span className="truncate text-slate-700">{lbls ? `{${lbls}}` : '{scalar}'}</span>
-                    <span className="font-bold text-emerald-800 shrink-0">
+                    <span className="truncate text-slate-700 dark:text-slate-300">{lbls ? `{${lbls}}` : '{scalar}'}</span>
+                    <span className="font-semibold text-emerald-800 dark:text-emerald-300 shrink-0 tabular-nums">
                       {typeof s.value === 'number' ? Number(s.value.toFixed(4)) : 'NaN'}
                     </span>
                   </div>

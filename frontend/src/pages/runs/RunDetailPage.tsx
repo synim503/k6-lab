@@ -20,7 +20,6 @@ import {
   ArrowDown,
   ArrowLeft,
   ArrowLeftRight,
-  BarChart3,
   Calendar,
   Camera,
   Check,
@@ -72,7 +71,21 @@ import {
   type ExportStudioStepInfo,
   ReportExportStudioModal,
 } from '@/components/runs/ReportExportStudioModal';
-import { Badge, Button, Card, CardBody, CardHeader, Input, Select, Spinner, Textarea } from '@/components/ui/primitives';
+import {
+  Badge,
+  Button,
+  Card,
+  CardBody,
+  CardHeader,
+  Input,
+  SectionHeading,
+  SegmentedControl,
+  Select,
+  Spinner,
+  StatusDot,
+  Switch,
+  Textarea,
+} from '@/components/ui/primitives';
 import { useConfirm } from '@/components/ui/ConfirmContext';
 import { useAuth } from '@/context/AuthContext';
 import { useTheme } from '@/context/ThemeContext';
@@ -89,6 +102,11 @@ import { conclusionVariant, runStatusMeta } from '@/lib/utils';
 ChartJS.register(CategoryScale, LinearScale, PointElement, LineElement, Title, Tooltip, Legend, Filler);
 
 const PALETTE = UNIFIED_CHART_COLORS;
+
+const THEAD_CLS = 'bg-slate-50/90 dark:bg-[#151d2c] border-b border-slate-200/90 dark:border-[#232e44]';
+const TH_LEFT = 'px-3 py-2 text-left text-[11px] font-semibold uppercase tracking-wider text-slate-500 dark:text-slate-400';
+const TH_RIGHT = 'px-3 py-2 text-right text-[11px] font-semibold uppercase tracking-wider text-slate-500 dark:text-slate-400';
+const TBODY_CLS = 'divide-y divide-slate-100 dark:divide-[#1e283c]';
 
 function fmtClock(sec?: number | null): string {
   const s = Math.max(0, Math.floor(sec || 0));
@@ -456,12 +474,12 @@ const ChartTimeRangeToolbar = React.memo(function ChartTimeRangeToolbar({
   };
 
   return (
-    <div className="flex flex-wrap items-center justify-between gap-2 rounded-xl border border-slate-200 dark:border-[#2a3650] bg-white dark:bg-[#151c2c] px-3 py-2">
+    <div className="flex flex-wrap items-center justify-between gap-2 rounded-xl border border-slate-200/95 dark:border-[#232e44] bg-white dark:bg-[#111723] px-3 py-2">
       <div className="flex flex-wrap items-center gap-2 text-xs text-slate-500 dark:text-slate-400 min-w-0">
         <span className="inline-flex items-center gap-1.5 font-medium text-slate-700 dark:text-slate-200">
           <Clock className="h-3.5 w-3.5 text-indigo-600 dark:text-indigo-400 shrink-0" />
           {rangeText ? (
-            <span className="font-mono">{rangeText}</span>
+            <span className="font-mono tabular-nums">{rangeText}</span>
           ) : (
             <span>Графики прогона</span>
           )}
@@ -474,14 +492,14 @@ const ChartTimeRangeToolbar = React.memo(function ChartTimeRangeToolbar({
             className="inline-flex items-center gap-1 text-[11px] text-emerald-700 dark:text-emerald-400"
             title="Окно графиков автоматически сдвигается с поступлением новых точек"
           >
-            <span className="h-1.5 w-1.5 rounded-full bg-emerald-500 animate-pulse" />
+            <StatusDot tone="success" pulse />
             live
           </span>
         )}
-        <span className="hidden md:inline text-[11px] text-slate-400 dark:text-slate-500">
+        <span className="hidden md:inline text-[11px] text-slate-400 dark:text-slate-500 tabular-nums">
           {isZoomed
-            ? `Показано точек: ${visiblePointsCount} из ${totalPointsCount} · двойной клик по графику — весь тест`
-            : 'Выделите участок мышью на графике для приближения (как в Grafana)'}
+            ? `Точек: ${visiblePointsCount} из ${totalPointsCount} · двойной клик — весь тест`
+            : 'Выделите участок мышью на графике для приближения'}
         </span>
       </div>
 
@@ -1040,12 +1058,12 @@ const GrafanaMetricCard = React.memo(function GrafanaMetricCard({
         <div
           ref={selectionBadgeRef}
           style={{ display: 'none' }}
-          className="pointer-events-none absolute -translate-x-1/2 rounded-md bg-slate-900/92 dark:bg-slate-950/95 px-2 py-0.5 text-[10px] font-mono font-medium text-white shadow-md whitespace-nowrap ring-1 ring-indigo-400/50"
+          className="pointer-events-none absolute -translate-x-1/2 rounded-md bg-slate-900/92 dark:bg-slate-950/95 px-2 py-0.5 text-[10px] font-mono tabular-nums font-medium text-white shadow-md whitespace-nowrap ring-1 ring-indigo-400/50"
         />
       </div>
 
       {legendSeries.length > 0 && (
-        <div className="mt-3 pt-2.5 border-t border-slate-100 dark:border-[#253047] flex flex-wrap items-center gap-1.5">
+        <div className="mt-3 pt-2.5 border-t border-slate-100 dark:border-[#1e283c] flex flex-wrap items-center gap-1.5">
           {legendSeries.map((s) => {
             const st = statsByLabel.get(s.label) || { last: null, mean: null, max: null };
             const off = selectable && !!selectedOps && !selectedOps.has(s.group);
@@ -1067,13 +1085,13 @@ const GrafanaMetricCard = React.memo(function GrafanaMetricCard({
                   off
                     ? 'opacity-40 border-slate-200 dark:border-slate-700 bg-slate-50 dark:bg-slate-800/40 text-slate-500'
                     : highlighted
-                      ? 'border-indigo-400 bg-indigo-50/80 dark:bg-indigo-500/20 text-indigo-950 dark:text-indigo-100 font-semibold'
-                      : 'border-slate-200 dark:border-[#2d3a56] bg-slate-50/70 dark:bg-[#1a2336] text-slate-700 dark:text-slate-200 hover:bg-slate-100 dark:hover:bg-slate-800'
+                      ? 'border-indigo-500 bg-indigo-50/70 dark:bg-indigo-500/20 text-indigo-950 dark:text-indigo-100 font-semibold'
+                      : 'border-slate-200 dark:border-[#243047] bg-slate-50/70 dark:bg-[#151d2c] text-slate-700 dark:text-slate-200 hover:bg-slate-100 dark:hover:bg-[#1d273b]'
                 }`}
               >
                 <span className="h-2.5 w-2.5 rounded-xs shrink-0" style={{ background: s.color }} />
                 <span className="font-medium truncate max-w-[140px]">{s.group}</span>
-                <span className="font-mono text-[10px] text-slate-500 dark:text-slate-400">
+                <span className="font-mono tabular-nums text-[10px] text-slate-500 dark:text-slate-400">
                   {fmtNum(st.last, decimals)} · ср. {fmtNum(st.mean, decimals)} · макс. {fmtNum(st.max, decimals)}
                 </span>
               </button>
@@ -1129,20 +1147,22 @@ const LiveIntensityControlCard = React.memo(function LiveIntensityControlCard({
   const maxPctNum = Number(liveCtl.maxPct) || 200;
 
   return (
-    <Card className="p-4 border-indigo-300 dark:border-indigo-500/45 bg-indigo-50/55 dark:bg-indigo-950/25 space-y-3">
-      <div className="flex flex-wrap items-center justify-between gap-3">
-        <div className="flex flex-wrap items-center gap-2.5">
-          <span className="inline-flex items-center gap-1.5 text-sm font-bold text-indigo-950 dark:text-indigo-100">
+    <Card className="p-3.5 sm:p-4 border-l-3 border-l-indigo-500 space-y-2.5">
+      <div className="flex flex-wrap items-center justify-between gap-2.5">
+        <div className="flex flex-wrap items-center gap-2">
+          <span className="inline-flex items-center gap-1.5 text-xs font-semibold text-slate-900 dark:text-slate-100">
             <Gauge className="h-4 w-4 text-indigo-600 dark:text-indigo-400" />
             Живое управление интенсивностью
           </span>
-          <Badge variant="info">сейчас {liveCtl.levelPct}%</Badge>
-          <span className="text-xs font-mono text-slate-700 dark:text-slate-300">
+          <Badge variant="info" dot pulse>
+            сейчас {liveCtl.levelPct}%
+          </Badge>
+          <span className="text-xs font-mono tabular-nums text-slate-600 dark:text-slate-300">
             план {Number(liveCtl.targetRatePerSec).toFixed(2)} оп/с · {liveCtl.vus} VU
             {activeVus != null ? ` (активно ${activeVus})` : ''} · потолок {liveCtl.maxPct}%
           </span>
         </div>
-        <div className="flex items-center gap-2">
+        <div className="flex items-center gap-1.5">
           <Button
             variant="outline"
             size="xs"
@@ -1164,7 +1184,7 @@ const LiveIntensityControlCard = React.memo(function LiveIntensityControlCard({
         </div>
       </div>
 
-      <div className="flex flex-wrap items-center gap-3">
+      <div className="flex flex-wrap items-center gap-2.5">
         <input
           type="range"
           min={0}
@@ -1172,7 +1192,7 @@ const LiveIntensityControlCard = React.memo(function LiveIntensityControlCard({
           step={1}
           value={liveLevelInput}
           onChange={(e) => setLiveLevelInput(Number(e.target.value))}
-          className="flex-1 min-w-[220px] accent-indigo-600 cursor-pointer"
+          className="flex-1 min-w-[200px] h-1.5 accent-indigo-600 cursor-pointer"
         />
         <div className="flex items-center gap-1.5">
           <Input
@@ -1189,9 +1209,9 @@ const LiveIntensityControlCard = React.memo(function LiveIntensityControlCard({
                 onApplyLevel(liveLevelInput);
               }
             }}
-            className="h-8 w-20 font-mono text-xs bg-white dark:bg-[#0f1523]"
+            className="h-7.5 w-18 font-mono tabular-nums text-xs text-right px-2"
           />
-          <span className="text-xs text-slate-600 dark:text-slate-300">%</span>
+          <span className="text-xs text-slate-500 dark:text-slate-400">%</span>
           <Button
             variant="primary"
             size="xs"
@@ -1204,7 +1224,7 @@ const LiveIntensityControlCard = React.memo(function LiveIntensityControlCard({
         </div>
       </div>
 
-      <div className="flex flex-wrap items-center gap-1.5">
+      <div className="flex flex-wrap items-center gap-1">
         {[-25, -10, -5, 5, 10, 25].map((d) => (
           <button
             key={`d${d}`}
@@ -1215,12 +1235,12 @@ const LiveIntensityControlCard = React.memo(function LiveIntensityControlCard({
               setLiveLevelInput(next);
               onApplyLevel(next);
             }}
-            className="rounded-md border border-indigo-200 dark:border-indigo-500/40 bg-white dark:bg-[#192236] px-2 py-1 text-xs font-mono font-semibold text-indigo-800 dark:text-indigo-200 hover:bg-indigo-100 dark:hover:bg-indigo-500/25 cursor-pointer disabled:opacity-50"
+            className="rounded-md border border-slate-200 dark:border-[#2d3a54] bg-slate-50 dark:bg-[#151d2c] px-2 py-0.5 text-[11px] font-mono tabular-nums font-medium text-slate-700 dark:text-slate-200 hover:bg-slate-100 dark:hover:bg-[#1d273b] cursor-pointer disabled:opacity-50"
           >
             {d > 0 ? `+${d}%` : `${d}%`}
           </button>
         ))}
-        <span className="mx-1 h-4 w-px bg-indigo-200 dark:bg-indigo-500/30" />
+        <span className="mx-1 h-3.5 w-px bg-slate-200 dark:bg-[#243047]" />
         {[50, 100, 150, 200].filter((v) => v <= maxPctNum).map((v) => (
           <button
             key={`a${v}`}
@@ -1230,10 +1250,10 @@ const LiveIntensityControlCard = React.memo(function LiveIntensityControlCard({
               setLiveLevelInput(v);
               onApplyLevel(v);
             }}
-            className={`rounded-md border px-2 py-1 text-xs font-mono font-semibold cursor-pointer disabled:opacity-50 ${
+            className={`rounded-md border px-2 py-0.5 text-[11px] font-mono tabular-nums font-medium cursor-pointer disabled:opacity-50 ${
               Number(liveCtl.levelPct) === v
                 ? 'border-indigo-600 bg-indigo-600 text-white'
-                : 'border-indigo-200 dark:border-indigo-500/40 bg-white dark:bg-[#192236] text-indigo-800 dark:text-indigo-200 hover:bg-indigo-100 dark:hover:bg-indigo-500/25'
+                : 'border-slate-200 dark:border-[#2d3a54] bg-slate-50 dark:bg-[#151d2c] text-slate-700 dark:text-slate-200 hover:bg-slate-100 dark:hover:bg-[#1d273b]'
             }`}
           >
             {v}%
@@ -1251,11 +1271,12 @@ const LiveIntensityControlCard = React.memo(function LiveIntensityControlCard({
           ? Math.max(1, Math.min(Number(liveCtl.maxVus) || 1, Math.round((sumDraft * (Number(liveCtl.pacingMs) || 1000)) / 1000)))
           : 0;
         const overCap = sumDraft > maxRate + 1e-6;
-        const hasChanges = opsArr.some((o) => {
+        const dirtyCount = opsArr.reduce((cnt, o) => {
           const cur = Number(o.currentRatePerSec ?? o.ratePerSec) || 0;
           const val = Number(liveOpInputs[o.name] ?? cur) || 0;
-          return Math.abs(val - cur) > 1e-4;
-        });
+          return cnt + (Math.abs(val - cur) > 1e-4 ? 1 : 0);
+        }, 0);
+        const hasChanges = dirtyCount > 0;
         const applyOps = () => {
           const changed: Record<string, number> = {};
           for (const o of opsArr) {
@@ -1272,46 +1293,64 @@ const LiveIntensityControlCard = React.memo(function LiveIntensityControlCard({
           setLiveOpInputs(m);
         };
         return (
-          <div className="pt-2 border-t border-indigo-200/70 dark:border-indigo-500/25 space-y-2">
+          <div className="pt-2 border-t border-slate-100 dark:border-[#1e283c] space-y-2">
             <div className="flex flex-wrap items-center justify-between gap-2">
               <button
                 type="button"
                 onClick={() => setLiveOpsOpen((v) => !v)}
-                className="inline-flex items-center gap-1.5 text-xs font-semibold text-indigo-900 dark:text-indigo-200 hover:underline cursor-pointer"
+                className="inline-flex items-center gap-1.5 text-xs font-semibold text-slate-800 dark:text-slate-200 hover:text-indigo-600 dark:hover:text-indigo-400 cursor-pointer"
               >
-                <span>{liveOpsOpen ? '▾' : '▸'}</span>
-                <span>По операциям ({opsArr.length}) — можно менять каждый метод отдельно или выключать (0 оп/с)</span>
+                {liveOpsOpen ? (
+                  <ChevronDown className="h-3.5 w-3.5 text-slate-400" />
+                ) : (
+                  <ChevronRight className="h-3.5 w-3.5 text-slate-400" />
+                )}
+                <span>По операциям ({opsArr.length})</span>
+                <span className="text-[11px] font-normal text-slate-400 dark:text-slate-500">
+                  раздельное управление оп/с
+                </span>
               </button>
-              <span className={`text-xs font-mono ${overCap ? 'text-rose-600 dark:text-rose-400 font-semibold' : 'text-slate-600 dark:text-slate-300'}`}>
-                Сумма: {sumDraft.toFixed(2)} / {maxRate.toFixed(2)} оп/с ({draftPct.toFixed(0)}% · ~{draftVus}/{liveCtl.maxVus} VU)
+              <span
+                className={`text-xs font-mono tabular-nums ${
+                  overCap ? 'text-rose-600 dark:text-rose-400 font-semibold' : 'text-slate-600 dark:text-slate-300'
+                }`}
+              >
+                Сумма: {sumDraft.toFixed(2)} / {maxRate.toFixed(2)} оп/с ({draftPct.toFixed(0)}% · ~{draftVus}/
+                {liveCtl.maxVus} VU)
               </span>
             </div>
 
             {liveOpsOpen && (
-              <div className="space-y-1.5 max-h-72 overflow-y-auto pr-1">
+              <div className="rounded-lg border border-slate-200 dark:border-[#232e44] bg-slate-50/35 dark:bg-[#0d1320]/70 divide-y divide-slate-100 dark:divide-[#1e283c] max-h-76 overflow-y-auto">
                 {opsArr.map((o) => {
                   const base = Number(o.ratePerSec) || 0;
                   const cur = Number(o.currentRatePerSec ?? base) || 0;
                   const val = Number(liveOpInputs[o.name] ?? cur) || 0;
-                  const pct = base > 0 ? Math.round((val / base) * 100) : 0;
+                  const pctOfBase = base > 0 ? Math.round((val / base) * 100) : 0;
+                  const sharePct = sumDraft > 0 ? (val / sumDraft) * 100 : 0;
+                  const shareText =
+                    sharePct <= 0
+                      ? '0%'
+                      : sharePct >= 10
+                        ? `${Math.round(sharePct)}%`
+                        : `${sharePct.toFixed(1)}%`;
                   const enabled = val > 0;
+                  const rowDirty = Math.abs(val - cur) > 1e-4;
                   const sliderMax = Math.max(base * (maxPctNum / 100), Math.min(maxRate, Math.max(val, base * 2)));
                   const stepVal = sliderMax >= 100 ? 1 : sliderMax >= 10 ? 0.5 : 0.1;
                   return (
                     <div
                       key={o.name}
-                      className={`flex flex-wrap items-center gap-2 rounded-lg border px-2.5 py-1.5 transition-colors ${
+                      className={`flex flex-wrap sm:flex-nowrap items-center gap-2.5 px-2.5 py-1.5 transition-colors ${
                         enabled
-                          ? 'border-indigo-200/80 dark:border-indigo-500/30 bg-white/80 dark:bg-[#101829]/80'
-                          : 'border-slate-200 dark:border-slate-700/60 bg-slate-100/70 dark:bg-slate-900/40 opacity-75'
+                          ? 'bg-white/80 dark:bg-[#111723]/80 hover:bg-slate-50/90 dark:hover:bg-[#151d2c]'
+                          : 'bg-slate-100/60 dark:bg-[#0b0f18]/60 opacity-65'
                       }`}
                     >
-                      <input
-                        type="checkbox"
+                      <Switch
                         checked={enabled}
-                        title={enabled ? 'Выключить операцию (0 оп/с)' : 'Включить операцию'}
-                        onChange={(e) => {
-                          if (e.target.checked) {
+                        onChange={(next) => {
+                          if (next) {
                             const restore = liveOpLastNonZero[o.name] || base || 1;
                             setLiveOpInputs((p) => ({ ...p, [o.name]: restore }));
                           } else {
@@ -1319,14 +1358,19 @@ const LiveIntensityControlCard = React.memo(function LiveIntensityControlCard({
                             setLiveOpInputs((p) => ({ ...p, [o.name]: 0 }));
                           }
                         }}
-                        className="h-3.5 w-3.5 accent-indigo-600 cursor-pointer"
                       />
-                      <div className="min-w-[140px] max-w-[220px] flex-shrink-0">
-                        <div className="text-xs font-mono font-semibold text-slate-800 dark:text-slate-100 truncate" title={o.name}>
-                          {o.name}
+                      <div className="min-w-[150px] sm:w-52 shrink-0">
+                        <div className="flex items-center gap-1.5 min-w-0">
+                          {rowDirty && <StatusDot tone="info" className="h-1.5 w-1.5" />}
+                          <span
+                            className="text-xs font-mono font-semibold text-slate-900 dark:text-slate-100 truncate"
+                            title={o.name}
+                          >
+                            {o.name}
+                          </span>
                         </div>
-                        <div className="text-[10px] font-mono text-slate-500 dark:text-slate-400">
-                          база {base} оп/с
+                        <div className="text-[10px] font-mono tabular-nums text-slate-400 dark:text-slate-500">
+                          база {base} оп/с{base > 0 ? ` · ${pctOfBase}% ур.` : ''}
                         </div>
                       </div>
                       <input
@@ -1340,9 +1384,9 @@ const LiveIntensityControlCard = React.memo(function LiveIntensityControlCard({
                           if (nv > 0) setLiveOpLastNonZero((p) => ({ ...p, [o.name]: nv }));
                           setLiveOpInputs((p) => ({ ...p, [o.name]: nv }));
                         }}
-                        className="flex-1 min-w-[140px] accent-indigo-600 cursor-pointer"
+                        className="flex-1 min-w-[110px] h-1.5 accent-indigo-600 cursor-pointer"
                       />
-                      <div className="flex items-center gap-1.5">
+                      <div className="flex items-center gap-1.5 shrink-0 ml-auto">
                         <Input
                           type="number"
                           min={0}
@@ -1360,12 +1404,16 @@ const LiveIntensityControlCard = React.memo(function LiveIntensityControlCard({
                               applyOps();
                             }
                           }}
-                          className="h-7 w-20 font-mono text-xs bg-white dark:bg-[#0f1523]"
+                          className="h-7 w-19 font-mono tabular-nums text-xs text-right px-2 bg-white dark:bg-[#0b0f18]"
                         />
-                        <span className="text-[11px] text-slate-500 dark:text-slate-400 w-8">оп/с</span>
-                        <span className="text-[11px] font-mono text-indigo-700 dark:text-indigo-300 w-11 text-right">
-                          {pct}%
-                        </span>
+                        <span className="text-[11px] text-slate-500 dark:text-slate-400">оп/с</span>
+                        <Badge
+                          variant={enabled ? 'default' : 'neutral'}
+                          className="w-13 justify-center font-mono tabular-nums"
+                          title={`Доля в общей интенсивности: ${sharePct.toFixed(1)}% · ${pctOfBase}% от базы (${base} оп/с)`}
+                        >
+                          {shareText}
+                        </Badge>
                       </div>
                     </div>
                   );
@@ -1373,17 +1421,27 @@ const LiveIntensityControlCard = React.memo(function LiveIntensityControlCard({
               </div>
             )}
 
-            {liveOpsOpen && (
-              <div className="flex flex-wrap items-center justify-between gap-2 pt-1">
-                <span className="text-[11px] text-rose-600 dark:text-rose-400">
-                  {overCap ? `Превышен потолок ${maxRate.toFixed(2)} оп/с — снизьте одну из операций или задайте потолок выше при старте.` : ''}
+            {liveOpsOpen && (hasChanges || overCap) && (
+              <div
+                className={`flex flex-wrap items-center justify-between gap-2 rounded-lg border px-3 py-1.5 ${
+                  overCap
+                    ? 'border-rose-300 dark:border-rose-500/45 bg-rose-50/70 dark:bg-rose-950/25'
+                    : 'border-indigo-200 dark:border-indigo-500/40 bg-indigo-50/60 dark:bg-indigo-500/10'
+                }`}
+              >
+                <span
+                  className={`text-[11px] font-medium tabular-nums ${
+                    overCap ? 'text-rose-700 dark:text-rose-300' : 'text-slate-700 dark:text-slate-200'
+                  }`}
+                >
+                  {overCap
+                    ? `Превышен потолок ${maxRate.toFixed(2)} оп/с — снизьте одну из операций.`
+                    : `Изменено операций: ${dirtyCount} · новая сумма ${sumDraft.toFixed(2)} оп/с`}
                 </span>
-                <div className="flex items-center gap-2">
-                  {hasChanges && (
-                    <Button variant="ghost" size="xs" disabled={isLevelPending} onClick={resetDraft}>
-                      Сбросить
-                    </Button>
-                  )}
+                <div className="flex items-center gap-1.5 ml-auto">
+                  <Button variant="ghost" size="xs" disabled={isLevelPending} onClick={resetDraft}>
+                    Сбросить
+                  </Button>
                   <Button
                     variant="primary"
                     size="xs"
@@ -1391,7 +1449,7 @@ const LiveIntensityControlCard = React.memo(function LiveIntensityControlCard({
                     disabled={!hasChanges || overCap}
                     onClick={applyOps}
                   >
-                    Применить операции
+                    Применить
                   </Button>
                 </div>
               </div>
@@ -1400,11 +1458,10 @@ const LiveIntensityControlCard = React.memo(function LiveIntensityControlCard({
         );
       })()}
 
-      <div className="text-[11px] text-slate-500 dark:text-slate-400 leading-relaxed">
-        Шаг регулировки ≈ {liveCtl.stepPct}% (100% = {Number(liveCtl.vusAt100).toFixed(1)} VU, итерация каждые{' '}
-        {(Number(liveCtl.pacingMs) / 1000).toFixed(1)} с на VU). Каждая смена уровня закрывает текущую ступень и открывает
-        новую: итоги, SLA и автостоп считаются по каждой полке отдельно; первые ~{Math.max(5, Math.min(60, Math.ceil(Number(liveCtl.pacingMs) / 1000)))} с
-        новой ступени — разгон.
+      <div className="text-[11px] text-slate-500 dark:text-slate-400 tabular-nums">
+        100% = {Number(liveCtl.vusAt100).toFixed(1)} VU (пейсинг {(Number(liveCtl.pacingMs) / 1000).toFixed(1)} с) ·
+        каждая смена уровня открывает новую ступень (разгон ~
+        {Math.max(5, Math.min(60, Math.ceil(Number(liveCtl.pacingMs) / 1000)))} с, SLA считается отдельно).
       </div>
     </Card>
   );
@@ -3631,16 +3688,23 @@ function RunDetailPageInner() {
   const resPassedCount = resStepsList.filter((s) => s.status === 'SUCCESS').length;
   const resFailedCount = resStepsList.filter((s) => s.status !== 'NOT_RUN' && s.status !== 'SUCCESS').length;
 
-  const statusAccentBar =
+  const isSlaBreached = Boolean(run.thresholdsFailed || run.degraded || resFailedCount > 0 || totalLiveViolations > 0);
+  const heroLeftAccent =
+    run.status === 'FAILED'
+      ? 'border-l-3 border-l-rose-500'
+      : run.status === 'RUNNING' || (run.live && run.status !== 'STOPPING')
+        ? 'border-l-3 border-l-emerald-500'
+        : isSlaBreached || run.status === 'STOPPING'
+          ? 'border-l-3 border-l-amber-500'
+          : 'border-l-3 border-l-slate-400 dark:border-l-slate-500';
+  const progressBarTone =
     run.status === 'FAILED'
       ? 'bg-rose-500'
-      : run.live
-        ? 'bg-indigo-600'
-        : run.thresholdsFailed || run.degraded || resFailedCount > 0
+      : run.status === 'RUNNING' || (run.live && run.status !== 'STOPPING')
+        ? 'bg-emerald-500'
+        : isSlaBreached || run.status === 'STOPPING'
           ? 'bg-amber-500'
-          : run.status === 'FINISHED'
-            ? 'bg-emerald-500'
-            : 'bg-slate-400';
+          : 'bg-slate-400 dark:bg-slate-500';
 
   return (
     <div className="space-y-3.5">
@@ -3659,7 +3723,7 @@ function RunDetailPageInner() {
             <span>{snapshot?.script?.name || run.scriptName}</span>
           )}
           <ChevronRight className="h-3.5 w-3.5 text-slate-400" />
-          <span className="text-slate-700 dark:text-slate-200 font-semibold">Запуск #{run.id}</span>
+          <span className="text-slate-700 dark:text-slate-200 font-semibold tabular-nums">Запуск #{run.id}</span>
         </nav>
 
         {run.scriptId != null && (
@@ -3674,36 +3738,38 @@ function RunDetailPageInner() {
       </div>
 
       {/* Единая Hero-карточка управления прогоном, телеметрии и быстрого экспорта отчёта */}
-      <Card className="overflow-visible relative">
-        <div className={`h-1 w-full rounded-t-xl ${statusAccentBar} ${run.live ? 'animate-pulse' : ''}`} />
-
+      <Card className={`overflow-visible relative border-slate-200 dark:border-[#232e44] bg-white dark:bg-[#111723] ${heroLeftAccent}`}>
         <div className="p-3.5 sm:p-4 space-y-3">
           {/* Верхний ряд: Идентификация прогона, статус и главные действия (включая Экспорт отчёта на любой вкладке) */}
           <div className="flex flex-wrap items-start justify-between gap-3">
             <div className="space-y-1.5 min-w-0">
               <div className="flex flex-wrap items-center gap-2">
-                {run.live && <span className="h-2.5 w-2.5 rounded-full bg-indigo-600 animate-pulse shrink-0" />}
-                <Badge variant={st.variant} className="text-xs px-2.5 py-0.5 font-semibold">
+                <Badge
+                  variant={run.status === 'RUNNING' ? 'success' : st.variant}
+                  dot
+                  pulse={Boolean(run.live)}
+                  className="text-xs px-2.5 py-0.5 font-semibold"
+                >
                   {st.label}
                 </Badge>
-                <h1 className="text-lg sm:text-xl font-bold text-slate-900 dark:text-slate-100 tracking-tight">
+                <h1 className="text-lg sm:text-xl font-semibold text-slate-900 dark:text-slate-50 tracking-tight tabular-nums">
                   Запуск #{run.id}
                 </h1>
                 {run.baseline && (
-                  <span className="inline-flex items-center gap-1 rounded-md bg-amber-100 dark:bg-amber-500/25 px-2 py-0.5 text-xs font-semibold text-amber-900 dark:text-amber-200 ring-1 ring-inset ring-amber-300 dark:ring-amber-400/50">
+                  <Badge variant="warning" className="font-semibold">
                     ★ Эталон
-                  </span>
+                  </Badge>
                 )}
                 {run.degraded && <Badge variant="warning">Были потери связи</Badge>}
                 {run.thresholdsFailed && <Badge variant="warning">Пороги k6 не выполнены</Badge>}
                 {run.live && (
-                  <span className="inline-flex items-center rounded-md bg-indigo-50 dark:bg-indigo-500/15 px-2 py-0.5 text-xs font-medium text-indigo-700 dark:text-indigo-300">
+                  <Badge variant="info">
                     {run.initializing
                       ? 'Инициализация скрипта'
                       : run.currentStep != null
                         ? run.currentPhase
                         : 'Подготовка к старту'}
-                  </span>
+                  </Badge>
                 )}
               </div>
 
@@ -4020,10 +4086,10 @@ function RunDetailPageInner() {
           </div>
 
           {/* Нижняя полоса Hero-карточки: Прогресс + Ключевые живые метрики + Раскрывающийся дровер генераторов */}
-          <div className="pt-2.5 border-t border-slate-100 dark:border-[#243049] flex flex-wrap items-center justify-between gap-2.5 text-xs">
-            <div className="flex flex-wrap items-center gap-3">
+          <div className="pt-2.5 border-t border-slate-100 dark:border-[#1e283c] flex flex-wrap items-center justify-between gap-2.5 text-xs">
+            <div className="flex flex-wrap items-center gap-3 tabular-nums">
               {(run.live || run.status === 'FINISHED') && !run.initializing && (
-                <div className="inline-flex items-center gap-2">
+                <div className="inline-flex items-center gap-1.5">
                   <Clock className="h-3.5 w-3.5 text-slate-400" />
                   <span className="font-mono font-semibold text-slate-900 dark:text-slate-100">
                     {fmtClock(run.elapsedSec)}
@@ -4037,16 +4103,16 @@ function RunDetailPageInner() {
               )}
 
               {(run.status === 'RUNNING' || run.status === 'STOPPING' || run.status === 'FINISHED') && (
-                <div className="w-28 sm:w-40 h-2 rounded-full bg-slate-200 dark:bg-slate-800 overflow-hidden">
+                <div className="w-28 sm:w-36 h-1.5 rounded-full bg-slate-200 dark:bg-slate-800 overflow-hidden">
                   <div
-                    className={`h-full rounded-full transition-all ${statusAccentBar}`}
+                    className={`h-full rounded-full transition-all ${progressBarTone}`}
                     style={{ width: `${Math.min(100, Math.max(0, run.progressPct || (run.status === 'FINISHED' ? 100 : 0)))}%` }}
                   />
                 </div>
               )}
 
               {hasLiveRateRows && (
-                <span className="inline-flex items-center gap-1.5 rounded-lg bg-slate-100/90 dark:bg-[#192235] px-2.5 py-1 font-mono text-[11px] text-slate-700 dark:text-slate-200">
+                <span className="inline-flex items-center gap-1.5 rounded-md border border-slate-200/80 dark:border-[#243047] bg-slate-50 dark:bg-[#151d2c] px-2 py-0.5 font-mono tabular-nums text-[11px] text-slate-700 dark:text-slate-200">
                   <Activity className="h-3 w-3 text-indigo-600 dark:text-indigo-400" />
                   <span>
                     <b>{fmtNum(liveActualRps, 1)}</b>
@@ -4056,7 +4122,7 @@ function RunDetailPageInner() {
               )}
 
               {activeClusterVus != null && (
-                <span className="inline-flex items-center gap-1 rounded-lg bg-slate-100/90 dark:bg-[#192235] px-2 py-1 font-mono text-[11px] text-slate-700 dark:text-slate-200">
+                <span className="inline-flex items-center gap-1 rounded-md border border-slate-200/80 dark:border-[#243047] bg-slate-50 dark:bg-[#151d2c] px-2 py-0.5 font-mono tabular-nums text-[11px] text-slate-700 dark:text-slate-200">
                   <b>{activeClusterVus}</b> VU
                 </span>
               )}
@@ -4068,7 +4134,7 @@ function RunDetailPageInner() {
               )}
 
               {!run.initializing && run.initSec != null && run.initSec >= 15 && (
-                <span className="text-[11px] text-slate-400" title="Шкала запуска и окна итогов отсчитываются от реального начала нагрузки">
+                <span className="text-[11px] text-slate-400 tabular-nums" title="Шкала запуска и окна итогов отсчитываются от реального начала нагрузки">
                   иниц. {run.initSec} с
                 </span>
               )}
@@ -4078,7 +4144,7 @@ function RunDetailPageInner() {
             <button
               type="button"
               onClick={() => setGensExpanded((v) => !v)}
-              className="inline-flex items-center gap-1.5 rounded-lg border border-slate-200 dark:border-[#2e3b58] bg-slate-50/80 dark:bg-[#161e2e] hover:bg-slate-100 dark:hover:bg-[#1d283d] px-2.5 py-1 text-xs cursor-pointer transition-colors ml-auto"
+              className="inline-flex items-center gap-1.5 rounded-lg border border-slate-200 dark:border-[#243047] bg-slate-50/80 dark:bg-[#151d2c] hover:bg-slate-100 dark:hover:bg-[#1d273b] px-2.5 py-1 text-xs tabular-nums cursor-pointer transition-colors ml-auto"
             >
               <Cpu className="h-3.5 w-3.5 text-indigo-600 dark:text-indigo-400" />
               <span className="font-semibold text-slate-800 dark:text-slate-200">Генераторы: {generators.length}</span>
@@ -4094,26 +4160,26 @@ function RunDetailPageInner() {
 
         {/* Встроенная раскрываемая таблица генераторов */}
         {gensExpanded && (
-          <div className="overflow-x-auto border-t border-slate-200 dark:border-[#26324c] bg-slate-50/30 dark:bg-[#101622] rounded-b-xl">
+          <div className="overflow-x-auto border-t border-slate-200 dark:border-[#232e44] bg-slate-50/30 dark:bg-[#0d1320] rounded-b-xl">
             <table className="w-full text-xs">
-              <thead className="bg-slate-50 dark:bg-[#151d2e] text-slate-500 border-b border-slate-100 dark:border-[#243049]">
+              <thead className={THEAD_CLS}>
                 <tr>
-                  <th className="px-3.5 py-2 text-left font-medium">Генератор</th>
-                  <th className="px-3 py-2 text-left font-medium">Состояние</th>
-                  <th className="px-3 py-2 text-left font-medium">CPU</th>
-                  <th className="px-3 py-2 text-left font-medium">RAM</th>
-                  <th className="px-3 py-2 text-right font-medium">VU</th>
-                  <th className="px-3 py-2 text-right font-medium">Итерации</th>
-                  <th className="px-3 py-2 text-right font-medium">Пропущено</th>
-                  <th className="px-3 py-2 text-left font-medium">Доля</th>
-                  <th className="px-3.5 py-2 text-left font-medium">Код выхода</th>
+                  <th className={`px-3.5 ${TH_LEFT}`}>Генератор</th>
+                  <th className={TH_LEFT}>Состояние</th>
+                  <th className={TH_LEFT}>CPU</th>
+                  <th className={TH_LEFT}>RAM</th>
+                  <th className={TH_RIGHT}>VU</th>
+                  <th className={TH_RIGHT}>Итерации</th>
+                  <th className={TH_RIGHT}>Пропущено</th>
+                  <th className={TH_LEFT}>Доля</th>
+                  <th className={`px-3.5 ${TH_LEFT}`}>Код выхода</th>
                 </tr>
               </thead>
-              <tbody className="divide-y divide-slate-100 dark:divide-[#1e273c]">
+              <tbody className={TBODY_CLS}>
                 {generators.map((g: any) => {
                   const gst = genRunStatusLabel(g.status);
                   return (
-                    <tr key={g.id} className={g.offline ? 'bg-amber-50/70 dark:bg-amber-950/30' : 'hover:bg-slate-50/70 dark:hover:bg-[#161f31]'}>
+                    <tr key={g.id} className={g.offline ? 'bg-amber-50/70 dark:bg-amber-950/30' : 'hover:bg-slate-50/70 dark:hover:bg-[#151d2c]/70'}>
                       <td className="px-3.5 py-2">
                         {g.generatorId != null ? (
                           <Link
@@ -4133,9 +4199,9 @@ function RunDetailPageInner() {
                       </td>
                       <td className="px-3 py-2">
                         <Badge variant={gst.variant}>{gst.label}</Badge>
-                        {g.k6Status && <span className="text-slate-500 ml-1.5">{g.k6Status}</span>}
+                        {g.k6Status && <span className="text-slate-500 dark:text-slate-400 ml-1.5">{g.k6Status}</span>}
                       </td>
-                      <td className="px-3 py-2">
+                      <td className="px-3 py-2 tabular-nums">
                         {g.cpu != null ? (
                           <div className="inline-flex items-center gap-1.5">
                             <span className="inline-block w-12 h-1.5 rounded-full bg-slate-200 dark:bg-slate-700 overflow-hidden">
@@ -4144,7 +4210,7 @@ function RunDetailPageInner() {
                                 style={{ width: `${Math.min(100, Math.round(g.cpu))}%` }}
                               />
                             </span>
-                            <strong className={g.cpuHot ? 'text-rose-600' : 'text-slate-800 dark:text-slate-200'}>
+                            <strong className={g.cpuHot ? 'text-rose-600 dark:text-rose-400' : 'text-slate-800 dark:text-slate-200'}>
                               {Math.round(g.cpu)}%
                             </strong>
                           </div>
@@ -4152,7 +4218,7 @@ function RunDetailPageInner() {
                           <span className="text-slate-400">—</span>
                         )}
                       </td>
-                      <td className="px-3 py-2">
+                      <td className="px-3 py-2 tabular-nums">
                         {g.memPct != null ? (
                           <div className="inline-flex items-center gap-1.5">
                             <span className="inline-block w-12 h-1.5 rounded-full bg-slate-200 dark:bg-slate-700 overflow-hidden">
@@ -4167,16 +4233,16 @@ function RunDetailPageInner() {
                           <span className="text-slate-400">—</span>
                         )}
                       </td>
-                      <td className="px-3 py-2 text-right font-mono">
+                      <td className="px-3 py-2 text-right font-mono tabular-nums text-slate-800 dark:text-slate-200">
                         {g.vus != null ? (g.vusMax != null ? `${g.vus} / ${g.vusMax}` : g.vus) : '—'}
                       </td>
-                      <td className="px-3 py-2 text-right font-mono">{g.iterations ?? '—'}</td>
-                      <td className="px-3 py-2 text-right font-mono">{g.dropped ?? '—'}</td>
-                      <td className="px-3 py-2 whitespace-nowrap text-slate-600 dark:text-slate-300">
-                        <code className="bg-slate-100 dark:bg-slate-800 px-1 rounded">{g.segment}</code>{' '}
+                      <td className="px-3 py-2 text-right font-mono tabular-nums text-slate-800 dark:text-slate-200">{g.iterations ?? '—'}</td>
+                      <td className="px-3 py-2 text-right font-mono tabular-nums text-slate-800 dark:text-slate-200">{g.dropped ?? '—'}</td>
+                      <td className="px-3 py-2 whitespace-nowrap text-slate-600 dark:text-slate-300 tabular-nums">
+                        <code className="bg-slate-100 dark:bg-[#1a2336] px-1 rounded">{g.segment}</code>{' '}
                         {g.weight != null && <span>вес {g.weight}</span>}
                       </td>
-                      <td className="px-3.5 py-2">
+                      <td className="px-3.5 py-2 tabular-nums text-slate-700 dark:text-slate-200">
                         <span>{g.exitCode ?? '—'}</span>
                         {g.exitCode === 99 && (
                           <Badge variant="warning" className="ml-1.5">
@@ -4184,7 +4250,7 @@ function RunDetailPageInner() {
                           </Badge>
                         )}
                         {g.droppedLogLines > 0 && (
-                          <span className="text-slate-400 ml-1">· строк лога отброшено: {g.droppedLogLines}</span>
+                          <span className="text-slate-400 ml-1">· лог отброшен: {g.droppedLogLines}</span>
                         )}
                       </td>
                     </tr>
@@ -4227,20 +4293,22 @@ function RunDetailPageInner() {
           ? generators.reduce((acc: number, g: any) => acc + (Number(g?.vusMax) || 0), 0)
           : (lastM?.vusMax ?? null);
         return (
-          <Card className="p-3.5 border-indigo-300 dark:border-indigo-500/45 bg-indigo-50/55 dark:bg-indigo-950/25">
+          <Card className="p-3.5 border-l-3 border-l-indigo-500 space-y-2">
             <div className="flex flex-wrap items-center justify-between gap-3">
-              <div className="flex flex-wrap items-center gap-2.5">
-                <span className="inline-flex items-center gap-1.5 text-xs font-bold text-indigo-950 dark:text-indigo-100">
+              <div className="flex flex-wrap items-center gap-2">
+                <span className="inline-flex items-center gap-1.5 text-xs font-semibold text-slate-900 dark:text-slate-100">
                   <Gauge className="h-4 w-4 text-indigo-600 dark:text-indigo-400" />
                   Управление нагрузкой (VU)
                 </span>
-                <Badge variant="info">externally-controlled</Badge>
+                <Badge variant="info" dot pulse>
+                  externally-controlled
+                </Badge>
                 {generators.length > 1 && (
                   <Badge variant="neutral">{generators.length} ген. (суммарно)</Badge>
                 )}
                 {activeClusterVus != null && (
-                  <span className="text-xs font-mono text-slate-700 dark:text-slate-300">
-                    сейчас: <b>{activeClusterVus}</b>
+                  <span className="text-xs font-mono tabular-nums text-slate-600 dark:text-slate-300">
+                    сейчас: <b className="text-slate-900 dark:text-slate-100">{activeClusterVus}</b>
                     {clusterVusMax != null ? ` / макс. ${clusterVusMax} VU` : ' VU'}
                   </span>
                 )}
@@ -4266,7 +4334,7 @@ function RunDetailPageInner() {
                   Продолжить
                 </Button>
 
-                <div className="h-4 w-px bg-indigo-200 dark:bg-indigo-500/30 mx-0.5 hidden sm:block" />
+                <div className="h-3.5 w-px bg-slate-200 dark:bg-[#243047] mx-0.5 hidden sm:block" />
 
                 <div className="inline-flex items-center gap-1">
                   {([-50, -10, 10, 50] as const).map((delta) => (
@@ -4282,7 +4350,7 @@ function RunDetailPageInner() {
                             : next;
                         });
                       }}
-                      className="rounded-md border border-indigo-200 dark:border-indigo-500/40 bg-white dark:bg-[#192236] px-2 py-1 text-xs font-mono font-semibold text-indigo-800 dark:text-indigo-200 hover:bg-indigo-100 dark:hover:bg-indigo-500/25 cursor-pointer disabled:opacity-50"
+                      className="rounded-md border border-slate-200 dark:border-[#2d3a54] bg-slate-50 dark:bg-[#151d2c] px-2 py-0.5 text-[11px] font-mono tabular-nums font-medium text-slate-700 dark:text-slate-200 hover:bg-slate-100 dark:hover:bg-[#1d273b] cursor-pointer disabled:opacity-50"
                     >
                       {delta > 0 ? `+${delta}` : delta}
                     </button>
@@ -4302,7 +4370,7 @@ function RunDetailPageInner() {
                         controlMut.mutate({ action: 'scale', vus: Math.max(0, Math.round(Number(vuInput) || 0)) });
                       }
                     }}
-                    className="h-8 w-24 font-mono text-xs bg-white dark:bg-[#0f1523]"
+                    className="h-7.5 w-22 font-mono tabular-nums text-xs text-right px-2"
                   />
                   <Button
                     variant="primary"
@@ -4316,6 +4384,10 @@ function RunDetailPageInner() {
                   </Button>
                 </div>
               </div>
+            </div>
+
+            <div className="text-[11px] text-slate-500 dark:text-slate-400">
+              Профиль использует нативный executor k6 <code className="font-mono text-slate-700 dark:text-slate-300">externally-controlled</code> (общий пул VU). Для раздельных ползунков оп/с по каждому методу включайте «Живое управление по методам» при запуске.
             </div>
           </Card>
         );
@@ -4399,7 +4471,7 @@ function RunDetailPageInner() {
               <Icon className="h-4 w-4" />
               <span>{t.label}</span>
               {t.badge && (
-                <span className={`rounded-full px-1.5 py-0.5 text-[10px] font-bold leading-none ${t.badge.cls}`}>
+                <span className={`rounded-full px-1.5 py-0.5 text-[10px] font-bold leading-none tabular-nums ${t.badge.cls}`}>
                   {t.badge.text}
                 </span>
               )}
@@ -4412,35 +4484,24 @@ function RunDetailPageInner() {
       {tab === 'metrics' && (
         <div className="space-y-3">
           <div className="flex flex-wrap items-center justify-between gap-2">
-            <span className="text-xs text-slate-500">{metricPhaseText}</span>
+            <span className="text-xs text-slate-500 dark:text-slate-400 tabular-nums">{metricPhaseText}</span>
             <div className="flex flex-wrap items-center gap-2 ml-auto">
-              <span className="text-[11px] text-slate-400">Таблица:</span>
-              <div className="inline-flex rounded-lg border border-slate-300 bg-white overflow-hidden">
-                {(
-                  [
-                    ['window', 'Последняя минута'],
-                    ['all', 'Весь тест'],
-                  ] as const
-                ).map(([rKey, rLabel]) => (
-                  <button
-                    key={rKey}
-                    type="button"
-                    onClick={() => {
-                      setMetricRange(rKey);
-                      try {
-                        localStorage.setItem('k6lab.metricRange', rKey);
-                      } catch {
-                        /* ignore */
-                      }
-                    }}
-                    className={`px-2.5 py-1 text-xs font-medium border-r last:border-r-0 border-slate-200 cursor-pointer ${
-                      metricRange === rKey ? 'bg-slate-800 text-white' : 'text-slate-600 hover:bg-slate-50'
-                    }`}
-                  >
-                    {rLabel}
-                  </button>
-                ))}
-              </div>
+              <SegmentedControl<'window' | 'all'>
+                size="xs"
+                value={metricRange}
+                onChange={(rKey) => {
+                  setMetricRange(rKey);
+                  try {
+                    localStorage.setItem('k6lab.metricRange', rKey);
+                  } catch {
+                    /* ignore */
+                  }
+                }}
+                options={[
+                  { value: 'window', label: 'Последняя минута' },
+                  { value: 'all', label: 'Весь тест' },
+                ]}
+              />
               {grafanaUrl && (
                 <a href={grafanaUrl} target="_blank" rel="noreferrer">
                   <Button variant="outline" size="xs">
@@ -4453,8 +4514,8 @@ function RunDetailPageInner() {
           </div>
 
           {!isTerminal && lastM?.autoStopPending && (
-            <div className="rounded-xl border border-amber-300 bg-amber-50 px-3.5 py-2 text-xs text-amber-950 flex items-center gap-2">
-              <AlertTriangle className="h-4 w-4 text-amber-600 shrink-0" />
+            <div className="rounded-xl border border-amber-300 bg-amber-50 dark:border-amber-500/40 dark:bg-amber-950/30 px-3.5 py-2 text-xs text-amber-950 dark:text-amber-200 flex items-center gap-2 tabular-nums">
+              <AlertTriangle className="h-4 w-4 text-amber-600 dark:text-amber-400 shrink-0" />
               <span>
                 {lastM.autoStopPending.stopAfterStep > lastM.autoStopPending.triggerStep ? (
                   <>
@@ -4484,20 +4545,20 @@ function RunDetailPageInner() {
           <Card className="overflow-hidden">
             <div className="overflow-x-auto">
               <table className="w-full text-xs">
-                <thead className="bg-slate-50 text-slate-500 border-b border-slate-200">
+                <thead className={THEAD_CLS}>
                   <tr>
-                    <th className="px-3.5 py-2 text-left font-medium">Операция</th>
-                    <th className="px-3 py-2 text-left font-medium">Интенсивность факт / план, оп/с</th>
-                    <th className="px-3 py-2 text-left font-medium">Время ответа / SLA</th>
-                    <th className="px-3 py-2 text-left font-medium">Ошибки / порог</th>
-                    <th className="px-3 py-2 text-left font-medium">Dropped</th>
-                    <th className="px-3.5 py-2 text-left font-medium">Нарушения</th>
+                    <th className={`px-3.5 ${TH_LEFT}`}>Операция</th>
+                    <th className={TH_LEFT}>Интенсивность факт / план, оп/с</th>
+                    <th className={TH_LEFT}>Время ответа / SLA</th>
+                    <th className={TH_LEFT}>Ошибки / порог</th>
+                    <th className={TH_LEFT}>Dropped</th>
+                    <th className={`px-3.5 ${TH_LEFT}`}>Нарушения</th>
                   </tr>
                 </thead>
-                <tbody className="divide-y divide-slate-100">
+                <tbody className={TBODY_CLS}>
                   {currentTableRows.length === 0 ? (
                     <tr>
-                      <td colSpan={6} className="px-3.5 py-3 text-slate-400">
+                      <td colSpan={6} className="px-3.5 py-3 text-slate-400 dark:text-slate-500">
                         Нет данных
                       </td>
                     </tr>
@@ -4521,9 +4582,16 @@ function RunDetailPageInner() {
                       const rateRatio = r.target > 0 ? Math.min(100, Math.round((Number(r.actual || 0) / Number(r.target)) * 100)) : 0;
                       const slaRatio = r.sla > 0 ? Math.round((Number(r.pct || 0) / Number(r.sla)) * 100) : 0;
                       return (
-                        <tr key={r.op} className={r.violation ? 'bg-rose-50/70 dark:bg-rose-950/25' : ''}>
-                          <td className="px-3.5 py-2 font-semibold text-slate-900 dark:text-slate-100">{r.op}</td>
-                          <td className="px-3 py-2 font-mono">
+                        <tr
+                          key={r.op}
+                          className={
+                            r.violation
+                              ? 'bg-rose-50/70 dark:bg-rose-950/25'
+                              : 'hover:bg-slate-50/70 dark:hover:bg-[#151d2c]/60'
+                          }
+                        >
+                          <td className="px-3.5 py-2 font-mono font-semibold text-slate-900 dark:text-slate-100">{r.op}</td>
+                          <td className="px-3 py-2 font-mono tabular-nums text-slate-800 dark:text-slate-200">
                             <div>
                               {fmtNum(r.actual, 1)} / {fmtNum(r.target, 1)}
                             </div>
@@ -4536,7 +4604,7 @@ function RunDetailPageInner() {
                               </div>
                             )}
                           </td>
-                          <td className="px-3 py-2 font-mono">
+                          <td className="px-3 py-2 font-mono tabular-nums text-slate-800 dark:text-slate-200">
                             <div>
                               {fmtNum(r.pct, 0)} / {r.sla} мс (p{r.pctN})
                             </div>
@@ -4551,10 +4619,10 @@ function RunDetailPageInner() {
                               </div>
                             )}
                           </td>
-                          <td className="px-3 py-2 font-mono">
+                          <td className="px-3 py-2 font-mono tabular-nums text-slate-800 dark:text-slate-200">
                             {fmtNum(r.err, 2)} / {r.maxErr} %
                           </td>
-                          <td className="px-3 py-2 font-mono">{dropTxt}</td>
+                          <td className="px-3 py-2 font-mono tabular-nums text-slate-700 dark:text-slate-300">{dropTxt}</td>
                           <td className="px-3.5 py-2">
                             {reasonsTxt ? (
                               <span className="font-semibold text-rose-600 dark:text-rose-400">{reasonsTxt}</span>
@@ -4575,24 +4643,24 @@ function RunDetailPageInner() {
           {currentCustomChecks.length > 0 && (
             <Card className="overflow-hidden">
               <CardHeader className="py-2">
-                <span className="text-xs font-semibold flex items-center gap-1.5">
-                  <Gauge className="h-3.5 w-3.5 text-indigo-600" />
+                <span className="text-xs font-semibold text-slate-900 dark:text-slate-100 flex items-center gap-1.5">
+                  <Gauge className="h-3.5 w-3.5 text-indigo-600 dark:text-indigo-400" />
                   Кастомные метрики Prometheus (SLA и Автостоп)
                 </span>
               </CardHeader>
               <div className="overflow-x-auto">
                 <table className="w-full text-xs">
-                  <thead className="bg-slate-50 text-slate-500 border-b border-slate-200">
+                  <thead className={THEAD_CLS}>
                     <tr>
-                      <th className="px-3.5 py-2 text-left font-medium">Метрика</th>
-                      <th className="px-3 py-2 text-left font-medium">Текущее значение</th>
-                      <th className="px-3 py-2 text-left font-medium">Порог</th>
-                      <th className="px-3 py-2 text-left font-medium">Серия / хост</th>
-                      <th className="px-3 py-2 text-left font-medium">Контроль</th>
-                      <th className="px-3.5 py-2 text-left font-medium">Статус</th>
+                      <th className={`px-3.5 ${TH_LEFT}`}>Метрика</th>
+                      <th className={TH_LEFT}>Текущее значение</th>
+                      <th className={TH_LEFT}>Порог</th>
+                      <th className={TH_LEFT}>Серия / хост</th>
+                      <th className={TH_LEFT}>Контроль</th>
+                      <th className={`px-3.5 ${TH_LEFT}`}>Статус</th>
                     </tr>
                   </thead>
-                  <tbody className="divide-y divide-slate-100">
+                  <tbody className={TBODY_CLS}>
                     {currentCustomChecks.map((c: any, idx: number) => {
                       const isObs = !c.stepSla && !c.autoStop;
                       const valTxt =
@@ -4608,14 +4676,21 @@ function RunDetailPageInner() {
                               ? 'Автостоп'
                               : 'Только наблюдение';
                       return (
-                        <tr key={idx} className={!isObs && c.violation ? 'bg-rose-50/70 dark:bg-rose-950/30' : ''}>
-                          <td className="px-3.5 py-2 font-semibold text-slate-900">{c.name}</td>
-                          <td className="px-3 py-2 font-mono">{valTxt}</td>
-                          <td className="px-3 py-2 font-mono">
+                        <tr
+                          key={idx}
+                          className={
+                            !isObs && c.violation
+                              ? 'bg-rose-50/70 dark:bg-rose-950/30'
+                              : 'hover:bg-slate-50/70 dark:hover:bg-[#151d2c]/60'
+                          }
+                        >
+                          <td className="px-3.5 py-2 font-semibold text-slate-900 dark:text-slate-100">{c.name}</td>
+                          <td className="px-3 py-2 font-mono tabular-nums text-slate-800 dark:text-slate-200">{valTxt}</td>
+                          <td className="px-3 py-2 font-mono tabular-nums text-slate-700 dark:text-slate-300">
                             {isObs ? '—' : c.thresholdText || `${c.cmp} ${c.threshold}${c.unit ? ` ${c.unit}` : ''}`}
                           </td>
-                          <td className="px-3 py-2 text-slate-500">{c.worstSeries || '—'}</td>
-                          <td className="px-3 py-2">{role}</td>
+                          <td className="px-3 py-2 text-slate-500 dark:text-slate-400">{c.worstSeries || '—'}</td>
+                          <td className="px-3 py-2 text-slate-700 dark:text-slate-300">{role}</td>
                           <td className="px-3.5 py-2">
                             {c.value == null ? (
                               <Badge variant="default">нет данных</Badge>
@@ -4742,9 +4817,6 @@ function RunDetailPageInner() {
       {/* ==================== Вкладка 2: Системные метрики ==================== */}
       {tab === 'system' && (
         <div className="space-y-3">
-          <p className="text-xs text-slate-500">
-            Состояние самого k6 по всем генераторам: задействованные и доступные VU, а также пропущенные итерации (dropped).
-          </p>
           {!parsedMetrics.hasData ? (
             <Card className="p-8 text-center text-xs text-slate-400">Ожидание данных из Prometheus…</Card>
           ) : (
@@ -4973,83 +5045,62 @@ function RunDetailPageInner() {
               return (
                 <>
                   {!resData.terminal && !resData.livePreview && (
-                    <div className="rounded-xl border border-slate-200 bg-slate-50 px-4 py-3 text-xs text-slate-600">
+                    <div className="rounded-xl border border-slate-200 dark:border-[#232e44] bg-slate-50 dark:bg-[#111723] px-4 py-3 text-xs text-slate-600 dark:text-slate-300">
                       Тест ещё не запущен — предварительные итоги по ступеням появятся сразу после начала нагрузки.
                     </div>
                   )}
 
                   {/* Единая лаконичная шапка вкладки результатов: подвкладки + онлайн-индикатор + окно + Мастер выгрузки */}
                   {(resData.terminal || resData.livePreview) && (
-                    <Card className="p-2.5 flex flex-wrap items-center justify-between gap-2.5">
+                    <div className="flex flex-wrap items-center justify-between gap-2.5">
                       <div className="flex flex-wrap items-center gap-2">
-                        <div className="inline-flex flex-wrap items-center rounded-lg border border-slate-200 dark:border-[#2c3854] bg-slate-50 dark:bg-[#141c2c] p-0.5 gap-0.5">
-                          <button
-                            type="button"
-                            onClick={() => setResultsSubTab('summary')}
-                            className={`inline-flex items-center gap-1.5 rounded-md px-3 py-1.5 text-xs font-semibold transition-colors cursor-pointer ${
-                              resultsSubTab === 'summary'
-                                ? 'bg-indigo-600 text-white shadow-2xs'
-                                : 'text-slate-600 dark:text-slate-300 hover:text-slate-900 dark:hover:text-white hover:bg-slate-100 dark:hover:bg-slate-800'
-                            }`}
-                          >
-                            <span>Сводка и ступени</span>
-                            {resultSteps.length > 0 && (
-                              <span className="opacity-75 font-mono text-[10px]">{resultSteps.length}</span>
-                            )}
-                          </button>
-                          <button
-                            type="button"
-                            onClick={() => setResultsSubTab('charts')}
-                            className={`inline-flex items-center gap-1.5 rounded-md px-3 py-1.5 text-xs font-semibold transition-colors cursor-pointer ${
-                              resultsSubTab === 'charts'
-                                ? 'bg-indigo-600 text-white shadow-2xs'
-                                : 'text-slate-600 dark:text-slate-300 hover:text-slate-900 dark:hover:text-white hover:bg-slate-100 dark:hover:bg-slate-800'
-                            }`}
-                          >
-                            <BarChart3 className="h-3.5 w-3.5" />
-                            <span>Графики отчёта</span>
-                            {(resData.chartsCount != null || allReportCharts.length > 0) && (
-                              <span className="opacity-75 font-mono text-[10px]">
-                                {allReportCharts.length > 0
+                        <SegmentedControl<'summary' | 'charts' | 'generators'>
+                          value={resultsSubTab}
+                          onChange={setResultsSubTab}
+                          options={[
+                            {
+                              value: 'summary',
+                              label: 'Сводка и ступени',
+                              count: resultSteps.length > 0 ? resultSteps.length : undefined,
+                            },
+                            {
+                              value: 'charts',
+                              label: 'Графики отчёта',
+                              count:
+                                allReportCharts.length > 0
                                   ? `${includedChartsCount}/${allReportCharts.length}`
-                                  : resData.chartsCount}
-                              </span>
-                            )}
-                          </button>
-                          {resData.terminal && resultGens.length > 0 && (
-                            <button
-                              type="button"
-                              onClick={() => setResultsSubTab('generators')}
-                              className={`inline-flex items-center gap-1.5 rounded-md px-3 py-1.5 text-xs font-semibold transition-colors cursor-pointer ${
-                                resultsSubTab === 'generators'
-                                  ? 'bg-indigo-600 text-white shadow-2xs'
-                                  : 'text-slate-600 dark:text-slate-300 hover:text-slate-900 dark:hover:text-white hover:bg-slate-100 dark:hover:bg-slate-800'
-                              }`}
-                            >
-                              <Cpu className="h-3.5 w-3.5" />
-                              <span>Генераторы</span>
-                              <span className="opacity-75 font-mono text-[10px]">{resultGens.length}</span>
-                            </button>
-                          )}
-                        </div>
+                                  : resData.chartsCount != null
+                                    ? resData.chartsCount
+                                    : undefined,
+                            },
+                            ...(resData.terminal && resultGens.length > 0
+                              ? [
+                                  {
+                                    value: 'generators' as const,
+                                    label: 'Генераторы',
+                                    count: resultGens.length,
+                                  },
+                                ]
+                              : []),
+                          ]}
+                        />
 
                         {resData.livePreview && (
-                          <span
-                            className="inline-flex items-center gap-1.5 rounded-lg border border-sky-200 dark:border-sky-800 bg-sky-50 dark:bg-sky-950/50 px-2.5 py-1 text-[11px] font-medium text-sky-900 dark:text-sky-200"
+                          <Badge
+                            variant="info"
+                            dot
+                            pulse
                             title="Тест выполняется: показан актуальный промежуточный срез. Экспорт отчёта уже доступен."
                           >
-                            <span className="h-2 w-2 rounded-full bg-indigo-600 animate-pulse shrink-0" />
-                            <span>
-                              Онлайн-срез
-                              {resData.data?.computedAt ? ` · ${fmtTimeOnly(resData.data.computedAt)}` : ''}
-                            </span>
-                          </span>
+                            Онлайн-срез
+                            {resData.data?.computedAt ? ` · ${fmtTimeOnly(resData.data.computedAt)}` : ''}
+                          </Badge>
                         )}
                       </div>
 
                       <div className="flex flex-wrap items-center gap-2">
                         {fetchingResults && !refreshingResults && (
-                          <span className="text-[11px] text-indigo-600 animate-pulse">Обновление…</span>
+                          <span className="text-[11px] text-indigo-600 dark:text-indigo-400 animate-pulse">Обновление…</span>
                         )}
 
                         {baseStartMs > 0 && (
@@ -5057,12 +5108,12 @@ function RunDetailPageInner() {
                             <button
                               type="button"
                               onClick={() => setReportWindowOpen((v) => !v)}
-                              className={`inline-flex items-center gap-1.5 px-2.5 py-1.5 text-xs font-medium border transition-colors cursor-pointer ${
+                              className={`inline-flex items-center gap-1.5 h-8 px-2.5 text-xs font-medium tabular-nums border transition-colors cursor-pointer ${
                                 isWindowShifted
-                                  ? 'rounded-l-lg border-indigo-300 bg-indigo-50 text-indigo-800 hover:bg-indigo-100 dark:border-indigo-700 dark:bg-indigo-950/60 dark:text-indigo-200'
+                                  ? 'rounded-l-lg border-indigo-400/70 bg-white text-indigo-700 hover:bg-slate-50 dark:border-indigo-500/50 dark:bg-[#151d2c] dark:text-indigo-300'
                                   : reportWindowOpen
-                                    ? 'rounded-lg border-indigo-400 bg-indigo-50/70 text-indigo-800 dark:border-indigo-600 dark:bg-indigo-950/40 dark:text-indigo-200'
-                                    : 'rounded-lg border-slate-300 bg-white text-slate-700 hover:bg-slate-100 dark:border-[#344262] dark:bg-[#192132] dark:text-slate-200 dark:hover:bg-slate-800'
+                                    ? 'rounded-lg border-indigo-400 bg-white text-indigo-700 dark:border-indigo-500 dark:bg-[#151d2c] dark:text-indigo-200'
+                                    : 'rounded-lg border-slate-200 bg-white text-slate-700 hover:bg-slate-50 dark:border-[#2d3a54] dark:bg-[#151d2c] dark:text-slate-200 dark:hover:bg-[#1d273b]'
                               }`}
                               title="Выбрать временной интервал для расчёта таблиц ступеней и графиков на экране"
                             >
@@ -5086,7 +5137,7 @@ function RunDetailPageInner() {
                               <button
                                 type="button"
                                 onClick={() => commitReportWindowOffsets(0, 0)}
-                                className="inline-flex items-center justify-center px-1.5 py-1.5 text-xs border border-l-0 border-indigo-300 rounded-r-lg bg-indigo-50 text-indigo-700 hover:bg-indigo-100 dark:border-indigo-700 dark:bg-indigo-950/60 dark:text-indigo-300 cursor-pointer"
+                                className="inline-flex items-center justify-center h-8 px-1.5 text-xs border border-l-0 border-indigo-400/70 rounded-r-lg bg-white text-indigo-700 hover:bg-slate-50 dark:border-indigo-500/50 dark:bg-[#151d2c] dark:text-indigo-300 cursor-pointer"
                                 title="Сбросить диапазон на весь прогон"
                               >
                                 <X className="h-3.5 w-3.5" />
@@ -5111,14 +5162,14 @@ function RunDetailPageInner() {
                           )}
                         </Button>
 
-                        <div className="inline-flex rounded-lg border border-slate-300 dark:border-[#344262] bg-white dark:bg-[#192132] overflow-hidden text-xs">
+                        <div className="inline-flex rounded-lg border border-slate-200 dark:border-[#2d3a54] bg-white dark:bg-[#151d2c] overflow-hidden text-xs">
                           <button
                             type="button"
                             disabled={Boolean(exportingFormat)}
                             onClick={() =>
                               void handleExportAction(buildReportHref(`/runs/${run.id}/report.docx`), 'download', 'Word')
                             }
-                            className="inline-flex items-center gap-1 px-2.5 py-1.5 font-medium text-slate-700 dark:text-slate-200 hover:bg-slate-100 dark:hover:bg-slate-800 border-r border-slate-200 dark:border-[#2c3955] cursor-pointer disabled:opacity-50"
+                            className="inline-flex items-center gap-1 h-8 px-2.5 font-medium text-slate-700 dark:text-slate-200 hover:bg-slate-50 dark:hover:bg-[#1d273b] border-r border-slate-200 dark:border-[#243047] cursor-pointer disabled:opacity-50"
                             title="Быстро скачать документ Word (.docx)"
                           >
                             <Download className="h-3.5 w-3.5 text-blue-600 dark:text-blue-400" />
@@ -5130,7 +5181,7 @@ function RunDetailPageInner() {
                             onClick={() =>
                               void handleExportAction(buildReportHref(`/runs/${run.id}/report.pdf`), 'download', 'PDF')
                             }
-                            className="inline-flex items-center gap-1 px-2.5 py-1.5 font-medium text-slate-700 dark:text-slate-200 hover:bg-slate-100 dark:hover:bg-slate-800 border-r border-slate-200 dark:border-[#2c3955] cursor-pointer disabled:opacity-50"
+                            className="inline-flex items-center gap-1 h-8 px-2.5 font-medium text-slate-700 dark:text-slate-200 hover:bg-slate-50 dark:hover:bg-[#1d273b] border-r border-slate-200 dark:border-[#243047] cursor-pointer disabled:opacity-50"
                             title="Быстро скачать PDF-отчёт (A4 альбомный)"
                           >
                             <FileText className="h-3.5 w-3.5 text-rose-600 dark:text-rose-400" />
@@ -5146,7 +5197,7 @@ function RunDetailPageInner() {
                                 'HTML'
                               )
                             }
-                            className="inline-flex items-center gap-1 px-2.5 py-1.5 font-medium text-slate-700 dark:text-slate-200 hover:bg-slate-100 dark:hover:bg-slate-800 border-r border-slate-200 dark:border-[#2c3955] cursor-pointer disabled:opacity-50"
+                            className="inline-flex items-center gap-1 h-8 px-2.5 font-medium text-slate-700 dark:text-slate-200 hover:bg-slate-50 dark:hover:bg-[#1d273b] border-r border-slate-200 dark:border-[#243047] cursor-pointer disabled:opacity-50"
                             title="Быстро скачать автономный HTML-файл"
                           >
                             <FileCode className="h-3.5 w-3.5 text-indigo-600 dark:text-indigo-400" />
@@ -5156,7 +5207,7 @@ function RunDetailPageInner() {
                             type="button"
                             disabled={Boolean(exportingFormat)}
                             onClick={() => void handleDownloadMarkdownReport()}
-                            className="inline-flex items-center gap-1 px-2 py-1.5 font-medium text-slate-700 dark:text-slate-200 hover:bg-slate-100 dark:hover:bg-slate-800 border-r border-slate-200 dark:border-[#2c3955] cursor-pointer disabled:opacity-50"
+                            className="inline-flex items-center gap-1 h-8 px-2 font-medium text-slate-700 dark:text-slate-200 hover:bg-slate-50 dark:hover:bg-[#1d273b] border-r border-slate-200 dark:border-[#243047] cursor-pointer disabled:opacity-50"
                             title="Скачать файл Markdown (.md)"
                           >
                             <FileDown className="h-3.5 w-3.5 text-emerald-600 dark:text-emerald-400" />
@@ -5166,7 +5217,7 @@ function RunDetailPageInner() {
                             type="button"
                             disabled={copyingMd}
                             onClick={() => void handleCopyMarkdownReport()}
-                            className="inline-flex items-center gap-1 px-2.5 py-1.5 font-medium text-slate-700 dark:text-slate-200 hover:bg-slate-100 dark:hover:bg-slate-800 cursor-pointer disabled:opacity-50"
+                            className="inline-flex items-center gap-1 h-8 px-2.5 font-medium text-slate-700 dark:text-slate-200 hover:bg-slate-50 dark:hover:bg-[#1d273b] cursor-pointer disabled:opacity-50"
                             title="Скопировать готовый Markdown-отчёт в буфер обмена для Jira / Confluence"
                           >
                             <ClipboardCheck className="h-3.5 w-3.5 text-emerald-600 dark:text-emerald-400" />
@@ -5184,13 +5235,13 @@ function RunDetailPageInner() {
                           <RefreshCw className="h-3.5 w-3.5" />
                         </Button>
                       </div>
-                    </Card>
+                    </div>
                   )}
 
                   {/* Активный баннер выбранного временного окна (когда панель свёрнута) */}
                   {isWindowShifted && !reportWindowOpen && baseStartMs > 0 && (
-                    <div className="rounded-xl border border-indigo-200 bg-indigo-50/80 dark:border-indigo-800/70 dark:bg-indigo-950/35 px-3.5 py-2 flex flex-wrap items-center justify-between gap-2 text-xs">
-                      <div className="flex flex-wrap items-center gap-2 text-indigo-950 dark:text-indigo-200">
+                    <div className="rounded-xl border border-slate-200 dark:border-[#232e44] border-l-3 border-l-indigo-500 bg-white dark:bg-[#111723] px-3.5 py-2 flex flex-wrap items-center justify-between gap-2 text-xs">
+                      <div className="flex flex-wrap items-center gap-2 text-slate-800 dark:text-slate-200 tabular-nums">
                         <Clock className="h-3.5 w-3.5 text-indigo-600 dark:text-indigo-400 shrink-0" />
                         <span>
                           <strong>Выбранный диапазон:</strong>{' '}
@@ -5228,7 +5279,7 @@ function RunDetailPageInner() {
 
                   {/* Интерактивная панель сдвига начала и конца для формирования отчёта */}
                   {reportWindowOpen && baseStartMs > 0 && (
-                    <Card className="p-3.5 space-y-3 border-indigo-200/90 dark:border-indigo-800/60">
+                    <Card className="p-3.5 space-y-3 border-l-3 border-l-indigo-500">
                       <div className="flex flex-wrap items-center justify-between gap-2">
                         <div className="flex flex-wrap items-center gap-2">
                           <span className="text-xs font-semibold text-slate-900 dark:text-slate-100 flex items-center gap-1.5">
@@ -5420,7 +5471,7 @@ function RunDetailPageInner() {
                           />
                         </div>
 
-                        <div className="flex flex-wrap items-center justify-between gap-2 text-[11px] text-slate-500 mt-1">
+                        <div className="flex flex-wrap items-center justify-between gap-2 text-[11px] text-slate-500 dark:text-slate-400 mt-1 tabular-nums">
                           <span>Старт теста: {fmtTimeOnly(new Date(baseStartMs).toISOString())}</span>
                           <span className="font-medium text-indigo-700 dark:text-indigo-300">
                             {hasPendingWindowChanges ? (
@@ -5446,15 +5497,17 @@ function RunDetailPageInner() {
                       </div>
 
                       {/* Понятный выбор даты и времени От / До (без технических отрицательных смещений) */}
-                      <div className="grid grid-cols-1 lg:grid-cols-2 gap-3">
-                        <div className="rounded-lg border border-slate-200 dark:border-[#2a3550] bg-slate-50/70 dark:bg-[#141b2b] p-2.5 space-y-2">
+                      <div className="grid grid-cols-1 lg:grid-cols-2 gap-3 pt-2 border-t border-slate-100 dark:border-[#1e283c]">
+                        <div className="space-y-1.5">
                           <div className="flex items-center justify-between text-xs">
-                            <span className="font-semibold text-slate-800 dark:text-slate-200">От (начало окна)</span>
+                            <span className="text-[11px] font-semibold uppercase tracking-wider text-slate-600 dark:text-slate-300">
+                              От (начало окна)
+                            </span>
                             {draftStartOffsetSec !== 0 ? (
                               <button
                                 type="button"
                                 onClick={() => updateDraftWindowOffsets(0, draftEndOffsetSec)}
-                                className="text-[11px] text-indigo-600 dark:text-indigo-400 hover:underline cursor-pointer"
+                                className="text-[11px] tabular-nums text-indigo-600 dark:text-indigo-400 hover:underline cursor-pointer"
                               >
                                 К старту теста ({fmtSignedOffset(draftStartOffsetSec)})
                               </button>
@@ -5473,7 +5526,7 @@ function RunDetailPageInner() {
                                 updateDraftWindowOffsets(nextS, draftEndOffsetSec);
                               }
                             }}
-                            className="h-8 w-full rounded-lg border border-slate-300 dark:border-[#344262] bg-white dark:bg-[#0d121d] px-2.5 text-xs font-mono text-slate-900 dark:text-slate-100"
+                            className="h-8 w-full rounded-lg border border-slate-200 dark:border-[#2d3a54] bg-white dark:bg-[#0b0f18] px-2.5 text-xs font-mono tabular-nums text-slate-900 dark:text-slate-100 focus:border-indigo-500 focus:outline-none"
                           />
                           <div className="flex flex-wrap items-center gap-1">
                             {[
@@ -5490,7 +5543,7 @@ function RunDetailPageInner() {
                                 onClick={() =>
                                   updateDraftWindowOffsets(draftStartOffsetSec + Number(delta), draftEndOffsetSec)
                                 }
-                                className="px-2 py-0.5 rounded border border-slate-200 dark:border-[#32405f] bg-white dark:bg-[#1b2437] hover:border-indigo-400 text-[11px] font-mono text-slate-700 dark:text-slate-200 cursor-pointer"
+                                className="px-2 py-0.5 rounded border border-slate-200 dark:border-[#243047] bg-slate-50 dark:bg-[#151d2c] hover:border-indigo-400 text-[11px] font-mono tabular-nums text-slate-700 dark:text-slate-200 cursor-pointer"
                               >
                                 {lbl}
                               </button>
@@ -5498,16 +5551,16 @@ function RunDetailPageInner() {
                           </div>
                         </div>
 
-                        <div className="rounded-lg border border-slate-200 dark:border-[#2a3550] bg-slate-50/70 dark:bg-[#141b2b] p-2.5 space-y-2">
+                        <div className="space-y-1.5">
                           <div className="flex items-center justify-between text-xs">
-                            <span className="font-semibold text-slate-800 dark:text-slate-200">
+                            <span className="text-[11px] font-semibold uppercase tracking-wider text-slate-600 dark:text-slate-300">
                               До ({resData.terminal ? 'конец окна' : 'верхняя граница среза'})
                             </span>
                             {draftEndOffsetSec !== 0 ? (
                               <button
                                 type="button"
                                 onClick={() => updateDraftWindowOffsets(draftStartOffsetSec, 0)}
-                                className="text-[11px] text-indigo-600 dark:text-indigo-400 hover:underline cursor-pointer"
+                                className="text-[11px] tabular-nums text-indigo-600 dark:text-indigo-400 hover:underline cursor-pointer"
                               >
                                 {resData.terminal ? 'К финишу теста' : 'К текущему моменту'}
                               </button>
@@ -5528,7 +5581,7 @@ function RunDetailPageInner() {
                                 updateDraftWindowOffsets(draftStartOffsetSec, nextE);
                               }
                             }}
-                            className="h-8 w-full rounded-lg border border-slate-300 dark:border-[#344262] bg-white dark:bg-[#0d121d] px-2.5 text-xs font-mono text-slate-900 dark:text-slate-100"
+                            className="h-8 w-full rounded-lg border border-slate-200 dark:border-[#2d3a54] bg-white dark:bg-[#0b0f18] px-2.5 text-xs font-mono tabular-nums text-slate-900 dark:text-slate-100 focus:border-indigo-500 focus:outline-none"
                           />
                           <div className="flex flex-wrap items-center gap-1">
                             {[
@@ -5545,7 +5598,7 @@ function RunDetailPageInner() {
                                 onClick={() =>
                                   updateDraftWindowOffsets(draftStartOffsetSec, draftEndOffsetSec + Number(delta))
                                 }
-                                className="px-2 py-0.5 rounded border border-slate-200 dark:border-[#32405f] bg-white dark:bg-[#1b2437] hover:border-indigo-400 text-[11px] font-mono text-slate-700 dark:text-slate-200 cursor-pointer"
+                                className="px-2 py-0.5 rounded border border-slate-200 dark:border-[#243047] bg-slate-50 dark:bg-[#151d2c] hover:border-indigo-400 text-[11px] font-mono tabular-nums text-slate-700 dark:text-slate-200 cursor-pointer"
                               >
                                 {lbl}
                               </button>
@@ -5555,16 +5608,16 @@ function RunDetailPageInner() {
                       </div>
 
                       {/* Быстрые человеческие пресеты + кнопка «Применить границы» */}
-                      <div className="flex flex-wrap items-center justify-between gap-2 pt-2 border-t border-slate-100 dark:border-[#243049] text-[11px]">
-                        <div className="flex flex-wrap items-center gap-1.5">
-                          <span className="text-slate-500 mr-1">Быстрый выбор:</span>
+                      <div className="flex flex-wrap items-center justify-between gap-2 pt-2 border-t border-slate-100 dark:border-[#1e283c] text-[11px]">
+                        <div className="flex flex-wrap items-center gap-1.5 tabular-nums">
+                          <span className="text-slate-500 dark:text-slate-400 mr-1">Быстрый выбор:</span>
                           <button
                             type="button"
                             onClick={() => updateDraftWindowOffsets(0, 0)}
                             className={`px-2.5 py-1 rounded-md border font-medium cursor-pointer ${
                               draftStartOffsetSec === 0 && draftEndOffsetSec === 0
                                 ? 'border-indigo-500 bg-indigo-600 text-white'
-                                : 'border-slate-200 bg-white text-slate-700 hover:bg-slate-50 dark:border-[#32405f] dark:bg-[#1b2437] dark:text-slate-200'
+                                : 'border-slate-200 bg-white text-slate-700 hover:bg-slate-50 dark:border-[#243047] dark:bg-[#151d2c] dark:text-slate-200'
                             }`}
                           >
                             Весь прогон
@@ -5577,7 +5630,7 @@ function RunDetailPageInner() {
                               className={`px-2.5 py-1 rounded-md border font-medium cursor-pointer ${
                                 draftStartOffsetSec === warmSecNum && draftEndOffsetSec === 0
                                   ? 'border-indigo-500 bg-indigo-600 text-white'
-                                  : 'border-slate-200 bg-white text-slate-700 hover:bg-slate-50 dark:border-[#32405f] dark:bg-[#1b2437] dark:text-slate-200'
+                                  : 'border-slate-200 bg-white text-slate-700 hover:bg-slate-50 dark:border-[#243047] dark:bg-[#151d2c] dark:text-slate-200'
                               }`}
                             >
                               Без прогрева
@@ -5592,7 +5645,7 @@ function RunDetailPageInner() {
                                 const eOff = Math.round((activeZoomedRangeMs.toMs - baseEndMs) / 1000);
                                 updateDraftWindowOffsets(sOff, eOff);
                               }}
-                              className="inline-flex items-center gap-1 px-2.5 py-1 rounded-md border border-indigo-300 dark:border-indigo-500/50 bg-indigo-50 dark:bg-indigo-950/50 text-indigo-800 dark:text-indigo-200 font-semibold hover:bg-indigo-100 cursor-pointer"
+                              className="inline-flex items-center gap-1 px-2.5 py-1 rounded-md border border-indigo-400/60 dark:border-indigo-500/50 bg-white dark:bg-[#151d2c] text-indigo-700 dark:text-indigo-300 font-medium hover:border-indigo-500 cursor-pointer"
                             >
                               <Sparkles className="h-3 w-3" />
                               Участок с графиков
@@ -5619,7 +5672,7 @@ function RunDetailPageInner() {
                                   className={`px-2 py-1 rounded-md border font-medium cursor-pointer ${
                                     active
                                       ? 'border-indigo-500 bg-indigo-600 text-white'
-                                      : 'border-slate-200 bg-white text-slate-700 hover:bg-slate-50 dark:border-[#32405f] dark:bg-[#1b2437] dark:text-slate-200'
+                                      : 'border-slate-200 bg-white text-slate-700 hover:bg-slate-50 dark:border-[#243047] dark:bg-[#151d2c] dark:text-slate-200'
                                   }`}
                                 >
                                   {lbl}
@@ -5633,7 +5686,7 @@ function RunDetailPageInner() {
                             className={`px-2.5 py-1 rounded-md border font-medium cursor-pointer ${
                               draftStartOffsetSec === -300 && draftEndOffsetSec === 300
                                 ? 'border-indigo-500 bg-indigo-600 text-white'
-                                : 'border-slate-200 bg-white text-slate-700 hover:bg-slate-50 dark:border-[#32405f] dark:bg-[#1b2437] dark:text-slate-200'
+                                : 'border-slate-200 bg-white text-slate-700 hover:bg-slate-50 dark:border-[#243047] dark:bg-[#151d2c] dark:text-slate-200'
                             }`}
                             title="Добавить по 5 минут до старта и после финиша теста для отображения фона на графиках"
                           >
@@ -5650,7 +5703,7 @@ function RunDetailPageInner() {
                                   className={`px-2.5 py-1 rounded-md border font-medium cursor-pointer ${
                                     active
                                       ? 'border-indigo-500 bg-indigo-600 text-white'
-                                      : 'border-slate-200 bg-white text-slate-700 hover:bg-slate-50 dark:border-[#32405f] dark:bg-[#1b2437] dark:text-slate-200'
+                                      : 'border-slate-200 bg-white text-slate-700 hover:bg-slate-50 dark:border-[#243047] dark:bg-[#151d2c] dark:text-slate-200'
                                   }`}
                                   title={`Выбрать окно ступени #${sp.stepNo}`}
                                 >
@@ -5682,7 +5735,7 @@ function RunDetailPageInner() {
                   )}
 
                   {!resData.data ? (
-                    <div className="rounded-xl border border-amber-300 bg-amber-50 px-4 py-3 text-xs text-amber-900">
+                    <div className="rounded-xl border border-amber-300 bg-amber-50 dark:border-amber-500/40 dark:bg-amber-950/30 px-4 py-3 text-xs text-amber-900 dark:text-amber-200">
                       {resData.livePreview
                         ? 'Данные по ступеням ещё собираются. Нажмите «Обновить» через несколько секунд.'
                         : 'Итоги ещё не рассчитаны (метрики поступают в Prometheus с задержкой). Нажмите кнопку пересчёта через несколько секунд.'}
@@ -5690,7 +5743,7 @@ function RunDetailPageInner() {
                   ) : (
                     <>
                       {!resData.data.prometheusOk && resData.data.error && (
-                        <div className="rounded-xl border border-rose-200 bg-rose-50 px-4 py-3 text-xs text-rose-900">
+                        <div className="rounded-xl border border-rose-200 bg-rose-50 dark:border-rose-900/60 dark:bg-rose-950/30 px-4 py-3 text-xs text-rose-900 dark:text-rose-200">
                           {resData.data.error}
                         </div>
                       )}
@@ -5700,54 +5753,64 @@ function RunDetailPageInner() {
                         <div className="space-y-4">
                           {/* 4 ключевые KPI-плитки прогона */}
                           <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-4 gap-3">
-                            <Card className="p-3.5 flex flex-col justify-between">
-                              <div className="text-[11px] font-medium text-slate-500">Итоговая оценка</div>
+                            <Card
+                              className={`px-4 py-3 flex flex-col justify-between ${
+                                failedSteps.length > 0
+                                  ? 'border-l-2 border-l-rose-500'
+                                  : passedSteps.length > 0
+                                    ? 'border-l-2 border-l-emerald-500'
+                                    : ''
+                              }`}
+                            >
+                              <div className="text-[11px] font-semibold uppercase tracking-wider text-slate-500 dark:text-slate-400">
+                                Итоговая оценка
+                              </div>
                               <div className="mt-1.5 flex items-center gap-2">
                                 {conclusion ? (
-                                  <Badge variant={conclusionVariant(conclusion)} className="text-xs px-2.5 py-1">
+                                  <Badge variant={conclusionVariant(conclusion)} dot className="text-xs px-2.5 py-0.5">
                                     {conclusion}
                                   </Badge>
                                 ) : failedSteps.length === 0 && passedSteps.length > 0 ? (
-                                  <Badge variant="success" className="text-xs px-2.5 py-1">
+                                  <Badge variant="success" dot className="text-xs px-2.5 py-0.5">
                                     SLA выполнен
                                   </Badge>
                                 ) : failedSteps.length > 0 ? (
-                                  <Badge variant="danger" className="text-xs px-2.5 py-1">
+                                  <Badge variant="danger" dot className="text-xs px-2.5 py-0.5">
                                     Есть отклонения SLA
                                   </Badge>
                                 ) : (
-                                  <Badge variant="default" className="text-xs px-2.5 py-1">
+                                  <Badge variant="default" className="text-xs px-2.5 py-0.5">
                                     Без оценки
                                   </Badge>
                                 )}
                               </div>
-                              <div className="text-[11px] text-slate-400 mt-1.5 truncate">
+                              <div className="text-xs text-slate-500 dark:text-slate-400 mt-1.5 truncate">
                                 {run.stopReason ? `Стоп: ${run.stopReason}` : conclusion ? 'Вердикт инженера' : 'Автооценка по порогам'}
                               </div>
                             </Card>
 
-                            <Card className="p-3.5 flex flex-col justify-between">
-                              <div className="text-[11px] font-medium text-slate-500">
+                            <Card className="px-4 py-3 flex flex-col justify-between border-l-2 border-l-indigo-500">
+                              <div className="text-[11px] font-semibold uppercase tracking-wider text-slate-500 dark:text-slate-400">
                                 {resData.maxSummary ? 'Поиск максимума' : 'Интенсивность (пик)'}
                               </div>
-                              <div className="mt-1 text-sm font-bold text-slate-900 leading-snug">
+                              <div className="mt-1.5 text-base font-semibold text-slate-900 dark:text-slate-50 leading-snug tabular-nums">
                                 {resData.maxSummary
                                   ? resData.maxSummary.headline
                                   : `${fmtNum(peakActualRps, 1)} оп/с`}
                               </div>
-                              <div className="text-[11px] text-slate-400 mt-1 truncate">
+                              <div className="text-xs text-slate-500 dark:text-slate-400 mt-1 truncate tabular-nums">
                                 {resData.maxSummary?.detail || `план до ${fmtNum(peakTargetRps, 1)} оп/с`}
                               </div>
                             </Card>
 
-                            <Card className="p-3.5 flex flex-col justify-between">
-                              <div className="flex items-center justify-between text-[11px] font-medium text-slate-500">
+                            <Card className="px-4 py-3 flex flex-col justify-between">
+                              <div className="flex items-center justify-between text-[11px] font-semibold uppercase tracking-wider text-slate-500 dark:text-slate-400">
                                 <span>Ступени нагрузки</span>
-                                <span className="font-mono">
+                                <span className="font-mono tabular-nums normal-case">
                                   {passedSteps.length}/{executedSteps.length || resultSteps.length} ок
                                 </span>
                               </div>
-                              <div className="mt-1.5 text-sm font-bold text-slate-900">
+                              <div className="mt-1.5 text-base font-semibold text-slate-900 dark:text-slate-50 tabular-nums">
                                 {failedSteps.length > 0
                                   ? `Нарушения на ${failedSteps.length} ступ.`
                                   : passedSteps.length > 0
@@ -5761,7 +5824,7 @@ function RunDetailPageInner() {
                                       s.status === 'SUCCESS'
                                         ? 'bg-emerald-500'
                                         : s.status === 'NOT_RUN'
-                                          ? 'bg-slate-300'
+                                          ? 'bg-slate-300 dark:bg-slate-700'
                                           : 'bg-rose-500';
                                     return (
                                       <button
@@ -5780,13 +5843,22 @@ function RunDetailPageInner() {
                               )}
                             </Card>
 
-                            <Card className="p-3.5 flex flex-col justify-between">
-                              <div className="text-[11px] font-medium text-slate-500">Ошибки и ресурсы</div>
-                              <div className="mt-1 text-sm font-bold text-slate-900 font-mono">
+                            <Card
+                              className={`px-4 py-3 flex flex-col justify-between ${
+                                peakGenCpu >= 80 || worstErrorPct > 0 ? 'border-l-2 border-l-amber-500' : ''
+                              }`}
+                            >
+                              <div className="text-[11px] font-semibold uppercase tracking-wider text-slate-500 dark:text-slate-400">
+                                Ошибки и ресурсы
+                              </div>
+                              <div className="mt-1.5 text-base font-semibold text-slate-900 dark:text-slate-50 font-mono tabular-nums">
                                 ош. до {fmtNum(worstErrorPct, 2)}%
                               </div>
-                              <div className="text-[11px] text-slate-400 mt-1">
-                                CPU генераторов макс.: <b className={peakGenCpu >= 80 ? 'text-rose-600' : 'text-slate-700'}>{fmtNum(peakGenCpu, 0)}%</b>
+                              <div className="text-xs text-slate-500 dark:text-slate-400 mt-1 tabular-nums">
+                                CPU генераторов макс.:{' '}
+                                <b className={peakGenCpu >= 80 ? 'text-rose-600 dark:text-rose-400' : 'text-slate-700 dark:text-slate-200'}>
+                                  {fmtNum(peakGenCpu, 0)}%
+                                </b>
                               </div>
                             </Card>
                           </div>
@@ -5796,13 +5868,15 @@ function RunDetailPageInner() {
                             <Card className={repSections.summary === false ? 'opacity-65 border-dashed' : ''}>
                               <CardHeader className="py-2.5">
                                 <div className="flex flex-wrap items-center gap-2">
-                                  <span className="text-sm font-semibold text-slate-900">Вывод инженера</span>
+                                  <span className="text-sm font-semibold text-slate-900 dark:text-slate-100">Вывод инженера</span>
                                   {conclusion && <Badge variant={conclusionVariant(conclusion)}>{conclusion}</Badge>}
                                   {repSections.summary === false && (
                                     <Badge variant="default">скрыто из экспорта</Badge>
                                   )}
                                   {canEdit && isReportDirty && (
-                                    <Badge variant="warning">● не сохранено</Badge>
+                                    <Badge variant="warning" dot>
+                                      не сохранено
+                                    </Badge>
                                   )}
                                 </div>
                                 {canEdit && (
@@ -5813,7 +5887,7 @@ function RunDetailPageInner() {
                                       onClick={handleGenerateDraft}
                                       title="Автоматически собрать структурированный вывод по ступеням, SLA и генераторам"
                                     >
-                                      <Sparkles className="h-3.5 w-3.5 text-indigo-600" />
+                                      <Sparkles className="h-3.5 w-3.5 text-indigo-600 dark:text-indigo-400" />
                                       Автовывод
                                     </Button>
                                     <Button
@@ -5831,11 +5905,11 @@ function RunDetailPageInner() {
                               <CardBody className="space-y-3">
                                 {!editingConclusion ? (
                                   comment.trim() ? (
-                                    <div className="text-xs text-slate-800 whitespace-pre-line leading-relaxed">
+                                    <div className="text-xs text-slate-800 dark:text-slate-200 whitespace-pre-line leading-relaxed">
                                       {comment}
                                     </div>
                                   ) : (
-                                    <div className="text-xs text-slate-400">
+                                    <div className="text-xs text-slate-400 dark:text-slate-500">
                                       Комментарий инженера пока не заполнен — нажмите «Автовывод» для генерации резюме по метрикам или «Редактировать».
                                     </div>
                                   )
@@ -5858,8 +5932,8 @@ function RunDetailPageInner() {
                                             onClick={() => setConclusion(selected ? '' : opt.val)}
                                             className={`inline-flex items-center gap-1.5 rounded-lg border px-2.5 py-1 text-xs font-medium transition-colors cursor-pointer ${
                                               selected
-                                                ? 'border-indigo-500 bg-indigo-50 text-indigo-900 font-semibold ring-1 ring-indigo-500/40'
-                                                : 'border-slate-200 bg-white text-slate-600 hover:bg-slate-50'
+                                                ? 'border-indigo-500 bg-indigo-50/80 text-indigo-900 dark:bg-indigo-500/20 dark:text-indigo-100 font-semibold ring-1 ring-indigo-500/40'
+                                                : 'border-slate-200 dark:border-[#2d3a54] bg-white dark:bg-[#151d2c] text-slate-600 dark:text-slate-300 hover:bg-slate-50 dark:hover:bg-[#1d273b]'
                                             }`}
                                           >
                                             <span className={`h-2 w-2 rounded-full ${opt.dot}`} />
@@ -5934,24 +6008,26 @@ function RunDetailPageInner() {
                               {resultSteps.length > 1 && (
                                 <Card className="overflow-hidden">
                                   <CardHeader className="py-2.5">
-                                    <span className="text-xs font-semibold text-slate-900">Сводная матрица ступеней</span>
-                                    <span className="text-[11px] text-slate-400">клик по строке раскрывает детали ступени</span>
+                                    <span className="text-xs font-semibold text-slate-900 dark:text-slate-100">
+                                      Сводная матрица ступеней
+                                    </span>
+                                    <span className="text-[11px] text-slate-400">клик по строке — к деталям ступени</span>
                                   </CardHeader>
                                   <div className="overflow-x-auto">
                                     <table className="w-full text-xs">
-                                      <thead className="bg-slate-50 text-slate-500 border-b border-slate-200">
+                                      <thead className={THEAD_CLS}>
                                         <tr>
-                                          <th className="px-3.5 py-2 text-left font-medium">Ступень</th>
-                                          <th className="px-3 py-2 text-right font-medium">Уровень</th>
-                                          <th className="px-3 py-2 text-left font-medium">Окно</th>
-                                          <th className="px-3 py-2 text-right font-medium">План, оп/с</th>
-                                          <th className="px-3 py-2 text-right font-medium">Факт, оп/с</th>
-                                          <th className="px-3 py-2 text-left font-medium">Причины / SLA</th>
-                                          <th className="px-3 py-2 text-right font-medium">Ошибки, %</th>
-                                          <th className="px-3.5 py-2 text-left font-medium">Статус</th>
+                                          <th className={`px-3.5 ${TH_LEFT}`}>Ступень</th>
+                                          <th className={TH_RIGHT}>Уровень</th>
+                                          <th className={TH_LEFT}>Окно</th>
+                                          <th className={TH_RIGHT}>План, оп/с</th>
+                                          <th className={TH_RIGHT}>Факт, оп/с</th>
+                                          <th className={TH_LEFT}>Причины / SLA</th>
+                                          <th className={TH_RIGHT}>Ошибки, %</th>
+                                          <th className={`px-3.5 ${TH_LEFT}`}>Статус</th>
                                         </tr>
                                       </thead>
-                                      <tbody className="divide-y divide-slate-100">
+                                      <tbody className={TBODY_CLS}>
                                         {resultSteps.map((s: any) => {
                                           const isMax = resData.maxSummary?.confirmedStepNo === s.stepNo;
                                           const planSum = (s.ops || []).reduce(
@@ -5976,15 +6052,15 @@ function RunDetailPageInner() {
                                                   .getElementById(`step-${s.stepNo}`)
                                                   ?.scrollIntoView({ behavior: 'smooth', block: 'start' });
                                               }}
-                                              className={`cursor-pointer ${
+                                              className={`cursor-pointer transition-colors ${
                                                 s.status === 'FAILED' || s.status === 'UNRELIABLE'
-                                                  ? 'bg-rose-50/50'
+                                                  ? 'bg-rose-50/50 dark:bg-rose-950/25 hover:bg-rose-50 dark:hover:bg-rose-950/35'
                                                   : isMax
-                                                    ? 'bg-emerald-50/60'
-                                                    : ''
+                                                    ? 'bg-emerald-50/60 dark:bg-emerald-950/20 hover:bg-emerald-50 dark:hover:bg-emerald-950/30'
+                                                    : 'hover:bg-slate-50/80 dark:hover:bg-[#151d2c]/70'
                                               }`}
                                             >
-                                              <td className="px-3.5 py-2 whitespace-nowrap font-semibold text-indigo-600">
+                                              <td className="px-3.5 py-2 whitespace-nowrap font-semibold text-indigo-600 dark:text-indigo-400 tabular-nums">
                                                 Ступень {s.stepNo}
                                                 {isMax && (
                                                   <Badge variant="success" className="ml-1.5">
@@ -5992,21 +6068,29 @@ function RunDetailPageInner() {
                                                   </Badge>
                                                 )}
                                               </td>
-                                              <td className="px-3 py-2 text-right font-mono">{fmtNum(s.levelPct, 1)}%</td>
-                                              <td className="px-3 py-2 font-mono text-slate-600 whitespace-nowrap">
+                                              <td className="px-3 py-2 text-right font-mono tabular-nums text-slate-800 dark:text-slate-200">
+                                                {fmtNum(s.levelPct, 1)}%
+                                              </td>
+                                              <td className="px-3 py-2 font-mono tabular-nums text-slate-600 dark:text-slate-300 whitespace-nowrap">
                                                 {s.status === 'NOT_RUN'
                                                   ? '—'
                                                   : `${fmtTimeOnly(s.windowStart)} – ${fmtTimeOnly(s.windowEnd)}`}
                                               </td>
-                                              <td className="px-3 py-2 text-right font-mono">{fmtNum(planSum, 1)}</td>
-                                              <td className="px-3 py-2 text-right font-mono">{fmtNum(actSum, 1)}</td>
-                                              <td className="px-3 py-2 text-slate-600 max-w-xs truncate" title={s.reasons?.join(' · ')}>
+                                              <td className="px-3 py-2 text-right font-mono tabular-nums text-slate-800 dark:text-slate-200">
+                                                {fmtNum(planSum, 1)}
+                                              </td>
+                                              <td className="px-3 py-2 text-right font-mono tabular-nums text-slate-800 dark:text-slate-200">
+                                                {fmtNum(actSum, 1)}
+                                              </td>
+                                              <td className="px-3 py-2 text-slate-600 dark:text-slate-300 max-w-xs truncate" title={s.reasons?.join(' · ')}>
                                                 {s.reasons?.length > 0 ? s.reasons.join(' · ') : 'в норме'}
                                               </td>
-                                              <td className="px-3 py-2 text-right font-mono">{fmtNum(maxErr, 2)}</td>
+                                              <td className="px-3 py-2 text-right font-mono tabular-nums text-slate-800 dark:text-slate-200">
+                                                {fmtNum(maxErr, 2)}
+                                              </td>
                                               <td className="px-3.5 py-2">
                                                 <span
-                                                  className={`inline-flex rounded-md px-2 py-0.5 text-xs font-medium ring-1 ring-inset ${sm.cls}`}
+                                                  className={`inline-flex rounded-md px-2 py-0.5 text-[11px] font-medium ring-1 ring-inset ${sm.cls}`}
                                                 >
                                                   {sm.label}
                                                 </span>
@@ -6020,24 +6104,25 @@ function RunDetailPageInner() {
                                 </Card>
                               )}
 
-                              <div className="flex items-center justify-between pt-1">
-                                <span className="text-sm font-semibold text-slate-900">
-                                  Детализация по операциям ({resultSteps.length})
-                                </span>
-                                {resultSteps.length > 1 && (
-                                  <Button
-                                    variant="ghost"
-                                    size="xs"
-                                    onClick={() =>
-                                      setExpandedStepNos(
-                                        allStepsExpanded ? [] : resultSteps.map((s) => s.stepNo)
-                                      )
-                                    }
-                                  >
-                                    {allStepsExpanded ? 'Свернуть все ступени' : 'Развернуть все ступени'}
-                                  </Button>
-                                )}
-                              </div>
+                              <SectionHeading
+                                className="pt-1"
+                                title={`Детализация по операциям (${resultSteps.length})`}
+                                actions={
+                                  resultSteps.length > 1 ? (
+                                    <Button
+                                      variant="ghost"
+                                      size="xs"
+                                      onClick={() =>
+                                        setExpandedStepNos(
+                                          allStepsExpanded ? [] : resultSteps.map((s) => s.stepNo)
+                                        )
+                                      }
+                                    >
+                                      {allStepsExpanded ? 'Свернуть все ступени' : 'Развернуть все ступени'}
+                                    </Button>
+                                  ) : undefined
+                                }
+                              />
 
                               <div className="space-y-2.5">
                                 {resultSteps.map((s: any) => {
@@ -6056,9 +6141,9 @@ function RunDetailPageInner() {
                                       <button
                                         type="button"
                                         onClick={() => toggleStepOpen(s.stepNo)}
-                                        className="w-full flex flex-wrap items-center justify-between gap-2 px-4 py-2.5 text-left hover:bg-slate-50/80 transition-colors cursor-pointer"
+                                        className="w-full flex flex-wrap items-center justify-between gap-2 px-4 py-2.5 text-left hover:bg-slate-50/80 dark:hover:bg-[#151d2c] transition-colors cursor-pointer"
                                       >
-                                        <div className="flex flex-wrap items-center gap-2 text-sm font-semibold text-slate-900 min-w-0">
+                                        <div className="flex flex-wrap items-center gap-2 text-sm font-semibold text-slate-900 dark:text-slate-100 min-w-0 tabular-nums">
                                           {isOpen ? (
                                             <ChevronDown className="h-4 w-4 text-slate-400 shrink-0" />
                                           ) : (
@@ -6068,19 +6153,19 @@ function RunDetailPageInner() {
                                             Ступень {s.stepNo} — {fmtNum(s.levelPct, 1)}%
                                           </span>
                                           <span
-                                            className={`inline-flex rounded-md px-2 py-0.5 text-xs font-medium ring-1 ring-inset ${sm.cls}`}
+                                            className={`inline-flex rounded-md px-2 py-0.5 text-[11px] font-medium ring-1 ring-inset ${sm.cls}`}
                                           >
                                             {sm.label}
                                           </span>
                                           {!isOpen && s.reasons?.length > 0 && (
-                                            <span className="text-xs font-normal text-rose-600 truncate max-w-md">
+                                            <span className="text-xs font-normal text-rose-600 dark:text-rose-400 truncate max-w-md">
                                               · {s.reasons[0]}
                                             </span>
                                           )}
                                         </div>
 
                                         {s.status !== 'NOT_RUN' && (
-                                          <div className="flex flex-wrap items-center gap-2.5 text-xs text-slate-500 font-mono">
+                                          <div className="flex flex-wrap items-center gap-2.5 text-xs text-slate-500 dark:text-slate-400 font-mono tabular-nums">
                                             <span>
                                               {fmtNum(actSum, 1)} / {fmtNum(planSum, 1)} оп/с
                                             </span>
@@ -6088,7 +6173,7 @@ function RunDetailPageInner() {
                                               {fmtTimeOnly(s.windowStart)} – {fmtTimeOnly(s.windowEnd)}
                                             </span>
                                             {s.genCpuMax != null && (
-                                              <span className={s.genOverloaded ? 'text-rose-600 font-semibold' : ''}>
+                                              <span className={s.genOverloaded ? 'text-rose-600 dark:text-rose-400 font-semibold' : ''}>
                                                 CPU {fmtNum(s.genCpuMax, 0)}%
                                               </span>
                                             )}
@@ -6116,7 +6201,7 @@ function RunDetailPageInner() {
                                                   }
                                                 }}
                                                 title="Выгрузить отчёт за интервал этой ступени"
-                                                className="inline-flex items-center gap-1 rounded-md border border-indigo-200 dark:border-indigo-500/40 bg-indigo-50/70 dark:bg-indigo-950/50 px-2 py-0.5 font-sans text-[11px] font-medium text-indigo-700 dark:text-indigo-300 hover:bg-indigo-100 cursor-pointer"
+                                                className="inline-flex items-center gap-1 rounded-md border border-slate-200 dark:border-[#2d3a54] bg-white dark:bg-[#151d2c] px-2 py-0.5 font-sans text-[11px] font-medium text-indigo-700 dark:text-indigo-300 hover:border-indigo-400 cursor-pointer"
                                               >
                                                 <FileSpreadsheet className="h-3 w-3" />
                                                 Отчёт по ступени
@@ -6127,9 +6212,9 @@ function RunDetailPageInner() {
                                       </button>
 
                                       {isOpen && (
-                                        <div className="border-t border-slate-100">
+                                        <div className="border-t border-slate-100 dark:border-[#1e283c]">
                                           {s.reasons?.length > 0 && (
-                                            <ul className="px-4 py-2 bg-rose-50/60 border-b border-rose-100 text-xs text-rose-800 list-disc list-inside space-y-0.5">
+                                            <ul className="px-4 py-2 bg-rose-50/60 dark:bg-rose-950/30 border-b border-rose-100 dark:border-rose-900/50 text-xs text-rose-800 dark:text-rose-200 list-disc list-inside space-y-0.5">
                                               {s.reasons.map((r: string, idx: number) => (
                                                 <li key={idx}>{r}</li>
                                               ))}
@@ -6139,59 +6224,82 @@ function RunDetailPageInner() {
                                           {s.ops?.length > 0 && (
                                             <div className="overflow-x-auto">
                                               <table className="w-full text-xs">
-                                                <thead className="bg-slate-50 text-slate-500 border-b border-slate-200">
+                                                <thead className={THEAD_CLS}>
                                                   <tr>
-                                                    <th className="px-3.5 py-2 text-left font-medium">Операция</th>
-                                                    <th className="px-2.5 py-2 text-right font-medium">План, оп/с</th>
-                                                    <th className="px-2.5 py-2 text-right font-medium">Факт, оп/с</th>
-                                                    <th className="px-2.5 py-2 text-right font-medium">Откл., %</th>
-                                                    <th className="px-2.5 py-2 text-right font-medium">p50, мс</th>
-                                                    <th className="px-2.5 py-2 text-right font-medium">p90, мс</th>
-                                                    <th className="px-2.5 py-2 text-right font-medium">p95, мс</th>
-                                                    <th className="px-2.5 py-2 text-right font-medium">p99, мс</th>
-                                                    <th className="px-2.5 py-2 text-right font-medium">SLA</th>
-                                                    <th className="px-2.5 py-2 text-right font-medium">Ошибки, %</th>
-                                                    <th className="px-3.5 py-2 text-right font-medium">Dropped</th>
+                                                    <th className={`px-3.5 ${TH_LEFT}`}>Операция</th>
+                                                    <th className={`px-2.5 ${TH_RIGHT}`}>План, оп/с</th>
+                                                    <th className={`px-2.5 ${TH_RIGHT}`}>Факт, оп/с</th>
+                                                    <th className={`px-2.5 ${TH_RIGHT}`}>Откл., %</th>
+                                                    <th className={`px-2.5 ${TH_RIGHT}`}>p50, мс</th>
+                                                    <th className={`px-2.5 ${TH_RIGHT}`}>p90, мс</th>
+                                                    <th className={`px-2.5 ${TH_RIGHT}`}>p95, мс</th>
+                                                    <th className={`px-2.5 ${TH_RIGHT}`}>p99, мс</th>
+                                                    <th className={`px-2.5 ${TH_RIGHT}`}>SLA</th>
+                                                    <th className={`px-2.5 ${TH_RIGHT}`}>Ошибки, %</th>
+                                                    <th className={`px-3.5 ${TH_RIGHT}`}>Dropped</th>
                                                   </tr>
                                                 </thead>
-                                                <tbody className="divide-y divide-slate-100">
+                                                <tbody className={TBODY_CLS}>
                                                   {s.ops.map((o: any) => (
-                                                    <tr key={o.operation} className={o.ok ? '' : 'bg-rose-50/60'}>
-                                                      <td className="px-3.5 py-2 font-medium text-slate-900">{o.operation}</td>
-                                                      <td className="px-2.5 py-2 text-right font-mono">{fmtNum(o.targetRate, 2)}</td>
-                                                      <td className="px-2.5 py-2 text-right font-mono">{fmtNum(o.actualRate, 2)}</td>
-                                                      <td className="px-2.5 py-2 text-right font-mono">
+                                                    <tr
+                                                      key={o.operation}
+                                                      className={
+                                                        o.ok
+                                                          ? 'hover:bg-slate-50/70 dark:hover:bg-[#151d2c]/60'
+                                                          : 'bg-rose-50/60 dark:bg-rose-950/25'
+                                                      }
+                                                    >
+                                                      <td className="px-3.5 py-2 font-mono font-semibold text-slate-900 dark:text-slate-100">
+                                                        {o.operation}
+                                                      </td>
+                                                      <td className="px-2.5 py-2 text-right font-mono tabular-nums text-slate-800 dark:text-slate-200">
+                                                        {fmtNum(o.targetRate, 2)}
+                                                      </td>
+                                                      <td className="px-2.5 py-2 text-right font-mono tabular-nums text-slate-800 dark:text-slate-200">
+                                                        {fmtNum(o.actualRate, 2)}
+                                                      </td>
+                                                      <td className="px-2.5 py-2 text-right font-mono tabular-nums text-slate-700 dark:text-slate-300">
                                                         {fmtNum(o.deviationPct, 1)}
                                                       </td>
-                                                      <td className="px-2.5 py-2 text-right font-mono">{fmtNum(o.p50, 0)}</td>
+                                                      <td className="px-2.5 py-2 text-right font-mono tabular-nums text-slate-700 dark:text-slate-300">
+                                                        {fmtNum(o.p50, 0)}
+                                                      </td>
                                                       <td
-                                                        className={`px-2.5 py-2 text-right font-mono ${
-                                                          o.slaPercentile === 90 ? 'font-bold bg-indigo-50/40' : ''
+                                                        className={`px-2.5 py-2 text-right font-mono tabular-nums ${
+                                                          o.slaPercentile === 90
+                                                            ? 'font-bold text-indigo-700 dark:text-indigo-300 bg-indigo-50/50 dark:bg-indigo-500/15'
+                                                            : 'text-slate-700 dark:text-slate-300'
                                                         }`}
                                                       >
                                                         {fmtNum(o.p90, 0)}
                                                       </td>
                                                       <td
-                                                        className={`px-2.5 py-2 text-right font-mono ${
-                                                          o.slaPercentile === 95 ? 'font-bold bg-indigo-50/40' : ''
+                                                        className={`px-2.5 py-2 text-right font-mono tabular-nums ${
+                                                          o.slaPercentile === 95
+                                                            ? 'font-bold text-indigo-700 dark:text-indigo-300 bg-indigo-50/50 dark:bg-indigo-500/15'
+                                                            : 'text-slate-700 dark:text-slate-300'
                                                         }`}
                                                       >
                                                         {fmtNum(o.p95, 0)}
                                                       </td>
                                                       <td
-                                                        className={`px-2.5 py-2 text-right font-mono ${
-                                                          o.slaPercentile === 99 ? 'font-bold bg-indigo-50/40' : ''
+                                                        className={`px-2.5 py-2 text-right font-mono tabular-nums ${
+                                                          o.slaPercentile === 99
+                                                            ? 'font-bold text-indigo-700 dark:text-indigo-300 bg-indigo-50/50 dark:bg-indigo-500/15'
+                                                            : 'text-slate-700 dark:text-slate-300'
                                                         }`}
                                                       >
                                                         {fmtNum(o.p99, 0)}
                                                       </td>
-                                                      <td className="px-2.5 py-2 text-right font-mono whitespace-nowrap">
+                                                      <td className="px-2.5 py-2 text-right font-mono tabular-nums whitespace-nowrap text-slate-700 dark:text-slate-300">
                                                         p{o.slaPercentile} ≤ {Math.round(o.slaMs)}
                                                       </td>
-                                                      <td className="px-2.5 py-2 text-right font-mono whitespace-nowrap">
+                                                      <td className="px-2.5 py-2 text-right font-mono tabular-nums whitespace-nowrap text-slate-800 dark:text-slate-200">
                                                         {fmtNum(o.errorPct, 2)} / {fmtNum(o.maxErrorPct, 2)}
                                                       </td>
-                                                      <td className="px-3.5 py-2 text-right font-mono">{fmtNum(o.dropped, 0)}</td>
+                                                      <td className="px-3.5 py-2 text-right font-mono tabular-nums text-slate-700 dark:text-slate-300">
+                                                        {fmtNum(o.dropped, 0)}
+                                                      </td>
                                                     </tr>
                                                   ))}
                                                 </tbody>
@@ -6200,21 +6308,19 @@ function RunDetailPageInner() {
                                           )}
 
                                           {s.customChecks?.length > 0 && (
-                                            <div className="overflow-x-auto border-t border-slate-200">
+                                            <div className="overflow-x-auto border-t border-slate-200 dark:border-[#232e44]">
                                               <table className="w-full text-xs">
-                                                <thead className="bg-slate-50 text-slate-500 border-b border-slate-100">
+                                                <thead className={THEAD_CLS}>
                                                   <tr>
-                                                    <th className="px-3.5 py-2 text-left font-medium">
-                                                      Метрика Prometheus
-                                                    </th>
-                                                    <th className="px-3 py-2 text-right font-medium">Факт за ступень</th>
-                                                    <th className="px-3 py-2 text-right font-medium">Порог SLA</th>
-                                                    <th className="px-3 py-2 text-left font-medium">Серия / хост</th>
-                                                    <th className="px-3 py-2 text-left font-medium">Контроль</th>
-                                                    <th className="px-3.5 py-2 text-left font-medium">Статус</th>
+                                                    <th className={`px-3.5 ${TH_LEFT}`}>Метрика Prometheus</th>
+                                                    <th className={TH_RIGHT}>Факт за ступень</th>
+                                                    <th className={TH_RIGHT}>Порог SLA</th>
+                                                    <th className={TH_LEFT}>Серия / хост</th>
+                                                    <th className={TH_LEFT}>Контроль</th>
+                                                    <th className={`px-3.5 ${TH_LEFT}`}>Статус</th>
                                                   </tr>
                                                 </thead>
-                                                <tbody className="divide-y divide-slate-100">
+                                                <tbody className={TBODY_CLS}>
                                                   {s.customChecks.map((cm: any, idx: number) => {
                                                     const isObs = !cm.stepSla && !cm.autoStop;
                                                     const aggCode = String(cm.agg || 'WORST').toUpperCase();
@@ -6240,10 +6346,16 @@ function RunDetailPageInner() {
                                                     return (
                                                       <tr
                                                         key={idx}
-                                                        className={!isObs && !cm.ok ? 'bg-rose-50/60 dark:bg-rose-950/30' : ''}
+                                                        className={
+                                                          !isObs && !cm.ok
+                                                            ? 'bg-rose-50/60 dark:bg-rose-950/30'
+                                                            : 'hover:bg-slate-50/70 dark:hover:bg-[#151d2c]/60'
+                                                        }
                                                       >
-                                                        <td className="px-3.5 py-2 font-medium text-slate-900">{cm.name}</td>
-                                                        <td className="px-3 py-2 text-right font-mono">
+                                                        <td className="px-3.5 py-2 font-medium text-slate-900 dark:text-slate-100">
+                                                          {cm.name}
+                                                        </td>
+                                                        <td className="px-3 py-2 text-right font-mono tabular-nums text-slate-800 dark:text-slate-200">
                                                           {cm.value == null ? (
                                                             'нет данных'
                                                           ) : (
@@ -6252,7 +6364,7 @@ function RunDetailPageInner() {
                                                               <span
                                                                 className={`font-sans text-[10px] px-1.5 py-0.5 rounded font-medium ${
                                                                   aggCode === 'WORST'
-                                                                    ? 'bg-slate-100 text-slate-500 dark:bg-slate-800 dark:text-slate-400'
+                                                                    ? 'bg-slate-100 text-slate-500 dark:bg-[#1c263a] dark:text-slate-400'
                                                                     : 'bg-indigo-50 text-indigo-700 border border-indigo-200/70 dark:bg-indigo-950/50 dark:text-indigo-300 dark:border-indigo-800/60'
                                                                 }`}
                                                               >
@@ -6261,13 +6373,13 @@ function RunDetailPageInner() {
                                                             </span>
                                                           )}
                                                         </td>
-                                                        <td className="px-3 py-2 text-right font-mono">
+                                                        <td className="px-3 py-2 text-right font-mono tabular-nums text-slate-700 dark:text-slate-300">
                                                           {isObs
                                                             ? '—'
                                                             : cm.thresholdText || `${cm.cmp || ''} ${cm.threshold ?? ''}`}
                                                         </td>
-                                                        <td className="px-3 py-2 text-slate-600">{cm.worstSeries || '—'}</td>
-                                                        <td className="px-3 py-2 text-slate-600">{role}</td>
+                                                        <td className="px-3 py-2 text-slate-600 dark:text-slate-400">{cm.worstSeries || '—'}</td>
+                                                        <td className="px-3 py-2 text-slate-600 dark:text-slate-300">{role}</td>
                                                         <td className="px-3.5 py-2">
                                                           {cm.dataMissing ? (
                                                             <Badge variant="warning">нет данных</Badge>
@@ -6300,49 +6412,40 @@ function RunDetailPageInner() {
                       {/* ==================== Подвкладка 2: ГРАФИКИ ОТЧЁТА ==================== */}
                       {resultsSubTab === 'charts' && (
                         <div className="space-y-3">
-                          <Card className="p-3 flex flex-wrap items-center justify-between gap-2.5">
+                          <div className="flex flex-wrap items-center justify-between gap-2.5">
                             <div className="flex flex-wrap items-center gap-1.5">
-                              {(
-                                [
-                                  ['all', 'Все', allReportCharts.length],
+                              <SegmentedControl<'all' | 'k6' | 'steps' | 'custom' | 'sla'>
+                                size="xs"
+                                value={chartCatFilter}
+                                onChange={setChartCatFilter}
+                                options={(
                                   [
-                                    'k6',
-                                    'k6 (ряды)',
-                                    allReportCharts.filter((c) => c.category === 'k6').length,
-                                  ],
-                                  [
-                                    'steps',
-                                    'По ступеням',
-                                    allReportCharts.filter((c) => c.category === 'steps').length,
-                                  ],
-                                  [
-                                    'custom',
-                                    'Скрипт',
-                                    allReportCharts.filter((c) => (c.category || 'custom') === 'custom').length,
-                                  ],
-                                  [
-                                    'sla',
-                                    'SLA Prometheus',
-                                    allReportCharts.filter((c) => c.category === 'sla').length,
-                                  ],
-                                ] as const
-                              )
-                                .filter(([k, , cnt]) => k === 'all' || cnt > 0)
-                                .map(([catKey, catLabel, cnt]) => (
-                                  <button
-                                    key={catKey}
-                                    type="button"
-                                    onClick={() => setChartCatFilter(catKey)}
-                                    className={`inline-flex items-center gap-1 rounded-md px-2.5 py-1 text-xs font-medium cursor-pointer transition-colors ${
-                                      chartCatFilter === catKey
-                                        ? 'bg-indigo-600 text-white'
-                                        : 'bg-slate-50 border border-slate-200 text-slate-600 hover:bg-slate-100'
-                                    }`}
-                                  >
-                                    <span>{catLabel}</span>
-                                    <span className="opacity-75 font-mono text-[10px]">{cnt}</span>
-                                  </button>
-                                ))}
+                                    ['all', 'Все', allReportCharts.length],
+                                    [
+                                      'k6',
+                                      'k6 (ряды)',
+                                      allReportCharts.filter((c) => c.category === 'k6').length,
+                                    ],
+                                    [
+                                      'steps',
+                                      'По ступеням',
+                                      allReportCharts.filter((c) => c.category === 'steps').length,
+                                    ],
+                                    [
+                                      'custom',
+                                      'Скрипт',
+                                      allReportCharts.filter((c) => (c.category || 'custom') === 'custom').length,
+                                    ],
+                                    [
+                                      'sla',
+                                      'SLA Prometheus',
+                                      allReportCharts.filter((c) => c.category === 'sla').length,
+                                    ],
+                                  ] as const
+                                )
+                                  .filter(([k, , cnt]) => k === 'all' || cnt > 0)
+                                  .map(([value, label, count]) => ({ value, label, count }))}
+                              />
 
                               {canEdit && (resData.terminal || resData.livePreview) && repExcludedCharts.length > 0 && (
                                 <Button
@@ -6423,13 +6526,13 @@ function RunDetailPageInner() {
                                 </Link>
                               )}
                             </div>
-                          </Card>
+                          </div>
 
                           {allReportCharts.length === 0 ? (
                             fetchingResults ? (
                               <Spinner label="Построение графиков отчёта…" />
                             ) : (
-                              <Card className="p-8 text-center text-xs text-slate-500 space-y-2.5">
+                              <Card className="p-8 text-center text-xs text-slate-500 dark:text-slate-400 space-y-2.5">
                                 <div>Графики отчёта для этого запуска не построены.</div>
                                 {run.scriptId != null && canEdit && (
                                   <div>
@@ -6463,7 +6566,7 @@ function RunDetailPageInner() {
                                     <CardHeader className="py-2 gap-2">
                                       <div className="flex items-center gap-2 min-w-0">
                                         <Badge variant={catMeta.variant}>{catMeta.label}</Badge>
-                                        <span className="font-semibold text-xs text-slate-900 truncate" title={ch.title}>
+                                        <span className="font-semibold text-xs text-slate-900 dark:text-slate-100 truncate" title={ch.title}>
                                           {ch.title}
                                         </span>
                                       </div>
@@ -6474,8 +6577,8 @@ function RunDetailPageInner() {
                                             onClick={() => handleToggleChartIncluded(ch.title)}
                                             className={`inline-flex items-center gap-1 rounded-md px-2 py-0.5 text-[11px] font-medium border cursor-pointer ${
                                               isIncluded
-                                                ? 'border-emerald-200 bg-emerald-50 text-emerald-800 hover:bg-emerald-100'
-                                                : 'border-slate-200 bg-slate-50 text-slate-500 hover:bg-slate-100'
+                                                ? 'border-emerald-200 bg-emerald-50 text-emerald-800 hover:bg-emerald-100 dark:border-emerald-500/40 dark:bg-emerald-500/15 dark:text-emerald-300'
+                                                : 'border-slate-200 bg-slate-50 text-slate-500 hover:bg-slate-100 dark:border-[#2d3a54] dark:bg-[#151d2c] dark:text-slate-400'
                                             }`}
                                           >
                                             {isIncluded ? (
@@ -6494,7 +6597,7 @@ function RunDetailPageInner() {
                                           type="button"
                                           onClick={() => downloadDataUriPng(ch.dataUri, ch.title)}
                                           title="Скачать PNG"
-                                          className="inline-flex items-center justify-center h-6 w-6 rounded-md border border-slate-200 bg-slate-50 text-slate-600 hover:text-indigo-600 cursor-pointer"
+                                          className="inline-flex items-center justify-center h-6 w-6 rounded-md border border-slate-200 dark:border-[#2d3a54] bg-slate-50 dark:bg-[#151d2c] text-slate-600 dark:text-slate-300 hover:text-indigo-600 dark:hover:text-indigo-400 cursor-pointer"
                                         >
                                           <Download className="h-3 w-3" />
                                         </button>
@@ -6502,7 +6605,7 @@ function RunDetailPageInner() {
                                           type="button"
                                           onClick={() => setLightboxIdx(idx)}
                                           title="Развернуть"
-                                          className="inline-flex items-center justify-center h-6 w-6 rounded-md border border-slate-200 bg-slate-50 text-slate-600 hover:text-indigo-600 cursor-pointer"
+                                          className="inline-flex items-center justify-center h-6 w-6 rounded-md border border-slate-200 dark:border-[#2d3a54] bg-slate-50 dark:bg-[#151d2c] text-slate-600 dark:text-slate-300 hover:text-indigo-600 dark:hover:text-indigo-400 cursor-pointer"
                                         >
                                           <Maximize2 className="h-3 w-3" />
                                         </button>
@@ -6513,7 +6616,7 @@ function RunDetailPageInner() {
                                         src={ch.dataUri}
                                         alt={ch.title}
                                         onClick={() => setLightboxIdx(idx)}
-                                        className="w-full h-auto rounded-lg cursor-zoom-in hover:ring-2 hover:ring-indigo-300 transition-shadow"
+                                        className="w-full h-auto rounded-lg cursor-zoom-in hover:ring-2 hover:ring-indigo-400/60 transition-shadow"
                                       />
                                     </CardBody>
                                   </Card>
@@ -6528,7 +6631,7 @@ function RunDetailPageInner() {
                       {resultsSubTab === 'generators' && resData.terminal && (
                         <Card className="overflow-hidden">
                           <CardHeader className="py-2.5">
-                            <span className="text-xs font-semibold text-slate-900">
+                            <span className="text-xs font-semibold text-slate-900 dark:text-slate-100">
                               Суммарные показатели генераторов за весь тест
                             </span>
                             {repSections.generators === false && (
@@ -6537,27 +6640,27 @@ function RunDetailPageInner() {
                           </CardHeader>
                           <div className="overflow-x-auto">
                             <table className="w-full text-xs">
-                              <thead className="bg-slate-50 text-slate-500 border-b border-slate-200">
+                              <thead className={THEAD_CLS}>
                                 <tr>
-                                  <th className="px-3.5 py-2 text-left font-medium">Генератор</th>
-                                  <th className="px-3 py-2 text-left font-medium">Статус</th>
-                                  <th className="px-3 py-2 text-left font-medium">Код k6</th>
-                                  <th className="px-3 py-2 text-right font-medium">CPU макс., %</th>
-                                  <th className="px-3 py-2 text-right font-medium">Итераций</th>
-                                  <th className="px-3 py-2 text-right font-medium">Dropped</th>
-                                  <th className="px-3.5 py-2 text-right font-medium">HTTP-запросов</th>
+                                  <th className={`px-3.5 ${TH_LEFT}`}>Генератор</th>
+                                  <th className={TH_LEFT}>Статус</th>
+                                  <th className={TH_LEFT}>Код k6</th>
+                                  <th className={TH_RIGHT}>CPU макс., %</th>
+                                  <th className={TH_RIGHT}>Итераций</th>
+                                  <th className={TH_RIGHT}>Dropped</th>
+                                  <th className={`px-3.5 ${TH_RIGHT}`}>HTTP-запросов</th>
                                 </tr>
                               </thead>
-                              <tbody className="divide-y divide-slate-100">
+                              <tbody className={TBODY_CLS}>
                                 {resultGens.map((g: any, idx: number) => (
-                                  <tr key={idx}>
-                                    <td className="px-3.5 py-2 font-semibold text-slate-900">{g.generator}</td>
-                                    <td className="px-3 py-2">{g.status}</td>
-                                    <td className="px-3 py-2 font-mono">{g.exitCode ?? '—'}</td>
-                                    <td className="px-3 py-2 text-right font-mono">{fmtNum(g.cpuMax, 0)}</td>
-                                    <td className="px-3 py-2 text-right font-mono">{fmtNum(g.iterations, 0)}</td>
-                                    <td className="px-3 py-2 text-right font-mono">{fmtNum(g.dropped, 0)}</td>
-                                    <td className="px-3.5 py-2 text-right font-mono">{fmtNum(g.httpReqs, 0)}</td>
+                                  <tr key={idx} className="hover:bg-slate-50/70 dark:hover:bg-[#151d2c]/60">
+                                    <td className="px-3.5 py-2 font-semibold text-slate-900 dark:text-slate-100">{g.generator}</td>
+                                    <td className="px-3 py-2 text-slate-700 dark:text-slate-300">{g.status}</td>
+                                    <td className="px-3 py-2 font-mono tabular-nums text-slate-800 dark:text-slate-200">{g.exitCode ?? '—'}</td>
+                                    <td className="px-3 py-2 text-right font-mono tabular-nums text-slate-800 dark:text-slate-200">{fmtNum(g.cpuMax, 0)}</td>
+                                    <td className="px-3 py-2 text-right font-mono tabular-nums text-slate-800 dark:text-slate-200">{fmtNum(g.iterations, 0)}</td>
+                                    <td className="px-3 py-2 text-right font-mono tabular-nums text-slate-800 dark:text-slate-200">{fmtNum(g.dropped, 0)}</td>
+                                    <td className="px-3.5 py-2 text-right font-mono tabular-nums text-slate-800 dark:text-slate-200">{fmtNum(g.httpReqs, 0)}</td>
                                   </tr>
                                 ))}
                               </tbody>
@@ -6607,7 +6710,7 @@ function RunDetailPageInner() {
                   }`}
                 >
                   <span>{title}</span>
-                  <span className="opacity-75 text-[10px]">{cnt}</span>
+                  <span className="opacity-75 text-[10px] tabular-nums">{cnt}</span>
                 </button>
               ))}
             </div>
@@ -6616,7 +6719,7 @@ function RunDetailPageInner() {
               <button
                 type="button"
                 onClick={() => setLogLevel('ERROR')}
-                className="inline-flex items-center gap-1 rounded-md border border-rose-300 bg-rose-50 dark:border-rose-500/50 dark:bg-rose-950/40 px-2 py-1 text-xs font-semibold text-rose-700 dark:text-rose-300 hover:bg-rose-100 cursor-pointer"
+                className="inline-flex items-center gap-1 rounded-md border border-rose-300 bg-rose-50 dark:border-rose-500/50 dark:bg-rose-950/40 px-2 py-1 text-xs font-semibold tabular-nums text-rose-700 dark:text-rose-300 hover:bg-rose-100 cursor-pointer"
               >
                 <AlertTriangle className="h-3 w-3" />
                 Только ошибки ({logCounts.ERROR})
@@ -6796,50 +6899,59 @@ function RunDetailPageInner() {
         <div className="space-y-3.5">
           {/* Сводные карточки снимка запуска */}
           <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-4 gap-3 text-xs">
-            <Card className="p-3">
-              <div className="text-[11px] text-slate-500">Сценарий и версия</div>
-              <div className="mt-1 font-semibold text-slate-900 dark:text-slate-100 truncate">
+            <Card className="px-4 py-3">
+              <div className="text-[11px] font-semibold uppercase tracking-wider text-slate-500 dark:text-slate-400">
+                Сценарий и версия
+              </div>
+              <div className="mt-1.5 font-semibold text-slate-900 dark:text-slate-100 truncate tabular-nums">
                 {snapshot?.script?.name || run.scriptName}
                 {snapshot?.script?.versionNumber != null ? ` v${snapshot.script.versionNumber}` : ''}
               </div>
-              <div className="text-[11px] text-slate-400 font-mono mt-0.5">
+              <div className="text-[11px] text-slate-400 font-mono tabular-nums mt-0.5">
                 {snapshot?.script?.entrypoint || 'main.js'}
                 {snapshot?.script?.commit ? ` · ${String(snapshot.script.commit).slice(0, 8)}` : ''}
               </div>
             </Card>
 
-            <Card className="p-3">
-              <div className="text-[11px] text-slate-500">Профиль и ступени</div>
-              <div className="mt-1 font-semibold text-slate-900 dark:text-slate-100 truncate">
+            <Card className="px-4 py-3">
+              <div className="text-[11px] font-semibold uppercase tracking-wider text-slate-500 dark:text-slate-400">
+                Профиль и ступени
+              </div>
+              <div className="mt-1.5 font-semibold text-slate-900 dark:text-slate-100 truncate tabular-nums">
                 {run.loadProfileName || (run.loadProfileId != null ? `Профиль #${run.loadProfileId}` : 'Ручной профиль')}
               </div>
-              <div className="text-[11px] text-slate-400 mt-0.5">
-                Ступеней: <b>{(snapshot?.steps || []).length}</b>
+              <div className="text-[11px] text-slate-500 dark:text-slate-400 mt-0.5 tabular-nums">
+                Ступеней: <b className="text-slate-700 dark:text-slate-200">{(snapshot?.steps || []).length}</b>
                 {studioWarmupSec > 0 ? ` · прогрев ${fmtSpan(studioWarmupSec)}` : ''}
               </div>
             </Card>
 
-            <Card className="p-3">
-              <div className="text-[11px] text-slate-500">Операции (модель 100%)</div>
-              <div className="mt-1 font-semibold text-slate-900 dark:text-slate-100 font-mono">
+            <Card className="px-4 py-3">
+              <div className="text-[11px] font-semibold uppercase tracking-wider text-slate-500 dark:text-slate-400">
+                Операции (модель 100%)
+              </div>
+              <div className="mt-1.5 font-semibold text-slate-900 dark:text-slate-100 font-mono tabular-nums">
                 {fmtNum(
                   (snapshot?.operations || []).reduce((a: number, o: any) => a + (Number(o.ratePerSec) || 0), 0),
                   2
                 )}{' '}
                 оп/с
               </div>
-              <div className="text-[11px] text-slate-400 mt-0.5">
-                Активных операций: <b>{(snapshot?.operations || []).length}</b>
+              <div className="text-[11px] text-slate-500 dark:text-slate-400 mt-0.5 tabular-nums">
+                Активных операций: <b className="text-slate-700 dark:text-slate-200">{(snapshot?.operations || []).length}</b>
               </div>
             </Card>
 
-            <Card className="p-3">
-              <div className="text-[11px] text-slate-500">Кластер и контроль SLA</div>
-              <div className="mt-1 font-semibold text-slate-900 dark:text-slate-100">
+            <Card className="px-4 py-3">
+              <div className="text-[11px] font-semibold uppercase tracking-wider text-slate-500 dark:text-slate-400">
+                Кластер и контроль SLA
+              </div>
+              <div className="mt-1.5 font-semibold text-slate-900 dark:text-slate-100 tabular-nums">
                 Генераторов: {generators.length}
               </div>
-              <div className="text-[11px] text-slate-400 mt-0.5 truncate">
-                PromQL-проверок: <b>{customChecksConfig.length}</b> · переменных: <b>{envRows.length}</b>
+              <div className="text-[11px] text-slate-500 dark:text-slate-400 mt-0.5 truncate tabular-nums">
+                PromQL-проверок: <b className="text-slate-700 dark:text-slate-200">{customChecksConfig.length}</b> · переменных:{' '}
+                <b className="text-slate-700 dark:text-slate-200">{envRows.length}</b>
               </div>
             </Card>
           </div>
@@ -6847,25 +6959,25 @@ function RunDetailPageInner() {
           <div className="grid grid-cols-1 md:grid-cols-2 gap-3.5">
             <Card className="overflow-hidden">
               <CardHeader className="py-2.5">
-                <span className="text-xs font-semibold text-slate-900">Профиль</span>
+                <span className="text-xs font-semibold text-slate-900 dark:text-slate-100">Профиль</span>
               </CardHeader>
               <div className="overflow-x-auto">
                 <table className="w-full text-xs">
-                  <thead className="bg-slate-50 text-slate-500 border-b border-slate-200">
+                  <thead className={THEAD_CLS}>
                     <tr>
-                      <th className="px-3.5 py-2 text-left font-medium">№</th>
-                      <th className="px-3 py-2 text-left font-medium">Метка</th>
-                      <th className="px-3 py-2 text-right font-medium">Уровень %</th>
-                      <th className="px-3.5 py-2 text-right font-medium">Удержание, с</th>
+                      <th className={`px-3.5 ${TH_LEFT}`}>№</th>
+                      <th className={TH_LEFT}>Метка</th>
+                      <th className={TH_RIGHT}>Уровень, %</th>
+                      <th className={`px-3.5 ${TH_RIGHT}`}>Удержание, с</th>
                     </tr>
                   </thead>
-                  <tbody className="divide-y divide-slate-100">
+                  <tbody className={TBODY_CLS}>
                     {(snapshot?.steps || []).map((s: any) => (
-                      <tr key={s.no}>
-                        <td className="px-3.5 py-2 font-mono">{s.no}</td>
-                        <td className="px-3 py-2">{s.label}</td>
-                        <td className="px-3 py-2 text-right font-mono">{s.levelPct}</td>
-                        <td className="px-3.5 py-2 text-right font-mono">{s.holdSec}</td>
+                      <tr key={s.no} className="hover:bg-slate-50/70 dark:hover:bg-[#151d2c]/60">
+                        <td className="px-3.5 py-2 font-mono tabular-nums text-slate-700 dark:text-slate-300">{s.no}</td>
+                        <td className="px-3 py-2 text-slate-800 dark:text-slate-200">{s.label}</td>
+                        <td className="px-3 py-2 text-right font-mono tabular-nums text-slate-800 dark:text-slate-200">{s.levelPct}</td>
+                        <td className="px-3.5 py-2 text-right font-mono tabular-nums text-slate-800 dark:text-slate-200">{s.holdSec}</td>
                       </tr>
                     ))}
                   </tbody>
@@ -6875,28 +6987,32 @@ function RunDetailPageInner() {
 
             <Card className="overflow-hidden">
               <CardHeader className="py-2.5">
-                <span className="text-xs font-semibold text-slate-900">Операции и SLA</span>
+                <span className="text-xs font-semibold text-slate-900 dark:text-slate-100">Операции и SLA</span>
               </CardHeader>
               <div className="overflow-x-auto">
                 <table className="w-full text-xs">
-                  <thead className="bg-slate-50 text-slate-500 border-b border-slate-200">
+                  <thead className={THEAD_CLS}>
                     <tr>
-                      <th className="px-3.5 py-2 text-left font-medium">Операция</th>
-                      <th className="px-3 py-2 text-left font-medium">Функция</th>
-                      <th className="px-3 py-2 text-right font-medium">оп/с</th>
-                      <th className="px-3.5 py-2 text-left font-medium">SLA</th>
+                      <th className={`px-3.5 ${TH_LEFT}`}>Операция</th>
+                      <th className={TH_LEFT}>Функция</th>
+                      <th className={TH_RIGHT}>оп/с</th>
+                      <th className={`px-3.5 ${TH_LEFT}`}>SLA</th>
                     </tr>
                   </thead>
-                  <tbody className="divide-y divide-slate-100">
+                  <tbody className={TBODY_CLS}>
                     {(snapshot?.operations || []).map((o: any) => (
-                      <tr key={o.name}>
-                        <td className="px-3.5 py-2 font-medium text-slate-900">{o.name}</td>
+                      <tr key={o.name} className="hover:bg-slate-50/70 dark:hover:bg-[#151d2c]/60">
+                        <td className="px-3.5 py-2 font-mono font-semibold text-slate-900 dark:text-slate-100">{o.name}</td>
                         <td className="px-3 py-2">
-                          <code className="text-slate-600">{o.execFn}</code>
+                          <code className="font-mono text-slate-600 dark:text-slate-300 bg-slate-100 dark:bg-[#1a2336] px-1.5 py-0.5 rounded">
+                            {o.execFn}
+                          </code>
                         </td>
-                        <td className="px-3 py-2 text-right font-mono">{fmtNum(o.ratePerSec, 3)}</td>
-                        <td className="px-3.5 py-2 text-slate-600">
-                          p{o.slaPercentile} ≤ {o.slaThresholdMs} мс, ошибки ≤ {o.maxErrorPct}%
+                        <td className="px-3 py-2 text-right font-mono tabular-nums text-slate-800 dark:text-slate-200">
+                          {fmtNum(o.ratePerSec, 3)}
+                        </td>
+                        <td className="px-3.5 py-2 font-mono tabular-nums text-slate-600 dark:text-slate-300">
+                          p{o.slaPercentile} ≤ {o.slaThresholdMs} мс · ош. ≤ {o.maxErrorPct}%
                         </td>
                       </tr>
                     ))}
@@ -6909,33 +7025,35 @@ function RunDetailPageInner() {
           {customChecksConfig.length > 0 && (
             <Card className="overflow-hidden">
               <CardHeader className="py-2.5">
-                <span className="text-xs font-semibold text-slate-900 flex items-center gap-1.5">
-                  <Activity className="h-3.5 w-3.5 text-indigo-600" />
+                <span className="text-xs font-semibold text-slate-900 dark:text-slate-100 flex items-center gap-1.5">
+                  <Activity className="h-3.5 w-3.5 text-indigo-600 dark:text-indigo-400" />
                   Кастомные метрики Prometheus (SLA и Автостоп)
                 </span>
               </CardHeader>
               <div className="overflow-x-auto">
                 <table className="w-full text-xs">
-                  <thead className="bg-slate-50 text-slate-500 border-b border-slate-200">
+                  <thead className={THEAD_CLS}>
                     <tr>
-                      <th className="px-3.5 py-2 text-left font-medium">Метрика</th>
-                      <th className="px-3 py-2 text-left font-medium">PromQL-запрос</th>
-                      <th className="px-3 py-2 text-left font-medium">Порог SLA</th>
-                      <th className="px-3 py-2 text-left font-medium">За ступень</th>
-                      <th className="px-3.5 py-2 text-left font-medium">Контроль</th>
+                      <th className={`px-3.5 ${TH_LEFT}`}>Метрика</th>
+                      <th className={TH_LEFT}>PromQL-запрос</th>
+                      <th className={TH_LEFT}>Порог SLA</th>
+                      <th className={TH_LEFT}>За ступень</th>
+                      <th className={`px-3.5 ${TH_LEFT}`}>Контроль</th>
                     </tr>
                   </thead>
-                  <tbody className="divide-y divide-slate-100">
+                  <tbody className={TBODY_CLS}>
                     {customChecksConfig.map((cc: any, idx: number) => (
-                      <tr key={idx}>
-                        <td className="px-3.5 py-2 font-semibold text-slate-900">{cc.name}</td>
+                      <tr key={idx} className="hover:bg-slate-50/70 dark:hover:bg-[#151d2c]/60">
+                        <td className="px-3.5 py-2 font-semibold text-slate-900 dark:text-slate-100">{cc.name}</td>
                         <td className="px-3 py-2">
-                          <code className="text-slate-600">{cc.promql}</code>
+                          <code className="font-mono text-slate-600 dark:text-slate-300 bg-slate-100 dark:bg-[#1a2336] px-1.5 py-0.5 rounded">
+                            {cc.promql}
+                          </code>
                         </td>
-                        <td className="px-3 py-2 font-mono">
+                        <td className="px-3 py-2 font-mono tabular-nums text-slate-800 dark:text-slate-200">
                           {!cc.stepSla && !cc.autoStop ? '—' : cc.thresholdText}
                         </td>
-                        <td className="px-3 py-2 text-slate-700">
+                        <td className="px-3 py-2 text-slate-700 dark:text-slate-300">
                           {cc.aggTitle || 'Худшее за ступень'}
                         </td>
                         <td className="px-3.5 py-2">
@@ -6959,28 +7077,30 @@ function RunDetailPageInner() {
 
           <Card className="overflow-hidden">
             <CardHeader className="py-2.5">
-              <span className="text-xs font-semibold text-slate-900">Переменные запуска</span>
+              <span className="text-xs font-semibold text-slate-900 dark:text-slate-100">Переменные запуска</span>
             </CardHeader>
             {envRows.length === 0 ? (
-              <div className="p-3.5 text-xs text-slate-500">Переменные не заданы.</div>
+              <div className="p-3.5 text-xs text-slate-500 dark:text-slate-400">Переменные не заданы.</div>
             ) : (
               <div className="overflow-x-auto">
                 <table className="w-full text-xs">
-                  <thead className="bg-slate-50 text-slate-500 border-b border-slate-200">
+                  <thead className={THEAD_CLS}>
                     <tr>
-                      <th className="px-3.5 py-2 text-left font-medium">Где задана</th>
-                      <th className="px-3 py-2 text-left font-medium">Переменная</th>
-                      <th className="px-3.5 py-2 text-left font-medium">Значение</th>
+                      <th className={`px-3.5 ${TH_LEFT}`}>Где задана</th>
+                      <th className={TH_LEFT}>Переменная</th>
+                      <th className={`px-3.5 ${TH_LEFT}`}>Значение</th>
                     </tr>
                   </thead>
-                  <tbody className="divide-y divide-slate-100">
+                  <tbody className={TBODY_CLS}>
                     {envRows.map((e: any, idx: number) => (
-                      <tr key={idx}>
-                        <td className="px-3.5 py-2 text-slate-600">{e.scope}</td>
+                      <tr key={idx} className="hover:bg-slate-50/70 dark:hover:bg-[#151d2c]/60">
+                        <td className="px-3.5 py-2 text-slate-600 dark:text-slate-400">{e.scope}</td>
                         <td className="px-3 py-2">
-                          <code className="font-semibold text-slate-800">{e.name}</code>
+                          <code className="font-mono font-semibold text-slate-800 dark:text-slate-100 bg-slate-100 dark:bg-[#1a2336] px-1.5 py-0.5 rounded">
+                            {e.name}
+                          </code>
                         </td>
-                        <td className="px-3.5 py-2 font-mono break-all text-slate-700">{e.value}</td>
+                        <td className="px-3.5 py-2 font-mono tabular-nums break-all text-slate-700 dark:text-slate-200">{e.value}</td>
                       </tr>
                     ))}
                   </tbody>
@@ -6991,7 +7111,7 @@ function RunDetailPageInner() {
 
           <Card className="overflow-hidden">
             <CardHeader className="py-2.5">
-              <span className="text-xs font-semibold text-slate-900">Конфиг k6</span>
+              <span className="text-xs font-semibold text-slate-900 dark:text-slate-100">Конфиг k6</span>
               <Button
                 variant="outline"
                 size="xs"
@@ -7005,7 +7125,7 @@ function RunDetailPageInner() {
                 Копировать
               </Button>
             </CardHeader>
-            <pre className="m-0 p-3 text-xs font-mono bg-slate-950 text-slate-200 max-h-96 overflow-auto">
+            <pre className="m-0 p-3 text-xs font-mono tabular-nums bg-slate-950 text-slate-200 max-h-96 overflow-auto">
               {typeof k6Config === 'string' ? k6Config : JSON.stringify(k6Config || {}, null, 2)}
             </pre>
           </Card>

@@ -12,22 +12,22 @@ export const Button = React.forwardRef<HTMLButtonElement, ButtonProps>(
   ({ className, variant = 'primary', size = 'md', loading, disabled, children, type = 'button', ...props }, ref) => {
     const variants: Record<NonNullable<ButtonProps['variant']>, string> = {
       primary:
-        'bg-indigo-600 text-white hover:bg-indigo-700 dark:bg-indigo-500 dark:hover:bg-indigo-400 dark:shadow-[0_1px_2px_rgba(0,0,0,0.4),inset_0_1px_0_rgba(255,255,255,0.18)] shadow-xs',
+        'bg-indigo-600 text-white hover:bg-indigo-700 dark:bg-indigo-500 dark:hover:bg-indigo-400 shadow-[0_1px_2px_rgba(15,23,42,0.12)] dark:shadow-[0_1px_2px_rgba(0,0,0,0.45),inset_0_1px_0_rgba(255,255,255,0.14)]',
       secondary:
-        'bg-slate-100 text-slate-800 hover:bg-slate-200 dark:bg-[#25314a] dark:text-slate-100 dark:border dark:border-[#3b4b6e] dark:hover:bg-[#303f5e]',
+        'bg-slate-100 text-slate-800 hover:bg-slate-200/80 dark:bg-[#1e283d] dark:text-slate-100 dark:border dark:border-[#31405e] dark:hover:bg-[#27344f]',
       outline:
-        'border border-slate-300 bg-white text-slate-700 hover:bg-slate-50 hover:text-slate-900 dark:border-[#3a4868] dark:bg-[#1e273b] dark:text-slate-100 dark:hover:bg-[#293550] dark:hover:border-indigo-400/60 dark:hover:text-white',
+        'border border-slate-200 bg-white text-slate-700 hover:bg-slate-50 hover:border-slate-300 hover:text-slate-900 dark:border-[#2d3a54] dark:bg-[#151d2c] dark:text-slate-200 dark:hover:bg-[#1d273b] dark:hover:border-[#3e5075] dark:hover:text-white',
       ghost:
-        'text-slate-600 hover:bg-slate-100 hover:text-slate-900 dark:text-slate-300 dark:hover:bg-[#222d44] dark:hover:text-white',
-      danger: 'bg-rose-600 text-white hover:bg-rose-700 dark:bg-rose-600 dark:hover:bg-rose-500 shadow-xs',
-      success: 'bg-emerald-600 text-white hover:bg-emerald-700 dark:bg-emerald-600 dark:hover:bg-emerald-500 shadow-xs',
-      warning: 'bg-amber-500 text-white hover:bg-amber-600 shadow-xs',
+        'text-slate-600 hover:bg-slate-100 hover:text-slate-900 dark:text-slate-300 dark:hover:bg-[#1c263a] dark:hover:text-white',
+      danger: 'bg-rose-600 text-white hover:bg-rose-700 dark:bg-rose-600 dark:hover:bg-rose-500 shadow-2xs',
+      success: 'bg-emerald-600 text-white hover:bg-emerald-700 dark:bg-emerald-600 dark:hover:bg-emerald-500 shadow-2xs',
+      warning: 'bg-amber-500 text-white hover:bg-amber-600 shadow-2xs',
     };
     const sizes: Record<NonNullable<ButtonProps['size']>, string> = {
-      xs: 'h-7 px-2.5 text-xs rounded-md gap-1',
+      xs: 'h-7 px-2.5 text-xs font-medium rounded-md gap-1',
       sm: 'h-8 px-3 text-xs font-medium rounded-lg gap-1.5',
-      md: 'h-9 px-3.5 text-sm font-medium rounded-lg gap-1.5',
-      lg: 'h-10 px-4 text-sm font-semibold rounded-lg gap-2',
+      md: 'h-8.5 px-3.5 text-[13px] font-medium rounded-lg gap-1.5',
+      lg: 'h-9.5 px-4 text-sm font-semibold rounded-lg gap-2',
       icon: 'h-8 w-8 rounded-lg p-0 justify-center',
     };
     return (
@@ -36,7 +36,7 @@ export const Button = React.forwardRef<HTMLButtonElement, ButtonProps>(
         type={type}
         disabled={disabled || loading}
         className={cn(
-          'inline-flex items-center justify-center transition-colors focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-indigo-500/40 disabled:pointer-events-none disabled:opacity-50 cursor-pointer',
+          'inline-flex items-center justify-center transition-colors focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-indigo-500/40 disabled:pointer-events-none disabled:opacity-50 cursor-pointer whitespace-nowrap',
           variants[variant],
           sizes[size],
           className
@@ -55,7 +55,7 @@ export function Card({ className, children, ...props }: React.HTMLAttributes<HTM
   return (
     <div
       className={cn(
-        'rounded-xl border border-slate-200/90 bg-white shadow-2xs dark:border-[#2c3854] dark:bg-[#141a27] dark:shadow-[0_3px_12px_rgba(0,0,0,0.42),inset_0_1px_0_rgba(255,255,255,0.04)]',
+        'rounded-xl border border-slate-200/95 bg-white dark:border-[#232e44] dark:bg-[#111723]',
         className
       )}
       {...props}
@@ -69,7 +69,7 @@ export function CardHeader({ className, children, ...props }: React.HTMLAttribut
   return (
     <div
       className={cn(
-        'flex items-center justify-between gap-3 rounded-t-xl border-b border-slate-100 bg-slate-50/40 px-4 py-3 dark:border-[#2b3752] dark:bg-[#1b2335]',
+        'flex items-center justify-between gap-3 rounded-t-xl border-b border-slate-100 px-4 py-2.5 dark:border-[#1e283c]',
         className
       )}
       {...props}
@@ -87,32 +87,74 @@ export function CardBody({ className, children, ...props }: React.HTMLAttributes
   );
 }
 
+export function StatusDot({
+  tone = 'neutral',
+  pulse = false,
+  className,
+}: {
+  tone?: 'neutral' | 'success' | 'warning' | 'danger' | 'info';
+  pulse?: boolean;
+  className?: string;
+}) {
+  const colors: Record<NonNullable<typeof tone>, string> = {
+    neutral: 'bg-slate-400 dark:bg-slate-500',
+    success: 'bg-emerald-500 dark:bg-emerald-400',
+    warning: 'bg-amber-500 dark:bg-amber-400',
+    danger: 'bg-rose-500 dark:bg-rose-400',
+    info: 'bg-indigo-500 dark:bg-indigo-400',
+  };
+  return (
+    <span className={cn('relative inline-flex h-2 w-2 shrink-0', className)}>
+      {pulse && (
+        <span
+          className={cn('absolute inline-flex h-full w-full animate-ping rounded-full opacity-65', colors[tone])}
+        />
+      )}
+      <span className={cn('relative inline-flex h-2 w-2 rounded-full', colors[tone])} />
+    </span>
+  );
+}
+
 export function Badge({
   variant = 'default',
+  dot = false,
+  pulse = false,
   className,
   children,
   ...props
 }: React.HTMLAttributes<HTMLSpanElement> & {
   variant?: BadgeVariant;
+  dot?: boolean;
+  pulse?: boolean;
 }) {
   const styles: Record<BadgeVariant, string> = {
-    default: 'bg-slate-100 text-slate-700 ring-slate-200 dark:bg-[#242f47] dark:text-slate-200 dark:ring-[#3b4a6b]',
-    neutral: 'bg-slate-100 text-slate-700 ring-slate-200 dark:bg-[#242f47] dark:text-slate-200 dark:ring-[#3b4a6b]',
-    success: 'bg-emerald-50 text-emerald-700 ring-emerald-200 dark:bg-emerald-500/20 dark:text-emerald-300 dark:ring-emerald-400/45',
-    warning: 'bg-amber-50 text-amber-800 ring-amber-200 dark:bg-amber-500/20 dark:text-amber-200 dark:ring-amber-400/45',
-    danger: 'bg-rose-50 text-rose-700 ring-rose-200 dark:bg-rose-500/20 dark:text-rose-200 dark:ring-rose-400/45',
-    info: 'bg-indigo-50 text-indigo-700 ring-indigo-200 dark:bg-indigo-500/22 dark:text-indigo-200 dark:ring-indigo-400/45',
-    purple: 'bg-purple-50 text-purple-700 ring-purple-200 dark:bg-purple-500/22 dark:text-purple-200 dark:ring-purple-400/45',
+    default: 'bg-slate-100 text-slate-700 ring-slate-200/90 dark:bg-[#1c263a] dark:text-slate-200 dark:ring-[#2e3c59]',
+    neutral: 'bg-slate-100 text-slate-700 ring-slate-200/90 dark:bg-[#1c263a] dark:text-slate-200 dark:ring-[#2e3c59]',
+    success: 'bg-emerald-50/90 text-emerald-700 ring-emerald-200/90 dark:bg-emerald-500/15 dark:text-emerald-300 dark:ring-emerald-400/35',
+    warning: 'bg-amber-50/90 text-amber-800 ring-amber-200/90 dark:bg-amber-500/15 dark:text-amber-200 dark:ring-amber-400/35',
+    danger: 'bg-rose-50/90 text-rose-700 ring-rose-200/90 dark:bg-rose-500/15 dark:text-rose-200 dark:ring-rose-400/35',
+    info: 'bg-indigo-50/90 text-indigo-700 ring-indigo-200/90 dark:bg-indigo-500/18 dark:text-indigo-200 dark:ring-indigo-400/35',
+    purple: 'bg-purple-50/90 text-purple-700 ring-purple-200/90 dark:bg-purple-500/18 dark:text-purple-200 dark:ring-purple-400/35',
+  };
+  const dotTone: Record<BadgeVariant, 'neutral' | 'success' | 'warning' | 'danger' | 'info'> = {
+    default: 'neutral',
+    neutral: 'neutral',
+    success: 'success',
+    warning: 'warning',
+    danger: 'danger',
+    info: 'info',
+    purple: 'info',
   };
   return (
     <span
       className={cn(
-        'inline-flex items-center gap-1 rounded-md px-2 py-0.5 text-xs font-medium ring-1 ring-inset',
+        'inline-flex items-center gap-1.5 rounded-md px-2 py-0.5 text-[11px] leading-4 font-medium ring-1 ring-inset tabular-nums',
         styles[variant],
         className
       )}
       {...props}
     >
+      {dot && <StatusDot tone={dotTone[variant]} pulse={pulse} className="h-1.5 w-1.5" />}
       {children}
     </span>
   );
@@ -123,7 +165,7 @@ export const Input = React.forwardRef<HTMLInputElement, React.InputHTMLAttribute
     <input
       ref={ref}
       className={cn(
-        'flex h-9 w-full rounded-lg border border-slate-300 bg-white px-3 py-1.5 text-sm text-slate-900 placeholder:text-slate-400 focus:border-indigo-500 focus:outline-none focus:ring-2 focus:ring-indigo-500/20 disabled:cursor-not-allowed disabled:bg-slate-50 disabled:opacity-60 dark:border-[#354261] dark:bg-[#0a0e16] dark:text-slate-100 dark:placeholder:text-slate-500 dark:focus:border-indigo-400 dark:disabled:bg-[#111623]',
+        'flex h-8.5 w-full rounded-lg border border-slate-200 bg-white px-3 py-1.5 text-sm text-slate-900 placeholder:text-slate-400 focus:border-indigo-500 focus:outline-none focus:ring-2 focus:ring-indigo-500/15 disabled:cursor-not-allowed disabled:bg-slate-50 disabled:opacity-60 dark:border-[#2d3a54] dark:bg-[#0b0f18] dark:text-slate-100 dark:placeholder:text-slate-500 dark:focus:border-indigo-400 dark:disabled:bg-[#111723]',
         className
       )}
       {...props}
@@ -137,7 +179,7 @@ export const Textarea = React.forwardRef<HTMLTextAreaElement, React.TextareaHTML
     <textarea
       ref={ref}
       className={cn(
-        'flex w-full rounded-lg border border-slate-300 bg-white px-3 py-2 text-sm text-slate-900 placeholder:text-slate-400 focus:border-indigo-500 focus:outline-none focus:ring-2 focus:ring-indigo-500/20 disabled:cursor-not-allowed disabled:bg-slate-50 disabled:opacity-60 dark:border-[#354261] dark:bg-[#0a0e16] dark:text-slate-100 dark:placeholder:text-slate-500 dark:focus:border-indigo-400 dark:disabled:bg-[#111623]',
+        'flex w-full rounded-lg border border-slate-200 bg-white px-3 py-2 text-sm text-slate-900 placeholder:text-slate-400 focus:border-indigo-500 focus:outline-none focus:ring-2 focus:ring-indigo-500/15 disabled:cursor-not-allowed disabled:bg-slate-50 disabled:opacity-60 dark:border-[#2d3a54] dark:bg-[#0b0f18] dark:text-slate-100 dark:placeholder:text-slate-500 dark:focus:border-indigo-400 dark:disabled:bg-[#111723]',
         className
       )}
       {...props}
@@ -151,7 +193,7 @@ export const Select = React.forwardRef<HTMLSelectElement, React.SelectHTMLAttrib
     <select
       ref={ref}
       className={cn(
-        'flex h-9 w-full rounded-lg border border-slate-300 bg-white px-3 py-1.5 text-sm text-slate-900 focus:border-indigo-500 focus:outline-none focus:ring-2 focus:ring-indigo-500/20 disabled:cursor-not-allowed disabled:bg-slate-50 disabled:opacity-60 dark:border-[#354261] dark:bg-[#0a0e16] dark:text-slate-100 dark:focus:border-indigo-400 dark:disabled:bg-[#111623]',
+        'flex h-8.5 w-full rounded-lg border border-slate-200 bg-white px-3 py-1.5 text-sm text-slate-900 focus:border-indigo-500 focus:outline-none focus:ring-2 focus:ring-indigo-500/15 disabled:cursor-not-allowed disabled:bg-slate-50 disabled:opacity-60 dark:border-[#2d3a54] dark:bg-[#0b0f18] dark:text-slate-100 dark:focus:border-indigo-400 dark:disabled:bg-[#111723]',
         className
       )}
       {...props}
@@ -197,6 +239,191 @@ export function Switch({
       </button>
       {label && <span className="text-sm text-slate-700 dark:text-slate-300">{label}</span>}
     </label>
+  );
+}
+
+/** Единая лаконичная шапка страницы без декоративных иконочных квадратов и лишнего шума */
+export function PageHeader({
+  title,
+  subtitle,
+  badge,
+  breadcrumbs,
+  actions,
+  children,
+  className,
+}: {
+  title: React.ReactNode;
+  subtitle?: React.ReactNode;
+  badge?: React.ReactNode;
+  breadcrumbs?: React.ReactNode;
+  actions?: React.ReactNode;
+  children?: React.ReactNode;
+  className?: string;
+}) {
+  return (
+    <div className={cn('space-y-3', className)}>
+      {breadcrumbs && <div className="text-xs text-slate-500 dark:text-slate-400">{breadcrumbs}</div>}
+      <div className="flex flex-wrap items-center justify-between gap-3">
+        <div className="min-w-0">
+          <div className="flex flex-wrap items-center gap-2.5">
+            <h1 className="text-xl font-semibold tracking-tight text-slate-900 dark:text-slate-50">{title}</h1>
+            {badge}
+          </div>
+          {subtitle && (
+            <p className="mt-0.5 text-xs text-slate-500 dark:text-slate-400 max-w-3xl">{subtitle}</p>
+          )}
+        </div>
+        {actions && <div className="flex flex-wrap items-center gap-2 shrink-0">{actions}</div>}
+      </div>
+      {children}
+    </div>
+  );
+}
+
+/** Компактная высокосигнальная KPI-плитка телеметрии с табличными цифрами */
+export function KpiTile({
+  label,
+  value,
+  meta,
+  tone = 'neutral',
+  activePulse = false,
+  rightSlot,
+  className,
+  ...props
+}: React.HTMLAttributes<HTMLDivElement> & {
+  label: React.ReactNode;
+  value: React.ReactNode;
+  meta?: React.ReactNode;
+  tone?: 'neutral' | 'accent' | 'success' | 'warning' | 'danger';
+  activePulse?: boolean;
+  rightSlot?: React.ReactNode;
+}) {
+  const dotToneMap: Record<NonNullable<typeof tone>, 'neutral' | 'info' | 'success' | 'warning' | 'danger'> = {
+    neutral: 'neutral',
+    accent: 'info',
+    success: 'success',
+    warning: 'warning',
+    danger: 'danger',
+  };
+  const borderAccent: Record<NonNullable<typeof tone>, string> = {
+    neutral: '',
+    accent: 'border-l-2 border-l-indigo-500',
+    success: 'border-l-2 border-l-emerald-500',
+    warning: 'border-l-2 border-l-amber-500',
+    danger: 'border-l-2 border-l-rose-500',
+  };
+  return (
+    <div
+      data-kpi=""
+      className={cn(
+        'rounded-xl border border-slate-200/95 bg-white px-4 py-3 dark:border-[#232e44] dark:bg-[#111723] transition-colors',
+        borderAccent[tone],
+        className
+      )}
+      {...props}
+    >
+      <div className="flex items-center justify-between gap-2">
+        <div className="flex items-center gap-1.5 text-[11px] font-semibold uppercase tracking-wider text-slate-500 dark:text-slate-400">
+          {(tone !== 'neutral' || activePulse) && <StatusDot tone={dotToneMap[tone]} pulse={activePulse} />}
+          <span>{label}</span>
+        </div>
+        {rightSlot}
+      </div>
+      <div className="mt-1.5 text-2xl font-semibold tracking-tight text-slate-900 dark:text-slate-50 tabular-nums">
+        {value}
+      </div>
+      {meta && <div className="mt-1 text-xs text-slate-500 dark:text-slate-400 tabular-nums">{meta}</div>}
+    </div>
+  );
+}
+
+export interface SegmentedOption<T extends string = string> {
+  value: T;
+  label: React.ReactNode;
+  count?: React.ReactNode;
+  disabled?: boolean;
+}
+
+/** Сегментированный переключатель фильтров / вкладок / режимов */
+export function SegmentedControl<T extends string = string>({
+  value,
+  onChange,
+  options,
+  size = 'sm',
+  className,
+}: {
+  value: T;
+  onChange: (next: T) => void;
+  options: SegmentedOption<T>[];
+  size?: 'xs' | 'sm';
+  className?: string;
+}) {
+  return (
+    <div
+      role="tablist"
+      className={cn(
+        'inline-flex flex-wrap items-center gap-0.5 rounded-lg border border-slate-200/90 bg-slate-100/80 p-0.5 dark:border-[#243047] dark:bg-[#0d1320]',
+        className
+      )}
+    >
+      {options.map((opt) => {
+        const active = opt.value === value;
+        return (
+          <button
+            key={opt.value}
+            type="button"
+            role="tab"
+            aria-selected={active}
+            disabled={opt.disabled}
+            onClick={() => !opt.disabled && onChange(opt.value)}
+            className={cn(
+              'inline-flex items-center gap-1.5 rounded-md font-medium transition-all cursor-pointer disabled:opacity-40 disabled:cursor-not-allowed',
+              size === 'xs' ? 'px-2.5 py-1 text-[11px]' : 'px-3 py-1 text-xs',
+              active
+                ? 'bg-white text-slate-900 shadow-2xs dark:bg-[#1e283d] dark:text-white'
+                : 'text-slate-600 hover:text-slate-900 dark:text-slate-400 dark:hover:text-slate-200'
+            )}
+          >
+            <span>{opt.label}</span>
+            {opt.count !== undefined && opt.count !== null && (
+              <span
+                className={cn(
+                  'rounded px-1.5 py-0.2 text-[10px] font-semibold tabular-nums',
+                  active
+                    ? 'bg-indigo-50 text-indigo-700 dark:bg-indigo-500/25 dark:text-indigo-200'
+                    : 'bg-slate-200/70 text-slate-600 dark:bg-[#1a2336] dark:text-slate-400'
+                )}
+              >
+                {opt.count}
+              </span>
+            )}
+          </button>
+        );
+      })}
+    </div>
+  );
+}
+
+/** Лёгкий заголовок секции без лишней вложенности карточек */
+export function SectionHeading({
+  title,
+  meta,
+  actions,
+  className,
+}: {
+  title: React.ReactNode;
+  meta?: React.ReactNode;
+  actions?: React.ReactNode;
+  className?: string;
+}) {
+  return (
+    <div className={cn('flex flex-wrap items-center justify-between gap-2', className)}>
+      <div className="flex items-baseline gap-2 min-w-0">
+        <h2 className="text-sm font-semibold text-slate-900 dark:text-slate-100">{title}</h2>
+        {meta && <span className="text-xs text-slate-500 dark:text-slate-400">{meta}</span>}
+      </div>
+      {actions && <div className="flex items-center gap-2 shrink-0">{actions}</div>}
+    </div>
   );
 }
 
@@ -251,22 +478,22 @@ export function Modal({
 
   if (!open) return null;
   return (
-    <div className="fixed inset-0 z-50 flex items-center justify-center p-4 bg-slate-900/50 dark:bg-black/75 backdrop-blur-[2px]" onMouseDown={onClose}>
+    <div className="fixed inset-0 z-50 flex items-center justify-center p-4 bg-slate-950/50 dark:bg-black/75 backdrop-blur-[2px]" onMouseDown={onClose}>
       <div
         role="dialog"
         aria-modal="true"
         className={cn(
-          'w-full rounded-2xl bg-white dark:bg-[#161d2c] shadow-2xl border border-slate-200 dark:border-[#32405f] flex flex-col max-h-[90vh]',
+          'w-full rounded-xl bg-white dark:bg-[#131a28] shadow-2xl border border-slate-200 dark:border-[#2a3650] flex flex-col max-h-[90vh]',
           maxWidth
         )}
         onMouseDown={(e) => e.stopPropagation()}
       >
-        <div className="flex items-center justify-between gap-3 rounded-t-2xl border-b border-slate-100 dark:border-[#2c3955] bg-slate-50/50 dark:bg-[#1d2639] px-5 py-3.5 shrink-0">
-          <div className="font-semibold text-slate-900 dark:text-slate-100 flex items-center gap-2">{title}</div>
+        <div className="flex items-center justify-between gap-3 rounded-t-xl border-b border-slate-100 dark:border-[#222d43] px-5 py-3.5 shrink-0">
+          <div className="text-sm font-semibold text-slate-900 dark:text-slate-100 flex items-center gap-2">{title}</div>
           <button
             type="button"
             onClick={onClose}
-            className="rounded-lg p-1 text-slate-400 hover:bg-slate-100 hover:text-slate-600 dark:hover:bg-[#2a3650] dark:hover:text-slate-100 cursor-pointer"
+            className="rounded-lg p-1 text-slate-400 hover:bg-slate-100 hover:text-slate-600 dark:hover:bg-[#222d44] dark:hover:text-slate-100 cursor-pointer"
             aria-label="Закрыть"
           >
             <X className="h-4 w-4" />
@@ -274,7 +501,7 @@ export function Modal({
         </div>
         <div className="p-5 overflow-y-auto flex-1 text-slate-800 dark:text-slate-200">{children}</div>
         {footer && (
-          <div className="flex items-center justify-end gap-2 rounded-b-2xl border-t border-slate-100 dark:border-[#2c3955] bg-slate-50/40 dark:bg-[#192132] px-5 py-3 shrink-0">
+          <div className="flex items-center justify-end gap-2 rounded-b-xl border-t border-slate-100 dark:border-[#222d43] bg-slate-50/50 dark:bg-[#101623] px-5 py-3 shrink-0">
             {footer}
           </div>
         )}
@@ -285,8 +512,8 @@ export function Modal({
 
 export function Spinner({ label }: { label?: string }) {
   return (
-    <div className="flex items-center justify-center gap-2 py-12 text-sm text-slate-500 dark:text-slate-400">
-      <Loader2 className="h-5 w-5 animate-spin text-indigo-600 dark:text-indigo-400" />
+    <div className="flex items-center justify-center gap-2 py-10 text-xs font-medium text-slate-500 dark:text-slate-400">
+      <Loader2 className="h-4 w-4 animate-spin text-indigo-600 dark:text-indigo-400" />
       <span>{label || 'Загрузка…'}</span>
     </div>
   );
@@ -304,11 +531,15 @@ export function EmptyState({
   action?: React.ReactNode;
 }) {
   return (
-    <div className="flex flex-col items-center justify-center py-12 px-4 text-center">
-      {icon && <div className="mb-3 rounded-full bg-slate-100 dark:bg-slate-800 p-3 text-slate-400">{icon}</div>}
+    <div className="flex flex-col items-center justify-center py-10 px-4 text-center">
+      {icon && (
+        <div className="mb-2.5 inline-flex h-9 w-9 items-center justify-center rounded-lg border border-slate-200 bg-slate-50 text-slate-400 dark:border-[#243047] dark:bg-[#151d2c] dark:text-slate-500">
+          {icon}
+        </div>
+      )}
       <div className="text-sm font-medium text-slate-900 dark:text-slate-100">{title}</div>
       {description && <div className="mt-1 max-w-md text-xs text-slate-500 dark:text-slate-400">{description}</div>}
-      {action && <div className="mt-4">{action}</div>}
+      {action && <div className="mt-3.5">{action}</div>}
     </div>
   );
 }

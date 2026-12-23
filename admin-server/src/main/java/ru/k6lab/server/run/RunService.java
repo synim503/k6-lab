@@ -183,12 +183,22 @@ public class RunService {
                     || !plan.baseConfig().path("scenarios").path(o.getName())
                     .equals(plan.config().path("scenarios").path(o.getName()));
             double rate;
+            double levelFactor = (plan.script() != null && !plan.fromProfile() && plan.script().getLevelPct() > 0)
+                    ? plan.script().getLevelPct() / 100.0 : 1.0;
             if (o.profileDriven() && !scenarioOverridden && o.getRatePerSec() > 0) {
-                double levelFactor = (plan.script() != null && !plan.fromProfile() && plan.script().getLevelPct() > 0)
-                        ? plan.script().getLevelPct() / 100.0 : 1.0;
                 rate = o.getRatePerSec() * levelFactor * pf;
             } else {
                 rate = ru.k6lab.core.k6config.LiveControlPlan.scenarioArrivalRatePerSec(sc);
+                if (rate <= 0 && o.getRatePerSec() > 0) {
+                    rate = o.getRatePerSec() * levelFactor * pf;
+                } else if (rate <= 0 && "externally-controlled".equals(sc.path("executor").asText(""))) {
+                    double vus = sc.path("vus").asDouble(0);
+                    if (vus <= 0) {
+                        vus = sc.path("maxVUs").asDouble(0);
+                    }
+                    double effDur = o.getExpectedDurationSec() > 0 ? o.getExpectedDurationSec() : 1.0;
+                    rate = vus > 0 ? (vus / effDur) : 0;
+                }
             }
             if (Double.isFinite(rate) && rate > 0) {
                 liveOps.add(new ru.k6lab.core.k6config.LiveControlPlan.Op(
