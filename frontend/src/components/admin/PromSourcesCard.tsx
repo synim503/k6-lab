@@ -1,7 +1,20 @@
 import { useState } from 'react';
 import { useMutation, useQuery, useQueryClient } from '@tanstack/react-query';
 import { toast } from 'sonner';
-import { CheckCircle2, Database, Pencil, Plug, Plus, Trash2, XCircle } from 'lucide-react';
+import {
+  AlertCircle,
+  Check,
+  CheckCircle2,
+  Copy,
+  Database,
+  Eye,
+  EyeOff,
+  Pencil,
+  Plug,
+  Plus,
+  Trash2,
+  XCircle,
+} from 'lucide-react';
 import { apiFetch } from '@/lib/api';
 import { Badge, Button, Card, CardHeader, EmptyState, Input, Modal, Select } from '@/components/ui/primitives';
 import { useConfirm } from '@/components/ui/ConfirmContext';
@@ -44,6 +57,17 @@ const AUTH_META: Record<AuthType, { label: string; variant: 'neutral' | 'info' |
   BEARER: { label: 'Bearer Token', variant: 'purple' },
 };
 
+interface TestOutcome {
+  ok: boolean;
+  text: string;
+  latencyMs?: number;
+  version?: string;
+}
+
+function normalizeQueryBaseUrl(raw: string): string {
+  return raw.trim().replace(/\/+$/, '');
+}
+
 /**
  * Дополнительные источники Prometheus / VictoriaMetrics (только чтение PromQL).
  * Выбираются в графиках отчёта, метриках SLA/автостопа и автопроверках расписания.
@@ -52,9 +76,12 @@ export function PromSourcesCard({ className }: { className?: string }) {
   const qc = useQueryClient();
   const confirm = useConfirm();
   const [form, setForm] = useState<FormState | null>(null);
-  const [testRes, setTestRes] = useState<{ ok: boolean; message?: string; error?: string } | null>(null);
+  const [showSecret, setShowSecret] = useState(false);
+  const [formError, setFormError] = useState<string | null>(null);
+  const [testRes, setTestRes] = useState<TestOutcome | null>(null);
   const [testingRowIds, setTestingRowIds] = useState<Record<number, boolean>>({});
-  const [rowStatuses, setRowStatuses] = useState<Record<number, { ok: boolean; text: string }>>({});
+  const [rowStatuses, setRowStatuses] = useState<Record<number, TestOutcome>>({});
+  const [copiedId, setCopiedId] = useState<number | null>(null);
 
   const { data, isLoading } = useQuery<{ items: PromSourceDto[] }>({
     queryKey: ['settings-prometheus-sources'],
@@ -67,25 +94,52 @@ export function PromSourcesCard({ className }: { className?: string }) {
     qc.invalidateQueries({ queryKey: PROM_SOURCES_QUERY_KEY });
   };
 
+  const handleCopyUrl = async (s: PromSourceDto) => {
+    try {
+      if (navigator.clipboard && window.isSecureContext) {
+        await navigator.clipboard.writeText(s.queryUrl);
+      } else {
+        const ta = document.createElement('textarea');
+        ta.value = s.queryUrl;
+        ta.style.position = 'fixed';
+        ta.style.left = '-9999px';
+        document.body.appendChild(ta);
+        ta.focus();
+        ta.select();
+        document.execCommand('copy');
+        document.body.removeChild(ta);
+      }
+      setCopiedId(s.id);
+      toast.success('Query Base URL скопирован');
+      setTimeout(() => setCopiedId((prev) => (prev === s.id ? null : prev)), 1800);
+    } catch {
+      toast.error('Не удалось скопировать URL');
+    }
+  };
+
   const saveMut = useMutation({
     mutationFn: (f: FormState) =>
       apiFetch('/api/v1/settings/prometheus-sources', {
         method: 'POST',
         body: {
           id: f.id,
-          name: f.name,
-          queryUrl: f.queryUrl,
+          name: f.name.trim(),
+          queryUrl: normalizeQueryBaseUrl(f.queryUrl),
           authType: f.authType,
-          user: f.user,
+          user: f.user.trim(),
           secret: f.secret || null,
         },
       }),
     onSuccess: (_r, f) => {
       toast.success(f.id ? 'Источник обновлён' : 'Источник добавлен');
       setForm(null);
+      setFormError(null);
       refresh();
     },
-    onError: (e: Error) => toast.error(e.message),
+    onError: (e: Error) => {
+      setFormError(e.message || 'Не удалось сохранить источник');
+      toast.error(e.message);
+    },
   });
 
   const deleteMut = useMutation({
@@ -98,48 +152,80 @@ export function PromSourcesCard({ className }: { className?: string }) {
   });
 
   const testMut = useMutation({
-    mutationFn: (f: FormState) =>
-      apiFetch<{ ok: boolean; message?: string; error?: string }>('/api/v1/settings/prometheus-sources/test', {
+    mutationFn: async (f: FormState): Promise<TestOutcome> => {
+      const t0 = performance.now();
+      const res = await apiFetch<{
+        ok: boolean;
+        message?: string;
+        error?: string;
+        latencyMs?: number;
+        elapsedMs?: number;
+        version?: string;
+      }>('/api/v1/settings/prometheus-sources/test', {
         method: 'POST',
         allowOkFalse: true,
         body: {
           id: f.id,
-          queryUrl: f.queryUrl,
+          queryUrl: normalizeQueryBaseUrl(f.queryUrl),
           authType: f.authType,
-          user: f.user,
+          user: f.user.trim(),
           secret: f.secret || null,
         },
-      }),
-    onSuccess: (r) => setTestRes(r),
-    onError: (e: Error) => setTestRes({ ok: false, error: e.message }),
+      });
+      const measuredMs = Math.max(1, Math.round(performance.now() - t0));
+      const text = res.ok
+        ? res.message || 'Подключение успешно подтверждено'
+        : res.error || res.message || 'Ошибка проверки подключения';
+      return {
+        ok: res.ok,
+        text,
+        latencyMs: res.latencyMs ?? res.elapsedMs ?? measuredMs,
+        version: res.version,
+      };
+    },
+    onSuccess: (outcome) => setTestRes(outcome),
+    onError: (e: Error) => setTestRes({ ok: false, text: e.message || 'Ошибка проверки подключения' }),
   });
 
   const handleRowTest = async (s: PromSourceDto) => {
     setTestingRowIds((prev) => ({ ...prev, [s.id]: true }));
+    const t0 = performance.now();
     try {
-      const res = await apiFetch<{ ok: boolean; message?: string; error?: string }>(
-        '/api/v1/settings/prometheus-sources/test',
-        {
-          method: 'POST',
-          allowOkFalse: true,
-          body: {
-            id: s.id,
-            queryUrl: s.queryUrl,
-            authType: s.authType,
-            user: s.user,
-            secret: null,
-          },
-        }
-      );
+      const res = await apiFetch<{
+        ok: boolean;
+        message?: string;
+        error?: string;
+        latencyMs?: number;
+        elapsedMs?: number;
+        version?: string;
+      }>('/api/v1/settings/prometheus-sources/test', {
+        method: 'POST',
+        allowOkFalse: true,
+        body: {
+          id: s.id,
+          queryUrl: normalizeQueryBaseUrl(s.queryUrl),
+          authType: s.authType,
+          user: s.user,
+          secret: null,
+        },
+      });
+      const measuredMs = Math.max(1, Math.round(performance.now() - t0));
       const text = res.ok
         ? res.message || 'Доступен'
         : res.error || res.message || 'Ошибка подключения';
-      setRowStatuses((prev) => ({ ...prev, [s.id]: { ok: res.ok, text } }));
+      const outcome: TestOutcome = {
+        ok: res.ok,
+        text,
+        latencyMs: res.latencyMs ?? res.elapsedMs ?? measuredMs,
+        version: res.version,
+      };
+      setRowStatuses((prev) => ({ ...prev, [s.id]: outcome }));
       if (res.ok) toast.success(`${s.name}: ${text}`);
       else toast.error(`${s.name}: ${text}`);
     } catch (e: any) {
+      const measuredMs = Math.max(1, Math.round(performance.now() - t0));
       const msg = e?.message || 'Ошибка проверки подключения';
-      setRowStatuses((prev) => ({ ...prev, [s.id]: { ok: false, text: msg } }));
+      setRowStatuses((prev) => ({ ...prev, [s.id]: { ok: false, text: msg, latencyMs: measuredMs } }));
       toast.error(`${s.name}: ${msg}`);
     } finally {
       setTestingRowIds((prev) => ({ ...prev, [s.id]: false }));
@@ -148,6 +234,8 @@ export function PromSourcesCard({ className }: { className?: string }) {
 
   const open = (f: FormState) => {
     setTestRes(null);
+    setFormError(null);
+    setShowSecret(false);
     setForm(f);
   };
 
@@ -210,8 +298,25 @@ export function PromSourcesCard({ className }: { className?: string }) {
                     <td className="px-4 py-2.5 font-semibold text-slate-900 dark:text-slate-100 whitespace-nowrap">
                       {s.name}
                     </td>
-                    <td className="px-3 py-2.5 font-mono text-slate-600 dark:text-slate-300 break-all">
-                      {s.queryUrl}
+                    <td className="px-3 py-2.5 font-mono text-slate-600 dark:text-slate-300">
+                      <div className="inline-flex items-center gap-1.5 break-all">
+                        <span>{s.queryUrl}</span>
+                        <button
+                          type="button"
+                          onClick={() => void handleCopyUrl(s)}
+                          className="inline-flex items-center gap-1 text-[11px] font-sans text-slate-400 hover:text-indigo-600 dark:hover:text-indigo-300 shrink-0 cursor-pointer"
+                          title="Скопировать URL"
+                        >
+                          {copiedId === s.id ? (
+                            <>
+                              <Check className="h-3 w-3 text-emerald-500" />
+                              <span className="text-emerald-600 dark:text-emerald-400 font-medium">Скопировано</span>
+                            </>
+                          ) : (
+                            <Copy className="h-3 w-3" />
+                          )}
+                        </button>
+                      </div>
                     </td>
                     <td className="px-3 py-2.5 whitespace-nowrap">
                       <Badge variant={auth.variant}>
@@ -225,12 +330,22 @@ export function PromSourcesCard({ className }: { className?: string }) {
                           Проверка…
                         </Badge>
                       ) : status ? (
-                        <div className="flex items-center gap-1.5 min-w-0">
+                        <div className="flex flex-wrap items-center gap-1.5 min-w-0">
                           <Badge variant={status.ok ? 'success' : 'danger'} dot>
                             {status.ok ? 'OK' : 'Ошибка'}
                           </Badge>
+                          {status.version && !status.text.includes(status.version) && (
+                            <Badge variant="neutral" className="font-mono">
+                              v{status.version}
+                            </Badge>
+                          )}
+                          {status.latencyMs != null && !/\b(мс|ms)\b/i.test(status.text) && (
+                            <Badge variant="neutral" className="tabular-nums">
+                              {status.latencyMs} мс
+                            </Badge>
+                          )}
                           <span
-                            className="truncate max-w-52 text-[11px] text-slate-500 dark:text-slate-400"
+                            className="truncate max-w-56 text-[11px] text-slate-500 dark:text-slate-400"
                             title={status.text}
                           >
                             {status.text}
@@ -318,10 +433,11 @@ export function PromSourcesCard({ className }: { className?: string }) {
                   Отмена
                 </Button>
                 <Button
+                  type="submit"
+                  form="prom-source-form"
                   size="sm"
                   disabled={!form.name.trim() || !form.queryUrl.trim()}
                   loading={saveMut.isPending}
-                  onClick={() => saveMut.mutate(form)}
                 >
                   Сохранить
                 </Button>
@@ -331,13 +447,32 @@ export function PromSourcesCard({ className }: { className?: string }) {
         }
       >
         {form && (
-          <div className="space-y-3 text-xs">
+          <form
+            id="prom-source-form"
+            className="space-y-3 text-xs"
+            onSubmit={(e) => {
+              e.preventDefault();
+              if (!form.name.trim() || !form.queryUrl.trim() || saveMut.isPending) return;
+              saveMut.mutate(form);
+            }}
+          >
+            <button type="submit" className="sr-only" tabIndex={-1} aria-hidden="true" />
+            {formError && (
+              <div className="flex items-start gap-2 rounded-lg bg-rose-50/80 px-3 py-2 text-rose-800 ring-1 ring-inset ring-rose-200/80 dark:bg-rose-500/10 dark:text-rose-200 dark:ring-rose-400/25">
+                <AlertCircle className="h-4 w-4 shrink-0 text-rose-600 dark:text-rose-400 mt-0.5" />
+                <span>{formError}</span>
+              </div>
+            )}
             <div>
               <label className="block font-medium text-slate-700 dark:text-slate-300 mb-1">Название *</label>
               <Input
+                autoFocus
                 value={form.name}
                 maxLength={80}
-                onChange={(e) => setForm({ ...form, name: e.target.value })}
+                onChange={(e) => {
+                  setFormError(null);
+                  setForm({ ...form, name: e.target.value });
+                }}
                 placeholder="Prometheus SUT, VictoriaMetrics infra…"
               />
             </div>
@@ -347,11 +482,30 @@ export function PromSourcesCard({ className }: { className?: string }) {
                 value={form.queryUrl}
                 onChange={(e) => {
                   setTestRes(null);
+                  setFormError(null);
                   setForm({ ...form, queryUrl: e.target.value });
                 }}
+                onBlur={() => setForm((prev) => (prev ? { ...prev, queryUrl: normalizeQueryBaseUrl(prev.queryUrl) } : prev))}
                 placeholder="http://prometheus-sut:9090"
                 className="font-mono text-xs"
               />
+              {/\/api\/v1(\/.*)?$/i.test(form.queryUrl.trim()) && (
+                <div className="mt-1 flex flex-wrap items-center justify-between gap-2 rounded-md bg-amber-50/80 px-2.5 py-1 text-[11px] text-amber-900 ring-1 ring-inset ring-amber-200/80 dark:bg-amber-500/10 dark:text-amber-200 dark:ring-amber-400/25">
+                  <span>Укажите базовый адрес без суффикса /api/v1…</span>
+                  <button
+                    type="button"
+                    onClick={() =>
+                      setForm({
+                        ...form,
+                        queryUrl: form.queryUrl.trim().replace(/\/api\/v1(\/.*)?$/i, ''),
+                      })
+                    }
+                    className="font-semibold text-indigo-700 hover:underline dark:text-indigo-300 cursor-pointer"
+                  >
+                    Обрезать до базового URL
+                  </button>
+                </div>
+              )}
               <div className="text-[11px] text-slate-500 dark:text-slate-400 mt-1">
                 Базовый адрес без <code className="font-mono">/api/v1</code>. Для VictoriaMetrics cluster:{' '}
                 <code className="font-mono">http://vmselect:8481/select/0/prometheus</code>
@@ -362,7 +516,11 @@ export function PromSourcesCard({ className }: { className?: string }) {
                 <label className="block font-medium text-slate-700 dark:text-slate-300 mb-1">Авторизация</label>
                 <Select
                   value={form.authType}
-                  onChange={(e) => setForm({ ...form, authType: e.target.value as AuthType })}
+                  onChange={(e) => {
+                    setTestRes(null);
+                    setFormError(null);
+                    setForm({ ...form, authType: e.target.value as AuthType });
+                  }}
                 >
                   <option value="NONE">Без авторизации</option>
                   <option value="BASIC">Basic Auth</option>
@@ -372,7 +530,14 @@ export function PromSourcesCard({ className }: { className?: string }) {
               {form.authType === 'BASIC' && (
                 <div>
                   <label className="block font-medium text-slate-700 dark:text-slate-300 mb-1">Логин</label>
-                  <Input value={form.user} onChange={(e) => setForm({ ...form, user: e.target.value })} />
+                  <Input
+                    value={form.user}
+                    onChange={(e) => {
+                      setTestRes(null);
+                      setFormError(null);
+                      setForm({ ...form, user: e.target.value });
+                    }}
+                  />
                 </div>
               )}
             </div>
@@ -386,34 +551,60 @@ export function PromSourcesCard({ className }: { className?: string }) {
                     </span>
                   )}
                 </label>
-                <Input
-                  type="password"
-                  value={form.secret}
-                  onChange={(e) => setForm({ ...form, secret: e.target.value })}
-                />
+                <div className="relative">
+                  <Input
+                    type={showSecret ? 'text' : 'password'}
+                    value={form.secret}
+                    onChange={(e) => {
+                      setTestRes(null);
+                      setFormError(null);
+                      setForm({ ...form, secret: e.target.value });
+                    }}
+                    className="pr-8"
+                  />
+                  <button
+                    type="button"
+                    onClick={() => setShowSecret((v) => !v)}
+                    className="absolute right-2 top-1/2 -translate-y-1/2 text-slate-400 hover:text-slate-700 dark:hover:text-slate-200 cursor-pointer"
+                    title={showSecret ? 'Скрыть' : 'Показать'}
+                    aria-label={showSecret ? 'Скрыть секрет' : 'Показать секрет'}
+                  >
+                    {showSecret ? <EyeOff className="h-3.5 w-3.5" /> : <Eye className="h-3.5 w-3.5" />}
+                  </button>
+                </div>
               </div>
             )}
             {testRes && (
               <div
-                className={`flex items-start gap-2 rounded-lg px-3 py-2 ring-1 ring-inset ${
+                className={`flex items-start justify-between gap-2 rounded-lg px-3 py-2 ring-1 ring-inset ${
                   testRes.ok
                     ? 'bg-emerald-50/80 text-emerald-900 ring-emerald-200/80 dark:bg-emerald-500/10 dark:text-emerald-200 dark:ring-emerald-400/25'
                     : 'bg-rose-50/80 text-rose-800 ring-rose-200/80 dark:bg-rose-500/10 dark:text-rose-200 dark:ring-rose-400/25'
                 }`}
               >
-                {testRes.ok ? (
-                  <CheckCircle2 className="h-4 w-4 shrink-0 text-emerald-600 dark:text-emerald-400 mt-0.5" />
-                ) : (
-                  <XCircle className="h-4 w-4 shrink-0 text-rose-600 dark:text-rose-400 mt-0.5" />
-                )}
-                <span>
-                  {testRes.ok
-                    ? testRes.message || 'Подключение успешно подтверждено'
-                    : testRes.error || testRes.message || 'Ошибка проверки подключения'}
-                </span>
+                <div className="flex items-start gap-2 min-w-0">
+                  {testRes.ok ? (
+                    <CheckCircle2 className="h-4 w-4 shrink-0 text-emerald-600 dark:text-emerald-400 mt-0.5" />
+                  ) : (
+                    <XCircle className="h-4 w-4 shrink-0 text-rose-600 dark:text-rose-400 mt-0.5" />
+                  )}
+                  <span className="break-words">{testRes.text}</span>
+                </div>
+                <div className="flex items-center gap-1 shrink-0">
+                  {testRes.version && !testRes.text.includes(testRes.version) && (
+                    <Badge variant="neutral" className="font-mono">
+                      v{testRes.version}
+                    </Badge>
+                  )}
+                  {testRes.latencyMs != null && !/\b(мс|ms)\b/i.test(testRes.text) && (
+                    <Badge variant={testRes.ok ? 'success' : 'neutral'} className="tabular-nums">
+                      {testRes.latencyMs} мс
+                    </Badge>
+                  )}
+                </div>
               </div>
             )}
-          </div>
+          </form>
         )}
       </Modal>
     </Card>

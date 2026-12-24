@@ -1,4 +1,4 @@
-import { useEffect, useState } from 'react';
+import React, { useEffect, useState } from 'react';
 import { cn } from '@/lib/utils';
 
 export function calcExpr(text: unknown): number {
@@ -18,7 +18,7 @@ export function calcExpr(text: unknown): number {
       i++;
       return v;
     }
-    const m = /^[0-9]*\.?[0-9]+/.exec(src.slice(i));
+    const m = /^(?:[0-9]+\.?[0-9]*|\.[0-9]+)/.exec(src.slice(i));
     if (!m) throw new Error('num');
     i += m[0].length;
     return parseFloat(m[0]);
@@ -65,9 +65,10 @@ export function calcExpr(text: unknown): number {
 }
 
 export function isFormulaString(text: string): boolean {
-  const s = text.trim();
-  if (!s) return false;
-  return /[+\-*/×÷(),]/.test(s) && !/^-?\d+(\.\d+)?$/.test(s);
+  const normalized = text.replace(/,/g, '.').replace(/\s+/g, '');
+  if (!normalized) return false;
+  if (/^[+-]?(?:\d+\.?\d*|\.\d+)$/.test(normalized)) return false;
+  return /[+\-*/×÷()xX]/.test(normalized);
 }
 
 interface FormulaInputProps {
@@ -81,6 +82,10 @@ interface FormulaInputProps {
   inputClassName?: string;
   suffix?: string;
   disabled?: boolean;
+  onKeyDown?: React.KeyboardEventHandler<HTMLInputElement>;
+  dataStepCell?: string;
+  dataRawCell?: string;
+  ariaLabel?: string;
 }
 
 export function FormulaInput({
@@ -89,11 +94,15 @@ export function FormulaInput({
   integer = false,
   min = 0,
   placeholder,
-  title = 'Формула: 150*1.2, 95+95, (100+20)/2',
+  title = 'Число или формула: 0,5 · 150*1,2 · (100+20)/2 (точка и запятая поддерживаются)',
   className = '',
   inputClassName = '',
   suffix,
   disabled = false,
+  onKeyDown: externalOnKeyDown,
+  dataStepCell,
+  dataRawCell,
+  ariaLabel,
 }: FormulaInputProps) {
   const [raw, setRaw] = useState<string>(String(value ?? ''));
   const [focused, setFocused] = useState(false);
@@ -110,6 +119,7 @@ export function FormulaInput({
     ? Math.max(min, integer ? Math.round(parsed) : Math.round(parsed * 10000) / 10000)
     : null;
   const hasFormula = isFormulaString(raw);
+  const hasCommaDecimal = !integer && !hasFormula && valid && raw.includes(',');
 
   const commit = () => {
     setFocused(false);
@@ -129,12 +139,15 @@ export function FormulaInput({
     <div className={cn('relative inline-flex items-center', className)}>
       <input
         type="text"
-        inputMode="decimal"
+        inputMode={integer ? 'numeric' : 'decimal'}
         autoComplete="off"
         disabled={disabled}
         value={raw}
         placeholder={placeholder}
         title={title}
+        aria-label={ariaLabel}
+        data-step-cell={dataStepCell}
+        data-raw-cell={dataRawCell}
         onFocus={() => setFocused(true)}
         onChange={(e) => {
           const next = e.target.value;
@@ -142,13 +155,23 @@ export function FormulaInput({
           const v = calcExpr(next);
           if (Number.isFinite(v)) {
             const norm = Math.max(min, integer ? Math.round(v) : Math.round(v * 10000) / 10000);
-            onChange(norm);
+            if (norm !== Number(value)) {
+              onChange(norm);
+            }
           }
         }}
         onBlur={commit}
         onKeyDown={(e) => {
+          externalOnKeyDown?.(e);
+          if (e.defaultPrevented) return;
           if (e.key === 'Enter') {
             e.preventDefault();
+            (e.target as HTMLInputElement).blur();
+          } else if (e.key === 'Escape' && raw !== String(value ?? '')) {
+            e.preventDefault();
+            e.stopPropagation();
+            setRaw(String(value ?? ''));
+            setFocused(false);
             (e.target as HTMLInputElement).blur();
           }
         }}
@@ -166,6 +189,11 @@ export function FormulaInput({
       {hasFormula && valid && normalized !== null && (
         <span className="pointer-events-none absolute -top-2 right-1 rounded bg-indigo-600 dark:bg-indigo-500 px-1 py-0 text-[10px] font-mono tabular-nums font-semibold text-white shadow-2xs">
           = {normalized}
+        </span>
+      )}
+      {focused && hasCommaDecimal && normalized !== null && (
+        <span className="pointer-events-none absolute -top-2 right-1 rounded bg-slate-700 dark:bg-slate-600 px-1 py-0 text-[10px] font-mono tabular-nums font-medium text-white shadow-2xs">
+          {normalized}
         </span>
       )}
       {suffix && (

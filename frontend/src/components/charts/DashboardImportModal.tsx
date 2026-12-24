@@ -1,9 +1,10 @@
-import React, { useEffect, useMemo, useState } from 'react';
+import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import {
   AlertCircle,
   CheckSquare,
   FileCode2,
   Layers,
+  RotateCcw,
   Search,
   Square,
   Upload,
@@ -108,7 +109,7 @@ function collectRawPanelsForMeta(nodes: any[], acc: K6LabPanelMeta[]) {
 }
 
 function extractK6LabMeta(rawInput: string): K6LabDashboardMeta | null {
-  const trimmed = rawInput.trim();
+  const trimmed = rawInput.replace(/^\uFEFF/, '').trim();
   if (!trimmed || (trimmed[0] !== '{' && trimmed[0] !== '[')) return null;
   try {
     const parsed = JSON.parse(trimmed);
@@ -337,9 +338,110 @@ function extractClassicVariables(dash: any, rootObj: any): DetectedVarItem[] {
   return vars;
 }
 
+function formatJsonSyntaxError(text: string, err: unknown): string {
+  const rawMsg = err instanceof Error ? err.message : String(err ?? '');
+  let locLabel = '';
+
+  const lineColMatch = rawMsg.match(/line\s+(\d+)\s+column\s+(\d+)/i);
+  const posMatch = rawMsg.match(/position\s+(\d+)/i);
+
+  if (lineColMatch) {
+    locLabel = ` (строка ${lineColMatch[1]}, столбец ${lineColMatch[2]})`;
+  } else if (posMatch) {
+    const pos = Math.max(0, Math.min(text.length, Number(posMatch[1]) || 0));
+    const before = text.slice(0, pos);
+    const lines = before.split('\n');
+    const line = lines.length;
+    const col = (lines[lines.length - 1]?.length ?? 0) + 1;
+    locLabel = ` (строка ${line}, столбец ${col})`;
+  }
+
+  const hasTrailingComma = /,\s*[}\]]/.test(text);
+  const hint = hasTrailingComma
+    ? ' Проверьте лишнюю запятую перед «}» или «]».'
+    : ' Проверьте парность скобок и кавычек.';
+
+  return `Синтаксическая ошибка JSON${locLabel}: ${rawMsg}.${hint}`;
+}
+
+function validateYamlManifest(trimmed: string): string | null {
+  const lines = trimmed.split(/\r?\n/);
+  for (let i = 0; i < lines.length; i++) {
+    const ln = lines[i];
+    if (/^\s*#/.test(ln)) continue;
+    if (/^ *\t+/.test(ln)) {
+      return `Синтаксическая ошибка YAML (строка ${i + 1}): символы табуляции (Tab) недопустимы для отступов в YAML — используйте пробелы.`;
+    }
+  }
+
+  const hasYamlKeyVal = /^\s*[A-Za-z0-9_.-]+\s*:(?:\s|$)/m.test(trimmed);
+  if (!hasYamlKeyVal) {
+    return 'Не удалось распознать JSON или YAML дашборда: текст не содержит объекта JSON ({…}) или полей YAML (ключ: значение).';
+  }
+
+  const hasDashboardKeys =
+    /^\s*(?:apiVersion|kind|dashboard|panels|rows|spec|data|elements|targets|title)\s*:/m.test(trimmed);
+  if (!hasDashboardKeys) {
+    return 'В YAML не обнаружены секции дашборда (panels, spec, data, dashboard). Проверьте корректность манифеста.';
+  }
+
+  return null;
+}
+
 function inspectDashboardInput(text: string, fileName?: string): DashboardInspection | null {
-  const trimmed = text.trim();
+  const trimmed = text.replace(/^\uFEFF/, '').trim();
   if (!trimmed) return null;
+
+  if (trimmed.startsWith('```')) {
+    return {
+      formatLabel: 'Markdown-блок',
+      formatVariant: 'warning',
+      dashboardTitle: fileName || '',
+      panels: [],
+      variables: [],
+      canFilterClassicJson: false,
+      parseError: 'Обнаружено обрамление Markdown (```). Вставьте чистый JSON или YAML без обёртки кода.',
+    };
+  }
+
+  if (/^<!doctype\s+html\b|^<html\b/i.test(trimmed)) {
+    return {
+      formatLabel: 'HTML вместо дашборда',
+      formatVariant: 'warning',
+      dashboardTitle: fileName || '',
+      panels: [],
+      variables: [],
+      canFilterClassicJson: false,
+      parseError:
+        'Вставлена HTML-страница вместо JSON/YAML дашборда. В Grafana откройте Share → Export → View JSON / Save to file.',
+    };
+  }
+
+  if (/^https?:\/\/\S+$/i.test(trimmed)) {
+    return {
+      formatLabel: 'URL-ссылка',
+      formatVariant: 'warning',
+      dashboardTitle: fileName || '',
+      panels: [],
+      variables: [],
+      canFilterClassicJson: false,
+      parseError:
+        'Вставлена ссылка URL вместо содержимого файла. Экспортируйте JSON или YAML дашборда из Grafana (Share → Export).',
+    };
+  }
+
+  if (/^"[A-Za-z0-9_.-]+"\s*:/.test(trimmed)) {
+    return {
+      formatLabel: 'Неполный JSON',
+      formatVariant: 'warning',
+      dashboardTitle: fileName || '',
+      panels: [],
+      variables: [],
+      canFilterClassicJson: false,
+      parseError:
+        'Похоже на фрагмент JSON без внешних фигурных скобок { … }. Скопируйте полный JSON дашборда или панели.',
+    };
+  }
 
   const looksLikeJson = trimmed[0] === '{' || trimmed[0] === '[';
   if (looksLikeJson) {
@@ -477,6 +579,26 @@ function inspectDashboardInput(text: string, fileName?: string): DashboardInspec
       const { panels } = walkClassicJsonStructure(parsed);
       const variables = Array.isArray(parsed) ? [] : extractClassicVariables(dash, parsed);
 
+      const hasClassicPanelsContainer =
+        Array.isArray(parsed) ||
+        Array.isArray(dash?.panels) ||
+        Array.isArray(dash?.rows) ||
+        isSinglePanel ||
+        isK6Export;
+
+      if (!hasClassicPanelsContainer && panels.length === 0) {
+        return {
+          formatLabel: 'Панели не найдены',
+          formatVariant: 'warning',
+          dashboardTitle: Array.isArray(parsed) ? '' : String(dash?.title || fileName || ''),
+          panels: [],
+          variables: [],
+          canFilterClassicJson: false,
+          parseError:
+            'В JSON не найдены панели дашборда (panels / rows / targets). Убедитесь, что вставлен экспорт дашборда или панели Grafana.',
+        };
+      }
+
       let formatLabel = 'Grafana Classic JSON';
       let formatVariant: DashboardInspection['formatVariant'] = 'success';
       if (isK6Export) {
@@ -509,12 +631,25 @@ function inspectDashboardInput(text: string, fileName?: string): DashboardInspec
         panels: [],
         variables: [],
         canFilterClassicJson: false,
-        parseError: err?.message ? `Синтаксическая ошибка JSON: ${err.message}` : 'Не удалось разобрать JSON',
+        parseError: formatJsonSyntaxError(trimmed, err),
       };
     }
   }
 
   // YAML манифесты (Grafana v2 YAML, CRD, ConfigMap, Grizzly, Perses)
+  const yamlError = validateYamlManifest(trimmed);
+  if (yamlError) {
+    return {
+      formatLabel: 'Ошибка формата',
+      formatVariant: 'warning',
+      dashboardTitle: fileName || '',
+      panels: [],
+      variables: [],
+      canFilterClassicJson: false,
+      parseError: yamlError,
+    };
+  }
+
   const head = trimmed.slice(0, 4000);
   const titleMatch = head.match(/^\s*(?:title|name):\s*["']?([^"'\r\n]+)["']?/m);
   let yamlLabel = 'YAML манифест дашборда';
@@ -546,6 +681,37 @@ export function DashboardImportModal({ open, onClose, scriptId, onImported }: Da
   const [selectedPanelKeys, setSelectedPanelKeys] = useState<Set<string>>(new Set());
   const [varOverrides, setVarOverrides] = useState<Record<string, string>>({});
   const [touchedVars, setTouchedVars] = useState<Set<string>>(new Set());
+  const fileInputRef = useRef<HTMLInputElement | null>(null);
+  const rawTextareaRef = useRef<HTMLTextAreaElement | null>(null);
+
+  const resetModalState = useCallback(() => {
+    setRawText('');
+    setFile(null);
+    setFileContent('');
+    setDragOver(false);
+    setSourceId(null);
+    setOverwrite(true);
+    setImporting(false);
+    setPanelSearch('');
+    setSelectedPanelKeys(new Set());
+    setVarOverrides({});
+    setTouchedVars(new Set());
+    if (fileInputRef.current) {
+      fileInputRef.current.value = '';
+    }
+  }, []);
+
+  useEffect(() => {
+    if (!open) {
+      resetModalState();
+    }
+  }, [open, resetModalState]);
+
+  const handleCloseModal = useCallback(() => {
+    if (importing) return;
+    resetModalState();
+    onClose();
+  }, [importing, resetModalState, onClose]);
 
   const handleFileSelect = async (nextFile: File | null) => {
     setFile(nextFile);
@@ -603,16 +769,6 @@ export function DashboardImportModal({ open, onClose, scriptId, onImported }: Da
     );
   }, [inspection, panelSearch]);
 
-  const resetModalState = () => {
-    setRawText('');
-    setFile(null);
-    setFileContent('');
-    setPanelSearch('');
-    setSelectedPanelKeys(new Set());
-    setVarOverrides({});
-    setTouchedVars(new Set());
-  };
-
   const handleSubmit = async (e: React.FormEvent) => {
     e.preventDefault();
     if (!file && !rawText.trim()) {
@@ -640,9 +796,9 @@ export function DashboardImportModal({ open, onClose, scriptId, onImported }: Da
         Boolean(sourcePayloadText) &&
         selectedPanelKeys.size < (inspection?.panels.length ?? 0);
 
-      let effectivePayloadForImport = sourcePayloadText;
+      let effectivePayloadForImport = sourcePayloadText.replace(/^\uFEFF/, '');
       if (isPartialPanelSelection) {
-        const parsedObj = JSON.parse(sourcePayloadText);
+        const parsedObj = JSON.parse(effectivePayloadForImport);
         const { filteredRoot } = walkClassicJsonStructure(parsedObj, selectedPanelKeys);
         effectivePayloadForImport = JSON.stringify(filteredRoot);
       }
@@ -781,11 +937,12 @@ export function DashboardImportModal({ open, onClose, scriptId, onImported }: Da
 
   const totalPanels = inspection?.panels.length ?? 0;
   const selectedCount = selectedPanelKeys.size;
+  const rawLineCount = useMemo(() => (rawText ? rawText.split(/\r?\n/).length : 0), [rawText]);
 
   return (
     <Modal
       open={open}
-      onClose={onClose}
+      onClose={handleCloseModal}
       title="Импорт дашборда в графики отчёта"
       maxWidth="max-w-3xl"
     >
@@ -844,6 +1001,7 @@ export function DashboardImportModal({ open, onClose, scriptId, onImported }: Da
                   Перетащите файл <code className="font-mono text-[11px]">.json / .yaml / .yml</code> или выберите на диске
                 </span>
                 <input
+                  ref={fileInputRef}
                   type="file"
                   accept=".json,.yaml,.yml,application/json,application/x-yaml,text/yaml"
                   onChange={(e) => handleFileSelect(e.target.files?.[0] || null)}
@@ -854,13 +1012,35 @@ export function DashboardImportModal({ open, onClose, scriptId, onImported }: Da
           )}
 
           {!file && (
-            <Textarea
-              rows={inspection && totalPanels > 0 ? 4 : 6}
-              value={rawText}
-              onChange={(e) => setRawText(e.target.value)}
-              placeholder="Или вставьте JSON / YAML экспортированного дашборда либо отдельной панели (Inspect → Panel JSON)…"
-              className="font-mono text-xs leading-relaxed"
-            />
+            <div className="space-y-1.5">
+              {rawText.length > 0 && (
+                <div className="flex items-center justify-between gap-2 text-[11px] text-slate-500 dark:text-slate-400">
+                  <span className="tabular-nums">
+                    Вставлено: {rawLineCount} стр. · {Math.max(1, Math.round(rawText.length / 1024))} КБ
+                  </span>
+                  <button
+                    type="button"
+                    onClick={() => {
+                      setRawText('');
+                      setPanelSearch('');
+                      requestAnimationFrame(() => rawTextareaRef.current?.focus());
+                    }}
+                    className="inline-flex items-center gap-1 rounded-md border border-slate-200 bg-white px-2 py-0.5 text-[11px] font-medium text-slate-600 hover:border-rose-300 hover:bg-rose-50 hover:text-rose-700 dark:border-[#2d3a54] dark:bg-[#151d2c] dark:text-slate-300 dark:hover:border-rose-500/50 dark:hover:bg-rose-500/15 dark:hover:text-rose-300 cursor-pointer transition-colors"
+                  >
+                    <X className="h-3 w-3" />
+                    Очистить
+                  </button>
+                </div>
+              )}
+              <Textarea
+                ref={rawTextareaRef}
+                rows={inspection && totalPanels > 0 ? 4 : 6}
+                value={rawText}
+                onChange={(e) => setRawText(e.target.value)}
+                placeholder="Или вставьте JSON / YAML экспортированного дашборда либо отдельной панели (Inspect → Panel JSON)…"
+                className="font-mono text-xs leading-relaxed"
+              />
+            </div>
           )}
 
           {/* Строка автоопределения формата и сводки дашборда */}
@@ -884,9 +1064,24 @@ export function DashboardImportModal({ open, onClose, scriptId, onImported }: Da
           )}
 
           {inspection?.parseError && (
-            <div className="flex items-center gap-2 rounded-lg border border-rose-200 bg-rose-50/70 px-3 py-2 text-rose-700 dark:border-rose-500/40 dark:bg-rose-500/10 dark:text-rose-200">
-              <AlertCircle className="h-3.5 w-3.5 shrink-0" />
-              <span>{inspection.parseError}</span>
+            <div className="flex items-start justify-between gap-2 rounded-lg border border-rose-200 bg-rose-50/70 px-3 py-2 text-rose-700 dark:border-rose-500/40 dark:bg-rose-500/10 dark:text-rose-200">
+              <div className="flex items-start gap-2 min-w-0">
+                <AlertCircle className="h-3.5 w-3.5 shrink-0 mt-0.5" />
+                <span className="leading-relaxed">{inspection.parseError}</span>
+              </div>
+              {(rawText.length > 0 || file) && (
+                <button
+                  type="button"
+                  onClick={() => {
+                    if (file) handleFileSelect(null);
+                    setRawText('');
+                    requestAnimationFrame(() => rawTextareaRef.current?.focus());
+                  }}
+                  className="shrink-0 rounded px-1.5 py-0.5 text-[11px] font-medium text-rose-700 hover:bg-rose-100 dark:text-rose-200 dark:hover:bg-rose-500/25 cursor-pointer"
+                >
+                  Очистить
+                </button>
+              )}
             </div>
           )}
         </div>
@@ -948,24 +1143,51 @@ export function DashboardImportModal({ open, onClose, scriptId, onImported }: Da
         {inspection && totalPanels > 0 && (
           <div className="space-y-2">
             <div className="flex flex-wrap items-center justify-between gap-2">
-              <span className="inline-flex items-center gap-1.5 text-[11px] font-semibold uppercase tracking-wider text-slate-500 dark:text-slate-400">
-                <Layers className="h-3.5 w-3.5 text-indigo-500 dark:text-indigo-400" />
-                <span>
-                  Панели дашборда{' '}
-                  {inspection.canFilterClassicJson ? `(${selectedCount} из ${totalPanels})` : `(${totalPanels})`}
+              <div className="inline-flex flex-wrap items-center gap-2">
+                <span className="inline-flex items-center gap-1.5 text-[11px] font-semibold uppercase tracking-wider text-slate-500 dark:text-slate-400">
+                  <Layers className="h-3.5 w-3.5 text-indigo-500 dark:text-indigo-400" />
+                  <span>Панели дашборда</span>
                 </span>
-              </span>
+                <span className="rounded-md bg-indigo-50/80 px-2 py-0.5 text-[11px] font-medium text-indigo-700 tabular-nums dark:bg-indigo-500/15 dark:text-indigo-200">
+                  {inspection.canFilterClassicJson
+                    ? `Выбрано ${selectedCount} из ${totalPanels} панелей`
+                    : `Всего панелей: ${totalPanels}`}
+                </span>
+                {panelSearch.trim() && (
+                  <span className="text-[11px] text-slate-400 dark:text-slate-500 tabular-nums">
+                    показано {filteredPanels.length}
+                  </span>
+                )}
+              </div>
 
-              <div className="flex items-center gap-2">
-                {totalPanels > 5 && (
-                  <div className="relative w-48">
-                    <Search className="h-3 w-3 text-slate-400 absolute left-2.5 top-2" />
+              <div className="flex flex-wrap items-center gap-2">
+                {totalPanels > 3 && (
+                  <div className="relative w-52">
+                    <Search className="h-3 w-3 text-slate-400 absolute left-2.5 top-2 pointer-events-none" />
                     <Input
                       value={panelSearch}
                       onChange={(e) => setPanelSearch(e.target.value)}
+                      onKeyDown={(e) => {
+                        if (e.key === 'Escape' && panelSearch) {
+                          e.preventDefault();
+                          e.stopPropagation();
+                          setPanelSearch('');
+                        }
+                      }}
                       placeholder="Фильтр панелей…"
-                      className="h-7 pl-7 text-[11px]"
+                      className="h-7 pl-7 pr-7 text-[11px]"
                     />
+                    {panelSearch && (
+                      <button
+                        type="button"
+                        onClick={() => setPanelSearch('')}
+                        aria-label="Очистить фильтр панелей"
+                        title="Очистить фильтр"
+                        className="absolute right-2 top-1.5 text-slate-400 hover:text-slate-600 dark:hover:text-slate-200 cursor-pointer"
+                      >
+                        <X className="h-3.5 w-3.5" />
+                      </button>
+                    )}
                   </div>
                 )}
 
@@ -1048,8 +1270,18 @@ export function DashboardImportModal({ open, onClose, scriptId, onImported }: Da
               })}
 
               {filteredPanels.length === 0 && (
-                <div className="py-4 text-center text-[11px] text-slate-400 dark:text-slate-500">
-                  Нет панелей по запросу «{panelSearch}»
+                <div className="flex flex-col items-center justify-center gap-2 py-5 text-center text-[11px] text-slate-500 dark:text-slate-400">
+                  <span>Нет панелей по запросу «{panelSearch}»</span>
+                  {panelSearch && (
+                    <button
+                      type="button"
+                      onClick={() => setPanelSearch('')}
+                      className="inline-flex items-center gap-1 rounded-md border border-slate-200 bg-white px-2.5 py-1 text-[11px] font-medium text-slate-700 hover:border-indigo-300 hover:text-indigo-700 dark:border-[#2d3a54] dark:bg-[#151d2c] dark:text-slate-200 dark:hover:border-indigo-400/50 dark:hover:text-indigo-300 cursor-pointer"
+                    >
+                      <RotateCcw className="h-3 w-3" />
+                      Сбросить фильтр
+                    </button>
+                  )}
                 </div>
               )}
             </div>
@@ -1063,10 +1295,15 @@ export function DashboardImportModal({ open, onClose, scriptId, onImported }: Da
             <code className="font-mono">{'{range}'}</code>
           </span>
           <div className="flex items-center gap-2 shrink-0">
-            <Button variant="outline" size="sm" onClick={onClose}>
+            <Button variant="outline" size="sm" onClick={handleCloseModal}>
               Отмена
             </Button>
-            <Button type="submit" size="sm" loading={importing}>
+            <Button
+              type="submit"
+              size="sm"
+              loading={importing}
+              disabled={Boolean(inspection?.parseError) || (Boolean(inspection?.canFilterClassicJson) && totalPanels > 0 && selectedCount === 0)}
+            >
               {inspection?.canFilterClassicJson && totalPanels > 0
                 ? `Импортировать (${selectedCount})`
                 : 'Импортировать'}

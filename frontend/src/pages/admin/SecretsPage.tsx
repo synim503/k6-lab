@@ -1,7 +1,7 @@
 import { useMemo, useState } from 'react';
 import { useMutation, useQuery, useQueryClient } from '@tanstack/react-query';
 import { toast } from 'sonner';
-import { Check, Copy, Edit2, KeyRound, Plus, Search, Trash2, Upload } from 'lucide-react';
+import { AlertCircle, Check, Copy, Edit2, Eye, EyeOff, KeyRound, Plus, Search, Trash2, Upload, X } from 'lucide-react';
 import { apiFetch } from '@/lib/api';
 import { fmtDateTime } from '@/lib/utils';
 import { useAuth } from '@/context/AuthContext';
@@ -38,6 +38,8 @@ export function SecretsPage() {
   const [name, setName] = useState('');
   const [description, setDescription] = useState('');
   const [value, setValue] = useState('');
+  const [showValue, setShowValue] = useState(false);
+  const [modalError, setModalError] = useState<string | null>(null);
 
   const { data, isLoading } = useQuery<{ items: SecretItem[] }>({
     queryKey: ['secrets'],
@@ -64,10 +66,14 @@ export function SecretsPage() {
       }),
     onSuccess: () => {
       toast.success('Секрет сохранён');
+      setModalError(null);
       setModalOpen(false);
       invalidateSecretDependents();
     },
-    onError: (e: Error) => toast.error(e.message),
+    onError: (e: Error) => {
+      setModalError(e.message || 'Не удалось сохранить секрет');
+      toast.error(e.message);
+    },
   });
 
   const deleteMut = useMutation({
@@ -84,6 +90,8 @@ export function SecretsPage() {
     setName('');
     setDescription('');
     setValue('');
+    setShowValue(false);
+    setModalError(null);
     setModalOpen(true);
   };
 
@@ -92,6 +100,8 @@ export function SecretsPage() {
     setName(s.name);
     setDescription(s.description || '');
     setValue('');
+    setShowValue(false);
+    setModalError(null);
     setModalOpen(true);
   };
 
@@ -156,13 +166,31 @@ export function SecretsPage() {
       {items.length > 0 && (
         <div className="flex items-center justify-between gap-2.5">
           <div className="relative w-full sm:w-80">
-            <Search className="h-3.5 w-3.5 text-slate-400 absolute left-2.5 top-1/2 -translate-y-1/2" />
+            <Search className="h-3.5 w-3.5 text-slate-400 absolute left-2.5 top-1/2 -translate-y-1/2 pointer-events-none" />
             <Input
               value={search}
               onChange={(e) => setSearch(e.target.value)}
+              onKeyDown={(e) => {
+                if (e.key === 'Escape' && search) {
+                  e.preventDefault();
+                  e.stopPropagation();
+                  setSearch('');
+                }
+              }}
               placeholder="Поиск по имени или описанию…"
-              className="h-8 pl-8 text-xs"
+              className="h-8 pl-8 pr-7 text-xs"
             />
+            {search && (
+              <button
+                type="button"
+                onClick={() => setSearch('')}
+                className="absolute right-2 top-1/2 -translate-y-1/2 rounded p-0.5 text-slate-400 hover:bg-slate-100 hover:text-slate-700 dark:hover:bg-[#1e283d] dark:hover:text-slate-200 cursor-pointer"
+                title="Очистить поиск (Esc)"
+                aria-label="Очистить поиск"
+              >
+                <X className="h-3.5 w-3.5" />
+              </button>
+            )}
           </div>
         </div>
       )}
@@ -185,8 +213,13 @@ export function SecretsPage() {
         ) : filteredItems.length === 0 ? (
           <EmptyState
             icon={<Search className="h-5 w-5" />}
-            title="Секреты не найдены"
+            title="Ничего не найдено по фильтру"
             description="Попробуйте изменить поисковый запрос."
+            action={
+              <Button variant="outline" size="xs" onClick={() => setSearch('')}>
+                Сбросить фильтры
+              </Button>
+            }
           />
         ) : (
           <div className="overflow-x-auto">
@@ -220,7 +253,12 @@ export function SecretsPage() {
                         >
                           <span>{token}</span>
                           {copiedId === s.id ? (
-                            <Check className="h-3 w-3 text-emerald-500" />
+                            <>
+                              <Check className="h-3 w-3 text-emerald-500" />
+                              <span className="font-sans font-medium text-emerald-600 dark:text-emerald-400">
+                                Скопировано
+                              </span>
+                            </>
                           ) : (
                             <Copy className="h-3 w-3 text-slate-400" />
                           )}
@@ -277,24 +315,44 @@ export function SecretsPage() {
               Отмена
             </Button>
             <Button
+              type="submit"
+              form="secret-modal-form"
               size="sm"
               disabled={!name.trim() || (!editing && !value)}
               loading={saveMut.isPending}
-              onClick={() => saveMut.mutate()}
             >
               Сохранить
             </Button>
           </>
         }
       >
-        <div className="space-y-3">
+        <form
+          id="secret-modal-form"
+          className="space-y-3"
+          onSubmit={(e) => {
+            e.preventDefault();
+            if (!name.trim() || (!editing && !value) || saveMut.isPending) return;
+            saveMut.mutate();
+          }}
+        >
+          <button type="submit" className="sr-only" tabIndex={-1} aria-hidden="true" />
+          {modalError && (
+            <div className="flex items-start gap-2 rounded-lg bg-rose-50/80 px-3 py-2 text-xs text-rose-800 ring-1 ring-inset ring-rose-200/80 dark:bg-rose-500/10 dark:text-rose-200 dark:ring-rose-400/25">
+              <AlertCircle className="h-4 w-4 shrink-0 text-rose-600 dark:text-rose-400 mt-0.5" />
+              <span>{modalError}</span>
+            </div>
+          )}
           <div>
             <label className="block text-xs font-medium text-slate-700 dark:text-slate-300 mb-1">
               Имя секрета *
             </label>
             <Input
+              autoFocus
               value={name}
-              onChange={(e) => setName(e.target.value)}
+              onChange={(e) => {
+                setModalError(null);
+                setName(e.target.value);
+              }}
               placeholder="API_BEARER_TOKEN"
               className="font-mono text-xs"
             />
@@ -303,49 +361,115 @@ export function SecretsPage() {
             <label className="block text-xs font-medium text-slate-700 dark:text-slate-300 mb-1">Описание</label>
             <Input
               value={description}
-              onChange={(e) => setDescription(e.target.value)}
+              onChange={(e) => {
+                setModalError(null);
+                setDescription(e.target.value);
+              }}
               placeholder="Токен авторизации тестового стенда"
             />
           </div>
           <div>
-            <div className="flex items-center justify-between gap-2 mb-1">
+            <div className="flex flex-wrap items-center justify-between gap-2 mb-1">
               <label className="block text-xs font-medium text-slate-700 dark:text-slate-300">
                 {editing ? 'Новое значение (пусто — не перезаписывать)' : 'Значение секрета *'}
               </label>
-              <label className="inline-flex items-center gap-1 text-[11px] font-medium text-indigo-600 dark:text-indigo-400 hover:underline cursor-pointer">
-                <Upload className="h-3 w-3" />
-                Из файла (.pem / .crt / .key)
-                <input
-                  type="file"
-                  accept=".pem,.crt,.cer,.key,.txt"
-                  className="hidden"
-                  onChange={(e) => {
-                    const f = e.target.files?.[0];
-                    if (!f) return;
-                    const reader = new FileReader();
-                    reader.onload = () => {
-                      setValue(String(reader.result ?? ''));
-                      toast.success(`Содержимое «${f.name}» загружено`);
-                    };
-                    reader.readAsText(f);
-                    e.target.value = '';
-                  }}
-                />
-              </label>
+              <div className="flex items-center gap-3">
+                <button
+                  type="button"
+                  onClick={() => setShowValue((v) => !v)}
+                  className="inline-flex items-center gap-1 text-[11px] font-medium text-slate-500 hover:text-slate-800 dark:text-slate-400 dark:hover:text-slate-200 cursor-pointer"
+                >
+                  {showValue ? <EyeOff className="h-3 w-3" /> : <Eye className="h-3 w-3" />}
+                  {showValue ? 'Маскировать' : 'Многострочный / Показать'}
+                </button>
+                <label className="inline-flex items-center gap-1 text-[11px] font-medium text-indigo-600 dark:text-indigo-400 hover:underline cursor-pointer">
+                  <Upload className="h-3 w-3" />
+                  Из файла (.pem / .crt / .key / .txt)
+                  <input
+                    type="file"
+                    accept=".pem,.crt,.cer,.key,.txt,text/plain"
+                    className="hidden"
+                    onChange={(e) => {
+                      const f = e.target.files?.[0];
+                      if (!f) return;
+                      const reader = new FileReader();
+                      reader.onload = () => {
+                        const txt = String(reader.result ?? '');
+                        setModalError(null);
+                        setValue(txt);
+                        if (txt.includes('\n')) setShowValue(true);
+                        toast.success(`Содержимое «${f.name}» загружено`);
+                      };
+                      reader.readAsText(f, 'utf-8');
+                      e.target.value = '';
+                    }}
+                  />
+                </label>
+              </div>
             </div>
-            <Textarea
-              rows={5}
-              className="font-mono text-xs"
-              value={value}
-              onChange={(e) => setValue(e.target.value)}
-              placeholder={
-                editing
-                  ? 'Оставьте пустым, чтобы сохранить текущее зашифрованное значение'
-                  : 'Токен, пароль или многострочный PEM-сертификат / ключ'
-              }
-            />
+            {!showValue && !value.includes('\n') ? (
+              <div className="relative">
+                <Input
+                  type="password"
+                  autoComplete="new-password"
+                  value={value}
+                  onChange={(e) => {
+                    setModalError(null);
+                    setValue(e.target.value);
+                  }}
+                  onPaste={(e) => {
+                    const pasted = e.clipboardData.getData('text');
+                    if (pasted.includes('\n')) {
+                      e.preventDefault();
+                      setModalError(null);
+                      setValue(pasted);
+                      setShowValue(true);
+                    }
+                  }}
+                  placeholder={
+                    editing
+                      ? 'Оставьте пустым, чтобы сохранить текущее зашифрованное значение'
+                      : 'Введите токен, пароль или вставьте многострочный PEM'
+                  }
+                  className="font-mono text-xs pr-8"
+                />
+                <button
+                  type="button"
+                  onClick={() => setShowValue(true)}
+                  className="absolute right-2 top-1/2 -translate-y-1/2 text-slate-400 hover:text-slate-700 dark:hover:text-slate-200 cursor-pointer"
+                  title="Показать значение"
+                  aria-label="Показать значение"
+                >
+                  <Eye className="h-3.5 w-3.5" />
+                </button>
+              </div>
+            ) : (
+              <Textarea
+                rows={5}
+                spellCheck={false}
+                className="font-mono text-xs"
+                value={value}
+                onChange={(e) => {
+                  setModalError(null);
+                  setValue(e.target.value);
+                }}
+                onKeyDown={(e) => {
+                  if ((e.ctrlKey || e.metaKey) && e.key === 'Enter') {
+                    e.preventDefault();
+                    if (name.trim() && (editing || value) && !saveMut.isPending) {
+                      saveMut.mutate();
+                    }
+                  }
+                }}
+                placeholder={
+                  editing
+                    ? 'Оставьте пустым, чтобы сохранить текущее зашифрованное значение'
+                    : 'Токен, пароль или многострочный PEM-сертификат / ключ'
+                }
+              />
+            )}
           </div>
-        </div>
+        </form>
       </Modal>
     </div>
   );

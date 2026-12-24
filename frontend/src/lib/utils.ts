@@ -12,6 +12,53 @@ export function formatUrlHost(host: string): string {
   return clean.includes(':') && !clean.startsWith('[') ? `[${clean}]` : clean;
 }
 
+/**
+ * Надёжное копирование текста в буфер обмена с резервным сценарием (execCommand)
+ * для корпоративных HTTP-стендов (http://IP:8080, где window.isSecureContext === false
+ * и navigator.clipboard отсутствует), без прокрутки страницы и потери фокуса.
+ */
+export async function copyToClipboard(text: string): Promise<boolean> {
+  if (
+    typeof navigator !== 'undefined' &&
+    navigator.clipboard &&
+    typeof navigator.clipboard.writeText === 'function' &&
+    (typeof window === 'undefined' || window.isSecureContext !== false)
+  ) {
+    try {
+      await navigator.clipboard.writeText(text);
+      return true;
+    } catch {
+      // Переходим к резервному копированию через скрытый textarea
+    }
+  }
+  if (typeof document === 'undefined') return false;
+  const prevActive = document.activeElement instanceof HTMLElement ? document.activeElement : null;
+  try {
+    const ta = document.createElement('textarea');
+    ta.value = text;
+    ta.setAttribute('readonly', '');
+    ta.style.position = 'fixed';
+    ta.style.top = '-9999px';
+    ta.style.left = '-9999px';
+    ta.style.opacity = '0';
+    document.body.appendChild(ta);
+    ta.focus({ preventScroll: true });
+    ta.select();
+    ta.setSelectionRange(0, ta.value.length);
+    const ok = document.execCommand('copy');
+    document.body.removeChild(ta);
+    if (prevActive && document.contains(prevActive)) {
+      prevActive.focus({ preventScroll: true });
+    }
+    return ok;
+  } catch {
+    if (prevActive && document.contains(prevActive)) {
+      prevActive.focus({ preventScroll: true });
+    }
+    return false;
+  }
+}
+
 export function fmtDateTime(val?: string | number | null): string {
   if (!val) return '—';
   const d = new Date(val);

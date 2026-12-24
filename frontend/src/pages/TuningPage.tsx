@@ -4,10 +4,12 @@ import { useMutation, useQuery, useQueryClient } from '@tanstack/react-query';
 import { toast } from 'sonner';
 import {
   Activity,
+  AlertTriangle,
   ArrowLeft,
   BookmarkPlus,
   CheckCircle2,
   Cpu,
+  Loader2,
   Maximize2,
   Pencil,
   Play,
@@ -194,6 +196,52 @@ function fmtNum(v?: number | null, digits = 1): string {
   return Number.isInteger(v) ? String(v) : v.toFixed(digits);
 }
 
+function SysctlDiffPill({
+  prev,
+  next,
+  ok = true,
+  requested,
+}: {
+  prev?: string | null;
+  next?: string | null;
+  ok?: boolean;
+  requested?: string | null;
+}) {
+  const prevLabel = prev != null && prev !== '' ? prev : '?';
+  const nextLabel = next != null && next !== '' ? next : '?';
+  return (
+    <span className="inline-flex flex-wrap items-center gap-1.5 font-mono text-[11px] tabular-nums">
+      <span
+        title="Было (исходное значение)"
+        className="rounded bg-slate-100 px-1.5 py-0.5 text-slate-600 ring-1 ring-inset ring-slate-200/80 dark:bg-[#182134] dark:text-slate-300 dark:ring-[#2a3650]"
+      >
+        {prevLabel}
+      </span>
+      <span className="text-slate-400 select-none">→</span>
+      <span
+        title={ok === false ? 'Ошибка применения параметра' : 'Стало (целевое значение)'}
+        className={cn(
+          'rounded px-1.5 py-0.5 font-semibold ring-1 ring-inset',
+          ok === false
+            ? 'bg-rose-50 text-rose-700 ring-rose-200 dark:bg-rose-500/15 dark:text-rose-300 dark:ring-rose-500/35'
+            : 'bg-emerald-50 text-emerald-700 ring-emerald-200/90 dark:bg-emerald-500/15 dark:text-emerald-300 dark:ring-emerald-400/30'
+        )}
+      >
+        {nextLabel}
+      </span>
+      {ok === false && requested && requested !== nextLabel && (
+        <span className="text-[10px] text-rose-600 dark:text-rose-400">(запрошено: {requested})</span>
+      )}
+    </span>
+  );
+}
+
+interface OpFeedbackState {
+  tone: 'success' | 'warning' | 'danger';
+  title: string;
+  messages: string[];
+}
+
 export function TuningPage(): React.ReactElement {
   const qc = useQueryClient();
   const confirm = useConfirm();
@@ -201,13 +249,17 @@ export function TuningPage(): React.ReactElement {
   const [viewTab, setViewTab] = useState<MainViewTab>('hosts');
   const [selectedIds, setSelectedIds] = useState<number[]>([]);
   const [hostSearch, setHostSearch] = useState('');
+  const [historySearch, setHistorySearch] = useState('');
+  const [expandedHistoryIds, setExpandedHistoryIds] = useState<Record<number, boolean>>({});
   const [seconds, setSeconds] = useState('30');
   const [refHostId, setRefHostId] = useState('');
+  const [opFeedback, setOpFeedback] = useState<OpFeedbackState | null>(null);
 
   // Side inspector & full modal state
   const [activeHostId, setActiveHostId] = useState<number | null>(null);
   const [inspectorTab, setInspectorTab] = useState<InspectorTab>('findings');
   const [sysctlFilter, setSysctlFilter] = useState('');
+  const [modalSysctlFilter, setModalSysctlFilter] = useState('');
   const [inspectModalRowId, setInspectModalRowId] = useState<number | null>(null);
 
   // Unified Create / Edit Optimization Profile modal
@@ -301,11 +353,14 @@ export function TuningPage(): React.ReactElement {
     if (msgs.length > 0) {
       const joined = msgs.join(' · ');
       if (requestedCount > 0 && msgs.length >= requestedCount) {
+        setOpFeedback({ tone: 'danger', title: 'Не удалось запустить профилирование', messages: msgs });
         toast.error(joined);
       } else {
+        setOpFeedback({ tone: 'warning', title: 'Профилирование запущено частично', messages: msgs });
         toast.warning(joined);
       }
     } else {
+      setOpFeedback({ tone: 'success', title: fallback, messages: [] });
       toast.success(fallback);
     }
     qc.invalidateQueries({ queryKey: ['tuning'] });
@@ -332,16 +387,25 @@ export function TuningPage(): React.ReactElement {
         }
       }
       if (errCount === msgs.length) {
+        setOpFeedback({ tone: 'danger', title: 'Операция тюнинга завершилась с ошибкой', messages: msgs });
         toast.error(joined);
       } else if (errCount > 0 || warnCount > 0) {
+        setOpFeedback({ tone: 'warning', title: fallback, messages: msgs });
         toast.warning(joined);
       } else {
+        setOpFeedback({ tone: 'success', title: fallback, messages: msgs });
         toast.success(joined);
       }
     } else {
+      setOpFeedback({ tone: 'success', title: fallback, messages: [] });
       toast.success(fallback);
     }
     qc.invalidateQueries({ queryKey: ['tuning'] });
+  };
+
+  const handleMutationError = (title: string, e: Error) => {
+    setOpFeedback({ tone: 'danger', title, messages: [e.message] });
+    toast.error(e.message);
   };
 
   const profileMut = useMutation({
@@ -353,8 +417,9 @@ export function TuningPage(): React.ReactElement {
           seconds: Math.max(10, Math.min(300, Number(seconds) || 30)),
         },
       }),
+    onMutate: () => setOpFeedback(null),
     onSuccess: (res, ids) => showProfileMessages(res, ids.length, 'Профилирование запущено'),
-    onError: (e: Error) => toast.error(e.message),
+    onError: (e: Error) => handleMutationError('Ошибка запуска профилирования', e),
   });
 
   const applyMut = useMutation({
@@ -363,8 +428,9 @@ export function TuningPage(): React.ReactElement {
         method: 'POST',
         body: { generatorIds: ids },
       }),
+    onMutate: () => setOpFeedback(null),
     onSuccess: (res) => showMessages(res, 'Рекомендации применены'),
-    onError: (e: Error) => toast.error(e.message),
+    onError: (e: Error) => handleMutationError('Ошибка применения параметров sysctl', e),
   });
 
   const rolloutMut = useMutation({
@@ -373,8 +439,9 @@ export function TuningPage(): React.ReactElement {
         method: 'POST',
         body: { sourceId, generatorIds: ids },
       }),
+    onMutate: () => setOpFeedback(null),
     onSuccess: (res) => showMessages(res, 'Настройки эталона раскатаны'),
-    onError: (e: Error) => toast.error(e.message),
+    onError: (e: Error) => handleMutationError('Ошибка раскатки эталонных настроек', e),
   });
 
   const rollbackMut = useMutation({
@@ -383,14 +450,16 @@ export function TuningPage(): React.ReactElement {
         method: 'POST',
         body: { generatorIds: ids },
       }),
+    onMutate: () => setOpFeedback(null),
     onSuccess: (res) => showMessages(res, 'Тюнинг откачен'),
-    onError: (e: Error) => toast.error(e.message),
+    onError: (e: Error) => handleMutationError('Ошибка отката параметров ядра', e),
   });
 
   const rollbackAllMut = useMutation({
     mutationFn: () => apiFetch<{ messages: string[] }>('/api/v1/tuning/rollback-all', { method: 'POST' }),
+    onMutate: () => setOpFeedback(null),
     onSuccess: (res) => showMessages(res, 'Тюнинг откачен на всех хостах'),
-    onError: (e: Error) => toast.error(e.message),
+    onError: (e: Error) => handleMutationError('Ошибка массового отката тюнинга', e),
   });
 
   const saveOptMut = useMutation({
@@ -423,8 +492,9 @@ export function TuningPage(): React.ReactElement {
         method: 'POST',
         body: { generatorIds: ids },
       }),
+    onMutate: () => setOpFeedback(null),
     onSuccess: (res) => showMessages(res, 'Профиль оптимизации применён'),
-    onError: (e: Error) => toast.error(e.message),
+    onError: (e: Error) => handleMutationError('Ошибка применения профиля оптимизации', e),
   });
 
   const deleteOptMut = useMutation({
@@ -480,10 +550,18 @@ export function TuningPage(): React.ReactElement {
     setSelectedIds((prev) => (prev.includes(id) ? prev.filter((x) => x !== id) : [...prev, id]));
   };
 
+  const describeHostIds = (ids: number[]): string[] =>
+    ids
+      .map((id) => rows.find((r) => r.id === id))
+      .filter((r): r is TuningRow => Boolean(r))
+      .map((r) => `${r.name} (${r.host})`);
+
   const handleRollbackAll = async () => {
+    const tunedHosts = rows.filter((r) => r.tuned).map((r) => `${r.name} (${r.host})`);
     const ok = await confirm({
-      title: 'Откатить тюнинг на всех серверах',
+      title: 'Откатить тюнинг на всех серверах?',
       message: 'Исходные значения sysctl и параметров ядра будут возвращены на всех генераторах с активным тюнингом.',
+      items: tunedHosts.length > 0 ? tunedHosts : undefined,
       confirmText: 'Откатить везде',
       variant: 'warning',
     });
@@ -502,6 +580,32 @@ export function TuningPage(): React.ReactElement {
     const q = sysctlFilter.trim().toLowerCase();
     if (!q) return true;
     return `${k} ${v}`.toLowerCase().includes(q);
+  });
+
+  const activeRunningHosts = rows.filter((r) => {
+    const pSt = String(r.profile?.status || '').toUpperCase();
+    const tSt = String(r.tuning?.status || '').toUpperCase();
+    return (
+      ['RUNNING', 'PENDING', 'WAITING_HOST_KEY'].includes(pSt) ||
+      ['RUNNING', 'PENDING', 'WAITING_HOST_KEY'].includes(tSt)
+    );
+  });
+
+  const anyKernelMutPending =
+    profileMut.isPending ||
+    applyMut.isPending ||
+    rolloutMut.isPending ||
+    rollbackMut.isPending ||
+    rollbackAllMut.isPending ||
+    applyOptMut.isPending;
+
+  const filteredHistory = (data?.history || []).filter((h) => {
+    const q = historySearch.trim().toLowerCase();
+    if (!q) return true;
+    const chKeys = normalizeTuningChanges(h.changes)
+      .map((c) => `${c.key} ${c.previous || ''} ${c.applied || ''}`)
+      .join(' ');
+    return `${h.generatorName} ${h.status} ${h.appliedBy} ${h.error || ''} ${chKeys}`.toLowerCase().includes(q);
   });
 
   return (
@@ -563,6 +667,71 @@ export function TuningPage(): React.ReactElement {
         </span>
       </div>
 
+      {/* Живой индикатор прогресса и результатов операций ядра / SSH */}
+      {(anyKernelMutPending || activeRunningHosts.length > 0) && (
+        <div className="flex flex-wrap items-center justify-between gap-2 rounded-xl border border-indigo-200 bg-indigo-50/85 px-3.5 py-2.5 text-xs text-indigo-950 dark:border-indigo-500/35 dark:bg-indigo-500/12 dark:text-indigo-100">
+          <div className="flex items-center gap-2 min-w-0">
+            <Loader2 className="h-4 w-4 animate-spin text-indigo-600 dark:text-indigo-400 shrink-0" />
+            <span className="font-medium">
+              {anyKernelMutPending
+                ? 'Выполняется SSH-операция профилирования / настройки параметров ядра…'
+                : `Активный замер или тюнинг ОС на хостах (${activeRunningHosts.length}): ${activeRunningHosts
+                    .map((h) => h.name)
+                    .join(', ')}`}
+            </span>
+          </div>
+          <span className="font-mono text-[11px] text-indigo-700 dark:text-indigo-300">Автообновление 5 с</span>
+        </div>
+      )}
+
+      {opFeedback && (
+        <div
+          className={cn(
+            'flex items-start justify-between gap-3 rounded-xl border px-3.5 py-2.5 text-xs',
+            opFeedback.tone === 'danger'
+              ? 'border-rose-200 bg-rose-50 text-rose-900 dark:border-rose-500/35 dark:bg-rose-500/10 dark:text-rose-100'
+              : opFeedback.tone === 'warning'
+                ? 'border-amber-200 bg-amber-50/90 text-amber-950 dark:border-amber-500/35 dark:bg-amber-500/10 dark:text-amber-100'
+                : 'border-emerald-200 bg-emerald-50/90 text-emerald-950 dark:border-emerald-500/35 dark:bg-emerald-500/10 dark:text-emerald-100'
+          )}
+        >
+          <div className="flex items-start gap-2 min-w-0">
+            {opFeedback.tone === 'success' ? (
+              <CheckCircle2 className="h-4 w-4 text-emerald-600 dark:text-emerald-400 shrink-0 mt-0.5" />
+            ) : (
+              <AlertTriangle
+                className={cn(
+                  'h-4 w-4 shrink-0 mt-0.5',
+                  opFeedback.tone === 'danger'
+                    ? 'text-rose-600 dark:text-rose-400'
+                    : 'text-amber-600 dark:text-amber-400'
+                )}
+              />
+            )}
+            <div className="min-w-0 space-y-1">
+              <div className="font-semibold">{opFeedback.title}</div>
+              {opFeedback.messages.length > 0 && (
+                <ul className="space-y-0.5 font-mono text-[11px] opacity-90">
+                  {opFeedback.messages.map((m, idx) => (
+                    <li key={idx} className="break-words">
+                      • {m}
+                    </li>
+                  ))}
+                </ul>
+              )}
+            </div>
+          </div>
+          <button
+            type="button"
+            onClick={() => setOpFeedback(null)}
+            className="opacity-65 hover:opacity-100 cursor-pointer shrink-0"
+            aria-label="Скрыть уведомление"
+          >
+            <X className="h-4 w-4" />
+          </button>
+        </div>
+      )}
+
       {/* Верхняя панель переключения представлений и групповых операций */}
       <div className="flex flex-wrap items-center justify-between gap-2.5">
         <SegmentedControl<MainViewTab>
@@ -576,10 +745,55 @@ export function TuningPage(): React.ReactElement {
           ]}
         />
 
-        {viewTab !== 'history' && (
+        {viewTab === 'history' ? (
+          <div className="flex items-center gap-2">
+            {historySearch.trim() && (
+              <Button variant="ghost" size="xs" onClick={() => setHistorySearch('')}>
+                <X className="h-3 w-3" />
+                Сбросить
+              </Button>
+            )}
+            <div className="relative w-64">
+              <Search className="h-3.5 w-3.5 text-slate-400 absolute left-2.5 top-1/2 -translate-y-1/2 pointer-events-none" />
+              <Input
+                value={historySearch}
+                onChange={(e) => setHistorySearch(e.target.value)}
+                onKeyDown={(e) => {
+                  if (e.key === 'Escape' && historySearch) {
+                    e.preventDefault();
+                    setHistorySearch('');
+                  }
+                }}
+                placeholder="Поиск по хосту, параметру…"
+                className="pl-8 pr-7 h-8 text-xs"
+              />
+              {historySearch && (
+                <button
+                  type="button"
+                  onClick={() => setHistorySearch('')}
+                  title="Очистить поиск (Esc)"
+                  className="absolute right-2 top-1/2 -translate-y-1/2 text-slate-400 hover:text-slate-600 dark:hover:text-slate-200 cursor-pointer"
+                >
+                  <X className="h-3.5 w-3.5" />
+                </button>
+              )}
+            </div>
+          </div>
+        ) : (
           <div className="flex flex-wrap items-center gap-2">
-            <span className="text-xs text-slate-500 dark:text-slate-400 tabular-nums">
-              Выбрано: <strong className="text-slate-900 dark:text-slate-100">{selectedIds.length}</strong>
+            <span className="inline-flex items-center gap-1.5 text-xs text-slate-500 dark:text-slate-400 tabular-nums">
+              <span>
+                Выбрано: <strong className="text-slate-900 dark:text-slate-100">{selectedIds.length}</strong>
+              </span>
+              {selectedIds.length > 0 && (
+                <button
+                  type="button"
+                  onClick={() => setSelectedIds([])}
+                  className="text-[11px] text-indigo-600 hover:underline dark:text-indigo-400 cursor-pointer"
+                >
+                  Сбросить
+                </button>
+              )}
             </span>
 
             <div className="inline-flex items-center gap-1">
@@ -616,11 +830,17 @@ export function TuningPage(): React.ReactElement {
               size="sm"
               disabled={selectedIds.length === 0}
               loading={applyMut.isPending}
+              title={
+                selectedIds.length === 0
+                  ? 'Отметьте генераторы в таблице слева для применения рекомендаций sysctl'
+                  : 'Применить рекомендованные параметры ядра на выбранных хостах'
+              }
               onClick={async () => {
                 const ok = await confirm({
                   title: 'Применить рекомендации sysctl?',
-                  message: `Рекомендованные параметры ядра Linux будут применены на выбранных генераторах (${selectedIds.length}).`,
-                  confirmText: 'Применить',
+                  message: `Рекомендованные параметры ядра Linux будут применены через sudo на выбранных генераторах (${selectedIds.length}) с сохранением исходных значений для отката.`,
+                  items: describeHostIds(selectedIds),
+                  confirmText: 'Применить sysctl',
                   variant: 'warning',
                 });
                 if (ok) applyMut.mutate(selectedIds);
@@ -635,11 +855,17 @@ export function TuningPage(): React.ReactElement {
               size="sm"
               disabled={selectedIds.length === 0}
               loading={rollbackMut.isPending}
+              title={
+                selectedIds.length === 0
+                  ? 'Отметьте генераторы в таблице слева для отката тюнинга'
+                  : 'Восстановить исходные значения sysctl на выбранных хостах'
+              }
               onClick={async () => {
                 const ok = await confirm({
                   title: 'Откатить тюнинг на выбранных хостах?',
                   message: `Исходные параметры sysctl будут восстановлены на выбранных генераторах (${selectedIds.length}).`,
-                  confirmText: 'Откатить',
+                  items: describeHostIds(selectedIds),
+                  confirmText: 'Откатить тюнинг',
                   variant: 'warning',
                 });
                 if (ok) rollbackMut.mutate(selectedIds);
@@ -654,9 +880,25 @@ export function TuningPage(): React.ReactElement {
               <Input
                 value={hostSearch}
                 onChange={(e) => setHostSearch(e.target.value)}
+                onKeyDown={(e) => {
+                  if (e.key === 'Escape' && hostSearch) {
+                    e.preventDefault();
+                    setHostSearch('');
+                  }
+                }}
                 placeholder="Поиск хоста…"
-                className="pl-8 h-8 text-xs"
+                className="pl-8 pr-7 h-8 text-xs"
               />
+              {hostSearch && (
+                <button
+                  type="button"
+                  onClick={() => setHostSearch('')}
+                  title="Очистить поиск (Esc)"
+                  className="absolute right-2 top-1/2 -translate-y-1/2 text-slate-400 hover:text-slate-600 dark:hover:text-slate-200 cursor-pointer"
+                >
+                  <X className="h-3.5 w-3.5" />
+                </button>
+              )}
             </div>
           </div>
         )}
@@ -669,8 +911,25 @@ export function TuningPage(): React.ReactElement {
             {filteredRows.length === 0 ? (
               <EmptyState
                 icon={<Sliders className="h-5 w-5" />}
-                title={rows.length === 0 ? 'Нет генераторов для тюнинга' : 'Ничего не найдено'}
-                description="Подключите генераторы нагрузки или сбросьте строку поиска."
+                title={rows.length === 0 ? 'Нет генераторов для тюнинга' : 'По запросу хосты не найдены'}
+                description={
+                  rows.length === 0
+                    ? 'Подключите генераторы нагрузки по SSH, чтобы профилировать и оптимизировать параметры ОС.'
+                    : 'Измените поисковый запрос или сбросьте фильтр хостов.'
+                }
+                action={
+                  rows.length === 0 ? (
+                    <Link to="/generators">
+                      <Button variant="outline" size="sm">
+                        К генераторам
+                      </Button>
+                    </Link>
+                  ) : (
+                    <Button variant="outline" size="sm" onClick={() => setHostSearch('')}>
+                      Сбросить фильтр
+                    </Button>
+                  )
+                }
               />
             ) : (
               <div className="overflow-x-auto">
@@ -888,6 +1147,24 @@ export function TuningPage(): React.ReactElement {
                 </CardHeader>
 
                 <CardBody className="space-y-3 text-xs">
+                  {activeHost.profile?.error && (
+                    <div className="flex items-start gap-2 rounded-lg border border-rose-200 bg-rose-50 px-3 py-2 text-rose-800 dark:border-rose-500/35 dark:bg-rose-500/10 dark:text-rose-200">
+                      <AlertTriangle className="h-3.5 w-3.5 text-rose-600 dark:text-rose-400 shrink-0 mt-0.5" />
+                      <div className="min-w-0 break-words">
+                        <span className="font-semibold">Ошибка замера ОС: </span>
+                        <span>{activeHost.profile.error}</span>
+                      </div>
+                    </div>
+                  )}
+                  {activeHost.tuning?.error && (
+                    <div className="flex items-start gap-2 rounded-lg border border-rose-200 bg-rose-50 px-3 py-2 text-rose-800 dark:border-rose-500/35 dark:bg-rose-500/10 dark:text-rose-200">
+                      <AlertTriangle className="h-3.5 w-3.5 text-rose-600 dark:text-rose-400 shrink-0 mt-0.5" />
+                      <div className="min-w-0 break-words">
+                        <span className="font-semibold">Ошибка применения тюнинга: </span>
+                        <span>{activeHost.tuning.error}</span>
+                      </div>
+                    </div>
+                  )}
                   {activeHost.profile?.metrics &&
                     (() => {
                       const m = activeHost.profile!.metrics!;
@@ -1001,11 +1278,11 @@ export function TuningPage(): React.ReactElement {
                             </div>
                             <p className="text-slate-600 dark:text-slate-400 leading-relaxed">{f.detail}</p>
                             {f.key && (
-                              <div className="rounded bg-slate-50 px-2 py-1 font-mono text-[11px] text-slate-800 dark:bg-[#0b0f18] dark:text-slate-200">
-                                {f.key}: <span className="text-slate-500">{f.current ?? '?'}</span> →{' '}
-                                <span className="font-semibold text-emerald-700 dark:text-emerald-400">
-                                  {f.recommended}
+                              <div className="flex flex-wrap items-center justify-between gap-2 rounded-md bg-slate-50 px-2.5 py-1.5 font-mono text-[11px] text-slate-800 dark:bg-[#0b0f18] dark:text-slate-200">
+                                <span className="font-semibold" title={keyDesc[f.key] || undefined}>
+                                  {f.key}
                                 </span>
+                                <SysctlDiffPill prev={f.current} next={f.recommended} />
                               </div>
                             )}
                           </div>
@@ -1023,9 +1300,7 @@ export function TuningPage(): React.ReactElement {
                       ) : (
                         <div className="rounded-lg border border-slate-200 divide-y divide-slate-100 overflow-hidden dark:border-[#232e44] dark:divide-[#1e283c]">
                           {activeChanges.map((c) => {
-                            const prevVal = c.previous != null && c.previous !== '' ? c.previous : '?';
                             const rawNext = c.applied != null && c.applied !== '' ? c.applied : c.requested;
-                            const nextVal = rawNext != null && rawNext !== '' ? rawNext : '?';
                             return (
                               <div
                                 key={c.key}
@@ -1036,11 +1311,15 @@ export function TuningPage(): React.ReactElement {
                                     : 'text-slate-700 dark:text-slate-200'
                                 )}
                               >
-                                <span className="font-semibold">{c.key}</span>
-                                <span className="tabular-nums">
-                                  <span className="text-slate-400">{prevVal}</span> →{' '}
-                                  <strong className="text-emerald-700 dark:text-emerald-400">{nextVal}</strong>
+                                <span className="font-semibold" title={keyDesc[c.key] || undefined}>
+                                  {c.key}
                                 </span>
+                                <SysctlDiffPill
+                                  prev={c.previous}
+                                  next={rawNext}
+                                  ok={c.ok !== false}
+                                  requested={c.requested}
+                                />
                               </div>
                             );
                           })}
@@ -1051,17 +1330,43 @@ export function TuningPage(): React.ReactElement {
 
                   {inspectorTab === 'sysctl' && (
                     <div className="space-y-2">
-                      <Input
-                        value={sysctlFilter}
-                        onChange={(e) => setSysctlFilter(e.target.value)}
-                        placeholder="Фильтр по ключу sysctl…"
-                        className="h-7 text-xs font-mono"
-                      />
+                      <div className="relative">
+                        <Search className="h-3.5 w-3.5 text-slate-400 absolute left-2.5 top-1/2 -translate-y-1/2 pointer-events-none" />
+                        <Input
+                          value={sysctlFilter}
+                          onChange={(e) => setSysctlFilter(e.target.value)}
+                          onKeyDown={(e) => {
+                            if (e.key === 'Escape' && sysctlFilter) {
+                              e.preventDefault();
+                              setSysctlFilter('');
+                            }
+                          }}
+                          placeholder="Фильтр по ключу или значению sysctl…"
+                          className="pl-8 pr-7 h-7 text-xs font-mono"
+                        />
+                        {sysctlFilter && (
+                          <button
+                            type="button"
+                            onClick={() => setSysctlFilter('')}
+                            title="Очистить фильтр (Esc)"
+                            className="absolute right-2 top-1/2 -translate-y-1/2 text-slate-400 hover:text-slate-600 dark:hover:text-slate-200 cursor-pointer"
+                          >
+                            <X className="h-3.5 w-3.5" />
+                          </button>
+                        )}
+                      </div>
                       {activeSysctlEntries.length === 0 ? (
-                        <div className="py-5 text-center text-slate-400">
-                          {activeHost.profile?.metrics?.sysctl
-                            ? 'Ключи не найдены по фильтру'
-                            : 'Снимок sysctl появится после профилирования хоста'}
+                        <div className="py-5 text-center space-y-2 text-slate-400">
+                          <div>
+                            {activeHost.profile?.metrics?.sysctl
+                              ? `Ключи по запросу «${sysctlFilter}» не найдены`
+                              : 'Снимок sysctl появится после профилирования хоста'}
+                          </div>
+                          {activeHost.profile?.metrics?.sysctl && sysctlFilter.trim() && (
+                            <Button variant="outline" size="xs" onClick={() => setSysctlFilter('')}>
+                              Сбросить фильтр
+                            </Button>
+                          )}
                         </div>
                       ) : (
                         <div className="max-h-72 overflow-y-auto rounded-lg border border-slate-200 divide-y divide-slate-100 dark:border-[#232e44] dark:divide-[#1e283c]">
@@ -1132,6 +1437,7 @@ export function TuningPage(): React.ReactElement {
                       const ok = await confirm({
                         title: 'Раскатать эталонные настройки sysctl?',
                         message: `Параметры ядра Linux с хоста «${refRow?.name || refHostId}» будут применены на ${targetLabel}.`,
+                        items: describeHostIds(targetIds),
                         confirmText: 'Раскатать настройки',
                         variant: 'warning',
                       });
@@ -1168,9 +1474,8 @@ export function TuningPage(): React.ReactElement {
                           <td className="px-4 py-2 font-mono font-semibold text-slate-800 dark:text-slate-100">
                             {f.key}
                           </td>
-                          <td className="px-3 py-2 font-mono whitespace-nowrap tabular-nums">
-                            <span className="text-slate-500">{f.current ?? '?'}</span> →{' '}
-                            <span className="font-bold text-emerald-700 dark:text-emerald-400">{f.recommended}</span>
+                          <td className="px-3 py-2 whitespace-nowrap">
+                            <SysctlDiffPill prev={f.current} next={f.recommended} />
                           </td>
                           <td className="px-4 py-2 text-slate-600 dark:text-slate-300">{f.title}</td>
                         </tr>
@@ -1268,6 +1573,7 @@ export function TuningPage(): React.ReactElement {
                                 const ok = await confirm({
                                   title: 'Раскатать профиль оптимизации?',
                                   message: `Профиль «${op.name}» (${entries.length} парам. sysctl) будет применён на ${targetLabel}.`,
+                                  items: describeHostIds(targetIds),
                                   confirmText: 'Раскатать профиль',
                                   variant: 'warning',
                                 });
@@ -1316,11 +1622,26 @@ export function TuningPage(): React.ReactElement {
       {/* ВКЛАДКА 3: История изменений тюнинга */}
       {viewTab === 'history' && (
         <Card className="overflow-hidden">
-          {(data?.history?.length ?? 0) === 0 ? (
+          {filteredHistory.length === 0 ? (
             <EmptyState
               icon={<RotateCcw className="h-5 w-5" />}
-              title="История изменений пуста"
-              description="Здесь фиксируются все применения и откаты параметров sysctl с диффом «было → стало»."
+              title={
+                (data?.history?.length ?? 0) === 0
+                  ? 'История изменений пуста'
+                  : 'По фильтру записи истории не найдены'
+              }
+              description={
+                (data?.history?.length ?? 0) === 0
+                  ? 'Здесь фиксируются все применения и откаты параметров sysctl с диффом «было → стало».'
+                  : 'Измените поисковый запрос по имени хоста или ключу sysctl.'
+              }
+              action={
+                (data?.history?.length ?? 0) > 0 && historySearch.trim() ? (
+                  <Button variant="outline" size="sm" onClick={() => setHistorySearch('')}>
+                    Сбросить фильтр
+                  </Button>
+                ) : undefined
+              }
             />
           ) : (
             <div className="overflow-x-auto">
@@ -1330,13 +1651,15 @@ export function TuningPage(): React.ReactElement {
                     <th className="px-4 py-2.5 text-left font-semibold">Время</th>
                     <th className="px-3 py-2.5 text-left font-semibold">Генератор</th>
                     <th className="px-3 py-2.5 text-left font-semibold">Статус</th>
-                    <th className="px-3 py-2.5 text-left font-semibold">Изменённые параметры</th>
+                    <th className="px-3 py-2.5 text-left font-semibold">Изменённые параметры (было → стало)</th>
                     <th className="px-4 py-2.5 text-left font-semibold">Инициатор / Примечание</th>
                   </tr>
                 </thead>
                 <tbody className="divide-y divide-slate-100 dark:divide-[#1e283c]">
-                  {data!.history.map((h) => {
+                  {filteredHistory.map((h) => {
                     const chList = normalizeTuningChanges(h.changes);
+                    const isExpanded = Boolean(expandedHistoryIds[h.id]);
+                    const shownChanges = isExpanded ? chList : chList.slice(0, 6);
                     return (
                       <tr key={h.id} className="text-xs align-top hover:bg-slate-50/70 dark:hover:bg-[#151d2c]/70">
                         <td className="px-4 py-2.5 text-slate-500 dark:text-slate-400 whitespace-nowrap tabular-nums">
@@ -1355,24 +1678,40 @@ export function TuningPage(): React.ReactElement {
                             {h.status}
                           </Badge>
                         </td>
-                        <td className="px-3 py-2.5 font-mono text-[11px] text-slate-700 dark:text-slate-300 max-w-xl">
+                        <td className="px-3 py-2.5 font-mono text-[11px] text-slate-700 dark:text-slate-300 max-w-2xl">
                           {chList.length > 0 ? (
-                            <div className="flex flex-wrap gap-x-3 gap-y-1">
-                              {chList.slice(0, 6).map((c) => {
-                                const prevVal = c.previous != null && c.previous !== '' ? c.previous : '?';
-                                const rawNext = c.applied != null && c.applied !== '' ? c.applied : c.requested;
-                                const nextVal = rawNext != null && rawNext !== '' ? rawNext : '?';
-                                return (
-                                  <span
-                                    key={c.key}
-                                    className={c.ok === false ? 'text-rose-600 dark:text-rose-400' : undefined}
-                                  >
-                                    <b>{c.key}</b>: {prevVal} → {nextVal}
-                                  </span>
-                                );
-                              })}
+                            <div className="space-y-1">
+                              <div className="flex flex-wrap gap-1.5">
+                                {shownChanges.map((c) => {
+                                  const rawNext = c.applied != null && c.applied !== '' ? c.applied : c.requested;
+                                  return (
+                                    <div
+                                      key={c.key}
+                                      className="inline-flex flex-wrap items-center gap-1.5 rounded-md border border-slate-200/90 bg-slate-50/60 px-2 py-1 dark:border-[#232e44] dark:bg-[#0e1420]"
+                                    >
+                                      <span className="font-semibold text-slate-800 dark:text-slate-100">
+                                        {c.key}:
+                                      </span>
+                                      <SysctlDiffPill
+                                        prev={c.previous}
+                                        next={rawNext}
+                                        ok={c.ok !== false}
+                                        requested={c.requested}
+                                      />
+                                    </div>
+                                  );
+                                })}
+                              </div>
                               {chList.length > 6 && (
-                                <span className="text-slate-400">+{chList.length - 6} ещё</span>
+                                <button
+                                  type="button"
+                                  onClick={() =>
+                                    setExpandedHistoryIds((prev) => ({ ...prev, [h.id]: !isExpanded }))
+                                  }
+                                  className="font-sans text-[11px] font-medium text-indigo-600 hover:underline dark:text-indigo-400 cursor-pointer"
+                                >
+                                  {isExpanded ? 'Свернуть список' : `Показать ещё +${chList.length - 6} парам.`}
+                                </button>
                               )}
                             </div>
                           ) : (
@@ -1396,12 +1735,33 @@ export function TuningPage(): React.ReactElement {
       {/* Полный модальный отчёт профилирования хоста */}
       <Modal
         open={!!inspectModalRow}
-        onClose={() => setInspectModalRowId(null)}
+        onClose={() => {
+          setInspectModalRowId(null);
+          setModalSysctlFilter('');
+        }}
         title={`Профиль ОС генератора — ${inspectModalRow?.name || ''} (${inspectModalRow?.host || ''})`}
         maxWidth="max-w-4xl"
       >
         {inspectModalRow && (
           <div className="space-y-4 text-xs">
+            {inspectModalRow.profile?.error && (
+              <div className="flex items-start gap-2 rounded-xl border border-rose-200 bg-rose-50 px-3.5 py-2.5 text-rose-800 dark:border-rose-500/35 dark:bg-rose-500/10 dark:text-rose-200">
+                <AlertTriangle className="h-4 w-4 text-rose-600 dark:text-rose-400 shrink-0 mt-0.5" />
+                <div>
+                  <span className="font-semibold">Ошибка замера ОС: </span>
+                  <span>{inspectModalRow.profile.error}</span>
+                </div>
+              </div>
+            )}
+            {inspectModalRow.tuning?.error && (
+              <div className="flex items-start gap-2 rounded-xl border border-rose-200 bg-rose-50 px-3.5 py-2.5 text-rose-800 dark:border-rose-500/35 dark:bg-rose-500/10 dark:text-rose-200">
+                <AlertTriangle className="h-4 w-4 text-rose-600 dark:text-rose-400 shrink-0 mt-0.5" />
+                <div>
+                  <span className="font-semibold">Ошибка применения тюнинга: </span>
+                  <span>{inspectModalRow.tuning.error}</span>
+                </div>
+              </div>
+            )}
             {inspectModalRow.profile?.metrics &&
               (() => {
                 const m = inspectModalRow.profile!.metrics!;
@@ -1500,9 +1860,9 @@ export function TuningPage(): React.ReactElement {
                     </div>
                     <p className="text-slate-600 dark:text-slate-300">{f.detail}</p>
                     {f.key && (
-                      <div className="font-mono text-[11px] bg-slate-50 rounded px-2 py-1 text-slate-800 dark:bg-[#0b0f18] dark:text-slate-200">
-                        {f.key}: <span className="text-slate-500">{f.current ?? '?'}</span> →{' '}
-                        <span className="text-emerald-700 dark:text-emerald-400 font-semibold">{f.recommended}</span>
+                      <div className="flex flex-wrap items-center justify-between gap-2 font-mono text-[11px] bg-slate-50 rounded-md px-2.5 py-1.5 text-slate-800 dark:bg-[#0b0f18] dark:text-slate-200">
+                        <span className="font-semibold">{f.key}</span>
+                        <SysctlDiffPill prev={f.current} next={f.recommended} />
                       </div>
                     )}
                   </div>
@@ -1511,21 +1871,66 @@ export function TuningPage(): React.ReactElement {
             )}
 
             {inspectModalRow.profile?.metrics?.sysctl &&
-              Object.keys(inspectModalRow.profile.metrics.sysctl).length > 0 && (
-                <details className="rounded-xl border border-slate-200 overflow-hidden dark:border-[#232e44]">
-                  <summary className="px-3 py-2 bg-slate-50 font-semibold text-slate-700 cursor-pointer dark:bg-[#0e1420] dark:text-slate-200">
-                    Текущие значения sysctl на хосте ({Object.keys(inspectModalRow.profile.metrics.sysctl).length})
-                  </summary>
-                  <div className="max-h-56 overflow-y-auto divide-y divide-slate-100 dark:divide-[#1e283c]">
-                    {Object.entries(inspectModalRow.profile.metrics.sysctl).map(([k, v]) => (
-                      <div key={k} className="px-3 py-1.5 flex items-center justify-between font-mono text-[11px]">
-                        <span className="text-slate-700 dark:text-slate-300">{k}</span>
-                        <span className="text-slate-900 dark:text-slate-100 font-semibold tabular-nums">{v}</span>
+              Object.keys(inspectModalRow.profile.metrics.sysctl).length > 0 &&
+              (() => {
+                const allModalEntries = Object.entries(inspectModalRow.profile!.metrics!.sysctl!);
+                const mq = modalSysctlFilter.trim().toLowerCase();
+                const shownModalEntries = mq
+                  ? allModalEntries.filter(([k, v]) => `${k} ${v}`.toLowerCase().includes(mq))
+                  : allModalEntries;
+                return (
+                  <details className="rounded-xl border border-slate-200 overflow-hidden dark:border-[#232e44]">
+                    <summary className="px-3 py-2 bg-slate-50 font-semibold text-slate-700 cursor-pointer dark:bg-[#0e1420] dark:text-slate-200">
+                      Текущие значения sysctl на хосте ({allModalEntries.length})
+                    </summary>
+                    <div className="p-2 border-b border-slate-100 dark:border-[#1e283c] bg-white dark:bg-[#111723]">
+                      <div className="relative">
+                        <Search className="h-3.5 w-3.5 text-slate-400 absolute left-2.5 top-1/2 -translate-y-1/2 pointer-events-none" />
+                        <Input
+                          value={modalSysctlFilter}
+                          onChange={(e) => setModalSysctlFilter(e.target.value)}
+                          onKeyDown={(e) => {
+                            if (e.key === 'Escape' && modalSysctlFilter) {
+                              e.preventDefault();
+                              e.stopPropagation();
+                              setModalSysctlFilter('');
+                            }
+                          }}
+                          placeholder="Фильтр по ключу или значению sysctl…"
+                          className="pl-8 pr-7 h-7 text-xs font-mono"
+                        />
+                        {modalSysctlFilter && (
+                          <button
+                            type="button"
+                            onClick={() => setModalSysctlFilter('')}
+                            title="Очистить фильтр (Esc)"
+                            className="absolute right-2 top-1/2 -translate-y-1/2 text-slate-400 hover:text-slate-600 dark:hover:text-slate-200 cursor-pointer"
+                          >
+                            <X className="h-3.5 w-3.5" />
+                          </button>
+                        )}
                       </div>
-                    ))}
-                  </div>
-                </details>
-              )}
+                    </div>
+                    {shownModalEntries.length === 0 ? (
+                      <div className="py-4 text-center space-y-2 text-slate-400">
+                        <div>Ключи по запросу «{modalSysctlFilter}» не найдены</div>
+                        <Button variant="outline" size="xs" onClick={() => setModalSysctlFilter('')}>
+                          Сбросить фильтр
+                        </Button>
+                      </div>
+                    ) : (
+                      <div className="max-h-56 overflow-y-auto divide-y divide-slate-100 dark:divide-[#1e283c]">
+                        {shownModalEntries.map(([k, v]) => (
+                          <div key={k} className="px-3 py-1.5 flex items-center justify-between font-mono text-[11px]">
+                            <span className="text-slate-700 dark:text-slate-300">{k}</span>
+                            <span className="text-slate-900 dark:text-slate-100 font-semibold tabular-nums">{v}</span>
+                          </div>
+                        ))}
+                      </div>
+                    )}
+                  </details>
+                );
+              })()}
 
             {inspectModalRow.tuning?.changes &&
               (() => {
@@ -1538,9 +1943,7 @@ export function TuningPage(): React.ReactElement {
                     {inspectChanges.length > 0 ? (
                       <div className="rounded-xl border border-slate-200 divide-y divide-slate-100 overflow-hidden dark:border-[#232e44] dark:divide-[#1e283c]">
                         {inspectChanges.map((c) => {
-                          const prevVal = c.previous != null && c.previous !== '' ? c.previous : '?';
                           const rawNext = c.applied != null && c.applied !== '' ? c.applied : c.requested;
-                          const nextVal = rawNext != null && rawNext !== '' ? rawNext : '?';
                           return (
                             <div
                               key={c.key}
@@ -1552,10 +1955,12 @@ export function TuningPage(): React.ReactElement {
                               )}
                             >
                               <b>{c.key}</b>
-                              <span className="tabular-nums">
-                                {prevVal} → <b>{nextVal}</b>
-                                {c.ok === false && c.requested ? ` (запрошено: ${c.requested})` : ''}
-                              </span>
+                              <SysctlDiffPill
+                                prev={c.previous}
+                                next={rawNext}
+                                ok={c.ok !== false}
+                                requested={c.requested}
+                              />
                             </div>
                           );
                         })}
@@ -1588,17 +1993,26 @@ export function TuningPage(): React.ReactElement {
               Отмена
             </Button>
             <Button
+              type="submit"
+              form="opt-profile-editor-form"
               size="sm"
               disabled={!profName.trim() || profSettingsRows.length === 0}
               loading={saveOptMut.isPending}
-              onClick={() => saveOptMut.mutate()}
             >
               {editingOptId ? 'Сохранить изменения' : 'Создать профиль'}
             </Button>
           </>
         }
       >
-        <div className="space-y-3.5 text-xs">
+        <form
+          id="opt-profile-editor-form"
+          onSubmit={(e) => {
+            e.preventDefault();
+            if (!profName.trim() || profSettingsRows.length === 0 || saveOptMut.isPending) return;
+            saveOptMut.mutate();
+          }}
+          className="space-y-3.5 text-xs"
+        >
           <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
             <div>
               <label className="block font-medium text-slate-700 dark:text-slate-300 mb-1">Название профиля *</label>
@@ -1741,6 +2155,15 @@ export function TuningPage(): React.ReactElement {
                   <Input
                     value={newParamVal}
                     onChange={(e) => setNewParamVal(e.target.value)}
+                    onKeyDown={(e) => {
+                      if (e.key === 'Enter') {
+                        e.preventDefault();
+                        if (!newParamKey || !newParamVal.trim()) return;
+                        setProfSettingsRows((prev) => [...prev, { k: newParamKey, v: newParamVal.trim() }]);
+                        setNewParamKey('');
+                        setNewParamVal('');
+                      }
+                    }}
                     placeholder="Значение"
                     className="h-8 w-40 font-mono text-xs"
                   />
@@ -1762,7 +2185,7 @@ export function TuningPage(): React.ReactElement {
               )}
             </div>
           )}
-        </div>
+        </form>
       </Modal>
     </div>
   );

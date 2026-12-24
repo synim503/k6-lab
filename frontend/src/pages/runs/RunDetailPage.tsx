@@ -43,6 +43,7 @@ import {
   FileSpreadsheet,
   FileText,
   Gauge,
+  Link2,
   Maximize2,
   Minimize2,
   OctagonX,
@@ -52,6 +53,7 @@ import {
   RefreshCw,
   RotateCcw,
   RotateCw,
+  Search,
   SlidersHorizontal,
   Sparkles,
   Square,
@@ -78,6 +80,7 @@ import {
   CardBody,
   CardHeader,
   Input,
+  openModalStack,
   SectionHeading,
   SegmentedControl,
   Select,
@@ -85,6 +88,7 @@ import {
   StatusDot,
   Switch,
   Textarea,
+  useOverlayStack,
 } from '@/components/ui/primitives';
 import { useConfirm } from '@/components/ui/ConfirmContext';
 import { useAuth } from '@/context/AuthContext';
@@ -97,7 +101,7 @@ import {
   hexToRgba,
   UNIFIED_CHART_COLORS,
 } from '@/lib/chartTheme';
-import { conclusionVariant, runStatusMeta } from '@/lib/utils';
+import { conclusionVariant, copyToClipboard, runStatusMeta } from '@/lib/utils';
 
 ChartJS.register(CategoryScale, LinearScale, PointElement, LineElement, Title, Tooltip, Legend, Filler);
 
@@ -402,13 +406,17 @@ const ChartTimeRangeToolbar = React.memo(function ChartTimeRangeToolbar({
       }
     };
     const onKey = (e: KeyboardEvent) => {
-      if (e.key === 'Escape') setMenuOpen(false);
+      if (e.key === 'Escape') {
+        e.preventDefault();
+        e.stopPropagation();
+        setMenuOpen(false);
+      }
     };
     document.addEventListener('mousedown', onDoc);
-    window.addEventListener('keydown', onKey);
+    window.addEventListener('keydown', onKey, true);
     return () => {
       document.removeEventListener('mousedown', onDoc);
-      window.removeEventListener('keydown', onKey);
+      window.removeEventListener('keydown', onKey, true);
     };
   }, [menuOpen, visibleFromMs, visibleToMs, firstDataMs, lastDataMs]);
 
@@ -474,7 +482,13 @@ const ChartTimeRangeToolbar = React.memo(function ChartTimeRangeToolbar({
   };
 
   return (
-    <div className="flex flex-wrap items-center justify-between gap-2 rounded-xl border border-slate-200/95 dark:border-[#232e44] bg-white dark:bg-[#111723] px-3 py-2">
+    <div
+      className={`flex flex-wrap items-center justify-between gap-2 rounded-xl border px-3 py-2 transition-colors ${
+        isZoomed
+          ? 'border-indigo-300 dark:border-indigo-500/55 bg-indigo-50/40 dark:bg-indigo-950/25'
+          : 'border-slate-200/95 dark:border-[#232e44] bg-white dark:bg-[#111723]'
+      }`}
+    >
       <div className="flex flex-wrap items-center gap-2 text-xs text-slate-500 dark:text-slate-400 min-w-0">
         <span className="inline-flex items-center gap-1.5 font-medium text-slate-700 dark:text-slate-200">
           <Clock className="h-3.5 w-3.5 text-indigo-600 dark:text-indigo-400 shrink-0" />
@@ -498,7 +512,7 @@ const ChartTimeRangeToolbar = React.memo(function ChartTimeRangeToolbar({
         )}
         <span className="hidden md:inline text-[11px] text-slate-400 dark:text-slate-500 tabular-nums">
           {isZoomed
-            ? `Точек: ${visiblePointsCount} из ${totalPointsCount} · двойной клик — весь тест`
+            ? `Точек: ${visiblePointsCount} из ${totalPointsCount} · двойной клик или Esc — весь тест`
             : 'Выделите участок мышью на графике для приближения'}
         </span>
       </div>
@@ -509,10 +523,22 @@ const ChartTimeRangeToolbar = React.memo(function ChartTimeRangeToolbar({
             type="button"
             onClick={() => onExportRange(visibleFromMs, visibleToMs)}
             title="Открыть Мастер выгрузки отчёта с выбранным на графиках временным участком"
-            className="inline-flex items-center gap-1.5 h-7 px-2.5 rounded-lg border border-indigo-300 dark:border-indigo-500/50 bg-indigo-50 dark:bg-indigo-950/60 text-xs font-semibold text-indigo-800 dark:text-indigo-200 hover:bg-indigo-100 dark:hover:bg-indigo-900/60 transition-colors cursor-pointer"
+            className="inline-flex items-center gap-1.5 h-7 px-2.5 rounded-lg border border-indigo-400 dark:border-indigo-500/70 bg-indigo-600 text-white text-xs font-semibold hover:bg-indigo-700 dark:hover:bg-indigo-500 shadow-2xs transition-colors cursor-pointer"
           >
-            <FileSpreadsheet className="h-3.5 w-3.5 text-indigo-600 dark:text-indigo-400" />
+            <FileSpreadsheet className="h-3.5 w-3.5 shrink-0" />
             <span>В отчёт за участок</span>
+          </button>
+        )}
+
+        {isZoomed && (
+          <button
+            type="button"
+            onClick={() => onSelectPreset('all')}
+            title="Сбросить приближение и показать весь тест (двойной клик по графику или Esc)"
+            className="inline-flex items-center gap-1 h-7 px-2.5 rounded-lg border border-indigo-300 dark:border-indigo-500/50 bg-white dark:bg-[#1b2438] text-xs font-semibold text-indigo-700 dark:text-indigo-200 hover:bg-indigo-50 dark:hover:bg-indigo-900/40 transition-colors cursor-pointer"
+          >
+            <RotateCcw className="h-3 w-3 shrink-0" />
+            <span>Сбросить зум</span>
           </button>
         )}
 
@@ -597,6 +623,9 @@ const ChartTimeRangeToolbar = React.memo(function ChartTimeRangeToolbar({
             <button
               type="button"
               onClick={() => setMenuOpen((v) => !v)}
+              aria-expanded={menuOpen}
+              aria-haspopup="dialog"
+              aria-label="Дополнительные диапазоны времени"
               title="Дополнительные диапазоны времени, ступени и ручной выбор интервала"
               className={`inline-flex items-center gap-1 h-7 px-2 text-xs font-medium cursor-pointer transition-colors ${
                 menuOpen
@@ -796,13 +825,15 @@ const GrafanaMetricCard = React.memo(function GrafanaMetricCard({
   useEffect(() => {
     const onKeyDown = (e: KeyboardEvent) => {
       if (e.key === 'Escape' && dragRef.current.active) {
+        e.preventDefault();
+        e.stopPropagation();
         dragRef.current.active = false;
         dragRef.current.dragging = false;
         hideSelectionOverlay();
       }
     };
-    window.addEventListener('keydown', onKeyDown);
-    return () => window.removeEventListener('keydown', onKeyDown);
+    window.addEventListener('keydown', onKeyDown, true);
+    return () => window.removeEventListener('keydown', onKeyDown, true);
   }, []);
 
   const pluginDelegateRef = useRef(
@@ -1018,10 +1049,11 @@ const GrafanaMetricCard = React.memo(function GrafanaMetricCard({
             <button
               type="button"
               onClick={onResetTimeRange}
-              title="Сбросить зум (показать весь тест)"
-              className="inline-flex items-center gap-1 rounded-md border border-indigo-200 dark:border-indigo-500/40 bg-indigo-50/70 dark:bg-indigo-500/15 px-1.5 py-0.5 text-[11px] font-medium text-indigo-700 dark:text-indigo-300 hover:bg-indigo-100 dark:hover:bg-indigo-500/25 cursor-pointer"
+              title="Сбросить зум на весь тест (двойной клик по графику или Esc)"
+              className="inline-flex items-center gap-1 rounded-md border border-indigo-200 dark:border-indigo-500/40 bg-indigo-50/80 dark:bg-indigo-500/15 px-2 py-0.5 text-[11px] font-medium text-indigo-700 dark:text-indigo-300 hover:bg-indigo-100 dark:hover:bg-indigo-500/25 cursor-pointer"
             >
-              <ZoomOut className="h-3 w-3" />
+              <ZoomOut className="h-3 w-3 shrink-0" />
+              <span>Сбросить зум</span>
             </button>
           )}
           {unit && <Badge variant="neutral">{unit}</Badge>}
@@ -1117,14 +1149,32 @@ const LiveIntensityControlCard = React.memo(function LiveIntensityControlCard({
   activeVus: number | null;
   isControlPending: boolean;
   isLevelPending: boolean;
-  onControlAction: (action: 'pause' | 'resume') => void;
-  onApplyLevel: (payload: number | { levelPct?: number; opRates?: Record<string, number> }) => void;
+  onControlAction: (action: 'pause' | 'resume') => Promise<unknown>;
+  onApplyLevel: (payload: number | { levelPct?: number; opRates?: Record<string, number> }) => Promise<unknown>;
 }) {
   const [liveLevelInput, setLiveLevelInput] = useState<number>(100);
-  const [liveOpInputs, setLiveOpInputs] = useState<Record<string, number>>({});
+  const [liveLevelRaw, setLiveLevelRaw] = useState<string>('100');
+  const [liveOpInputs, setLiveOpInputs] = useState<Record<string, number | string>>({});
   const [liveOpLastNonZero, setLiveOpLastNonZero] = useState<Record<string, number>>({});
   const [liveOpsOpen, setLiveOpsOpen] = useState<boolean>(true);
+  const [opFilter, setOpFilter] = useState<string>('');
+  const [appliedFeedback, setAppliedFeedback] = useState<boolean>(false);
+  const [applyError, setApplyError] = useState<string | null>(null);
   const liveHydratedRef = useRef<string | null>(null);
+  const appliedTimerRef = useRef<number | null>(null);
+
+  useEffect(() => {
+    return () => {
+      if (appliedTimerRef.current != null) window.clearTimeout(appliedTimerRef.current);
+    };
+  }, []);
+
+  const triggerAppliedBadge = () => {
+    setApplyError(null);
+    setAppliedFeedback(true);
+    if (appliedTimerRef.current != null) window.clearTimeout(appliedTimerRef.current);
+    appliedTimerRef.current = window.setTimeout(() => setAppliedFeedback(false), 2200);
+  };
 
   useEffect(() => {
     if (!liveCtl || !runId) return;
@@ -1132,8 +1182,10 @@ const LiveIntensityControlCard = React.memo(function LiveIntensityControlCard({
     const sig = `${runId}:${liveCtl.levelPct}:${opsArr.map((o) => `${o.name}=${o.currentRatePerSec ?? o.ratePerSec}`).join(',')}`;
     if (liveHydratedRef.current === sig) return;
     liveHydratedRef.current = sig;
-    setLiveLevelInput(Number(liveCtl.levelPct) || 0);
-    const nextOps: Record<string, number> = {};
+    const nextPct = Number(liveCtl.levelPct) || 0;
+    setLiveLevelInput(nextPct);
+    setLiveLevelRaw(String(nextPct));
+    const nextOps: Record<string, number | string> = {};
     const nextNonZero: Record<string, number> = {};
     for (const o of opsArr) {
       const cur = Number(o.currentRatePerSec ?? o.ratePerSec) || 0;
@@ -1145,6 +1197,32 @@ const LiveIntensityControlCard = React.memo(function LiveIntensityControlCard({
   }, [runId, liveCtl]);
 
   const maxPctNum = Number(liveCtl.maxPct) || 200;
+  const isLevelDirty = Number(liveLevelInput) !== Number(liveCtl.levelPct);
+
+  const submitLevelPct = async (rawPct: number) => {
+    if (isLevelPending) return;
+    const clamped = Math.max(0, Math.min(maxPctNum, Math.round(Number(rawPct) || 0)));
+    setLiveLevelInput(clamped);
+    setLiveLevelRaw(String(clamped));
+    setApplyError(null);
+    try {
+      await onApplyLevel(clamped);
+      triggerAppliedBadge();
+    } catch (err: any) {
+      setApplyError(err?.message || 'Сервер или агент отклонил обновление интенсивности.');
+    }
+  };
+
+  const submitControlAction = async (action: 'pause' | 'resume') => {
+    if (isControlPending) return;
+    setApplyError(null);
+    try {
+      await onControlAction(action);
+      triggerAppliedBadge();
+    } catch (err: any) {
+      setApplyError(err?.message || 'Не удалось выполнить команду управления нагрузкой.');
+    }
+  };
 
   return (
     <Card className="p-3.5 sm:p-4 border-l-3 border-l-indigo-500 space-y-2.5">
@@ -1157,6 +1235,12 @@ const LiveIntensityControlCard = React.memo(function LiveIntensityControlCard({
           <Badge variant="info" dot pulse>
             сейчас {liveCtl.levelPct}%
           </Badge>
+          {appliedFeedback && (
+            <Badge variant="success" className="font-semibold">
+              <Check className="h-3 w-3" />
+              Применено
+            </Badge>
+          )}
           <span className="text-xs font-mono tabular-nums text-slate-600 dark:text-slate-300">
             план {Number(liveCtl.targetRatePerSec).toFixed(2)} оп/с · {liveCtl.vus} VU
             {activeVus != null ? ` (активно ${activeVus})` : ''} · потолок {liveCtl.maxPct}%
@@ -1167,7 +1251,7 @@ const LiveIntensityControlCard = React.memo(function LiveIntensityControlCard({
             variant="outline"
             size="xs"
             loading={isControlPending}
-            onClick={() => onControlAction('pause')}
+            onClick={() => void submitControlAction('pause')}
           >
             <Pause className="h-3.5 w-3.5 text-amber-600" />
             Пауза
@@ -1176,13 +1260,33 @@ const LiveIntensityControlCard = React.memo(function LiveIntensityControlCard({
             variant="outline"
             size="xs"
             loading={isControlPending}
-            onClick={() => onControlAction('resume')}
+            onClick={() => void submitControlAction('resume')}
           >
             <Play className="h-3.5 w-3.5 text-emerald-600 fill-emerald-600" />
             Продолжить
           </Button>
         </div>
       </div>
+
+      {applyError && (
+        <div
+          role="alert"
+          className="flex items-start justify-between gap-2 rounded-lg border border-rose-300 dark:border-rose-500/45 bg-rose-50/90 dark:bg-rose-950/35 px-3 py-1.5 text-xs text-rose-800 dark:text-rose-200"
+        >
+          <div className="flex items-start gap-2 min-w-0">
+            <AlertTriangle className="h-3.5 w-3.5 text-rose-600 dark:text-rose-400 shrink-0 mt-0.5" />
+            <span className="break-words">{applyError}</span>
+          </div>
+          <button
+            type="button"
+            onClick={() => setApplyError(null)}
+            aria-label="Скрыть ошибку"
+            className="rounded p-0.5 text-rose-500 hover:bg-rose-100 dark:hover:bg-rose-900/50 cursor-pointer shrink-0"
+          >
+            <X className="h-3.5 w-3.5" />
+          </button>
+        </div>
+      )}
 
       <div className="flex flex-wrap items-center gap-2.5">
         <input
@@ -1191,7 +1295,12 @@ const LiveIntensityControlCard = React.memo(function LiveIntensityControlCard({
           max={maxPctNum}
           step={1}
           value={liveLevelInput}
-          onChange={(e) => setLiveLevelInput(Number(e.target.value))}
+          onChange={(e) => {
+            const nv = Number(e.target.value) || 0;
+            setLiveLevelInput(nv);
+            setLiveLevelRaw(String(nv));
+            if (applyError) setApplyError(null);
+          }}
           className="flex-1 min-w-[200px] h-1.5 accent-indigo-600 cursor-pointer"
         />
         <div className="flex items-center gap-1.5">
@@ -1199,16 +1308,30 @@ const LiveIntensityControlCard = React.memo(function LiveIntensityControlCard({
             type="number"
             min={0}
             max={maxPctNum}
-            value={liveLevelInput}
-            onChange={(e) =>
-              setLiveLevelInput(Math.max(0, Math.min(maxPctNum, Number(e.target.value) || 0)))
-            }
-            onKeyDown={(e) => {
-              if (e.key === 'Enter') {
-                e.preventDefault();
-                onApplyLevel(liveLevelInput);
+            value={liveLevelRaw}
+            onChange={(e) => {
+              const raw = e.target.value;
+              setLiveLevelRaw(raw);
+              if (applyError) setApplyError(null);
+              if (raw === '') {
+                setLiveLevelInput(0);
+              } else {
+                const parsed = Number(raw);
+                if (Number.isFinite(parsed)) {
+                  setLiveLevelInput(Math.max(0, Math.min(maxPctNum, parsed)));
+                }
               }
             }}
+            onBlur={() => {
+              setLiveLevelRaw(String(liveLevelInput));
+            }}
+            onKeyDown={(e) => {
+              if (e.key === 'Enter' && !isLevelPending && isLevelDirty) {
+                e.preventDefault();
+                void submitLevelPct(liveLevelInput);
+              }
+            }}
+            aria-label="Целевой уровень интенсивности в процентах"
             className="h-7.5 w-18 font-mono tabular-nums text-xs text-right px-2"
           />
           <span className="text-xs text-slate-500 dark:text-slate-400">%</span>
@@ -1216,8 +1339,8 @@ const LiveIntensityControlCard = React.memo(function LiveIntensityControlCard({
             variant="primary"
             size="xs"
             loading={isLevelPending}
-            disabled={Number(liveLevelInput) === Number(liveCtl.levelPct)}
-            onClick={() => onApplyLevel(liveLevelInput)}
+            disabled={!isLevelDirty}
+            onClick={() => void submitLevelPct(liveLevelInput)}
           >
             Применить
           </Button>
@@ -1232,8 +1355,7 @@ const LiveIntensityControlCard = React.memo(function LiveIntensityControlCard({
             disabled={isLevelPending}
             onClick={() => {
               const next = Math.max(0, Math.min(maxPctNum, Number(liveCtl.levelPct) + d));
-              setLiveLevelInput(next);
-              onApplyLevel(next);
+              void submitLevelPct(next);
             }}
             className="rounded-md border border-slate-200 dark:border-[#2d3a54] bg-slate-50 dark:bg-[#151d2c] px-2 py-0.5 text-[11px] font-mono tabular-nums font-medium text-slate-700 dark:text-slate-200 hover:bg-slate-100 dark:hover:bg-[#1d273b] cursor-pointer disabled:opacity-50"
           >
@@ -1247,8 +1369,7 @@ const LiveIntensityControlCard = React.memo(function LiveIntensityControlCard({
             type="button"
             disabled={isLevelPending}
             onClick={() => {
-              setLiveLevelInput(v);
-              onApplyLevel(v);
+              void submitLevelPct(v);
             }}
             className={`rounded-md border px-2 py-0.5 text-[11px] font-mono tabular-nums font-medium cursor-pointer disabled:opacity-50 ${
               Number(liveCtl.levelPct) === v
@@ -1265,7 +1386,15 @@ const LiveIntensityControlCard = React.memo(function LiveIntensityControlCard({
       {Array.isArray(liveCtl.ops) && liveCtl.ops.length > 0 && (() => {
         const opsArr: any[] = liveCtl.ops;
         const maxRate = Number(liveCtl.maxRatePerSec) || (Number(liveCtl.totalRatePerSec) * maxPctNum) / 100;
-        const sumDraft = opsArr.reduce((acc, o) => acc + (Number(liveOpInputs[o.name] ?? o.currentRatePerSec ?? o.ratePerSec) || 0), 0);
+        const readNumericOpVal = (o: any): number => {
+          const raw = liveOpInputs[o.name];
+          const fallback = Number(o.currentRatePerSec ?? o.ratePerSec) || 0;
+          if (raw === '') return 0;
+          if (raw === undefined) return fallback;
+          const num = Number(raw);
+          return Number.isFinite(num) ? Math.max(0, num) : 0;
+        };
+        const sumDraft = opsArr.reduce((acc, o) => acc + readNumericOpVal(o), 0);
         const draftPct = Number(liveCtl.totalRatePerSec) > 0 ? (sumDraft / Number(liveCtl.totalRatePerSec)) * 100 : 0;
         const draftVus = sumDraft > 0
           ? Math.max(1, Math.min(Number(liveCtl.maxVus) || 1, Math.round((sumDraft * (Number(liveCtl.pacingMs) || 1000)) / 1000)))
@@ -1273,30 +1402,127 @@ const LiveIntensityControlCard = React.memo(function LiveIntensityControlCard({
         const overCap = sumDraft > maxRate + 1e-6;
         const dirtyCount = opsArr.reduce((cnt, o) => {
           const cur = Number(o.currentRatePerSec ?? o.ratePerSec) || 0;
-          const val = Number(liveOpInputs[o.name] ?? cur) || 0;
+          const val = readNumericOpVal(o);
           return cnt + (Math.abs(val - cur) > 1e-4 ? 1 : 0);
         }, 0);
         const hasChanges = dirtyCount > 0;
-        const applyOps = () => {
+        const qFilter = opFilter.trim().toLowerCase();
+        const visibleOps = qFilter
+          ? opsArr.filter((o) => String(o.name || '').toLowerCase().includes(qFilter))
+          : opsArr;
+
+        const applyOps = async () => {
+          if (isLevelPending || overCap || !hasChanges) return;
           const changed: Record<string, number> = {};
           for (const o of opsArr) {
-            const val = Math.max(0, Number(liveOpInputs[o.name] ?? o.currentRatePerSec ?? o.ratePerSec) || 0);
+            const val = readNumericOpVal(o);
             changed[o.name] = Math.round(val * 1000) / 1000;
           }
-          onApplyLevel({ opRates: changed });
+          setApplyError(null);
+          try {
+            await onApplyLevel({ opRates: changed });
+            triggerAppliedBadge();
+          } catch (err: any) {
+            setApplyError(err?.message || 'Не удалось применить пометодные значения оп/с.');
+          }
         };
+
         const resetDraft = () => {
-          const m: Record<string, number> = {};
+          const m: Record<string, number | string> = {};
           for (const o of opsArr) {
             m[o.name] = Number(o.currentRatePerSec ?? o.ratePerSec) || 0;
           }
           setLiveOpInputs(m);
+          setApplyError(null);
         };
+
+        const applyBatchEnableAll = () => {
+          let rawSum = 0;
+          const next: Record<string, number> = {};
+          for (const o of opsArr) {
+            const base = Number(o.ratePerSec) || 0;
+            const curVal = readNumericOpVal(o);
+            const restored = curVal > 0 ? curVal : liveOpLastNonZero[o.name] || base || 1;
+            next[o.name] = restored;
+            rawSum += restored;
+          }
+          const scale = maxRate > 0 && rawSum > maxRate ? maxRate / rawSum : 1;
+          const clampedMap: Record<string, number | string> = {};
+          const nonZeroUpdate: Record<string, number> = {};
+          for (const o of opsArr) {
+            const v = Math.round(next[o.name] * scale * 1000) / 1000;
+            clampedMap[o.name] = v;
+            if (v > 0) nonZeroUpdate[o.name] = v;
+          }
+          setLiveOpLastNonZero((prev) => ({ ...prev, ...nonZeroUpdate }));
+          setLiveOpInputs(clampedMap);
+          setApplyError(null);
+        };
+
+        const applyBatchDisableAll = () => {
+          const nonZeroSave: Record<string, number> = {};
+          const zeroed: Record<string, number | string> = {};
+          for (const o of opsArr) {
+            const v = readNumericOpVal(o);
+            if (v > 0) nonZeroSave[o.name] = v;
+            zeroed[o.name] = 0;
+          }
+          setLiveOpLastNonZero((prev) => ({ ...prev, ...nonZeroSave }));
+          setLiveOpInputs(zeroed);
+          setApplyError(null);
+        };
+
+        const applyBatchPlanPct = (pct: number) => {
+          let rawSum = 0;
+          const rawMap: Record<string, number> = {};
+          for (const o of opsArr) {
+            const base = Number(o.ratePerSec) || 0;
+            const v = (base * pct) / 100;
+            rawMap[o.name] = v;
+            rawSum += v;
+          }
+          const scale = maxRate > 0 && rawSum > maxRate ? maxRate / rawSum : 1;
+          const next: Record<string, number | string> = {};
+          const nonZeroUpdate: Record<string, number> = {};
+          for (const o of opsArr) {
+            const v = Math.round(rawMap[o.name] * scale * 1000) / 1000;
+            next[o.name] = v;
+            if (v > 0) nonZeroUpdate[o.name] = v;
+          }
+          setLiveOpLastNonZero((prev) => ({ ...prev, ...nonZeroUpdate }));
+          setLiveOpInputs(next);
+          setApplyError(null);
+        };
+
+        const applyBatchMultiplier = (mult: number) => {
+          const useBase = sumDraft <= 0;
+          let rawSum = 0;
+          const rawMap: Record<string, number> = {};
+          for (const o of opsArr) {
+            const src = useBase ? Number(o.ratePerSec) || 0 : readNumericOpVal(o);
+            const v = src * mult;
+            rawMap[o.name] = v;
+            rawSum += v;
+          }
+          const scale = maxRate > 0 && rawSum > maxRate ? maxRate / rawSum : 1;
+          const next: Record<string, number | string> = {};
+          const nonZeroUpdate: Record<string, number> = {};
+          for (const o of opsArr) {
+            const v = Math.round(rawMap[o.name] * scale * 1000) / 1000;
+            next[o.name] = v;
+            if (v > 0) nonZeroUpdate[o.name] = v;
+          }
+          setLiveOpLastNonZero((prev) => ({ ...prev, ...nonZeroUpdate }));
+          setLiveOpInputs(next);
+          setApplyError(null);
+        };
+
         return (
           <div className="pt-2 border-t border-slate-100 dark:border-[#1e283c] space-y-2">
             <div className="flex flex-wrap items-center justify-between gap-2">
               <button
                 type="button"
+                aria-expanded={liveOpsOpen}
                 onClick={() => setLiveOpsOpen((v) => !v)}
                 className="inline-flex items-center gap-1.5 text-xs font-semibold text-slate-800 dark:text-slate-200 hover:text-indigo-600 dark:hover:text-indigo-400 cursor-pointer"
               >
@@ -1305,123 +1531,249 @@ const LiveIntensityControlCard = React.memo(function LiveIntensityControlCard({
                 ) : (
                   <ChevronRight className="h-3.5 w-3.5 text-slate-400" />
                 )}
-                <span>По операциям ({opsArr.length})</span>
+                <span className="tabular-nums">По операциям ({opsArr.length})</span>
                 <span className="text-[11px] font-normal text-slate-400 dark:text-slate-500">
                   раздельное управление оп/с
                 </span>
               </button>
-              <span
-                className={`text-xs font-mono tabular-nums ${
-                  overCap ? 'text-rose-600 dark:text-rose-400 font-semibold' : 'text-slate-600 dark:text-slate-300'
-                }`}
-              >
-                Сумма: {sumDraft.toFixed(2)} / {maxRate.toFixed(2)} оп/с ({draftPct.toFixed(0)}% · ~{draftVus}/
-                {liveCtl.maxVus} VU)
-              </span>
+              <div className="flex flex-wrap items-center gap-2">
+                {appliedFeedback && (
+                  <span className="inline-flex items-center gap-1 text-[11px] font-semibold text-emerald-700 dark:text-emerald-400">
+                    <Check className="h-3 w-3" />
+                    Применено
+                  </span>
+                )}
+                <span
+                  className={`text-xs font-mono tabular-nums ${
+                    overCap ? 'text-rose-600 dark:text-rose-400 font-semibold' : 'text-slate-600 dark:text-slate-300'
+                  }`}
+                >
+                  Сумма: {sumDraft.toFixed(2)} / {maxRate.toFixed(2)} оп/с ({draftPct.toFixed(0)}% · ~{draftVus}/
+                  {liveCtl.maxVus} VU)
+                </span>
+              </div>
             </div>
 
-            {liveOpsOpen && (
-              <div className="rounded-lg border border-slate-200 dark:border-[#232e44] bg-slate-50/35 dark:bg-[#0d1320]/70 divide-y divide-slate-100 dark:divide-[#1e283c] max-h-76 overflow-y-auto">
-                {opsArr.map((o) => {
-                  const base = Number(o.ratePerSec) || 0;
-                  const cur = Number(o.currentRatePerSec ?? base) || 0;
-                  const val = Number(liveOpInputs[o.name] ?? cur) || 0;
-                  const pctOfBase = base > 0 ? Math.round((val / base) * 100) : 0;
-                  const sharePct = sumDraft > 0 ? (val / sumDraft) * 100 : 0;
-                  const shareText =
-                    sharePct <= 0
-                      ? '0%'
-                      : sharePct >= 10
-                        ? `${Math.round(sharePct)}%`
-                        : `${sharePct.toFixed(1)}%`;
-                  const enabled = val > 0;
-                  const rowDirty = Math.abs(val - cur) > 1e-4;
-                  const sliderMax = Math.max(base * (maxPctNum / 100), Math.min(maxRate, Math.max(val, base * 2)));
-                  const stepVal = sliderMax >= 100 ? 1 : sliderMax >= 10 ? 0.5 : 0.1;
-                  return (
-                    <div
-                      key={o.name}
-                      className={`flex flex-wrap sm:flex-nowrap items-center gap-2.5 px-2.5 py-1.5 transition-colors ${
-                        enabled
-                          ? 'bg-white/80 dark:bg-[#111723]/80 hover:bg-slate-50/90 dark:hover:bg-[#151d2c]'
-                          : 'bg-slate-100/60 dark:bg-[#0b0f18]/60 opacity-65'
-                      }`}
-                    >
-                      <Switch
-                        checked={enabled}
-                        onChange={(next) => {
-                          if (next) {
-                            const restore = liveOpLastNonZero[o.name] || base || 1;
-                            setLiveOpInputs((p) => ({ ...p, [o.name]: restore }));
-                          } else {
-                            if (val > 0) setLiveOpLastNonZero((p) => ({ ...p, [o.name]: val }));
-                            setLiveOpInputs((p) => ({ ...p, [o.name]: 0 }));
-                          }
-                        }}
-                      />
-                      <div className="min-w-[150px] sm:w-52 shrink-0">
-                        <div className="flex items-center gap-1.5 min-w-0">
-                          {rowDirty && <StatusDot tone="info" className="h-1.5 w-1.5" />}
-                          <span
-                            className="text-xs font-mono font-semibold text-slate-900 dark:text-slate-100 truncate"
-                            title={o.name}
-                          >
-                            {o.name}
-                          </span>
-                        </div>
-                        <div className="text-[10px] font-mono tabular-nums text-slate-400 dark:text-slate-500">
-                          база {base} оп/с{base > 0 ? ` · ${pctOfBase}% ур.` : ''}
-                        </div>
-                      </div>
-                      <input
-                        type="range"
-                        min={0}
-                        max={Number(sliderMax.toFixed(2))}
-                        step={stepVal}
-                        value={val}
-                        onChange={(e) => {
-                          const nv = Number(e.target.value) || 0;
-                          if (nv > 0) setLiveOpLastNonZero((p) => ({ ...p, [o.name]: nv }));
-                          setLiveOpInputs((p) => ({ ...p, [o.name]: nv }));
-                        }}
-                        className="flex-1 min-w-[110px] h-1.5 accent-indigo-600 cursor-pointer"
-                      />
-                      <div className="flex items-center gap-1.5 shrink-0 ml-auto">
-                        <Input
-                          type="number"
-                          min={0}
-                          max={Number(maxRate.toFixed(2))}
-                          step={stepVal}
-                          value={val}
-                          onChange={(e) => {
-                            const nv = Math.max(0, Number(e.target.value) || 0);
-                            if (nv > 0) setLiveOpLastNonZero((p) => ({ ...p, [o.name]: nv }));
-                            setLiveOpInputs((p) => ({ ...p, [o.name]: nv }));
-                          }}
-                          onKeyDown={(e) => {
-                            if (e.key === 'Enter' && !overCap && hasChanges) {
-                              e.preventDefault();
-                              applyOps();
-                            }
-                          }}
-                          className="h-7 w-19 font-mono tabular-nums text-xs text-right px-2 bg-white dark:bg-[#0b0f18]"
-                        />
-                        <span className="text-[11px] text-slate-500 dark:text-slate-400">оп/с</span>
-                        <Badge
-                          variant={enabled ? 'default' : 'neutral'}
-                          className="w-13 justify-center font-mono tabular-nums"
-                          title={`Доля в общей интенсивности: ${sharePct.toFixed(1)}% · ${pctOfBase}% от базы (${base} оп/с)`}
-                        >
-                          {shareText}
-                        </Badge>
-                      </div>
-                    </div>
-                  );
-                })}
+            {liveOpsOpen && opsArr.length >= 2 && (
+              <div className="flex flex-wrap items-center justify-between gap-2">
+                {opsArr.length >= 6 && (
+                  <div className="relative flex-1 min-w-[190px] max-w-xs">
+                    <Search className="h-3.5 w-3.5 text-slate-400 absolute left-2.5 top-1/2 -translate-y-1/2 pointer-events-none" />
+                    <input
+                      type="text"
+                      value={opFilter}
+                      onChange={(e) => setOpFilter(e.target.value)}
+                      onKeyDown={(e) => {
+                        if (e.key === 'Escape' && opFilter) {
+                          e.preventDefault();
+                          e.stopPropagation();
+                          setOpFilter('');
+                        }
+                      }}
+                      placeholder="Фильтр методов…"
+                      aria-label="Фильтр методов"
+                      className="h-7 w-full rounded-lg border border-slate-200 dark:border-[#2d3a54] bg-white dark:bg-[#0b0f18] pl-7 pr-14 text-xs text-slate-900 dark:text-slate-100 placeholder:text-slate-400 focus:border-indigo-500 focus:outline-none"
+                    />
+                    {qFilter && (
+                      <span className="absolute right-6 top-1/2 -translate-y-1/2 text-[10px] font-mono tabular-nums text-slate-400 pointer-events-none">
+                        {visibleOps.length}/{opsArr.length}
+                      </span>
+                    )}
+                    {opFilter && (
+                      <button
+                        type="button"
+                        onClick={() => setOpFilter('')}
+                        aria-label="Очистить фильтр методов"
+                        className="absolute right-1.5 top-1/2 -translate-y-1/2 rounded p-0.5 text-slate-400 hover:text-slate-700 dark:hover:text-slate-200 cursor-pointer"
+                      >
+                        <X className="h-3 w-3" />
+                      </button>
+                    )}
+                  </div>
+                )}
+
+                <div className="flex flex-wrap items-center gap-1 ml-auto">
+                  <button
+                    type="button"
+                    disabled={isLevelPending}
+                    onClick={applyBatchEnableAll}
+                    title="Включить все отключённые операции (восстановить предыдущие или базовые значения)"
+                    className="h-7 px-2 rounded-md border border-slate-200 dark:border-[#2d3a54] bg-white dark:bg-[#151d2c] hover:bg-slate-50 dark:hover:bg-[#1d273b] text-[11px] font-medium text-slate-700 dark:text-slate-200 cursor-pointer disabled:opacity-50"
+                  >
+                    Вкл. все
+                  </button>
+                  <button
+                    type="button"
+                    disabled={isLevelPending || sumDraft <= 0}
+                    onClick={applyBatchDisableAll}
+                    title="Временно обнулить все операции в черновике (для быстрого включения 1–2 нужных методов)"
+                    className="h-7 px-2 rounded-md border border-slate-200 dark:border-[#2d3a54] bg-white dark:bg-[#151d2c] hover:bg-slate-50 dark:hover:bg-[#1d273b] text-[11px] font-medium text-slate-600 dark:text-slate-300 cursor-pointer disabled:opacity-45"
+                  >
+                    Выкл. все
+                  </button>
+                  <button
+                    type="button"
+                    disabled={isLevelPending}
+                    onClick={() => applyBatchPlanPct(100)}
+                    title="Установить базовый план 100% для всех операций"
+                    className="h-7 px-2 rounded-md border border-slate-200 dark:border-[#2d3a54] bg-white dark:bg-[#151d2c] hover:bg-slate-50 dark:hover:bg-[#1d273b] text-[11px] font-medium tabular-nums text-slate-700 dark:text-slate-200 cursor-pointer disabled:opacity-50"
+                  >
+                    План 100%
+                  </button>
+                  <button
+                    type="button"
+                    disabled={isLevelPending}
+                    onClick={() => applyBatchMultiplier(0.5)}
+                    title="Снизить текущие значения всех операций в 2 раза (×0.5)"
+                    className="h-7 px-2 rounded-md border border-slate-200 dark:border-[#2d3a54] bg-white dark:bg-[#151d2c] hover:bg-slate-50 dark:hover:bg-[#1d273b] text-[11px] font-mono font-medium tabular-nums text-slate-700 dark:text-slate-200 cursor-pointer disabled:opacity-50"
+                  >
+                    ×0.5
+                  </button>
+                  <button
+                    type="button"
+                    disabled={isLevelPending}
+                    onClick={() => applyBatchMultiplier(1.5)}
+                    title="Увеличить текущие значения всех операций в 1.5 раза (с автоограничением по потолку)"
+                    className="h-7 px-2 rounded-md border border-slate-200 dark:border-[#2d3a54] bg-white dark:bg-[#151d2c] hover:bg-slate-50 dark:hover:bg-[#1d273b] text-[11px] font-mono font-medium tabular-nums text-slate-700 dark:text-slate-200 cursor-pointer disabled:opacity-50"
+                  >
+                    ×1.5
+                  </button>
+                </div>
               </div>
             )}
 
-            {liveOpsOpen && (hasChanges || overCap) && (
+            {liveOpsOpen && (
+              <div className="rounded-lg border border-slate-200 dark:border-[#232e44] bg-slate-50/35 dark:bg-[#0d1320]/70 divide-y divide-slate-100 dark:divide-[#1e283c] max-h-76 overflow-y-auto">
+                {visibleOps.length === 0 ? (
+                  <div className="px-3 py-4 text-center text-xs text-slate-500 dark:text-slate-400 space-y-1.5">
+                    <div>Методы по фильтру «{opFilter.trim()}» не найдены.</div>
+                    <button
+                      type="button"
+                      onClick={() => setOpFilter('')}
+                      className="text-indigo-600 dark:text-indigo-400 font-medium hover:underline cursor-pointer"
+                    >
+                      Сбросить фильтр
+                    </button>
+                  </div>
+                ) : (
+                  visibleOps.map((o) => {
+                    const base = Number(o.ratePerSec) || 0;
+                    const cur = Number(o.currentRatePerSec ?? base) || 0;
+                    const rawVal = liveOpInputs[o.name];
+                    const val = readNumericOpVal(o);
+                    const displayVal = rawVal === '' ? '' : rawVal ?? cur;
+                    const pctOfBase = base > 0 ? Math.round((val / base) * 100) : 0;
+                    const sharePct = sumDraft > 0 ? (val / sumDraft) * 100 : 0;
+                    const shareText =
+                      sharePct <= 0
+                        ? '0%'
+                        : sharePct >= 10
+                          ? `${Math.round(sharePct)}%`
+                          : `${sharePct.toFixed(1)}%`;
+                    const enabled = val > 0;
+                    const rowDirty = Math.abs(val - cur) > 1e-4;
+                    const sliderMax = Math.max(base * (maxPctNum / 100), Math.min(maxRate, Math.max(val, base * 2)));
+                    const stepVal = sliderMax >= 100 ? 1 : sliderMax >= 10 ? 0.5 : 0.1;
+                    return (
+                      <div
+                        key={o.name}
+                        className={`flex flex-wrap sm:flex-nowrap items-center gap-2.5 px-2.5 py-1.5 transition-colors ${
+                          enabled
+                            ? 'bg-white/80 dark:bg-[#111723]/80 hover:bg-slate-50/90 dark:hover:bg-[#151d2c]'
+                            : 'bg-slate-100/60 dark:bg-[#0b0f18]/60 opacity-65'
+                        }`}
+                      >
+                        <Switch
+                          checked={enabled}
+                          onChange={(next) => {
+                            if (applyError) setApplyError(null);
+                            if (next) {
+                              const restore = liveOpLastNonZero[o.name] || base || 1;
+                              setLiveOpInputs((p) => ({ ...p, [o.name]: restore }));
+                            } else {
+                              if (val > 0) setLiveOpLastNonZero((p) => ({ ...p, [o.name]: val }));
+                              setLiveOpInputs((p) => ({ ...p, [o.name]: 0 }));
+                            }
+                          }}
+                        />
+                        <div className="min-w-[150px] sm:w-52 shrink-0">
+                          <div className="flex items-center gap-1.5 min-w-0">
+                            {rowDirty && <StatusDot tone="info" className="h-1.5 w-1.5" />}
+                            <span
+                              className="text-xs font-mono font-semibold text-slate-900 dark:text-slate-100 truncate"
+                              title={o.name}
+                            >
+                              {o.name}
+                            </span>
+                          </div>
+                          <div className="text-[10px] font-mono tabular-nums text-slate-400 dark:text-slate-500">
+                            база {base} оп/с{base > 0 ? ` · ${pctOfBase}% ур.` : ''}
+                          </div>
+                        </div>
+                        <input
+                          type="range"
+                          min={0}
+                          max={Number(sliderMax.toFixed(2))}
+                          step={stepVal}
+                          value={val}
+                          onChange={(e) => {
+                            if (applyError) setApplyError(null);
+                            const nv = Number(e.target.value) || 0;
+                            if (nv > 0) setLiveOpLastNonZero((p) => ({ ...p, [o.name]: nv }));
+                            setLiveOpInputs((p) => ({ ...p, [o.name]: nv }));
+                          }}
+                          className="flex-1 min-w-[110px] h-1.5 accent-indigo-600 cursor-pointer"
+                        />
+                        <div className="flex items-center gap-1.5 shrink-0 ml-auto">
+                          <Input
+                            type="number"
+                            min={0}
+                            max={Number(maxRate.toFixed(2))}
+                            step={stepVal}
+                            value={displayVal}
+                            onChange={(e) => {
+                              if (applyError) setApplyError(null);
+                              const raw = e.target.value;
+                              if (raw === '') {
+                                setLiveOpInputs((p) => ({ ...p, [o.name]: '' }));
+                                return;
+                              }
+                              const parsed = Number(raw);
+                              const nv = Number.isFinite(parsed) ? Math.max(0, parsed) : 0;
+                              if (nv > 0) setLiveOpLastNonZero((p) => ({ ...p, [o.name]: nv }));
+                              setLiveOpInputs((p) => ({ ...p, [o.name]: nv }));
+                            }}
+                            onBlur={() => {
+                              if (liveOpInputs[o.name] === '') {
+                                setLiveOpInputs((p) => ({ ...p, [o.name]: 0 }));
+                              }
+                            }}
+                            onKeyDown={(e) => {
+                              if (e.key === 'Enter' && !isLevelPending && !overCap && hasChanges) {
+                                e.preventDefault();
+                                void applyOps();
+                              }
+                            }}
+                            aria-label={`Интенсивность метода ${o.name}, оп/с`}
+                            className="h-7 w-19 font-mono tabular-nums text-xs text-right px-2 bg-white dark:bg-[#0b0f18]"
+                          />
+                          <span className="text-[11px] text-slate-500 dark:text-slate-400">оп/с</span>
+                          <Badge
+                            variant={enabled ? 'default' : 'neutral'}
+                            className="w-13 justify-center font-mono tabular-nums"
+                            title={`Доля в общей интенсивности: ${sharePct.toFixed(1)}% · ${pctOfBase}% от базы (${base} оп/с)`}
+                          >
+                            {shareText}
+                          </Badge>
+                        </div>
+                      </div>
+                    );
+                  })
+                )}
+              </div>
+            )}
+
+            {(hasChanges || overCap) && (
               <div
                 className={`flex flex-wrap items-center justify-between gap-2 rounded-lg border px-3 py-1.5 ${
                   overCap
@@ -1436,7 +1788,7 @@ const LiveIntensityControlCard = React.memo(function LiveIntensityControlCard({
                 >
                   {overCap
                     ? `Превышен потолок ${maxRate.toFixed(2)} оп/с — снизьте одну из операций.`
-                    : `Изменено операций: ${dirtyCount} · новая сумма ${sumDraft.toFixed(2)} оп/с`}
+                    : `Изменено операций: ${dirtyCount} · новая сумма ${sumDraft.toFixed(2)} оп/с (Enter — применить)`}
                 </span>
                 <div className="flex items-center gap-1.5 ml-auto">
                   <Button variant="ghost" size="xs" disabled={isLevelPending} onClick={resetDraft}>
@@ -1447,7 +1799,7 @@ const LiveIntensityControlCard = React.memo(function LiveIntensityControlCard({
                     size="xs"
                     loading={isLevelPending}
                     disabled={!hasChanges || overCap}
-                    onClick={applyOps}
+                    onClick={() => void applyOps()}
                   >
                     Применить
                   </Button>
@@ -1786,11 +2138,13 @@ const EMPTY_VIEW_METRICS = {
   isZoomed: false,
 };
 
-type RunTab = 'metrics' | 'system' | 'results' | 'logs' | 'snapshot';
+type RunTab = 'metrics' | 'system' | 'results' | 'logs' | 'params';
 
 function parseTabHash(hash: string): RunTab {
-  const h = hash.replace(/^#/, '') as RunTab;
-  return ['metrics', 'system', 'results', 'logs', 'snapshot'].includes(h) ? h : 'metrics';
+  const h = hash.replace(/^#/, '').trim().toLowerCase();
+  if (h === 'params' || h === 'snapshot') return 'params';
+  if (h === 'metrics' || h === 'system' || h === 'results' || h === 'logs') return h;
+  return 'metrics';
 }
 
 function RunDetailPageInner() {
@@ -1874,10 +2228,35 @@ function RunDetailPageInner() {
   });
   const logBoxRef = useRef<HTMLPreElement>(null);
 
-  // Live VU control & Markdown export state
+  // Live VU control & Markdown / Copy feedback state
   const [vuInput, setVuInput] = useState<number>(10);
+  const [vuRawInput, setVuRawInput] = useState<string>('10');
+  const [vuAppliedFeedback, setVuAppliedFeedback] = useState<boolean>(false);
+  const [vuInlineError, setVuInlineError] = useState<string | null>(null);
   const vuHydratedRunRef = useRef<string | null>(null);
   const [copyingMd, setCopyingMd] = useState(false);
+  const [linkCopied, setLinkCopied] = useState(false);
+  const [logsCopied, setLogsCopied] = useState(false);
+  const [mdCopied, setMdCopied] = useState(false);
+  const [k6CfgCopied, setK6CfgCopied] = useState(false);
+  const copyFeedbackTimersRef = useRef<Record<string, number>>({});
+
+  useEffect(() => {
+    const timers = copyFeedbackTimersRef.current;
+    return () => {
+      Object.values(timers).forEach((tid) => window.clearTimeout(tid));
+    };
+  }, []);
+
+  const flashTransientFlag = useCallback((key: string, setter: (v: boolean) => void, durationMs = 2000) => {
+    setter(true);
+    if (copyFeedbackTimersRef.current[key] != null) {
+      window.clearTimeout(copyFeedbackTimersRef.current[key]);
+    }
+    copyFeedbackTimersRef.current[key] = window.setTimeout(() => {
+      setter(false);
+    }, durationMs);
+  }, []);
   const metricsAccRef = useRef<{ runId: string; lastTs: number; points: any[] }>({
     runId: id || '',
     lastTs: 0,
@@ -1922,6 +2301,14 @@ function RunDetailPageInner() {
   }, [location.hash]);
 
   useEffect(() => {
+    const onHashChange = () => {
+      setTab(parseTabHash(window.location.hash));
+    };
+    window.addEventListener('hashchange', onHashChange);
+    return () => window.removeEventListener('hashchange', onHashChange);
+  }, []);
+
+  useEffect(() => {
     if (!requeueMenuOpen && !headerExportMenuOpen) return;
     const onDoc = (e: MouseEvent) => {
       if (requeueRef.current && !requeueRef.current.contains(e.target as Node)) setRequeueMenuOpen(false);
@@ -1929,24 +2316,46 @@ function RunDetailPageInner() {
         setHeaderExportMenuOpen(false);
       }
     };
+    const onKey = (e: KeyboardEvent) => {
+      if (e.key === 'Escape') {
+        e.preventDefault();
+        e.stopPropagation();
+        setRequeueMenuOpen(false);
+        setHeaderExportMenuOpen(false);
+      }
+    };
     document.addEventListener('mousedown', onDoc);
-    return () => document.removeEventListener('mousedown', onDoc);
+    window.addEventListener('keydown', onKey, true);
+    return () => {
+      document.removeEventListener('mousedown', onDoc);
+      window.removeEventListener('keydown', onKey, true);
+    };
   }, [requeueMenuOpen, headerExportMenuOpen]);
 
-  useEffect(() => {
-    if (!logFullscreen) return;
-    const onKey = (e: KeyboardEvent) => {
-      if (e.key === 'Escape') setLogFullscreen(false);
-    };
-    window.addEventListener('keydown', onKey);
-    return () => window.removeEventListener('keydown', onKey);
-  }, [logFullscreen]);
+  const closeLogFullscreen = useCallback(() => setLogFullscreen(false), []);
+  useOverlayStack(logFullscreen, closeLogFullscreen);
 
-  const switchTab = (next: RunTab) => {
-    setTab(next);
-    const hash = next === 'metrics' ? '' : `#${next}`;
-    navigate({ pathname: location.pathname, search: location.search, hash }, { replace: true });
-  };
+  const switchTab = useCallback(
+    (next: RunTab) => {
+      setTab(next);
+      const hash = `#${next}`;
+      if (location.hash !== hash) {
+        navigate({ pathname: location.pathname, search: location.search, hash }, { replace: true });
+      }
+    },
+    [location.hash, location.pathname, location.search, navigate]
+  );
+
+  const handleCopyDeepLink = useCallback(async () => {
+    const url = `${window.location.origin}${window.location.pathname}${window.location.search}#${tab}`;
+    const ok = await copyToClipboard(url);
+    if (ok) {
+      flashTransientFlag('link', setLinkCopied, 2000);
+      toast.success('Ссылка на вкладку запуска скопирована');
+    } else {
+      toast.error('Не удалось скопировать ссылку');
+    }
+  }, [tab, flashTransientFlag]);
 
   const { data: detail, isLoading } = useQuery({
     queryKey: ['run', id],
@@ -2037,19 +2446,29 @@ function RunDetailPageInner() {
     [allReportCharts, excludedSet]
   );
 
+  const closeLightbox = useCallback(() => setLightboxIdx(null), []);
+  const isTopLightboxOverlay = useOverlayStack(
+    lightboxIdx != null && filteredReportCharts.length > 0,
+    closeLightbox
+  );
+
   useEffect(() => {
     if (lightboxIdx == null) return;
     const list = filteredReportCharts;
-    if (list.length === 0) return;
+    if (list.length <= 1) return;
     const onKey = (e: KeyboardEvent) => {
-      if (e.key === 'Escape') setLightboxIdx(null);
-      else if (e.key === 'ArrowRight') setLightboxIdx((prev) => (prev == null ? null : (prev + 1) % list.length));
-      else if (e.key === 'ArrowLeft')
+      if (e.defaultPrevented || !isTopLightboxOverlay()) return;
+      if (e.key === 'ArrowRight') {
+        e.preventDefault();
+        setLightboxIdx((prev) => (prev == null ? null : (prev + 1) % list.length));
+      } else if (e.key === 'ArrowLeft') {
+        e.preventDefault();
         setLightboxIdx((prev) => (prev == null ? null : (prev - 1 + list.length) % list.length));
+      }
     };
     window.addEventListener('keydown', onKey);
     return () => window.removeEventListener('keydown', onKey);
-  }, [lightboxIdx, filteredReportCharts]);
+  }, [lightboxIdx, filteredReportCharts, isTopLightboxOverlay]);
 
   const makeReportSnap = (
     conc: string,
@@ -2472,16 +2891,16 @@ function RunDetailPageInner() {
 
   const handleLiveControlAction = useCallback(
     (action: 'pause' | 'resume') => {
-      controlMut.mutate({ action });
+      return controlMut.mutateAsync({ action });
     },
-    [controlMut.mutate]
+    [controlMut.mutateAsync]
   );
 
   const handleApplyLiveLevel = useCallback(
     (payload: number | { levelPct?: number; opRates?: Record<string, number> }) => {
-      levelMut.mutate(payload);
+      return levelMut.mutateAsync(payload);
     },
-    [levelMut.mutate]
+    [levelMut.mutateAsync]
   );
 
   const isExternallyControlled = useMemo(() => {
@@ -2642,17 +3061,20 @@ function RunDetailPageInner() {
     commitReportWindowOffsets(draftStartOffsetSec, draftEndOffsetSec);
   };
 
-  const handleSaveStudioDefaults = async (snap: {
-    customTitle: string;
-    sections: Record<string, boolean>;
-    excludedCharts: string[];
-    timeAxis: '' | 'rel' | 'abs';
-    warmup: '' | 'include' | 'skip';
-    sortBy: '' | 'NONE' | 'MAX' | 'MEAN' | 'LAST';
-    sortDir: '' | 'DESC' | 'ASC';
-    startOffsetSec: number;
-    endOffsetSec: number;
-  }) => {
+  const handleSaveStudioDefaults = async (
+    snap: {
+      customTitle: string;
+      sections: Record<string, boolean>;
+      excludedCharts: string[];
+      timeAxis: '' | 'rel' | 'abs';
+      warmup: '' | 'include' | 'skip';
+      sortBy: '' | 'NONE' | 'MAX' | 'MEAN' | 'LAST';
+      sortDir: '' | 'DESC' | 'ASC';
+      startOffsetSec: number;
+      endOffsetSec: number;
+    },
+    rethrowOnError = false
+  ) => {
     const nextTitle = snap.customTitle.trim();
     const nextSections = {
       summary: snap.sections.summary !== false,
@@ -2710,7 +3132,9 @@ function RunDetailPageInner() {
       qc.invalidateQueries({ queryKey: ['run', id] });
       toast.success('Настройки отчёта сохранены в карточку запуска');
     } catch (err: any) {
-      toast.error(err?.message || 'Не удалось сохранить настройки отчёта');
+      const msg = err?.message || 'Не удалось сохранить настройки отчёта';
+      toast.error(msg);
+      if (rethrowOnError) throw new Error(msg);
     } finally {
       setSavingReportSettings(false);
     }
@@ -2750,12 +3174,16 @@ function RunDetailPageInner() {
   const handleExportAction = async (
     url: string,
     mode: 'tab' | 'download' | 'preview',
-    formatLabel?: string
+    formatLabel?: string,
+    rethrowOnError = false
   ) => {
     if (canEdit && isReportDirty && (resData?.terminal || resData?.livePreview)) {
       try {
         await saveConclusionMut.mutateAsync(true);
-      } catch {
+      } catch (err: any) {
+        if (rethrowOnError) {
+          throw new Error(err?.message || 'Не удалось сохранить вывод инженера перед экспортом.');
+        }
         return;
       }
     }
@@ -2771,6 +3199,7 @@ function RunDetailPageInner() {
     if (exportingFormat) return;
     setExportingFormat(label);
     const toastId = toast.loading(`Формируем ${label}-отчёт…`);
+    let pendingErrMsg: string | null = null;
     try {
       const res = await fetch(url, {
         credentials: 'same-origin',
@@ -2782,7 +3211,8 @@ function RunDetailPageInner() {
 
       if (res.status === 401 || (res.redirected && res.url.includes('/login'))) {
         window.dispatchEvent(new CustomEvent('k6:unauthorized'));
-        toast.error('Сессия истекла, выполните вход повторно', { id: toastId });
+        pendingErrMsg = 'Сессия истекла, выполните вход повторно';
+        toast.error(pendingErrMsg, { id: toastId });
         return;
       }
 
@@ -2790,7 +3220,8 @@ function RunDetailPageInner() {
         const text = await res.text().catch(() => '');
         if (res.ok || /\/login\b|name=["']username["']|name=["']password["']/i.test(text)) {
           window.dispatchEvent(new CustomEvent('k6:unauthorized'));
-          toast.error('Сессия истекла, выполните вход повторно', { id: toastId });
+          pendingErrMsg = 'Сессия истекла, выполните вход повторно';
+          toast.error(pendingErrMsg, { id: toastId });
           return;
         }
         const plain = text
@@ -2798,9 +3229,8 @@ function RunDetailPageInner() {
           .replace(/<[^>]+>/g, ' ')
           .replace(/\s+/g, ' ')
           .trim();
-        toast.error(plain ? plain.slice(0, 280) : `Ошибка формирования отчёта (HTTP ${res.status})`, {
-          id: toastId,
-        });
+        pendingErrMsg = plain ? plain.slice(0, 280) : `Ошибка формирования отчёта (HTTP ${res.status})`;
+        toast.error(pendingErrMsg, { id: toastId });
         return;
       }
 
@@ -2826,6 +3256,7 @@ function RunDetailPageInner() {
             errMsg = plain.slice(0, 280);
           }
         }
+        pendingErrMsg = errMsg;
         toast.error(errMsg, { id: toastId });
         return;
       }
@@ -2853,32 +3284,48 @@ function RunDetailPageInner() {
       setTimeout(() => URL.revokeObjectURL(blobUrl), 5000);
       toast.success(`Отчёт «${filename}» скачан`, { id: toastId });
     } catch (err: any) {
-      toast.error(err?.message || 'Не удалось скачать отчёт', { id: toastId });
+      pendingErrMsg = err?.message || 'Не удалось скачать отчёт';
+      toast.error(pendingErrMsg, { id: toastId });
     } finally {
       setExportingFormat(null);
     }
+    if (rethrowOnError && pendingErrMsg) {
+      throw new Error(pendingErrMsg);
+    }
   };
 
-  const handleCopyMarkdownByUrl = async (mdUrl: string) => {
+  const handleCopyMarkdownByUrl = async (mdUrl: string, rethrowOnError = false) => {
     if (!id) return;
     if (isReportDirty && (resData?.terminal || resData?.livePreview) && canEdit) {
       try {
         await saveConclusionMut.mutateAsync(true);
-      } catch {
+      } catch (err: any) {
+        if (rethrowOnError) {
+          throw new Error(err?.message || 'Не удалось сохранить вывод инженера перед копированием.');
+        }
         return;
       }
     }
     setCopyingMd(true);
+    let copyErrMsg: string | null = null;
     try {
       const md = await apiFetch<string>(mdUrl, {
         headers: { Accept: 'text/markdown, text/plain, */*' },
       });
-      await navigator.clipboard.writeText(typeof md === 'string' ? md : JSON.stringify(md));
+      const copiedOk = await copyToClipboard(typeof md === 'string' ? md : JSON.stringify(md));
+      if (!copiedOk) {
+        throw new Error('Не удалось скопировать Markdown-отчёт в буфер обмена');
+      }
+      flashTransientFlag('md', setMdCopied, 2000);
       toast.success('Markdown-отчёт скопирован для Jira / Confluence');
     } catch (err: any) {
-      toast.error(err?.message || 'Не удалось скопировать Markdown-отчёт');
+      copyErrMsg = err?.message || 'Не удалось скопировать Markdown-отчёт';
+      toast.error(copyErrMsg);
     } finally {
       setCopyingMd(false);
+    }
+    if (rethrowOnError && copyErrMsg) {
+      throw new Error(copyErrMsg);
     }
   };
 
@@ -3387,6 +3834,45 @@ function RunDetailPageInner() {
     applyNextChartTimeRange({ kind: 'preset', preset: 'all' });
   }, [applyNextChartTimeRange]);
 
+  useEffect(() => {
+    if (!isChartsTab || !viewMetrics.isZoomed) return;
+    const onKey = (e: KeyboardEvent) => {
+      if (e.key !== 'Escape' || e.defaultPrevented) return;
+      if (
+        openModalStack.length > 0 ||
+        exportStudioOpen ||
+        dashboardImportOpen ||
+        lightboxIdx != null ||
+        logFullscreen ||
+        headerExportMenuOpen ||
+        requeueMenuOpen
+      ) {
+        return;
+      }
+      const activeEl = document.activeElement as HTMLElement | null;
+      if (activeEl) {
+        const tag = activeEl.tagName;
+        if (tag === 'INPUT' || tag === 'TEXTAREA' || tag === 'SELECT' || activeEl.isContentEditable) {
+          return;
+        }
+      }
+      e.preventDefault();
+      handleResetChartRange();
+    };
+    window.addEventListener('keydown', onKey);
+    return () => window.removeEventListener('keydown', onKey);
+  }, [
+    isChartsTab,
+    viewMetrics.isZoomed,
+    exportStudioOpen,
+    dashboardImportOpen,
+    lightboxIdx,
+    logFullscreen,
+    headerExportMenuOpen,
+    requeueMenuOpen,
+    handleResetChartRange,
+  ]);
+
   const handleSelectChartStep = useCallback(
     (stepNo: number) => {
       applyNextChartTimeRange({ kind: 'step', stepNo });
@@ -3473,10 +3959,14 @@ function RunDetailPageInner() {
     }
     const fromMetric = parsedMetrics.lastPoint?.vus;
     if (hasGenVus) {
-      setVuInput(Math.max(0, Math.round(genVusSum)));
+      const nextV = Math.max(0, Math.round(genVusSum));
+      setVuInput(nextV);
+      setVuRawInput(String(nextV));
       vuHydratedRunRef.current = id;
     } else if (fromMetric != null && Number.isFinite(Number(fromMetric))) {
-      setVuInput(Math.max(0, Math.round(Number(fromMetric))));
+      const nextV = Math.max(0, Math.round(Number(fromMetric)));
+      setVuInput(nextV);
+      setVuRawInput(String(nextV));
       vuHydratedRunRef.current = id;
     }
   }, [id, detail?.run?.live, detail?.generators, isExternallyControlled, parsedMetrics.lastPoint?.vus]);
@@ -3755,6 +4245,28 @@ function RunDetailPageInner() {
                 <h1 className="text-lg sm:text-xl font-semibold text-slate-900 dark:text-slate-50 tracking-tight tabular-nums">
                   Запуск #{run.id}
                 </h1>
+                <button
+                  type="button"
+                  onClick={() => void handleCopyDeepLink()}
+                  title={`Скопировать прямую ссылку на текущую вкладку запуска #${run.id}`}
+                  className={`inline-flex items-center gap-1 rounded-md border px-2 py-0.5 text-[11px] font-medium transition-colors cursor-pointer ${
+                    linkCopied
+                      ? 'border-emerald-300 dark:border-emerald-500/50 bg-emerald-50 dark:bg-emerald-500/15 text-emerald-700 dark:text-emerald-300'
+                      : 'border-slate-200 dark:border-[#243047] bg-slate-50/90 dark:bg-[#151d2c] text-slate-500 dark:text-slate-400 hover:text-indigo-600 dark:hover:text-indigo-300 hover:border-slate-300 dark:hover:border-[#32405f]'
+                  }`}
+                >
+                  {linkCopied ? (
+                    <>
+                      <Check className="h-3 w-3 shrink-0" />
+                      <span>Скопировано</span>
+                    </>
+                  ) : (
+                    <>
+                      <Link2 className="h-3 w-3 shrink-0" />
+                      <span>Ссылка</span>
+                    </>
+                  )}
+                </button>
                 {run.baseline && (
                   <Badge variant="warning" className="font-semibold">
                     ★ Эталон
@@ -3848,6 +4360,8 @@ function RunDetailPageInner() {
                     type="button"
                     onClick={() => setHeaderExportMenuOpen((v) => !v)}
                     aria-label="Быстрый выбор формата выгрузки"
+                    aria-expanded={headerExportMenuOpen}
+                    aria-haspopup="menu"
                     title="Быстрое скачивание отчёта в 1 клик (Word, PDF, HTML, Markdown)"
                     className="inline-flex items-center justify-center h-8 px-2 rounded-r-lg bg-indigo-600 hover:bg-indigo-700 border-l border-indigo-500 text-white text-xs cursor-pointer"
                   >
@@ -3855,7 +4369,10 @@ function RunDetailPageInner() {
                   </button>
 
                   {headerExportMenuOpen && (
-                    <div className="absolute right-0 top-full mt-1.5 z-40 w-72 rounded-xl border border-slate-200 dark:border-[#32405f] bg-white dark:bg-[#161d2c] py-1.5 shadow-xl text-xs">
+                    <div
+                      role="menu"
+                      className="absolute right-0 top-full mt-1.5 z-40 w-72 rounded-xl border border-slate-200 dark:border-[#32405f] bg-white dark:bg-[#161d2c] py-1.5 shadow-xl text-xs"
+                    >
                       <button
                         type="button"
                         onClick={() => openExportStudio('docx', null)}
@@ -4006,12 +4523,17 @@ function RunDetailPageInner() {
                     disabled={requeueMut.isPending}
                     onClick={() => setRequeueMenuOpen((v) => !v)}
                     aria-label="Позиция в очереди"
+                    aria-expanded={requeueMenuOpen}
+                    aria-haspopup="menu"
                     className="inline-flex items-center justify-center h-8 px-1.5 rounded-r-lg border border-l-0 border-slate-300 dark:border-[#344262] bg-white dark:bg-[#1e273b] text-slate-600 dark:text-slate-300 hover:bg-slate-50 dark:hover:bg-slate-800 text-xs cursor-pointer disabled:opacity-50"
                   >
                     <ChevronDown className="h-3.5 w-3.5" />
                   </button>
                   {requeueMenuOpen && (
-                    <div className="absolute right-0 top-full mt-1 z-30 w-64 rounded-lg border border-slate-200 dark:border-[#32405f] bg-white dark:bg-[#161d2c] py-1 shadow-lg">
+                    <div
+                      role="menu"
+                      className="absolute right-0 top-full mt-1 z-30 w-64 rounded-lg border border-slate-200 dark:border-[#32405f] bg-white dark:bg-[#161d2c] py-1 shadow-lg"
+                    >
                       <button
                         type="button"
                         onClick={() => {
@@ -4033,6 +4555,18 @@ function RunDetailPageInner() {
                       >
                         <ChevronsDown className="h-3.5 w-3.5 text-indigo-600" />
                         В конец очереди
+                      </button>
+                      <div className="my-1 border-t border-slate-100 dark:border-[#232e44]" />
+                      <button
+                        type="button"
+                        onClick={() => {
+                          setRequeueMenuOpen(false);
+                          void requestGuardedNavigate(`/scripts/${run.scriptId}/run?fromRun=${run.id}`, navigate);
+                        }}
+                        className="w-full flex items-center gap-2 px-3 py-1.5 text-left text-xs font-medium text-indigo-700 hover:bg-indigo-50/70 dark:text-indigo-300 dark:hover:bg-indigo-500/15 cursor-pointer"
+                      >
+                        <SlidersHorizontal className="h-3.5 w-3.5 shrink-0" />
+                        <span>Изменить параметры и запустить…</span>
                       </button>
                     </div>
                   )}
@@ -4292,6 +4826,32 @@ function RunDetailPageInner() {
         const clusterVusMax = hasGenVusMax
           ? generators.reduce((acc: number, g: any) => acc + (Number(g?.vusMax) || 0), 0)
           : (lastM?.vusMax ?? null);
+        const vuOverMax = clusterVusMax != null && clusterVusMax > 0 && vuInput > Number(clusterVusMax);
+
+        const applyVuControl = async (payload: { action: 'pause' | 'resume' | 'scale'; vus?: number }) => {
+          if (controlMut.isPending) return;
+          if (payload.action === 'scale' && vuOverMax) {
+            setVuInlineError(
+              `Указанное число VU (${vuInput}) превышает выделенный пул генераторов (${clusterVusMax} VU).`
+            );
+            return;
+          }
+          setVuInlineError(null);
+          try {
+            await controlMut.mutateAsync(payload);
+            flashTransientFlag('vuApplied', setVuAppliedFeedback, 2200);
+          } catch (err: any) {
+            setVuInlineError(err?.message || 'Не удалось применить команду управления VU.');
+          }
+        };
+
+        const submitManualVuScale = () => {
+          const targetVus = Math.max(0, Math.round(Number(vuInput) || 0));
+          setVuInput(targetVus);
+          setVuRawInput(String(targetVus));
+          void applyVuControl({ action: 'scale', vus: targetVus });
+        };
+
         return (
           <Card className="p-3.5 border-l-3 border-l-indigo-500 space-y-2">
             <div className="flex flex-wrap items-center justify-between gap-3">
@@ -4303,6 +4863,12 @@ function RunDetailPageInner() {
                 <Badge variant="info" dot pulse>
                   externally-controlled
                 </Badge>
+                {vuAppliedFeedback && (
+                  <Badge variant="success" className="font-semibold">
+                    <Check className="h-3 w-3" />
+                    Применено
+                  </Badge>
+                )}
                 {generators.length > 1 && (
                   <Badge variant="neutral">{generators.length} ген. (суммарно)</Badge>
                 )}
@@ -4319,7 +4885,7 @@ function RunDetailPageInner() {
                   variant="outline"
                   size="xs"
                   loading={controlMut.isPending}
-                  onClick={() => controlMut.mutate({ action: 'pause' })}
+                  onClick={() => void applyVuControl({ action: 'pause' })}
                 >
                   <Pause className="h-3.5 w-3.5 text-amber-600" />
                   Пауза
@@ -4328,7 +4894,7 @@ function RunDetailPageInner() {
                   variant="outline"
                   size="xs"
                   loading={controlMut.isPending}
-                  onClick={() => controlMut.mutate({ action: 'resume' })}
+                  onClick={() => void applyVuControl({ action: 'resume' })}
                 >
                   <Play className="h-3.5 w-3.5 text-emerald-600 fill-emerald-600" />
                   Продолжить
@@ -4343,11 +4909,15 @@ function RunDetailPageInner() {
                       type="button"
                       disabled={controlMut.isPending}
                       onClick={() => {
+                        if (vuInlineError) setVuInlineError(null);
                         setVuInput((prev) => {
-                          const next = Math.max(0, (Number(prev) || 0) + delta);
-                          return clusterVusMax != null && clusterVusMax > 0
-                            ? Math.min(Number(clusterVusMax), next)
-                            : next;
+                          const rawNext = Math.max(0, (Number(prev) || 0) + delta);
+                          const clamped =
+                            clusterVusMax != null && clusterVusMax > 0
+                              ? Math.min(Number(clusterVusMax), rawNext)
+                              : rawNext;
+                          setVuRawInput(String(clamped));
+                          return clamped;
                         });
                       }}
                       className="rounded-md border border-slate-200 dark:border-[#2d3a54] bg-slate-50 dark:bg-[#151d2c] px-2 py-0.5 text-[11px] font-mono tabular-nums font-medium text-slate-700 dark:text-slate-200 hover:bg-slate-100 dark:hover:bg-[#1d273b] cursor-pointer disabled:opacity-50"
@@ -4362,29 +4932,71 @@ function RunDetailPageInner() {
                     type="number"
                     min={0}
                     max={clusterVusMax ?? undefined}
-                    value={vuInput}
-                    onChange={(e) => setVuInput(Math.max(0, Math.round(Number(e.target.value) || 0)))}
-                    onKeyDown={(e) => {
-                      if (e.key === 'Enter') {
-                        e.preventDefault();
-                        controlMut.mutate({ action: 'scale', vus: Math.max(0, Math.round(Number(vuInput) || 0)) });
+                    value={vuRawInput}
+                    onChange={(e) => {
+                      if (vuInlineError) setVuInlineError(null);
+                      const raw = e.target.value;
+                      setVuRawInput(raw);
+                      if (raw === '') {
+                        setVuInput(0);
+                      } else {
+                        const parsed = Number(raw);
+                        if (Number.isFinite(parsed)) {
+                          setVuInput(Math.max(0, Math.round(parsed)));
+                        }
                       }
                     }}
-                    className="h-7.5 w-22 font-mono tabular-nums text-xs text-right px-2"
+                    onBlur={() => {
+                      setVuRawInput(String(vuInput));
+                    }}
+                    onKeyDown={(e) => {
+                      if (e.key === 'Enter' && !controlMut.isPending) {
+                        e.preventDefault();
+                        submitManualVuScale();
+                      }
+                    }}
+                    aria-label="Целевое число виртуальных пользователей (VU)"
+                    className={`h-7.5 w-22 font-mono tabular-nums text-xs text-right px-2 ${
+                      vuOverMax ? 'border-rose-400 focus:border-rose-500' : ''
+                    }`}
                   />
                   <Button
                     variant="primary"
                     size="xs"
                     loading={controlMut.isPending}
-                    onClick={() =>
-                      controlMut.mutate({ action: 'scale', vus: Math.max(0, Math.round(Number(vuInput) || 0)) })
-                    }
+                    disabled={vuOverMax}
+                    onClick={submitManualVuScale}
                   >
                     Применить VU
                   </Button>
                 </div>
               </div>
             </div>
+
+            {(vuInlineError || vuOverMax) && (
+              <div
+                role="alert"
+                className="flex items-start justify-between gap-2 rounded-lg border border-rose-300 dark:border-rose-500/45 bg-rose-50/90 dark:bg-rose-950/35 px-3 py-1.5 text-xs text-rose-800 dark:text-rose-200"
+              >
+                <div className="flex items-start gap-2 min-w-0">
+                  <AlertTriangle className="h-3.5 w-3.5 text-rose-600 dark:text-rose-400 shrink-0 mt-0.5" />
+                  <span className="break-words tabular-nums">
+                    {vuInlineError ||
+                      `Число VU (${vuInput}) превышает максимум пула (${clusterVusMax} VU) — снизьте значение перед применением.`}
+                  </span>
+                </div>
+                {vuInlineError && (
+                  <button
+                    type="button"
+                    onClick={() => setVuInlineError(null)}
+                    aria-label="Скрыть ошибку"
+                    className="rounded p-0.5 text-rose-500 hover:bg-rose-100 dark:hover:bg-rose-900/50 cursor-pointer shrink-0"
+                  >
+                    <X className="h-3.5 w-3.5" />
+                  </button>
+                )}
+              </div>
+            )}
 
             <div className="text-[11px] text-slate-500 dark:text-slate-400">
               Профиль использует нативный executor k6 <code className="font-mono text-slate-700 dark:text-slate-300">externally-controlled</code> (общий пул VU). Для раздельных ползунков оп/с по каждому методу включайте «Живое управление по методам» при запуске.
@@ -4394,7 +5006,7 @@ function RunDetailPageInner() {
       })()}
 
       {/* 5 вкладок с живыми контекстными индикаторами */}
-      <div className="flex flex-wrap items-center gap-1 border-b border-slate-200 dark:border-[#26324c]">
+      <div role="tablist" className="flex flex-wrap items-center gap-1 border-b border-slate-200 dark:border-[#26324c]">
         {(
           [
             {
@@ -4446,7 +5058,7 @@ function RunDetailPageInner() {
                     : null,
             },
             {
-              id: 'snapshot',
+              id: 'params',
               label: 'Параметры запуска',
               icon: Camera,
               badge:
@@ -4457,13 +5069,16 @@ function RunDetailPageInner() {
           ] as const
         ).map((t) => {
           const Icon = t.icon;
+          const active = tab === t.id;
           return (
             <button
               key={t.id}
               type="button"
+              role="tab"
+              aria-selected={active}
               onClick={() => switchTab(t.id)}
               className={`inline-flex items-center gap-1.5 border-b-2 px-3.5 py-2 text-sm font-medium cursor-pointer transition-colors ${
-                tab === t.id
+                active
                   ? 'border-indigo-600 text-indigo-600 dark:border-indigo-400 dark:text-indigo-300'
                   : 'border-transparent text-slate-500 dark:text-slate-400 hover:text-slate-800 dark:hover:text-slate-200'
               }`}
@@ -4543,6 +5158,20 @@ function RunDetailPageInner() {
 
           {/* Таблица текущих показателей */}
           <Card className="overflow-hidden">
+            {selectedOps && selectedOps.size > 0 && (
+              <div className="flex flex-wrap items-center justify-between gap-2 px-3.5 py-1.5 border-b border-indigo-100 dark:border-indigo-900/50 bg-indigo-50/70 dark:bg-indigo-950/30 text-xs">
+                <span className="text-indigo-900 dark:text-indigo-200 tabular-nums">
+                  Фильтр на графиках: <b>{Array.from(selectedOps).join(', ')}</b> ({selectedOps.size})
+                </span>
+                <button
+                  type="button"
+                  onClick={handleResetOps}
+                  className="text-indigo-700 dark:text-indigo-300 font-semibold hover:underline cursor-pointer"
+                >
+                  Показать все операции
+                </button>
+              </div>
+            )}
             <div className="overflow-x-auto">
               <table className="w-full text-xs">
                 <thead className={THEAD_CLS}>
@@ -4581,14 +5210,20 @@ function RunDetailPageInner() {
                       const reasonsTxt = (r.reasons || []).join(', ');
                       const rateRatio = r.target > 0 ? Math.min(100, Math.round((Number(r.actual || 0) / Number(r.target)) * 100)) : 0;
                       const slaRatio = r.sla > 0 ? Math.round((Number(r.pct || 0) / Number(r.sla)) * 100) : 0;
+                      const opIsolated = Boolean(selectedOps?.has(r.op));
+                      const opDimmed = Boolean(selectedOps && !selectedOps.has(r.op));
                       return (
                         <tr
                           key={r.op}
-                          className={
-                            r.violation
-                              ? 'bg-rose-50/70 dark:bg-rose-950/25'
-                              : 'hover:bg-slate-50/70 dark:hover:bg-[#151d2c]/60'
-                          }
+                          onClick={(e) => handleToggleOp(r.op, e.ctrlKey || e.metaKey || e.shiftKey)}
+                          title="Клик — изолировать операцию на графиках, Ctrl/Shift+клик — выбрать несколько"
+                          className={`cursor-pointer transition-opacity ${opDimmed ? 'opacity-55' : ''} ${
+                            opIsolated
+                              ? 'bg-indigo-50/75 dark:bg-indigo-950/35'
+                              : r.violation
+                                ? 'bg-rose-50/70 dark:bg-rose-950/25'
+                                : 'hover:bg-slate-50/70 dark:hover:bg-[#151d2c]/60'
+                          }`}
                         >
                           <td className="px-3.5 py-2 font-mono font-semibold text-slate-900 dark:text-slate-100">{r.op}</td>
                           <td className="px-3 py-2 font-mono tabular-nums text-slate-800 dark:text-slate-200">
@@ -5217,11 +5852,24 @@ function RunDetailPageInner() {
                             type="button"
                             disabled={copyingMd}
                             onClick={() => void handleCopyMarkdownReport()}
-                            className="inline-flex items-center gap-1 h-8 px-2.5 font-medium text-slate-700 dark:text-slate-200 hover:bg-slate-50 dark:hover:bg-[#1d273b] cursor-pointer disabled:opacity-50"
+                            className={`inline-flex items-center gap-1 h-8 px-2.5 font-medium hover:bg-slate-50 dark:hover:bg-[#1d273b] cursor-pointer disabled:opacity-50 ${
+                              mdCopied
+                                ? 'text-emerald-700 dark:text-emerald-300'
+                                : 'text-slate-700 dark:text-slate-200'
+                            }`}
                             title="Скопировать готовый Markdown-отчёт в буфер обмена для Jira / Confluence"
                           >
-                            <ClipboardCheck className="h-3.5 w-3.5 text-emerald-600 dark:text-emerald-400" />
-                            Jira
+                            {mdCopied ? (
+                              <>
+                                <Check className="h-3.5 w-3.5 text-emerald-600 dark:text-emerald-400" />
+                                Скопировано
+                              </>
+                            ) : (
+                              <>
+                                <ClipboardCheck className="h-3.5 w-3.5 text-emerald-600 dark:text-emerald-400" />
+                                Jira
+                              </>
+                            )}
                           </button>
                         </div>
 
@@ -6447,17 +7095,39 @@ function RunDetailPageInner() {
                                   .map(([value, label, count]) => ({ value, label, count }))}
                               />
 
-                              {canEdit && (resData.terminal || resData.livePreview) && repExcludedCharts.length > 0 && (
-                                <Button
-                                  variant="ghost"
-                                  size="xs"
-                                  onClick={() => {
-                                    setRepExcludedCharts([]);
-                                    saveReportConfigQuick(repSections, []);
-                                  }}
-                                >
-                                  Вернуть скрытые ({repExcludedCharts.length})
-                                </Button>
+                              {canEdit && (resData.terminal || resData.livePreview) && filteredReportCharts.length > 0 && (
+                                <div className="inline-flex items-center gap-1">
+                                  <Button
+                                    variant="ghost"
+                                    size="xs"
+                                    onClick={() => {
+                                      const visibleTitles = new Set(filteredReportCharts.map((c) => c.title));
+                                      const next =
+                                        filteredReportCharts.length === allReportCharts.length
+                                          ? []
+                                          : repExcludedCharts.filter((t) => !visibleTitles.has(t));
+                                      setRepExcludedCharts(next);
+                                      void saveReportConfigQuick(repSections, next);
+                                    }}
+                                  >
+                                    Выбрать все
+                                  </Button>
+                                  <Button
+                                    variant="ghost"
+                                    size="xs"
+                                    onClick={() => {
+                                      const visibleTitles = filteredReportCharts.map((c) => c.title);
+                                      const next =
+                                        filteredReportCharts.length === allReportCharts.length
+                                          ? visibleTitles
+                                          : Array.from(new Set([...repExcludedCharts, ...visibleTitles]));
+                                      setRepExcludedCharts(next);
+                                      void saveReportConfigQuick(repSections, next);
+                                    }}
+                                  >
+                                    Снять все
+                                  </Button>
+                                </div>
                               )}
                             </div>
 
@@ -6678,6 +7348,12 @@ function RunDetailPageInner() {
       )}
 
       {/* ==================== Вкладка 4: Логи ==================== */}
+      {tab === 'logs' && logFullscreen && (
+        <div
+          className="fixed inset-0 z-40 bg-slate-950/70 backdrop-blur-[2px]"
+          onClick={() => setLogFullscreen(false)}
+        />
+      )}
       {tab === 'logs' && (
         <Card
           className={`overflow-hidden ${
@@ -6741,12 +7417,39 @@ function RunDetailPageInner() {
                 ))}
             </Select>
 
-            <Input
-              value={logSearch}
-              onChange={(e) => setLogSearch(e.target.value)}
-              placeholder="Поиск по тексту…"
-              className="h-7 w-52 text-xs"
-            />
+            <div className="relative w-56">
+              <Search className="h-3.5 w-3.5 text-slate-400 absolute left-2.5 top-1/2 -translate-y-1/2 pointer-events-none" />
+              <Input
+                value={logSearch}
+                onChange={(e) => setLogSearch(e.target.value)}
+                onKeyDown={(e) => {
+                  if (e.key === 'Escape' && logSearch) {
+                    e.preventDefault();
+                    e.stopPropagation();
+                    setLogSearch('');
+                  }
+                }}
+                placeholder="Поиск по тексту…"
+                aria-label="Поиск по тексту лога"
+                className="h-7 w-full pl-7 pr-7 text-xs"
+              />
+              {logSearch && (
+                <button
+                  type="button"
+                  onClick={() => setLogSearch('')}
+                  aria-label="Очистить поиск по логам"
+                  className="absolute right-1.5 top-1/2 -translate-y-1/2 rounded p-0.5 text-slate-400 hover:text-slate-700 dark:hover:text-slate-200 cursor-pointer"
+                >
+                  <X className="h-3.5 w-3.5" />
+                </button>
+              )}
+            </div>
+
+            {(logSearch.trim() !== '' || logLevel !== '' || logGenFilter !== '') && (
+              <Badge variant="info" className="tabular-nums">
+                Найдено: {filteredLogs.length} из {allLogLines.length}
+              </Badge>
+            )}
 
             <div className="ml-auto flex flex-wrap items-center gap-1">
               <Button
@@ -6779,14 +7482,31 @@ function RunDetailPageInner() {
               <Button
                 variant="outline"
                 size="xs"
-                onClick={() => {
+                disabled={filteredLogs.length === 0}
+                onClick={async () => {
                   const txt = filteredLogs.map((l) => l.line).join('\n');
-                  navigator.clipboard.writeText(txt);
-                  toast.success('Видимый лог скопирован');
+                  const ok = await copyToClipboard(txt);
+                  if (ok) {
+                    flashTransientFlag('logs', setLogsCopied, 2000);
+                    toast.success(`Видимый лог скопирован (${filteredLogs.length} стр.)`);
+                  } else {
+                    toast.error('Не удалось скопировать лог');
+                  }
                 }}
-                title="Копировать видимый лог"
+                title="Копировать отфильтрованный лог в буфер обмена"
+                className={logsCopied ? 'border-emerald-300 dark:border-emerald-500/50 text-emerald-700 dark:text-emerald-300' : ''}
               >
-                <Clipboard className="h-3.5 w-3.5" />
+                {logsCopied ? (
+                  <>
+                    <Check className="h-3.5 w-3.5 text-emerald-600 dark:text-emerald-400" />
+                    <span>Скопировано</span>
+                  </>
+                ) : (
+                  <>
+                    <Clipboard className="h-3.5 w-3.5" />
+                    <span>Копировать</span>
+                  </>
+                )}
               </Button>
               <Button
                 variant="outline"
@@ -6837,7 +7557,23 @@ function RunDetailPageInner() {
             }`}
           >
             {filteredLogs.length === 0 ? (
-              <span className="text-slate-500">Логи пусты</span>
+              allLogLines.length > 0 && (logSearch.trim() !== '' || logLevel !== '') ? (
+                <div className="font-sans text-slate-400 space-y-1.5 py-2">
+                  <div>По текущему фильтру совпадений не найдено (всего строк в буфере: {allLogLines.length}).</div>
+                  <button
+                    type="button"
+                    onClick={() => {
+                      setLogSearch('');
+                      setLogLevel('');
+                    }}
+                    className="text-indigo-400 hover:text-indigo-300 font-medium underline cursor-pointer"
+                  >
+                    Сбросить фильтры лога
+                  </button>
+                </div>
+              ) : (
+                <span className="text-slate-500">Логи пусты</span>
+              )
             ) : (
               <>
                 {hiddenEarlierLogsCount > 0 && (
@@ -6894,8 +7630,8 @@ function RunDetailPageInner() {
         </Card>
       )}
 
-      {/* ==================== Вкладка 5: Параметры запуска (tab-snapshot) ==================== */}
-      {tab === 'snapshot' && (
+      {/* ==================== Вкладка 5: Параметры запуска (#params) ==================== */}
+      {tab === 'params' && (
         <div className="space-y-3.5">
           {/* Сводные карточки снимка запуска */}
           <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-4 gap-3 text-xs">
@@ -7115,14 +7851,29 @@ function RunDetailPageInner() {
               <Button
                 variant="outline"
                 size="xs"
-                onClick={() => {
+                onClick={async () => {
                   const text = typeof k6Config === 'string' ? k6Config : JSON.stringify(k6Config || {}, null, 2);
-                  navigator.clipboard.writeText(text);
-                  toast.success('Конфиг k6 скопирован');
+                  const ok = await copyToClipboard(text);
+                  if (ok) {
+                    flashTransientFlag('k6cfg', setK6CfgCopied, 2000);
+                    toast.success('Конфиг k6 скопирован');
+                  } else {
+                    toast.error('Не удалось скопировать конфиг k6');
+                  }
                 }}
+                className={k6CfgCopied ? 'border-emerald-300 dark:border-emerald-500/50 text-emerald-700 dark:text-emerald-300' : ''}
               >
-                <Clipboard className="h-3.5 w-3.5" />
-                Копировать
+                {k6CfgCopied ? (
+                  <>
+                    <Check className="h-3.5 w-3.5 text-emerald-600 dark:text-emerald-400" />
+                    Скопировано
+                  </>
+                ) : (
+                  <>
+                    <Clipboard className="h-3.5 w-3.5" />
+                    Копировать
+                  </>
+                )}
               </Button>
             </CardHeader>
             <pre className="m-0 p-3 text-xs font-mono tabular-nums bg-slate-950 text-slate-200 max-h-96 overflow-auto">
@@ -7233,8 +7984,8 @@ function RunDetailPageInner() {
         exportingFormat={exportingFormat}
         copyingMd={copyingMd}
         savingDefaults={savingReportSettings}
-        onDownloadUrl={(url, fmtLabel) => handleExportAction(url, 'download', fmtLabel)}
-        onCopyMarkdownUrl={handleCopyMarkdownByUrl}
+        onDownloadUrl={(url, fmtLabel) => handleExportAction(url, 'download', fmtLabel, true)}
+        onCopyMarkdownUrl={(url) => handleCopyMarkdownByUrl(url, true)}
         onApplyWindowToScreen={(sOff, eOff) => {
           commitReportWindowOffsets(sOff, eOff);
           if (tab !== 'results') {
@@ -7242,7 +7993,7 @@ function RunDetailPageInner() {
           }
           toast.success('Диапазон применён к экрану результатов');
         }}
-        onSaveAsRunDefaults={handleSaveStudioDefaults}
+        onSaveAsRunDefaults={(snap) => handleSaveStudioDefaults(snap, true)}
       />
 
       {run.scriptId != null && (

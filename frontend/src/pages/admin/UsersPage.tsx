@@ -1,7 +1,7 @@
 import { useMemo, useState } from 'react';
 import { useMutation, useQuery, useQueryClient } from '@tanstack/react-query';
 import { toast } from 'sonner';
-import { KeyRound, Plus, Search, Trash2, Users } from 'lucide-react';
+import { AlertCircle, Check, Copy, Eye, EyeOff, KeyRound, Plus, Search, Trash2, Users, X } from 'lucide-react';
 import { apiFetch } from '@/lib/api';
 import { fmtDateTime } from '@/lib/utils';
 import { useAuth } from '@/context/AuthContext';
@@ -48,10 +48,15 @@ export function UsersPage() {
   const [createOpen, setCreateOpen] = useState(false);
   const [newUsername, setNewUsername] = useState('');
   const [newPassword, setNewPassword] = useState('');
+  const [showNewPwd, setShowNewPwd] = useState(false);
   const [newRole, setNewRole] = useState<UserRole>('USER');
+  const [createError, setCreateError] = useState<string | null>(null);
 
   const [pwdUser, setPwdUser] = useState<UserDto | null>(null);
   const [nextPassword, setNextPassword] = useState('');
+  const [showNextPwd, setShowNextPwd] = useState(false);
+  const [pwdError, setPwdError] = useState<string | null>(null);
+  const [copiedPwd, setCopiedPwd] = useState<'create' | 'reset' | null>(null);
 
   const { data, isLoading } = useQuery<{ items: UserDto[] }>({
     queryKey: ['users'],
@@ -66,12 +71,17 @@ export function UsersPage() {
       }),
     onSuccess: () => {
       toast.success('Пользователь создан');
+      setCreateError(null);
       setCreateOpen(false);
       setNewUsername('');
       setNewPassword('');
+      setShowNewPwd(false);
       qc.invalidateQueries({ queryKey: ['users'] });
     },
-    onError: (e: Error) => toast.error(e.message),
+    onError: (e: Error) => {
+      setCreateError(e.message || 'Не удалось создать пользователя');
+      toast.error(e.message);
+    },
   });
 
   const updateMut = useMutation({
@@ -95,10 +105,15 @@ export function UsersPage() {
       }),
     onSuccess: () => {
       toast.success('Пароль обновлён');
+      setPwdError(null);
       setPwdUser(null);
       setNextPassword('');
+      setShowNextPwd(false);
     },
-    onError: (e: Error) => toast.error(e.message),
+    onError: (e: Error) => {
+      setPwdError(e.message || 'Не удалось обновить пароль');
+      toast.error(e.message);
+    },
   });
 
   const deleteMut = useMutation({
@@ -109,6 +124,30 @@ export function UsersPage() {
     },
     onError: (e: Error) => toast.error(e.message),
   });
+
+  const handleCopyPassword = async (slot: 'create' | 'reset', pwd: string) => {
+    if (!pwd) return;
+    try {
+      if (navigator.clipboard && window.isSecureContext) {
+        await navigator.clipboard.writeText(pwd);
+      } else {
+        const ta = document.createElement('textarea');
+        ta.value = pwd;
+        ta.style.position = 'fixed';
+        ta.style.left = '-9999px';
+        document.body.appendChild(ta);
+        ta.focus();
+        ta.select();
+        document.execCommand('copy');
+        document.body.removeChild(ta);
+      }
+      setCopiedPwd(slot);
+      toast.success('Пароль скопирован');
+      setTimeout(() => setCopiedPwd((prev) => (prev === slot ? null : prev)), 1800);
+    } catch {
+      toast.error('Не удалось скопировать пароль');
+    }
+  };
 
   const items = data?.items || [];
 
@@ -136,7 +175,15 @@ export function UsersPage() {
           </div>
         }
         actions={
-          <Button size="sm" onClick={() => setCreateOpen(true)}>
+          <Button
+            size="sm"
+            onClick={() => {
+              setCreateError(null);
+              setShowNewPwd(false);
+              setCopiedPwd(null);
+              setCreateOpen(true);
+            }}
+          >
             <Plus className="h-4 w-4" />
             Создать пользователя
           </Button>
@@ -157,13 +204,31 @@ export function UsersPage() {
             ]}
           />
           <div className="relative w-full sm:w-64">
-            <Search className="h-3.5 w-3.5 text-slate-400 absolute left-2.5 top-1/2 -translate-y-1/2" />
+            <Search className="h-3.5 w-3.5 text-slate-400 absolute left-2.5 top-1/2 -translate-y-1/2 pointer-events-none" />
             <Input
               value={search}
               onChange={(e) => setSearch(e.target.value)}
+              onKeyDown={(e) => {
+                if (e.key === 'Escape' && search) {
+                  e.preventDefault();
+                  e.stopPropagation();
+                  setSearch('');
+                }
+              }}
               placeholder="Поиск по логину…"
-              className="h-8 pl-8 text-xs"
+              className="h-8 pl-8 pr-7 text-xs"
             />
+            {search && (
+              <button
+                type="button"
+                onClick={() => setSearch('')}
+                className="absolute right-2 top-1/2 -translate-y-1/2 rounded p-0.5 text-slate-400 hover:bg-slate-100 hover:text-slate-700 dark:hover:bg-[#1e283d] dark:hover:text-slate-200 cursor-pointer"
+                title="Очистить поиск (Esc)"
+                aria-label="Очистить поиск"
+              >
+                <X className="h-3.5 w-3.5" />
+              </button>
+            )}
           </div>
         </div>
       )}
@@ -174,8 +239,20 @@ export function UsersPage() {
         ) : filteredItems.length === 0 ? (
           <EmptyState
             icon={<Search className="h-5 w-5" />}
-            title="Пользователи не найдены"
+            title="Ничего не найдено по фильтру"
             description="Измените фильтр роли или поисковый запрос."
+            action={
+              <Button
+                variant="outline"
+                size="xs"
+                onClick={() => {
+                  setSearch('');
+                  setRoleFilter('ALL');
+                }}
+              >
+                Сбросить фильтры
+              </Button>
+            }
           />
         ) : (
           <div className="overflow-x-auto">
@@ -246,6 +323,9 @@ export function UsersPage() {
                             variant="ghost"
                             size="xs"
                             onClick={() => {
+                              setPwdError(null);
+                              setShowNextPwd(false);
+                              setCopiedPwd(null);
                               setPwdUser(u);
                               setNextPassword('');
                             }}
@@ -293,41 +373,108 @@ export function UsersPage() {
               Отмена
             </Button>
             <Button
+              type="submit"
+              form="user-create-form"
               size="sm"
               disabled={!newUsername.trim() || newPassword.length < 4}
               loading={createMut.isPending}
-              onClick={() => createMut.mutate()}
             >
               Создать
             </Button>
           </>
         }
       >
-        <div className="space-y-3">
+        <form
+          id="user-create-form"
+          className="space-y-3"
+          onSubmit={(e) => {
+            e.preventDefault();
+            if (!newUsername.trim() || newPassword.length < 4 || createMut.isPending) return;
+            createMut.mutate();
+          }}
+        >
+          <button type="submit" className="sr-only" tabIndex={-1} aria-hidden="true" />
+          {createError && (
+            <div className="flex items-start gap-2 rounded-lg bg-rose-50/80 px-3 py-2 text-xs text-rose-800 ring-1 ring-inset ring-rose-200/80 dark:bg-rose-500/10 dark:text-rose-200 dark:ring-rose-400/25">
+              <AlertCircle className="h-4 w-4 shrink-0 text-rose-600 dark:text-rose-400 mt-0.5" />
+              <span>{createError}</span>
+            </div>
+          )}
           <div>
             <label className="block text-xs font-medium text-slate-700 dark:text-slate-300 mb-1">Логин *</label>
             <Input
+              autoFocus
               value={newUsername}
-              onChange={(e) => setNewUsername(e.target.value)}
+              onChange={(e) => {
+                setCreateError(null);
+                setNewUsername(e.target.value);
+              }}
               placeholder="engineer1"
               className="font-mono text-xs"
             />
           </div>
           <div>
-            <label className="block text-xs font-medium text-slate-700 dark:text-slate-300 mb-1">
-              Пароль (мин. 4 символа) *
-            </label>
-            <Input type="password" value={newPassword} onChange={(e) => setNewPassword(e.target.value)} />
+            <div className="flex items-center justify-between gap-2 mb-1">
+              <label className="block text-xs font-medium text-slate-700 dark:text-slate-300">
+                Пароль (мин. 4 символа) *
+              </label>
+              {newPassword && (
+                <button
+                  type="button"
+                  onClick={() => void handleCopyPassword('create', newPassword)}
+                  className="inline-flex items-center gap-1 text-[11px] font-medium text-indigo-600 hover:underline dark:text-indigo-400 cursor-pointer"
+                >
+                  {copiedPwd === 'create' ? (
+                    <>
+                      <Check className="h-3 w-3 text-emerald-500" />
+                      <span className="text-emerald-600 dark:text-emerald-400">Скопировано</span>
+                    </>
+                  ) : (
+                    <>
+                      <Copy className="h-3 w-3" />
+                      <span>Скопировать</span>
+                    </>
+                  )}
+                </button>
+              )}
+            </div>
+            <div className="relative">
+              <Input
+                type={showNewPwd ? 'text' : 'password'}
+                autoComplete="new-password"
+                value={newPassword}
+                onChange={(e) => {
+                  setCreateError(null);
+                  setNewPassword(e.target.value);
+                }}
+                className="pr-8"
+              />
+              <button
+                type="button"
+                onClick={() => setShowNewPwd((v) => !v)}
+                className="absolute right-2 top-1/2 -translate-y-1/2 text-slate-400 hover:text-slate-700 dark:hover:text-slate-200 cursor-pointer"
+                title={showNewPwd ? 'Скрыть пароль' : 'Показать пароль'}
+                aria-label={showNewPwd ? 'Скрыть пароль' : 'Показать пароль'}
+              >
+                {showNewPwd ? <EyeOff className="h-3.5 w-3.5" /> : <Eye className="h-3.5 w-3.5" />}
+              </button>
+            </div>
           </div>
           <div>
             <label className="block text-xs font-medium text-slate-700 dark:text-slate-300 mb-1">Роль</label>
-            <Select value={newRole} onChange={(e) => setNewRole(e.target.value as UserRole)}>
+            <Select
+              value={newRole}
+              onChange={(e) => {
+                setCreateError(null);
+                setNewRole(e.target.value as UserRole);
+              }}
+            >
               <option value="USER">USER · Инженер НТ (скрипты, профили, запуски, расписание)</option>
               <option value="VIEWER">VIEWER · Наблюдатель (только чтение запусков и отчётов)</option>
               <option value="ADMIN">ADMIN · Администратор (инфраструктура и настройки)</option>
             </Select>
           </div>
-        </div>
+        </form>
       </Modal>
 
       {/* Смена пароля */}
@@ -341,27 +488,83 @@ export function UsersPage() {
               Отмена
             </Button>
             <Button
+              type="submit"
+              form="user-pwd-form"
               size="sm"
               disabled={nextPassword.length < 4}
               loading={pwdMut.isPending}
-              onClick={() => pwdMut.mutate()}
             >
               Сохранить пароль
             </Button>
           </>
         }
       >
-        <div>
-          <label className="block text-xs font-medium text-slate-700 dark:text-slate-300 mb-1">
-            Новый пароль *
-          </label>
-          <Input
-            type="password"
-            value={nextPassword}
-            onChange={(e) => setNextPassword(e.target.value)}
-            placeholder="Минимум 4 символа"
-          />
-        </div>
+        <form
+          id="user-pwd-form"
+          className="space-y-3"
+          onSubmit={(e) => {
+            e.preventDefault();
+            if (nextPassword.length < 4 || pwdMut.isPending) return;
+            pwdMut.mutate();
+          }}
+        >
+          <button type="submit" className="sr-only" tabIndex={-1} aria-hidden="true" />
+          {pwdError && (
+            <div className="flex items-start gap-2 rounded-lg bg-rose-50/80 px-3 py-2 text-xs text-rose-800 ring-1 ring-inset ring-rose-200/80 dark:bg-rose-500/10 dark:text-rose-200 dark:ring-rose-400/25">
+              <AlertCircle className="h-4 w-4 shrink-0 text-rose-600 dark:text-rose-400 mt-0.5" />
+              <span>{pwdError}</span>
+            </div>
+          )}
+          <div>
+            <div className="flex items-center justify-between gap-2 mb-1">
+              <label className="block text-xs font-medium text-slate-700 dark:text-slate-300">
+                Новый пароль *
+              </label>
+              {nextPassword && (
+                <button
+                  type="button"
+                  onClick={() => void handleCopyPassword('reset', nextPassword)}
+                  className="inline-flex items-center gap-1 text-[11px] font-medium text-indigo-600 hover:underline dark:text-indigo-400 cursor-pointer"
+                >
+                  {copiedPwd === 'reset' ? (
+                    <>
+                      <Check className="h-3 w-3 text-emerald-500" />
+                      <span className="text-emerald-600 dark:text-emerald-400">Скопировано</span>
+                    </>
+                  ) : (
+                    <>
+                      <Copy className="h-3 w-3" />
+                      <span>Скопировать</span>
+                    </>
+                  )}
+                </button>
+              )}
+            </div>
+            <div className="relative">
+              <Input
+                autoFocus
+                type={showNextPwd ? 'text' : 'password'}
+                autoComplete="new-password"
+                value={nextPassword}
+                onChange={(e) => {
+                  setPwdError(null);
+                  setNextPassword(e.target.value);
+                }}
+                placeholder="Минимум 4 символа"
+                className="pr-8"
+              />
+              <button
+                type="button"
+                onClick={() => setShowNextPwd((v) => !v)}
+                className="absolute right-2 top-1/2 -translate-y-1/2 text-slate-400 hover:text-slate-700 dark:hover:text-slate-200 cursor-pointer"
+                title={showNextPwd ? 'Скрыть пароль' : 'Показать пароль'}
+                aria-label={showNextPwd ? 'Скрыть пароль' : 'Показать пароль'}
+              >
+                {showNextPwd ? <EyeOff className="h-3.5 w-3.5" /> : <Eye className="h-3.5 w-3.5" />}
+              </button>
+            </div>
+          </div>
+        </form>
       </Modal>
     </div>
   );

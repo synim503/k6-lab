@@ -12,8 +12,10 @@ import {
   Layers,
   Pencil,
   Play,
+  RotateCcw,
   Server,
   Sliders,
+  X,
 } from 'lucide-react';
 import { apiFetch } from '@/lib/api';
 import {
@@ -57,6 +59,34 @@ function fmtRate(n: number): string {
     : (Math.round(n * 100) / 100).toLocaleString('ru-RU');
 }
 
+const INTERNAL_LIVE_ENV_KEYS = new Set([
+  'K6LAB_LIVE_PLAN',
+  'K6LAB_LIVE_PACING_MS',
+  'K6LAB_WARMUP_END_MS',
+]);
+
+function formatEnvMap(envObj: Record<string, any> | null | undefined): string {
+  if (!envObj || typeof envObj !== 'object') return '';
+  return Object.entries(envObj)
+    .filter(([k]) => Boolean(k) && !INTERNAL_LIVE_ENV_KEYS.has(k))
+    .map(([k, v]) => `${k}=${v ?? ''}`)
+    .join('\n');
+}
+
+function areEnvMapsEqual(
+  a: Record<string, any> | null | undefined,
+  b: Record<string, any> | null | undefined
+): boolean {
+  const entriesA = Object.entries(a || {}).filter(([k]) => Boolean(k) && !INTERNAL_LIVE_ENV_KEYS.has(k));
+  const entriesB = Object.entries(b || {}).filter(([k]) => Boolean(k) && !INTERNAL_LIVE_ENV_KEYS.has(k));
+  if (entriesA.length !== entriesB.length) return false;
+  const mapB = new Map(entriesB.map(([k, v]) => [k, String(v ?? '')]));
+  for (const [k, v] of entriesA) {
+    if (!mapB.has(k) || mapB.get(k) !== String(v ?? '')) return false;
+  }
+  return true;
+}
+
 function ScriptRunPageInner() {
   const { id } = useParams<{ id: string }>();
   const [searchParams] = useSearchParams();
@@ -65,7 +95,8 @@ function ScriptRunPageInner() {
   const qc = useQueryClient();
 
   const initialProf = searchParams.get('profile') || searchParams.get('profileId') || '';
-  const fromRunParam = searchParams.get('fromRun') || '';
+  const fromRunParam = (searchParams.get('fromRun') || '').trim();
+  const hasValidFromRunId = /^\d+$/.test(fromRunParam) && Number(fromRunParam) > 0;
 
   const [mode, setMode] = useState<'now' | 'schedule'>(location.hash === '#schedule' ? 'schedule' : 'now');
   const [profileId, setProfileId] = useState<string>(initialProf);
@@ -76,12 +107,21 @@ function ScriptRunPageInner() {
   const [httpDebug, setHttpDebug] = useState('');
   const [selectedFlags, setSelectedFlags] = useState<string[]>([]);
   const [submitting, setSubmitting] = useState(false);
+  const [submitError, setSubmitError] = useState<string | null>(null);
   const [batchOpen, setBatchOpen] = useState(false);
   const [liveControl, setLiveControl] = useState(false);
   const [liveStartPct, setLiveStartPct] = useState<number>(100);
+  const [liveStartInput, setLiveStartInput] = useState<string>('100');
   const [liveMaxPct, setLiveMaxPct] = useState<number>(200);
+  const [liveMaxInput, setLiveMaxInput] = useState<string>('200');
   const [advancedOpen, setAdvancedOpen] = useState(false);
   const [showJsonPreview, setShowJsonPreview] = useState(false);
+  const [restoredFromRunInfo, setRestoredFromRunInfo] = useState<{
+    runId: number;
+    hasScheduleOverrides: boolean;
+  } | null>(null);
+
+  const summaryErrorRef = useRef<HTMLDivElement | null>(null);
 
   // Schedule fields
   const [timePreset, setTimePreset] = useState<TimePreset>('auto');
@@ -106,41 +146,311 @@ function ScriptRunPageInner() {
     queryFn: () => apiFetch(runInitUrl),
   });
 
+  const { data: fromRunBundle, isLoading: isFromRunLoading } = useQuery({
+    queryKey: ['script-run-from-run', fromRunParam],
+    enabled: hasValidFromRunId,
+    retry: false,
+    queryFn: async () => {
+      try {
+        const detail = await apiFetch(`/api/v1/runs/${fromRunParam}`);
+        let schedItem: any = null;
+        try {
+          const schedRes = await apiFetch('/api/v1/schedule');
+          const items: any[] = schedRes?.items || [];
+          const schedId = detail?.run?.scheduleId;
+          schedItem =
+            (schedId != null ? items.find((it) => Number(it.id) === Number(schedId)) : null) ||
+            items.find((it) => Number(it.runId) === Number(fromRunParam)) ||
+            null;
+        } catch {
+          schedItem = null;
+        }
+        return { detail, schedItem, loadError: null as string | null };
+      } catch (err: any) {
+        return {
+          detail: null,
+          schedItem: null,
+          loadError: err?.message || `Не удалось загрузить прогон #${fromRunParam}`,
+        };
+      }
+    },
+  });
+
   const hydratedScriptKeyRef = useRef<string | null>(null);
 
   useEffect(() => {
     if (!data) return;
-    const initKey = `${data.script?.id ?? id ?? ''}:${initialProf}:${fromRunParam}`;
+    if (hasValidFromRunId && isFromRunLoading) return;
+
+    const initKey = `${data.script?.id ?? id ?? ''}:${initialProf}:${fromRunParam}:${fromRunBundle ? 'loaded' : 'none'}`;
     if (hydratedScriptKeyRef.current === initKey) return;
     hydratedScriptKeyRef.current = initKey;
 
-    const pid = data.selectedProfileId != null ? String(data.selectedProfileId) : '';
+    const profilesList: any[] = data.profiles || [];
+    const gensList: any[] = data.generators || [];
+    const knownGenIds = new Set(gensList.map((g: any) => Number(g.id)));
+    const knownFlagNames = new Set((data.k6Flags || []).map((f: any) => String(f.name)));
+
+    const rawFromRun = data.fromRun || null;
+    const detail = fromRunBundle?.detail || null;
+    const schedItem = fromRunBundle?.schedItem || null;
+    const hasSourceRun = Boolean(rawFromRun || detail || schedItem);
+
+    // 1. Resolve profileId
+    let pid = data.selectedProfileId != null ? String(data.selectedProfileId) : '';
+    if (hasSourceRun && !initialProf) {
+      const candPid = rawFromRun?.profileId ?? schedItem?.profileId ?? detail?.run?.loadProfileId;
+      const candName = rawFromRun?.profileName ?? schedItem?.profileName ?? detail?.run?.loadProfileName;
+      if (candPid != null && candPid !== '') {
+        const matched = profilesList.find((p: any) => String(p.id) === String(candPid));
+        if (matched) pid = String(matched.id);
+      } else if (candName) {
+        const byName = profilesList.find((p: any) => String(p.name) === String(candName));
+        if (byName) pid = String(byName.id);
+      } else if (detail?.run && detail.run.loadProfileId == null && !detail.run.loadProfileName && data.baseOk) {
+        pid = '';
+      }
+    }
     setProfileId(pid);
-    const selProf = (data.profiles || []).find((p: any) => String(p.id) === pid);
+
+    const selProf = profilesList.find((p: any) => String(p.id) === pid);
     const profGenCount = selProf?.generatorCount != null ? Number(selProf.generatorCount) : null;
-    setCount(Math.max(1, profGenCount || data.defaultCount || 1));
-    setCountOverridden(false);
     const det = data.profileDetails?.[pid] || data.profileDetails?.[''] || {};
-    setEnvText(det.envText || '');
+
+    // 2. Resolve generatorIds & count
+    let restoredExplicitHosts: number[] = [];
+    let restoredCount = Math.max(1, profGenCount || data.defaultCount || 1);
+    let restoredCountOverridden = false;
+
+    if (hasSourceRun) {
+      const isPoolFromSched =
+        schedItem &&
+        schedItem.generatorCount != null &&
+        (!Array.isArray(schedItem.generatorIds) || schedItem.generatorIds.length === 0);
+      const isPoolFromInit = Boolean(rawFromRun?.poolMode);
+
+      if (isPoolFromSched || isPoolFromInit) {
+        const c = Number(rawFromRun?.count ?? schedItem?.generatorCount ?? restoredCount);
+        restoredCount = Math.max(1, c || 1);
+        restoredCountOverridden = true;
+      } else {
+        const rawIds: any[] =
+          (Array.isArray(rawFromRun?.generatorIds) && rawFromRun.generatorIds.length > 0
+            ? rawFromRun.generatorIds
+            : null) ||
+          (Array.isArray(schedItem?.generatorIds) && schedItem.generatorIds.length > 0
+            ? schedItem.generatorIds
+            : null) ||
+          (Array.isArray(detail?.generators) && detail.generators.length > 0
+            ? detail.generators.map((g: any) => g.generatorId ?? g.id)
+            : null) ||
+          (Array.isArray(detail?.snapshot?.generators)
+            ? detail.snapshot.generators.map((g: any) => g.id)
+            : []);
+
+        const validIds = Array.from(
+          new Set(
+            rawIds
+              .map((x) => Number(x))
+              .filter((n) => Number.isFinite(n) && knownGenIds.has(n))
+          )
+        );
+
+        if (validIds.length > 0) {
+          restoredExplicitHosts = validIds;
+          restoredCount = validIds.length;
+          restoredCountOverridden = true;
+        } else if (rawIds.length > 0) {
+          restoredCount = Math.max(1, Math.min(gensList.length || 1, rawIds.length));
+          restoredCountOverridden = true;
+        }
+      }
+    }
+
+    setCount(restoredCount);
+    setCountOverridden(restoredCountOverridden);
+    setNowHosts(restoredExplicitHosts);
+    setSchHosts(restoredExplicitHosts);
+
+    // 3. Resolve liveControl, liveStartPct, liveMaxPct
+    const lcSource = rawFromRun?.liveControl ?? schedItem?.liveControl ?? detail?.run?.liveControl;
+    const isLiveEnabled =
+      Boolean(lcSource) && lcSource !== false && (typeof lcSource !== 'object' || lcSource.enabled !== false);
+    if (hasSourceRun && isLiveEnabled) {
+      const rawMax = Number(rawFromRun?.liveMaxPct ?? lcSource?.maxPct ?? 200);
+      const safeMax = Math.min(1000, Math.max(100, Number.isFinite(rawMax) ? Math.round(rawMax) : 200));
+
+      let parsedWarnStart: number | null = null;
+      const warnText = String(detail?.snapshot?.warnings?.[0] || '');
+      const warnMatch = warnText.match(/старт\s+([\d.]+)%/i);
+      if (warnMatch && Number.isFinite(Number(warnMatch[1]))) {
+        parsedWarnStart = Number(warnMatch[1]);
+      }
+
+      const rawStart = Number(
+        rawFromRun?.liveStartPct ??
+          lcSource?.startPct ??
+          parsedWarnStart ??
+          detail?.steps?.[0]?.levelPct ??
+          detail?.snapshot?.steps?.[0]?.levelPct ??
+          lcSource?.levelPct ??
+          100
+      );
+      const safeStart = Math.min(
+        safeMax,
+        Math.max(1, Number.isFinite(rawStart) ? Math.round(rawStart * 10) / 10 : 100)
+      );
+
+      setLiveControl(true);
+      setLiveMaxPct(safeMax);
+      setLiveMaxInput(String(safeMax));
+      setLiveStartPct(safeStart);
+      setLiveStartInput(String(safeStart));
+    } else if (hasSourceRun) {
+      setLiveControl(false);
+    }
+
+    // 4. Resolve ENV & intensityPct & flags
+    let hasCustomEnv = false;
+    const sourceEnv =
+      rawFromRun?.env ??
+      (schedItem?.env && Object.keys(schedItem.env).length > 0 ? schedItem.env : null) ??
+      detail?.snapshot?.env ??
+      null;
+
+    if (hasSourceRun && sourceEnv && typeof sourceEnv === 'object') {
+      const differsFromProfile = !areEnvMapsEqual(sourceEnv, det.env || {});
+      if (differsFromProfile) {
+        setEnvMode('custom');
+        setEnvText(formatEnvMap(sourceEnv));
+        hasCustomEnv = true;
+      } else {
+        setEnvMode('script');
+        setEnvText(det.envText || '');
+      }
+    } else {
+      setEnvMode('script');
+      setEnvText(det.envText || '');
+    }
+
     const nextPct: Record<string, number> = {};
     (det.opNames || []).forEach((n: string) => {
       nextPct[n] = 100;
     });
+
+    let hasScaledOps = false;
+    if (hasSourceRun) {
+      const rawIntensity = rawFromRun?.intensityPct ?? schedItem?.intensity;
+      if (rawIntensity && typeof rawIntensity === 'object' && Object.keys(rawIntensity).length > 0) {
+        for (const [opName, pctVal] of Object.entries(rawIntensity)) {
+          const n = Number(pctVal);
+          if (opName in nextPct && Number.isFinite(n) && n >= 0) {
+            const rounded = Math.round(n * 10) / 10;
+            nextPct[opName] = rounded;
+            if (Math.abs(rounded - 100) > 0.05) hasScaledOps = true;
+          }
+        }
+      } else if (Array.isArray(detail?.snapshot?.operations) && Array.isArray(det.ops)) {
+        const baseRateByOp = new Map<string, number>();
+        for (const bo of det.ops) {
+          if (bo?.name && Number(bo.ratePerSec) > 0) {
+            baseRateByOp.set(String(bo.name), Number(bo.ratePerSec));
+          }
+        }
+        for (const so of detail.snapshot.operations) {
+          const opName = String(so?.name || '');
+          const baseRate = baseRateByOp.get(opName);
+          if (opName in nextPct && baseRate && baseRate > 0) {
+            if (so.enabled === false) {
+              nextPct[opName] = 0;
+              hasScaledOps = true;
+            } else if (Number.isFinite(Number(so.ratePerSec)) && Number(so.ratePerSec) >= 0) {
+              const ratioPct = Math.round((Number(so.ratePerSec) / baseRate) * 1000) / 10;
+              if (Math.abs(ratioPct - 100) > 0.2) {
+                nextPct[opName] = ratioPct;
+                hasScaledOps = true;
+              }
+            }
+          }
+        }
+      }
+
+      const rawFlags: string[] = Array.isArray(rawFromRun?.flags)
+        ? rawFromRun.flags
+        : Array.isArray(schedItem?.k6Flags)
+          ? schedItem.k6Flags
+          : Array.isArray(detail?.run?.k6Flags)
+            ? detail.run.k6Flags
+            : [];
+      if (rawFlags.includes('HTTP_DEBUG_FULL') || rawFromRun?.httpDebug === 'full') {
+        setHttpDebug('full');
+      } else if (rawFlags.includes('HTTP_DEBUG') || rawFromRun?.httpDebug === 'headers') {
+        setHttpDebug('headers');
+      } else {
+        setHttpDebug('');
+      }
+      setSelectedFlags(
+        rawFlags
+          .map((f) => String(f))
+          .filter((f) => f !== 'HTTP_DEBUG' && f !== 'HTTP_DEBUG_FULL' && knownFlagNames.has(f))
+      );
+    }
+
     setPctByOp(nextPct);
-    setPctAllChip(100);
-  }, [data, id, initialProf, fromRunParam]);
+    const pctVals = Object.values(nextPct);
+    const uniformPct =
+      pctVals.length > 0 && pctVals.every((v) => v === pctVals[0]) ? pctVals[0] : null;
+    setPctAllChip(uniformPct != null && [50, 80, 100, 120, 150, 200].includes(uniformPct) ? uniformPct : null);
+
+    if (hasSourceRun) {
+      const hasScheduleOverrides = hasCustomEnv || hasScaledOps;
+      if (hasScheduleOverrides) {
+        setAdvancedOpen(true);
+        if (!location.hash) {
+          setMode('schedule');
+          setTimePreset('front');
+          setQueuePos('front');
+          setLocalRunAt('');
+          navigate(
+            { pathname: location.pathname, search: location.search, hash: '#schedule' },
+            { replace: true }
+          );
+        }
+      }
+      setRestoredFromRunInfo({
+        runId: Number(detail?.run?.id ?? fromRunParam),
+        hasScheduleOverrides,
+      });
+    } else {
+      setRestoredFromRunInfo(null);
+    }
+  }, [
+    data,
+    id,
+    initialProf,
+    fromRunParam,
+    hasValidFromRunId,
+    isFromRunLoading,
+    fromRunBundle,
+    location.hash,
+    location.pathname,
+    location.search,
+    navigate,
+  ]);
 
   useEffect(() => {
     setMode(location.hash === '#schedule' ? 'schedule' : 'now');
   }, [location.hash]);
 
   const switchMode = (nextMode: 'now' | 'schedule') => {
+    setSubmitError(null);
     setMode(nextMode);
     const hash = nextMode === 'schedule' ? '#schedule' : '';
     navigate({ pathname: location.pathname, search: location.search, hash }, { replace: true });
   };
 
   const handleProfileChange = (nextPid: string) => {
+    setSubmitError(null);
     setProfileId(nextPid);
     if (!countOverridden) {
       const selProf = (data?.profiles || []).find((p: any) => String(p.id) === String(nextPid));
@@ -250,7 +560,31 @@ function ScriptRunPageInner() {
     return false;
   }, [activeDetail, selectedProfile, data]);
 
-  const effectiveLiveStartPct = Math.min(liveMaxPct, Math.max(1, Number(liveStartPct) || 1));
+  const parsedMaxRaw = Number(liveMaxInput);
+  const isLiveMaxInvalid =
+    liveMaxInput.trim() === '' || !Number.isFinite(parsedMaxRaw) || parsedMaxRaw < 100 || parsedMaxRaw > 1000;
+  const effectiveLiveMaxPct = Number.isFinite(parsedMaxRaw)
+    ? Math.min(1000, Math.max(100, Math.round(parsedMaxRaw)))
+    : Math.min(1000, Math.max(100, Math.round(Number(liveMaxPct) || 200)));
+
+  const parsedStartRaw = Number(liveStartInput);
+  const isLiveStartBelowMin = liveStartInput.trim() === '' || !Number.isFinite(parsedStartRaw) || parsedStartRaw < 1;
+  const isLiveStartAboveMax = Number.isFinite(parsedStartRaw) && parsedStartRaw > effectiveLiveMaxPct;
+  const effectiveLiveStartPct = Number.isFinite(parsedStartRaw)
+    ? Math.min(effectiveLiveMaxPct, Math.max(1, Math.round(parsedStartRaw * 10) / 10))
+    : Math.min(effectiveLiveMaxPct, Math.max(1, Number(liveStartPct) || 1));
+
+  const applyLiveCeilingPreset = (nextMax: number) => {
+    setSubmitError(null);
+    const clampedMax = Math.min(1000, Math.max(100, Math.round(nextMax)));
+    setLiveMaxPct(clampedMax);
+    setLiveMaxInput(String(clampedMax));
+    const curStart = Number(liveStartInput);
+    if (Number.isFinite(curStart) && curStart > clampedMax) {
+      setLiveStartPct(clampedMax);
+      setLiveStartInput(String(clampedMax));
+    }
+  };
 
   // Calculated RPS and VU pool preview from active plan/profile details
   const planMetrics = useMemo(() => {
@@ -283,10 +617,10 @@ function ScriptRunPageInner() {
       Number(activeDetail?.maxVUs ?? activeDetail?.preAllocatedVUs ?? activeDetail?.vus ?? data?.plan?.maxVUs) ||
       explicitBaseVus;
 
-    const ceilingTotalRps = baseTotalRps * (liveMaxPct / 100);
+    const ceilingTotalRps = baseTotalRps * (effectiveLiveMaxPct / 100);
     const estimatedCeilingVus =
       planBaseVus > 0
-        ? Math.max(effectiveGenCount, Math.ceil(planBaseVus * (liveMaxPct / 100)))
+        ? Math.max(effectiveGenCount, Math.ceil(planBaseVus * (effectiveLiveMaxPct / 100)))
         : ceilingTotalRps > 0
           ? Math.max(effectiveGenCount * 2, Math.ceil(ceilingTotalRps * Math.max(1, maxSlaSec * 1.5)))
           : 0;
@@ -303,9 +637,11 @@ function ScriptRunPageInner() {
       perGenCeilingVus,
       hasExplicitVus: planBaseVus > 0,
     };
-  }, [activeDetail, data, mode, pctByOp, liveControl, effectiveLiveStartPct, liveMaxPct, effectiveGenCount]);
+  }, [activeDetail, data, mode, pctByOp, liveControl, effectiveLiveStartPct, effectiveLiveMaxPct, effectiveGenCount]);
 
-  if (isLoading || !data) return <Spinner label="Подготовка параметров запуска…" />;
+  if (isLoading || !data || (hasValidFromRunId && isFromRunLoading)) {
+    return <Spinner label="Подготовка параметров запуска…" />;
+  }
 
   const {
     script,
@@ -339,8 +675,39 @@ function ScriptRunPageInner() {
 
   const loadEditUrl = `/scripts/${script.id}/load${profileId ? `?profile=${encodeURIComponent(profileId)}` : ''}`;
 
+  const anyScaledOps = Object.values(pctByOp).some((v) => Math.abs(Number(v) - 100) > 0.05);
+  const allOpsZeroInSchedule =
+    mode === 'schedule' &&
+    Object.keys(pctByOp).length > 0 &&
+    Object.values(pctByOp).every((v) => !Number.isFinite(Number(v)) || Number(v) <= 0);
+  const liveControlNoOpsBlocked = liveControl && planMetrics.baseTotalRps <= 0 && !hasExternallyControlled;
+
+  const freeGeneratorIds = generators
+    .filter((g: any) => Boolean(g.availableForRuns))
+    .map((g: any) => Number(g.id));
+  const onlineGeneratorIds = generators
+    .filter((g: any) => g.status === 'ONLINE')
+    .map((g: any) => Number(g.id));
+
+  const unavailableSelectedNow =
+    mode === 'now' ? generators.filter((g: any) => nowHosts.includes(g.id) && !g.availableForRuns) : [];
+  const offlineSelectedSchedule =
+    mode === 'schedule' ? generators.filter((g: any) => schHosts.includes(g.id) && g.status !== 'ONLINE') : [];
+
+  const revealSummaryError = (msg: string) => {
+    setSubmitError(msg);
+    setTimeout(() => {
+      summaryErrorRef.current?.scrollIntoView({ behavior: 'smooth', block: 'nearest' });
+    }, 30);
+  };
+
   const handleRunNow = async (e: React.FormEvent) => {
     e.preventDefault();
+    setSubmitError(null);
+    setLiveMaxPct(effectiveLiveMaxPct);
+    setLiveMaxInput(String(effectiveLiveMaxPct));
+    setLiveStartPct(effectiveLiveStartPct);
+    setLiveStartInput(String(effectiveLiveStartPct));
     setSubmitting(true);
     try {
       const res = await apiFetch(`/api/v1/scripts/${id}/run`, {
@@ -352,8 +719,8 @@ function ScriptRunPageInner() {
           httpDebug,
           flags: selectedFlags,
           liveControl,
-          liveStartPct: liveControl ? Math.min(liveMaxPct, liveStartPct) : null,
-          liveMaxPct: liveControl ? liveMaxPct : null,
+          liveStartPct: liveControl ? effectiveLiveStartPct : null,
+          liveMaxPct: liveControl ? effectiveLiveMaxPct : null,
         },
       });
       toast.success(`Запуск #${res.runId} стартовал`);
@@ -364,7 +731,9 @@ function ScriptRunPageInner() {
       qc.invalidateQueries({ queryKey: ['generators'] });
       navigate(`/runs/${res.runId}`);
     } catch (err: any) {
-      toast.error(err.message);
+      const msg = err?.message || 'Не удалось запустить тест';
+      revealSummaryError(msg);
+      toast.error(msg);
     } finally {
       setSubmitting(false);
     }
@@ -372,8 +741,19 @@ function ScriptRunPageInner() {
 
   const handleSchedule = async (e: React.FormEvent) => {
     e.preventDefault();
+    setSubmitError(null);
+    setLiveMaxPct(effectiveLiveMaxPct);
+    setLiveMaxInput(String(effectiveLiveMaxPct));
+    setLiveStartPct(effectiveLiveStartPct);
+    setLiveStartInput(String(effectiveLiveStartPct));
     setSubmitting(true);
     try {
+      if (localRunAt && !queuePos) {
+        const checkDate = new Date(localRunAt);
+        if (Number.isNaN(checkDate.getTime())) {
+          throw new Error('Указано некорректное время старта');
+        }
+      }
       const parsedDate = localRunAt ? new Date(localRunAt) : null;
       const runAtIso = parsedDate && !Number.isNaN(parsedDate.getTime()) ? parsedDate.toISOString() : null;
       const res = await apiFetch(`/api/v1/scripts/${id}/schedule`, {
@@ -392,7 +772,7 @@ function ScriptRunPageInner() {
           flags: selectedFlags,
           liveControl,
           liveStartPct: liveControl ? effectiveLiveStartPct : null,
-          liveMaxPct: liveControl ? liveMaxPct : null,
+          liveMaxPct: liveControl ? effectiveLiveMaxPct : null,
         },
       });
       qc.invalidateQueries({ queryKey: ['script-run-init', id] });
@@ -406,7 +786,9 @@ function ScriptRunPageInner() {
         },
       });
     } catch (err: any) {
-      toast.error(err.message);
+      const msg = err?.message || 'Не удалось запланировать запуск';
+      revealSummaryError(msg);
+      toast.error(msg);
     } finally {
       setSubmitting(false);
     }
@@ -426,7 +808,16 @@ function ScriptRunPageInner() {
     });
   };
 
-  const blocked = Boolean(blockReason) || generators.length === 0 || (activeDetail.errors?.length || 0) > 0;
+  const profileErrors: string[] = activeDetail.errors || [];
+  const exceedsClusterCount = activeHosts.length === 0 && generators.length > 0 && count > generators.length;
+  const blocked =
+    Boolean(blockReason) ||
+    generators.length === 0 ||
+    profileErrors.length > 0 ||
+    allOpsZeroInSchedule ||
+    liveControlNoOpsBlocked ||
+    exceedsClusterCount ||
+    unavailableSelectedNow.length > 0;
   const insufficientFreeNow = mode === 'now' && nowHosts.length === 0 && freeCount < count;
   const expectedProfileGens =
     selectedProfile?.generatorCount != null && Number(selectedProfile.generatorCount) > 0
@@ -450,7 +841,7 @@ function ScriptRunPageInner() {
         ? {
             type: 'live-per-method',
             startPct: effectiveLiveStartPct,
-            maxCeilingPct: liveMaxPct,
+            maxCeilingPct: effectiveLiveMaxPct,
             estimatedVuPool: planMetrics.estimatedCeilingVus || undefined,
           }
         : { type: 'profile-plan' },
@@ -480,6 +871,39 @@ function ScriptRunPageInner() {
   return (
     <div className="space-y-3.5">
       <ScriptHead script={script} />
+
+      {restoredFromRunInfo && (
+        <div className="rounded-xl border border-indigo-200 bg-indigo-50/80 px-4 py-2.5 text-xs text-indigo-900 dark:border-indigo-500/35 dark:bg-indigo-500/10 dark:text-indigo-200 flex flex-wrap items-center justify-between gap-2">
+          <span className="flex items-center gap-2">
+            <RotateCcw className="h-4 w-4 text-indigo-600 dark:text-indigo-400 shrink-0" />
+            <span>
+              Параметры запуска восстановлены из прогона{' '}
+              <Link to={`/runs/${restoredFromRunInfo.runId}`} className="font-mono font-semibold underline hover:no-underline">
+                #{restoredFromRunInfo.runId}
+              </Link>
+              {restoredFromRunInfo.hasScheduleOverrides
+                ? ' (включая индивидуальные ENV / % операций).'
+                : '.'}
+            </span>
+          </span>
+          <Link
+            to={`/runs/${restoredFromRunInfo.runId}`}
+            className="font-medium text-indigo-700 dark:text-indigo-300 hover:underline"
+          >
+            Открыть исходный отчёт →
+          </Link>
+        </div>
+      )}
+
+      {fromRunBundle?.loadError && (
+        <div className="rounded-xl border border-amber-300 bg-amber-50/90 px-4 py-2.5 text-xs text-amber-900 dark:border-amber-500/35 dark:bg-amber-500/10 dark:text-amber-200 flex items-center gap-2">
+          <AlertTriangle className="h-4 w-4 text-amber-600 dark:text-amber-400 shrink-0" />
+          <span>
+            Не удалось восстановить параметры прогона #{fromRunParam}: {fromRunBundle.loadError}. Загружены параметры
+            профиля по умолчанию.
+          </span>
+        </div>
+      )}
 
       {blockReason && (
         <div className="rounded-xl border border-rose-200 bg-rose-50/90 px-4 py-2.5 text-xs font-medium text-rose-900 dark:border-rose-500/35 dark:bg-rose-500/10 dark:text-rose-200 flex items-center gap-2">
@@ -563,6 +987,7 @@ function ScriptRunPageInner() {
       {/* Двухколоночный экран запуска (8 / 4) */}
       <form
         id="script-launch-form"
+        noValidate
         onSubmit={mode === 'now' ? handleRunNow : handleSchedule}
         className="grid grid-cols-1 lg:grid-cols-12 gap-4 items-start"
       >
@@ -800,6 +1225,7 @@ function ScriptRunPageInner() {
                         value={effectiveGenCount}
                         readOnly={activeHosts.length > 0}
                         onChange={(e) => {
+                          setSubmitError(null);
                           setCount(Math.max(1, Number(e.target.value) || 1));
                           setCountOverridden(true);
                         }}
@@ -808,19 +1234,53 @@ function ScriptRunPageInner() {
                       <span className="text-xs text-slate-500 dark:text-slate-400">
                         {activeHosts.length > 0
                           ? 'фиксированный список узлов (нагрузка делится поровну)'
-                          : 'автовыбор свободных онлайн-узлов · равномерная балансировка RPS'}
+                          : `автовыбор ${effectiveGenCount} ген. из свободных онлайн-узлов · равномерная балансировка RPS`}
                       </span>
                     </div>
 
-                    {activeHosts.length > 0 && (
+                    <div className="flex flex-wrap items-center gap-1.5">
                       <button
                         type="button"
-                        onClick={() => setActiveHosts([])}
-                        className="text-xs font-medium text-indigo-600 dark:text-indigo-400 hover:underline cursor-pointer"
+                        disabled={
+                          freeGeneratorIds.length === 0 ||
+                          (activeHosts.length === freeGeneratorIds.length &&
+                            freeGeneratorIds.every((gid) => activeHosts.includes(gid)))
+                        }
+                        onClick={() => {
+                          setSubmitError(null);
+                          setActiveHosts(freeGeneratorIds);
+                        }}
+                        className="rounded-md border border-indigo-200 bg-indigo-50/80 px-2.5 py-1 text-xs font-medium text-indigo-700 hover:bg-indigo-100 disabled:opacity-45 disabled:cursor-not-allowed dark:border-indigo-500/35 dark:bg-indigo-500/15 dark:text-indigo-200 dark:hover:bg-indigo-500/25 cursor-pointer transition-colors"
                       >
-                        Сбросить ручной выбор ({activeHosts.length})
+                        Выбрать все свободные ({freeGeneratorIds.length})
                       </button>
-                    )}
+
+                      {mode === 'schedule' && onlineGeneratorIds.length > freeGeneratorIds.length && (
+                        <button
+                          type="button"
+                          onClick={() => {
+                            setSubmitError(null);
+                            setActiveHosts(onlineGeneratorIds);
+                          }}
+                          className="rounded-md border border-slate-200 bg-slate-50 px-2.5 py-1 text-xs font-medium text-slate-700 hover:bg-slate-100 dark:border-[#2d3a54] dark:bg-[#151d2c] dark:text-slate-200 dark:hover:bg-[#1d273b] cursor-pointer transition-colors"
+                        >
+                          Все онлайн ({onlineGeneratorIds.length})
+                        </button>
+                      )}
+
+                      {activeHosts.length > 0 && (
+                        <button
+                          type="button"
+                          onClick={() => {
+                            setSubmitError(null);
+                            setActiveHosts([]);
+                          }}
+                          className="rounded-md border border-slate-200 bg-white px-2.5 py-1 text-xs font-medium text-slate-600 hover:bg-slate-50 hover:text-rose-600 dark:border-[#2d3a54] dark:bg-[#131b2a] dark:text-slate-300 dark:hover:text-rose-300 cursor-pointer transition-colors"
+                        >
+                          Снять выбор ({activeHosts.length})
+                        </button>
+                      )}
+                    </div>
                   </div>
 
                   {hasGenCountMismatch && (
@@ -847,60 +1307,55 @@ function ScriptRunPageInner() {
                     </div>
                   )}
 
-                  {/* Быстрый выбор по тегам или всем доступным */}
+                  {/* Быстрый выбор по тегам */}
                   <div className="space-y-2 pt-0.5">
                     <div className="flex flex-wrap items-center justify-between gap-2">
                       <span className="text-[11px] font-semibold uppercase tracking-wider text-slate-500 dark:text-slate-400">
-                        Узлы генерации {activeHosts.length > 0 ? `(выбрано: ${activeHosts.length})` : '(автоподбор)'}
+                        Узлы генерации{' '}
+                        {activeHosts.length > 0
+                          ? `(выбрано вручную: ${activeHosts.length})`
+                          : `(вручную: 0 → автоподбор ${effectiveGenCount} ген.)`}
                       </span>
-                      <div className="flex flex-wrap items-center gap-1.5">
-                        {allGeneratorTags.map((tag) => {
-                          const tagGenIds = generators
-                            .filter(
-                              (g: any) =>
-                                (mode === 'schedule' || g.availableForRuns) && extractGeneratorTags(g).includes(tag)
-                            )
-                            .map((g: any) => g.id as number);
-                          const allTagChecked =
-                            tagGenIds.length > 0 && tagGenIds.every((gid) => activeHosts.includes(gid));
-                          return (
-                            <button
-                              key={tag}
-                              type="button"
-                              disabled={tagGenIds.length === 0}
-                              onClick={() => toggleTagGenerators(tag)}
-                              className={cn(
-                                'rounded-md border px-2 py-0.5 text-[11px] font-medium transition-colors cursor-pointer disabled:opacity-40 disabled:cursor-not-allowed',
-                                allTagChecked
-                                  ? 'border-indigo-500 bg-indigo-600 text-white dark:bg-indigo-500'
-                                  : 'border-slate-200 bg-slate-50 text-slate-600 hover:bg-slate-100 dark:border-[#2d3a54] dark:bg-[#151d2c] dark:text-slate-300'
-                              )}
-                            >
-                              #{tag}
-                            </button>
-                          );
-                        })}
-                        {generators.length > 1 && (
-                          <button
-                            type="button"
-                            onClick={() => {
-                              const avail = generators
-                                .filter((g: any) => (mode === 'schedule' ? g.status === 'ONLINE' : g.availableForRuns))
-                                .map((g: any) => g.id as number);
-                              setActiveHosts(avail);
-                            }}
-                            className="rounded-md border border-slate-200 bg-slate-50 px-2 py-0.5 text-[11px] font-medium text-slate-600 hover:bg-slate-100 dark:border-[#2d3a54] dark:bg-[#151d2c] dark:text-slate-300 dark:hover:bg-[#1d273b] cursor-pointer"
-                          >
-                            Все доступные
-                          </button>
-                        )}
-                      </div>
+                      {allGeneratorTags.length > 0 && (
+                        <div className="flex flex-wrap items-center gap-1.5">
+                          {allGeneratorTags.map((tag) => {
+                            const tagGenIds = generators
+                              .filter(
+                                (g: any) =>
+                                  (mode === 'schedule' || g.availableForRuns) && extractGeneratorTags(g).includes(tag)
+                              )
+                              .map((g: any) => g.id as number);
+                            const allTagChecked =
+                              tagGenIds.length > 0 && tagGenIds.every((gid) => activeHosts.includes(gid));
+                            return (
+                              <button
+                                key={tag}
+                                type="button"
+                                disabled={tagGenIds.length === 0}
+                                onClick={() => {
+                                  setSubmitError(null);
+                                  toggleTagGenerators(tag);
+                                }}
+                                className={cn(
+                                  'rounded-md border px-2 py-0.5 text-[11px] font-medium transition-colors cursor-pointer disabled:opacity-40 disabled:cursor-not-allowed',
+                                  allTagChecked
+                                    ? 'border-indigo-500 bg-indigo-600 text-white dark:bg-indigo-500'
+                                    : 'border-slate-200 bg-slate-50 text-slate-600 hover:bg-slate-100 dark:border-[#2d3a54] dark:bg-[#151d2c] dark:text-slate-300'
+                                )}
+                              >
+                                #{tag}
+                              </button>
+                            );
+                          })}
+                        </div>
+                      )}
                     </div>
 
                     <div className="grid grid-cols-1 sm:grid-cols-2 gap-2">
                       {generators.map((g: any) => {
                         const checked = activeHosts.includes(g.id);
-                        const disabledInMode = mode === 'now' && !g.availableForRuns;
+                        const unavailableInNow = mode === 'now' && !g.availableForRuns;
+                        const lockCheckbox = unavailableInNow && !checked;
                         const isOnline = mode === 'now' ? Boolean(g.availableForRuns) : g.status === 'ONLINE';
                         const dotTone: 'success' | 'info' | 'danger' | 'warning' =
                           mode === 'now'
@@ -924,23 +1379,26 @@ function ScriptRunPageInner() {
                             key={g.id}
                             className={cn(
                               'flex items-center justify-between gap-2 rounded-lg border px-3 py-2 text-xs transition-colors',
-                              disabledInMode
+                              lockCheckbox
                                 ? 'opacity-55 bg-slate-50/70 border-slate-200 dark:bg-[#0d1320] dark:border-[#1e283c] cursor-not-allowed'
-                                : checked
-                                  ? 'border-indigo-500 bg-indigo-50/70 text-slate-900 dark:border-indigo-400 dark:bg-indigo-500/15 dark:text-slate-50 cursor-pointer'
-                                  : 'border-slate-200 bg-white text-slate-700 hover:bg-slate-50 dark:border-[#243047] dark:bg-[#131b2a] dark:text-slate-200 dark:hover:bg-[#192336] cursor-pointer'
+                                : checked && unavailableInNow
+                                  ? 'border-rose-400 bg-rose-50/70 text-slate-900 dark:border-rose-500/50 dark:bg-rose-500/15 dark:text-slate-50 cursor-pointer'
+                                  : checked
+                                    ? 'border-indigo-500 bg-indigo-50/70 text-slate-900 dark:border-indigo-400 dark:bg-indigo-500/15 dark:text-slate-50 cursor-pointer'
+                                    : 'border-slate-200 bg-white text-slate-700 hover:bg-slate-50 dark:border-[#243047] dark:bg-[#131b2a] dark:text-slate-200 dark:hover:bg-[#192336] cursor-pointer'
                             )}
                           >
                             <div className="flex items-center gap-2 min-w-0">
                               <input
                                 type="checkbox"
                                 checked={checked}
-                                disabled={disabledInMode}
-                                onChange={(e) =>
+                                disabled={lockCheckbox}
+                                onChange={(e) => {
+                                  setSubmitError(null);
                                   setActiveHosts((prev) =>
                                     e.target.checked ? [...prev, g.id] : prev.filter((x) => x !== g.id)
-                                  )
-                                }
+                                  );
+                                }}
                                 className="h-3.5 w-3.5 rounded border-slate-300 text-indigo-600 focus:ring-indigo-500 shrink-0"
                               />
                               <StatusDot tone={dotTone} pulse={Boolean(g.busy)} />
@@ -1043,37 +1501,64 @@ function ScriptRunPageInner() {
                   <div className="grid grid-cols-1 sm:grid-cols-12 gap-3 items-end">
                     <div className="sm:col-span-3">
                       <label className="block text-[11px] font-semibold text-slate-700 dark:text-slate-300 mb-1">
-                        Стартовый уровень, %
+                        Стартовый уровень, % (1..{effectiveLiveMaxPct})
                       </label>
                       <Input
                         type="number"
                         min={1}
-                        max={liveMaxPct}
-                        value={liveStartPct}
-                        onChange={(e) => setLiveStartPct(Math.max(1, Number(e.target.value) || 1))}
-                        className="h-8 text-xs font-mono tabular-nums"
+                        max={effectiveLiveMaxPct}
+                        value={liveStartInput}
+                        onChange={(e) => {
+                          setSubmitError(null);
+                          setLiveStartInput(e.target.value);
+                          const n = Number(e.target.value);
+                          if (Number.isFinite(n) && n >= 1) {
+                            setLiveStartPct(n);
+                          }
+                        }}
+                        onBlur={() => {
+                          setLiveStartPct(effectiveLiveStartPct);
+                          setLiveStartInput(String(effectiveLiveStartPct));
+                        }}
+                        className={cn(
+                          'h-8 text-xs font-mono tabular-nums',
+                          (isLiveStartAboveMax || isLiveStartBelowMin) &&
+                            'border-amber-400 focus:border-amber-500 dark:border-amber-500/70'
+                        )}
                       />
                     </div>
 
                     <div className="sm:col-span-3">
                       <label className="block text-[11px] font-semibold text-slate-700 dark:text-slate-300 mb-1">
-                        Потолок (макс. запас VU), %
+                        Потолок, % (100..1000)
                       </label>
-                      <Select
-                        value={String(liveMaxPct)}
+                      <Input
+                        type="number"
+                        min={100}
+                        max={1000}
+                        step={10}
+                        value={liveMaxInput}
                         onChange={(e) => {
-                          const nextMax = Number(e.target.value);
-                          setLiveMaxPct(nextMax);
-                          if (liveStartPct > nextMax) setLiveStartPct(nextMax);
+                          setSubmitError(null);
+                          setLiveMaxInput(e.target.value);
+                          const n = Number(e.target.value);
+                          if (Number.isFinite(n) && n >= 100 && n <= 1000) {
+                            setLiveMaxPct(Math.round(n));
+                          }
                         }}
-                        className="h-8 text-xs font-mono tabular-nums"
-                      >
-                        {[100, 150, 200, 300, 500, 1000].map((v) => (
-                          <option key={v} value={v}>
-                            {v}%
-                          </option>
-                        ))}
-                      </Select>
+                        onBlur={() => {
+                          setLiveMaxPct(effectiveLiveMaxPct);
+                          setLiveMaxInput(String(effectiveLiveMaxPct));
+                          if (effectiveLiveStartPct > effectiveLiveMaxPct) {
+                            setLiveStartPct(effectiveLiveMaxPct);
+                            setLiveStartInput(String(effectiveLiveMaxPct));
+                          }
+                        }}
+                        className={cn(
+                          'h-8 text-xs font-mono tabular-nums',
+                          isLiveMaxInvalid && 'border-amber-400 focus:border-amber-500 dark:border-amber-500/70'
+                        )}
+                      />
                     </div>
 
                     <div className="sm:col-span-6 rounded-lg border border-slate-200/90 bg-slate-50/80 px-3 py-1.5 text-xs dark:border-[#232e44] dark:bg-[#131b2a] tabular-nums">
@@ -1082,7 +1567,7 @@ function ScriptRunPageInner() {
                         <span className="font-semibold text-slate-900 dark:text-slate-100">
                           {planMetrics.baseTotalRps > 0
                             ? `${fmtRate(planMetrics.effectiveTotalRps)} → до ${fmtRate(planMetrics.ceilingTotalRps)} оп/с`
-                            : `${effectiveLiveStartPct}% → до ${liveMaxPct}%`}
+                            : `${effectiveLiveStartPct}% → до ${effectiveLiveMaxPct}%`}
                         </span>
                       </div>
                       <div className="flex flex-wrap items-center justify-between gap-2 mt-0.5">
@@ -1092,11 +1577,155 @@ function ScriptRunPageInner() {
                         <span className="font-semibold text-indigo-700 dark:text-indigo-300">
                           {planMetrics.estimatedCeilingVus > 0
                             ? `~${planMetrics.estimatedCeilingVus} VU (${planMetrics.perGenCeilingVus} VU/ген.)`
-                            : `множитель ${liveMaxPct}% на ${effectiveGenCount} ген.`}
+                            : `множитель ${effectiveLiveMaxPct}% на ${effectiveGenCount} ген.`}
                         </span>
                       </div>
                     </div>
                   </div>
+
+                  {/* Быстрые пресеты потолка и старта */}
+                  <div className="flex flex-wrap items-center justify-between gap-2 pt-0.5">
+                    <div className="flex flex-wrap items-center gap-1.5 text-xs">
+                      <span className="text-[11px] font-medium text-slate-500 dark:text-slate-400">Потолок:</span>
+                      {[150, 200, 300, 500].map((v) => {
+                        const active = !isLiveMaxInvalid && effectiveLiveMaxPct === v;
+                        return (
+                          <button
+                            key={v}
+                            type="button"
+                            onClick={() => applyLiveCeilingPreset(v)}
+                            className={cn(
+                              'rounded-md border px-2 py-0.5 text-[11px] font-medium tabular-nums transition-colors cursor-pointer',
+                              active
+                                ? 'border-indigo-600 bg-indigo-600 text-white dark:border-indigo-500 dark:bg-indigo-500'
+                                : 'border-slate-200 bg-slate-50 text-slate-700 hover:bg-slate-100 dark:border-[#2d3a54] dark:bg-[#151d2c] dark:text-slate-200 dark:hover:bg-[#1d273b]'
+                            )}
+                          >
+                            {v}%
+                          </button>
+                        );
+                      })}
+                      {[100, 1000].map((v) => {
+                        const active = !isLiveMaxInvalid && effectiveLiveMaxPct === v;
+                        return (
+                          <button
+                            key={v}
+                            type="button"
+                            onClick={() => applyLiveCeilingPreset(v)}
+                            className={cn(
+                              'rounded-md border px-2 py-0.5 text-[11px] font-medium tabular-nums transition-colors cursor-pointer',
+                              active
+                                ? 'border-indigo-600 bg-indigo-600 text-white dark:border-indigo-500 dark:bg-indigo-500'
+                                : 'border-slate-200/80 bg-white text-slate-500 hover:bg-slate-50 dark:border-[#243047] dark:bg-[#111723] dark:text-slate-400'
+                            )}
+                          >
+                            {v}%
+                          </button>
+                        );
+                      })}
+                    </div>
+
+                    <div className="flex flex-wrap items-center gap-1.5 text-xs">
+                      <span className="text-[11px] font-medium text-slate-500 dark:text-slate-400">Старт:</span>
+                      {[50, 100].map((v) => {
+                        const active = !isLiveStartAboveMax && !isLiveStartBelowMin && effectiveLiveStartPct === v;
+                        return (
+                          <button
+                            key={v}
+                            type="button"
+                            onClick={() => {
+                              setSubmitError(null);
+                              setLiveStartPct(v);
+                              setLiveStartInput(String(v));
+                              if (effectiveLiveMaxPct < v) {
+                                applyLiveCeilingPreset(Math.max(100, v));
+                              }
+                            }}
+                            className={cn(
+                              'rounded-md border px-2 py-0.5 text-[11px] font-medium tabular-nums transition-colors cursor-pointer',
+                              active
+                                ? 'border-indigo-600 bg-indigo-600 text-white dark:border-indigo-500 dark:bg-indigo-500'
+                                : 'border-slate-200 bg-slate-50 text-slate-700 hover:bg-slate-100 dark:border-[#2d3a54] dark:bg-[#151d2c] dark:text-slate-200'
+                            )}
+                          >
+                            {v}%
+                          </button>
+                        );
+                      })}
+                    </div>
+                  </div>
+
+                  {isLiveStartAboveMax && (
+                    <div className="rounded-lg border border-amber-300 bg-amber-50/90 px-3 py-2 text-xs text-amber-900 dark:border-amber-500/40 dark:bg-amber-500/12 dark:text-amber-100 flex flex-wrap items-center justify-between gap-2">
+                      <span className="inline-flex items-center gap-1.5">
+                        <AlertTriangle className="h-3.5 w-3.5 text-amber-600 dark:text-amber-400 shrink-0" />
+                        <span>
+                          Стартовый уровень (<strong className="tabular-nums">{parsedStartRaw}%</strong>) выше потолка (
+                          <strong className="tabular-nums">{effectiveLiveMaxPct}%</strong>) — при отправке будет
+                          ограничен до <strong>{effectiveLiveMaxPct}%</strong>.
+                        </span>
+                      </span>
+                      <div className="flex flex-wrap items-center gap-1.5">
+                        <Button
+                          type="button"
+                          variant="outline"
+                          size="xs"
+                          onClick={() => {
+                            setLiveStartPct(effectiveLiveMaxPct);
+                            setLiveStartInput(String(effectiveLiveMaxPct));
+                          }}
+                        >
+                          Старт = {effectiveLiveMaxPct}%
+                        </Button>
+                        {parsedStartRaw <= 1000 && (
+                          <Button
+                            type="button"
+                            variant="secondary"
+                            size="xs"
+                            onClick={() => applyLiveCeilingPreset(Math.ceil(parsedStartRaw))}
+                          >
+                            Потолок = {Math.min(1000, Math.ceil(parsedStartRaw))}%
+                          </Button>
+                        )}
+                      </div>
+                    </div>
+                  )}
+
+                  {(isLiveMaxInvalid || isLiveStartBelowMin) && !isLiveStartAboveMax && (
+                    <div className="rounded-lg border border-amber-300 bg-amber-50/90 px-3 py-2 text-xs text-amber-900 dark:border-amber-500/40 dark:bg-amber-500/12 dark:text-amber-100 flex flex-wrap items-center justify-between gap-2">
+                      <span className="inline-flex items-center gap-1.5">
+                        <AlertTriangle className="h-3.5 w-3.5 text-amber-600 dark:text-amber-400 shrink-0" />
+                        <span>
+                          Допустимые границы: старт <strong>1..{effectiveLiveMaxPct}%</strong>, потолок{' '}
+                          <strong>100..1000%</strong> (будет применено {effectiveLiveStartPct}% / {effectiveLiveMaxPct}
+                          %).
+                        </span>
+                      </span>
+                      <Button
+                        type="button"
+                        variant="outline"
+                        size="xs"
+                        onClick={() => {
+                          setLiveMaxPct(effectiveLiveMaxPct);
+                          setLiveMaxInput(String(effectiveLiveMaxPct));
+                          setLiveStartPct(effectiveLiveStartPct);
+                          setLiveStartInput(String(effectiveLiveStartPct));
+                        }}
+                      >
+                        Применить {effectiveLiveStartPct}% / {effectiveLiveMaxPct}%
+                      </Button>
+                    </div>
+                  )}
+
+                  {liveControlNoOpsBlocked && (
+                    <div className="rounded-lg border border-rose-200 bg-rose-50/90 px-3 py-2 text-xs text-rose-900 dark:border-rose-500/35 dark:bg-rose-500/10 dark:text-rose-200 flex items-start gap-2">
+                      <AlertTriangle className="h-4 w-4 text-rose-600 dark:text-rose-400 shrink-0 mt-0.5" />
+                      <span>
+                        Для живого управления по методам в профиле нужна хотя бы одна операция с целевым темпом (оп/с &gt;
+                        0). Отключите живой режим или задайте операции в настройках нагрузки.
+                      </span>
+                    </div>
+                  )}
 
                   <div className="text-[11px] text-slate-500 dark:text-slate-400">
                     Под выбранный потолок k6 заранее резервирует пул VU на генераторах. Каждое изменение целевого темпа
@@ -1154,7 +1783,25 @@ function ScriptRunPageInner() {
                         Переключить в планирование для разового % по операциям →
                       </button>
                     ) : (
-                      changedOpsCount > 0 && <Badge variant="warning">изменено: {changedOpsCount}</Badge>
+                      changedOpsCount > 0 && (
+                        <div className="flex items-center gap-2">
+                          <Badge variant="warning">изменено: {changedOpsCount}</Badge>
+                          <button
+                            type="button"
+                            onClick={() => {
+                              const next: Record<string, number> = {};
+                              Object.keys(pctByOp).forEach((k) => {
+                                next[k] = 100;
+                              });
+                              setPctByOp(next);
+                              setPctAllChip(100);
+                            }}
+                            className="text-xs font-medium text-indigo-600 dark:text-indigo-400 hover:underline cursor-pointer"
+                          >
+                            Сбросить 100%
+                          </button>
+                        </div>
+                      )
                     )}
                   </div>
 
@@ -1198,11 +1845,12 @@ function ScriptRunPageInner() {
                               </span>
                               <input
                                 type="number"
-                                min={1}
+                                min={0}
                                 max={10000}
                                 step="any"
                                 value={val}
                                 onChange={(e) => {
+                                  setSubmitError(null);
                                   setPctAllChip(null);
                                   setPctByOp((p) => ({ ...p, [opName]: Number(e.target.value) }));
                                 }}
@@ -1396,7 +2044,9 @@ function ScriptRunPageInner() {
                 <div className="flex items-center justify-between gap-2">
                   <dt className="text-slate-500 dark:text-slate-400">Генераторы</dt>
                   <dd className="font-semibold text-slate-900 dark:text-slate-100">
-                    {effectiveGenCount} {activeHosts.length > 0 ? '(вручную)' : '(авто)'}
+                    {activeHosts.length > 0
+                      ? `${activeHosts.length} (выбрано вручную)`
+                      : `0 вручную → авто (${effectiveGenCount})`}
                   </dd>
                 </div>
 
@@ -1405,7 +2055,7 @@ function ScriptRunPageInner() {
                   <dd>
                     <Badge variant={liveControl ? 'info' : 'neutral'} dot={liveControl}>
                       {liveControl
-                        ? `Живое по методам (${effectiveLiveStartPct}%..${liveMaxPct}%)`
+                        ? `Живое по методам (${effectiveLiveStartPct}%..${effectiveLiveMaxPct}%)`
                         : 'По плану профиля'}
                     </Badge>
                   </dd>
@@ -1462,41 +2112,222 @@ function ScriptRunPageInner() {
               )}
             </ul>
 
-            {/* Контроль готовности (Gates) и единая кнопка старта */}
+            {/* Контроль готовности (Gates), ошибки мутаций и единая кнопка старта */}
             <CardBody className="space-y-3">
-              {blocked ? (
-                <div className="rounded-lg border border-rose-200 bg-rose-50/80 px-3 py-2 text-xs text-rose-800 dark:border-rose-500/35 dark:bg-rose-500/10 dark:text-rose-200 flex items-start gap-2">
-                  <AlertTriangle className="h-4 w-4 text-rose-600 dark:text-rose-400 shrink-0 mt-0.5" />
-                  <span>
-                    {generators.length === 0
-                      ? 'Запуск заблокирован: нет подключённых генераторов.'
-                      : blockReason || 'Устраните ошибки профиля нагрузки перед стартом.'}
-                  </span>
-                </div>
-              ) : insufficientFreeNow ? (
-                <div className="rounded-lg border border-amber-300 bg-amber-50/90 px-3 py-2 text-xs text-amber-900 dark:border-amber-500/35 dark:bg-amber-500/10 dark:text-amber-200 space-y-1.5">
-                  <div className="flex items-start gap-1.5 font-medium">
-                    <AlertTriangle className="h-3.5 w-3.5 text-amber-600 dark:text-amber-400 shrink-0 mt-0.5" />
-                    <span className="tabular-nums">
-                      Свободно {freeCount} из требуемых {count} ген.
+              <div ref={summaryErrorRef} className="space-y-2">
+                {submitError && (
+                  <div
+                    role="alert"
+                    className="rounded-lg border border-rose-300 bg-rose-50/95 px-3 py-2 text-xs text-rose-900 dark:border-rose-500/45 dark:bg-rose-500/15 dark:text-rose-100 flex items-start justify-between gap-2"
+                  >
+                    <span className="flex items-start gap-2 min-w-0">
+                      <AlertTriangle className="h-4 w-4 text-rose-600 dark:text-rose-400 shrink-0 mt-0.5" />
+                      <span className="font-medium break-words">{submitError}</span>
+                    </span>
+                    <button
+                      type="button"
+                      onClick={() => setSubmitError(null)}
+                      aria-label="Скрыть ошибку"
+                      className="text-rose-500 hover:text-rose-800 dark:text-rose-300 dark:hover:text-white shrink-0 cursor-pointer"
+                    >
+                      <X className="h-3.5 w-3.5" />
+                    </button>
+                  </div>
+                )}
+
+                {mode === 'now' && (envMode === 'custom' || anyScaledOps) && (
+                  <div className="rounded-lg border border-indigo-200 bg-indigo-50/85 px-3 py-2 text-xs text-indigo-900 dark:border-indigo-500/35 dark:bg-indigo-500/12 dark:text-indigo-200 space-y-1">
+                    <div className="flex items-start gap-1.5">
+                      <Info className="h-3.5 w-3.5 text-indigo-600 dark:text-indigo-400 shrink-0 mt-0.5" />
+                      <span>
+                        Индивидуальные ENV / % по операциям применяются через очередь планировщика (мгновенный старт
+                        использует настройки профиля).
+                      </span>
+                    </div>
+                    <button
+                      type="button"
+                      onClick={() => {
+                        switchMode('schedule');
+                        applyTimePreset('front');
+                      }}
+                      className="text-xs font-semibold text-indigo-700 dark:text-indigo-300 hover:underline cursor-pointer"
+                    >
+                      Поставить первым в очередь с учётом переопределений →
+                    </button>
+                  </div>
+                )}
+
+                {blocked ? (
+                  <div className="rounded-lg border border-rose-200 bg-rose-50/85 px-3 py-2.5 text-xs text-rose-900 dark:border-rose-500/35 dark:bg-rose-500/12 dark:text-rose-200 space-y-1.5">
+                    {generators.length === 0 && (
+                      <div className="flex items-start gap-2">
+                        <AlertTriangle className="h-4 w-4 text-rose-600 dark:text-rose-400 shrink-0 mt-0.5" />
+                        <span>
+                          Запуск заблокирован: нет подключённых генераторов (
+                          <Link to="/generators?add=1" className="font-semibold underline">
+                            добавить
+                          </Link>
+                          ).
+                        </span>
+                      </div>
+                    )}
+
+                    {blockReason && (
+                      <div className="flex items-start gap-2">
+                        <AlertTriangle className="h-4 w-4 text-rose-600 dark:text-rose-400 shrink-0 mt-0.5" />
+                        <span>{blockReason}</span>
+                      </div>
+                    )}
+
+                    {profileErrors.map((errMsg, idx) => (
+                      <div key={idx} className="flex items-start gap-2">
+                        <AlertTriangle className="h-4 w-4 text-rose-600 dark:text-rose-400 shrink-0 mt-0.5" />
+                        <span>
+                          {errMsg}{' '}
+                          <Link to={loadEditUrl} className="font-semibold underline hover:no-underline">
+                            Исправить в профиле →
+                          </Link>
+                        </span>
+                      </div>
+                    ))}
+
+                    {unavailableSelectedNow.length > 0 && (
+                      <div className="space-y-1.5">
+                        <div className="flex items-start gap-2">
+                          <AlertTriangle className="h-4 w-4 text-rose-600 dark:text-rose-400 shrink-0 mt-0.5" />
+                          <span>
+                            Среди выбранных генераторов есть занятые или офлайн:{' '}
+                            <strong>{unavailableSelectedNow.map((g: any) => g.name).join(', ')}</strong> — мгновенный
+                            запуск будет отклонён.
+                          </span>
+                        </div>
+                        <div className="flex flex-wrap items-center gap-2 pl-6">
+                          <button
+                            type="button"
+                            onClick={() =>
+                              setNowHosts((prev) => prev.filter((gid) => freeGeneratorIds.includes(gid)))
+                            }
+                            className="font-semibold text-indigo-700 dark:text-indigo-300 hover:underline cursor-pointer"
+                          >
+                            Убрать недоступные
+                          </button>
+                          <span className="text-slate-400">·</span>
+                          <button
+                            type="button"
+                            onClick={() => switchMode('schedule')}
+                            className="font-semibold text-indigo-700 dark:text-indigo-300 hover:underline cursor-pointer"
+                          >
+                            В очередь расписания →
+                          </button>
+                        </div>
+                      </div>
+                    )}
+
+                    {exceedsClusterCount && (
+                      <div className="flex items-start justify-between gap-2">
+                        <span className="flex items-start gap-2">
+                          <AlertTriangle className="h-4 w-4 text-rose-600 dark:text-rose-400 shrink-0 mt-0.5" />
+                          <span>
+                            Запрошено <strong>{count}</strong> ген., но в системе подключено всего{' '}
+                            <strong>{generators.length}</strong>.
+                          </span>
+                        </span>
+                        <button
+                          type="button"
+                          onClick={() => setCount(generators.length)}
+                          className="font-semibold underline shrink-0 cursor-pointer"
+                        >
+                          Выставить {generators.length}
+                        </button>
+                      </div>
+                    )}
+
+                    {allOpsZeroInSchedule && (
+                      <div className="flex items-start gap-2">
+                        <AlertTriangle className="h-4 w-4 text-rose-600 dark:text-rose-400 shrink-0 mt-0.5" />
+                        <span>Все операции масштабированы в 0% — задайте интенсивность &gt; 0% хотя бы для одной.</span>
+                      </div>
+                    )}
+
+                    {liveControlNoOpsBlocked && (
+                      <div className="flex items-start gap-2">
+                        <AlertTriangle className="h-4 w-4 text-rose-600 dark:text-rose-400 shrink-0 mt-0.5" />
+                        <span>
+                          Живое управление требует хотя бы одну операцию с целевым RPS &gt; 0 (отключите живой режим или
+                          настройте профиль).
+                        </span>
+                      </div>
+                    )}
+                  </div>
+                ) : insufficientFreeNow ? (
+                  <div className="rounded-lg border border-amber-300 bg-amber-50/90 px-3 py-2.5 text-xs text-amber-900 dark:border-amber-500/35 dark:bg-amber-500/10 dark:text-amber-200 space-y-1.5">
+                    <div className="flex items-start gap-1.5 font-medium">
+                      <AlertTriangle className="h-3.5 w-3.5 text-amber-600 dark:text-amber-400 shrink-0 mt-0.5" />
+                      <span className="tabular-nums">
+                        {freeCount === 0
+                          ? `Вручную выбрано 0 ген. (автоподбор), но сейчас свободно 0 из ${generators.length} — мгновенный запуск будет отклонён сервером (не встаёт в очередь автоматически).`
+                          : `В автоподборе требуется ${count} ген., но сейчас свободно только ${freeCount} — мгновенный запуск будет отклонён.`}
+                      </span>
+                    </div>
+                    <div className="flex flex-wrap items-center gap-2 pl-5">
+                      {freeCount > 0 && (
+                        <>
+                          <button
+                            type="button"
+                            onClick={() => {
+                              setCount(freeCount);
+                              setCountOverridden(true);
+                            }}
+                            className="text-xs font-semibold text-amber-900 dark:text-amber-200 underline hover:no-underline cursor-pointer"
+                          >
+                            Запустить на {freeCount} ген.
+                          </button>
+                          <span className="text-amber-500">·</span>
+                        </>
+                      )}
+                      <button
+                        type="button"
+                        onClick={() => {
+                          switchMode('schedule');
+                          applyTimePreset('front');
+                        }}
+                        className="text-xs font-semibold text-indigo-700 dark:text-indigo-300 hover:underline cursor-pointer"
+                      >
+                        Поставить в очередь расписания →
+                      </button>
+                    </div>
+                  </div>
+                ) : mode === 'schedule' && schHosts.length === 0 && freeCount === 0 ? (
+                  <div className="rounded-lg border border-amber-200 bg-amber-50/80 px-3 py-2 text-xs text-amber-900 dark:border-amber-500/30 dark:bg-amber-500/10 dark:text-amber-200 flex items-start gap-2">
+                    <Info className="h-4 w-4 text-amber-600 dark:text-amber-400 shrink-0 mt-0.5" />
+                    <span>
+                      {onlineGeneratorIds.length === 0
+                        ? `Сейчас 0 онлайн-генераторов (из ${generators.length}): запуск не будет отклонён — он встанет в очередь расписания и стартует при выходе ${count} ген. в онлайн.`
+                        : `Сейчас все онлайн-генераторы заняты (свободно 0): запуск встанет в очередь расписания и стартует автоматически после освобождения ${count} ген.`}
                     </span>
                   </div>
-                  <button
-                    type="button"
-                    onClick={() => switchMode('schedule')}
-                    className="text-xs font-semibold text-indigo-700 dark:text-indigo-300 hover:underline cursor-pointer"
-                  >
-                    Поставить запуск в очередь расписания →
-                  </button>
-                </div>
-              ) : (
-                <div className="flex items-center gap-2 text-xs font-medium text-emerald-700 dark:text-emerald-300">
-                  <CheckCircle2 className="h-4 w-4 text-emerald-600 dark:text-emerald-400 shrink-0" />
-                  <span>
-                    {mode === 'now' ? 'Готов к запуску — ресурсы доступны' : 'Готов к постановке в расписание'}
-                  </span>
-                </div>
-              )}
+                ) : mode === 'schedule' && offlineSelectedSchedule.length > 0 ? (
+                  <div className="rounded-lg border border-amber-200 bg-amber-50/80 px-3 py-2 text-xs text-amber-900 dark:border-amber-500/30 dark:bg-amber-500/10 dark:text-amber-200 flex items-start gap-2">
+                    <AlertTriangle className="h-4 w-4 text-amber-600 dark:text-amber-400 shrink-0 mt-0.5" />
+                    <span>
+                      Среди выбранных узлов сейчас офлайн:{' '}
+                      <strong>{offlineSelectedSchedule.map((g: any) => g.name).join(', ')}</strong>. Запуск встанет в
+                      расписание, но к моменту старта узлы должны быть в сети.
+                    </span>
+                  </div>
+                ) : (
+                  <div className="flex items-center gap-2 text-xs font-medium text-emerald-700 dark:text-emerald-300">
+                    <CheckCircle2 className="h-4 w-4 text-emerald-600 dark:text-emerald-400 shrink-0" />
+                    <span>
+                      {mode === 'now'
+                        ? nowHosts.length > 0
+                          ? `Готов к запуску на ${nowHosts.length} выбранных ген.`
+                          : `Готов к запуску — автоподбор ${count} из ${freeCount} свободных ген.`
+                        : 'Готов к постановке в расписание'}
+                    </span>
+                  </div>
+                )}
+              </div>
 
               <Button
                 type="submit"

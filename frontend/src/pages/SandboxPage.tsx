@@ -2,7 +2,7 @@ import React, { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useSta
 import { Link, useNavigate, useSearchParams } from 'react-router-dom';
 import { useQuery, useQueryClient } from '@tanstack/react-query';
 import { apiFetch, getCsrf } from '@/lib/api';
-import { cn } from '@/lib/utils';
+import { cn, copyToClipboard } from '@/lib/utils';
 import {
   Badge,
   Button,
@@ -14,6 +14,7 @@ import {
   Spinner,
   StatusDot,
   Textarea,
+  useOverlayStack,
 } from '@/components/ui/primitives';
 import { useConfirm } from '@/components/ui/ConfirmContext';
 import { confirmDiscardIfDirty, useUnsavedChangesGuard } from '@/hooks/useUnsavedChangesGuard';
@@ -29,8 +30,11 @@ import {
 } from '@/lib/k6LogFormatter';
 import {
   AlertTriangle,
+  ArrowDown,
   ArrowLeft,
+  ArrowUp,
   BookOpen,
+  Check,
   ChevronDown,
   ChevronRight,
   Clipboard,
@@ -152,12 +156,20 @@ const SandboxLogConsole = React.memo(function SandboxLogConsole({
   });
   const [openHttpHeaders, setOpenHttpHeaders] = useState<Record<number, boolean>>({});
   const [visibleLimit, setVisibleLimit] = useState(LOG_WINDOW_STEP);
+  const [logCopied, setLogCopied] = useState(false);
 
   const logBoxRef = useRef<HTMLDivElement | null>(null);
+  const copyTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
   const logHeightRef = useRef(logHeight);
   logHeightRef.current = logHeight;
   const autoScrollRef = useRef(true);
   const pendingPrependScrollRef = useRef<number | null>(null);
+
+  useEffect(() => {
+    return () => {
+      if (copyTimerRef.current) clearTimeout(copyTimerRef.current);
+    };
+  }, []);
 
   useEffect(() => {
     setOpenHttpHeaders({});
@@ -170,17 +182,8 @@ const SandboxLogConsole = React.memo(function SandboxLogConsole({
     setVisibleLimit(LOG_WINDOW_STEP);
   }, [logFilter, logSearch]);
 
-  useEffect(() => {
-    if (!logExpanded) return;
-    const onKeyDown = (e: KeyboardEvent) => {
-      if (e.key !== 'Escape') return;
-      if (e.defaultPrevented || openModalStack.length > 0) return;
-      e.preventDefault();
-      setLogExpanded(false);
-    };
-    window.addEventListener('keydown', onKeyDown);
-    return () => window.removeEventListener('keydown', onKeyDown);
-  }, [logExpanded]);
+  const closeLogExpanded = useCallback(() => setLogExpanded(false), []);
+  useOverlayStack(logExpanded, closeLogExpanded);
 
   const handleLogScroll = useCallback(() => {
     const el = logBoxRef.current;
@@ -301,12 +304,34 @@ const SandboxLogConsole = React.memo(function SandboxLogConsole({
     setVisibleLimit(filteredEntries.length);
   }, [filteredEntries.length]);
 
+  const scrollLogToTop = useCallback(() => {
+    const el = logBoxRef.current;
+    if (!el) return;
+    autoScrollRef.current = false;
+    el.scrollTop = 0;
+  }, []);
+
+  const scrollLogToBottom = useCallback(() => {
+    const el = logBoxRef.current;
+    if (!el) return;
+    autoScrollRef.current = true;
+    el.scrollTop = el.scrollHeight;
+  }, []);
+
   const copyCurrentLog = useCallback(() => {
     const text = logRawMode
       ? filteredEntries.map((e) => e.rawText).join('\n')
       : formatEntriesForClipboard(filteredEntries);
-    navigator.clipboard.writeText(text);
-    toast.success('Лог скопирован в буфер обмена');
+    void copyToClipboard(text).then((ok) => {
+      if (!ok) {
+        toast.error('Не удалось скопировать лог в буфер обмена');
+        return;
+      }
+      setLogCopied(true);
+      if (copyTimerRef.current) clearTimeout(copyTimerRef.current);
+      copyTimerRef.current = setTimeout(() => setLogCopied(false), 2000);
+      toast.success('Лог скопирован в буфер обмена');
+    });
   }, [filteredEntries, logRawMode]);
 
   const downloadCurrentLog = useCallback(() => {
@@ -415,6 +440,13 @@ const SandboxLogConsole = React.memo(function SandboxLogConsole({
               type="text"
               value={logSearch}
               onChange={(e) => setLogSearch(e.target.value)}
+              onKeyDown={(e) => {
+                if (e.key === 'Escape' && logSearch) {
+                  e.preventDefault();
+                  e.stopPropagation();
+                  setLogSearch('');
+                }
+              }}
               placeholder="Поиск…"
               className="h-6.5 w-32 sm:w-40 rounded-md border border-[#25324a] bg-[#0b0f18] pl-6 pr-5 text-[11px] text-slate-200 placeholder:text-slate-500 focus:border-indigo-500 focus:outline-none"
             />
@@ -423,7 +455,7 @@ const SandboxLogConsole = React.memo(function SandboxLogConsole({
                 type="button"
                 onClick={() => setLogSearch('')}
                 className="absolute right-1.5 text-slate-500 hover:text-slate-300 cursor-pointer"
-                title="Сбросить поиск"
+                title="Сбросить поиск (Esc)"
               >
                 <X className="h-3 w-3" />
               </button>
@@ -466,6 +498,7 @@ const SandboxLogConsole = React.memo(function SandboxLogConsole({
                   type="button"
                   disabled={starting || !canRun}
                   onClick={onRun}
+                  title="Запустить отладку (Ctrl+Enter)"
                   className="inline-flex items-center gap-1 rounded-md bg-emerald-600 hover:bg-emerald-500 disabled:opacity-50 px-2.5 py-1 text-[11px] font-semibold text-white cursor-pointer"
                 >
                   <Play className="h-3 w-3 fill-current" />
@@ -524,14 +557,46 @@ const SandboxLogConsole = React.memo(function SandboxLogConsole({
             >
               <WrapText className="h-3.5 w-3.5" />
             </button>
+            {visibleEntries.length > 12 && (
+              <>
+                <button
+                  type="button"
+                  onClick={scrollLogToTop}
+                  title="В начало лога"
+                  className="rounded p-1 text-slate-400 hover:bg-[#1c263a] hover:text-white cursor-pointer"
+                >
+                  <ArrowUp className="h-3.5 w-3.5" />
+                </button>
+                <button
+                  type="button"
+                  onClick={scrollLogToBottom}
+                  title="В конец лога"
+                  className="rounded p-1 text-slate-400 hover:bg-[#1c263a] hover:text-white cursor-pointer"
+                >
+                  <ArrowDown className="h-3.5 w-3.5" />
+                </button>
+              </>
+            )}
             <button
               type="button"
               disabled={filteredEntries.length === 0}
               onClick={copyCurrentLog}
               title="Копировать лог"
-              className="rounded p-1 text-slate-400 hover:bg-[#1c263a] hover:text-white disabled:opacity-40 cursor-pointer"
+              className={cn(
+                'inline-flex items-center gap-1 rounded px-1.5 py-1 text-[11px] font-medium transition-colors disabled:opacity-40 cursor-pointer',
+                logCopied
+                  ? 'bg-emerald-500/20 text-emerald-300 ring-1 ring-inset ring-emerald-500/40'
+                  : 'text-slate-400 hover:bg-[#1c263a] hover:text-white'
+              )}
             >
-              <Clipboard className="h-3.5 w-3.5" />
+              {logCopied ? (
+                <>
+                  <Check className="h-3.5 w-3.5 text-emerald-400" />
+                  <span>Скопировано</span>
+                </>
+              ) : (
+                <Clipboard className="h-3.5 w-3.5" />
+              )}
             </button>
             <button
               type="button"
@@ -1022,7 +1087,13 @@ export function SandboxPage() {
 
   // IDE UI panels & split mode
   const [filesDrawerOpen, setFilesDrawerOpen] = useState(false);
+  const [fileFilter, setFileFilter] = useState('');
   const [configDrawerOpen, setConfigDrawerOpen] = useState(false);
+  const filesDrawerRef = useRef<HTMLDivElement | null>(null);
+  const filesToggleRef = useRef<HTMLButtonElement | null>(null);
+  const configDrawerRef = useRef<HTMLDivElement | null>(null);
+  const configToggleRef = useRef<HTMLButtonElement | null>(null);
+  const tabsStripRef = useRef<HTMLDivElement | null>(null);
   const [splitLayout, setSplitLayout] = useState<SplitLayout>(() => {
     try {
       return localStorage.getItem('k6lab.sandbox.layout') === 'vertical' ? 'vertical' : 'horizontal';
@@ -1064,6 +1135,13 @@ export function SandboxPage() {
   const loadSeqRef = useRef(0);
   const runSeqRef = useRef(0);
 
+  const { data: initData, isLoading } = useQuery({
+    queryKey: ['sandbox-init'],
+    queryFn: () => apiFetch('/api/v1/sandbox/init'),
+  });
+
+  const canRun = Boolean(initData?.k6Version) && Object.keys(files).length > 0;
+
   const liveStateRef = useRef({
     files,
     entry,
@@ -1077,6 +1155,7 @@ export function SandboxPage() {
     envText,
     starting,
     running,
+    canRun,
   });
   liveStateRef.current = {
     files,
@@ -1091,6 +1170,7 @@ export function SandboxPage() {
     envText,
     starting,
     running,
+    canRun,
   };
 
   // Модальные окна
@@ -1177,6 +1257,7 @@ export function SandboxPage() {
       setEnvText(envStr);
       setSaveName(tpl.suggestedName);
       setSaveDesc(tpl.title);
+      setFileFilter('');
       setDirty(false);
       setExamplesModal(false);
       toast.success(`Загружен пример: «${tpl.title}»`);
@@ -1185,11 +1266,6 @@ export function SandboxPage() {
   );
 
   const preselectExample = searchParams.get('example') || '';
-
-  const { data: initData, isLoading } = useQuery({
-    queryKey: ['sandbox-init'],
-    queryFn: () => apiFetch('/api/v1/sandbox/init'),
-  });
 
   const loadScriptById = useCallback(
     async (idStr: string) => {
@@ -1207,6 +1283,7 @@ export function SandboxPage() {
         setCurrentPath('main.js');
         setExecFn('default');
         setEnvText('');
+        setFileFilter('');
         setDirty(false);
         return;
       }
@@ -1241,6 +1318,7 @@ export function SandboxPage() {
         setCurrentPath(ent);
         setExecFn('default');
         setEnvText(envStr);
+        setFileFilter('');
         setDirty(false);
       } catch (err: any) {
         if (mySeq === loadSeqRef.current) toast.error(err.message);
@@ -1370,7 +1448,7 @@ export function SandboxPage() {
 
   const handleRun = useCallback(async () => {
     const st = liveStateRef.current;
-    if (st.starting || st.running) return;
+    if (st.starting || st.running || !st.canRun) return;
 
     const mySeq = ++runSeqRef.current;
     const vus = clampInt(st.vusStr, 1, 50, 1);
@@ -1458,12 +1536,64 @@ export function SandboxPage() {
   );
 
   useEffect(() => {
+    const strip = tabsStripRef.current;
+    if (!strip) return;
+    const activeEl = strip.querySelector<HTMLElement>('[data-active-tab="true"]');
+    activeEl?.scrollIntoView({ block: 'nearest', inline: 'nearest', behavior: 'smooth' });
+  }, [currentPath]);
+
+  useEffect(() => {
+    if (!filesDrawerOpen && !configDrawerOpen) return;
+    const onMouseDown = (e: MouseEvent) => {
+      if (openModalStack.length > 0) return;
+      const target = e.target as Node | null;
+      if (!target) return;
+      if (
+        filesDrawerOpen &&
+        !filesDrawerRef.current?.contains(target) &&
+        !filesToggleRef.current?.contains(target)
+      ) {
+        setFilesDrawerOpen(false);
+      }
+      if (
+        configDrawerOpen &&
+        !configDrawerRef.current?.contains(target) &&
+        !configToggleRef.current?.contains(target)
+      ) {
+        setConfigDrawerOpen(false);
+      }
+    };
+    const onKeyDown = (e: KeyboardEvent) => {
+      if (e.key !== 'Escape' || e.defaultPrevented || openModalStack.length > 0) return;
+      if (filesDrawerOpen) {
+        e.preventDefault();
+        setFilesDrawerOpen(false);
+      } else if (configDrawerOpen) {
+        e.preventDefault();
+        setConfigDrawerOpen(false);
+      }
+    };
+    window.addEventListener('mousedown', onMouseDown);
+    window.addEventListener('keydown', onKeyDown);
+    return () => {
+      window.removeEventListener('mousedown', onMouseDown);
+      window.removeEventListener('keydown', onKeyDown);
+    };
+  }, [filesDrawerOpen, configDrawerOpen]);
+
+  useEffect(() => {
     const onKeyDown = (e: KeyboardEvent) => {
       if (e.defaultPrevented || openModalStack.length > 0) return;
       if ((e.ctrlKey || e.metaKey) && e.key === 'Enter') {
+        if (!liveStateRef.current.canRun || liveStateRef.current.running || liveStateRef.current.starting) return;
         e.preventDefault();
-        handleRun();
-      } else if ((e.ctrlKey || e.metaKey) && (e.key === 's' || e.key === 'S' || e.key === 'ы' || e.key === 'Ы')) {
+        void handleRun();
+      } else if (
+        (e.ctrlKey || e.metaKey) &&
+        !e.altKey &&
+        !e.shiftKey &&
+        (e.code === 'KeyS' || e.key === 's' || e.key === 'S' || e.key === 'ы' || e.key === 'Ы')
+      ) {
         e.preventDefault();
         setSaveModal(true);
       }
@@ -1523,6 +1653,22 @@ export function SandboxPage() {
     setDirty(true);
   };
 
+  const requestDeleteFile = async (p: string) => {
+    if (Object.keys(liveStateRef.current.files).length <= 1) return;
+    const target = liveStateRef.current.files[p];
+    const hasContent = Boolean(target?.b64) || Boolean(target?.text && target.text.trim().length > 0);
+    if (hasContent) {
+      const ok = await confirm({
+        title: 'Удалить файл из сценария?',
+        message: `Файл «${p}» будет удалён из текущей рабочей области отладчика.`,
+        confirmText: 'Удалить файл',
+        variant: 'danger',
+      });
+      if (!ok) return;
+    }
+    deleteFile(p);
+  };
+
   const handleSave = async (e: React.FormEvent) => {
     e.preventDefault();
     setSaving(true);
@@ -1568,13 +1714,15 @@ export function SandboxPage() {
   if (isLoading) return <Spinner label="Загрузка отладчика…" />;
 
   const fileKeys = Object.keys(files).sort();
+  const filteredDrawerFiles = fileFilter.trim()
+    ? fileKeys.filter((p) => p.toLowerCase().includes(fileFilter.trim().toLowerCase()))
+    : fileKeys;
   const curFile = files[currentPath];
   const isBinary = curFile && curFile.text === null && curFile.b64 !== null;
   const k6Flags: any[] = initData?.k6Flags || [];
   const envCount = Object.keys(parseEnvFromText(envText)).length;
   const activeFlagsCount = selectedFlags.length + (httpDebug ? 1 : 0);
   const configBadgeCount = envCount + activeFlagsCount;
-  const canRun = Boolean(initData?.k6Version) && fileKeys.length > 0;
   const isHorizontal = splitLayout === 'horizontal';
 
   return (
@@ -1598,7 +1746,12 @@ export function SandboxPage() {
             onChange={async (e) => {
               const v = e.target.value;
               if (v === selectedScriptId) return;
-              const ok = await confirmDiscardIfDirty(dirty, confirm);
+              const ok = await confirmDiscardIfDirty(dirty, confirm, {
+                title: 'Несохранённые правки в отладчике',
+                message:
+                  'Текущие изменения файлов и переменных окружения в песочнице не сохранены. Переключить сценарий и потерять правки?',
+                confirmText: 'Переключить без сохранения',
+              });
               if (!ok) return;
               setSelectedScriptId(v);
               void loadScriptById(v);
@@ -1716,6 +1869,7 @@ export function SandboxPage() {
           </div>
 
           <Button
+            ref={configToggleRef}
             variant={configDrawerOpen ? 'secondary' : 'outline'}
             size="sm"
             onClick={() => setConfigDrawerOpen((v) => !v)}
@@ -1742,10 +1896,11 @@ export function SandboxPage() {
               loading={starting}
               disabled={!canRun}
               onClick={handleRun}
-              title="Ctrl+Enter"
+              title="Запустить отладку сценария (Ctrl+Enter)"
             >
               <Play className="h-3.5 w-3.5 fill-current" />
-              Запустить отладку ({vusStr || '1'} VU)
+              <span>Запустить отладку ({vusStr || '1'} VU)</span>
+              <span className="hidden 2xl:inline font-mono text-[10px] opacity-85">(Ctrl+Enter)</span>
             </Button>
           )}
 
@@ -1756,7 +1911,7 @@ export function SandboxPage() {
               if (!existingScript && !saveName) setSaveName('');
               setSaveModal(true);
             }}
-            title="Ctrl+S"
+            title="Сохранить сценарий (Ctrl+S)"
           >
             <Save className="h-3.5 w-3.5" />
             {existingScript ? 'Сохранить версию' : 'Сохранить в скрипт'}
@@ -1776,78 +1931,93 @@ export function SandboxPage() {
 
       {/* Выдвижная компактная панель ENV и флагов k6 */}
       {configDrawerOpen && (
-        <Card className="p-3 text-xs">
-          <div className="grid grid-cols-1 lg:grid-cols-12 gap-3">
-            <div className="lg:col-span-6 space-y-1">
-              <div className="flex items-center justify-between">
-                <label className="font-semibold text-slate-700 dark:text-slate-200">
-                  Переменные окружения (KEY=VALUE)
-                </label>
-                <span className="text-[11px] text-slate-400">
-                  Поддерживаются секреты <code className="font-mono">{'${secret:NAME}'}</code>
-                </span>
-              </div>
-              <Textarea
-                rows={3}
-                value={envText}
-                onChange={(e) => {
-                  liveStateRef.current.envText = e.target.value;
-                  setEnvText(e.target.value);
-                  setDirty(true);
-                }}
-                placeholder={'BASE_URL=http://stand.example\nAPI_USER=test'}
-                className="font-mono text-xs"
-              />
+        <div ref={configDrawerRef}>
+          <Card className="p-3 text-xs">
+            <div className="flex items-center justify-between gap-2 mb-2 pb-1.5 border-b border-slate-100 dark:border-[#1e283c]">
+              <span className="font-semibold text-slate-800 dark:text-slate-100">
+                Параметры запуска: переменные окружения и флаги k6
+              </span>
+              <button
+                type="button"
+                onClick={() => setConfigDrawerOpen(false)}
+                title="Скрыть панель (Esc)"
+                className="rounded-md p-1 text-slate-400 hover:bg-slate-100 hover:text-slate-700 dark:hover:bg-[#1c263a] dark:hover:text-slate-200 cursor-pointer"
+              >
+                <X className="h-3.5 w-3.5" />
+              </button>
             </div>
-
-            <div className="lg:col-span-6 space-y-2">
-              <div>
-                <label className="block font-semibold text-slate-700 dark:text-slate-200 mb-1">
-                  Инспекция HTTP-трафика
-                </label>
-                <Select
-                  value={httpDebug}
-                  onChange={(e) => handleChangeHttpDebug(e.target.value)}
-                  className="h-8 text-xs"
-                >
-                  <option value="">Выключена</option>
-                  <option value="HTTP_DEBUG">Заголовки запросов и ответов (--http-debug)</option>
-                  <option value="HTTP_DEBUG_FULL">Заголовки и тела (--http-debug=full)</option>
-                </Select>
-              </div>
-
-              {k6Flags.length > 0 && (
-                <div className="flex flex-wrap gap-x-4 gap-y-1.5 pt-0.5">
-                  {k6Flags.map((fl: any) => {
-                    const checked = selectedFlags.includes(fl.name);
-                    return (
-                      <label
-                        key={fl.name}
-                        title={fl.description}
-                        className="inline-flex items-center gap-1.5 cursor-pointer"
-                      >
-                        <input
-                          type="checkbox"
-                          checked={checked}
-                          onChange={(e) => {
-                            const next = e.target.checked
-                              ? [...liveStateRef.current.selectedFlags, fl.name]
-                              : liveStateRef.current.selectedFlags.filter((x) => x !== fl.name);
-                            liveStateRef.current.selectedFlags = next;
-                            setSelectedFlags(next);
-                          }}
-                          className="rounded border-slate-300"
-                        />
-                        <span className="font-medium text-slate-800 dark:text-slate-200">{fl.title}</span>
-                        <code className="text-[10px] text-slate-400 font-mono">{fl.arg}</code>
-                      </label>
-                    );
-                  })}
+            <div className="grid grid-cols-1 lg:grid-cols-12 gap-3">
+              <div className="lg:col-span-6 space-y-1">
+                <div className="flex items-center justify-between">
+                  <label className="font-semibold text-slate-700 dark:text-slate-200">
+                    Переменные окружения (KEY=VALUE)
+                  </label>
+                  <span className="text-[11px] text-slate-400">
+                    Поддерживаются секреты <code className="font-mono">{'${secret:NAME}'}</code>
+                  </span>
                 </div>
-              )}
+                <Textarea
+                  rows={3}
+                  value={envText}
+                  onChange={(e) => {
+                    liveStateRef.current.envText = e.target.value;
+                    setEnvText(e.target.value);
+                    setDirty(true);
+                  }}
+                  placeholder={'BASE_URL=http://stand.example\nAPI_USER=test'}
+                  className="font-mono text-xs"
+                />
+              </div>
+
+              <div className="lg:col-span-6 space-y-2">
+                <div>
+                  <label className="block font-semibold text-slate-700 dark:text-slate-200 mb-1">
+                    Инспекция HTTP-трафика
+                  </label>
+                  <Select
+                    value={httpDebug}
+                    onChange={(e) => handleChangeHttpDebug(e.target.value)}
+                    className="h-8 text-xs"
+                  >
+                    <option value="">Выключена</option>
+                    <option value="HTTP_DEBUG">Заголовки запросов и ответов (--http-debug)</option>
+                    <option value="HTTP_DEBUG_FULL">Заголовки и тела (--http-debug=full)</option>
+                  </Select>
+                </div>
+
+                {k6Flags.length > 0 && (
+                  <div className="flex flex-wrap gap-x-4 gap-y-1.5 pt-0.5">
+                    {k6Flags.map((fl: any) => {
+                      const checked = selectedFlags.includes(fl.name);
+                      return (
+                        <label
+                          key={fl.name}
+                          title={fl.description}
+                          className="inline-flex items-center gap-1.5 cursor-pointer"
+                        >
+                          <input
+                            type="checkbox"
+                            checked={checked}
+                            onChange={(e) => {
+                              const next = e.target.checked
+                                ? [...liveStateRef.current.selectedFlags, fl.name]
+                                : liveStateRef.current.selectedFlags.filter((x) => x !== fl.name);
+                              liveStateRef.current.selectedFlags = next;
+                              setSelectedFlags(next);
+                            }}
+                            className="rounded border-slate-300"
+                          />
+                          <span className="font-medium text-slate-800 dark:text-slate-200">{fl.title}</span>
+                          <code className="text-[10px] text-slate-400 font-mono">{fl.arg}</code>
+                        </label>
+                      );
+                    })}
+                  </div>
+                )}
+              </div>
             </div>
-          </div>
-        </Card>
+          </Card>
+        </div>
       )}
 
       {/* Сплит-пространство: Monaco Editor + Консоль / HTTP-инспектор */}
@@ -1878,23 +2048,45 @@ export function SandboxPage() {
           )}
         >
           {/* Файловая панель вкладок редактора */}
-          <div className="flex items-center justify-between gap-2 border-b border-slate-200 bg-slate-50/80 px-2 py-1 dark:border-[#1e283c] dark:bg-[#0e1420]">
-            <div className="flex items-center gap-1 overflow-x-auto min-w-0 py-0.5">
-              <button
-                type="button"
-                onClick={() => setFilesDrawerOpen((v) => !v)}
-                title="Показать / скрыть список файлов и зону загрузки"
+          <div className="flex items-center gap-1.5 border-b border-slate-200 bg-slate-50/80 px-2 py-1 dark:border-[#1e283c] dark:bg-[#0e1420]">
+            <button
+              ref={filesToggleRef}
+              type="button"
+              aria-expanded={filesDrawerOpen}
+              onClick={() => setFilesDrawerOpen((v) => !v)}
+              title="Показать / скрыть дерево файлов и быстрый поиск"
+              className={cn(
+                'inline-flex items-center gap-1.5 rounded-md px-2 py-1 text-xs font-medium shrink-0 cursor-pointer transition-colors',
+                filesDrawerOpen
+                  ? 'bg-indigo-600 text-white dark:bg-indigo-500'
+                  : 'bg-white text-slate-700 ring-1 ring-inset ring-slate-200/90 hover:bg-slate-100 dark:bg-[#151d2c] dark:text-slate-200 dark:ring-[#25324a] dark:hover:bg-[#1c263a]'
+              )}
+            >
+              <FolderTree className="h-3.5 w-3.5" />
+              {fileKeys.length >= 6 && <span className="hidden sm:inline">Файлы</span>}
+              <span
                 className={cn(
-                  'inline-flex items-center gap-1 rounded-md px-2 py-1 text-xs font-medium shrink-0 cursor-pointer transition-colors',
+                  'rounded px-1.5 text-[10px] font-semibold tabular-nums',
                   filesDrawerOpen
-                    ? 'bg-indigo-600 text-white dark:bg-indigo-500'
-                    : 'text-slate-600 hover:bg-slate-200/70 dark:text-slate-300 dark:hover:bg-[#1c263a]'
+                    ? 'bg-white/20 text-white'
+                    : 'bg-slate-100 text-slate-600 dark:bg-[#1e283d] dark:text-slate-300'
                 )}
               >
-                <FolderTree className="h-3.5 w-3.5" />
-                <span className="tabular-nums">{fileKeys.length}</span>
-              </button>
+                {fileKeys.length}
+              </span>
+              <ChevronDown className={cn('h-3 w-3 opacity-75 transition-transform', filesDrawerOpen && 'rotate-180')} />
+            </button>
 
+            <div
+              ref={tabsStripRef}
+              onWheel={(e) => {
+                const strip = tabsStripRef.current;
+                if (strip && Math.abs(e.deltaY) > Math.abs(e.deltaX) && strip.scrollWidth > strip.clientWidth) {
+                  strip.scrollLeft += e.deltaY;
+                }
+              }}
+              className="flex flex-1 items-center gap-1 overflow-x-auto scroll-smooth min-w-0 py-0.5"
+            >
               {fileKeys.map((p) => {
                 const active = p === currentPath;
                 const isEnt = p === entry;
@@ -1902,7 +2094,9 @@ export function SandboxPage() {
                 return (
                   <div
                     key={p}
+                    data-active-tab={active ? 'true' : undefined}
                     onClick={() => setCurrentPath(p)}
+                    title={p}
                     className={cn(
                       'group inline-flex items-center gap-1.5 rounded-md px-2.5 py-1 text-xs font-mono shrink-0 cursor-pointer border transition-colors',
                       active
@@ -1932,16 +2126,16 @@ export function SandboxPage() {
                         />
                       </button>
                     )}
-                    <span>{p}</span>
+                    <span className="max-w-48 truncate">{p}</span>
                     {fileKeys.length > 1 && (
                       <button
                         type="button"
                         onClick={(ev) => {
                           ev.stopPropagation();
-                          deleteFile(p);
+                          void requestDeleteFile(p);
                         }}
-                        title={`Удалить ${p}`}
-                        className="text-slate-400 hover:text-rose-500 cursor-pointer"
+                        title={`Удалить файл ${p}`}
+                        className="text-slate-400 hover:text-rose-500 cursor-pointer opacity-70 group-hover:opacity-100"
                       >
                         <X className="h-3 w-3" />
                       </button>
@@ -1949,18 +2143,20 @@ export function SandboxPage() {
                   </div>
                 );
               })}
+            </div>
 
+            <div className="flex items-center gap-1 shrink-0 pl-1.5 border-l border-slate-200 dark:border-[#1e283c]">
               <button
                 type="button"
                 onClick={() => setNewFileModal(true)}
-                title="Создать файл"
-                className="inline-flex items-center justify-center rounded-md p-1 text-slate-500 hover:bg-slate-200/70 hover:text-slate-800 dark:text-slate-400 dark:hover:bg-[#1c263a] dark:hover:text-slate-100 shrink-0 cursor-pointer"
+                title="Создать новый файл"
+                className="inline-flex items-center justify-center rounded-md p-1 text-slate-500 hover:bg-slate-200/70 hover:text-slate-800 dark:text-slate-400 dark:hover:bg-[#1c263a] dark:hover:text-slate-100 cursor-pointer"
               >
                 <FilePlus className="h-3.5 w-3.5" />
               </button>
               <label
                 title="Импортировать локальные файлы (JS, JSON, CSV, сертификаты)"
-                className="inline-flex items-center justify-center rounded-md p-1 text-slate-500 hover:bg-slate-200/70 hover:text-slate-800 dark:text-slate-400 dark:hover:bg-[#1c263a] dark:hover:text-slate-100 shrink-0 cursor-pointer"
+                className="inline-flex items-center justify-center rounded-md p-1 text-slate-500 hover:bg-slate-200/70 hover:text-slate-800 dark:text-slate-400 dark:hover:bg-[#1c263a] dark:hover:text-slate-100 cursor-pointer"
               >
                 <Upload className="h-3.5 w-3.5" />
                 <input
@@ -1975,75 +2171,138 @@ export function SandboxPage() {
                   }}
                 />
               </label>
+              <span className="hidden md:inline font-mono text-[11px] text-slate-400 pl-1 pr-0.5">
+                Ctrl+Enter · Ctrl+S
+              </span>
             </div>
-
-            <span className="hidden sm:inline font-mono text-[11px] text-slate-400 shrink-0 pr-1">
-              Ctrl+Enter · Ctrl+S
-            </span>
           </div>
 
           {/* Раскрываемый менеджер файлов проекта */}
           {filesDrawerOpen && (
-            <div className="border-b border-slate-200 bg-slate-50/40 px-3 py-2 text-xs dark:border-[#1e283c] dark:bg-[#0d121d]">
-              <div className="flex flex-wrap items-center justify-between gap-2 mb-1.5">
-                <span className="text-[11px] text-slate-500 dark:text-slate-400">
-                  ★ — основной файл запуска ({entry}). Перетащите сюда модули, CSV или сертификаты.
-                </span>
-                <Button variant="outline" size="xs" onClick={() => setNewFileModal(true)}>
-                  <FilePlus className="h-3 w-3" />
-                  Новый файл
-                </Button>
-              </div>
-              <div className="flex flex-wrap gap-1.5">
-                {fileKeys.map((p) => {
-                  const canBeEntry = JS_EXT.test(p);
-                  return (
-                    <div
-                      key={p}
-                      onClick={() => setCurrentPath(p)}
-                      className={cn(
-                        'inline-flex items-center gap-1.5 rounded-lg border px-2.5 py-1 font-mono text-xs cursor-pointer',
-                        p === currentPath
-                          ? 'border-indigo-300 bg-indigo-50 text-indigo-800 dark:border-indigo-500/40 dark:bg-indigo-500/15 dark:text-indigo-200'
-                          : 'border-slate-200 bg-white text-slate-700 dark:border-[#243047] dark:bg-[#131a28] dark:text-slate-300'
-                      )}
-                    >
-                      {canBeEntry && (
+            <div
+              ref={filesDrawerRef}
+              className="border-b border-slate-200 bg-slate-50/60 px-3 py-2.5 text-xs dark:border-[#1e283c] dark:bg-[#0d121d]"
+            >
+              <div className="flex flex-wrap items-center justify-between gap-2 mb-2">
+                <div className="flex flex-wrap items-center gap-2 min-w-0">
+                  <span className="text-[11px] text-slate-500 dark:text-slate-400">
+                    Файлов: <strong className="text-slate-800 dark:text-slate-200 tabular-nums">{fileKeys.length}</strong>{' '}
+                    · ★ запуск: <code className="font-mono text-slate-700 dark:text-slate-200">{entry}</code>
+                  </span>
+                  {fileKeys.length >= 6 && (
+                    <div className="relative w-52 sm:w-64">
+                      <Search className="h-3 w-3 text-slate-400 absolute left-2.5 top-1/2 -translate-y-1/2 pointer-events-none" />
+                      <Input
+                        autoFocus
+                        value={fileFilter}
+                        onChange={(e) => setFileFilter(e.target.value)}
+                        onKeyDown={(e) => {
+                          if (e.key === 'Escape' && fileFilter) {
+                            e.preventDefault();
+                            e.stopPropagation();
+                            setFileFilter('');
+                          }
+                        }}
+                        placeholder={`Фильтр файлов (${fileKeys.length})…`}
+                        className="pl-7 pr-6 h-7 text-xs font-mono"
+                      />
+                      {fileFilter && (
                         <button
                           type="button"
-                          onClick={(ev) => {
-                            ev.stopPropagation();
-                            liveStateRef.current.entry = p;
-                            setEntry(p);
-                            setDirty(true);
-                          }}
-                          className="cursor-pointer"
+                          onClick={() => setFileFilter('')}
+                          title="Очистить фильтр (Esc)"
+                          className="absolute right-2 top-1/2 -translate-y-1/2 text-slate-400 hover:text-slate-600 dark:hover:text-slate-200 cursor-pointer"
                         >
-                          <Star
-                            className={cn(
-                              'h-3 w-3',
-                              p === entry ? 'text-amber-500 fill-amber-500' : 'text-slate-300'
-                            )}
-                          />
-                        </button>
-                      )}
-                      <span>{p}</span>
-                      {fileKeys.length > 1 && (
-                        <button
-                          type="button"
-                          onClick={(ev) => {
-                            ev.stopPropagation();
-                            deleteFile(p);
-                          }}
-                          className="text-slate-400 hover:text-rose-500 cursor-pointer"
-                        >
-                          <Trash2 className="h-3 w-3" />
+                          <X className="h-3 w-3" />
                         </button>
                       )}
                     </div>
-                  );
-                })}
+                  )}
+                </div>
+                <div className="flex items-center gap-1.5">
+                  <Button variant="outline" size="xs" onClick={() => setNewFileModal(true)}>
+                    <FilePlus className="h-3 w-3" />
+                    Новый файл
+                  </Button>
+                  <button
+                    type="button"
+                    onClick={() => setFilesDrawerOpen(false)}
+                    title="Скрыть список файлов (Esc)"
+                    className="rounded-md p-1 text-slate-400 hover:bg-slate-200/70 hover:text-slate-700 dark:hover:bg-[#1c263a] dark:hover:text-slate-200 cursor-pointer"
+                  >
+                    <X className="h-3.5 w-3.5" />
+                  </button>
+                </div>
               </div>
+
+              {filteredDrawerFiles.length === 0 ? (
+                <div className="flex items-center justify-between gap-2 rounded-lg border border-slate-200 bg-white px-3 py-2 text-xs text-slate-500 dark:border-[#243047] dark:bg-[#131a28] dark:text-slate-400">
+                  <span>По запросу «{fileFilter}» файлы не найдены.</span>
+                  <Button variant="outline" size="xs" onClick={() => setFileFilter('')}>
+                    Сбросить фильтр
+                  </Button>
+                </div>
+              ) : (
+                <div className="flex flex-wrap gap-1.5 max-h-56 overflow-y-auto pr-0.5">
+                  {filteredDrawerFiles.map((p) => {
+                    const canBeEntry = JS_EXT.test(p);
+                    const fObj = files[p];
+                    const fIsBin = Boolean(fObj && fObj.text === null && fObj.b64 !== null);
+                    return (
+                      <div
+                        key={p}
+                        onClick={() => setCurrentPath(p)}
+                        className={cn(
+                          'inline-flex items-center gap-1.5 rounded-lg border px-2.5 py-1 font-mono text-xs cursor-pointer transition-colors',
+                          p === currentPath
+                            ? 'border-indigo-300 bg-indigo-50 text-indigo-800 font-semibold dark:border-indigo-500/40 dark:bg-indigo-500/15 dark:text-indigo-200'
+                            : 'border-slate-200 bg-white text-slate-700 hover:bg-slate-50 dark:border-[#243047] dark:bg-[#131a28] dark:text-slate-300 dark:hover:bg-[#182134]'
+                        )}
+                      >
+                        {canBeEntry && (
+                          <button
+                            type="button"
+                            onClick={(ev) => {
+                              ev.stopPropagation();
+                              liveStateRef.current.entry = p;
+                              setEntry(p);
+                              setDirty(true);
+                            }}
+                            title={p === entry ? 'Основной файл запуска' : 'Сделать основным файлом запуска'}
+                            className="cursor-pointer"
+                          >
+                            <Star
+                              className={cn(
+                                'h-3 w-3',
+                                p === entry ? 'text-amber-500 fill-amber-500' : 'text-slate-300 dark:text-slate-600'
+                              )}
+                            />
+                          </button>
+                        )}
+                        <span>{p}</span>
+                        {fIsBin && (
+                          <span className="rounded bg-slate-100 px-1 text-[10px] font-sans text-slate-500 dark:bg-[#1e283d] dark:text-slate-400">
+                            bin
+                          </span>
+                        )}
+                        {fileKeys.length > 1 && (
+                          <button
+                            type="button"
+                            onClick={(ev) => {
+                              ev.stopPropagation();
+                              void requestDeleteFile(p);
+                            }}
+                            title={`Удалить ${p}`}
+                            className="text-slate-400 hover:text-rose-500 cursor-pointer"
+                          >
+                            <Trash2 className="h-3 w-3" />
+                          </button>
+                        )}
+                      </div>
+                    );
+                  })}
+                </div>
+              )}
             </div>
           )}
 
@@ -2213,7 +2472,12 @@ export function SandboxPage() {
                       size="sm"
                       variant="primary"
                       onClick={async () => {
-                        const ok = await confirmDiscardIfDirty(dirty, confirm);
+                        const ok = await confirmDiscardIfDirty(dirty, confirm, {
+                          title: 'Несохранённые правки в отладчике',
+                          message:
+                            'Текущие изменения файлов и переменных окружения в песочнице не сохранены. Загрузить пример и потерять правки?',
+                          confirmText: 'Загрузить пример',
+                        });
                         if (!ok) return;
                         applyExampleTemplate(ex);
                       }}

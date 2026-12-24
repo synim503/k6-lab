@@ -5,22 +5,35 @@ import { apiFetch } from '@/lib/api';
 import { Badge, Button, Input, Modal, Select, Switch } from '@/components/ui/primitives';
 import { HostKeyConfirmModal } from '@/components/shared/HostKeyConfirmModal';
 import { useConfirm } from '@/components/ui/ConfirmContext';
+import { requestGuardedNavigate } from '@/hooks/useUnsavedChangesGuard';
 import { cn } from '@/lib/utils';
 import { useAuth } from '@/context/AuthContext';
 import type { HostKeyPromptState } from '@/types/domain';
 import {
+  AlertTriangle,
   BarChart3,
   Bug,
+  CheckCircle2,
   CloudUpload,
   Code2,
+  Download,
   FileCode2,
   GitBranch,
+  Info,
   Play,
   RefreshCw,
   Sliders,
   Trash2,
+  X,
 } from 'lucide-react';
 import { toast } from 'sonner';
+
+interface HeadNotice {
+  tone: 'success' | 'info' | 'danger';
+  text: string;
+  versionId?: number;
+  versionNumber?: number;
+}
 
 export function ScriptHead({
   script,
@@ -52,9 +65,15 @@ export function ScriptHead({
   const [bindScript, setBindScript] = useState(true);
   const [commitMessage, setCommitMessage] = useState('');
   const [pushing, setPushing] = useState(false);
+  const [pushModalError, setPushModalError] = useState<string | null>(null);
   const [refreshingRefs, setRefreshingRefs] = useState(false);
   const [extraRefs, setExtraRefs] = useState<any[] | null>(null);
   const [hostKeyPrompt, setHostKeyPrompt] = useState<HostKeyPromptState | null>(null);
+  const [headNotice, setHeadNotice] = useState<HeadNotice | null>(null);
+
+  useEffect(() => {
+    setHeadNotice(null);
+  }, [script.id]);
 
   const { data: scriptsCatalog } = useQuery({
     queryKey: ['scripts'],
@@ -65,9 +84,16 @@ export function ScriptHead({
   const cachedScriptDetail = qc
     .getQueriesData<any>({ queryKey: ['script', String(script.id)] })
     .map(([, d]) => d)
-    .find((d) => d?.latestVersion);
+    .find((d) => d?.latestVersion || d?.activeRuns);
   const catalogItem = (scriptsCatalog?.items || []).find((s: any) => Number(s.id) === Number(script.id));
   const latestVersion = cachedScriptDetail?.latestVersion || catalogItem?.latestVersion || null;
+  const hasActiveRun = Boolean(
+    catalogItem?.activeRun || (cachedScriptDetail?.activeRuns && cachedScriptDetail.activeRuns.length > 0)
+  );
+
+  const cachedRouteVer = routeVid
+    ? qc.getQueryData<any>(['script-version', String(script.id), String(routeVid)])?.version
+    : null;
 
   const { data: gitMeta, isLoading: loadingBackupMeta } = useQuery({
     queryKey: ['git-backup'],
@@ -75,14 +101,55 @@ export function ScriptHead({
     enabled: pushOpen && isAdmin,
   });
 
-  const { data: gitReposFallback, isLoading: loadingReposFallback } = useQuery({
-    queryKey: ['git-repos'],
-    queryFn: () => apiFetch('/api/v1/git-repos'),
-    enabled: pushOpen && !isAdmin,
+  const gitPullMut = useMutation({
+    mutationFn: () => apiFetch(`/api/v1/scripts/${script.id}/git-latest`, { method: 'POST' }),
+    onMutate: () => setHeadNotice(null),
+    onSuccess: (res: any) => {
+      const pulledVer = res?.version;
+      const prevVid = latestVersion?.id != null ? Number(latestVersion.id) : null;
+      const nextVid = pulledVer?.id != null ? Number(pulledVer.id) : null;
+      const shortCommit = pulledVer?.commitHash ? String(pulledVer.commitHash).slice(0, 8) : '';
+      const isAlreadyUpToDate = prevVid !== null && nextVid !== null && prevVid === nextVid;
+
+      qc.invalidateQueries({ queryKey: ['script', String(script.id)] });
+      qc.invalidateQueries({ queryKey: ['script-version', String(script.id)] });
+      qc.invalidateQueries({ queryKey: ['script-load', String(script.id)] });
+      qc.invalidateQueries({ queryKey: ['script-run-init', String(script.id)] });
+      qc.invalidateQueries({ queryKey: ['scripts'] });
+
+      if (isAlreadyUpToDate) {
+        const msg = `Ветка ${script.gitBranch || 'Git'} актуальна — новых коммитов нет (активна v${pulledVer.number}${
+          shortCommit ? ` · ${shortCommit}` : ''
+        })`;
+        setHeadNotice({ tone: 'info', text: msg });
+        toast.info(msg);
+      } else {
+        const msg = `Подтянут новый коммит${shortCommit ? ` ${shortCommit}` : ''} из ${
+          script.gitBranch || 'Git'
+        } → активирована версия v${pulledVer?.number ?? '?'}`;
+        setHeadNotice({
+          tone: 'success',
+          text: msg,
+          versionId: nextVid ?? undefined,
+          versionNumber: pulledVer?.number,
+        });
+        toast.success(msg);
+      }
+    },
+    onError: (err: any) => {
+      if (err?.data?.hostKeyRequired) {
+        setHostKeyPrompt(err.data);
+      } else {
+        const msg = err?.message || 'Не удалось синхронизировать ветку Git';
+        setHeadNotice({ tone: 'danger', text: `Ошибка синхронизации с Git: ${msg}` });
+        toast.error(msg);
+      }
+    },
   });
 
   const deleteMut = useMutation({
     mutationFn: () => apiFetch(`/api/v1/scripts/${script.id}/delete`, { method: 'POST' }),
+    onMutate: () => setHeadNotice(null),
     onSuccess: () => {
       toast.success('Скрипт удалён');
       qc.invalidateQueries({ queryKey: ['scripts'] });
@@ -90,16 +157,19 @@ export function ScriptHead({
       qc.invalidateQueries({ queryKey: ['schedule'] });
       navigate('/scripts');
     },
-    onError: (err: any) => toast.error(err.message),
+    onError: (err: any) => {
+      const msg = err?.message || 'Не удалось удалить скрипт';
+      setHeadNotice({ tone: 'danger', text: msg });
+      toast.error(msg);
+    },
   });
 
-  const loadingMeta = isAdmin ? loadingBackupMeta : loadingReposFallback;
-  const repos: any[] = isAdmin ? gitMeta?.repos || [] : gitReposFallback?.items || [];
+  const repos: any[] = gitMeta?.repos || [];
 
   useEffect(() => {
-    if (!pushOpen || (isAdmin ? !gitMeta : !gitReposFallback)) return;
-    const availRepos: any[] = isAdmin ? gitMeta?.repos || [] : gitReposFallback?.items || [];
-    const cfg = isAdmin ? gitMeta?.config : null;
+    if (!pushOpen || !isAdmin || !gitMeta) return;
+    const availRepos: any[] = gitMeta?.repos || [];
+    const cfg = gitMeta?.config;
     if (script.gitRepoId && availRepos.some((r) => r.id === script.gitRepoId)) {
       setRepoId(String(script.gitRepoId));
       setBranch(script.gitBranch || 'main');
@@ -117,7 +187,8 @@ export function ScriptHead({
       setMode('FULL_BACKUP');
     }
     setExtraRefs(null);
-  }, [pushOpen, isAdmin, gitMeta, gitReposFallback, script.gitRepoId, script.gitBranch]);
+    setPushModalError(null);
+  }, [pushOpen, isAdmin, gitMeta, script.gitRepoId, script.gitBranch]);
 
   const selectedRepo = repos.find((r) => String(r.id) === repoId);
   const branchOptions: string[] = (extraRefs ?? selectedRepo?.cachedRefs ?? [])
@@ -127,13 +198,19 @@ export function ScriptHead({
   const handleRefreshRefs = async () => {
     if (!repoId) return;
     setRefreshingRefs(true);
+    setPushModalError(null);
     try {
       const res = await apiFetch(`/api/v1/git-repos/${repoId}/refresh`, { method: 'POST' });
       setExtraRefs(res.refs || []);
       toast.success('Список веток обновлён');
     } catch (err: any) {
-      if (err?.data?.hostKeyRequired) setHostKeyPrompt(err.data);
-      else toast.error(err.message);
+      if (err?.data?.hostKeyRequired) {
+        setHostKeyPrompt(err.data);
+      } else {
+        const msg = err?.message || 'Не удалось обновить список веток';
+        setPushModalError(msg);
+        toast.error(msg);
+      }
     } finally {
       setRefreshingRefs(false);
     }
@@ -142,23 +219,38 @@ export function ScriptHead({
   const handlePushToGit = async (e?: React.FormEvent) => {
     if (e) e.preventDefault();
     if (!repoId) {
+      setPushModalError('Выберите Git-репозиторий');
       toast.error('Выберите Git-репозиторий');
       return;
     }
     setPushing(true);
+    setPushModalError(null);
     try {
+      const targetBranch = branch.trim() || 'main';
       const res = await apiFetch(`/api/v1/scripts/${script.id}/push-git`, {
         method: 'POST',
         body: {
           repoId: Number(repoId),
-          branch: branch.trim() || 'main',
+          branch: targetBranch,
           subdir: subdir.trim(),
           mode,
           commitMessage: commitMessage.trim(),
           bindScript: mode === 'CODE_ONLY' ? bindScript : false,
         },
       });
-      toast.success(res?.outcome?.message || 'Скрипт отправлен в Git');
+      const outcome = res?.outcome;
+      const shortCommit = outcome?.commit ? String(outcome.commit).slice(0, 8) : '';
+      const msg =
+        outcome?.message ||
+        (outcome?.changed === false
+          ? `Ветка ${outcome?.branch || targetBranch} уже актуальна — новых изменений для коммита нет`
+          : `Отправлен коммит${shortCommit ? ` ${shortCommit}` : ''} в ветку ${outcome?.branch || targetBranch}`);
+
+      setHeadNotice({
+        tone: outcome?.changed === false ? 'info' : 'success',
+        text: msg,
+      });
+      toast.success(msg);
       setPushOpen(false);
       setCommitMessage('');
       qc.invalidateQueries({ queryKey: ['script', String(script.id)] });
@@ -170,7 +262,9 @@ export function ScriptHead({
       if (err?.data?.hostKeyRequired) {
         setHostKeyPrompt(err.data);
       } else {
-        toast.error(err.message);
+        const msg = err?.message || 'Не удалось отправить скрипт в Git';
+        setPushModalError(msg);
+        toast.error(msg);
       }
     } finally {
       setPushing(false);
@@ -178,6 +272,12 @@ export function ScriptHead({
   };
 
   const handleDeleteScript = async () => {
+    if (hasActiveRun) {
+      const msg = 'Нельзя удалить скрипт, пока выполняется или ожидает активный прогон.';
+      setHeadNotice({ tone: 'danger', text: msg });
+      toast.warning(msg);
+      return;
+    }
     const ok = await confirm({
       title: 'Удалить скрипт и все его версии?',
       message: `Скрипт «${script.name}» и все его версии будут удалены безвозвратно.`,
@@ -188,19 +288,25 @@ export function ScriptHead({
   };
 
   const targetVid = routeVid || (latestVersion?.id ? String(latestVersion.id) : '');
+  const targetHasFiles = routeVid
+    ? (cachedRouteVer?.hasFiles ?? latestVersion?.hasFiles) !== false
+    : latestVersion?.hasFiles !== false;
   const codeTabTo = targetVid
-    ? canEdit && latestVersion?.hasFiles !== false
+    ? canEdit && targetHasFiles
       ? `/scripts/${script.id}/versions/${targetVid}/edit`
       : `/scripts/${script.id}/versions/${targetVid}`
     : `/scripts/${script.id}`;
 
   const pathname = location.pathname;
+  const isOverviewTab = pathname === `/scripts/${script.id}`;
+  const pushFormId = `git-push-form-${script.id}`;
+
   const tabs = [
     {
       to: `/scripts/${script.id}`,
       label: 'Обзор и версии',
       icon: <FileCode2 className="h-3.5 w-3.5" />,
-      active: pathname === `/scripts/${script.id}`,
+      active: isOverviewTab,
     },
     ...(targetVid
       ? [
@@ -245,7 +351,16 @@ export function ScriptHead({
               Скрипты
             </Link>
             <span className="text-slate-300 dark:text-slate-600">/</span>
-            <span className="truncate text-slate-700 dark:text-slate-300">{script.name}</span>
+            {isOverviewTab ? (
+              <span className="truncate text-slate-700 dark:text-slate-300">{script.name}</span>
+            ) : (
+              <Link
+                to={`/scripts/${script.id}`}
+                className="truncate text-slate-700 dark:text-slate-300 hover:text-indigo-600 dark:hover:text-indigo-400 transition-colors"
+              >
+                {script.name}
+              </Link>
+            )}
           </div>
 
           <div className="mt-0.5 flex flex-wrap items-center gap-2">
@@ -258,48 +373,76 @@ export function ScriptHead({
               </Badge>
             )}
             {script.gitBranch && (
-              canEdit ? (
-                <button
-                  type="button"
-                  onClick={() => setPushOpen(true)}
-                  title="Привязанная ветка Git — нажмите для отправки в Git"
-                  className="inline-flex items-center gap-1 rounded-md bg-indigo-50/90 px-2 py-0.5 text-[11px] leading-4 font-mono font-medium text-indigo-700 ring-1 ring-inset ring-indigo-200/90 hover:bg-indigo-100/80 dark:bg-indigo-500/18 dark:text-indigo-200 dark:ring-indigo-400/35 dark:hover:bg-indigo-500/25 cursor-pointer transition-colors"
-                >
-                  <GitBranch className="h-3 w-3 shrink-0" />
-                  <span>
+              <div className="inline-flex items-center gap-1">
+                {isAdmin ? (
+                  <button
+                    type="button"
+                    onClick={() => setPushOpen(true)}
+                    title="Привязанная ветка Git — нажмите для отправки в Git"
+                    className="inline-flex items-center gap-1 rounded-md bg-indigo-50/90 px-2 py-0.5 text-[11px] leading-4 font-mono font-medium text-indigo-700 ring-1 ring-inset ring-indigo-200/90 hover:bg-indigo-100/80 dark:bg-indigo-500/18 dark:text-indigo-200 dark:ring-indigo-400/35 dark:hover:bg-indigo-500/25 cursor-pointer transition-colors"
+                  >
+                    <GitBranch className="h-3 w-3 shrink-0" />
+                    <span>
+                      {script.gitRepoName ? `${script.gitRepoName}:` : ''}
+                      {script.gitBranch}
+                    </span>
+                  </button>
+                ) : (
+                  <Badge variant="info" className="font-mono" title="Привязанная ветка Git">
+                    <GitBranch className="h-3 w-3" />
                     {script.gitRepoName ? `${script.gitRepoName}:` : ''}
                     {script.gitBranch}
-                  </span>
-                </button>
-              ) : (
-                <Badge variant="info" className="font-mono" title="Привязанная ветка Git">
-                  <GitBranch className="h-3 w-3" />
-                  {script.gitRepoName ? `${script.gitRepoName}:` : ''}
-                  {script.gitBranch}
-                </Badge>
-              )
+                  </Badge>
+                )}
+
+                {canEdit && script.gitRepoId && (
+                  <button
+                    type="button"
+                    disabled={gitPullMut.isPending}
+                    onClick={() => gitPullMut.mutate()}
+                    title={`Подтянуть свежие коммиты из ветки ${script.gitBranch}`}
+                    className="inline-flex items-center gap-1 rounded-md border border-slate-200 bg-white px-1.5 py-0.5 text-[11px] leading-4 font-medium text-slate-600 hover:bg-slate-50 hover:text-indigo-600 dark:border-[#2d3a54] dark:bg-[#151d2c] dark:text-slate-300 dark:hover:bg-[#1c263a] dark:hover:text-indigo-300 cursor-pointer disabled:opacity-50 transition-colors"
+                  >
+                    <RefreshCw className={cn('h-3 w-3 shrink-0', gitPullMut.isPending && 'animate-spin')} />
+                    <span className="hidden sm:inline">Git pull</span>
+                  </button>
+                )}
+              </div>
             )}
             {script.description && (
-              <span className="hidden md:inline text-xs text-slate-500 dark:text-slate-400 truncate max-w-md">
+              <span
+                title={script.description}
+                className="hidden md:inline text-xs text-slate-500 dark:text-slate-400 truncate max-w-md"
+              >
                 — {script.description}
               </span>
             )}
           </div>
+          {script.description && (
+            <p
+              title={script.description}
+              className="md:hidden mt-0.5 text-xs text-slate-500 dark:text-slate-400 line-clamp-1"
+            >
+              {script.description}
+            </p>
+          )}
         </div>
 
         {(canEdit || rightActions) && (
           <div className="flex flex-wrap items-center gap-1.5 shrink-0">
+            {isAdmin && (
+              <Button
+                variant="ghost"
+                size="xs"
+                onClick={() => setPushOpen(true)}
+                title="Отправить скрипт или полный пакет в Git"
+              >
+                <CloudUpload className="h-3.5 w-3.5 text-indigo-600 dark:text-indigo-400" />
+                <span className="hidden sm:inline">Бэкап в Git</span>
+              </Button>
+            )}
             {canEdit && (
               <>
-                <Button
-                  variant="ghost"
-                  size="xs"
-                  onClick={() => setPushOpen(true)}
-                  title="Отправить скрипт или полный пакет в Git"
-                >
-                  <CloudUpload className="h-3.5 w-3.5 text-indigo-600 dark:text-indigo-400" />
-                  <span className="hidden sm:inline">Бэкап в Git</span>
-                </Button>
                 <Link to={`/sandbox?script=${script.id}`}>
                   <Button variant="ghost" size="xs" title="Открыть в песочнице">
                     <Bug className="h-3.5 w-3.5" />
@@ -310,8 +453,14 @@ export function ScriptHead({
                   variant="ghost"
                   size="icon"
                   loading={deleteMut.isPending}
+                  disabled={hasActiveRun}
                   onClick={handleDeleteScript}
-                  title="Удалить скрипт"
+                  title={
+                    hasActiveRun
+                      ? 'Нельзя удалить скрипт во время активного прогона'
+                      : `Удалить скрипт «${script.name}»`
+                  }
+                  aria-label="Удалить скрипт"
                   className="h-7 w-7 text-slate-400 hover:text-rose-600 dark:text-slate-500 dark:hover:text-rose-400"
                 >
                   <Trash2 className="h-3.5 w-3.5" />
@@ -319,7 +468,7 @@ export function ScriptHead({
               </>
             )}
             {rightActions ||
-              (canEdit && (
+              (canEdit && !pathname.startsWith(`/scripts/${script.id}/run`) && (
                 <Link to={`/scripts/${script.id}/run`}>
                   <Button variant="primary" size="sm">
                     <Play className="h-3.5 w-3.5 fill-current" />
@@ -331,11 +480,63 @@ export function ScriptHead({
         )}
       </div>
 
-      <div className="flex items-center gap-1 border-b border-slate-200 dark:border-[#232e44] overflow-x-auto">
+      {headNotice && (
+        <div
+          role={headNotice.tone === 'danger' ? 'alert' : 'status'}
+          className={cn(
+            'rounded-xl border px-3.5 py-2 text-xs flex flex-wrap items-center justify-between gap-2',
+            headNotice.tone === 'danger'
+              ? 'border-rose-200 bg-rose-50/90 text-rose-800 dark:border-rose-500/35 dark:bg-rose-950/30 dark:text-rose-200'
+              : headNotice.tone === 'success'
+              ? 'border-emerald-200 bg-emerald-50/90 text-emerald-900 dark:border-emerald-500/35 dark:bg-emerald-950/30 dark:text-emerald-200'
+              : 'border-indigo-200 bg-indigo-50/90 text-indigo-900 dark:border-indigo-500/35 dark:bg-indigo-950/30 dark:text-indigo-200'
+          )}
+        >
+          <div className="flex flex-wrap items-center gap-2 min-w-0">
+            {headNotice.tone === 'danger' ? (
+              <AlertTriangle className="h-3.5 w-3.5 text-rose-600 dark:text-rose-400 shrink-0" />
+            ) : headNotice.tone === 'success' ? (
+              <CheckCircle2 className="h-3.5 w-3.5 text-emerald-600 dark:text-emerald-400 shrink-0" />
+            ) : (
+              <Info className="h-3.5 w-3.5 text-indigo-600 dark:text-indigo-400 shrink-0" />
+            )}
+            <span className="break-words">{headNotice.text}</span>
+            {headNotice.versionId != null && (
+              <button
+                type="button"
+                onClick={() => {
+                  const dest = canEdit
+                    ? `/scripts/${script.id}/versions/${headNotice.versionId}/edit`
+                    : `/scripts/${script.id}/versions/${headNotice.versionId}`;
+                  void requestGuardedNavigate(dest, navigate);
+                }}
+                className="inline-flex items-center gap-1 font-semibold underline hover:opacity-80 cursor-pointer"
+              >
+                <Download className="h-3 w-3" />
+                Открыть v{headNotice.versionNumber} →
+              </button>
+            )}
+          </div>
+          <button
+            type="button"
+            onClick={() => setHeadNotice(null)}
+            className="text-slate-400 hover:text-slate-700 dark:hover:text-slate-100 shrink-0 cursor-pointer"
+            aria-label="Закрыть сообщение"
+          >
+            <X className="h-3.5 w-3.5" />
+          </button>
+        </div>
+      )}
+
+      <nav
+        aria-label="Разделы скрипта"
+        className="flex items-center gap-1 border-b border-slate-200 dark:border-[#232e44] overflow-x-auto"
+      >
         {tabs.map((t) => (
           <Link
             key={t.label}
             to={t.to}
+            aria-current={t.active ? 'page' : undefined}
             className={cn(
               'inline-flex items-center gap-1.5 border-b-2 -mb-px px-3 py-1.5 text-[13px] font-medium whitespace-nowrap transition-colors',
               t.active
@@ -347,7 +548,7 @@ export function ScriptHead({
             <span>{t.label}</span>
           </Link>
         ))}
-      </div>
+      </nav>
 
       {/* Модальное окно отправки скрипта в Git */}
       <Modal
@@ -365,7 +566,7 @@ export function ScriptHead({
               <Button variant="outline" size="sm" onClick={() => setPushOpen(false)}>
                 Отмена
               </Button>
-              <Button size="sm" loading={pushing} onClick={() => handlePushToGit()}>
+              <Button type="submit" form={pushFormId} size="sm" loading={pushing}>
                 <CloudUpload className="h-3.5 w-3.5" />
                 Отправить коммит в Git
               </Button>
@@ -377,7 +578,7 @@ export function ScriptHead({
           )
         }
       >
-        {loadingMeta ? (
+        {loadingBackupMeta ? (
           <div className="py-6 text-center text-xs text-slate-500 dark:text-slate-400">
             Загрузка списка репозиториев…
           </div>
@@ -392,7 +593,17 @@ export function ScriptHead({
             </Link>
           </div>
         ) : (
-          <form onSubmit={handlePushToGit} className="space-y-3.5 text-xs">
+          <form id={pushFormId} onSubmit={handlePushToGit} className="space-y-3.5 text-xs">
+            {pushModalError && (
+              <div
+                role="alert"
+                className="rounded-lg border border-rose-200 bg-rose-50 dark:border-rose-500/35 dark:bg-rose-950/30 px-3 py-2 text-xs text-rose-800 dark:text-rose-200 flex items-start gap-2"
+              >
+                <AlertTriangle className="h-3.5 w-3.5 text-rose-600 dark:text-rose-400 shrink-0 mt-0.5" />
+                <span className="break-words">{pushModalError}</span>
+              </div>
+            )}
+
             <div className="grid grid-cols-1 sm:grid-cols-2 gap-2">
               <button
                 type="button"
@@ -512,14 +723,14 @@ export function ScriptHead({
         )}
       </Modal>
 
-      {/* Подтверждение SSH-ключа хоста при отправке в Git */}
+      {/* Подтверждение SSH-ключа хоста при работе с Git */}
       <HostKeyConfirmModal
         prompt={hostKeyPrompt}
         onClose={() => setHostKeyPrompt(null)}
         onUpdatePrompt={setHostKeyPrompt}
         onConfirmed={(res) => {
           if (res.refs) setExtraRefs(res.refs);
-          toast.success('Ключ SSH-хоста подтверждён — повторите отправку');
+          toast.success('Ключ SSH-хоста подтверждён — повторите операцию');
         }}
       />
     </div>

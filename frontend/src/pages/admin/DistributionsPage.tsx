@@ -1,7 +1,7 @@
-import { useMemo, useState } from 'react';
+import { type DragEvent, useMemo, useState } from 'react';
 import { useMutation, useQuery, useQueryClient } from '@tanstack/react-query';
 import { toast } from 'sonner';
-import { Check, Copy, Package, Search, Star, Trash2, Upload } from 'lucide-react';
+import { AlertCircle, Check, Copy, FolderOpen, Package, Search, Star, Trash2, Upload, X } from 'lucide-react';
 import { apiFetch, apiUpload } from '@/lib/api';
 import { fmtBytes, fmtDateTime } from '@/lib/utils';
 import { useConfirm } from '@/components/ui/ConfirmContext';
@@ -92,6 +92,8 @@ export function DistributionsPage() {
   const [label, setLabel] = useState('');
   const [makeDefault, setMakeDefault] = useState(true);
   const [file, setFile] = useState<File | null>(null);
+  const [draggingFile, setDraggingFile] = useState(false);
+  const [modalError, setModalError] = useState<string | null>(null);
 
   const { data, isLoading } = useQuery<{ items: DistributionDto[] }>({
     queryKey: ['distributions'],
@@ -112,6 +114,7 @@ export function DistributionsPage() {
     },
     onSuccess: () => {
       toast.success('Дистрибутив загружен');
+      setModalError(null);
       setUploadOpen(false);
       setVersion('');
       setLabel('');
@@ -120,7 +123,10 @@ export function DistributionsPage() {
       qc.invalidateQueries({ queryKey: ['generators'] });
       qc.invalidateQueries({ queryKey: ['generator'] });
     },
-    onError: (e: Error) => toast.error(e.message),
+    onError: (e: Error) => {
+      setModalError(e.message || 'Не удалось загрузить дистрибутив');
+      toast.error(e.message);
+    },
   });
 
   const defaultMut = useMutation({
@@ -168,6 +174,47 @@ export function DistributionsPage() {
     }
   };
 
+  const openUploadModal = (preset?: { kind?: 'AGENT' | 'K6' | 'XK6'; arch?: 'LINUX_AMD64' | 'LINUX_ARM64' }) => {
+    setModalError(null);
+    setDraggingFile(false);
+    if (preset?.kind) setKind(preset.kind);
+    if (preset?.arch) setArch(preset.arch);
+    setUploadOpen(true);
+  };
+
+  const applyPickedFile = (picked: File | null) => {
+    setFile(picked);
+    setModalError(null);
+    if (!picked) return;
+    const fname = picked.name;
+    if (/arm64|aarch64/i.test(fname)) {
+      setArch('LINUX_ARM64');
+    } else if (/amd64|x86_64/i.test(fname)) {
+      setArch('LINUX_AMD64');
+    }
+    if (/agent/i.test(fname)) {
+      setKind('AGENT');
+    } else if (/xk6/i.test(fname)) {
+      setKind('XK6');
+    }
+    if (!version.trim()) {
+      const cleaned = fname
+        .replace(/\.(tar\.gz|tgz|zip|bin)$/i, '')
+        .replace(/[-_](linux|amd64|arm64|aarch64|x86_64)/gi, '');
+      const verMatch = cleaned.match(/v?(\d+\.\d+(?:\.\d+)?(?:-[a-zA-Z0-9._]+)?)/);
+      if (verMatch?.[1]) {
+        setVersion(verMatch[1]);
+      }
+    }
+  };
+
+  const handleFileDrop = (e: DragEvent<HTMLDivElement>) => {
+    e.preventDefault();
+    setDraggingFile(false);
+    const dropped = e.dataTransfer.files?.[0] || null;
+    if (dropped) applyPickedFile(dropped);
+  };
+
   const allItems = data?.items || [];
 
   const filteredItems = useMemo(() => {
@@ -194,7 +241,7 @@ export function DistributionsPage() {
         title="Дистрибутивы агента и k6"
         badge={<Badge variant="neutral">{allItems.length}</Badge>}
         actions={
-          <Button size="sm" onClick={() => setUploadOpen(true)}>
+          <Button size="sm" onClick={() => openUploadModal()}>
             <Upload className="h-3.5 w-3.5" />
             Загрузить дистрибутив
           </Button>
@@ -227,10 +274,26 @@ export function DistributionsPage() {
                   {activeDef ? activeDef.version : 'Не загружен'}
                 </span>
               </div>
-              <div className="mt-1 text-[11px] text-slate-500 dark:text-slate-400 truncate tabular-nums">
-                {activeDef
-                  ? `${activeDef.label ? `${activeDef.label} · ` : ''}${fmtBytes(activeDef.sizeBytes)}`
-                  : 'Офлайн-раскатка недоступна'}
+              <div className="mt-1 flex items-center justify-between gap-2 text-[11px] text-slate-500 dark:text-slate-400 tabular-nums">
+                <span className="truncate">
+                  {activeDef
+                    ? `${activeDef.label ? `${activeDef.label} · ` : ''}${fmtBytes(activeDef.sizeBytes)}`
+                    : 'Офлайн-раскатка недоступна'}
+                </span>
+                {!activeDef && (
+                  <button
+                    type="button"
+                    onClick={() =>
+                      openUploadModal({
+                        kind: slot.key.startsWith('agent') ? 'AGENT' : 'XK6',
+                        arch: slot.arch,
+                      })
+                    }
+                    className="font-medium text-indigo-600 hover:underline dark:text-indigo-400 shrink-0 cursor-pointer"
+                  >
+                    Загрузить
+                  </button>
+                )}
               </div>
             </div>
           );
@@ -271,13 +334,31 @@ export function DistributionsPage() {
             />
           </div>
           <div className="relative w-full sm:w-72">
-            <Search className="h-3.5 w-3.5 text-slate-400 absolute left-2.5 top-1/2 -translate-y-1/2" />
+            <Search className="h-3.5 w-3.5 text-slate-400 absolute left-2.5 top-1/2 -translate-y-1/2 pointer-events-none" />
             <Input
               value={search}
               onChange={(e) => setSearch(e.target.value)}
+              onKeyDown={(e) => {
+                if (e.key === 'Escape' && search) {
+                  e.preventDefault();
+                  e.stopPropagation();
+                  setSearch('');
+                }
+              }}
               placeholder="Поиск по версии, метке или файлу…"
-              className="h-8 pl-8 text-xs"
+              className="h-8 pl-8 pr-7 text-xs"
             />
+            {search && (
+              <button
+                type="button"
+                onClick={() => setSearch('')}
+                className="absolute right-2 top-1/2 -translate-y-1/2 rounded p-0.5 text-slate-400 hover:bg-slate-100 hover:text-slate-700 dark:hover:bg-[#1e283d] dark:hover:text-slate-200 cursor-pointer"
+                title="Очистить поиск (Esc)"
+                aria-label="Очистить поиск"
+              >
+                <X className="h-3.5 w-3.5" />
+              </button>
+            )}
           </div>
         </div>
       )}
@@ -289,7 +370,7 @@ export function DistributionsPage() {
             title="Дистрибутивы не загружены"
             description="Загрузите бинарные сборки k6 (xk6) и агента k6-lab для автоматической SSH-установки на генераторы."
             action={
-              <Button size="sm" onClick={() => setUploadOpen(true)}>
+              <Button size="sm" onClick={() => openUploadModal()}>
                 <Upload className="h-3.5 w-3.5" />
                 Загрузить файл
               </Button>
@@ -298,8 +379,21 @@ export function DistributionsPage() {
         ) : filteredItems.length === 0 ? (
           <EmptyState
             icon={<Search className="h-5 w-5" />}
-            title="Сборки не найдены"
+            title="Ничего не найдено по фильтру"
             description="Измените фильтры типа/архитектуры или поисковый запрос."
+            action={
+              <Button
+                variant="outline"
+                size="xs"
+                onClick={() => {
+                  setSearch('');
+                  setKindFilter('ALL');
+                  setArchFilter('ALL');
+                }}
+              >
+                Сбросить фильтры
+              </Button>
+            }
           />
         ) : (
           <div className="overflow-x-auto">
@@ -366,7 +460,12 @@ export function DistributionsPage() {
                       >
                         <span>{d.sha256.slice(0, 16)}…</span>
                         {copiedId === d.id ? (
-                          <Check className="h-3 w-3 text-emerald-500" />
+                          <>
+                            <Check className="h-3 w-3 text-emerald-500" />
+                            <span className="font-sans font-medium text-emerald-600 dark:text-emerald-400">
+                              Скопировано
+                            </span>
+                          </>
                         ) : (
                           <Copy className="h-3 w-3" />
                         )}
@@ -428,21 +527,43 @@ export function DistributionsPage() {
               Отмена
             </Button>
             <Button
+              type="submit"
+              form="dist-upload-form"
               size="sm"
               disabled={!version.trim() || !file || (kind === 'XK6' && !label.trim())}
               loading={uploadMut.isPending}
-              onClick={() => uploadMut.mutate()}
             >
               Загрузить
             </Button>
           </>
         }
       >
-        <div className="space-y-3">
+        <form
+          id="dist-upload-form"
+          className="space-y-3"
+          onSubmit={(e) => {
+            e.preventDefault();
+            if (!version.trim() || !file || (kind === 'XK6' && !label.trim()) || uploadMut.isPending) return;
+            uploadMut.mutate();
+          }}
+        >
+          <button type="submit" className="sr-only" tabIndex={-1} aria-hidden="true" />
+          {modalError && (
+            <div className="flex items-start gap-2 rounded-lg bg-rose-50/80 px-3 py-2 text-xs text-rose-800 ring-1 ring-inset ring-rose-200/80 dark:bg-rose-500/10 dark:text-rose-200 dark:ring-rose-400/25">
+              <AlertCircle className="h-4 w-4 shrink-0 text-rose-600 dark:text-rose-400 mt-0.5" />
+              <span>{modalError}</span>
+            </div>
+          )}
           <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
             <div>
               <label className="block text-xs font-medium text-slate-700 dark:text-slate-300 mb-1">Тип *</label>
-              <Select value={kind} onChange={(e) => setKind(e.target.value as 'AGENT' | 'K6' | 'XK6')}>
+              <Select
+                value={kind}
+                onChange={(e) => {
+                  setModalError(null);
+                  setKind(e.target.value as 'AGENT' | 'K6' | 'XK6');
+                }}
+              >
                 <option value="XK6">k6 с расширениями (xk6)</option>
                 <option value="K6">Базовый k6 (без расширений)</option>
                 <option value="AGENT">Агент k6-lab</option>
@@ -452,7 +573,13 @@ export function DistributionsPage() {
               <label className="block text-xs font-medium text-slate-700 dark:text-slate-300 mb-1">
                 Архитектура *
               </label>
-              <Select value={arch} onChange={(e) => setArch(e.target.value as 'LINUX_AMD64' | 'LINUX_ARM64')}>
+              <Select
+                value={arch}
+                onChange={(e) => {
+                  setModalError(null);
+                  setArch(e.target.value as 'LINUX_AMD64' | 'LINUX_ARM64');
+                }}
+              >
                 <option value="LINUX_AMD64">linux/amd64</option>
                 <option value="LINUX_ARM64">linux/arm64</option>
               </Select>
@@ -462,8 +589,12 @@ export function DistributionsPage() {
             <div>
               <label className="block text-xs font-medium text-slate-700 dark:text-slate-300 mb-1">Версия *</label>
               <Input
+                autoFocus
                 value={version}
-                onChange={(e) => setVersion(e.target.value)}
+                onChange={(e) => {
+                  setModalError(null);
+                  setVersion(e.target.value);
+                }}
                 placeholder="1.7.1-ext"
                 className="font-mono text-xs"
               />
@@ -474,27 +605,67 @@ export function DistributionsPage() {
               </label>
               <Input
                 value={label}
-                onChange={(e) => setLabel(e.target.value)}
+                onChange={(e) => {
+                  setModalError(null);
+                  setLabel(e.target.value);
+                }}
                 placeholder="Kafka + SQL + MQTT"
               />
             </div>
           </div>
-          <div>
-            <label className="block text-xs font-medium text-slate-700 dark:text-slate-300 mb-1">
-              Исполняемый бинарный файл или <code className="font-mono">.tar.gz</code> *
+          <div
+            onDragOver={(e) => {
+              e.preventDefault();
+              if (!draggingFile) setDraggingFile(true);
+            }}
+            onDragLeave={() => setDraggingFile(false)}
+            onDrop={handleFileDrop}
+          >
+            <div className="flex items-center justify-between gap-2 mb-1">
+              <label className="block text-xs font-medium text-slate-700 dark:text-slate-300">
+                Исполняемый бинарный файл или <code className="font-mono">.tar.gz</code> *
+              </label>
+              {file && (
+                <button
+                  type="button"
+                  onClick={() => setFile(null)}
+                  className="inline-flex items-center gap-0.5 text-[11px] text-slate-400 hover:text-rose-600 dark:hover:text-rose-400 cursor-pointer"
+                >
+                  <X className="h-3 w-3" />
+                  Сбросить файл
+                </button>
+              )}
+            </div>
+            <label
+              className={`flex items-center justify-between gap-2 rounded-lg border border-dashed px-3 py-2.5 text-xs cursor-pointer transition-colors ${
+                draggingFile
+                  ? 'border-indigo-500 bg-indigo-50/60 dark:border-indigo-400 dark:bg-indigo-500/15'
+                  : 'border-slate-300 bg-slate-50 hover:border-indigo-400 dark:border-[#2d3a54] dark:bg-[#0b0f18]'
+              }`}
+            >
+              <span className="truncate text-slate-700 dark:text-slate-200">
+                {file ? `${file.name} (${fmtBytes(file.size)})` : 'Выберите или перетащите бинарный файл / .tar.gz…'}
+              </span>
+              <span className="inline-flex items-center gap-1 font-medium text-indigo-600 dark:text-indigo-400 shrink-0">
+                <FolderOpen className="h-3.5 w-3.5" />
+                Обзор
+              </span>
+              <input
+                type="file"
+                className="hidden"
+                onChange={(e) => {
+                  applyPickedFile(e.target.files?.[0] || null);
+                  e.target.value = '';
+                }}
+              />
             </label>
-            <input
-              type="file"
-              onChange={(e) => setFile(e.target.files?.[0] || null)}
-              className="block w-full text-xs text-slate-600 dark:text-slate-300 file:mr-3 file:rounded-lg file:border-0 file:bg-indigo-50 file:px-3 file:py-1.5 file:text-xs file:font-semibold file:text-indigo-700 hover:file:bg-indigo-100 dark:file:bg-indigo-500/20 dark:file:text-indigo-200"
-            />
           </div>
           <Switch
             checked={makeDefault}
             onChange={setMakeDefault}
             label={<span className="text-xs">Назначить версией по умолчанию для выбранной архитектуры</span>}
           />
-        </div>
+        </form>
       </Modal>
     </div>
   );

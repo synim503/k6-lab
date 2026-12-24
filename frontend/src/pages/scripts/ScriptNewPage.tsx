@@ -1,4 +1,4 @@
-import React, { useState } from 'react';
+import React, { useMemo, useRef, useState } from 'react';
 import { Link, useNavigate } from 'react-router-dom';
 import { useQuery, useQueryClient } from '@tanstack/react-query';
 import { apiFetch, apiUpload } from '@/lib/api';
@@ -17,12 +17,32 @@ import {
 import { HostKeyConfirmModal } from '@/components/shared/HostKeyConfirmModal';
 import { SCRIPT_EXAMPLES } from '@/data/scriptExamples';
 import { useAuth } from '@/context/AuthContext';
-import { cn, fmtBytes } from '@/lib/utils';
+import { cn, copyToClipboard, fmtBytes } from '@/lib/utils';
 import type { HostKeyPromptState } from '@/types/domain';
-import { ArrowLeft, Bug, Download, RefreshCw, Upload } from 'lucide-react';
+import {
+  AlertTriangle,
+  ArrowLeft,
+  Bug,
+  Check,
+  Copy,
+  Download,
+  FileCode2,
+  FileText,
+  RefreshCw,
+  Upload,
+  X,
+} from 'lucide-react';
 import { toast } from 'sonner';
 
 type CreationMode = 'upload' | 'git' | 'examples';
+
+const ALLOWED_SCRIPT_EXT = /\.(tar\.gz|tgz|zip|js|mjs|cjs|ts)$/i;
+
+function deriveScriptNameFromFilename(filename: string): string {
+  return filename
+    .replace(/\.(tar\.gz|tgz|zip|js|mjs|cjs|ts)$/i, '')
+    .trim();
+}
 
 export function ScriptNewPage() {
   const { canEdit } = useAuth();
@@ -31,16 +51,20 @@ export function ScriptNewPage() {
   const [mode, setMode] = useState<CreationMode>('upload');
   const [selectedExampleId, setSelectedExampleId] = useState<string>(SCRIPT_EXAMPLES[0].id);
   const [exampleScriptName, setExampleScriptName] = useState<string>(SCRIPT_EXAMPLES[0].suggestedName);
+  const [exampleNameEdited, setExampleNameEdited] = useState(false);
   const [previewFile, setPreviewFile] = useState<string>(SCRIPT_EXAMPLES[0].entrypoint);
+  const [copiedPreview, setCopiedPreview] = useState(false);
 
-  // Upload state
+  // Upload & Git shared name state
   const [name, setName] = useState('');
+  const [nameManuallyEdited, setNameManuallyEdited] = useState(false);
   const [description, setDescription] = useState('');
   const [entrypoint, setEntrypoint] = useState('');
   const [comment, setComment] = useState('');
   const [file, setFile] = useState<File | null>(null);
   const [dragOver, setDragOver] = useState(false);
   const [submitting, setSubmitting] = useState(false);
+  const [formError, setFormError] = useState<string | null>(null);
 
   // Git state
   const [repoId, setRepoId] = useState<string>('');
@@ -50,22 +74,69 @@ export function ScriptNewPage() {
   const [loadingRefs, setLoadingRefs] = useState(false);
   const [hostKeyPrompt, setHostKeyPrompt] = useState<HostKeyPromptState | null>(null);
 
+  const fileInputRef = useRef<HTMLInputElement | null>(null);
+  const copyTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
+
   const { data: reposData } = useQuery({
     queryKey: ['git-repos'],
     queryFn: () => apiFetch('/api/v1/git-repos'),
   });
   const repos: any[] = reposData?.items || [];
 
+  const { data: scriptsCatalog } = useQuery({
+    queryKey: ['scripts'],
+    queryFn: () => apiFetch('/api/v1/scripts'),
+    staleTime: 30_000,
+  });
+
+  const existingScriptNames = useMemo(() => {
+    const map = new Map<string, { id: number; name: string }>();
+    for (const s of scriptsCatalog?.items || []) {
+      if (s?.name) {
+        map.set(String(s.name).trim().toLowerCase(), { id: Number(s.id), name: String(s.name) });
+      }
+    }
+    return map;
+  }, [scriptsCatalog]);
+
+  const activeCandidateName = mode === 'examples' ? exampleScriptName.trim() : name.trim();
+  const duplicateScript = activeCandidateName
+    ? existingScriptNames.get(activeCandidateName.toLowerCase()) || null
+    : null;
+
+  const handleModeChange = (nextMode: CreationMode) => {
+    setMode(nextMode);
+    setFormError(null);
+  };
+
   const applySelectedFile = (f: File | null) => {
+    setFormError(null);
+    if (!f) {
+      setFile(null);
+      if (fileInputRef.current) fileInputRef.current.value = '';
+      return;
+    }
+    if (!ALLOWED_SCRIPT_EXT.test(f.name)) {
+      setFormError(
+        `Формат файла «${f.name}» не поддерживается. Выберите сценарий .js / .mjs / .ts или архив .zip / .tar.gz.`
+      );
+      if (fileInputRef.current) fileInputRef.current.value = '';
+      return;
+    }
     setFile(f);
-    if (f && !name.trim()) {
-      setName(f.name.replace(/\.(zip|js|mjs|ts)$/i, ''));
+    if (!name.trim() || !nameManuallyEdited) {
+      const derived = deriveScriptNameFromFilename(f.name);
+      if (derived) {
+        setName(derived);
+        setNameManuallyEdited(false);
+      }
     }
   };
 
   const handleLoadRefs = async (idStr: string) => {
     if (!idStr) return;
     setLoadingRefs(true);
+    setFormError(null);
     try {
       const res = await apiFetch(`/api/v1/git-repos/${idStr}/refresh`, { method: 'POST' });
       setRefs(res.refs || []);
@@ -76,7 +147,9 @@ export function ScriptNewPage() {
       if (err?.data?.hostKeyRequired) {
         setHostKeyPrompt(err.data);
       } else {
-        toast.error(err.message);
+        const msg = err?.message || 'Не удалось обновить список веток репозитория';
+        setFormError(msg);
+        toast.error(msg);
       }
     } finally {
       setLoadingRefs(false);
@@ -85,14 +158,31 @@ export function ScriptNewPage() {
 
   const onUploadSubmit = async (e: React.FormEvent) => {
     e.preventDefault();
+    if (submitting) return;
+    setFormError(null);
     if (!file) {
-      toast.error('Выберите .js или .zip файл');
+      const msg = 'Выберите файл сценария (.js, .mjs, .ts) или архив (.zip, .tar.gz)';
+      setFormError(msg);
+      toast.error(msg);
+      return;
+    }
+    const cleanName = name.trim();
+    if (!cleanName) {
+      const msg = 'Укажите название скрипта';
+      setFormError(msg);
+      toast.error(msg);
+      return;
+    }
+    if (duplicateScript) {
+      const msg = `Скрипт с именем «${duplicateScript.name}» уже существует — укажите другое название`;
+      setFormError(msg);
+      toast.error(msg);
       return;
     }
     setSubmitting(true);
     try {
       const fd = new FormData();
-      fd.append('name', name.trim());
+      fd.append('name', cleanName);
       fd.append('description', description);
       fd.append('entrypoint', entrypoint.trim());
       fd.append('comment', comment);
@@ -102,7 +192,9 @@ export function ScriptNewPage() {
       toast.success('Скрипт создан');
       navigate(`/scripts/${res.scriptId}`);
     } catch (err: any) {
-      toast.error(err.message);
+      const msg = err?.message || 'Не удалось создать скрипт';
+      setFormError(msg);
+      toast.error(msg);
     } finally {
       setSubmitting(false);
     }
@@ -110,8 +202,37 @@ export function ScriptNewPage() {
 
   const onGitSubmit = async (e: React.FormEvent) => {
     e.preventDefault();
+    if (submitting) return;
+    setFormError(null);
+    const cleanName = name.trim();
+    if (!cleanName) {
+      const msg = 'Укажите название скрипта';
+      setFormError(msg);
+      toast.error(msg);
+      return;
+    }
+    if (duplicateScript) {
+      const msg = `Скрипт с именем «${duplicateScript.name}» уже существует — укажите другое название`;
+      setFormError(msg);
+      toast.error(msg);
+      return;
+    }
     if (!repoId) {
-      toast.error('Выберите Git-репозиторий');
+      const msg = 'Выберите Git-репозиторий';
+      setFormError(msg);
+      toast.error(msg);
+      return;
+    }
+    if (!ref.trim()) {
+      const msg = 'Укажите ветку, тег или коммит';
+      setFormError(msg);
+      toast.error(msg);
+      return;
+    }
+    if (!gitEntrypoint.trim()) {
+      const msg = 'Укажите путь к главному файлу (entrypoint) в репозитории';
+      setFormError(msg);
+      toast.error(msg);
       return;
     }
     setSubmitting(true);
@@ -119,7 +240,7 @@ export function ScriptNewPage() {
       const res = await apiFetch('/api/v1/scripts/git', {
         method: 'POST',
         body: {
-          name: name.trim(),
+          name: cleanName,
           repoId: Number(repoId),
           ref: ref.trim(),
           entrypoint: gitEntrypoint.trim(),
@@ -133,22 +254,51 @@ export function ScriptNewPage() {
       if (err?.data?.hostKeyRequired) {
         setHostKeyPrompt(err.data);
       } else {
-        toast.error(err.message);
+        const msg = err?.message || 'Не удалось импортировать скрипт из Git';
+        setFormError(msg);
+        toast.error(msg);
       }
     } finally {
       setSubmitting(false);
     }
   };
 
-  const isZipSelected = !!file?.name.toLowerCase().endsWith('.zip');
+  const isArchiveSelected = Boolean(file && /\.(zip|tar\.gz|tgz)$/i.test(file.name));
   const selectedExample = SCRIPT_EXAMPLES.find((ex) => ex.id === selectedExampleId) || SCRIPT_EXAMPLES[0];
   const exampleFiles = Object.keys(selectedExample.files);
   const activePreviewFile = selectedExample.files[previewFile] ? previewFile : selectedExample.entrypoint;
+  const activePreviewCode = selectedExample.files[activePreviewFile] || '';
+  const activePreviewLineCount = useMemo(() => activePreviewCode.split('\n').length, [activePreviewCode]);
+  const exampleEnvEntries = Object.entries(selectedExample.env || {});
+
+  const handleCopyPreview = () => {
+    void copyToClipboard(activePreviewCode).then((ok) => {
+      if (!ok) {
+        toast.error('Не удалось скопировать код примера');
+        return;
+      }
+      setCopiedPreview(true);
+      if (copyTimerRef.current) clearTimeout(copyTimerRef.current);
+      copyTimerRef.current = setTimeout(() => setCopiedPreview(false), 1800);
+      toast.success(`Код ${activePreviewFile} скопирован`);
+    });
+  };
 
   const onCreateFromExample = async (e: React.FormEvent) => {
     e.preventDefault();
-    if (!exampleScriptName.trim()) {
-      toast.error('Укажите название скрипта');
+    if (submitting) return;
+    setFormError(null);
+    const cleanName = exampleScriptName.trim();
+    if (!cleanName) {
+      const msg = 'Укажите название скрипта';
+      setFormError(msg);
+      toast.error(msg);
+      return;
+    }
+    if (duplicateScript) {
+      const msg = `Скрипт с именем «${duplicateScript.name}» уже существует — укажите другое название`;
+      setFormError(msg);
+      toast.error(msg);
       return;
     }
     setSubmitting(true);
@@ -162,7 +312,7 @@ export function ScriptNewPage() {
         method: 'POST',
         body: {
           scriptId: null,
-          name: exampleScriptName.trim(),
+          name: cleanName,
           description: selectedExample.summary,
           entrypoint: selectedExample.entrypoint,
           files: filesPayload,
@@ -174,11 +324,46 @@ export function ScriptNewPage() {
       toast.success('Скрипт создан из шаблона');
       navigate(`/scripts/${res.scriptId}`);
     } catch (err: any) {
-      toast.error(err.message);
+      const msg = err?.message || 'Не удалось создать скрипт из шаблона';
+      setFormError(msg);
+      toast.error(msg);
     } finally {
       setSubmitting(false);
     }
   };
+
+  const errorBanner = formError ? (
+    <div
+      role="alert"
+      className="rounded-lg border border-rose-200 bg-rose-50/90 dark:border-rose-500/35 dark:bg-rose-950/30 px-3.5 py-2.5 text-xs text-rose-800 dark:text-rose-200 flex items-start justify-between gap-2"
+    >
+      <div className="flex items-start gap-2 min-w-0">
+        <AlertTriangle className="h-4 w-4 text-rose-600 dark:text-rose-400 shrink-0 mt-0.5" />
+        <span className="break-words select-text">{formError}</span>
+      </div>
+      <button
+        type="button"
+        onClick={() => setFormError(null)}
+        className="text-rose-400 hover:text-rose-700 dark:hover:text-rose-100 shrink-0 cursor-pointer"
+        aria-label="Скрыть ошибку"
+      >
+        <X className="h-3.5 w-3.5" />
+      </button>
+    </div>
+  ) : null;
+
+  const duplicateWarning = duplicateScript ? (
+    <p className="mt-1 text-[11px] text-amber-700 dark:text-amber-300 flex items-center gap-1">
+      <AlertTriangle className="h-3 w-3 shrink-0" />
+      <span>
+        Скрипт{' '}
+        <Link to={`/scripts/${duplicateScript.id}`} className="font-semibold underline">
+          {duplicateScript.name}
+        </Link>{' '}
+        уже есть в каталоге — выберите уникальное имя.
+      </span>
+    </p>
+  ) : null;
 
   return (
     <div className="max-w-3xl mx-auto space-y-4">
@@ -220,7 +405,7 @@ export function ScriptNewPage() {
       >
         <SegmentedControl
           value={mode}
-          onChange={setMode}
+          onChange={handleModeChange}
           options={[
             { value: 'upload', label: 'Загрузка файла / ZIP' },
             { value: 'git', label: 'Из Git-репозитория' },
@@ -235,21 +420,38 @@ export function ScriptNewPage() {
             <span className="font-semibold text-sm text-slate-900 dark:text-slate-100">
               Готовые шаблоны сценариев k6
             </span>
-            <span className="text-xs text-slate-500 dark:text-slate-400">HTTP · Kafka · SQL · gRPC</span>
+            <span className="text-xs text-slate-500 dark:text-slate-400">HTTP · Kafka · SQL · gRPC · CSV</span>
           </CardHeader>
           <CardBody>
-            <form onSubmit={onCreateFromExample} className="space-y-4">
+            <form
+              onSubmit={onCreateFromExample}
+              onKeyDown={(e) => {
+                if ((e.ctrlKey || e.metaKey) && e.key === 'Enter') {
+                  e.preventDefault();
+                  void onCreateFromExample(e);
+                }
+              }}
+              className="space-y-4"
+            >
+              {errorBanner}
+
               <div className="grid grid-cols-1 sm:grid-cols-2 gap-2">
                 {SCRIPT_EXAMPLES.map((ex) => {
                   const active = ex.id === selectedExample.id;
+                  const fCount = Object.keys(ex.files).length;
                   return (
                     <button
                       key={ex.id}
                       type="button"
                       onClick={() => {
                         setSelectedExampleId(ex.id);
-                        setExampleScriptName(ex.suggestedName);
+                        if (!exampleNameEdited || !exampleScriptName.trim()) {
+                          setExampleScriptName(ex.suggestedName);
+                          setExampleNameEdited(false);
+                        }
                         setPreviewFile(ex.entrypoint);
+                        setCopiedPreview(false);
+                        setFormError(null);
                       }}
                       className={cn(
                         'text-left rounded-lg border p-3 transition-colors cursor-pointer',
@@ -261,9 +463,7 @@ export function ScriptNewPage() {
                       <div className="flex items-center justify-between gap-2 mb-1">
                         <Badge variant={ex.badgeVariant}>{ex.protocol}</Badge>
                         <span className="text-[11px] font-mono text-slate-400 tabular-nums">
-                          {Object.keys(ex.files).length > 1
-                            ? `${Object.keys(ex.files).length} ф.`
-                            : ex.entrypoint}
+                          {fCount > 1 ? `${fCount} файла` : ex.entrypoint}
                         </span>
                       </div>
                       <div className="font-medium text-xs text-slate-900 dark:text-slate-100 leading-snug">
@@ -275,45 +475,132 @@ export function ScriptNewPage() {
               </div>
 
               <div className="rounded-lg border border-slate-200 dark:border-[#232e44] overflow-hidden">
-                <div className="flex flex-wrap items-center justify-between gap-2 bg-slate-50 dark:bg-[#151d2c] border-b border-slate-200 dark:border-[#232e44] px-3 py-1.5 text-xs">
-                  <span className="text-slate-600 dark:text-slate-300 line-clamp-1 flex-1">
-                    {selectedExample.summary}
-                  </span>
-                  {exampleFiles.length > 1 && (
-                    <div className="flex items-center gap-1 shrink-0">
-                      {exampleFiles.map((fp) => (
+                {/* Описание шаблона и преднастроенные переменные окружения */}
+                <div className="bg-slate-50/80 dark:bg-[#151d2c] border-b border-slate-200 dark:border-[#232e44] px-3 py-2 space-y-1.5 text-xs">
+                  <p className="text-slate-700 dark:text-slate-200 leading-relaxed">{selectedExample.summary}</p>
+                  <div className="flex flex-wrap items-center gap-1.5 text-[11px] text-slate-500 dark:text-slate-400">
+                    <span>Операция:</span>
+                    <code className="rounded bg-indigo-50 dark:bg-indigo-500/15 px-1.5 py-0.5 font-mono text-indigo-700 dark:text-indigo-300">
+                      {selectedExample.defaultExecFn}()
+                    </code>
+                    {exampleEnvEntries.length > 0 && (
+                      <>
+                        <span className="ml-1">· ENV:</span>
+                        {exampleEnvEntries.slice(0, 4).map(([k]) => (
+                          <code
+                            key={k}
+                            className="rounded bg-slate-200/70 dark:bg-[#1e283d] px-1.5 py-0.5 font-mono text-slate-700 dark:text-slate-300"
+                          >
+                            {k}
+                          </code>
+                        ))}
+                        {exampleEnvEntries.length > 4 && (
+                          <span className="tabular-nums">+{exampleEnvEntries.length - 4}</span>
+                        )}
+                      </>
+                    )}
+                  </div>
+                </div>
+
+                {/* Быстрое переключение файлов шаблона + кнопка копирования */}
+                <div className="flex flex-wrap items-center justify-between gap-2 bg-[#161b22] border-b border-slate-800 px-2.5 py-1.5">
+                  <div className="flex flex-wrap items-center gap-1">
+                    {exampleFiles.map((fp) => {
+                      const isEntry = fp === selectedExample.entrypoint;
+                      const isAct = fp === activePreviewFile;
+                      const isScript = /\.(js|mjs|cjs|ts)$/i.test(fp);
+                      return (
                         <button
                           key={fp}
                           type="button"
-                          onClick={() => setPreviewFile(fp)}
+                          onClick={() => {
+                            setPreviewFile(fp);
+                            setCopiedPreview(false);
+                          }}
                           className={cn(
-                            'rounded px-2 py-0.5 font-mono text-[11px] cursor-pointer transition-colors',
-                            fp === activePreviewFile
-                              ? 'bg-indigo-600 text-white'
-                              : 'text-slate-600 dark:text-slate-400 hover:bg-slate-200/70 dark:hover:bg-[#1e283d]'
+                            'inline-flex items-center gap-1.5 rounded-md px-2.5 py-1 font-mono text-[11px] cursor-pointer transition-colors',
+                            isAct
+                              ? 'bg-indigo-600 text-white font-medium'
+                              : 'text-slate-300 hover:bg-white/10 hover:text-white'
                           )}
                         >
-                          {fp}
+                          {isScript ? (
+                            <FileCode2 className="h-3 w-3 shrink-0" />
+                          ) : (
+                            <FileText className="h-3 w-3 shrink-0 opacity-75" />
+                          )}
+                          <span>{fp}</span>
+                          {isEntry && exampleFiles.length > 1 && (
+                            <span
+                              className={cn(
+                                'rounded px-1 text-[9px] uppercase font-sans font-semibold',
+                                isAct ? 'bg-white/20 text-white' : 'bg-slate-700 text-slate-300'
+                              )}
+                            >
+                              entry
+                            </span>
+                          )}
                         </button>
-                      ))}
-                    </div>
-                  )}
+                      );
+                    })}
+                  </div>
+
+                  <div className="flex items-center gap-2 text-[11px] text-slate-400 tabular-nums">
+                    <span>{activePreviewLineCount} стр.</span>
+                    <button
+                      type="button"
+                      onClick={handleCopyPreview}
+                      className="inline-flex items-center gap-1 rounded px-2 py-0.5 text-slate-300 hover:bg-white/10 hover:text-white cursor-pointer transition-colors"
+                    >
+                      {copiedPreview ? (
+                        <>
+                          <Check className="h-3 w-3 text-emerald-400" />
+                          <span className="text-emerald-300">Скопировано</span>
+                        </>
+                      ) : (
+                        <>
+                          <Copy className="h-3 w-3" />
+                          <span>Копировать</span>
+                        </>
+                      )}
+                    </button>
+                  </div>
                 </div>
-                <pre className="max-h-56 overflow-auto bg-[#0d1117] p-3 text-[11px] leading-relaxed font-mono text-slate-200 m-0">
-                  {selectedExample.files[activePreviewFile]}
+
+                <pre className="max-h-64 overflow-auto bg-[#0d1117] p-3 text-[11px] leading-relaxed font-mono text-slate-200 m-0">
+                  {activePreviewCode}
                 </pre>
               </div>
 
               <div>
-                <label className="block text-xs font-medium text-slate-700 dark:text-slate-300 mb-1">
-                  Название нового скрипта *
-                </label>
+                <div className="flex items-center justify-between mb-1">
+                  <label className="block text-xs font-medium text-slate-700 dark:text-slate-300">
+                    Название нового скрипта *
+                  </label>
+                  {exampleNameEdited && exampleScriptName !== selectedExample.suggestedName && (
+                    <button
+                      type="button"
+                      onClick={() => {
+                        setExampleScriptName(selectedExample.suggestedName);
+                        setExampleNameEdited(false);
+                      }}
+                      className="text-[11px] text-indigo-600 dark:text-indigo-400 hover:underline cursor-pointer"
+                    >
+                      Подставить «{selectedExample.suggestedName}»
+                    </button>
+                  )}
+                </div>
                 <Input
                   required
                   value={exampleScriptName}
-                  onChange={(e) => setExampleScriptName(e.target.value)}
-                  placeholder="kafka-events-load"
+                  onChange={(e) => {
+                    setExampleScriptName(e.target.value);
+                    setExampleNameEdited(true);
+                    if (formError) setFormError(null);
+                  }}
+                  placeholder={selectedExample.suggestedName}
                 />
+                {duplicateWarning}
               </div>
 
               <div className="flex flex-wrap items-center justify-between gap-2 pt-1">
@@ -343,10 +630,23 @@ export function ScriptNewPage() {
             <span className="font-semibold text-sm text-slate-900 dark:text-slate-100">
               Загрузка файла или архива
             </span>
-            <span className="text-xs text-slate-500 dark:text-slate-400 font-mono">.js · .mjs · .ts · .zip</span>
+            <span className="text-xs text-slate-500 dark:text-slate-400 font-mono">
+              .js · .mjs · .ts · .zip · .tar.gz
+            </span>
           </CardHeader>
           <CardBody>
-            <form onSubmit={onUploadSubmit} className="space-y-3.5">
+            <form
+              onSubmit={onUploadSubmit}
+              onKeyDown={(e) => {
+                if ((e.ctrlKey || e.metaKey) && e.key === 'Enter') {
+                  e.preventDefault();
+                  void onUploadSubmit(e);
+                }
+              }}
+              className="space-y-3.5"
+            >
+              {errorBanner}
+
               <div
                 onDragOver={(e) => {
                   e.preventDefault();
@@ -362,12 +662,14 @@ export function ScriptNewPage() {
                   'rounded-xl border-2 border-dashed p-5 text-center transition-colors',
                   dragOver
                     ? 'border-indigo-500 bg-indigo-50/70 dark:bg-indigo-500/15'
+                    : file
+                    ? 'border-emerald-400/80 bg-emerald-50/30 dark:border-emerald-500/40 dark:bg-emerald-950/15'
                     : 'border-slate-300 bg-slate-50/50 hover:border-indigo-300 dark:border-[#2d3a54] dark:bg-[#0d1320]'
                 )}
               >
                 <label className="cursor-pointer flex flex-col items-center gap-1">
                   <Upload className="h-5 w-5 text-indigo-600 dark:text-indigo-400" />
-                  <span className="text-sm font-medium text-slate-800 dark:text-slate-100">
+                  <span className="text-sm font-medium text-slate-800 dark:text-slate-100 tabular-nums">
                     {file ? `${file.name} (${fmtBytes(file.size)})` : 'Перетащите файл сюда или выберите на диске'}
                   </span>
                   <span className="text-xs text-slate-500 dark:text-slate-400">
@@ -375,12 +677,23 @@ export function ScriptNewPage() {
                     <code>__admin/admin.js</code> подключается автоматически)
                   </span>
                   <input
+                    ref={fileInputRef}
                     type="file"
-                    accept=".js,.mjs,.ts,.zip"
+                    accept=".js,.mjs,.cjs,.ts,.zip,.tar.gz,.tgz"
                     onChange={(e) => applySelectedFile(e.target.files?.[0] || null)}
                     className="hidden"
                   />
                 </label>
+                {file && (
+                  <button
+                    type="button"
+                    onClick={() => applySelectedFile(null)}
+                    className="mt-2 inline-flex items-center gap-1 rounded-md border border-slate-200 dark:border-[#2d3a54] bg-white dark:bg-[#151d2c] px-2 py-0.5 text-[11px] text-slate-600 hover:text-rose-600 dark:text-slate-300 dark:hover:text-rose-400 cursor-pointer"
+                  >
+                    <X className="h-3 w-3" />
+                    Убрать файл
+                  </button>
+                )}
               </div>
 
               <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
@@ -391,19 +704,28 @@ export function ScriptNewPage() {
                   <Input
                     required
                     value={name}
-                    onChange={(e) => setName(e.target.value)}
+                    onChange={(e) => {
+                      const val = e.target.value;
+                      setName(val);
+                      setNameManuallyEdited(val.trim().length > 0);
+                      if (formError) setFormError(null);
+                    }}
                     placeholder="checkout-api"
                   />
+                  {duplicateWarning}
                 </div>
                 <div>
                   <label className="block text-xs font-medium text-slate-700 dark:text-slate-300 mb-1">
-                    Entrypoint {isZipSelected ? '(главный файл в .zip)' : '(опционально)'}
+                    Entrypoint {isArchiveSelected ? '(главный .js в архиве)' : '(опционально)'}
                   </label>
                   <Input
                     value={entrypoint}
-                    onChange={(e) => setEntrypoint(e.target.value)}
+                    onChange={(e) => {
+                      setEntrypoint(e.target.value);
+                      if (formError) setFormError(null);
+                    }}
                     placeholder="Авто (main.js / index.js)"
-                    className={cn('font-mono', isZipSelected && 'border-indigo-400 dark:border-indigo-400')}
+                    className={cn('font-mono', isArchiveSelected && 'border-indigo-400 dark:border-indigo-400')}
                   />
                 </div>
               </div>
@@ -415,6 +737,12 @@ export function ScriptNewPage() {
                     rows={1}
                     value={description}
                     onChange={(e) => setDescription(e.target.value)}
+                    onKeyDown={(e) => {
+                      if (e.key === 'Enter' && !e.shiftKey) {
+                        e.preventDefault();
+                        void onUploadSubmit(e);
+                      }
+                    }}
                     placeholder="Краткое назначение сценария"
                     className="min-h-[34px]"
                   />
@@ -455,13 +783,35 @@ export function ScriptNewPage() {
             </Link>
           </CardHeader>
           <CardBody>
-            <form onSubmit={onGitSubmit} className="space-y-3.5">
+            <form
+              onSubmit={onGitSubmit}
+              onKeyDown={(e) => {
+                if ((e.ctrlKey || e.metaKey) && e.key === 'Enter') {
+                  e.preventDefault();
+                  void onGitSubmit(e);
+                }
+              }}
+              className="space-y-3.5"
+            >
+              {errorBanner}
+
               <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
                 <div>
                   <label className="block text-xs font-medium text-slate-700 dark:text-slate-300 mb-1">
                     Название скрипта *
                   </label>
-                  <Input required value={name} onChange={(e) => setName(e.target.value)} placeholder="checkout-api" />
+                  <Input
+                    required
+                    value={name}
+                    onChange={(e) => {
+                      const val = e.target.value;
+                      setName(val);
+                      setNameManuallyEdited(val.trim().length > 0);
+                      if (formError) setFormError(null);
+                    }}
+                    placeholder="checkout-api"
+                  />
+                  {duplicateWarning}
                 </div>
                 <div>
                   <label className="block text-xs font-medium text-slate-700 dark:text-slate-300 mb-1">
@@ -474,8 +824,13 @@ export function ScriptNewPage() {
                       onChange={(e) => {
                         const val = e.target.value;
                         setRepoId(val);
+                        if (formError) setFormError(null);
                         const found = repos.find((r) => String(r.id) === val);
-                        if (found?.cachedRefs) setRefs(found.cachedRefs);
+                        setRefs(found?.cachedRefs || []);
+                        if (found?.name && (!name.trim() || !nameManuallyEdited)) {
+                          setName(String(found.name).trim());
+                          setNameManuallyEdited(false);
+                        }
                       }}
                     >
                       <option value="">— выберите репозиторий —</option>
@@ -510,7 +865,10 @@ export function ScriptNewPage() {
                     required
                     list="git-refs-datalist"
                     value={ref}
-                    onChange={(e) => setRef(e.target.value)}
+                    onChange={(e) => {
+                      setRef(e.target.value);
+                      if (formError) setFormError(null);
+                    }}
                     placeholder="main"
                     className="font-mono"
                   />
@@ -529,7 +887,10 @@ export function ScriptNewPage() {
                   <Input
                     required
                     value={gitEntrypoint}
-                    onChange={(e) => setGitEntrypoint(e.target.value)}
+                    onChange={(e) => {
+                      setGitEntrypoint(e.target.value);
+                      if (formError) setFormError(null);
+                    }}
                     placeholder="scripts/main.js"
                     className="font-mono"
                   />

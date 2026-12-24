@@ -1,6 +1,8 @@
-import React, { useEffect, useMemo, useState } from 'react';
+import React, { useEffect, useMemo, useRef, useState } from 'react';
 import {
+  AlertTriangle,
   BarChart3,
+  Check,
   ClipboardCheck,
   Clock,
   Download,
@@ -17,6 +19,7 @@ import {
   Save,
   Search,
   Sparkles,
+  X,
 } from 'lucide-react';
 import { Badge, Button, Input, Modal, Select, Switch } from '@/components/ui/primitives';
 
@@ -245,6 +248,18 @@ export function ReportExportStudioModal({
   const [previewLoading, setPreviewLoading] = useState<boolean>(false);
   const [appliedPreviewSig, setAppliedPreviewSig] = useState<string>('');
   const [mdPreviewText, setMdPreviewText] = useState<string>('');
+  const [exportError, setExportError] = useState<string | null>(null);
+  const [mdCopiedFeedback, setMdCopiedFeedback] = useState<boolean>(false);
+  const [defaultsSavedFeedback, setDefaultsSavedFeedback] = useState<boolean>(false);
+  const mdCopyTimerRef = useRef<number | null>(null);
+  const saveTimerRef = useRef<number | null>(null);
+
+  useEffect(() => {
+    return () => {
+      if (mdCopyTimerRef.current != null) window.clearTimeout(mdCopyTimerRef.current);
+      if (saveTimerRef.current != null) window.clearTimeout(saveTimerRef.current);
+    };
+  }, []);
 
   const setClampedRange = (rawStartMs: number, rawEndMs: number, tag = 'custom') => {
     const minAllowed = effBaseStart - 7 * 86400 * 1000;
@@ -322,6 +337,9 @@ export function ReportExportStudioModal({
       })
     );
     setMdPreviewText('');
+    setExportError(null);
+    setMdCopiedFeedback(false);
+    setDefaultsSavedFeedback(false);
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [open]);
 
@@ -417,7 +435,18 @@ export function ReportExportStudioModal({
           headers: { Accept: 'text/markdown, text/plain, */*' },
         });
         const txt = await res.text();
-        setMdPreviewText(txt);
+        if (!res.ok) {
+          let errMsg = `Не удалось загрузить предпросмотр Markdown (HTTP ${res.status}).`;
+          try {
+            const parsed = JSON.parse(txt);
+            if (parsed?.error) errMsg = String(parsed.error);
+          } catch {
+            if (txt.trim()) errMsg = txt.trim().slice(0, 280);
+          }
+          setMdPreviewText(errMsg);
+        } else {
+          setMdPreviewText(txt);
+        }
       } catch {
         setMdPreviewText('Не удалось загрузить предпросмотр Markdown.');
       } finally {
@@ -472,6 +501,98 @@ export function ReportExportStudioModal({
     }).length;
   }, [charts, sections.charts, selectedCategories, excludedSet]);
 
+  const getStepBounds = (st: ExportStudioStepInfo) => {
+    const stepS =
+      stepHoldOnly && st.holdStartMs > 0
+        ? st.holdStartMs
+        : st.rampStartMs || st.holdStartMs;
+    const rawStepE = st.holdEndMs > stepS ? st.holdEndMs : effBaseEnd;
+    const stepE = isLive && rawStepE > effBaseEnd ? effBaseEnd : rawStepE;
+    return { stepS, stepE };
+  };
+
+  const coveredStepNos = useMemo(() => {
+    const set = new Set<number>();
+    if (sections.steps === false) return set;
+    for (const st of steps) {
+      const stepS =
+        stepHoldOnly && st.holdStartMs > 0
+          ? st.holdStartMs
+          : st.rampStartMs || st.holdStartMs;
+      const rawStepE = st.holdEndMs > stepS ? st.holdEndMs : effBaseEnd;
+      const stepE = isLive && rawStepE > effBaseEnd ? effBaseEnd : rawStepE;
+      const dur = Math.max(0, stepE - stepS);
+      const overlap = Math.min(stepE, endMs) - Math.max(stepS, startMs);
+      const minOverlap = Math.min(5_000, Math.max(1_000, Math.round(dur * 0.25)));
+      if (overlap >= minOverlap) {
+        set.add(st.stepNo);
+      }
+    }
+    return set;
+  }, [steps, sections.steps, stepHoldOnly, effBaseEnd, isLive, startMs, endMs]);
+
+  const effectiveIncludedStepsCount = sections.steps === false ? 0 : coveredStepNos.size;
+  const effectiveIncludedChartsForFormat =
+    format === 'md' || sections.charts === false ? 0 : effectiveIncludedChartsCount;
+  const visibleActiveSectionsCount = useMemo(
+    () =>
+      SECTION_ITEMS.filter((s) => !(format === 'md' && s.key === 'charts') && sections[s.key] !== false).length,
+    [format, sections]
+  );
+  const isZeroStepsAndCharts =
+    effectiveIncludedStepsCount === 0 && effectiveIncludedChartsForFormat === 0;
+
+  const handleSelectAllSteps = () => {
+    setSections((prev) => ({ ...prev, steps: true }));
+    if (steps.length > 0 && coveredStepNos.size < steps.length) {
+      let minS = effBaseStart;
+      let maxE = effBaseEnd;
+      for (const st of steps) {
+        const { stepS, stepE } = getStepBounds(st);
+        if (stepS > 0 && stepS < minS) minS = stepS;
+        if (stepE > maxE) maxE = stepE;
+      }
+      setClampedRange(minS, maxE, 'full');
+    }
+  };
+
+  const handleClearAllSteps = () => {
+    setSections((prev) => ({ ...prev, steps: false }));
+  };
+
+  const handleSelectVisibleCharts = () => {
+    setSections((prev) => (prev.charts === false ? { ...prev, charts: true } : prev));
+    if (visibleChartsForChecklist.length === charts.length) {
+      setExcludedCharts([]);
+      return;
+    }
+    const visibleTitles = new Set(visibleChartsForChecklist.map((c) => c.title));
+    setExcludedCharts((prev) => prev.filter((t) => !visibleTitles.has(t)));
+  };
+
+  const handleClearVisibleCharts = () => {
+    if (visibleChartsForChecklist.length === charts.length) {
+      setExcludedCharts(charts.map((c) => c.title));
+      return;
+    }
+    const visibleTitles = visibleChartsForChecklist.map((c) => c.title);
+    setExcludedCharts((prev) => Array.from(new Set([...prev, ...visibleTitles])));
+  };
+
+  const handleRestoreStepsAndCharts = () => {
+    setSections((prev) => ({
+      ...prev,
+      summary: prev.summary === false && visibleActiveSectionsCount === 0 ? true : prev.summary,
+      steps: true,
+      charts: true,
+    }));
+    setExcludedCharts([]);
+    setSelectedCategories([]);
+    if (steps.length > 0 && coveredStepNos.size === 0) {
+      setClampedRange(effBaseStart, effBaseEnd, 'full');
+    }
+  };
+
   // Позиции на мини-шкале времени прогона
   const marginMs = Math.max(60_000, Math.round((effBaseEnd - effBaseStart) * 0.08));
   const trackMinMs = Math.min(effBaseStart - marginMs, startMs - 30_000);
@@ -482,14 +603,61 @@ export function ReportExportStudioModal({
   const activeFormatMeta = FORMAT_CARDS.find((f) => f.id === format) || FORMAT_CARDS[0];
 
   const handlePrimaryDownload = async () => {
-    if (format === 'html') {
-      await onDownloadUrl(buildExportUrlFor('html', currentSnap, { download: 'true' }), 'HTML');
-    } else if (format === 'md') {
-      await onDownloadUrl(buildExportUrlFor('md', currentSnap), 'Markdown');
-    } else if (format === 'pdf') {
-      await onDownloadUrl(buildExportUrlFor('pdf', currentSnap), 'PDF');
-    } else {
-      await onDownloadUrl(buildExportUrlFor('docx', currentSnap), 'Word');
+    if (visibleActiveSectionsCount === 0) {
+      setExportError('Выберите хотя бы один раздел отчёта перед скачиванием.');
+      return;
+    }
+    setExportError(null);
+    try {
+      if (format === 'html') {
+        await onDownloadUrl(buildExportUrlFor('html', currentSnap, { download: 'true' }), 'HTML');
+      } else if (format === 'md') {
+        await onDownloadUrl(buildExportUrlFor('md', currentSnap), 'Markdown');
+      } else if (format === 'pdf') {
+        await onDownloadUrl(buildExportUrlFor('pdf', currentSnap), 'PDF');
+      } else {
+        await onDownloadUrl(buildExportUrlFor('docx', currentSnap), 'Word');
+      }
+    } catch (err: any) {
+      setExportError(err?.message || 'Не удалось сформировать или скачать отчёт.');
+    }
+  };
+
+  const handleCopyMarkdown = async () => {
+    if (visibleActiveSectionsCount === 0) {
+      setExportError('Выберите хотя бы один раздел отчёта перед копированием.');
+      return;
+    }
+    setExportError(null);
+    try {
+      await onCopyMarkdownUrl(buildExportUrlFor('md', currentSnap, { inline: 'true' }));
+      setMdCopiedFeedback(true);
+      if (mdCopyTimerRef.current != null) window.clearTimeout(mdCopyTimerRef.current);
+      mdCopyTimerRef.current = window.setTimeout(() => setMdCopiedFeedback(false), 2200);
+    } catch (err: any) {
+      setExportError(err?.message || 'Не удалось скопировать Markdown-отчёт.');
+    }
+  };
+
+  const handleSaveDefaults = async () => {
+    setExportError(null);
+    try {
+      await onSaveAsRunDefaults({
+        customTitle: title.trim(),
+        sections,
+        excludedCharts,
+        timeAxis,
+        warmup,
+        sortBy,
+        sortDir,
+        startOffsetSec,
+        endOffsetSec: isLive && endOffsetSec < 0 ? 0 : endOffsetSec,
+      });
+      setDefaultsSavedFeedback(true);
+      if (saveTimerRef.current != null) window.clearTimeout(saveTimerRef.current);
+      saveTimerRef.current = window.setTimeout(() => setDefaultsSavedFeedback(false), 2200);
+    } catch (err: any) {
+      setExportError(err?.message || 'Не удалось сохранить настройки отчёта по умолчанию.');
     }
   };
 
@@ -510,75 +678,117 @@ export function ReportExportStudioModal({
         </div>
       }
       footer={
-        <div className="w-full flex flex-wrap items-center justify-between gap-2.5">
-          <div className="flex flex-wrap items-center gap-2">
-            <Button
-              variant="outline"
-              size="sm"
-              onClick={() => {
-                onApplyWindowToScreen(startOffsetSec, endOffsetSec);
-              }}
-              title="Применить выбранный временной диапазон к таблицам ступеней и графикам на экране результатов"
+        <div className="w-full space-y-2">
+          {exportError && (
+            <div
+              role="alert"
+              className="flex items-start justify-between gap-2 rounded-lg border border-rose-300 dark:border-rose-500/50 bg-rose-50 dark:bg-rose-950/45 px-3 py-2 text-xs text-rose-800 dark:text-rose-200"
             >
-              <Clock className="h-3.5 w-3.5 text-indigo-600 dark:text-indigo-400" />
-              Применить окно к экрану
-            </Button>
+              <div className="flex items-start gap-2 min-w-0">
+                <AlertTriangle className="h-4 w-4 text-rose-600 dark:text-rose-400 shrink-0 mt-0.5" />
+                <span className="break-words">{exportError}</span>
+              </div>
+              <button
+                type="button"
+                onClick={() => setExportError(null)}
+                aria-label="Скрыть сообщение об ошибке"
+                className="rounded p-0.5 text-rose-500 hover:bg-rose-100 dark:hover:bg-rose-900/50 cursor-pointer shrink-0"
+              >
+                <X className="h-3.5 w-3.5" />
+              </button>
+            </div>
+          )}
 
-            {canEdit && (
+          <div className="w-full flex flex-wrap items-center justify-between gap-2.5">
+            <div className="flex flex-wrap items-center gap-2">
               <Button
                 variant="outline"
                 size="sm"
-                loading={savingDefaults}
-                onClick={() =>
-                  void onSaveAsRunDefaults({
-                    customTitle: title.trim(),
-                    sections,
-                    excludedCharts,
-                    timeAxis,
-                    warmup,
-                    sortBy,
-                    sortDir,
-                    startOffsetSec,
-                    endOffsetSec: isLive && endOffsetSec < 0 ? 0 : endOffsetSec,
-                  })
+                onClick={() => {
+                  onApplyWindowToScreen(startOffsetSec, endOffsetSec);
+                }}
+                title="Применить выбранный временной диапазон к таблицам ступеней и графикам на экране результатов"
+              >
+                <Clock className="h-3.5 w-3.5 text-indigo-600 dark:text-indigo-400" />
+                Применить окно к экрану
+              </Button>
+
+              {canEdit && (
+                <Button
+                  variant="outline"
+                  size="sm"
+                  loading={savingDefaults}
+                  onClick={() => void handleSaveDefaults()}
+                  title="Сохранить заголовок, состав разделов, скрытые графики и границы в карточку этого запуска"
+                >
+                  {defaultsSavedFeedback ? (
+                    <>
+                      <Check className="h-3.5 w-3.5 text-emerald-600 dark:text-emerald-400" />
+                      Сохранено
+                    </>
+                  ) : (
+                    <>
+                      <Save className="h-3.5 w-3.5 text-indigo-600 dark:text-indigo-400" />
+                      Сохранить по умолчанию
+                    </>
+                  )}
+                </Button>
+              )}
+
+              {isZeroStepsAndCharts && (
+                <span className="inline-flex items-center gap-1 text-[11px] font-medium text-amber-700 dark:text-amber-300 tabular-nums">
+                  <AlertTriangle className="h-3.5 w-3.5 text-amber-600 dark:text-amber-400 shrink-0" />
+                  <span>0 ступеней и 0 графиков</span>
+                </span>
+              )}
+            </div>
+
+            <div className="flex flex-wrap items-center gap-2 ml-auto">
+              <Button variant="ghost" size="sm" onClick={onClose}>
+                Закрыть
+              </Button>
+
+              {format === 'md' && (
+                <Button
+                  variant="outline"
+                  size="sm"
+                  loading={copyingMd}
+                  disabled={visibleActiveSectionsCount === 0}
+                  onClick={() => void handleCopyMarkdown()}
+                >
+                  {mdCopiedFeedback ? (
+                    <>
+                      <Check className="h-3.5 w-3.5 text-emerald-600 dark:text-emerald-400" />
+                      Скопировано
+                    </>
+                  ) : (
+                    <>
+                      <ClipboardCheck className="h-3.5 w-3.5 text-emerald-600 dark:text-emerald-400" />
+                      Скопировать в буфер
+                    </>
+                  )}
+                </Button>
+              )}
+
+              <Button
+                variant="primary"
+                size="md"
+                loading={Boolean(exportingFormat)}
+                disabled={visibleActiveSectionsCount === 0}
+                title={
+                  visibleActiveSectionsCount === 0
+                    ? 'Выберите хотя бы один раздел в шаге «3. Состав и ступени»'
+                    : undefined
                 }
-                title="Сохранить заголовок, состав разделов, скрытые графики и границы в карточку этого запуска"
+                onClick={() => void handlePrimaryDownload()}
+                className="px-5 font-semibold shadow-sm"
               >
-                <Save className="h-3.5 w-3.5 text-indigo-600 dark:text-indigo-400" />
-                Сохранить по умолчанию
+                <Download className="h-4 w-4" />
+                {exportingFormat
+                  ? `Формируем ${exportingFormat}…`
+                  : `Скачать ${activeFormatMeta.title} (${activeFormatMeta.ext})`}
               </Button>
-            )}
-          </div>
-
-          <div className="flex flex-wrap items-center gap-2 ml-auto">
-            <Button variant="ghost" size="sm" onClick={onClose}>
-              Закрыть
-            </Button>
-
-            {format === 'md' && (
-              <Button
-                variant="outline"
-                size="sm"
-                loading={copyingMd}
-                onClick={() => void onCopyMarkdownUrl(buildExportUrlFor('md', currentSnap, { inline: 'true' }))}
-              >
-                <ClipboardCheck className="h-3.5 w-3.5 text-emerald-600 dark:text-emerald-400" />
-                Скопировать в буфер
-              </Button>
-            )}
-
-            <Button
-              variant="primary"
-              size="md"
-              loading={Boolean(exportingFormat)}
-              onClick={() => void handlePrimaryDownload()}
-              className="px-5 font-semibold shadow-sm"
-            >
-              <Download className="h-4 w-4" />
-              {exportingFormat
-                ? `Формируем ${exportingFormat}…`
-                : `Скачать ${activeFormatMeta.title} (${activeFormatMeta.ext})`}
-            </Button>
+            </div>
           </div>
         </div>
       }
@@ -608,7 +818,10 @@ export function ReportExportStudioModal({
                   <button
                     key={f.id}
                     type="button"
-                    onClick={() => setFormat(f.id)}
+                    onClick={() => {
+                      setExportError(null);
+                      setFormat(f.id);
+                    }}
                     className={`flex flex-col gap-0.5 rounded-lg border px-2.5 py-1.5 text-left transition-colors cursor-pointer ${
                       active
                         ? 'border-indigo-500 bg-white dark:bg-[#1b2538] ring-1 ring-indigo-500/40'
@@ -629,6 +842,12 @@ export function ReportExportStudioModal({
               <Input
                 value={title}
                 onChange={(e) => setTitle(e.target.value)}
+                onKeyDown={(e) => {
+                  if (e.key === 'Enter') {
+                    e.preventDefault();
+                    void refreshPreview();
+                  }
+                }}
                 placeholder={defaultTitle}
                 aria-label="Заголовок отчёта"
                 className="h-7.5 text-xs bg-white dark:bg-[#0e1420]"
@@ -787,50 +1006,76 @@ export function ReportExportStudioModal({
 
             {/* Выбор по ступеням нагрузки */}
             {steps.length > 0 && (
-              <div className="pt-1.5 border-t border-slate-200/80 dark:border-[#243047] space-y-1">
+              <div className="pt-1.5 border-t border-slate-200/80 dark:border-[#243047] space-y-1.5">
                 <div className="flex flex-wrap items-center justify-between gap-2">
-                  <span className="text-[11px] font-medium text-slate-600 dark:text-slate-300 flex items-center gap-1">
+                  <span className="text-[11px] font-medium text-slate-600 dark:text-slate-300 flex items-center gap-1 tabular-nums">
                     <Layers className="h-3 w-3 text-indigo-500" />
-                    Ступени:
+                    <span>
+                      Ступени ({effectiveIncludedStepsCount}/{steps.length}):
+                    </span>
                   </span>
-                  <Switch
-                    checked={stepHoldOnly}
-                    onChange={(next) => {
-                      setStepHoldOnly(next);
-                      if (activeRangeTag.startsWith('step:')) {
-                        const no = Number(activeRangeTag.slice(5));
-                        const st = steps.find((x) => x.stepNo === no);
-                        if (st) {
-                          const s = next && st.holdStartMs > 0 ? st.holdStartMs : st.rampStartMs || st.holdStartMs;
-                          const e = st.holdEndMs > s ? Math.min(st.holdEndMs, effBaseEnd) : effBaseEnd;
-                          setClampedRange(s, e, `step:${no}`);
+                  <div className="flex flex-wrap items-center gap-2">
+                    <div className="inline-flex items-center gap-1.5 text-[11px]">
+                      <button
+                        type="button"
+                        onClick={handleSelectAllSteps}
+                        className="text-indigo-600 dark:text-indigo-400 hover:underline cursor-pointer font-medium"
+                      >
+                        Выбрать все
+                      </button>
+                      <span className="text-slate-300 dark:text-slate-600">·</span>
+                      <button
+                        type="button"
+                        onClick={handleClearAllSteps}
+                        className="text-slate-500 dark:text-slate-400 hover:text-indigo-600 dark:hover:text-indigo-400 hover:underline cursor-pointer"
+                      >
+                        Снять все
+                      </button>
+                    </div>
+                    <Switch
+                      checked={stepHoldOnly}
+                      onChange={(next) => {
+                        setStepHoldOnly(next);
+                        if (activeRangeTag.startsWith('step:')) {
+                          const no = Number(activeRangeTag.slice(5));
+                          const st = steps.find((x) => x.stepNo === no);
+                          if (st) {
+                            const s = next && st.holdStartMs > 0 ? st.holdStartMs : st.rampStartMs || st.holdStartMs;
+                            const e = st.holdEndMs > s ? Math.min(st.holdEndMs, effBaseEnd) : effBaseEnd;
+                            setClampedRange(s, e, `step:${no}`);
+                          }
                         }
-                      }
-                    }}
-                    label={<span className="text-[11px]">Только плато</span>}
-                  />
+                      }}
+                      label={<span className="text-[11px]">Только плато</span>}
+                    />
+                  </div>
                 </div>
                 <div className="flex flex-wrap items-center gap-1">
                   {steps.map((st) => {
                     const tag = `step:${st.stepNo}`;
-                    const active = activeRangeTag === tag;
-                    const stepS =
-                      stepHoldOnly && st.holdStartMs > 0
-                        ? st.holdStartMs
-                        : st.rampStartMs || st.holdStartMs;
-                    const rawStepE = st.holdEndMs > stepS ? st.holdEndMs : effBaseEnd;
-                    const stepE = isLive && rawStepE > effBaseEnd ? effBaseEnd : rawStepE;
+                    const exactSingle = activeRangeTag === tag && sections.steps !== false;
+                    const covered = coveredStepNos.has(st.stepNo);
+                    const { stepS, stepE } = getStepBounds(st);
                     const stepDurSec = Math.max(0, Math.round((stepE - stepS) / 1000));
                     return (
                       <button
                         key={st.stepNo}
                         type="button"
-                        title={`${st.label}: ${fmtHumanRange(stepS, stepE)} (${fmtHumanSpan(stepDurSec)})`}
-                        onClick={() => setClampedRange(stepS, stepE, tag)}
+                        title={`${st.label}: ${fmtHumanRange(stepS, stepE)} (${fmtHumanSpan(stepDurSec)}) · Клик — одна ступень, Shift+клик — расширить диапазон`}
+                        onClick={(e) => {
+                          setSections((prev) => (prev.steps === false ? { ...prev, steps: true } : prev));
+                          if ((e.shiftKey || e.ctrlKey || e.metaKey) && sections.steps !== false && coveredStepNos.size > 0) {
+                            setClampedRange(Math.min(startMs, stepS), Math.max(endMs, stepE), 'steps_range');
+                          } else {
+                            setClampedRange(stepS, stepE, tag);
+                          }
+                        }}
                         className={`px-2 py-0.5 rounded-md border text-[11px] font-medium tabular-nums cursor-pointer transition-colors ${
-                          active
+                          exactSingle
                             ? 'border-indigo-500 bg-indigo-600 text-white'
-                            : 'border-slate-200 dark:border-[#243047] bg-white dark:bg-[#0e1420] text-slate-700 dark:text-slate-200 hover:border-indigo-400'
+                            : covered
+                              ? 'border-indigo-400/70 dark:border-indigo-500/50 bg-indigo-50/80 dark:bg-indigo-500/20 text-indigo-800 dark:text-indigo-200'
+                              : 'border-slate-200 dark:border-[#243047] bg-white dark:bg-[#0e1420] text-slate-600 dark:text-slate-400 hover:border-indigo-400'
                         }`}
                       >
                         С{st.stepNo}
@@ -925,28 +1170,80 @@ export function ReportExportStudioModal({
 
           {/* ШАГ 3: РАЗДЕЛЫ И ГРАФИКИ */}
           <div className="rounded-xl border border-slate-200 dark:border-[#243047] bg-slate-50/50 dark:bg-[#131a28] p-2.5 space-y-2">
-            <div className="flex items-center justify-between">
+            <div className="flex flex-wrap items-center justify-between gap-1.5">
               <span className="text-[11px] font-semibold uppercase tracking-wider text-slate-600 dark:text-slate-300 flex items-center gap-1.5">
                 <span className="inline-flex h-4 w-4 items-center justify-center rounded bg-slate-200/90 dark:bg-[#1e283d] text-[10px] font-bold text-slate-700 dark:text-slate-200 tabular-nums">
                   3
                 </span>
                 Состав и ступени
               </span>
-              <button
-                type="button"
-                onClick={() => {
-                  const allOn = SECTION_ITEMS.every((s) => sections[s.key] !== false);
-                  const next: Record<string, boolean> = {};
-                  SECTION_ITEMS.forEach((s) => {
-                    next[s.key] = !allOn || s.key === 'summary' || s.key === 'steps';
-                  });
-                  setSections(next);
-                }}
-                className="text-[11px] text-indigo-600 dark:text-indigo-400 hover:underline cursor-pointer"
-              >
-                {SECTION_ITEMS.every((s) => sections[s.key] !== false) ? 'Только сводка' : 'Все разделы'}
-              </button>
+              <div className="flex items-center gap-1.5 text-[11px]">
+                <button
+                  type="button"
+                  onClick={() => {
+                    const next: Record<string, boolean> = {};
+                    SECTION_ITEMS.forEach((s) => {
+                      next[s.key] = true;
+                    });
+                    setSections(next);
+                  }}
+                  className="text-indigo-600 dark:text-indigo-400 hover:underline cursor-pointer font-medium"
+                >
+                  Выбрать все
+                </button>
+                <span className="text-slate-300 dark:text-slate-600">·</span>
+                <button
+                  type="button"
+                  onClick={() => {
+                    const next: Record<string, boolean> = {};
+                    SECTION_ITEMS.forEach((s) => {
+                      next[s.key] = s.key === 'summary' || s.key === 'steps';
+                    });
+                    setSections(next);
+                  }}
+                  className="text-slate-600 dark:text-slate-300 hover:text-indigo-600 dark:hover:text-indigo-400 hover:underline cursor-pointer"
+                >
+                  Только сводка
+                </button>
+                <span className="text-slate-300 dark:text-slate-600">·</span>
+                <button
+                  type="button"
+                  onClick={() => {
+                    const next: Record<string, boolean> = {};
+                    SECTION_ITEMS.forEach((s) => {
+                      next[s.key] = false;
+                    });
+                    setSections(next);
+                  }}
+                  className="text-slate-500 dark:text-slate-400 hover:text-indigo-600 dark:hover:text-indigo-400 hover:underline cursor-pointer"
+                >
+                  Снять все
+                </button>
+              </div>
             </div>
+
+            {isZeroStepsAndCharts && (
+              <div
+                role="alert"
+                className="flex flex-wrap items-center justify-between gap-2 rounded-lg border border-amber-300 dark:border-amber-500/50 bg-amber-50/90 dark:bg-amber-950/40 px-2.5 py-2 text-[11px] text-amber-900 dark:text-amber-200"
+              >
+                <div className="flex items-start gap-1.5 min-w-0 flex-1">
+                  <AlertTriangle className="h-3.5 w-3.5 text-amber-600 dark:text-amber-400 shrink-0 mt-0.5" />
+                  <span>
+                    {visibleActiveSectionsCount === 0
+                      ? 'Не выбран ни один раздел отчёта — включите хотя бы один раздел перед выгрузкой.'
+                      : 'Выбрано 0 ступеней и 0 графиков: в отчёт не попадут таблицы SLA по ступеням и графики метрик.'}
+                  </span>
+                </div>
+                <button
+                  type="button"
+                  onClick={handleRestoreStepsAndCharts}
+                  className="rounded-md border border-amber-400 dark:border-amber-500/60 bg-white dark:bg-[#182032] px-2 py-0.5 text-[11px] font-semibold text-amber-900 dark:text-amber-200 hover:bg-amber-100/70 dark:hover:bg-amber-900/40 cursor-pointer shrink-0"
+                >
+                  Включить ступени и графики
+                </button>
+              </div>
+            )}
 
             <div className="grid grid-cols-1 sm:grid-cols-2 gap-1">
               {SECTION_ITEMS.map((sec) => {
@@ -976,7 +1273,9 @@ export function ReportExportStudioModal({
                     <span className="truncate tabular-nums">
                       {sec.key === 'charts' && charts.length > 0
                         ? `Графики (${effectiveIncludedChartsCount}/${charts.length})`
-                        : sec.label}
+                        : sec.key === 'steps' && steps.length > 0
+                          ? `Ступени и SLA (${effectiveIncludedStepsCount}/${steps.length})`
+                          : sec.label}
                     </span>
                   </label>
                 );
@@ -987,19 +1286,37 @@ export function ReportExportStudioModal({
               <div className="pt-1.5 border-t border-slate-200/80 dark:border-[#243047] space-y-2">
                 {/* Фильтр категорий графиков */}
                 <div className="space-y-1">
-                  <div className="flex items-center justify-between text-[11px]">
+                  <div className="flex flex-wrap items-center justify-between gap-1.5 text-[11px]">
                     <span className="text-slate-600 dark:text-slate-300 font-medium flex items-center gap-1">
                       <BarChart3 className="h-3 w-3 text-indigo-500" />
-                      Категории графиков:
+                      Графики отчёта:
                     </span>
                     {charts.length > 0 && (
-                      <button
-                        type="button"
-                        onClick={() => setChartsListOpen((v) => !v)}
-                        className="text-indigo-600 dark:text-indigo-400 hover:underline cursor-pointer font-medium tabular-nums"
-                      >
-                        {chartsListOpen ? 'Свернуть' : `Поштучно (${effectiveIncludedChartsCount}/${charts.length})`}
-                      </button>
+                      <div className="inline-flex items-center gap-1.5">
+                        <button
+                          type="button"
+                          onClick={handleSelectVisibleCharts}
+                          className="text-indigo-600 dark:text-indigo-400 hover:underline cursor-pointer font-medium"
+                        >
+                          Выбрать все
+                        </button>
+                        <span className="text-slate-300 dark:text-slate-600">·</span>
+                        <button
+                          type="button"
+                          onClick={handleClearVisibleCharts}
+                          className="text-slate-500 dark:text-slate-400 hover:text-indigo-600 dark:hover:text-indigo-400 hover:underline cursor-pointer"
+                        >
+                          Снять все
+                        </button>
+                        <span className="text-slate-300 dark:text-slate-600">·</span>
+                        <button
+                          type="button"
+                          onClick={() => setChartsListOpen((v) => !v)}
+                          className="text-indigo-600 dark:text-indigo-400 hover:underline cursor-pointer font-medium tabular-nums"
+                        >
+                          {chartsListOpen ? 'Свернуть' : `Поштучно (${effectiveIncludedChartsCount}/${charts.length})`}
+                        </button>
+                      </div>
                     )}
                   </div>
                   <div className="flex flex-wrap items-center gap-1">
@@ -1041,59 +1358,82 @@ export function ReportExportStudioModal({
                 {/* Поштучный выбор графиков */}
                 {chartsListOpen && charts.length > 0 && (
                   <div className="rounded-lg border border-slate-200 dark:border-[#243047] bg-white dark:bg-[#0e1420] p-2 space-y-1.5">
-                    <div className="flex items-center gap-1.5">
-                      <div className="relative flex-1">
-                        <Search className="h-3 w-3 text-slate-400 absolute left-2 top-1/2 -translate-y-1/2" />
+                    <div className="flex flex-wrap items-center gap-1.5">
+                      <div className="relative flex-1 min-w-[160px]">
+                        <Search className="h-3 w-3 text-slate-400 absolute left-2 top-1/2 -translate-y-1/2 pointer-events-none" />
                         <input
                           type="text"
                           value={chartSearch}
                           onChange={(e) => setChartSearch(e.target.value)}
+                          onKeyDown={(e) => {
+                            if (e.key === 'Escape' && chartSearch) {
+                              e.preventDefault();
+                              e.stopPropagation();
+                              setChartSearch('');
+                            }
+                          }}
                           placeholder="Фильтр по названию графика…"
-                          className="h-7 w-full rounded-md border border-slate-200 dark:border-[#243047] bg-slate-50 dark:bg-[#0a0e16] pl-6 pr-2 text-[11px] text-slate-900 dark:text-slate-100 focus:border-indigo-500 focus:outline-none"
+                          className="h-7 w-full rounded-md border border-slate-200 dark:border-[#243047] bg-slate-50 dark:bg-[#0a0e16] pl-6 pr-6 text-[11px] text-slate-900 dark:text-slate-100 focus:border-indigo-500 focus:outline-none"
                         />
+                        {chartSearch && (
+                          <button
+                            type="button"
+                            onClick={() => setChartSearch('')}
+                            aria-label="Очистить фильтр графиков"
+                            className="absolute right-1.5 top-1/2 -translate-y-1/2 rounded p-0.5 text-slate-400 hover:text-slate-600 dark:hover:text-slate-200 cursor-pointer"
+                          >
+                            <X className="h-3 w-3" />
+                          </button>
+                        )}
                       </div>
                       <button
                         type="button"
-                        onClick={() => setExcludedCharts([])}
-                        className="px-2 py-1 rounded border border-slate-200 dark:border-[#243047] text-[10px] hover:border-indigo-400 cursor-pointer"
+                        onClick={handleSelectVisibleCharts}
+                        className="px-2 py-1 rounded border border-slate-200 dark:border-[#243047] text-[10px] font-medium hover:border-indigo-400 cursor-pointer"
                       >
-                        Все
+                        Выбрать все
                       </button>
                       <button
                         type="button"
-                        onClick={() => setExcludedCharts(charts.map((c) => c.title))}
-                        className="px-2 py-1 rounded border border-slate-200 dark:border-[#243047] text-[10px] hover:border-indigo-400 cursor-pointer"
+                        onClick={handleClearVisibleCharts}
+                        className="px-2 py-1 rounded border border-slate-200 dark:border-[#243047] text-[10px] font-medium hover:border-indigo-400 cursor-pointer"
                       >
-                        Ни одного
+                        Снять все
                       </button>
                     </div>
-                    <div className="max-h-32 overflow-y-auto divide-y divide-slate-100 dark:divide-[#1e283c]">
-                      {visibleChartsForChecklist.map((ch) => {
-                        const inc = !excludedSet.has(ch.title);
-                        return (
-                          <label
-                            key={ch.title}
-                            className="flex items-center gap-2 py-1 px-1 hover:bg-slate-50 dark:hover:bg-[#182235] cursor-pointer text-[11px]"
-                          >
-                            <input
-                              type="checkbox"
-                              checked={inc}
-                              onChange={() =>
-                                setExcludedCharts((prev) =>
-                                  prev.includes(ch.title)
-                                    ? prev.filter((t) => t !== ch.title)
-                                    : [...prev, ch.title]
-                                )
-                              }
-                              className="accent-indigo-600"
-                            />
-                            <span className="truncate flex-1" title={ch.title}>
-                              {ch.title}
-                            </span>
-                          </label>
-                        );
-                      })}
-                    </div>
+                    {visibleChartsForChecklist.length === 0 ? (
+                      <div className="py-3 text-center text-[11px] text-slate-400">
+                        Графики по фильтру не найдены
+                      </div>
+                    ) : (
+                      <div className="max-h-32 overflow-y-auto divide-y divide-slate-100 dark:divide-[#1e283c]">
+                        {visibleChartsForChecklist.map((ch) => {
+                          const inc = !excludedSet.has(ch.title);
+                          return (
+                            <label
+                              key={ch.title}
+                              className="flex items-center gap-2 py-1 px-1 hover:bg-slate-50 dark:hover:bg-[#182235] cursor-pointer text-[11px]"
+                            >
+                              <input
+                                type="checkbox"
+                                checked={inc}
+                                onChange={() =>
+                                  setExcludedCharts((prev) =>
+                                    prev.includes(ch.title)
+                                      ? prev.filter((t) => t !== ch.title)
+                                      : [...prev, ch.title]
+                                  )
+                                }
+                                className="accent-indigo-600"
+                              />
+                              <span className="truncate flex-1" title={ch.title}>
+                                {ch.title}
+                              </span>
+                            </label>
+                          );
+                        })}
+                      </div>
+                    )}
                   </div>
                 )}
 

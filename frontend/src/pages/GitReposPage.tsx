@@ -1,4 +1,5 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
+import { useLocation } from 'react-router-dom';
 import { useMutation, useQuery, useQueryClient } from '@tanstack/react-query';
 import { apiFetch } from '@/lib/api';
 import {
@@ -23,11 +24,14 @@ import { useUnsavedChangesGuard } from '@/hooks/useUnsavedChangesGuard';
 import { fmtShortDate } from '@/lib/utils';
 import type { HostKeyPromptState } from '@/types/domain';
 import {
+  AlertCircle,
   ArchiveRestore,
   Check,
   CheckCircle2,
   CloudUpload,
   Copy,
+  Eye,
+  EyeOff,
   GitBranch,
   Pencil,
   Plus,
@@ -35,6 +39,8 @@ import {
   Save,
   Search,
   Trash2,
+  Undo2,
+  X,
 } from 'lucide-react';
 import { toast } from 'sonner';
 
@@ -42,14 +48,18 @@ type RepoAuthFilter = 'ALL' | 'SSH' | 'HTTPS_TOKEN' | 'NONE';
 
 export function GitReposPage() {
   const { isAdmin, canEdit } = useAuth();
+  const location = useLocation();
   const confirm = useConfirm();
   const qc = useQueryClient();
 
   const [search, setSearch] = useState('');
   const [authFilter, setAuthFilter] = useState<RepoAuthFilter>('ALL');
   const [copiedId, setCopiedId] = useState<number | null>(null);
+  const [copiedRefKey, setCopiedRefKey] = useState<string | null>(null);
 
   const [editModal, setEditModal] = useState<any | null>(null);
+  const [modalError, setModalError] = useState<string | null>(null);
+  const [showRepoToken, setShowRepoToken] = useState(false);
   const [refsModal, setRefsModal] = useState<{ repo: any; refs: any[] } | null>(null);
   const [hostKeyPrompt, setHostKeyPrompt] = useState<HostKeyPromptState | null>(null);
   const [refreshingId, setRefreshingId] = useState<number | null>(null);
@@ -190,6 +200,8 @@ export function GitReposPage() {
     mutationFn: (payload: any) => apiFetch('/api/v1/git-repos', { method: 'POST', body: payload }),
     onSuccess: (res) => {
       setEditModal(null);
+      setModalError(null);
+      setShowRepoToken(false);
       qc.invalidateQueries({ queryKey: ['git-repos'] });
       qc.invalidateQueries({ queryKey: ['git-backup'] });
       toast.success('Репозиторий сохранён — проверяем подключение…');
@@ -197,7 +209,11 @@ export function GitReposPage() {
         void handleRefresh(res.repo, true);
       }
     },
-    onError: (err: any) => toast.error(err.message),
+    onError: (err: any) => {
+      const msg = err?.message || 'Не удалось сохранить репозиторий';
+      setModalError(msg);
+      toast.error(msg);
+    },
   });
 
   const delMut = useMutation({
@@ -369,6 +385,35 @@ export function GitReposPage() {
     }
   };
 
+  const openRepoModal = (initial: any) => {
+    setModalError(null);
+    setShowRepoToken(false);
+    setEditModal(initial);
+  };
+
+  const handleCopyRef = async (key: string, val: string) => {
+    try {
+      if (navigator.clipboard && window.isSecureContext) {
+        await navigator.clipboard.writeText(val);
+      } else {
+        const ta = document.createElement('textarea');
+        ta.value = val;
+        ta.style.position = 'fixed';
+        ta.style.left = '-9999px';
+        document.body.appendChild(ta);
+        ta.focus();
+        ta.select();
+        document.execCommand('copy');
+        document.body.removeChild(ta);
+      }
+      setCopiedRefKey(key);
+      toast.success(`Скопировано: ${val}`);
+      setTimeout(() => setCopiedRefKey((prev) => (prev === key ? null : prev)), 1800);
+    } catch {
+      toast.error('Не удалось скопировать');
+    }
+  };
+
   const items: any[] = data?.items || [];
   const sshCreds: any[] = data?.sshCredentials || [];
   const bkCfg = bkData?.config || {};
@@ -385,6 +430,14 @@ export function GitReposPage() {
       );
     });
   }, [items, authFilter, search]);
+
+  useEffect(() => {
+    if (isLoading || location.hash !== '#backup') return;
+    const frame = requestAnimationFrame(() => {
+      document.getElementById('backup')?.scrollIntoView({ behavior: 'smooth', block: 'start' });
+    });
+    return () => cancelAnimationFrame(frame);
+  }, [isLoading, location.hash]);
 
   if (isLoading) return <Spinner label="Загрузка Git-репозиториев…" />;
 
@@ -438,7 +491,7 @@ export function GitReposPage() {
               <Button
                 size="sm"
                 onClick={() =>
-                  setEditModal({
+                  openRepoModal({
                     id: null,
                     name: '',
                     url: '',
@@ -476,13 +529,31 @@ export function GitReposPage() {
             ]}
           />
           <div className="relative w-full sm:w-72">
-            <Search className="h-3.5 w-3.5 text-slate-400 absolute left-2.5 top-1/2 -translate-y-1/2" />
+            <Search className="h-3.5 w-3.5 text-slate-400 absolute left-2.5 top-1/2 -translate-y-1/2 pointer-events-none" />
             <Input
               value={search}
               onChange={(e) => setSearch(e.target.value)}
+              onKeyDown={(e) => {
+                if (e.key === 'Escape' && search) {
+                  e.preventDefault();
+                  e.stopPropagation();
+                  setSearch('');
+                }
+              }}
               placeholder="Поиск по названию или URL…"
-              className="h-8 pl-8 text-xs"
+              className="h-8 pl-8 pr-7 text-xs"
             />
+            {search && (
+              <button
+                type="button"
+                onClick={() => setSearch('')}
+                className="absolute right-2 top-1/2 -translate-y-1/2 rounded p-0.5 text-slate-400 hover:bg-slate-100 hover:text-slate-700 dark:hover:bg-[#1e283d] dark:hover:text-slate-200 cursor-pointer"
+                title="Очистить поиск (Esc)"
+                aria-label="Очистить поиск"
+              >
+                <X className="h-3.5 w-3.5" />
+              </button>
+            )}
           </div>
         </div>
       )}
@@ -499,7 +570,7 @@ export function GitReposPage() {
                 <Button
                   size="sm"
                   onClick={() =>
-                    setEditModal({
+                    openRepoModal({
                       id: null,
                       name: '',
                       url: '',
@@ -520,8 +591,20 @@ export function GitReposPage() {
         ) : filteredItems.length === 0 ? (
           <EmptyState
             icon={<Search className="h-5 w-5" />}
-            title="Ничего не найдено"
+            title="Ничего не найдено по фильтру"
             description="Измените фильтр авторизации или поисковый запрос."
+            action={
+              <Button
+                variant="outline"
+                size="xs"
+                onClick={() => {
+                  setSearch('');
+                  setAuthFilter('ALL');
+                }}
+              >
+                Сбросить фильтры
+              </Button>
+            }
           />
         ) : (
           <div className="overflow-x-auto">
@@ -568,11 +651,14 @@ export function GitReposPage() {
                           <button
                             type="button"
                             onClick={() => void handleCopyUrl(r.id, r.url)}
-                            className="text-slate-400 hover:text-slate-700 dark:hover:text-slate-200 shrink-0 cursor-pointer"
+                            className="inline-flex items-center gap-1 text-[11px] font-sans text-slate-400 hover:text-slate-700 dark:hover:text-slate-200 shrink-0 cursor-pointer"
                             title="Копировать URL"
                           >
                             {copiedId === r.id ? (
-                              <Check className="h-3.5 w-3.5 text-emerald-500" />
+                              <>
+                                <Check className="h-3.5 w-3.5 text-emerald-500" />
+                                <span className="text-emerald-600 dark:text-emerald-400 font-medium">Скопировано</span>
+                              </>
                             ) : (
                               <Copy className="h-3.5 w-3.5" />
                             )}
@@ -630,7 +716,7 @@ export function GitReposPage() {
                                 size="xs"
                                 title="Редактировать"
                                 onClick={() =>
-                                  setEditModal({
+                                  openRepoModal({
                                     id: r.id,
                                     name: r.name,
                                     url: r.url,
@@ -676,7 +762,7 @@ export function GitReposPage() {
       </Card>
 
       {/* Конфигурация резервного копирования скриптов в Git */}
-      <Card id="backup">
+      <Card id="backup" className="scroll-mt-16">
         <CardHeader className="flex-wrap">
           <div className="flex flex-wrap items-center gap-2">
             <span className="text-sm font-semibold text-slate-900 dark:text-slate-100">
@@ -694,16 +780,29 @@ export function GitReposPage() {
             )}
           </div>
           {isAdmin && (
-            <Button
-              variant={isBackupDirty ? 'primary' : 'outline'}
-              size="xs"
-              disabled={!isBackupDirty}
-              loading={saveBackupCfgMut.isPending}
-              onClick={() => saveBackupCfgMut.mutate()}
-            >
-              <Save className="h-3 w-3" />
-              Сохранить параметры бэкапа
-            </Button>
+            <div className="flex items-center gap-1.5">
+              {isBackupDirty && bkData?.config && (
+                <Button
+                  variant="ghost"
+                  size="xs"
+                  disabled={saveBackupCfgMut.isPending}
+                  onClick={() => applyBackupConfigFromServer(bkData.config)}
+                >
+                  <Undo2 className="h-3 w-3" />
+                  Отменить
+                </Button>
+              )}
+              <Button
+                variant={isBackupDirty ? 'primary' : 'outline'}
+                size="xs"
+                disabled={!isBackupDirty}
+                loading={saveBackupCfgMut.isPending}
+                onClick={() => saveBackupCfgMut.mutate()}
+              >
+                <Save className="h-3 w-3" />
+                Сохранить параметры бэкапа
+              </Button>
+            </div>
           )}
         </CardHeader>
         <CardBody className="space-y-3.5">
@@ -921,18 +1020,14 @@ export function GitReposPage() {
                 Отмена
               </Button>
               <Button
+                type="submit"
+                form="git-repo-form"
                 size="sm"
                 loading={saveMut.isPending}
                 disabled={
                   !editModal.name?.trim() ||
                   !editModal.url?.trim() ||
                   (editModal.authType === 'SSH' && !editModal.sshCredentialId)
-                }
-                onClick={() =>
-                  saveMut.mutate({
-                    ...editModal,
-                    sshCredentialId: editModal.sshCredentialId ? Number(editModal.sshCredentialId) : null,
-                  })
                 }
               >
                 Сохранить
@@ -942,13 +1037,46 @@ export function GitReposPage() {
         }
       >
         {editModal && (
-          <div className="space-y-3">
+          <form
+            id="git-repo-form"
+            className="space-y-3"
+            onSubmit={(e) => {
+              e.preventDefault();
+              if (
+                saveMut.isPending ||
+                !editModal.name?.trim() ||
+                !editModal.url?.trim() ||
+                (editModal.authType === 'SSH' && !editModal.sshCredentialId)
+              ) {
+                return;
+              }
+              saveMut.mutate({
+                ...editModal,
+                name: editModal.name.trim(),
+                url: editModal.url.trim(),
+                subdir: (editModal.subdir || '').trim(),
+                token: (editModal.token || '').trim(),
+                sshCredentialId: editModal.sshCredentialId ? Number(editModal.sshCredentialId) : null,
+              });
+            }}
+          >
+            <button type="submit" className="sr-only" tabIndex={-1} aria-hidden="true" />
+            {modalError && (
+              <div className="flex items-start gap-2 rounded-lg bg-rose-50/80 px-3 py-2 text-xs text-rose-800 ring-1 ring-inset ring-rose-200/80 dark:bg-rose-500/10 dark:text-rose-200 dark:ring-rose-400/25">
+                <AlertCircle className="h-4 w-4 shrink-0 text-rose-600 dark:text-rose-400 mt-0.5" />
+                <span>{modalError}</span>
+              </div>
+            )}
             <div>
               <label className="block text-xs font-medium text-slate-700 dark:text-slate-300 mb-1">Название *</label>
               <Input
+                autoFocus
                 required
                 value={editModal.name}
-                onChange={(e) => setEditModal({ ...editModal, name: e.target.value })}
+                onChange={(e) => {
+                  setModalError(null);
+                  setEditModal({ ...editModal, name: e.target.value });
+                }}
                 placeholder="k6-scenarios"
               />
             </div>
@@ -959,7 +1087,11 @@ export function GitReposPage() {
               <Input
                 required
                 value={editModal.url}
-                onChange={(e) => setEditModal({ ...editModal, url: e.target.value })}
+                onChange={(e) => {
+                  setModalError(null);
+                  setEditModal({ ...editModal, url: e.target.value });
+                }}
+                onBlur={() => setEditModal((prev: any) => (prev ? { ...prev, url: (prev.url || '').trim() } : prev))}
                 placeholder="git@git.corp:team/k6-tests.git или https://..."
                 className="font-mono text-xs"
               />
@@ -971,7 +1103,10 @@ export function GitReposPage() {
                 </label>
                 <Select
                   value={editModal.authType}
-                  onChange={(e) => setEditModal({ ...editModal, authType: e.target.value })}
+                  onChange={(e) => {
+                    setModalError(null);
+                    setEditModal({ ...editModal, authType: e.target.value });
+                  }}
                 >
                   <option value="NONE">Без авторизации</option>
                   <option value="HTTPS_TOKEN">HTTPS Token</option>
@@ -984,7 +1119,10 @@ export function GitReposPage() {
                 </label>
                 <Input
                   value={editModal.subdir}
-                  onChange={(e) => setEditModal({ ...editModal, subdir: e.target.value })}
+                  onChange={(e) => {
+                    setModalError(null);
+                    setEditModal({ ...editModal, subdir: e.target.value });
+                  }}
                   placeholder="Опционально"
                   className="font-mono text-xs"
                 />
@@ -996,12 +1134,27 @@ export function GitReposPage() {
                 <label className="block text-xs font-medium text-slate-700 dark:text-slate-300 mb-1">
                   Токен доступа {editModal.hasToken && '(пусто — оставить текущий)'}
                 </label>
-                <Input
-                  type="password"
-                  value={editModal.token}
-                  onChange={(e) => setEditModal({ ...editModal, token: e.target.value })}
-                  placeholder="glpat-... / ghp_..."
-                />
+                <div className="relative">
+                  <Input
+                    type={showRepoToken ? 'text' : 'password'}
+                    value={editModal.token}
+                    onChange={(e) => {
+                      setModalError(null);
+                      setEditModal({ ...editModal, token: e.target.value });
+                    }}
+                    placeholder="glpat-... / ghp_..."
+                    className="pr-8"
+                  />
+                  <button
+                    type="button"
+                    onClick={() => setShowRepoToken((v) => !v)}
+                    className="absolute right-2 top-1/2 -translate-y-1/2 text-slate-400 hover:text-slate-700 dark:hover:text-slate-200 cursor-pointer"
+                    title={showRepoToken ? 'Скрыть токен' : 'Показать токен'}
+                    aria-label={showRepoToken ? 'Скрыть токен' : 'Показать токен'}
+                  >
+                    {showRepoToken ? <EyeOff className="h-3.5 w-3.5" /> : <Eye className="h-3.5 w-3.5" />}
+                  </button>
+                </div>
               </div>
             )}
 
@@ -1013,7 +1166,10 @@ export function GitReposPage() {
                 <Select
                   required
                   value={editModal.sshCredentialId}
-                  onChange={(e) => setEditModal({ ...editModal, sshCredentialId: e.target.value })}
+                  onChange={(e) => {
+                    setModalError(null);
+                    setEditModal({ ...editModal, sshCredentialId: e.target.value });
+                  }}
                 >
                   <option value="">— выберите —</option>
                   {sshCreds.map((c) => (
@@ -1022,9 +1178,14 @@ export function GitReposPage() {
                     </option>
                   ))}
                 </Select>
+                {sshCreds.length === 0 && (
+                  <p className="mt-1 text-[11px] text-amber-700 dark:text-amber-300">
+                    Нет созданных SSH-учёток — сначала добавьте ключ в разделе «SSH-учётки».
+                  </p>
+                )}
               </div>
             )}
-          </div>
+          </form>
         )}
       </Modal>
 
@@ -1035,17 +1196,35 @@ export function GitReposPage() {
         title={`Ветки и теги · ${refsModal?.repo?.name || ''}`}
       >
         <div className="max-h-80 overflow-y-auto divide-y divide-slate-100 dark:divide-[#1e283c] text-xs">
-          {(refsModal?.refs || []).map((rf) => (
-            <div key={`${rf.kind}-${rf.name}`} className="py-2 flex items-center justify-between gap-2">
-              <div className="flex items-center gap-2 min-w-0">
-                <Badge variant={rf.kind === 'branch' ? 'info' : 'neutral'}>{rf.kind}</Badge>
-                <span className="font-mono font-medium text-slate-900 dark:text-slate-100 truncate">{rf.name}</span>
+          {(refsModal?.refs || []).map((rf) => {
+            const refKey = `${rf.kind}-${rf.name}`;
+            return (
+              <div key={refKey} className="py-2 flex items-center justify-between gap-2">
+                <div className="flex items-center gap-2 min-w-0">
+                  <Badge variant={rf.kind === 'branch' ? 'info' : 'neutral'}>{rf.kind}</Badge>
+                  <span className="font-mono font-medium text-slate-900 dark:text-slate-100 truncate">{rf.name}</span>
+                  <button
+                    type="button"
+                    onClick={() => void handleCopyRef(refKey, rf.name)}
+                    className="inline-flex items-center gap-1 text-[11px] text-slate-400 hover:text-indigo-600 dark:hover:text-indigo-300 shrink-0 cursor-pointer"
+                    title="Копировать имя ветки / тега"
+                  >
+                    {copiedRefKey === refKey ? (
+                      <>
+                        <Check className="h-3 w-3 text-emerald-500" />
+                        <span className="text-emerald-600 dark:text-emerald-400 font-medium">Скопировано</span>
+                      </>
+                    ) : (
+                      <Copy className="h-3 w-3" />
+                    )}
+                  </button>
+                </div>
+                <code className="font-mono text-slate-400 dark:text-slate-500 shrink-0">
+                  {rf.commit?.slice(0, 10)}
+                </code>
               </div>
-              <code className="font-mono text-slate-400 dark:text-slate-500 shrink-0">
-                {rf.commit?.slice(0, 10)}
-              </code>
-            </div>
-          ))}
+            );
+          })}
           {refsModal?.refs?.length === 0 && (
             <div className="py-6 text-center text-slate-400 dark:text-slate-500">Ветки и теги не найдены</div>
           )}

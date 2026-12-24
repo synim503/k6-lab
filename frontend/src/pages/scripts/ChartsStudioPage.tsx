@@ -37,6 +37,8 @@ import {
   Check,
   ChevronDown,
   ChevronRight,
+  ChevronsDownUp,
+  ChevronsUpDown,
   Clock,
   Copy,
   Database,
@@ -44,9 +46,11 @@ import {
   Eye,
   FileCode2,
   GripVertical,
+  Loader2,
   Maximize2,
   MoreHorizontal,
   Palette,
+  Pencil,
   Plus,
   RotateCcw,
   Save,
@@ -58,6 +62,33 @@ import {
   X,
 } from 'lucide-react';
 import { toast } from 'sonner';
+
+async function copyTextToClipboard(text: string): Promise<boolean> {
+  if (!text) return false;
+  try {
+    if (navigator.clipboard && typeof navigator.clipboard.writeText === 'function') {
+      await navigator.clipboard.writeText(text);
+      return true;
+    }
+  } catch {
+    // fallback for internal HTTP stands
+  }
+  try {
+    const ta = document.createElement('textarea');
+    ta.value = text;
+    ta.setAttribute('readonly', '');
+    ta.style.position = 'fixed';
+    ta.style.top = '-9999px';
+    ta.style.opacity = '0';
+    document.body.appendChild(ta);
+    ta.select();
+    const ok = document.execCommand('copy');
+    document.body.removeChild(ta);
+    return ok;
+  } catch {
+    return false;
+  }
+}
 
 interface QueryDiag {
   index: number;
@@ -95,14 +126,19 @@ function ChartsStudioPageInner() {
   const [variables, setVariables] = useState<any[]>([]);
   const [selectedId, setSelectedId] = useState<number | null>(null);
   const [editorOpen, setEditorOpen] = useState(false);
+  const [expandedIds, setExpandedIds] = useState<Set<number>>(new Set());
   const [checkedIds, setCheckedIds] = useState<Set<number>>(new Set());
+  const [duplicatingId, setDuplicatingId] = useState<number | null>(null);
+  const [copiedQueryBadgeKey, setCopiedQueryBadgeKey] = useState<string | null>(null);
+  const copiedQueryTimerRef = useRef<number | null>(null);
 
   // List controls
   const [searchText, setSearchText] = useState('');
-  const [filterMode, setFilterMode] = useState<'all' | 'on' | 'off'>('all');
+  const [filterMode, setFilterMode] = useState<'all' | 'on' | 'off' | 'missing'>('all');
   const [dragSrcId, setDragSrcId] = useState<number | null>(null);
   const [moreMenuOpen, setMoreMenuOpen] = useState(false);
   const moreMenuRef = useRef<HTMLDivElement | null>(null);
+  const moreMenuBtnRef = useRef<HTMLButtonElement | null>(null);
 
   // Current chart editor
   const [name, setName] = useState('');
@@ -113,9 +149,13 @@ function ChartsStudioPageInner() {
   const [localVarsExpanded, setLocalVarsExpanded] = useState(false);
   const [baselineJson, setBaselineJson] = useState('');
   const [saving, setSaving] = useState(false);
+  const savingRef = useRef(false);
 
   const queryTaRefs = useRef<Record<string, HTMLTextAreaElement | null>>({});
   const newDraftRef = useRef<HTMLDivElement | null>(null);
+  const titleInputRef = useRef<HTMLInputElement | null>(null);
+  const chartRowRefs = useRef<Record<number, HTMLDivElement | null>>({});
+  const varToolbarRef = useRef<HTMLDivElement | null>(null);
 
   // Inline Grafana-style variable chip editing
   const [inlineVarEditId, setInlineVarEditId] = useState<number | null>(null);
@@ -123,6 +163,8 @@ function ChartsStudioPageInner() {
   const [inlineVarAdding, setInlineVarAdding] = useState(false);
   const [inlineNewName, setInlineNewName] = useState('');
   const [inlineNewVal, setInlineNewVal] = useState('');
+  const cancellingInlineVarRef = useRef(false);
+  const savingInlineVarRef = useRef(false);
 
   // Preview state
   const [previewSrc, setPreviewSrc] = useState<string>('live:15');
@@ -214,18 +256,23 @@ function ChartsStudioPageInner() {
 
   useEffect(() => {
     if (!moreMenuOpen) return;
-    const onDocDown = (e: MouseEvent) => {
+    const onDocDown = (e: PointerEvent) => {
       if (moreMenuRef.current && !moreMenuRef.current.contains(e.target as Node)) {
         setMoreMenuOpen(false);
       }
     };
     const onEsc = (e: KeyboardEvent) => {
-      if (e.key === 'Escape') setMoreMenuOpen(false);
+      if (e.key === 'Escape' && !e.defaultPrevented && openModalStack.length === 0) {
+        e.preventDefault();
+        e.stopImmediatePropagation();
+        setMoreMenuOpen(false);
+        moreMenuBtnRef.current?.focus({ preventScroll: true });
+      }
     };
-    document.addEventListener('mousedown', onDocDown);
+    document.addEventListener('pointerdown', onDocDown);
     window.addEventListener('keydown', onEsc);
     return () => {
-      document.removeEventListener('mousedown', onDocDown);
+      document.removeEventListener('pointerdown', onDocDown);
       window.removeEventListener('keydown', onEsc);
     };
   }, [moreMenuOpen]);
@@ -240,6 +287,10 @@ function ChartsStudioPageInner() {
   useEffect(() => {
     return () => {
       previewAbortRef.current?.abort();
+      if (copiedQueryTimerRef.current !== null) {
+        window.clearTimeout(copiedQueryTimerRef.current);
+        copiedQueryTimerRef.current = null;
+      }
     };
   }, []);
 
@@ -407,7 +458,12 @@ function ChartsStudioPageInner() {
   }, []);
 
   const loadIntoEditor = useCallback(
-    (tpl: any | null, shouldAutoPreview = false, preservePreview = false) => {
+    (
+      tpl: any | null,
+      shouldAutoPreview = false,
+      preservePreview = false,
+      focusOpts?: { focusTitle?: boolean; selectTitle?: boolean; scrollToRow?: boolean }
+    ) => {
       if (!preservePreview) {
         if (previewAbortRef.current) previewAbortRef.current.abort();
         setPreviewLoading(false);
@@ -435,11 +491,15 @@ function ChartsStudioPageInner() {
         setBaselineJson(makeSnapshot(defName, defUnit, true, defQs, defVars));
         setTimeout(() => {
           newDraftRef.current?.scrollIntoView({ behavior: 'smooth', block: 'nearest' });
-        }, 20);
+          if (focusOpts?.focusTitle !== false) {
+            titleInputRef.current?.focus({ preventScroll: true });
+          }
+        }, 35);
         return;
       }
 
-      setSelectedId(tpl.id ?? null);
+      const targetId: number | null = tpl.id ?? null;
+      setSelectedId(targetId);
       const tName = tpl.name || '';
       const tUnit = tpl.unit || '';
       const tEn = tpl.enabled !== false;
@@ -459,15 +519,30 @@ function ChartsStudioPageInner() {
       setChartVarRows(tVars);
       setLocalVarsExpanded(tVars.length > 0);
 
-      if (tpl.id == null) {
+      if (targetId == null) {
         const emptySnap = makeSnapshot('', '', true, [mkChartQuery()], []);
         const loadedSnap = makeSnapshot(tName, tUnit, tEn, tQs, tVars);
         setBaselineJson(loadedSnap !== emptySnap ? emptySnap : '__UNSAVED_COPIED_DRAFT__');
         setTimeout(() => {
           newDraftRef.current?.scrollIntoView({ behavior: 'smooth', block: 'nearest' });
-        }, 20);
+          if (focusOpts?.focusTitle !== false) {
+            titleInputRef.current?.focus({ preventScroll: true });
+            if (focusOpts?.selectTitle) titleInputRef.current?.select();
+          }
+        }, 35);
       } else {
         setBaselineJson(makeSnapshot(tName, tUnit, tEn, tQs, tVars));
+        if (focusOpts?.scrollToRow || focusOpts?.focusTitle) {
+          setTimeout(() => {
+            if (focusOpts.scrollToRow) {
+              chartRowRefs.current[targetId]?.scrollIntoView({ behavior: 'smooth', block: 'nearest' });
+            }
+            if (focusOpts.focusTitle) {
+              titleInputRef.current?.focus({ preventScroll: true });
+              if (focusOpts.selectTitle) titleInputRef.current?.select();
+            }
+          }, 45);
+        }
       }
 
       if (shouldAutoPreview && tQs.some((q) => q.promql.trim())) {
@@ -489,6 +564,16 @@ function ChartsStudioPageInner() {
       const next = new Set<number>();
       for (const cid of prev) {
         if (validIds.has(cid)) next.add(cid);
+        else changed = true;
+      }
+      return changed ? next : prev;
+    });
+    setExpandedIds((prev) => {
+      if (prev.size === 0) return prev;
+      let changed = false;
+      const next = new Set<number>();
+      for (const eid of prev) {
+        if (validIds.has(eid)) next.add(eid);
         else changed = true;
       }
       return changed ? next : prev;
@@ -526,9 +611,10 @@ function ChartsStudioPageInner() {
 
   const handleSaveChart = async (e?: React.FormEvent) => {
     if (e) e.preventDefault();
-    if (!canEdit || !editorOpen) return;
+    if (!canEdit || !editorOpen || savingRef.current) return;
     if (!name.trim()) {
       toast.error('Введите заголовок графика');
+      titleInputRef.current?.focus();
       return;
     }
     const nonEmptyQueries = queries
@@ -538,6 +624,7 @@ function ChartsStudioPageInner() {
       toast.error('Введите хотя бы один PromQL-запрос');
       return;
     }
+    savingRef.current = true;
     setSaving(true);
     try {
       const res = await apiFetch(`/api/v1/scripts/${id}/charts/save`, {
@@ -558,30 +645,82 @@ function ChartsStudioPageInner() {
     } catch (err: any) {
       toast.error(err.message);
     } finally {
+      savingRef.current = false;
       setSaving(false);
     }
   };
 
-  // Keyboard shortcuts: Ctrl+Enter -> Preview, Ctrl+S -> Save
+  const handleDuplicateChart = async (targetId: number) => {
+    if (!canEdit || duplicatingId !== null) return;
+    if (!(await confirmDiscardIfDirty(isDirty, confirm))) return;
+    setDuplicatingId(targetId);
+    try {
+      const res = await apiFetch(`/api/v1/scripts/${id}/charts/${targetId}/duplicate`, {
+        method: 'POST',
+      });
+      const nextList = res.templates || [];
+      setTemplates(nextList);
+      invalidateScriptChartCaches();
+      const newTpl = res.template;
+      if (newTpl) {
+        const qLower = searchText.trim().toLowerCase();
+        const matchesSearch =
+          !qLower ||
+          (newTpl.name || '').toLowerCase().includes(qLower) ||
+          (newTpl.queries || []).some((x: any) => (x.promql || '').toLowerCase().includes(qLower));
+        if (!matchesSearch) {
+          setSearchText('');
+        }
+        if (
+          (filterMode === 'on' && !newTpl.enabled) ||
+          (filterMode === 'off' && newTpl.enabled) ||
+          filterMode === 'missing'
+        ) {
+          setFilterMode('all');
+        }
+        loadIntoEditor(newTpl, false, false, {
+          focusTitle: true,
+          selectTitle: true,
+          scrollToRow: true,
+        });
+      }
+      toast.success(res.message || 'Создана копия графика');
+    } catch (err: any) {
+      toast.error(err.message);
+    } finally {
+      setDuplicatingId(null);
+    }
+  };
+
+  // Keyboard shortcuts: Ctrl+Enter -> Preview, Ctrl+S / Cmd+S -> Save (always suppresses browser Save Page As)
   const shortcutRef = useRef({ preview: () => {}, save: () => {} });
   shortcutRef.current = {
     preview: () => {
       if (editorOpen) triggerPreview();
     },
     save: () => {
-      if (editorOpen) handleSaveChart();
+      if (!canEdit || !editorOpen || savingRef.current) return;
+      if (selectedId !== null && !isDirty) {
+        toast.info('Все изменения графика уже сохранены');
+        return;
+      }
+      void handleSaveChart();
     },
   };
 
   useEffect(() => {
     const onKeyDown = (e: KeyboardEvent) => {
       if (e.defaultPrevented || openModalStack.length > 0) return;
-      if ((e.ctrlKey || e.metaKey) && e.key === 'Enter') {
+      const isMod = e.ctrlKey || e.metaKey;
+      if (!isMod || e.altKey) return;
+      if (e.key === 'Enter') {
         if (!editorOpen) return;
         e.preventDefault();
         shortcutRef.current.preview();
-      } else if ((e.ctrlKey || e.metaKey) && (e.key.toLowerCase() === 's' || e.key === 'ы' || e.key === 'Ы')) {
-        if (!editorOpen) return;
+      } else if (
+        !e.shiftKey &&
+        (e.code === 'KeyS' || e.key.toLowerCase() === 's' || e.key === 'ы' || e.key === 'Ы')
+      ) {
         e.preventDefault();
         shortcutRef.current.save();
       }
@@ -614,21 +753,46 @@ function ChartsStudioPageInner() {
     [editorVarRefs, effectiveVarsMap]
   );
 
-  // Missing variables across ALL saved templates
-  const allMissingScriptVars = useMemo(() => {
-    const scriptVarNames = new Set(variables.map((v) => v.name));
-    const missing = new Set<string>();
+  const scriptVarNamesSet = useMemo(() => new Set(variables.map((v) => v.name)), [variables]);
+
+  // Missing variables per template id (uses live editor state when template is open in editor)
+  const missingVarsByTemplateId = useMemo(() => {
+    const map = new Map<number, string[]>();
     templates.forEach((t) => {
+      if (editorOpen && selectedId === t.id) {
+        map.set(t.id, missingEditorVars);
+        return;
+      }
       const localVars = t.variables || {};
       const refs = extractVarRefs([t.name || '', ...(t.queries || []).map((q: any) => q.promql || '')]);
-      refs.forEach((r) => {
-        if (!scriptVarNames.has(r) && !Object.prototype.hasOwnProperty.call(localVars, r)) {
-          missing.add(r);
-        }
-      });
+      const missing = refs.filter(
+        (r) => !scriptVarNamesSet.has(r) && !Object.prototype.hasOwnProperty.call(localVars, r)
+      );
+      map.set(t.id, missing);
+    });
+    return map;
+  }, [templates, scriptVarNamesSet, editorOpen, selectedId, missingEditorVars]);
+
+  // Missing variables across ALL saved templates
+  const allMissingScriptVars = useMemo(() => {
+    const missing = new Set<string>();
+    templates.forEach((t) => {
+      const list = missingVarsByTemplateId.get(t.id) || [];
+      list.forEach((r) => missing.add(r));
     });
     return Array.from(missing);
-  }, [templates, variables]);
+  }, [templates, missingVarsByTemplateId]);
+
+  const missingVarsChartCount = useMemo(
+    () => templates.filter((t) => (missingVarsByTemplateId.get(t.id)?.length || 0) > 0).length,
+    [templates, missingVarsByTemplateId]
+  );
+
+  useEffect(() => {
+    if (filterMode === 'missing' && missingVarsChartCount === 0) {
+      setFilterMode('all');
+    }
+  }, [filterMode, missingVarsChartCount]);
 
   const resolvedTitleHint = useMemo(() => {
     if (!name.includes('$') && !name.includes('[[')) return null;
@@ -642,12 +806,20 @@ function ChartsStudioPageInner() {
     return templates.filter((t) => {
       if (filterMode === 'on' && !t.enabled) return false;
       if (filterMode === 'off' && t.enabled) return false;
+      if (filterMode === 'missing' && (missingVarsByTemplateId.get(t.id)?.length || 0) === 0) return false;
       if (!q) return true;
       const inName = (t.name || '').toLowerCase().includes(q);
       const inQ = (t.queries || []).some((x: any) => (x.promql || '').toLowerCase().includes(q));
       return inName || inQ;
     });
-  }, [templates, searchText, filterMode]);
+  }, [templates, searchText, filterMode, missingVarsByTemplateId]);
+
+  const areAllVisibleExpanded = useMemo(
+    () =>
+      filteredTemplates.length > 0 &&
+      filteredTemplates.every((t) => expandedIds.has(t.id) || (editorOpen && selectedId === t.id)),
+    [filteredTemplates, expandedIds, editorOpen, selectedId]
+  );
 
   const reorderTemplates = async (nextOrderedIds: number[]) => {
     if (!canEdit) return;
@@ -750,7 +922,8 @@ function ChartsStudioPageInner() {
 
   const handleSaveGlobalVariable = async (varName: string, varVal: string) => {
     const cleanName = varName.trim().replace(/^\$/, '');
-    if (!cleanName) return;
+    if (!cleanName || savingInlineVarRef.current) return;
+    savingInlineVarRef.current = true;
     try {
       const res = await apiFetch(`/api/v1/scripts/${id}/charts/variables/save`, {
         method: 'POST',
@@ -763,12 +936,26 @@ function ChartsStudioPageInner() {
       setInlineNewName('');
       setInlineNewVal('');
       toast.success(`Переменная $${res.name || cleanName} сохранена`);
-      if (editorOpen && previewImg != null) {
+      if (editorOpen && (previewImg != null || previewErr != null)) {
         setTimeout(() => triggerPreview(), 30);
       }
     } catch (err: any) {
       toast.error(err.message);
+    } finally {
+      savingInlineVarRef.current = false;
     }
+  };
+
+  const openInlineMissingVariable = (varName: string) => {
+    if (!canEdit) return;
+    cancellingInlineVarRef.current = false;
+    setInlineVarEditId(null);
+    setInlineNewName(varName);
+    setInlineNewVal('');
+    setInlineVarAdding(true);
+    setTimeout(() => {
+      varToolbarRef.current?.scrollIntoView({ behavior: 'smooth', block: 'nearest' });
+    }, 20);
   };
 
   const handleDeleteGlobalVariable = async (varId: number) => {
@@ -798,6 +985,7 @@ function ChartsStudioPageInner() {
       const res = await apiFetch(`/api/v1/scripts/${id}/charts/other-scripts`);
       const list = res.scripts || [];
       setOtherScripts(list);
+      setCopySearch('');
       if (list[0]) {
         setSrcScriptId(String(list[0].id));
         setCopySelectedTids(new Set((list[0].templates || []).map((t: any) => t.id)));
@@ -873,6 +1061,7 @@ function ChartsStudioPageInner() {
               Заголовок графика *
             </label>
             <Input
+              ref={titleInputRef}
               required
               disabled={!canEdit}
               value={name}
@@ -1224,22 +1413,36 @@ function ChartsStudioPageInner() {
           </div>
 
           <div className="flex flex-wrap items-center gap-1.5">
+            {selectedId != null && (
+              <Button
+                type="button"
+                variant="ghost"
+                size="xs"
+                onClick={async () => {
+                  const ok = await confirmDiscardIfDirty(isDirty, confirm);
+                  if (!ok) return;
+                  setExpandedIds((prev) => {
+                    if (!prev.has(selectedId)) return prev;
+                    const next = new Set(prev);
+                    next.delete(selectedId);
+                    return next;
+                  });
+                  collapseEditor();
+                }}
+              >
+                <ChevronDown className="h-3.5 w-3.5 rotate-180" />
+                Свернуть
+              </Button>
+            )}
+
             {canEdit && selectedId != null && (
               <>
                 <Button
                   type="button"
                   variant="ghost"
                   size="xs"
-                  onClick={async () => {
-                    if (!(await confirmDiscardIfDirty(isDirty, confirm))) return;
-                    const res = await apiFetch(`/api/v1/scripts/${id}/charts/${selectedId}/duplicate`, {
-                      method: 'POST',
-                    });
-                    setTemplates(res.templates || []);
-                    if (res.template) loadIntoEditor(res.template, false);
-                    invalidateScriptChartCaches();
-                    toast.success(res.message || 'Создана копия');
-                  }}
+                  loading={duplicatingId === selectedId}
+                  onClick={() => handleDuplicateChart(selectedId)}
                 >
                   <Copy className="h-3.5 w-3.5" />
                   Дублировать
@@ -1376,6 +1579,165 @@ function ChartsStudioPageInner() {
     </div>
   );
 
+  const renderBulkExpandedChartOverview = (t: any, rowMissingVars: string[]) => {
+    const qs: any[] = Array.isArray(t.queries) ? t.queries : [];
+    const localVarsEntries = Object.entries(t.variables || {});
+    return (
+      <div className="border-t border-slate-200/80 bg-slate-50/50 px-4 py-2.5 text-xs space-y-2 dark:border-[#1e283c] dark:bg-[#0c111b]">
+        {(localVarsEntries.length > 0 || rowMissingVars.length > 0) && (
+          <div className="flex flex-wrap items-center gap-1.5">
+            {localVarsEntries.map(([k, val]) => (
+              <span
+                key={k}
+                className="inline-flex items-center gap-1 rounded-md border border-slate-200 bg-white px-1.5 py-0.5 font-mono text-[11px] dark:border-[#2d3a54] dark:bg-[#111723]"
+              >
+                <span className="font-semibold text-indigo-600 dark:text-indigo-300">${k}</span>
+                <span className="text-slate-400">=</span>
+                <span className="text-slate-700 dark:text-slate-200">{String(val ?? '') || '—'}</span>
+              </span>
+            ))}
+            {rowMissingVars.map((mv) => (
+              <button
+                key={mv}
+                type="button"
+                disabled={!canEdit}
+                onClick={() => openInlineMissingVariable(mv)}
+                title={canEdit ? `Нажмите, чтобы задать значение переменной $${mv}` : `Переменная $${mv} не задана`}
+                className={cn(
+                  'inline-flex items-center gap-1 rounded-md border border-amber-300/90 bg-amber-50 px-1.5 py-0.5 font-mono text-[11px] font-medium text-amber-800 dark:border-amber-400/40 dark:bg-amber-500/15 dark:text-amber-200',
+                  canEdit ? 'hover:bg-amber-100 dark:hover:bg-amber-500/25 cursor-pointer' : 'cursor-default'
+                )}
+              >
+                <AlertTriangle className="h-2.5 w-2.5" />
+                {canEdit ? `+ Задать $${mv}` : `Не задана $${mv}`}
+              </button>
+            ))}
+          </div>
+        )}
+
+        <div className="rounded-lg border border-slate-200/90 bg-white divide-y divide-slate-100 dark:border-[#232e44] dark:bg-[#111723] dark:divide-[#1e283c]">
+          {qs.map((q: any, qIdx: number) => {
+            const letter = String.fromCharCode(65 + (qIdx % 26));
+            const qSid = normalizeSourceId(q.sourceId);
+            const copyKey = `${t.id}-${qIdx}`;
+            const isCopied = copiedQueryBadgeKey === copyKey;
+            return (
+              <div key={copyKey} className="px-2.5 py-2 space-y-1">
+                <div className="flex flex-wrap items-center justify-between gap-2">
+                  <div className="flex flex-wrap items-center gap-1.5 min-w-0">
+                    <span className="inline-flex h-5 w-5 items-center justify-center rounded bg-indigo-600 font-mono text-[10.5px] font-bold text-white shrink-0">
+                      {letter}
+                    </span>
+                    {q.legend && (
+                      <span className="rounded border border-slate-200 bg-slate-50 px-1.5 py-0.2 font-mono text-[11px] text-slate-600 dark:border-[#2d3a54] dark:bg-[#0b0f18] dark:text-slate-300">
+                        Легенда: {q.legend}
+                      </span>
+                    )}
+                    {qSid != null && (
+                      <Badge variant="purple">
+                        <Database className="h-2.5 w-2.5" />
+                        <span>{promSourceName(promSources, qSid)}</span>
+                      </Badge>
+                    )}
+                  </div>
+
+                  {q.promql && (
+                    <button
+                      type="button"
+                      onClick={async () => {
+                        const ok = await copyTextToClipboard(q.promql);
+                        if (!ok) return;
+                        setCopiedQueryBadgeKey(copyKey);
+                        if (copiedQueryTimerRef.current !== null) {
+                          window.clearTimeout(copiedQueryTimerRef.current);
+                        }
+                        copiedQueryTimerRef.current = window.setTimeout(() => {
+                          copiedQueryTimerRef.current = null;
+                          setCopiedQueryBadgeKey(null);
+                        }, 1600);
+                      }}
+                      className={cn(
+                        'inline-flex items-center gap-1 rounded border px-1.5 py-0.5 text-[10.5px] font-medium cursor-pointer transition-colors',
+                        isCopied
+                          ? 'border-emerald-300 bg-emerald-50 text-emerald-700 dark:border-emerald-500/50 dark:bg-emerald-500/15 dark:text-emerald-300'
+                          : 'border-slate-200 bg-white text-slate-500 hover:border-slate-300 hover:text-slate-800 dark:border-[#2d3a54] dark:bg-[#151d2c] dark:text-slate-300 dark:hover:text-white'
+                      )}
+                    >
+                      {isCopied ? (
+                        <>
+                          <Check className="h-2.5 w-2.5 text-emerald-600 dark:text-emerald-400" />
+                          <span>Скопировано</span>
+                        </>
+                      ) : (
+                        <>
+                          <Copy className="h-2.5 w-2.5" />
+                          <span>Копировать PromQL</span>
+                        </>
+                      )}
+                    </button>
+                  )}
+                </div>
+
+                <pre
+                  onClick={async () => {
+                    if (canEdit) {
+                      const ok = await confirmDiscardIfDirty(isDirty, confirm);
+                      if (!ok) return;
+                    }
+                    loadIntoEditor(t, autoPreview);
+                  }}
+                  title={canEdit ? 'Нажмите, чтобы открыть запрос в интерактивном редакторе' : 'Открыть предпросмотр'}
+                  className="whitespace-pre-wrap break-all rounded-md bg-slate-50/90 px-2.5 py-1.5 font-mono text-[12px] leading-relaxed text-slate-800 hover:bg-indigo-50/50 cursor-pointer dark:bg-[#0b0f18] dark:text-slate-100 dark:hover:bg-[#131c2e]"
+                >
+                  {q.promql || '—'}
+                </pre>
+              </div>
+            );
+          })}
+        </div>
+
+        <div className="flex items-center justify-end gap-1.5">
+          {canEdit && (
+            <Button
+              type="button"
+              variant="ghost"
+              size="xs"
+              loading={duplicatingId === t.id}
+              onClick={() => handleDuplicateChart(t.id)}
+            >
+              <Copy className="h-3 w-3" />
+              Дублировать
+            </Button>
+          )}
+          <Button
+            type="button"
+            variant="outline"
+            size="xs"
+            onClick={async () => {
+              if (canEdit) {
+                const ok = await confirmDiscardIfDirty(isDirty, confirm);
+                if (!ok) return;
+              }
+              loadIntoEditor(t, autoPreview);
+            }}
+          >
+            {canEdit ? (
+              <>
+                <Pencil className="h-3 w-3 text-indigo-500 dark:text-indigo-400" />
+                Редактировать
+              </>
+            ) : (
+              <>
+                <Eye className="h-3 w-3 text-indigo-500 dark:text-indigo-400" />
+                Открыть и предпросмотр
+              </>
+            )}
+          </Button>
+        </div>
+      </div>
+    );
+  };
+
   return (
     <div className="space-y-3 pb-10">
       <ScriptHead script={data.script} />
@@ -1387,10 +1749,14 @@ function ChartsStudioPageInner() {
             <Button
               size="sm"
               onClick={async () => {
-                if (editorOpen && selectedId === null && !isDirty) return;
+                if (editorOpen && selectedId === null && !isDirty) {
+                  newDraftRef.current?.scrollIntoView({ behavior: 'smooth', block: 'nearest' });
+                  titleInputRef.current?.focus({ preventScroll: true });
+                  return;
+                }
                 const ok = await confirmDiscardIfDirty(isDirty, confirm);
                 if (!ok) return;
-                loadIntoEditor(null, false);
+                loadIntoEditor(null, false, false, { focusTitle: true });
               }}
             >
               <Plus className="h-4 w-4" />
@@ -1441,13 +1807,21 @@ function ChartsStudioPageInner() {
           {(canEdit || templates.length > 0) && (
             <div ref={moreMenuRef} className="relative">
               <Button
+                ref={moreMenuBtnRef}
                 variant="outline"
                 size="sm"
                 onClick={() => setMoreMenuOpen((v) => !v)}
+                aria-haspopup="menu"
                 aria-expanded={moreMenuOpen}
               >
                 <MoreHorizontal className="h-4 w-4" />
-                Действия
+                <span>Действия</span>
+                <ChevronDown
+                  className={cn(
+                    'h-3.5 w-3.5 text-slate-400 transition-transform',
+                    moreMenuOpen && 'rotate-180'
+                  )}
+                />
               </Button>
 
               {moreMenuOpen && (
@@ -1535,7 +1909,7 @@ function ChartsStudioPageInner() {
 
       {/* Компактная Grafana-панель переменных ($var) и окна живого предпросмотра */}
       <Card className="px-3 py-2 flex flex-wrap items-center justify-between gap-2.5">
-        <div className="flex flex-wrap items-center gap-1.5 min-w-0 flex-1">
+        <div ref={varToolbarRef} className="flex flex-wrap items-center gap-1.5 min-w-0 flex-1">
           <button
             type="button"
             onClick={() => canEdit && openVarsModal()}
@@ -1557,7 +1931,20 @@ function ChartsStudioPageInner() {
                   key={v.id}
                   onSubmit={(e) => {
                     e.preventDefault();
-                    handleSaveGlobalVariable(v.name, inlineVarEditValue);
+                    void handleSaveGlobalVariable(v.name, inlineVarEditValue);
+                  }}
+                  onBlur={(e) => {
+                    if (e.currentTarget.contains(e.relatedTarget as Node | null)) return;
+                    if (cancellingInlineVarRef.current) {
+                      cancellingInlineVarRef.current = false;
+                      return;
+                    }
+                    if (savingInlineVarRef.current) return;
+                    if (inlineVarEditValue !== String(v.value ?? '')) {
+                      void handleSaveGlobalVariable(v.name, inlineVarEditValue);
+                    } else {
+                      setInlineVarEditId(null);
+                    }
                   }}
                   className="inline-flex items-center gap-1 rounded-md border border-indigo-400 bg-white px-2 py-0.5 shadow-2xs dark:border-indigo-400/70 dark:bg-[#0b0f18]"
                 >
@@ -1571,12 +1958,18 @@ function ChartsStudioPageInner() {
                     value={inlineVarEditValue}
                     onChange={(e) => setInlineVarEditValue(e.target.value)}
                     onKeyDown={(e) => {
-                      if (e.key === 'Escape') setInlineVarEditId(null);
+                      if (e.key === 'Escape') {
+                        e.preventDefault();
+                        e.stopPropagation();
+                        cancellingInlineVarRef.current = true;
+                        setInlineVarEditId(null);
+                      }
                     }}
                     className="w-36 bg-transparent font-mono text-[11px] text-slate-900 focus:outline-none dark:text-slate-100"
                   />
                   <button
                     type="submit"
+                    onMouseDown={(e) => e.preventDefault()}
                     className="rounded p-0.5 text-emerald-600 hover:bg-emerald-50 dark:text-emerald-400 dark:hover:bg-emerald-500/20 cursor-pointer"
                     title="Сохранить (Enter)"
                   >
@@ -1584,6 +1977,7 @@ function ChartsStudioPageInner() {
                   </button>
                   <button
                     type="button"
+                    onMouseDown={(e) => e.preventDefault()}
                     onClick={() => handleDeleteGlobalVariable(v.id)}
                     className="rounded p-0.5 text-rose-500 hover:bg-rose-50 dark:hover:bg-rose-500/20 cursor-pointer"
                     title="Удалить переменную"
@@ -1592,7 +1986,11 @@ function ChartsStudioPageInner() {
                   </button>
                   <button
                     type="button"
-                    onClick={() => setInlineVarEditId(null)}
+                    onMouseDown={(e) => e.preventDefault()}
+                    onClick={() => {
+                      cancellingInlineVarRef.current = true;
+                      setInlineVarEditId(null);
+                    }}
                     className="rounded p-0.5 text-slate-400 hover:text-slate-600 dark:hover:text-slate-200 cursor-pointer"
                     title="Отмена (Esc)"
                   >
@@ -1609,6 +2007,7 @@ function ChartsStudioPageInner() {
                 disabled={!canEdit}
                 onClick={() => {
                   if (!canEdit) return;
+                  cancellingInlineVarRef.current = false;
                   setInlineVarAdding(false);
                   setInlineVarEditId(v.id);
                   setInlineVarEditValue(v.value ?? '');
@@ -1636,12 +2035,7 @@ function ChartsStudioPageInner() {
               <button
                 key={mv}
                 type="button"
-                onClick={() => {
-                  setInlineVarEditId(null);
-                  setInlineNewName(mv);
-                  setInlineNewVal('');
-                  setInlineVarAdding(true);
-                }}
+                onClick={() => openInlineMissingVariable(mv)}
                 title={`Переменная $${mv} используется в графиках, но не задана — нажмите, чтобы задать`}
                 className="inline-flex items-center gap-1 rounded-md border border-amber-300/80 bg-amber-50 px-1.5 py-0.5 font-mono text-[11px] font-medium text-amber-800 hover:bg-amber-100 dark:border-amber-400/35 dark:bg-amber-500/15 dark:text-amber-200 dark:hover:bg-amber-500/25 cursor-pointer"
               >
@@ -1653,7 +2047,23 @@ function ChartsStudioPageInner() {
             <form
               onSubmit={(e) => {
                 e.preventDefault();
-                handleSaveGlobalVariable(inlineNewName, inlineNewVal);
+                void handleSaveGlobalVariable(inlineNewName, inlineNewVal);
+              }}
+              onBlur={(e) => {
+                if (e.currentTarget.contains(e.relatedTarget as Node | null)) return;
+                if (cancellingInlineVarRef.current) {
+                  cancellingInlineVarRef.current = false;
+                  return;
+                }
+                if (savingInlineVarRef.current) return;
+                const cleanName = inlineNewName.trim().replace(/^\$/, '');
+                if (cleanName) {
+                  void handleSaveGlobalVariable(cleanName, inlineNewVal);
+                } else {
+                  setInlineVarAdding(false);
+                  setInlineNewName('');
+                  setInlineNewVal('');
+                }
               }}
               className="inline-flex items-center gap-1 rounded-md border border-indigo-400 bg-white px-2 py-0.5 shadow-2xs dark:border-indigo-400/70 dark:bg-[#0b0f18]"
             >
@@ -1665,7 +2075,14 @@ function ChartsStudioPageInner() {
                 value={inlineNewName}
                 onChange={(e) => setInlineNewName(e.target.value.replace(/^\$/, ''))}
                 onKeyDown={(e) => {
-                  if (e.key === 'Escape') setInlineVarAdding(false);
+                  if (e.key === 'Escape') {
+                    e.preventDefault();
+                    e.stopPropagation();
+                    cancellingInlineVarRef.current = true;
+                    setInlineVarAdding(false);
+                    setInlineNewName('');
+                    setInlineNewVal('');
+                  }
                 }}
                 placeholder="instance"
                 className="w-24 bg-transparent font-mono text-[11px] font-semibold text-slate-900 placeholder:text-slate-400 focus:outline-none dark:text-slate-100"
@@ -1677,13 +2094,21 @@ function ChartsStudioPageInner() {
                 value={inlineNewVal}
                 onChange={(e) => setInlineNewVal(e.target.value)}
                 onKeyDown={(e) => {
-                  if (e.key === 'Escape') setInlineVarAdding(false);
+                  if (e.key === 'Escape') {
+                    e.preventDefault();
+                    e.stopPropagation();
+                    cancellingInlineVarRef.current = true;
+                    setInlineVarAdding(false);
+                    setInlineNewName('');
+                    setInlineNewVal('');
+                  }
                 }}
                 placeholder="значение"
                 className="w-32 bg-transparent font-mono text-[11px] text-slate-900 placeholder:text-slate-400 focus:outline-none dark:text-slate-100"
               />
               <button
                 type="submit"
+                onMouseDown={(e) => e.preventDefault()}
                 className="rounded p-0.5 text-emerald-600 hover:bg-emerald-50 dark:text-emerald-400 cursor-pointer"
                 title="Сохранить (Enter)"
               >
@@ -1691,13 +2116,15 @@ function ChartsStudioPageInner() {
               </button>
               <button
                 type="button"
+                onMouseDown={(e) => e.preventDefault()}
                 onClick={() => {
+                  cancellingInlineVarRef.current = true;
                   setInlineVarAdding(false);
                   setInlineNewName('');
                   setInlineNewVal('');
                 }}
                 className="rounded p-0.5 text-slate-400 hover:text-slate-600 dark:hover:text-slate-200 cursor-pointer"
-                title="Отмена"
+                title="Отмена (Esc)"
               >
                 <X className="h-3 w-3" />
               </button>
@@ -1707,6 +2134,7 @@ function ChartsStudioPageInner() {
               <button
                 type="button"
                 onClick={() => {
+                  cancellingInlineVarRef.current = false;
                   setInlineVarEditId(null);
                   setInlineNewName('');
                   setInlineNewVal('');
@@ -1734,7 +2162,11 @@ function ChartsStudioPageInner() {
               onChange={(e) => {
                 const nextSrc = e.target.value;
                 setPreviewSrc(nextSrc);
-                if (editorOpen && previewImg != null) {
+                if (
+                  editorOpen &&
+                  (previewImg != null || previewErr != null || autoPreview) &&
+                  queries.some((q) => q.promql.trim())
+                ) {
                   triggerPreview({ src: nextSrc });
                 }
               }}
@@ -1881,10 +2313,16 @@ function ChartsStudioPageInner() {
 
             <div className="flex flex-wrap items-center gap-2">
               <div className="relative w-52 sm:w-60">
-                <Search className="h-3.5 w-3.5 text-slate-400 absolute left-2.5 top-2" />
+                <Search className="h-3.5 w-3.5 text-slate-400 absolute left-2.5 top-2 pointer-events-none" />
                 <Input
                   value={searchText}
                   onChange={(e) => setSearchText(e.target.value)}
+                  onKeyDown={(e) => {
+                    if (e.key === 'Escape' && searchText) {
+                      e.preventDefault();
+                      setSearchText('');
+                    }
+                  }}
                   placeholder="Поиск по названию или PromQL…"
                   className="h-7 pl-8 pr-7 text-xs"
                 />
@@ -1892,6 +2330,8 @@ function ChartsStudioPageInner() {
                   <button
                     type="button"
                     onClick={() => setSearchText('')}
+                    aria-label="Очистить поиск графиков"
+                    title="Очистить поиск"
                     className="absolute right-2 top-1.5 text-slate-400 hover:text-slate-600 dark:hover:text-slate-200 cursor-pointer"
                   >
                     <X className="h-3.5 w-3.5" />
@@ -1907,8 +2347,52 @@ function ChartsStudioPageInner() {
                   { value: 'all', label: 'Все', count: templates.length },
                   { value: 'on', label: 'В отчёте', count: enabledCount },
                   { value: 'off', label: 'Выкл.', count: disabledCount },
+                  ...(missingVarsChartCount > 0
+                    ? [{ value: 'missing' as const, label: 'Без $var', count: missingVarsChartCount }]
+                    : []),
                 ]}
               />
+
+              {filteredTemplates.length > 0 && (
+                <Button
+                  type="button"
+                  variant="outline"
+                  size="xs"
+                  title={
+                    areAllVisibleExpanded
+                      ? 'Свернуть все развёрнутые графики'
+                      : 'Развернуть запросы всех отображаемых графиков'
+                  }
+                  onClick={async () => {
+                    if (areAllVisibleExpanded) {
+                      if (editorOpen) {
+                        const ok = await confirmDiscardIfDirty(isDirty, confirm);
+                        if (!ok) return;
+                        collapseEditor();
+                      }
+                      setExpandedIds(new Set());
+                    } else {
+                      setExpandedIds((prev) => {
+                        const next = new Set(prev);
+                        filteredTemplates.forEach((t) => next.add(t.id));
+                        return next;
+                      });
+                    }
+                  }}
+                >
+                  {areAllVisibleExpanded ? (
+                    <>
+                      <ChevronsDownUp className="h-3.5 w-3.5 text-slate-500 dark:text-slate-400" />
+                      <span>Свернуть все</span>
+                    </>
+                  ) : (
+                    <>
+                      <ChevronsUpDown className="h-3.5 w-3.5 text-slate-500 dark:text-slate-400" />
+                      <span>Развернуть все</span>
+                    </>
+                  )}
+                </Button>
+              )}
             </div>
           </div>
         )}
@@ -1958,15 +2442,13 @@ function ChartsStudioPageInner() {
           {filteredTemplates.map((t) => {
             const globalIdx = templates.findIndex((x) => x.id === t.id);
             const isExpanded = editorOpen && selectedId === t.id;
-            const localVarCount = Object.keys(t.variables || {}).length;
-            const scriptVarNames = new Set(variables.map((v) => v.name));
-            const tRefs = extractVarRefs([
-              t.name || '',
-              ...(t.queries || []).map((q: any) => q.promql || ''),
-            ]);
-            const tMissing = tRefs.filter(
-              (r) => !scriptVarNames.has(r) && !Object.prototype.hasOwnProperty.call(t.variables || {}, r)
-            );
+            const isBulkOpen = !isExpanded && expandedIds.has(t.id);
+            const isRowOpen = isExpanded || isBulkOpen;
+            const localVarCount = isExpanded
+              ? chartVarRows.filter((r) => r.name.trim()).length
+              : Object.keys(t.variables || {}).length;
+            const rowMissingVars = missingVarsByTemplateId.get(t.id) || [];
+            const hasUndefinedVar = rowMissingVars.length > 0;
 
             const rowSids = Array.from(
               new Set((t.queries || []).map((q: any) => normalizeSourceId(q.sourceId)))
@@ -1975,18 +2457,23 @@ function ChartsStudioPageInner() {
             const sourceLabel =
               rowSids.length > 1 ? `${rowSids.length} ист.` : promSourceName(promSources, primaryRowSid);
             const isCustomSource = rowSids.length > 1 || primaryRowSid != null;
-            const canDragRow = canEdit && !isExpanded && !searchText.trim() && filterMode === 'all';
+            const canDragRow = canEdit && !isRowOpen && !searchText.trim() && filterMode === 'all';
 
             return (
               <div
                 key={t.id}
+                ref={(el) => {
+                  chartRowRefs.current[t.id] = el;
+                }}
                 className={cn(
                   'transition-colors',
                   isExpanded
                     ? 'border-l-2 border-l-indigo-600 bg-indigo-50/20 dark:border-l-indigo-400 dark:bg-[#131b2c]'
-                    : !t.enabled
-                      ? 'opacity-65'
-                      : ''
+                    : hasUndefinedVar
+                      ? 'border-l-2 border-l-amber-500 bg-amber-50/40 dark:border-l-amber-400 dark:bg-amber-500/[0.07]'
+                      : !t.enabled
+                        ? 'opacity-65'
+                        : ''
                 )}
               >
                 {/* Компактная строка заголовка графика */}
@@ -2014,7 +2501,19 @@ function ChartsStudioPageInner() {
                     if (isExpanded) {
                       const ok = await confirmDiscardIfDirty(isDirty, confirm);
                       if (!ok) return;
+                      setExpandedIds((prev) => {
+                        if (!prev.has(t.id)) return prev;
+                        const next = new Set(prev);
+                        next.delete(t.id);
+                        return next;
+                      });
                       collapseEditor();
+                    } else if (isBulkOpen) {
+                      setExpandedIds((prev) => {
+                        const next = new Set(prev);
+                        next.delete(t.id);
+                        return next;
+                      });
                     } else {
                       if (canEdit) {
                         const ok = await confirmDiscardIfDirty(isDirty, confirm);
@@ -2025,7 +2524,10 @@ function ChartsStudioPageInner() {
                   }}
                   className={cn(
                     'group flex items-center gap-2 px-3 py-2 text-xs cursor-pointer select-none',
-                    !isExpanded && 'hover:bg-slate-50/90 dark:hover:bg-[#161f31]'
+                    !isExpanded &&
+                      (hasUndefinedVar
+                        ? 'hover:bg-amber-50/75 dark:hover:bg-amber-500/[0.11]'
+                        : 'hover:bg-slate-50/90 dark:hover:bg-[#161f31]')
                   )}
                 >
                   {canEdit && (
@@ -2073,7 +2575,7 @@ function ChartsStudioPageInner() {
                     />
                   </div>
 
-                  {isExpanded ? (
+                  {isRowOpen ? (
                     <ChevronDown className="h-3.5 w-3.5 text-indigo-600 dark:text-indigo-400 shrink-0" />
                   ) : (
                     <ChevronRight className="h-3.5 w-3.5 text-slate-400 group-hover:text-slate-700 dark:group-hover:text-slate-200 shrink-0" />
@@ -2083,7 +2585,7 @@ function ChartsStudioPageInner() {
                     <span className="font-medium text-[13px] text-slate-900 dark:text-slate-100 truncate">
                       {isExpanded ? name || t.name : t.name}
                     </span>
-                    {!isExpanded && t.queries?.[0]?.promql && (
+                    {!isRowOpen && t.queries?.[0]?.promql && (
                       <span className="hidden xl:inline font-mono text-[11px] text-slate-400 dark:text-slate-500 truncate max-w-sm">
                         {t.queries[0].promql}
                       </span>
@@ -2123,10 +2625,27 @@ function ChartsStudioPageInner() {
                       </Badge>
                     )}
 
-                    {tMissing.length > 0 && (
-                      <Badge variant="warning" title={`Не заданы переменные: $${tMissing.join(', $')}`}>
-                        ! ${tMissing[0]}
-                      </Badge>
+                    {hasUndefinedVar && (
+                      <button
+                        type="button"
+                        disabled={!canEdit}
+                        onClick={() => openInlineMissingVariable(rowMissingVars[0])}
+                        title={
+                          canEdit
+                            ? `Не заданы переменные: $${rowMissingVars.join(', $')} — нажмите, чтобы задать $${rowMissingVars[0]}`
+                            : `Не заданы переменные: $${rowMissingVars.join(', $')}`
+                        }
+                        className={cn(
+                          'inline-flex items-center gap-1 rounded-md px-2 py-0.5 text-[11px] leading-4 font-medium ring-1 ring-inset bg-amber-100/90 text-amber-900 ring-amber-300/90 dark:bg-amber-500/20 dark:text-amber-200 dark:ring-amber-400/45',
+                          canEdit ? 'hover:bg-amber-200/80 dark:hover:bg-amber-500/30 cursor-pointer' : 'cursor-default'
+                        )}
+                      >
+                        <AlertTriangle className="h-3 w-3 shrink-0 text-amber-600 dark:text-amber-300" />
+                        <span className="font-mono">
+                          Не задана ${rowMissingVars[0]}
+                          {rowMissingVars.length > 1 ? ` +${rowMissingVars.length - 1}` : ''}
+                        </span>
+                      </button>
                     )}
 
                     {localVarCount > 0 && <Badge variant="info">$var: {localVarCount}</Badge>}
@@ -2147,6 +2666,22 @@ function ChartsStudioPageInner() {
                     <Badge variant="default">
                       {isExpanded ? queries.length : t.queries?.length || 0} запр.
                     </Badge>
+
+                    {canEdit && (
+                      <button
+                        type="button"
+                        disabled={duplicatingId !== null}
+                        title="Дублировать график"
+                        onClick={() => handleDuplicateChart(t.id)}
+                        className="inline-flex h-6 w-6 items-center justify-center rounded-md border border-transparent text-slate-400 hover:border-slate-200 hover:bg-white hover:text-indigo-600 disabled:opacity-40 dark:hover:border-[#2d3a54] dark:hover:bg-[#1a2438] dark:hover:text-indigo-300 transition-colors cursor-pointer"
+                      >
+                        {duplicatingId === t.id ? (
+                          <Loader2 className="h-3.5 w-3.5 animate-spin text-indigo-500" />
+                        ) : (
+                          <Copy className="h-3.5 w-3.5" />
+                        )}
+                      </button>
+                    )}
 
                     <button
                       type="button"
@@ -2175,13 +2710,35 @@ function ChartsStudioPageInner() {
                 </div>
 
                 {isExpanded && renderExpandedChartEditor()}
+                {isBulkOpen && renderBulkExpandedChartOverview(t, rowMissingVars)}
               </div>
             );
           })}
 
           {templates.length > 0 && filteredTemplates.length === 0 && (
-            <div className="py-8 text-center text-xs text-slate-500 dark:text-slate-400">
-              По текущему фильтру графики не найдены.
+            <div className="flex flex-col items-center justify-center gap-2.5 py-9 px-4 text-center text-xs text-slate-500 dark:text-slate-400">
+              <div>
+                По текущему фильтру графики не найдены
+                {searchText.trim() ? (
+                  <>
+                    {' '}
+                    (запрос <span className="font-mono font-medium text-slate-700 dark:text-slate-200">«{searchText.trim()}»</span>)
+                  </>
+                ) : null}
+                .
+              </div>
+              <Button
+                type="button"
+                variant="outline"
+                size="xs"
+                onClick={() => {
+                  setSearchText('');
+                  setFilterMode('all');
+                }}
+              >
+                <RotateCcw className="h-3.5 w-3.5" />
+                Сбросить фильтр
+              </Button>
             </div>
           )}
 
@@ -2193,7 +2750,10 @@ function ChartsStudioPageInner() {
               action={
                 canEdit ? (
                   <div className="flex flex-wrap items-center justify-center gap-2">
-                    <Button size="sm" onClick={() => loadIntoEditor(null, false)}>
+                    <Button
+                      size="sm"
+                      onClick={() => loadIntoEditor(null, false, false, { focusTitle: true })}
+                    >
                       <Plus className="h-4 w-4" />
                       Добавить график
                     </Button>
@@ -2289,6 +2849,22 @@ function ChartsStudioPageInner() {
                   <Input
                     value={editedVal}
                     onChange={(e) => setVarEdits((p) => ({ ...p, [v.id]: e.target.value }))}
+                    onKeyDown={async (e) => {
+                      if (e.key === 'Enter' && changed) {
+                        e.preventDefault();
+                        const res = await apiFetch(`/api/v1/scripts/${id}/charts/variables/save`, {
+                          method: 'POST',
+                          body: { name: v.name, value: editedVal },
+                        });
+                        setVariables(res.variables || []);
+                        invalidateScriptChartCaches();
+                        toast.success(`Переменная $${v.name} обновлена`);
+                      } else if (e.key === 'Escape' && changed) {
+                        e.preventDefault();
+                        e.stopPropagation();
+                        setVarEdits((p) => ({ ...p, [v.id]: v.value }));
+                      }
+                    }}
                     className="h-7 flex-1 font-mono text-xs"
                   />
                   {changed && (
@@ -2460,11 +3036,31 @@ function ChartsStudioPageInner() {
                 <label className="block text-slate-600 dark:text-slate-400 mb-1 font-medium">
                   Фильтр графиков
                 </label>
-                <Input
-                  value={copySearch}
-                  onChange={(e) => setCopySearch(e.target.value)}
-                  placeholder="Поиск по названию…"
-                />
+                <div className="relative">
+                  <Input
+                    value={copySearch}
+                    onChange={(e) => setCopySearch(e.target.value)}
+                    onKeyDown={(e) => {
+                      if (e.key === 'Escape' && copySearch) {
+                        e.preventDefault();
+                        e.stopPropagation();
+                        setCopySearch('');
+                      }
+                    }}
+                    placeholder="Поиск по названию…"
+                    className="pr-7"
+                  />
+                  {copySearch && (
+                    <button
+                      type="button"
+                      onClick={() => setCopySearch('')}
+                      aria-label="Очистить поиск"
+                      className="absolute right-2.5 top-2.5 text-slate-400 hover:text-slate-600 dark:hover:text-slate-200 cursor-pointer"
+                    >
+                      <X className="h-3.5 w-3.5" />
+                    </button>
+                  )}
+                </div>
               </div>
             </div>
 
@@ -2526,7 +3122,10 @@ function ChartsStudioPageInner() {
                       onClick={async () => {
                         const ok = await confirmDiscardIfDirty(isDirty, confirm);
                         if (!ok) return;
-                        loadIntoEditor({ ...t, id: null }, false);
+                        loadIntoEditor({ ...t, id: null }, false, false, {
+                          focusTitle: true,
+                          selectTitle: true,
+                        });
                         setCopyOpen(false);
                         toast.info(`График «${t.name}» открыт в конструкторе как черновик`);
                       }}
@@ -2536,6 +3135,18 @@ function ChartsStudioPageInner() {
                   </div>
                 );
               })}
+
+              {filteredSrcTemplates.length === 0 && (
+                <div className="flex flex-col items-center justify-center gap-2 py-6 text-center text-xs text-slate-500 dark:text-slate-400">
+                  <span>Нет графиков по запросу «{copySearch}»</span>
+                  {copySearch && (
+                    <Button type="button" variant="outline" size="xs" onClick={() => setCopySearch('')}>
+                      <RotateCcw className="h-3 w-3" />
+                      Сбросить фильтр
+                    </Button>
+                  )}
+                </div>
+              )}
             </div>
 
             <div className="rounded-xl border border-slate-200 bg-slate-50/70 p-3 space-y-2 dark:border-[#232e44] dark:bg-[#0f1522]">
@@ -2667,7 +3278,7 @@ function ChartsStudioPageInner() {
 
             <div className="flex items-center justify-between pt-2 border-t border-slate-100 dark:border-[#1e283c]">
               <Link
-                to="/settings"
+                to="/settings?tab=reports"
                 className="text-indigo-600 hover:underline dark:text-indigo-400 inline-flex items-center gap-1"
               >
                 <Settings className="h-3.5 w-3.5" />

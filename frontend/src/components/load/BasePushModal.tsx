@@ -65,8 +65,11 @@ export function BasePushModal({
   const [selectedIds, setSelectedIds] = useState<Set<number>>(new Set());
   const [folderFilter, setFolderFilter] = useState<string>('__ALL__');
   const [search, setSearch] = useState<string>('');
+  const [activeIdx, setActiveIdx] = useState<number>(0);
   const lastClickedIdxRef = useRef<number | null>(null);
   const wasOpenRef = useRef<boolean>(false);
+  const searchInputRef = useRef<HTMLInputElement | null>(null);
+  const listRef = useRef<HTMLDivElement | null>(null);
 
   const sortedProfiles = useMemo(() => sortProfilesSmart(profiles || []), [profiles]);
 
@@ -101,10 +104,24 @@ export function BasePushModal({
       setTargetScope('ALL');
       setFolderFilter('__ALL__');
       setSearch('');
+      setActiveIdx(0);
       lastClickedIdxRef.current = null;
     }
     wasOpenRef.current = open;
   }, [open, initialSections, baseSummary]);
+
+  useEffect(() => {
+    if (open && targetScope === 'SELECTED') {
+      requestAnimationFrame(() => {
+        const el = searchInputRef.current;
+        if (el) {
+          el.focus();
+          const len = el.value.length;
+          el.setSelectionRange(len, len);
+        }
+      });
+    }
+  }, [open, targetScope]);
 
   const folderStats = useMemo(() => {
     const counts = new Map<string, number>();
@@ -130,6 +147,17 @@ export function BasePushModal({
       return p.name.toLowerCase().includes(q) || f.toLowerCase().includes(q);
     });
   }, [sortedProfiles, folderFilter, search]);
+
+  const safeActiveIdx = visibleProfiles.length === 0 ? 0 : Math.min(activeIdx, visibleProfiles.length - 1);
+
+  useEffect(() => {
+    if (targetScope !== 'SELECTED' || !listRef.current) return;
+    const el = listRef.current.querySelector<HTMLElement>(`[data-push-prof-idx="${safeActiveIdx}"]`);
+    el?.scrollIntoView({ block: 'nearest' });
+  }, [safeActiveIdx, targetScope]);
+
+  const allVisibleSelected =
+    visibleProfiles.length > 0 && visibleProfiles.every((p) => selectedIds.has(p.id));
 
   const activeSectionKeys = useMemo(
     () => SECTION_META.filter((m) => sections[m.key]).map((m) => m.key),
@@ -383,6 +411,23 @@ export function BasePushModal({
             />
           </div>
 
+          {targetScope === 'ALL' && sortedProfiles.length > 0 && (
+            <div className="relative">
+              <Search className="h-3.5 w-3.5 text-slate-400 absolute left-2.5 top-1/2 -translate-y-1/2 pointer-events-none" />
+              <Input
+                value=""
+                onChange={(e) => {
+                  const val = e.target.value;
+                  setSearch(val);
+                  setActiveIdx(0);
+                  setTargetScope('SELECTED');
+                }}
+                placeholder={`Быстрый поиск по профилям (${sortedProfiles.length}) для выборочной отправки…`}
+                className="h-7.5 pl-8 text-xs"
+              />
+            </div>
+          )}
+
           {targetScope === 'SELECTED' && (
             <div className="rounded-xl border border-slate-200 dark:border-[#232e44] bg-slate-50/50 dark:bg-[#0d1320] overflow-hidden">
               <div className="p-2.5 border-b border-slate-200/80 dark:border-[#1e283c] bg-white dark:bg-[#111723] space-y-2">
@@ -390,7 +435,10 @@ export function BasePushModal({
                   <div className="flex flex-wrap items-center gap-1.5">
                     <button
                       type="button"
-                      onClick={() => setFolderFilter('__ALL__')}
+                      onClick={() => {
+                        setFolderFilter('__ALL__');
+                        setActiveIdx(0);
+                      }}
                       className={cn(
                         'px-2 py-0.5 rounded-md text-[11px] font-medium tabular-nums cursor-pointer',
                         folderFilter === '__ALL__'
@@ -400,20 +448,42 @@ export function BasePushModal({
                     >
                       Все ({sortedProfiles.length})
                     </button>
-                    {folderStats.rootCount > 0 && (
-                      <button
-                        type="button"
-                        onClick={() => setFolderFilter('__ROOT__')}
-                        className={cn(
-                          'px-2 py-0.5 rounded-md text-[11px] font-medium tabular-nums cursor-pointer',
-                          folderFilter === '__ROOT__'
-                            ? 'bg-indigo-600 text-white dark:bg-indigo-500'
-                            : 'bg-slate-100 text-slate-700 hover:bg-slate-200 dark:bg-[#1c263a] dark:text-slate-300'
-                        )}
-                      >
-                        Без папки ({folderStats.rootCount})
-                      </button>
-                    )}
+                    {folderStats.rootCount > 0 && (() => {
+                      const rootItems = sortedProfiles.filter((p) => !(p.folder || '').trim());
+                      const allRootChecked = rootItems.length > 0 && rootItems.every((p) => selectedIds.has(p.id));
+                      return (
+                        <div className="inline-flex items-center rounded-md overflow-hidden border border-slate-200 dark:border-[#2d3a54]">
+                          <button
+                            type="button"
+                            onClick={() => {
+                              setFolderFilter(folderFilter === '__ROOT__' ? '__ALL__' : '__ROOT__');
+                              setActiveIdx(0);
+                            }}
+                            className={cn(
+                              'px-2 py-0.5 text-[11px] font-medium tabular-nums cursor-pointer',
+                              folderFilter === '__ROOT__'
+                                ? 'bg-indigo-600 text-white dark:bg-indigo-500'
+                                : 'bg-white text-slate-700 hover:bg-slate-100 dark:bg-[#151d2c] dark:text-slate-200'
+                            )}
+                          >
+                            Без папки ({folderStats.rootCount})
+                          </button>
+                          <button
+                            type="button"
+                            title="Отметить/снять профили без папки"
+                            onClick={() => toggleFolderAll('')}
+                            className={cn(
+                              'px-1.5 py-0.5 text-[10px] font-semibold border-l border-slate-200 dark:border-[#2d3a54] cursor-pointer',
+                              allRootChecked
+                                ? 'bg-emerald-600 text-white'
+                                : 'bg-indigo-50 text-indigo-700 hover:bg-indigo-100 dark:bg-indigo-500/20 dark:text-indigo-200'
+                            )}
+                          >
+                            {allRootChecked ? '✓' : '+Все'}
+                          </button>
+                        </div>
+                      );
+                    })()}
                     {folderStats.folders.map((f) => {
                       const inFolder = sortedProfiles.filter((p) => (p.folder || '').trim() === f.name);
                       const allFolderChecked = inFolder.length > 0 && inFolder.every((p) => selectedIds.has(p.id));
@@ -424,7 +494,10 @@ export function BasePushModal({
                         >
                           <button
                             type="button"
-                            onClick={() => setFolderFilter(folderFilter === f.name ? '__ALL__' : f.name)}
+                            onClick={() => {
+                              setFolderFilter(folderFilter === f.name ? '__ALL__' : f.name);
+                              setActiveIdx(0);
+                            }}
                             className={cn(
                               'inline-flex items-center gap-1 px-2 py-0.5 text-[11px] font-medium tabular-nums cursor-pointer',
                               folderFilter === f.name
@@ -459,21 +532,52 @@ export function BasePushModal({
                   <div className="relative flex-1 min-w-[180px]">
                     <Search className="h-3.5 w-3.5 text-slate-400 absolute left-2.5 top-1/2 -translate-y-1/2 pointer-events-none" />
                     <Input
+                      ref={searchInputRef}
                       value={search}
-                      onChange={(e) => setSearch(e.target.value)}
-                      placeholder="Фильтр профилей (Shift+клик — диапазон)…"
+                      onChange={(e) => {
+                        setSearch(e.target.value);
+                        setActiveIdx(0);
+                      }}
+                      onKeyDown={(e) => {
+                        if (e.key === 'Escape' && search) {
+                          e.preventDefault();
+                          e.stopPropagation();
+                          setSearch('');
+                          setActiveIdx(0);
+                        } else if (e.key === 'ArrowDown' && visibleProfiles.length > 0) {
+                          e.preventDefault();
+                          setActiveIdx((prev) => (prev + 1) % visibleProfiles.length);
+                        } else if (e.key === 'ArrowUp' && visibleProfiles.length > 0) {
+                          e.preventDefault();
+                          setActiveIdx((prev) => (prev - 1 + visibleProfiles.length) % visibleProfiles.length);
+                        } else if (e.key === 'Enter' && visibleProfiles[safeActiveIdx]) {
+                          e.preventDefault();
+                          toggleProfile(visibleProfiles[safeActiveIdx].id, safeActiveIdx, e.shiftKey);
+                        }
+                      }}
+                      placeholder="Быстрый поиск профилей (↑↓ + Enter — отметить, Shift+клик — диапазон)…"
                       className="h-7.5 pl-8 pr-7 text-xs"
                     />
                     {search && (
                       <button
                         type="button"
-                        onClick={() => setSearch('')}
+                        onClick={() => {
+                          setSearch('');
+                          setActiveIdx(0);
+                          searchInputRef.current?.focus();
+                        }}
+                        title="Очистить поиск (Esc)"
                         className="absolute right-2 top-1/2 -translate-y-1/2 text-slate-400 hover:text-slate-600 dark:hover:text-slate-200 cursor-pointer"
                       >
                         <X className="h-3.5 w-3.5" />
                       </button>
                     )}
                   </div>
+                  {(search.trim() || folderFilter !== '__ALL__') && (
+                    <span className="text-[11px] text-slate-500 dark:text-slate-400 tabular-nums">
+                      {visibleProfiles.length} из {sortedProfiles.length}
+                    </span>
+                  )}
                   <Button
                     variant="outline"
                     size="xs"
@@ -482,27 +586,48 @@ export function BasePushModal({
                     onClick={() => {
                       setSelectedIds((prev) => {
                         const next = new Set(prev);
-                        visibleProfiles.forEach((p) => next.add(p.id));
+                        visibleProfiles.forEach((p) => {
+                          if (allVisibleSelected) next.delete(p.id);
+                          else next.add(p.id);
+                        });
                         return next;
                       });
                     }}
                   >
-                    Выбрать видимые ({visibleProfiles.length})
+                    {allVisibleSelected
+                      ? `Снять видимые (${visibleProfiles.length})`
+                      : `Выбрать видимые (${visibleProfiles.length})`}
                   </Button>
                   {selectedIds.size > 0 && (
                     <Button variant="ghost" size="xs" onClick={() => setSelectedIds(new Set())}>
-                      Сбросить
+                      Сбросить ({selectedIds.size})
                     </Button>
                   )}
                 </div>
               </div>
 
-              <div className="max-h-52 overflow-y-auto divide-y divide-slate-200/60 dark:divide-[#1e283c]">
+              <div ref={listRef} className="max-h-60 overflow-y-auto divide-y divide-slate-200/60 dark:divide-[#1e283c]">
                 {visibleProfiles.length === 0 ? (
-                  <div className="py-6 text-center text-slate-400 dark:text-slate-500">Профили не найдены</div>
+                  <div className="py-6 text-center text-slate-400 dark:text-slate-500 space-y-1">
+                    <div>Профили по запросу не найдены</div>
+                    {(search.trim() || folderFilter !== '__ALL__') && (
+                      <button
+                        type="button"
+                        onClick={() => {
+                          setSearch('');
+                          setFolderFilter('__ALL__');
+                          setActiveIdx(0);
+                        }}
+                        className="text-indigo-600 dark:text-indigo-400 hover:underline cursor-pointer"
+                      >
+                        Сбросить фильтр
+                      </button>
+                    )}
+                  </div>
                 ) : (
                   visibleProfiles.map((p, idx) => {
                     const checked = selectedIds.has(p.id);
+                    const isActiveRow = idx === safeActiveIdx;
                     const rawOps = Array.isArray(p.data?.operations)
                       ? p.data.operations
                       : Array.isArray(p.data?.ops)
@@ -519,12 +644,16 @@ export function BasePushModal({
                     return (
                       <div
                         key={p.id}
+                        data-push-prof-idx={idx}
+                        onMouseEnter={() => setActiveIdx(idx)}
                         onClick={(e) => toggleProfile(p.id, idx, e.shiftKey)}
                         className={cn(
                           'px-3 py-1.5 flex items-center justify-between gap-2 cursor-pointer select-none transition-colors',
                           checked
                             ? 'bg-indigo-50/85 dark:bg-indigo-500/15'
-                            : 'hover:bg-white dark:hover:bg-[#151d2c]'
+                            : isActiveRow
+                              ? 'bg-slate-100/80 dark:bg-[#161f31]'
+                              : 'hover:bg-white dark:hover:bg-[#151d2c]'
                         )}
                       >
                         <div className="flex items-center gap-2 min-w-0">

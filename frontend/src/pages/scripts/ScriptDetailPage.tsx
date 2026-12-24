@@ -46,6 +46,8 @@ import {
 import type { HostKeyPromptState, ScriptTrendsResponse, TrendPointDto } from '@/types/domain';
 import {
   AlertTriangle,
+  ArrowLeft,
+  CheckCircle2,
   ChevronLeft,
   ChevronRight,
   Code2,
@@ -53,11 +55,14 @@ import {
   FileUp,
   GitBranch,
   GitCompare,
+  Info,
   ListPlus,
   Play,
   RefreshCw,
   RotateCcw,
+  Search,
   Settings2,
+  SlidersHorizontal,
   Square,
   TrendingUp,
   Upload,
@@ -70,6 +75,17 @@ ChartJS.register(CategoryScale, LinearScale, PointElement, LineElement, Filler, 
 type TrendMetricView = 'all' | 'rps' | 'latency';
 type DetailBottomTab = 'versions' | 'operations';
 
+const TERMINAL_RUN_STATUSES = new Set([
+  'FINISHED',
+  'SUCCEEDED',
+  'FAILED',
+  'STOPPED',
+  'ABORTED',
+  'CANCELLED',
+]);
+
+const ALLOWED_UPLOAD_EXT = /\.(tar\.gz|tgz|zip|js|mjs|cjs|ts)$/i;
+
 function hasActiveScriptRuns(d: any): boolean {
   return (
     (d?.activeRuns?.length || 0) > 0 ||
@@ -77,6 +93,29 @@ function hasActiveScriptRuns(d: any): boolean {
       ['RUNNING', 'PREPARING', 'QUEUED', 'STOPPING'].includes(r.status)
     )
   );
+}
+
+function formatRunRowDuration(r: any): string {
+  if (!r?.startedAt) return '—';
+  const startMs = new Date(r.startedAt).getTime();
+  if (Number.isNaN(startMs)) return '—';
+  if (r.finishedAt) {
+    const endMs = new Date(r.finishedAt).getTime();
+    if (!Number.isNaN(endMs) && endMs >= startMs) {
+      return fmtDurationSec(Math.max(1, Math.round((endMs - startMs) / 1000)));
+    }
+    return '—';
+  }
+  if (['RUNNING', 'STOPPING'].includes(String(r.status || ''))) {
+    const liveSec = Math.max(1, Math.round((Date.now() - startMs) / 1000));
+    return `${fmtDurationSec(liveSec)}…`;
+  }
+  return '—';
+}
+
+interface GitSyncNote {
+  tone: 'success' | 'info' | 'danger';
+  text: string;
 }
 
 function ScriptDetailPageInner() {
@@ -95,10 +134,13 @@ function ScriptDetailPageInner() {
   const [trendProfile, setTrendProfile] = useState('');
   const [trendView, setTrendView] = useState<TrendMetricView>('all');
   const [bottomTab, setBottomTab] = useState<DetailBottomTab>('versions');
+  const [opFilter, setOpFilter] = useState('');
 
   const [uploadOpen, setUploadOpen] = useState(false);
   const [uploadDragOver, setUploadDragOver] = useState(false);
+  const [uploadError, setUploadError] = useState<string | null>(null);
   const [gitOpen, setGitOpen] = useState(false);
+  const [gitImportError, setGitImportError] = useState<string | null>(null);
 
   // Upload version state
   const [upFile, setUpFile] = useState<File | null>(null);
@@ -114,11 +156,18 @@ function ScriptDetailPageInner() {
   const [gitRefs, setGitRefs] = useState<any[]>([]);
   const [loadingGitRefs, setLoadingGitRefs] = useState(false);
   const [gitCommits, setGitCommits] = useState<any[] | null>(null);
+  const [gitSyncNote, setGitSyncNote] = useState<GitSyncNote | null>(null);
   const [hostKeyPrompt, setHostKeyPrompt] = useState<HostKeyPromptState | null>(null);
   const [requeueingById, setRequeueingById] = useState<Record<number, 'front' | 'back' | undefined>>({});
   const [rollingBackVid, setRollingBackVid] = useState<number | null>(null);
 
-  const { data, isLoading } = useQuery({
+  const {
+    data,
+    isLoading,
+    isError,
+    error,
+    refetch,
+  } = useQuery({
     queryKey: ['script', id, page, size, statusFilter],
     queryFn: () => {
       const sp = new URLSearchParams({ page: String(page), size: String(size) });
@@ -152,29 +201,66 @@ function ScriptDetailPageInner() {
 
   const gitLatestMut = useMutation({
     mutationFn: () => apiFetch(`/api/v1/scripts/${id}/git-latest`, { method: 'POST' }),
+    onMutate: () => setGitSyncNote(null),
     onSuccess: (res) => {
-      toast.success(`Импортирована версия v${res.version.number}`);
+      const prevVid = data?.latestVersion?.id != null ? Number(data.latestVersion.id) : null;
+      const nextVid = res?.version?.id != null ? Number(res.version.id) : null;
+      const shortCommit = res?.version?.commitHash ? String(res.version.commitHash).slice(0, 8) : '';
+      const alreadyUpToDate = prevVid !== null && nextVid !== null && prevVid === nextVid;
+
       setGitCommits(null);
       qc.invalidateQueries({ queryKey: ['script', id] });
       qc.invalidateQueries({ queryKey: ['script-load', id] });
       qc.invalidateQueries({ queryKey: ['script-run-init', id] });
       qc.invalidateQueries({ queryKey: ['scripts'] });
+
+      if (alreadyUpToDate) {
+        const msg = `Ветка ${data?.script?.gitBranch || 'Git'} актуальна — новых коммитов нет (активна v${
+          res.version.number
+        }${shortCommit ? ` · ${shortCommit}` : ''})`;
+        setGitSyncNote({ tone: 'info', text: msg });
+        toast.info(msg);
+      } else {
+        const msg = `Подтянут новый коммит${shortCommit ? ` ${shortCommit}` : ''} → активирована версия v${
+          res.version.number
+        }`;
+        setGitSyncNote({ tone: 'success', text: msg });
+        toast.success(msg);
+      }
     },
     onError: (err: any) => {
-      if (err?.data?.hostKeyRequired) setHostKeyPrompt(err.data);
-      else toast.error(err.message);
+      if (err?.data?.hostKeyRequired) {
+        setHostKeyPrompt(err.data);
+      } else {
+        const msg = err?.message || 'Не удалось подтянуть изменения из Git';
+        setGitSyncNote({ tone: 'danger', text: msg });
+        toast.error(msg);
+      }
     },
   });
 
   const gitCheckMut = useMutation({
     mutationFn: () => apiFetch(`/api/v1/scripts/${id}/git-check`),
+    onMutate: () => setGitSyncNote(null),
     onSuccess: (res) => {
-      setGitCommits(res.commits || []);
-      if (!res.commits?.length) toast.info('Новых коммитов в ветке нет');
+      const commits = res?.commits || [];
+      setGitCommits(commits);
+      if (!commits.length) {
+        setGitSyncNote({
+          tone: 'info',
+          text: `В ветке ${data?.script?.gitBranch || 'Git'} новых коммитов нет`,
+        });
+        toast.info('Новых коммитов в ветке нет');
+      }
     },
     onError: (err: any) => {
-      if (err?.data?.hostKeyRequired) setHostKeyPrompt(err.data);
-      else toast.error(err.message);
+      if (err?.data?.hostKeyRequired) {
+        setHostKeyPrompt(err.data);
+      } else {
+        const msg = err?.message || 'Не удалось проверить ветку Git';
+        setGitSyncNote({ tone: 'danger', text: msg });
+        toast.error(msg);
+      }
     },
   });
 
@@ -492,6 +578,7 @@ function ScriptDetailPageInner() {
   const fetchRefsForRepo = async (ridStr: string) => {
     if (!ridStr) return;
     setLoadingGitRefs(true);
+    setGitImportError(null);
     try {
       const res = await apiFetch(`/api/v1/git-repos/${ridStr}/refresh`, { method: 'POST' });
       setGitRefs(res.refs || []);
@@ -499,7 +586,9 @@ function ScriptDetailPageInner() {
       if (err?.data?.hostKeyRequired) {
         setHostKeyPrompt(err.data);
       } else {
-        toast.error(err.message || 'Не удалось обновить ветки');
+        const msg = err?.message || 'Не удалось обновить ветки';
+        setGitImportError(msg);
+        toast.error(msg);
       }
       const repo = (data?.gitRepos || []).find((r: any) => String(r.id) === ridStr);
       setGitRefs(repo?.cachedRefs || []);
@@ -508,7 +597,46 @@ function ScriptDetailPageInner() {
     }
   };
 
-  if (isLoading || !data) return <Spinner label="Загрузка скрипта…" />;
+  const applyUploadFile = (f: File | null) => {
+    setUploadError(null);
+    if (!f) {
+      setUpFile(null);
+      return;
+    }
+    if (!ALLOWED_UPLOAD_EXT.test(f.name)) {
+      setUploadError('Поддерживаются файлы .js, .mjs, .cjs, .ts, .zip и .tar.gz');
+      return;
+    }
+    setUpFile(f);
+  };
+
+  if (isLoading) return <Spinner label="Загрузка скрипта…" />;
+
+  if (isError || !data) {
+    return (
+      <Card>
+        <EmptyState
+          icon={<AlertTriangle className="h-5 w-5 text-rose-500" />}
+          title="Не удалось загрузить скрипт"
+          description={(error as Error)?.message || 'Скрипт не найден или сервер временно недоступен.'}
+          action={
+            <div className="flex items-center gap-2">
+              <Link to="/scripts">
+                <Button variant="outline" size="sm">
+                  <ArrowLeft className="h-3.5 w-3.5" />
+                  К списку скриптов
+                </Button>
+              </Link>
+              <Button size="sm" onClick={() => void refetch()}>
+                <RefreshCw className="h-3.5 w-3.5" />
+                Повторить
+              </Button>
+            </div>
+          }
+        />
+      </Card>
+    );
+  }
 
   const {
     script,
@@ -526,6 +654,54 @@ function ScriptDetailPageInner() {
 
   const enabledOpsCount = activeOperations.filter((o: any) => o.enabled !== false).length;
 
+  // Объединяем недавние профили и ещё не запускавшиеся профили для быстрого запуска
+  const quickProfiles = (() => {
+    const seen = new Set<number>();
+    const out: any[] = [];
+    for (const p of recentProfiles) {
+      if (p?.id != null && !seen.has(Number(p.id))) {
+        seen.add(Number(p.id));
+        out.push(p);
+      }
+    }
+    for (const p of profiles) {
+      if (p?.id != null && !seen.has(Number(p.id))) {
+        seen.add(Number(p.id));
+        out.push(p);
+      }
+    }
+    return out;
+  })();
+
+  // Удобный выбор последних 2 прогонов для сравнения (предпочитаем завершённые)
+  const runItems: any[] = runs?.items || [];
+  const latestTwoComparableIds: number[] = (() => {
+    const terminal = runItems.filter((r) => TERMINAL_RUN_STATUSES.has(String(r.status || '')));
+    if (terminal.length >= 2) {
+      return [terminal[0].id, terminal[1].id];
+    }
+    return runItems.slice(0, 2).map((r) => r.id);
+  })();
+
+  const filteredOperations = opFilter.trim()
+    ? activeOperations.filter((op: any) => {
+        const term = opFilter.trim().toLowerCase();
+        return (
+          String(op.name || '').toLowerCase().includes(term) ||
+          String(op.execFn || '').toLowerCase().includes(term) ||
+          String(op.executor || '').toLowerCase().includes(term)
+        );
+      })
+    : activeOperations;
+
+  const openUploadModal = () => {
+    setUploadError(null);
+    setUpFile(null);
+    setUpEntry(latestVersion?.entrypoint || '');
+    setUpComment('');
+    setUploadOpen(true);
+  };
+
   const openGitImportModal = () => {
     if (!gitRepos.length) {
       navigate('/git-repos');
@@ -535,10 +711,14 @@ function ScriptDetailPageInner() {
     setGitRepoId(initRepo);
     setGitRef(script.gitBranch || 'main');
     setGitEntry(script.gitEntrypoint || latestVersion?.entrypoint || 'main.js');
+    setGitComment('');
+    setGitImportError(null);
     const repoObj = gitRepos.find((r: any) => String(r.id) === initRepo);
-    if (repoObj?.cachedRefs) setGitRefs(repoObj.cachedRefs);
+    setGitRefs(repoObj?.cachedRefs || []);
     setGitOpen(true);
   };
+
+  const singleTrendPoint = sortedTrendPoints.length === 1 ? sortedTrendPoints[0] : null;
 
   return (
     <div className="space-y-4">
@@ -547,7 +727,7 @@ function ScriptDetailPageInner() {
         rightActions={
           canEdit ? (
             <div className="flex flex-wrap items-center gap-1.5">
-              <Button variant="outline" size="sm" onClick={() => setUploadOpen(true)}>
+              <Button variant="outline" size="sm" onClick={openUploadModal}>
                 <FileUp className="h-3.5 w-3.5" />
                 <span className="hidden sm:inline">Новая версия</span>
               </Button>
@@ -572,7 +752,7 @@ function ScriptDetailPageInner() {
               <Link
                 key={ar.id}
                 to={`/runs/${ar.id}`}
-                className="inline-flex items-center gap-1 rounded-md bg-white dark:bg-[#151d2c] border border-emerald-200 dark:border-emerald-500/30 px-2 py-0.5 font-mono font-semibold text-emerald-700 dark:text-emerald-300 hover:underline"
+                className="inline-flex items-center gap-1 rounded-md bg-white dark:bg-[#151d2c] border border-emerald-200 dark:border-emerald-500/30 px-2 py-0.5 font-mono font-semibold tabular-nums text-emerald-700 dark:text-emerald-300 hover:underline"
               >
                 #{ar.id} ({ar.status}){ar.loadProfileName ? ` · ${ar.loadProfileName}` : ''} →
               </Link>
@@ -588,7 +768,7 @@ function ScriptDetailPageInner() {
       )}
 
       {missingFiles.length > 0 && (
-        <div className="rounded-xl border border-amber-200 bg-amber-50/80 dark:border-amber-500/30 dark:bg-amber-950/25 px-4 py-2 text-xs text-amber-900 dark:text-amber-200 flex items-center gap-2">
+        <div className="rounded-xl border border-amber-200 bg-amber-50/80 dark:border-amber-500/30 dark:bg-amber-950/25 px-4 py-2 text-xs text-amber-900 dark:text-amber-200 flex items-center gap-2 tabular-nums">
           <AlertTriangle className="h-4 w-4 text-amber-600 dark:text-amber-400 shrink-0" />
           <span>
             У старых версий ({missingFiles.length}) отсутствует zip-архив на диске — загрузите свежую версию перед запуском.
@@ -601,10 +781,10 @@ function ScriptDetailPageInner() {
         <KpiTile
           label="Активная версия"
           tone="accent"
-          value={latestVersion ? <span className="font-mono">v{latestVersion.number}</span> : '—'}
+          value={latestVersion ? <span className="font-mono tabular-nums">v{latestVersion.number}</span> : '—'}
           meta={
             latestVersion ? (
-              <span className="font-mono truncate block">
+              <span className="font-mono truncate block" title={latestVersion.entrypoint}>
                 {latestVersion.entrypoint} · {latestVersion.sourceLabel}
               </span>
             ) : (
@@ -660,15 +840,15 @@ function ScriptDetailPageInner() {
           activePulse={activeRuns.length > 0}
           value={runs.totalElements}
           meta={
-            runs.items?.[0]
-              ? `посл. #${runs.items[0].id} · ${fmtShortDate(runs.items[0].startedAt || runs.items[0].queuedAt)}`
+            runItems[0]
+              ? `посл. #${runItems[0].id} · ${fmtShortDate(runItems[0].startedAt || runItems[0].queuedAt)}`
               : 'запусков не было'
           }
         />
       </div>
 
       {/* Единая компактная строка: Git-синхронизация и быстрый запуск профилей */}
-      {((script.gitRepoId && script.gitBranch) || (canEdit && gitRepos.length > 0) || recentProfiles.length > 0) && (
+      {((script.gitRepoId && script.gitBranch) || (canEdit && gitRepos.length > 0) || quickProfiles.length > 0) && (
         <div className="rounded-xl border border-slate-200/95 bg-white dark:border-[#232e44] dark:bg-[#111723] px-4 py-2.5 space-y-2">
           <div className="flex flex-wrap items-center justify-between gap-2.5 text-xs">
             <div className="flex flex-wrap items-center gap-2 min-w-0">
@@ -718,7 +898,8 @@ function ScriptDetailPageInner() {
                   )}
                 </>
               ) : (
-                canEdit && (
+                canEdit &&
+                gitRepos.length > 0 && (
                   <button
                     type="button"
                     onClick={openGitImportModal}
@@ -730,39 +911,87 @@ function ScriptDetailPageInner() {
               )}
             </div>
 
-            {recentProfiles.length > 0 && (
+            {quickProfiles.length > 0 && (
               <div className="flex flex-wrap items-center gap-1.5">
                 <span className="text-slate-400 dark:text-slate-500">Профили:</span>
-                {recentProfiles.slice(0, 4).map((p: any) => (
-                  <span
-                    key={p.id}
-                    className="inline-flex items-center rounded-md border border-slate-200 dark:border-[#2d3a54] bg-slate-50 dark:bg-[#151d2c] overflow-hidden"
-                  >
-                    <Link
-                      to={`/scripts/${script.id}/load?profile=${p.id}`}
-                      className="px-2 py-0.5 font-medium text-slate-700 dark:text-slate-200 hover:text-indigo-600 dark:hover:text-indigo-400"
-                      title={p.lastRunAt ? `Последний запуск: ${fmtShortDate(p.lastRunAt)}` : undefined}
+                {quickProfiles.slice(0, 5).map((p: any) => {
+                  const encodedPid = encodeURIComponent(String(p.id));
+                  return (
+                    <span
+                      key={p.id}
+                      className="inline-flex items-center rounded-md border border-slate-200 dark:border-[#2d3a54] bg-slate-50 dark:bg-[#151d2c] overflow-hidden"
                     >
-                      {p.folder ? `${p.folder}/${p.name}` : p.name}
-                    </Link>
-                    {canEdit && (
                       <Link
-                        to={`/scripts/${script.id}/run?profile=${p.id}`}
-                        title={`Запустить профиль «${p.name}»`}
-                        className="border-l border-slate-200 dark:border-[#2d3a54] px-1.5 py-0.5 text-emerald-600 dark:text-emerald-400 hover:bg-emerald-50 dark:hover:bg-emerald-500/15"
+                        to={`/scripts/${script.id}/load?profile=${encodedPid}`}
+                        className="px-2 py-0.5 font-medium text-slate-700 dark:text-slate-200 hover:text-indigo-600 dark:hover:text-indigo-400"
+                        title={
+                          p.lastRunAt
+                            ? `Открыть в Студии нагрузки · Посл. запуск: ${fmtShortDate(p.lastRunAt)}`
+                            : 'Открыть профиль в Студии нагрузки'
+                        }
                       >
-                        <Play className="h-2.5 w-2.5 fill-current" />
+                        {p.folder ? `${p.folder}/${p.name}` : p.name}
                       </Link>
-                    )}
-                  </span>
-                ))}
+                      {canEdit && (
+                        <Link
+                          to={`/scripts/${script.id}/run?profile=${encodedPid}`}
+                          title={`Запустить профиль «${p.name}»`}
+                          aria-label={`Запустить профиль ${p.name}`}
+                          className="border-l border-slate-200 dark:border-[#2d3a54] px-1.5 py-0.5 text-emerald-600 dark:text-emerald-400 hover:bg-emerald-50 dark:hover:bg-emerald-500/15 transition-colors"
+                        >
+                          <Play className="h-2.5 w-2.5 fill-current" />
+                        </Link>
+                      )}
+                    </span>
+                  );
+                })}
+                {quickProfiles.length > 5 && (
+                  <Link
+                    to={`/scripts/${script.id}/load`}
+                    className="text-[11px] font-medium text-indigo-600 dark:text-indigo-400 hover:underline tabular-nums"
+                  >
+                    +{quickProfiles.length - 5} ещё →
+                  </Link>
+                )}
               </div>
             )}
           </div>
 
+          {gitSyncNote && (
+            <div
+              className={cn(
+                'border-t border-slate-100 dark:border-[#1e283c] pt-2 flex items-center justify-between gap-2 text-xs',
+                gitSyncNote.tone === 'danger'
+                  ? 'text-rose-700 dark:text-rose-300'
+                  : gitSyncNote.tone === 'success'
+                  ? 'text-emerald-700 dark:text-emerald-300'
+                  : 'text-slate-600 dark:text-slate-300'
+              )}
+            >
+              <div className="flex items-center gap-1.5 min-w-0">
+                {gitSyncNote.tone === 'danger' ? (
+                  <AlertTriangle className="h-3.5 w-3.5 shrink-0" />
+                ) : gitSyncNote.tone === 'success' ? (
+                  <CheckCircle2 className="h-3.5 w-3.5 shrink-0" />
+                ) : (
+                  <Info className="h-3.5 w-3.5 text-indigo-500 shrink-0" />
+                )}
+                <span className="break-words">{gitSyncNote.text}</span>
+              </div>
+              <button
+                type="button"
+                onClick={() => setGitSyncNote(null)}
+                className="text-slate-400 hover:text-slate-600 dark:hover:text-slate-200 shrink-0 cursor-pointer"
+                aria-label="Скрыть статус Git"
+              >
+                <X className="h-3.5 w-3.5" />
+              </button>
+            </div>
+          )}
+
           {gitCommits && gitCommits.length > 0 && (
             <div className="border-t border-slate-100 dark:border-[#1e283c] pt-2 space-y-1">
-              <div className="flex items-center justify-between text-[11px] font-semibold text-slate-600 dark:text-slate-300">
+              <div className="flex items-center justify-between text-[11px] font-semibold text-slate-600 dark:text-slate-300 tabular-nums">
                 <span>Новые коммиты в ветке ({gitCommits.length})</span>
                 <button
                   type="button"
@@ -792,46 +1021,82 @@ function ScriptDetailPageInner() {
             <span className="font-semibold text-sm text-slate-900 dark:text-slate-100">
               Тренды производительности
             </span>
-            {sortedTrendPoints.length > 0 && (
+            {sortedTrendPoints.length >= 2 && (
               <span className="text-xs text-slate-400 dark:text-slate-500 tabular-nums">
                 · {sortedTrendPoints.length} прог. (★ — эталон)
               </span>
             )}
           </div>
+
           <div className="flex flex-wrap items-center gap-2">
-            <SegmentedControl
-              size="xs"
-              value={trendView}
-              onChange={setTrendView}
-              options={[
-                { value: 'all', label: 'Все' },
-                { value: 'rps', label: 'RPS' },
-                { value: 'latency', label: 'Отклик и ошибки' },
-              ]}
-            />
-            <Select
-              value={trendProfile}
-              onChange={(e) => setTrendProfile(e.target.value)}
-              className="h-7.5 text-xs w-44"
-            >
-              <option value="">Все профили</option>
-              {(trendsData?.profiles || []).map((prof) => (
-                <option key={prof} value={prof}>
-                  {prof}
-                </option>
-              ))}
-            </Select>
+            {sortedTrendPoints.length >= 2 && (
+              <SegmentedControl
+                size="xs"
+                value={trendView}
+                onChange={setTrendView}
+                options={[
+                  { value: 'all', label: 'Все' },
+                  { value: 'rps', label: 'RPS' },
+                  { value: 'latency', label: 'Отклик и ошибки' },
+                ]}
+              />
+            )}
+            {((trendsData?.profiles?.length || 0) > 0 || Boolean(trendProfile)) && (
+              <Select
+                value={trendProfile}
+                onChange={(e) => setTrendProfile(e.target.value)}
+                className="h-7.5 text-xs w-44"
+              >
+                <option value="">Все профили</option>
+                {(trendsData?.profiles || []).map((prof) => (
+                  <option key={prof} value={prof}>
+                    {prof}
+                  </option>
+                ))}
+              </Select>
+            )}
           </div>
         </CardHeader>
-        <CardBody>
+        <CardBody className={sortedTrendPoints.length < 2 ? 'py-3' : undefined}>
           {trendsLoading && !trendsData ? (
-            <div className="py-6 text-center text-xs text-slate-400">Загрузка трендов…</div>
-          ) : sortedTrendPoints.length === 0 ? (
-            <EmptyState
-              icon={<TrendingUp className="h-5 w-5" />}
-              title="Нет завершённых прогонов для построения трендов"
-              description="После завершения прогонов здесь отобразится динамика RPS, p95/p99 и доли ошибок."
-            />
+            <div className="py-2 text-center text-xs text-slate-400">Загрузка трендов…</div>
+          ) : sortedTrendPoints.length < 2 ? (
+            <div className="flex flex-wrap items-center justify-between gap-2 text-xs text-slate-500 dark:text-slate-400 tabular-nums">
+              <div className="flex flex-wrap items-center gap-1.5">
+                <Info className="h-3.5 w-3.5 text-slate-400 shrink-0" />
+                {singleTrendPoint ? (
+                  <span>
+                    Для построения графиков тренда нужен минимум 2 завершённых прогона — сейчас доступен только отчёт{' '}
+                    <Link
+                      to={`/runs/${singleTrendPoint.runId}`}
+                      className="font-mono font-semibold text-indigo-600 dark:text-indigo-400 hover:underline"
+                    >
+                      #{singleTrendPoint.runId}
+                    </Link>
+                    {singleTrendPoint.avgRps != null ? ` (ср. ${Number(singleTrendPoint.avgRps).toFixed(1)} оп/с` : ''}
+                    {singleTrendPoint.avgRps != null && singleTrendPoint.p95Ms != null
+                      ? `, p95 ${Math.round(Number(singleTrendPoint.p95Ms))} мс)`
+                      : singleTrendPoint.avgRps != null
+                      ? ')'
+                      : ''}
+                    .
+                  </span>
+                ) : trendProfile ? (
+                  <span>
+                    Для профиля «{trendProfile}» пока нет завершённых прогонов (для графика тренда требуется минимум 2).
+                  </span>
+                ) : (
+                  <span>
+                    Для построения динамики RPS, p95/p99 и ошибок требуется минимум 2 завершённых прогона скрипта.
+                  </span>
+                )}
+              </div>
+              {trendProfile && (
+                <Button variant="ghost" size="xs" onClick={() => setTrendProfile('')}>
+                  Показать все профили
+                </Button>
+              )}
+            </div>
           ) : (
             <div
               className={cn(
@@ -874,7 +1139,7 @@ function ScriptDetailPageInner() {
 
       {/* Панель сравнения выбранных прогонов (активируется при выборе ≥ 2 прогонов) */}
       {selectedRunIds.length >= 2 && (
-        <div className="sticky top-2 z-20 rounded-xl border border-indigo-300 dark:border-indigo-500/40 bg-indigo-50/95 dark:bg-[#141c2e]/95 backdrop-blur px-4 py-2 shadow-sm flex flex-wrap items-center justify-between gap-3">
+        <div className="sticky top-14 z-30 rounded-xl border border-indigo-300 dark:border-indigo-500/40 bg-indigo-50/95 dark:bg-[#141c2e]/95 backdrop-blur px-4 py-2 shadow-sm flex flex-wrap items-center justify-between gap-3">
           <div className="flex flex-wrap items-center gap-2 text-xs">
             <GitCompare className="h-4 w-4 text-indigo-600 dark:text-indigo-400 shrink-0" />
             <span className="font-semibold text-slate-900 dark:text-slate-100">
@@ -884,7 +1149,7 @@ function ScriptDetailPageInner() {
               {selectedRunIds.map((sid) => (
                 <span
                   key={sid}
-                  className="inline-flex items-center gap-1 rounded-md border border-indigo-200 dark:border-indigo-500/35 bg-white dark:bg-[#1c263a] px-2 py-0.5 font-mono text-[11px] font-semibold text-indigo-700 dark:text-indigo-200"
+                  className="inline-flex items-center gap-1 rounded-md border border-indigo-200 dark:border-indigo-500/35 bg-white dark:bg-[#1c263a] px-2 py-0.5 font-mono text-[11px] font-semibold tabular-nums text-indigo-700 dark:text-indigo-200"
                 >
                   #{sid}
                   <button
@@ -901,11 +1166,12 @@ function ScriptDetailPageInner() {
           </div>
           <div className="flex items-center gap-2">
             <Button variant="ghost" size="xs" onClick={() => setSelectedRunIds([])}>
-              Сбросить
+              Сбросить выбор
             </Button>
             <Button
               variant="primary"
               size="xs"
+              className="tabular-nums"
               onClick={() => navigate(`/runs/compare?ids=${selectedRunIds.join(',')}`)}
             >
               <GitCompare className="h-3.5 w-3.5" />
@@ -918,26 +1184,40 @@ function ScriptDetailPageInner() {
       {/* Последние прогоны скрипта */}
       <Card className="overflow-hidden">
         <CardHeader className="flex-wrap">
-          <div className="flex items-center gap-2">
+          <div className="flex flex-wrap items-center gap-2">
             <span className="font-semibold text-sm text-slate-900 dark:text-slate-100">
               Последние прогоны скрипта
             </span>
             <Badge variant="neutral">{runs.totalElements}</Badge>
             {selectedRunIds.length === 1 && (
-              <span className="inline-flex items-center gap-1 text-xs text-slate-500 dark:text-slate-400">
+              <span className="inline-flex items-center gap-1 text-xs text-slate-500 dark:text-slate-400 tabular-nums">
                 · выбран #{selectedRunIds[0]} (отметьте ещё 1 для сравнения)
-                <button
-                  type="button"
-                  onClick={() => setSelectedRunIds([])}
-                  className="text-slate-400 hover:text-rose-500 cursor-pointer"
-                  aria-label="Сбросить выбор"
-                >
-                  <X className="h-3.5 w-3.5" />
-                </button>
               </span>
             )}
           </div>
-          <div className="flex items-center gap-2">
+          <div className="flex flex-wrap items-center gap-2">
+            {latestTwoComparableIds.length === 2 &&
+              !(
+                selectedRunIds.length === 2 &&
+                selectedRunIds[0] === latestTwoComparableIds[0] &&
+                selectedRunIds[1] === latestTwoComparableIds[1]
+              ) && (
+                <Button
+                  variant="outline"
+                  size="xs"
+                  onClick={() => setSelectedRunIds(latestTwoComparableIds)}
+                  title={`Выбрать прогоны #${latestTwoComparableIds[0]} и #${latestTwoComparableIds[1]} для сравнения`}
+                >
+                  <GitCompare className="h-3.5 w-3.5 text-indigo-600 dark:text-indigo-400" />
+                  Выбрать последние 2
+                </Button>
+              )}
+            {selectedRunIds.length > 0 && (
+              <Button variant="ghost" size="xs" onClick={() => setSelectedRunIds([])}>
+                <X className="h-3.5 w-3.5" />
+                Сбросить выбор
+              </Button>
+            )}
             <Select
               value={statusFilter}
               onChange={(e) => {
@@ -959,7 +1239,7 @@ function ScriptDetailPageInner() {
                 setSize(Number(e.target.value));
                 setPage(0);
               }}
-              className="h-7.5 text-xs w-18"
+              className="h-7.5 text-xs w-18 tabular-nums"
             >
               <option value="10">10</option>
               <option value="20">20</option>
@@ -968,15 +1248,31 @@ function ScriptDetailPageInner() {
           </div>
         </CardHeader>
         <CardBody className="p-0">
-          {runs.items.length === 0 ? (
-            <EmptyState title="Прогонов пока нет" />
+          {runItems.length === 0 ? (
+            <EmptyState
+              title={statusFilter ? 'Прогоны с выбранным статусом не найдены' : 'Прогонов пока нет'}
+              action={
+                statusFilter ? (
+                  <Button
+                    variant="outline"
+                    size="xs"
+                    onClick={() => {
+                      setStatusFilter('');
+                      setPage(0);
+                    }}
+                  >
+                    Сбросить фильтр статуса
+                  </Button>
+                ) : undefined
+              }
+            />
           ) : (
             <>
               <div className="overflow-x-auto">
                 <table className="w-full text-sm">
                   <thead className="bg-slate-50/80 dark:bg-[#151d2c] text-[11px] uppercase tracking-wider text-slate-500 dark:text-slate-400 border-b border-slate-200/90 dark:border-[#232e44]">
                     <tr>
-                      <th className="w-9 px-3 py-2 text-center font-semibold" title="Выбор для сравнения (до 6)">
+                      <th className="w-10 px-3 py-2 text-center font-semibold" title="Выбор для сравнения (до 6)">
                         Сравн.
                       </th>
                       <th className="text-left font-semibold px-3 py-2">Прогон</th>
@@ -988,18 +1284,9 @@ function ScriptDetailPageInner() {
                     </tr>
                   </thead>
                   <tbody className="divide-y divide-slate-100 dark:divide-[#1e283c]">
-                    {runs.items.map((r: any) => {
+                    {runItems.map((r: any) => {
                       const st = runStatusMeta(r.status, r.thresholdsFailed);
                       const isSelected = selectedRunIds.includes(r.id);
-                      const durSec =
-                        r.startedAt && r.finishedAt
-                          ? Math.max(
-                              1,
-                              Math.round(
-                                (new Date(r.finishedAt).getTime() - new Date(r.startedAt).getTime()) / 1000
-                              )
-                            )
-                          : 0;
                       return (
                         <tr
                           key={r.id}
@@ -1008,17 +1295,22 @@ function ScriptDetailPageInner() {
                             isSelected && 'bg-indigo-50/50 dark:bg-indigo-950/25'
                           )}
                         >
-                          <td className="px-3 py-2 text-center">
+                          <td
+                            onClick={() => toggleSelectRun(r.id)}
+                            title="Выбрать прогон для сравнения (от 2 до 6)"
+                            className="px-3 py-2 text-center cursor-pointer select-none"
+                          >
                             <input
                               type="checkbox"
                               checked={isSelected}
+                              onClick={(e) => e.stopPropagation()}
                               onChange={() => toggleSelectRun(r.id)}
-                              title="Выбрать прогон для сравнения (от 2 до 6)"
+                              aria-label={`Выбрать прогон #${r.id} для сравнения`}
                               className="h-3.5 w-3.5 rounded border-slate-300 dark:border-slate-600 text-indigo-600 focus:ring-indigo-500 cursor-pointer"
                             />
                           </td>
 
-                          <td className="px-3 py-2 whitespace-nowrap">
+                          <td className="px-3 py-2 whitespace-nowrap tabular-nums">
                             <div className="flex items-center gap-1.5">
                               <Link
                                 to={`/runs/${r.id}`}
@@ -1040,7 +1332,10 @@ function ScriptDetailPageInner() {
                               )}
                             </div>
                             {r.stopReason && (
-                              <div className="text-[11px] text-slate-400 truncate max-w-[200px] mt-0.5">
+                              <div
+                                title={r.stopReason}
+                                className="text-[11px] text-slate-400 truncate max-w-[200px] mt-0.5"
+                              >
                                 {r.stopReason}
                               </div>
                             )}
@@ -1055,7 +1350,7 @@ function ScriptDetailPageInner() {
                           </td>
 
                           <td className="px-3 py-2 whitespace-nowrap text-xs text-slate-600 dark:text-slate-300 tabular-nums">
-                            {durSec > 0 ? fmtDurationSec(durSec) : '—'}
+                            {formatRunRowDuration(r)}
                           </td>
 
                           <td className="px-3 py-2 whitespace-nowrap text-xs text-slate-500 dark:text-slate-400 tabular-nums">
@@ -1089,6 +1384,15 @@ function ScriptDetailPageInner() {
                                   >
                                     <ListPlus className="h-3.5 w-3.5 text-indigo-600 dark:text-indigo-400" />
                                   </Button>
+                                  <Link
+                                    to={`/scripts/${script.id}/run?fromRun=${r.id}`}
+                                    title={`Изменить параметры прогона #${r.id} и запустить…`}
+                                    aria-label={`Изменить параметры прогона #${r.id} и запустить`}
+                                  >
+                                    <Button variant="ghost" size="icon" className="h-7 w-7">
+                                      <SlidersHorizontal className="h-3.5 w-3.5 text-slate-500 hover:text-indigo-600 dark:text-slate-400 dark:hover:text-indigo-300" />
+                                    </Button>
+                                  </Link>
                                 </>
                               )}
                               <Link to={`/runs/${r.id}`}>
@@ -1116,6 +1420,7 @@ function ScriptDetailPageInner() {
                       size="xs"
                       disabled={runs.page <= 0}
                       onClick={() => setPage((p) => p - 1)}
+                      aria-label="Предыдущая страница"
                     >
                       <ChevronLeft className="h-3.5 w-3.5" />
                     </Button>
@@ -1124,6 +1429,7 @@ function ScriptDetailPageInner() {
                       size="xs"
                       disabled={runs.page + 1 >= runs.totalPages}
                       onClick={() => setPage((p) => p + 1)}
+                      aria-label="Следующая страница"
                     >
                       <ChevronRight className="h-3.5 w-3.5" />
                     </Button>
@@ -1148,10 +1454,10 @@ function ScriptDetailPageInner() {
             ]}
           />
 
-          <div className="flex items-center gap-1.5">
+          <div className="flex flex-wrap items-center gap-1.5">
             {bottomTab === 'versions' && canEdit && (
               <>
-                <Button variant="outline" size="xs" onClick={() => setUploadOpen(true)}>
+                <Button variant="outline" size="xs" onClick={openUploadModal}>
                   <FileUp className="h-3.5 w-3.5" />
                   Загрузить файл
                 </Button>
@@ -1164,11 +1470,41 @@ function ScriptDetailPageInner() {
               </>
             )}
             {bottomTab === 'operations' && (
-              <Link to={`/scripts/${script.id}/load`}>
-                <Button variant="outline" size="xs">
-                  Настроить профили и SLA →
-                </Button>
-              </Link>
+              <>
+                {activeOperations.length >= 8 && (
+                  <div className="relative w-44">
+                    <Search className="h-3 w-3 text-slate-400 absolute left-2.5 top-2 pointer-events-none" />
+                    <Input
+                      value={opFilter}
+                      onChange={(e) => setOpFilter(e.target.value)}
+                      onKeyDown={(e) => {
+                        if (e.key === 'Escape' && opFilter) {
+                          e.preventDefault();
+                          e.stopPropagation();
+                          setOpFilter('');
+                        }
+                      }}
+                      placeholder="Фильтр операций…"
+                      className="h-7 pl-7 pr-6 text-xs"
+                    />
+                    {opFilter && (
+                      <button
+                        type="button"
+                        onClick={() => setOpFilter('')}
+                        className="absolute right-2 top-1.5 text-slate-400 hover:text-slate-600 dark:hover:text-slate-200 cursor-pointer"
+                        aria-label="Очистить фильтр операций"
+                      >
+                        <X className="h-3 w-3" />
+                      </button>
+                    )}
+                  </div>
+                )}
+                <Link to={`/scripts/${script.id}/load`}>
+                  <Button variant="outline" size="xs">
+                    Настроить профили и SLA →
+                  </Button>
+                </Link>
+              </>
             )}
           </div>
         </CardHeader>
@@ -1196,7 +1532,7 @@ function ScriptDetailPageInner() {
                         key={v.id}
                         className="hover:bg-slate-50/70 dark:hover:bg-[#161f31]/70 transition-colors"
                       >
-                        <td className="px-4 py-2.5 whitespace-nowrap">
+                        <td className="px-4 py-2.5 whitespace-nowrap tabular-nums">
                           <div className="flex items-center gap-1.5">
                             <Link
                               to={`/scripts/${script.id}/versions/${v.id}`}
@@ -1228,7 +1564,9 @@ function ScriptDetailPageInner() {
                         </td>
 
                         <td className="px-3 py-2.5 text-xs text-slate-600 dark:text-slate-300 max-w-xs">
-                          <span className="line-clamp-1">{v.comment || '—'}</span>
+                          <span className="line-clamp-1" title={v.comment || undefined}>
+                            {v.comment || '—'}
+                          </span>
                         </td>
 
                         <td className="px-3 py-2.5 whitespace-nowrap text-xs text-slate-500 dark:text-slate-400 tabular-nums">
@@ -1259,7 +1597,11 @@ function ScriptDetailPageInner() {
                               </Link>
                             )}
                             {v.hasFiles !== false && (
-                              <a href={`/scripts/${script.id}/versions/${v.id}/download`} title="Скачать ZIP">
+                              <a
+                                href={`/scripts/${script.id}/versions/${v.id}/download`}
+                                download
+                                title="Скачать ZIP"
+                              >
                                 <Button variant="ghost" size="icon" className="h-7 w-7">
                                   <Download className="h-3.5 w-3.5" />
                                 </Button>
@@ -1290,10 +1632,19 @@ function ScriptDetailPageInner() {
                 </Link>
               }
             />
+          ) : filteredOperations.length === 0 ? (
+            <EmptyState
+              title="Операции по фильтру не найдены"
+              action={
+                <Button variant="outline" size="xs" onClick={() => setOpFilter('')}>
+                  Сбросить фильтр
+                </Button>
+              }
+            />
           ) : (
-            <div className="overflow-x-auto">
+            <div className="overflow-x-auto max-h-[460px] overflow-y-auto">
               <table className="w-full text-xs">
-                <thead className="bg-slate-50/80 dark:bg-[#151d2c] text-[11px] uppercase tracking-wider text-slate-500 dark:text-slate-400 border-b border-slate-200/90 dark:border-[#232e44]">
+                <thead className="bg-slate-50/80 dark:bg-[#151d2c] text-[11px] uppercase tracking-wider text-slate-500 dark:text-slate-400 border-b border-slate-200/90 dark:border-[#232e44] sticky top-0 z-10">
                   <tr>
                     <th className="text-left font-semibold px-4 py-2">Сценарий</th>
                     <th className="text-left font-semibold px-3 py-2">JS-функция</th>
@@ -1302,11 +1653,19 @@ function ScriptDetailPageInner() {
                   </tr>
                 </thead>
                 <tbody className="divide-y divide-slate-100 dark:divide-[#1e283c]">
-                  {activeOperations.map((op: any, idx: number) => (
-                    <tr key={idx} className={!op.enabled ? 'opacity-50' : ''}>
-                      <td className="px-4 py-2.5 font-semibold text-slate-900 dark:text-slate-100">{op.name}</td>
+                  {filteredOperations.map((op: any, idx: number) => (
+                    <tr key={`${op.name}-${idx}`} className={op.enabled === false ? 'opacity-50' : ''}>
+                      <td className="px-4 py-2.5 font-semibold text-slate-900 dark:text-slate-100">
+                        <div className="flex items-center gap-1.5">
+                          <span>{op.name}</span>
+                          {op.enabled === false && <Badge variant="neutral">Выкл</Badge>}
+                        </div>
+                      </td>
                       <td className="px-3 py-2.5 font-mono text-indigo-600 dark:text-indigo-400">{op.execFn}()</td>
-                      <td className="px-3 py-2.5 font-mono text-slate-600 dark:text-slate-300">{op.executor}</td>
+                      <td className="px-3 py-2.5 font-mono text-slate-600 dark:text-slate-300 tabular-nums">
+                        {op.executor}
+                        {op.ratePerSec != null && Number(op.ratePerSec) > 0 ? ` · ${op.ratePerSec} оп/с` : ''}
+                      </td>
                       <td className="px-4 py-2.5 text-slate-600 dark:text-slate-300 tabular-nums">
                         p{op.slaPercentile || 95} ≤ {op.slaThresholdMs ?? 1000} мс · ошибки ≤ {op.maxErrorPct ?? 1}%
                       </td>
@@ -1326,14 +1685,16 @@ function ScriptDetailPageInner() {
           onSubmit={async (e) => {
             e.preventDefault();
             if (!upFile) {
+              setUploadError('Выберите файл .js, .ts или .zip');
               toast.error('Выберите файл .js или .zip');
               return;
             }
             setUploading(true);
+            setUploadError(null);
             try {
               const fd = new FormData();
               fd.append('file', upFile);
-              fd.append('entrypoint', upEntry);
+              fd.append('entrypoint', upEntry.trim());
               fd.append('comment', upComment);
               const res = await apiUpload(`/api/v1/scripts/${script.id}/versions`, fd);
               toast.success(`Загружена версия v${res.version.number}`);
@@ -1345,12 +1706,24 @@ function ScriptDetailPageInner() {
               qc.invalidateQueries({ queryKey: ['script-run-init', id] });
               qc.invalidateQueries({ queryKey: ['scripts'] });
             } catch (err: any) {
-              toast.error(err.message);
+              const msg = err?.message || 'Не удалось загрузить новую версию';
+              setUploadError(msg);
+              toast.error(msg);
             } finally {
               setUploading(false);
             }
           }}
         >
+          {uploadError && (
+            <div
+              role="alert"
+              className="rounded-lg border border-rose-200 bg-rose-50 dark:border-rose-500/35 dark:bg-rose-950/30 px-3 py-2 text-xs text-rose-800 dark:text-rose-200 flex items-start gap-2"
+            >
+              <AlertTriangle className="h-3.5 w-3.5 text-rose-600 dark:text-rose-400 shrink-0 mt-0.5" />
+              <span className="break-words">{uploadError}</span>
+            </div>
+          )}
+
           <div
             onDragOver={(e) => {
               e.preventDefault();
@@ -1360,8 +1733,7 @@ function ScriptDetailPageInner() {
             onDrop={(e) => {
               e.preventDefault();
               setUploadDragOver(false);
-              const f = e.dataTransfer.files?.[0];
-              if (f) setUpFile(f);
+              applyUploadFile(e.dataTransfer.files?.[0] || null);
             }}
             className={cn(
               'rounded-xl border-2 border-dashed p-4 text-center transition-colors',
@@ -1372,22 +1744,32 @@ function ScriptDetailPageInner() {
           >
             <label className="cursor-pointer flex flex-col items-center gap-1 text-xs">
               <Upload className="h-5 w-5 text-indigo-600 dark:text-indigo-400" />
-              <span className="font-medium text-slate-700 dark:text-slate-200">
+              <span className="font-medium text-slate-700 dark:text-slate-200 tabular-nums">
                 {upFile
                   ? `Выбран файл: ${upFile.name} (${fmtBytes(upFile.size)})`
                   : 'Перетащите .js / .ts / .zip сюда или нажмите для выбора'}
               </span>
               <input
                 type="file"
-                accept=".js,.mjs,.ts,.zip"
-                onChange={(e) => setUpFile(e.target.files?.[0] || null)}
+                accept=".js,.mjs,.cjs,.ts,.zip,.tar.gz,.tgz"
+                onChange={(e) => applyUploadFile(e.target.files?.[0] || null)}
                 className="hidden"
               />
             </label>
+            {upFile && (
+              <button
+                type="button"
+                onClick={() => setUpFile(null)}
+                className="mt-1.5 inline-flex items-center gap-1 text-[11px] text-slate-500 hover:text-rose-600 dark:text-slate-400 dark:hover:text-rose-400 cursor-pointer"
+              >
+                <X className="h-3 w-3" />
+                Очистить выбор
+              </button>
+            )}
           </div>
           <div>
             <label className="block text-xs font-medium text-slate-700 dark:text-slate-300 mb-1">
-              Entrypoint {upFile?.name.toLowerCase().endsWith('.zip') ? '(для .zip архива)' : '(необязательно)'}
+              Entrypoint {upFile?.name.toLowerCase().endsWith('.zip') ? '(главный файл в .zip)' : '(необязательно)'}
             </label>
             <Input
               value={upEntry}
@@ -1418,6 +1800,7 @@ function ScriptDetailPageInner() {
           onSubmit={async (e) => {
             e.preventDefault();
             setUploading(true);
+            setGitImportError(null);
             try {
               const res = await apiFetch(`/api/v1/scripts/${script.id}/git-import`, {
                 method: 'POST',
@@ -1435,13 +1818,28 @@ function ScriptDetailPageInner() {
               qc.invalidateQueries({ queryKey: ['script-run-init', id] });
               qc.invalidateQueries({ queryKey: ['scripts'] });
             } catch (err: any) {
-              if (err?.data?.hostKeyRequired) setHostKeyPrompt(err.data);
-              else toast.error(err.message);
+              if (err?.data?.hostKeyRequired) {
+                setHostKeyPrompt(err.data);
+              } else {
+                const msg = err?.message || 'Не удалось импортировать версию из Git';
+                setGitImportError(msg);
+                toast.error(msg);
+              }
             } finally {
               setUploading(false);
             }
           }}
         >
+          {gitImportError && (
+            <div
+              role="alert"
+              className="rounded-lg border border-rose-200 bg-rose-50 dark:border-rose-500/35 dark:bg-rose-950/30 px-3 py-2 text-xs text-rose-800 dark:text-rose-200 flex items-start gap-2"
+            >
+              <AlertTriangle className="h-3.5 w-3.5 text-rose-600 dark:text-rose-400 shrink-0 mt-0.5" />
+              <span className="break-words">{gitImportError}</span>
+            </div>
+          )}
+
           <div>
             <label className="block text-xs font-medium text-slate-700 dark:text-slate-300 mb-1">Репозиторий</label>
             <div className="flex gap-2">
@@ -1452,7 +1850,7 @@ function ScriptDetailPageInner() {
                   const val = e.target.value;
                   setGitRepoId(val);
                   const found = gitRepos.find((r: any) => String(r.id) === val);
-                  if (found?.cachedRefs) setGitRefs(found.cachedRefs);
+                  setGitRefs(found?.cachedRefs || []);
                 }}
               >
                 {gitRepos.map((r: any) => (

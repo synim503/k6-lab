@@ -1,15 +1,18 @@
 import { useEffect, useMemo, useRef, useState } from 'react';
 import { useQuery } from '@tanstack/react-query';
 import {
+  AlertTriangle,
   ArrowDown,
   ArrowUp,
   ArrowUpDown,
   CalendarClock,
   Check,
+  Clock,
   Copy,
   Folder,
   GripVertical,
   Plus,
+  RotateCcw,
   Search,
   Server,
   SlidersHorizontal,
@@ -110,6 +113,14 @@ function buildPresetLocalTime(hour: number, minute = 0, forceTomorrow = false): 
   return toLocalInputValue(target);
 }
 
+function buildRelativeLocalTime(offsetMinutes: number): string {
+  const target = new Date(Date.now() + offsetMinutes * 60_000);
+  target.setSeconds(0, 0);
+  return toLocalInputValue(target);
+}
+
+type QuickBatchTimeChip = 'after_queue' | '+10m' | '+60m' | '22:00' | '00:00' | '09:00';
+
 let uidCounter = 1;
 function nextUid(): string {
   uidCounter += 1;
@@ -163,6 +174,7 @@ export function BatchScheduleModal({
 
   const [placement, setPlacement] = useState<PlacementMode>('BACK');
   const [customRunAt, setCustomRunAt] = useState<string>(() => buildPresetLocalTime(22, 0));
+  const [activeTimeChip, setActiveTimeChip] = useState<QuickBatchTimeChip | null>('after_queue');
   const [gapMinutes, setGapMinutes] = useState<number>(5);
   const [shiftForward, setShiftForward] = useState<boolean>(true);
 
@@ -172,6 +184,7 @@ export function BatchScheduleModal({
   const [selectedGenIds, setSelectedGenIds] = useState<number[]>([]);
   const [scalePct, setScalePct] = useState<number>(100);
   const [submitting, setSubmitting] = useState<boolean>(false);
+  const [submitError, setSubmitError] = useState<string | null>(null);
 
   const [dragIdx, setDragIdx] = useState<number | null>(null);
   const [dragOverIdx, setDragOverIdx] = useState<number | null>(null);
@@ -194,12 +207,14 @@ export function BatchScheduleModal({
       setFolderFilter('__ALL__');
       setSearch('');
       setPlacement('BACK');
+      setActiveTimeChip('after_queue');
       setGapMinutes(5);
       setShiftForward(true);
       setGenMode('profile');
       setSelectedGenIds([]);
       setScalePct(100);
       setShowAdvanced(false);
+      setSubmitError(null);
       lastClickedProfileIdxRef.current = null;
     }
 
@@ -466,6 +481,7 @@ export function BatchScheduleModal({
   };
 
   const duplicateEntry = (idx: number) => {
+    setSubmitError(null);
     setQueue((prev) => {
       const src = prev[idx];
       if (!src) return prev;
@@ -473,6 +489,27 @@ export function BatchScheduleModal({
       copy.splice(idx + 1, 0, { ...src, uid: nextUid(), repeatCount: 1 });
       return copy;
     });
+  };
+
+  const applyBatchQuickPreset = (chip: QuickBatchTimeChip) => {
+    setSubmitError(null);
+    setActiveTimeChip(chip);
+    if (chip === 'after_queue') {
+      setPlacement('BACK');
+      return;
+    }
+    setPlacement('AT_TIME');
+    if (chip === '+10m') {
+      setCustomRunAt(buildRelativeLocalTime(10));
+    } else if (chip === '+60m') {
+      setCustomRunAt(buildRelativeLocalTime(60));
+    } else if (chip === '22:00') {
+      setCustomRunAt(buildPresetLocalTime(22, 0));
+    } else if (chip === '00:00') {
+      setCustomRunAt(buildPresetLocalTime(0, 0));
+    } else if (chip === '09:00') {
+      setCustomRunAt(buildPresetLocalTime(9, 0, true));
+    }
   };
 
   const timelinePreview = useMemo(() => {
@@ -599,25 +636,35 @@ export function BatchScheduleModal({
   }, [queue]);
 
   const hasInvalidInQueue = useMemo(() => queue.some((q) => !q.valid), [queue]);
+  const isQueuePaused = Boolean(fetchedSchedule?.paused);
 
   const handleSubmit = async () => {
+    setSubmitError(null);
     if (queue.length === 0) {
-      toast.error('Добавьте хотя бы один профиль в цепочку');
+      const msg = 'Добавьте хотя бы один профиль в цепочку';
+      setSubmitError(msg);
+      toast.error(msg);
       return;
     }
     if (hasInvalidInQueue) {
-      toast.error('Удалите профили с ошибками из цепочки');
+      const msg = 'Удалите профили с ошибками конфигурации из цепочки перед планированием';
+      setSubmitError(msg);
+      toast.error(msg);
       return;
     }
     if (placement === 'AT_TIME') {
       const ts = customRunAt ? new Date(customRunAt).getTime() : NaN;
-      if (!Number.isFinite(ts) || ts < Date.now() + 30_000) {
-        toast.error('Укажите время старта минимум через 30 секунд');
+      if (!Number.isFinite(ts) || ts < Date.now() + 35_000) {
+        const msg = 'Укажите время старта минимум через 35 секунд от текущего момента';
+        setSubmitError(msg);
+        toast.error(msg);
         return;
       }
     }
     if (genMode === 'specific' && selectedGenIds.length === 0) {
-      toast.error('Выберите хотя бы один генератор');
+      const msg = 'Выберите хотя бы один генератор в разделе ресурсов или переключитесь в режим «По профилю»';
+      setSubmitError(msg);
+      toast.error(msg);
       return;
     }
 
@@ -646,7 +693,9 @@ export function BatchScheduleModal({
       onScheduled?.(res);
       onClose();
     } catch (err: any) {
-      toast.error(err?.message || 'Не удалось запланировать цепочку');
+      const msg = err?.message || 'Не удалось запланировать цепочку';
+      setSubmitError(msg);
+      toast.error(msg);
     } finally {
       setSubmitting(false);
     }
@@ -849,12 +898,21 @@ export function BatchScheduleModal({
                   <Input
                     value={search}
                     onChange={(e) => setSearch(e.target.value)}
+                    onKeyDown={(e) => {
+                      if (e.key === 'Escape' && search) {
+                        e.preventDefault();
+                        e.stopPropagation();
+                        setSearch('');
+                      }
+                    }}
                     placeholder="Фильтр профилей (Shift+клик — диапазон)…"
                     className="h-7.5 pl-8 pr-7 text-xs"
                   />
                   {search && (
                     <button
                       type="button"
+                      title="Очистить фильтр (Esc)"
+                      aria-label="Очистить фильтр"
                       onClick={() => setSearch('')}
                       className="absolute right-2 top-1/2 -translate-y-1/2 text-slate-400 hover:text-slate-600 dark:hover:text-slate-200 cursor-pointer"
                     >
@@ -910,8 +968,25 @@ export function BatchScheduleModal({
               )}
 
               {visibleProfiles.length === 0 ? (
-                <div className="py-12 px-4 text-center text-xs text-slate-400 dark:text-slate-500">
-                  {sortedScriptProfiles.length === 0 ? 'Профили нагрузки отсутствуют' : 'Нет совпадений'}
+                <div className="py-10 px-4 text-center text-xs text-slate-400 dark:text-slate-500 space-y-2">
+                  <div>
+                    {sortedScriptProfiles.length === 0
+                      ? 'Профили нагрузки отсутствуют'
+                      : 'По текущему фильтру профили не найдены'}
+                  </div>
+                  {sortedScriptProfiles.length > 0 && (search.trim() || folderFilter !== '__ALL__') && (
+                    <Button
+                      variant="outline"
+                      size="xs"
+                      onClick={() => {
+                        setSearch('');
+                        setFolderFilter('__ALL__');
+                      }}
+                    >
+                      <RotateCcw className="h-3 w-3" />
+                      Сбросить фильтры
+                    </Button>
+                  )}
                 </div>
               ) : (
                 visibleProfiles.map((p, idx) => {
@@ -943,7 +1018,11 @@ export function BatchScheduleModal({
                               : 'border-slate-300 bg-white dark:border-[#344466] dark:bg-[#0b0f18]'
                           )}
                         >
-                          {isAdded ? `#${info!.firstOrder}` : ''}
+                          {isAdded
+                            ? info!.totalRuns > 1
+                              ? `#${info!.firstOrder}·×${info!.totalRuns}`
+                              : `#${info!.firstOrder}`
+                            : ''}
                         </div>
                         <div className="min-w-0 flex items-center gap-1.5">
                           <span className="font-medium text-slate-900 dark:text-slate-100 truncate">{p.name}</span>
@@ -1021,7 +1100,7 @@ export function BatchScheduleModal({
                       <th className="py-1.5 px-2 text-left whitespace-nowrap">Окно</th>
                       <th className="py-1.5 px-2 text-right whitespace-nowrap">Длит.</th>
                       <th className="py-1.5 px-2 text-center whitespace-nowrap">Повтор</th>
-                      <th className="py-1.5 pl-2 pr-2.5 text-right w-24">Действия</th>
+                      <th className="py-1.5 pl-2 pr-2.5 text-right w-40">Действия</th>
                     </tr>
                   </thead>
                   <tbody className="divide-y divide-slate-100 dark:divide-[#1e283c]">
@@ -1138,20 +1217,21 @@ export function BatchScheduleModal({
                           </td>
 
                           <td className="py-2 pl-2 pr-2.5 text-right whitespace-nowrap">
-                            <div className="inline-flex items-center gap-0.5">
+                            <div className="inline-flex items-center gap-1">
                               <button
                                 type="button"
                                 onClick={() => duplicateEntry(idx)}
-                                title="Дублировать шаг"
-                                className="p-1 rounded text-slate-400 hover:text-indigo-600 hover:bg-slate-100 dark:hover:bg-[#1e283d] dark:hover:text-indigo-300 cursor-pointer"
+                                title="Дублировать шаг в цепочке"
+                                className="inline-flex items-center gap-1 px-1.5 py-0.5 rounded-md border border-slate-200 bg-slate-50 text-[11px] font-medium text-slate-700 hover:border-indigo-300 hover:bg-indigo-50 hover:text-indigo-700 dark:border-[#2d3a54] dark:bg-[#151d2c] dark:text-slate-200 dark:hover:border-indigo-400/50 dark:hover:bg-indigo-500/20 dark:hover:text-indigo-200 transition-colors cursor-pointer"
                               >
                                 <Copy className="h-3 w-3" />
+                                <span>Дублировать шаг</span>
                               </button>
                               <button
                                 type="button"
                                 onClick={() => moveItem(idx, -1)}
                                 disabled={idx === 0}
-                                title="Выше"
+                                title="Переместить шаг выше"
                                 className="p-1 rounded text-slate-400 hover:text-slate-700 hover:bg-slate-100 dark:hover:bg-[#1e283d] dark:hover:text-slate-100 disabled:opacity-25 cursor-pointer"
                               >
                                 <ArrowUp className="h-3 w-3" />
@@ -1160,15 +1240,18 @@ export function BatchScheduleModal({
                                 type="button"
                                 onClick={() => moveItem(idx, 1)}
                                 disabled={idx === queue.length - 1}
-                                title="Ниже"
+                                title="Переместить шаг ниже"
                                 className="p-1 rounded text-slate-400 hover:text-slate-700 hover:bg-slate-100 dark:hover:bg-[#1e283d] dark:hover:text-slate-100 disabled:opacity-25 cursor-pointer"
                               >
                                 <ArrowDown className="h-3 w-3" />
                               </button>
                               <button
                                 type="button"
-                                onClick={() => setQueue((prev) => prev.filter((x) => x.uid !== item.uid))}
-                                title="Удалить"
+                                onClick={() => {
+                                  setSubmitError(null);
+                                  setQueue((prev) => prev.filter((x) => x.uid !== item.uid));
+                                }}
+                                title="Удалить шаг"
                                 className="p-1 rounded text-slate-400 hover:text-rose-600 hover:bg-rose-50 dark:hover:bg-rose-500/20 dark:hover:text-rose-300 cursor-pointer"
                               >
                                 <X className="h-3.5 w-3.5" />
@@ -1195,34 +1278,25 @@ export function BatchScheduleModal({
               <SegmentedControl
                 size="xs"
                 value={placement}
-                onChange={setPlacement}
+                onChange={(next) => {
+                  setSubmitError(null);
+                  setPlacement(next);
+                  setActiveTimeChip(next === 'BACK' ? 'after_queue' : null);
+                }}
                 options={PLACEMENT_OPTIONS}
               />
 
               {placement === 'AT_TIME' && (
-                <div className="flex flex-wrap items-center gap-1">
-                  <Input
-                    type="datetime-local"
-                    value={customRunAt}
-                    onChange={(e) => setCustomRunAt(e.target.value)}
-                    className="h-7.5 w-44 text-xs font-mono tabular-nums"
-                  />
-                  {[
-                    { label: '20:00', fn: () => buildPresetLocalTime(20, 0) },
-                    { label: '22:00', fn: () => buildPresetLocalTime(22, 0) },
-                    { label: '01:00', fn: () => buildPresetLocalTime(1, 0) },
-                    { label: 'Завтра 09:00', fn: () => buildPresetLocalTime(9, 0, true) },
-                  ].map((preset) => (
-                    <button
-                      key={preset.label}
-                      type="button"
-                      onClick={() => setCustomRunAt(preset.fn())}
-                      className="px-2 py-1 rounded-md border border-slate-200 bg-white hover:bg-slate-50 dark:border-[#2d3a54] dark:bg-[#151d2c] dark:hover:bg-[#1e283d] text-[11px] font-mono tabular-nums cursor-pointer"
-                    >
-                      {preset.label}
-                    </button>
-                  ))}
-                </div>
+                <Input
+                  type="datetime-local"
+                  value={customRunAt}
+                  onChange={(e) => {
+                    setSubmitError(null);
+                    setActiveTimeChip(null);
+                    setCustomRunAt(e.target.value);
+                  }}
+                  className="h-7.5 w-44 text-xs font-mono tabular-nums"
+                />
               )}
             </div>
 
@@ -1234,7 +1308,10 @@ export function BatchScheduleModal({
                 <button
                   key={m}
                   type="button"
-                  onClick={() => setGapMinutes(m)}
+                  onClick={() => {
+                    setSubmitError(null);
+                    setGapMinutes(m);
+                  }}
                   className={cn(
                     'px-2 py-1 rounded-md text-xs font-mono font-medium border transition-colors cursor-pointer tabular-nums',
                     gapMinutes === m
@@ -1250,10 +1327,57 @@ export function BatchScheduleModal({
                 min={5}
                 max={1440}
                 value={gapMinutes}
-                onChange={(e) => setGapMinutes(Math.max(5, Number(e.target.value) || 5))}
+                onChange={(e) => {
+                  setSubmitError(null);
+                  setGapMinutes(Math.max(5, Number(e.target.value) || 5));
+                }}
                 className="h-7.5 w-18 text-xs font-mono tabular-nums"
               />
             </div>
+          </div>
+
+          {/* Быстрые пресеты старта в 1 клик (доступны из любого режима) */}
+          <div className="flex flex-wrap items-center gap-1.5 pt-0.5">
+            <span className="inline-flex items-center gap-1 text-[11px] text-slate-500 dark:text-slate-400 mr-0.5">
+              <Clock className="h-3 w-3" />
+              Быстрый старт:
+            </span>
+            {(
+              [
+                {
+                  id: 'after_queue' as const,
+                  label:
+                    pendingQueueItems.length > 0
+                      ? `После очереди (${pendingQueueItems.length})`
+                      : 'После очереди',
+                },
+                { id: '+10m' as const, label: 'Через 10 мин' },
+                { id: '+60m' as const, label: '+1 ч' },
+                { id: '22:00' as const, label: 'Ночное окно 22:00' },
+                { id: '00:00' as const, label: 'Полночь 00:00' },
+                { id: '09:00' as const, label: 'Завтра 09:00' },
+              ] as const
+            ).map((preset) => {
+              const isSelected =
+                preset.id === 'after_queue'
+                  ? placement === 'BACK' && activeTimeChip === 'after_queue'
+                  : placement === 'AT_TIME' && activeTimeChip === preset.id;
+              return (
+                <button
+                  key={preset.id}
+                  type="button"
+                  onClick={() => applyBatchQuickPreset(preset.id)}
+                  className={cn(
+                    'px-2.5 py-1 rounded-md border text-[11px] font-medium tabular-nums transition-colors cursor-pointer',
+                    isSelected
+                      ? 'border-indigo-600 bg-indigo-600 text-white dark:border-indigo-400 dark:bg-indigo-500'
+                      : 'border-slate-200 bg-white text-slate-700 hover:border-indigo-300 hover:bg-indigo-50/60 dark:border-[#2d3a54] dark:bg-[#151d2c] dark:text-slate-200 dark:hover:border-indigo-400/50 dark:hover:bg-[#1e283d]'
+                  )}
+                >
+                  {preset.label}
+                </button>
+              );
+            })}
           </div>
 
           <div className="pt-2 border-t border-slate-200/70 dark:border-[#1e283c] flex flex-wrap items-center justify-between gap-3">
@@ -1368,6 +1492,38 @@ export function BatchScheduleModal({
             </div>
           )}
         </div>
+
+        {/* Предупреждение, если очередь сейчас на паузе */}
+        {isQueuePaused && (
+          <div className="rounded-xl border border-amber-300/90 bg-amber-50/90 dark:border-amber-500/35 dark:bg-amber-500/10 px-3.5 py-2 flex items-center gap-2 text-xs text-amber-950 dark:text-amber-100">
+            <AlertTriangle className="h-4 w-4 text-amber-600 dark:text-amber-400 shrink-0" />
+            <span>
+              <strong>Очередь расписания на паузе.</strong> Цепочка будет добавлена в расписание, но не запустится
+              автоматически, пока очередь не будет возобновлена на странице расписания.
+            </span>
+          </div>
+        )}
+
+        {/* Явное сообщение об ошибке планирования или валидации */}
+        {submitError && (
+          <div className="rounded-xl border border-rose-300 bg-rose-50/95 dark:border-rose-500/40 dark:bg-rose-500/15 px-3.5 py-2.5 flex items-start justify-between gap-2.5 text-xs text-rose-900 dark:text-rose-100">
+            <div className="flex items-start gap-2 min-w-0">
+              <AlertTriangle className="h-4 w-4 text-rose-600 dark:text-rose-400 shrink-0 mt-0.5" />
+              <div className="space-y-0.5">
+                <div className="font-semibold">Не удалось запланировать цепочку</div>
+                <div className="text-rose-800 dark:text-rose-200 break-words">{submitError}</div>
+              </div>
+            </div>
+            <button
+              type="button"
+              onClick={() => setSubmitError(null)}
+              aria-label="Скрыть ошибку"
+              className="rounded p-0.5 text-rose-500 hover:bg-rose-100 hover:text-rose-800 dark:hover:bg-rose-500/20 dark:hover:text-rose-100 cursor-pointer shrink-0"
+            >
+              <X className="h-3.5 w-3.5" />
+            </button>
+          </div>
+        )}
       </div>
     </Modal>
   );

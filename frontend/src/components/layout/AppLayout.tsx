@@ -1,20 +1,25 @@
-import React, { useEffect, useRef, useState } from 'react';
+import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { Link, NavLink, Outlet, useLocation, useNavigate } from 'react-router-dom';
 import { toast } from 'sonner';
 import { useAuth } from '@/context/AuthContext';
 import { useTheme } from '@/context/ThemeContext';
 import { RouteErrorBoundary } from '@/components/ui/RouteErrorBoundary';
-import { Badge, Button, Input, Modal, openModalStack } from '@/components/ui/primitives';
+import { Badge, Button, Input, Modal, openModalStack, useOverlayStack } from '@/components/ui/primitives';
 import { apiFetch } from '@/lib/api';
 import { requestGuardedNavigate } from '@/hooks/useUnsavedChangesGuard';
 import { cn, formatUrlHost } from '@/lib/utils';
 import {
+  AlertCircle,
+  AlertTriangle,
+  ArrowLeftRight,
   Bot,
   Box,
   Bug,
   CalendarClock,
   ChevronDown,
   CornerDownLeft,
+  Eye,
+  EyeOff,
   FileCode2,
   GitBranch,
   Home,
@@ -25,6 +30,7 @@ import {
   Monitor,
   Moon,
   PlayCircle,
+  Plus,
   ScrollText,
   Search,
   Server,
@@ -37,14 +43,17 @@ import {
   X,
 } from 'lucide-react';
 
+type NavGroup = 'Быстрый переход' | 'Навигация' | 'Интеграции' | 'Администрирование';
+
 interface NavEntry {
   to: string;
   label: string;
+  hint?: string;
   keywords?: string;
   icon: React.ReactNode;
   adminOnly?: boolean;
   editOnly?: boolean;
-  group: 'Навигация' | 'Интеграции' | 'Администрирование';
+  group: NavGroup;
 }
 
 const PRIMARY_NAV: NavEntry[] = [
@@ -55,6 +64,24 @@ const PRIMARY_NAV: NavEntry[] = [
   { to: '/generators', label: 'Генераторы', keywords: 'generators nodes hosts агенты ноды сервера', icon: <Server className="h-3.5 w-3.5" />, group: 'Навигация' },
   { to: '/deployments', label: 'Операции', keywords: 'deployments operations install деплой установка', icon: <Wrench className="h-3.5 w-3.5" />, editOnly: true, group: 'Навигация' },
   { to: '/sandbox', label: 'Отладка', keywords: 'sandbox debug проверка песочница', icon: <Bug className="h-3.5 w-3.5" />, editOnly: true, group: 'Навигация' },
+];
+
+const CMDK_EXTRA_NAV: NavEntry[] = [
+  {
+    to: '/runs/compare',
+    label: 'Сравнение запусков',
+    keywords: 'compare diff сравнить запуски деградация эталон',
+    icon: <ArrowLeftRight className="h-3.5 w-3.5" />,
+    group: 'Навигация',
+  },
+  {
+    to: '/scripts/new',
+    label: 'Создать скрипт',
+    keywords: 'new create script новый создать скрипт сценарий',
+    icon: <Plus className="h-3.5 w-3.5" />,
+    editOnly: true,
+    group: 'Навигация',
+  },
 ];
 
 const MORE_NAV: NavEntry[] = [
@@ -76,6 +103,98 @@ const THEME_OPTIONS = [
   { key: 'dark', label: 'Тёмная', title: 'Тёмная тема', Icon: Moon },
   { key: 'system', label: 'Системная', title: 'Как в системе', Icon: Monitor },
 ] as const;
+
+function parsePositiveIntId(rawDigits: string | undefined): string | null {
+  if (!rawDigits || rawDigits.length > 15) return null;
+  const num = Number(rawDigits);
+  if (!Number.isSafeInteger(num) || num <= 0) return null;
+  return String(num);
+}
+
+function buildQuickJumpEntries(rawQuery: string, canEdit: boolean): NavEntry[] {
+  const trimmed = rawQuery.trim();
+  if (!trimmed) return [];
+
+  const entries: NavEntry[] = [];
+
+  // Прямой переход к запуску: "177", "#177", "run 177", "run #177", "запуск 177", "/runs/177"
+  const runMatch = /^(?:#|(?:runs?|запуск)\s*#?\s*|\/?runs\/)?(\d+)$/i.exec(trimmed);
+  if (runMatch) {
+    const runId = parsePositiveIntId(runMatch[1]);
+    if (runId) {
+      entries.push({
+        to: `/runs/${runId}`,
+        label: `Перейти к запуску #${runId}`,
+        hint: `/runs/${runId}`,
+        icon: <PlayCircle className="h-3.5 w-3.5" />,
+        group: 'Быстрый переход',
+      });
+
+      // Если введён просто номер ("177" или "#177"), вторым пунктом предлагаем скрипт с тем же ID
+      if (/^#?\d+$/.test(trimmed)) {
+        entries.push({
+          to: `/scripts/${runId}`,
+          label: `Перейти к скрипту #${runId}`,
+          hint: `/scripts/${runId}`,
+          icon: <FileCode2 className="h-3.5 w-3.5" />,
+          group: 'Быстрый переход',
+        });
+      }
+      return entries;
+    }
+  }
+
+  // Прямой переход к скрипту: "script 12", "скрипт 12", "/scripts/12"
+  const scriptMatch = /^(?:(?:scripts?|скрипт)\s*#?\s*|\/?scripts\/)(\d+)$/i.exec(trimmed);
+  if (scriptMatch) {
+    const scriptId = parsePositiveIntId(scriptMatch[1]);
+    if (scriptId) {
+      entries.push({
+        to: `/scripts/${scriptId}`,
+        label: `Перейти к скрипту #${scriptId}`,
+        hint: `/scripts/${scriptId}`,
+        icon: <FileCode2 className="h-3.5 w-3.5" />,
+        group: 'Быстрый переход',
+      });
+      return entries;
+    }
+  }
+
+  // Прямой переход к генератору: "gen 3", "generator 3", "генератор 3"
+  const genMatch = /^(?:(?:gen(?:erators?)?|генератор)\s*#?\s*|\/?generators\/)(\d+)$/i.exec(trimmed);
+  if (genMatch) {
+    const genId = parsePositiveIntId(genMatch[1]);
+    if (genId) {
+      entries.push({
+        to: `/generators/${genId}`,
+        label: `Перейти к генератору #${genId}`,
+        hint: `/generators/${genId}`,
+        icon: <Server className="h-3.5 w-3.5" />,
+        group: 'Быстрый переход',
+      });
+      return entries;
+    }
+  }
+
+  // Прямой переход к операции деплоя: "deploy 8", "операция 8"
+  if (canEdit) {
+    const deployMatch = /^(?:(?:deploy(?:ments?)?|операци[яи])\s*#?\s*|\/?deployments\/)(\d+)$/i.exec(trimmed);
+    if (deployMatch) {
+      const deployId = parsePositiveIntId(deployMatch[1]);
+      if (deployId) {
+        entries.push({
+          to: `/deployments/${deployId}`,
+          label: `Перейти к операции #${deployId}`,
+          hint: `/deployments/${deployId}`,
+          icon: <Wrench className="h-3.5 w-3.5" />,
+          group: 'Быстрый переход',
+        });
+      }
+    }
+  }
+
+  return entries;
+}
 
 function BrandGlyph() {
   return (
@@ -118,21 +237,48 @@ export function AppLayout() {
   const [currentPassword, setCurrentPassword] = useState('');
   const [newPassword, setNewPassword] = useState('');
   const [confirmPassword, setConfirmPassword] = useState('');
+  const [showCurrentPwd, setShowCurrentPwd] = useState(false);
+  const [showNewPwd, setShowNewPwd] = useState(false);
+  const [pwdCapsLock, setPwdCapsLock] = useState(false);
+  const [pwdError, setPwdError] = useState<string | null>(null);
   const [changingPwd, setChangingPwd] = useState(false);
 
+  const headerRef = useRef<HTMLElement>(null);
   const moreRef = useRef<HTMLDivElement>(null);
   const userRef = useRef<HTMLDivElement>(null);
+  const moreBtnRef = useRef<HTMLButtonElement>(null);
+  const userBtnRef = useRef<HTMLButtonElement>(null);
+  const mobileBtnRef = useRef<HTMLButtonElement>(null);
+  const cmdkInputRef = useRef<HTMLInputElement>(null);
   const cmdkListRef = useRef<HTMLDivElement>(null);
+  const currentPwdRef = useRef<HTMLInputElement>(null);
+  const newPwdRef = useRef<HTMLInputElement>(null);
+  const confirmPwdRef = useRef<HTMLInputElement>(null);
 
-  const isNavAllowed = (n: NavEntry) => {
-    if (n.adminOnly && !isAdmin) return false;
-    if (n.editOnly && !canEdit) return false;
-    return true;
-  };
+  const closeCmdk = useCallback(() => setCmdkOpen(false), []);
+  const isTopCmdkOverlay = useOverlayStack(cmdkOpen, closeCmdk);
+  const isTopCmdkOverlayRef = useRef(isTopCmdkOverlay);
+  isTopCmdkOverlayRef.current = isTopCmdkOverlay;
 
-  const visiblePrimary = PRIMARY_NAV.filter(isNavAllowed);
-  const visibleMore = MORE_NAV.filter(isNavAllowed);
-  const allEntries = [...visiblePrimary, ...visibleMore];
+  const popoversStateRef = useRef({ moreOpen, userOpen, mobileOpen });
+  popoversStateRef.current = { moreOpen, userOpen, mobileOpen };
+
+  const isNavAllowed = useCallback(
+    (n: NavEntry) => {
+      if (n.adminOnly && !isAdmin) return false;
+      if (n.editOnly && !canEdit) return false;
+      return true;
+    },
+    [isAdmin, canEdit]
+  );
+
+  const visiblePrimary = useMemo(() => PRIMARY_NAV.filter(isNavAllowed), [isNavAllowed]);
+  const visibleCmdkExtra = useMemo(() => CMDK_EXTRA_NAV.filter(isNavAllowed), [isNavAllowed]);
+  const visibleMore = useMemo(() => MORE_NAV.filter(isNavAllowed), [isNavAllowed]);
+  const allCmdkNavEntries = useMemo(
+    () => [...visiblePrimary, ...visibleCmdkExtra, ...visibleMore],
+    [visiblePrimary, visibleCmdkExtra, visibleMore]
+  );
 
   const isMoreRouteActive = visibleMore.some(
     (item) => location.pathname === item.to || location.pathname.startsWith(`${item.to}/`)
@@ -143,23 +289,36 @@ export function AppLayout() {
     setUserOpen(false);
     setMobileOpen(false);
     setCmdkOpen(false);
-  }, [location.pathname, location.search]);
+  }, [location.pathname, location.search, location.hash]);
 
   useEffect(() => {
-    const onDocClick = (e: MouseEvent) => {
-      const target = e.target as Node;
+    const onDocPointerDown = (e: PointerEvent) => {
+      const target = e.target as Node | null;
+      if (!target) return;
       if (moreRef.current && !moreRef.current.contains(target)) {
         setMoreOpen(false);
       }
       if (userRef.current && !userRef.current.contains(target)) {
         setUserOpen(false);
       }
+      if (headerRef.current && !headerRef.current.contains(target)) {
+        setMobileOpen(false);
+      }
     };
+
     const onKey = (e: KeyboardEvent) => {
-      if ((e.ctrlKey || e.metaKey) && e.key.toLowerCase() === 'k') {
+      const isCmdkShortcut =
+        (e.ctrlKey || e.metaKey) &&
+        !e.shiftKey &&
+        !e.altKey &&
+        (e.key.toLowerCase() === 'k' || e.code === 'KeyK');
+
+      if (isCmdkShortcut) {
+        if (openModalStack.length > 0 && !isTopCmdkOverlayRef.current()) return;
         e.preventDefault();
         setMoreOpen(false);
         setUserOpen(false);
+        setMobileOpen(false);
         setCmdkOpen((prev) => {
           if (!prev) {
             setCmdkQuery('');
@@ -167,32 +326,71 @@ export function AppLayout() {
           }
           return !prev;
         });
-      } else if (e.key === 'Escape') {
+        return;
+      }
+
+      if (e.key === 'Escape') {
         if (e.defaultPrevented || openModalStack.length > 0) return;
-        setCmdkOpen(false);
-        setMoreOpen(false);
-        setUserOpen(false);
-        setMobileOpen(false);
+        const {
+          moreOpen: isMore,
+          userOpen: isUser,
+          mobileOpen: isMobile,
+        } = popoversStateRef.current;
+
+        if (!isMore && !isUser && !isMobile) return;
+
+        e.preventDefault();
+        e.stopImmediatePropagation();
+
+        if (isMore) {
+          setMoreOpen(false);
+          moreBtnRef.current?.focus({ preventScroll: true });
+        }
+        if (isUser) {
+          setUserOpen(false);
+          userBtnRef.current?.focus({ preventScroll: true });
+        }
+        if (isMobile) {
+          setMobileOpen(false);
+          mobileBtnRef.current?.focus({ preventScroll: true });
+        }
       }
     };
-    document.addEventListener('mousedown', onDocClick);
+
+    document.addEventListener('pointerdown', onDocPointerDown);
     window.addEventListener('keydown', onKey);
     return () => {
-      document.removeEventListener('mousedown', onDocClick);
+      document.removeEventListener('pointerdown', onDocPointerDown);
       window.removeEventListener('keydown', onKey);
     };
   }, []);
 
+  useEffect(() => {
+    if (!pwdOpen) return;
+    const frame = requestAnimationFrame(() => {
+      currentPwdRef.current?.focus({ preventScroll: true });
+    });
+    return () => cancelAnimationFrame(frame);
+  }, [pwdOpen]);
+
   const normalizedQuery = cmdkQuery.trim().toLowerCase();
-  const filteredCmd = allEntries.filter((entry) => {
-    if (!normalizedQuery) return true;
-    return (
-      entry.label.toLowerCase().includes(normalizedQuery) ||
-      entry.group.toLowerCase().includes(normalizedQuery) ||
-      entry.to.toLowerCase().includes(normalizedQuery) ||
-      (entry.keywords ? entry.keywords.toLowerCase().includes(normalizedQuery) : false)
-    );
-  });
+  const quickJumpEntries = useMemo(
+    () => buildQuickJumpEntries(cmdkQuery, canEdit),
+    [cmdkQuery, canEdit]
+  );
+
+  const filteredCmd = useMemo(() => {
+    const matchingStatic = allCmdkNavEntries.filter((entry) => {
+      if (!normalizedQuery) return true;
+      return (
+        entry.label.toLowerCase().includes(normalizedQuery) ||
+        entry.group.toLowerCase().includes(normalizedQuery) ||
+        entry.to.toLowerCase().includes(normalizedQuery) ||
+        (entry.keywords ? entry.keywords.toLowerCase().includes(normalizedQuery) : false)
+      );
+    });
+    return [...quickJumpEntries, ...matchingStatic];
+  }, [allCmdkNavEntries, normalizedQuery, quickJumpEntries]);
 
   const safeCmdkIndex = filteredCmd.length === 0 ? 0 : Math.min(cmdkIndex, filteredCmd.length - 1);
 
@@ -213,33 +411,72 @@ export function AppLayout() {
   const openCommandPalette = () => {
     setMoreOpen(false);
     setUserOpen(false);
+    setMobileOpen(false);
     setCmdkQuery('');
     setCmdkIndex(0);
     setCmdkOpen(true);
   };
 
-  const openPasswordModal = () => {
-    setUserOpen(false);
+  const resetPasswordState = useCallback(() => {
     setCurrentPassword('');
     setNewPassword('');
     setConfirmPassword('');
+    setShowCurrentPwd(false);
+    setShowNewPwd(false);
+    setPwdCapsLock(false);
+    setPwdError(null);
+  }, []);
+
+  const openPasswordModal = () => {
+    setUserOpen(false);
+    setMoreOpen(false);
+    setMobileOpen(false);
+    resetPasswordState();
     setPwdOpen(true);
+  };
+
+  const closePasswordModal = useCallback(() => {
+    if (changingPwd) return;
+    setPwdOpen(false);
+    resetPasswordState();
+  }, [changingPwd, resetPasswordState]);
+
+  const syncPwdCapsLock = (e: React.KeyboardEvent<HTMLInputElement> | React.MouseEvent<HTMLInputElement>) => {
+    if (typeof e.getModifierState === 'function') {
+      setPwdCapsLock(e.getModifierState('CapsLock'));
+    }
   };
 
   const handlePasswordSubmit = async (e: React.FormEvent) => {
     e.preventDefault();
+    if (changingPwd) return;
+    setPwdError(null);
+
     if (!currentPassword) {
-      toast.error('Введите текущий пароль');
+      const msg = 'Введите текущий пароль';
+      setPwdError(msg);
+      currentPwdRef.current?.focus();
       return;
     }
     if (newPassword.length < 4) {
-      toast.error('Новый пароль должен содержать минимум 4 символа');
+      const msg = 'Новый пароль должен содержать минимум 4 символа';
+      setPwdError(msg);
+      newPwdRef.current?.focus();
+      return;
+    }
+    if (!confirmPassword) {
+      const msg = 'Повторите новый пароль для подтверждения';
+      setPwdError(msg);
+      confirmPwdRef.current?.focus();
       return;
     }
     if (newPassword !== confirmPassword) {
-      toast.error('Новый пароль и подтверждение не совпадают');
+      const msg = 'Новый пароль и подтверждение не совпадают';
+      setPwdError(msg);
+      confirmPwdRef.current?.focus();
       return;
     }
+
     setChangingPwd(true);
     try {
       await apiFetch('/api/v1/auth/password', {
@@ -248,13 +485,36 @@ export function AppLayout() {
       });
       toast.success('Пароль успешно изменён');
       setPwdOpen(false);
-      setCurrentPassword('');
-      setNewPassword('');
-      setConfirmPassword('');
-    } catch (err: any) {
-      toast.error(err?.message || 'Не удалось сменить пароль');
+      resetPasswordState();
+    } catch (err: unknown) {
+      const message = err instanceof Error && err.message ? err.message : 'Не удалось сменить пароль';
+      setPwdError(message);
+      toast.error(message);
     } finally {
       setChangingPwd(false);
+    }
+  };
+
+  const handleCmdkDialogKeyDown = (e: React.KeyboardEvent<HTMLDivElement>) => {
+    if (e.key === 'ArrowDown') {
+      e.preventDefault();
+      if (filteredCmd.length > 0) {
+        setCmdkIndex((prev) => (prev + 1) % filteredCmd.length);
+      }
+    } else if (e.key === 'ArrowUp') {
+      e.preventDefault();
+      if (filteredCmd.length > 0) {
+        setCmdkIndex((prev) => (prev - 1 + filteredCmd.length) % filteredCmd.length);
+      }
+    } else if (e.key === 'Enter' && e.target === cmdkInputRef.current && filteredCmd[safeCmdkIndex]) {
+      e.preventDefault();
+      const targetTo = filteredCmd[safeCmdkIndex].to;
+      setCmdkOpen(false);
+      void requestGuardedNavigate(targetTo, navigate);
+    } else if (e.key === 'Escape') {
+      e.preventDefault();
+      e.stopPropagation();
+      setCmdkOpen(false);
     }
   };
 
@@ -267,12 +527,15 @@ export function AppLayout() {
 
   return (
     <div className="min-h-screen flex flex-col bg-[#f8fafc] dark:bg-[#090d16] text-slate-900 dark:text-slate-100 transition-colors">
-      <header className="sticky top-0 z-40 bg-white/95 dark:bg-[#0d121d]/95 border-b border-slate-200/90 dark:border-[#1e283c] backdrop-blur-md">
-        <div className="mx-auto flex h-13 max-w-[1600px] items-center justify-between px-4 gap-3">
-          <div className="flex h-full items-center gap-3 min-w-0">
+      <header
+        ref={headerRef}
+        className="sticky top-0 z-40 bg-white/95 dark:bg-[#0d121d]/95 border-b border-slate-200/90 dark:border-[#1e283c] backdrop-blur-md"
+      >
+        <div className="mx-auto flex h-13 max-w-[1600px] items-center justify-between px-3 sm:px-4 gap-2 xl:gap-3">
+          <div className="flex h-full items-center gap-2 xl:gap-3 min-w-0">
             <Link
               to="/"
-              className="flex items-center gap-2 text-[14px] font-semibold text-slate-900 dark:text-slate-50 tracking-tight shrink-0 hover:opacity-90 transition-opacity"
+              className="flex items-center gap-2 text-[14px] font-semibold text-slate-900 dark:text-slate-50 tracking-tight shrink-0 whitespace-nowrap hover:opacity-90 transition-opacity"
             >
               <BrandGlyph />
               <span>k6-lab</span>
@@ -280,7 +543,7 @@ export function AppLayout() {
 
             <span className="hidden lg:block h-4 w-px bg-slate-200 dark:bg-[#222d43] shrink-0" aria-hidden="true" />
 
-            <nav className="hidden lg:flex h-full items-center gap-0.5">
+            <nav aria-label="Основная навигация" className="hidden lg:flex h-full items-center gap-0 xl:gap-0.5 min-w-0">
               {visiblePrimary.map((item) => (
                 <NavLink
                   key={item.to}
@@ -288,7 +551,7 @@ export function AppLayout() {
                   end={item.to === '/'}
                   className={({ isActive }) =>
                     cn(
-                      'group relative inline-flex h-full items-center px-1 text-[13px] font-medium transition-colors',
+                      'group relative inline-flex h-full items-center px-0.5 xl:px-1 text-[12.5px] xl:text-[13px] font-medium whitespace-nowrap shrink-0 transition-colors',
                       isActive
                         ? 'text-slate-950 dark:text-white'
                         : 'text-slate-600 hover:text-slate-900 dark:text-slate-400 dark:hover:text-slate-100'
@@ -299,7 +562,7 @@ export function AppLayout() {
                     <>
                       <span
                         className={cn(
-                          'rounded-md px-2 py-1 transition-colors',
+                          'rounded-md px-1.5 xl:px-2 py-1 transition-colors',
                           isActive
                             ? 'bg-slate-100/90 dark:bg-[#172033]'
                             : 'group-hover:bg-slate-100/70 dark:group-hover:bg-[#151d2e]'
@@ -308,7 +571,7 @@ export function AppLayout() {
                         {item.label}
                       </span>
                       {isActive && (
-                        <span className="absolute inset-x-2 bottom-0 h-[2px] rounded-t-full bg-indigo-600 dark:bg-indigo-400" />
+                        <span className="absolute inset-x-1.5 xl:inset-x-2 bottom-0 h-[2px] rounded-t-full bg-indigo-600 dark:bg-indigo-400" />
                       )}
                     </>
                   )}
@@ -316,17 +579,20 @@ export function AppLayout() {
               ))}
 
               {visibleMore.length > 0 && (
-                <div className="relative flex h-full items-center" ref={moreRef}>
+                <div className="relative flex h-full items-center shrink-0" ref={moreRef}>
                   <button
+                    ref={moreBtnRef}
                     type="button"
                     aria-expanded={moreOpen}
                     aria-haspopup="menu"
+                    aria-controls="k6-more-nav-menu"
                     onClick={() => {
                       setUserOpen(false);
+                      setMobileOpen(false);
                       setMoreOpen((v) => !v);
                     }}
                     className={cn(
-                      'group relative inline-flex h-full items-center px-1 text-[13px] font-medium transition-colors cursor-pointer',
+                      'group relative inline-flex h-full items-center px-0.5 xl:px-1 text-[12.5px] xl:text-[13px] font-medium whitespace-nowrap transition-colors cursor-pointer',
                       moreOpen || isMoreRouteActive
                         ? 'text-slate-950 dark:text-white'
                         : 'text-slate-600 hover:text-slate-900 dark:text-slate-400 dark:hover:text-slate-100'
@@ -334,7 +600,7 @@ export function AppLayout() {
                   >
                     <span
                       className={cn(
-                        'inline-flex items-center gap-1 rounded-md px-2 py-1 transition-colors',
+                        'inline-flex items-center gap-1 rounded-md px-1.5 xl:px-2 py-1 transition-colors',
                         moreOpen || isMoreRouteActive
                           ? 'bg-slate-100/90 dark:bg-[#172033]'
                           : 'group-hover:bg-slate-100/70 dark:group-hover:bg-[#151d2e]'
@@ -349,13 +615,15 @@ export function AppLayout() {
                       />
                     </span>
                     {isMoreRouteActive && (
-                      <span className="absolute inset-x-2 bottom-0 h-[2px] rounded-t-full bg-indigo-600 dark:bg-indigo-400" />
+                      <span className="absolute inset-x-1.5 xl:inset-x-2 bottom-0 h-[2px] rounded-t-full bg-indigo-600 dark:bg-indigo-400" />
                     )}
                   </button>
 
                   {moreOpen && (
                     <div
+                      id="k6-more-nav-menu"
                       role="menu"
+                      aria-label="Дополнительные разделы"
                       className="absolute left-0 top-full mt-1.5 w-56 rounded-xl border border-slate-200/95 dark:border-[#26324b] bg-white dark:bg-[#131a28] p-1.5 text-slate-800 dark:text-slate-100 shadow-xl z-50"
                     >
                       {visibleMoreGroups.map((section, sectionIdx) => (
@@ -372,6 +640,7 @@ export function AppLayout() {
                             <NavLink
                               key={it.to}
                               to={it.to}
+                              role="menuitem"
                               onClick={() => setMoreOpen(false)}
                               className={({ isActive }) =>
                                 cn(
@@ -395,16 +664,17 @@ export function AppLayout() {
             </nav>
           </div>
 
-          <div className="flex items-center gap-1.5 shrink-0">
+          <div className="flex items-center gap-1 sm:gap-1.5 shrink-0">
             <button
               type="button"
               onClick={openCommandPalette}
-              className="inline-flex h-8 items-center gap-2 rounded-lg border border-slate-200/90 bg-slate-50/80 px-2.5 text-xs text-slate-500 hover:border-slate-300 hover:bg-slate-100/80 hover:text-slate-800 dark:border-[#243049] dark:bg-[#131b2b] dark:text-slate-400 dark:hover:border-[#334466] dark:hover:text-slate-200 transition-colors cursor-pointer"
-              title="Быстрый поиск и переход (Ctrl+K)"
+              aria-label="Быстрый поиск и переход по разделам и запускам (Ctrl+K)"
+              className="inline-flex h-8 items-center gap-1.5 xl:gap-2 rounded-lg border border-slate-200/90 bg-slate-50/80 px-2 xl:px-2.5 text-xs text-slate-500 hover:border-slate-300 hover:bg-slate-100/80 hover:text-slate-800 dark:border-[#243049] dark:bg-[#131b2b] dark:text-slate-400 dark:hover:border-[#334466] dark:hover:text-slate-200 transition-colors cursor-pointer whitespace-nowrap"
+              title="Быстрый поиск и переход по разделам или #ID запуска (Ctrl+K)"
             >
               <Search className="h-3.5 w-3.5 shrink-0" />
-              <span className="hidden sm:inline">Поиск…</span>
-              <kbd className="hidden md:inline-flex items-center rounded border border-slate-200/90 bg-white px-1.5 py-0.5 font-mono text-[10px] font-medium leading-none text-slate-500 dark:border-[#2c3a57] dark:bg-[#0d121d] dark:text-slate-400">
+              <span className="hidden sm:inline lg:hidden min-[1380px]:inline">Поиск…</span>
+              <kbd className="hidden sm:inline-flex items-center rounded border border-slate-200/90 bg-white px-1.5 py-0.5 font-mono text-[10px] font-medium leading-none text-slate-500 dark:border-[#2c3a57] dark:bg-[#0d121d] dark:text-slate-400">
                 Ctrl+K
               </kbd>
             </button>
@@ -412,11 +682,13 @@ export function AppLayout() {
             {httpsJumpUrl && (
               <a
                 href={httpsJumpUrl}
-                className="hidden sm:inline-flex h-8 items-center gap-1.5 rounded-lg border border-emerald-200/90 bg-emerald-50/80 px-2.5 text-xs font-medium text-emerald-700 hover:bg-emerald-100/80 dark:border-emerald-500/30 dark:bg-emerald-500/10 dark:text-emerald-300 dark:hover:bg-emerald-500/20 transition-colors tabular-nums"
-                title="Переключиться на защищённый встроенный HTTPS-адрес сервера"
+                className="hidden sm:inline-flex h-8 items-center gap-1.5 rounded-lg border border-emerald-200/90 bg-emerald-50/80 px-2 xl:px-2.5 text-xs font-medium text-emerald-700 hover:bg-emerald-100/80 dark:border-emerald-500/30 dark:bg-emerald-500/10 dark:text-emerald-300 dark:hover:bg-emerald-500/20 transition-colors tabular-nums whitespace-nowrap"
+                title={`Переключиться на защищённый встроенный HTTPS-адрес сервера (порт ${httpsPort})`}
               >
                 <Lock className="h-3 w-3 shrink-0" />
-                <span>HTTPS :{httpsPort}</span>
+                <span>
+                  HTTPS<span className="lg:hidden xl:inline"> :{httpsPort}</span>
+                </span>
               </a>
             )}
 
@@ -425,36 +697,44 @@ export function AppLayout() {
               onClick={cycleThemeMode}
               title={`Тема оформления: ${currentThemeOption.label} (нажмите для переключения)`}
               aria-label={`Тема оформления: ${currentThemeOption.label}`}
-              className="inline-flex h-8 w-8 items-center justify-center rounded-lg text-slate-500 hover:bg-slate-100 hover:text-slate-800 dark:text-slate-400 dark:hover:bg-[#182235] dark:hover:text-slate-100 transition-colors cursor-pointer"
+              className="inline-flex h-8 w-8 items-center justify-center rounded-lg text-slate-500 hover:bg-slate-100 hover:text-slate-800 dark:text-slate-400 dark:hover:bg-[#182235] dark:hover:text-slate-100 transition-colors cursor-pointer shrink-0"
             >
               <CurrentThemeIcon className="h-4 w-4" />
             </button>
 
             <div className="relative" ref={userRef}>
               <button
+                ref={userBtnRef}
                 type="button"
                 aria-expanded={userOpen}
                 aria-haspopup="menu"
+                aria-controls="k6-user-menu"
                 onClick={() => {
                   setMoreOpen(false);
+                  setMobileOpen(false);
                   setUserOpen((v) => !v);
                 }}
                 className={cn(
-                  'inline-flex h-8 items-center gap-1.5 rounded-lg border px-2.5 text-xs transition-colors cursor-pointer',
+                  'inline-flex h-8 items-center gap-1.5 rounded-lg border px-2 xl:px-2.5 text-xs transition-colors cursor-pointer whitespace-nowrap',
                   userOpen
                     ? 'border-slate-300 bg-slate-100 text-slate-900 dark:border-[#344669] dark:bg-[#1a2336] dark:text-white'
                     : 'border-slate-200/90 bg-white text-slate-700 hover:border-slate-300 hover:bg-slate-50 dark:border-[#243049] dark:bg-[#131b2b] dark:text-slate-200 dark:hover:border-[#334466] dark:hover:bg-[#182235]'
                 )}
               >
-                <span className="max-w-[110px] truncate font-medium">{username || 'user'}</span>
+                <span className="max-w-[80px] sm:max-w-[110px] lg:max-w-[84px] xl:max-w-[115px] truncate font-medium">
+                  {username || 'user'}
+                </span>
                 {role && (
-                  <Badge variant={roleBadgeVariant} className="hidden sm:inline-flex px-1.5 py-0 text-[10px] leading-4 uppercase">
+                  <Badge
+                    variant={roleBadgeVariant}
+                    className="hidden sm:inline-flex lg:hidden min-[1360px]:inline-flex px-1.5 py-0 text-[10px] leading-4 uppercase"
+                  >
                     {role}
                   </Badge>
                 )}
                 <ChevronDown
                   className={cn(
-                    'h-3.5 w-3.5 text-slate-400 transition-transform duration-150',
+                    'h-3.5 w-3.5 text-slate-400 transition-transform duration-150 shrink-0',
                     userOpen && 'rotate-180'
                   )}
                 />
@@ -462,7 +742,9 @@ export function AppLayout() {
 
               {userOpen && (
                 <div
+                  id="k6-user-menu"
                   role="menu"
+                  aria-label="Меню пользователя"
                   className="absolute right-0 top-full mt-1.5 w-64 rounded-xl border border-slate-200/95 dark:border-[#26324b] bg-white dark:bg-[#131a28] p-1.5 text-slate-800 dark:text-slate-100 shadow-xl z-50"
                 >
                   <div className="px-2.5 py-2 border-b border-slate-100 dark:border-[#202b40]">
@@ -497,6 +779,7 @@ export function AppLayout() {
                             key={key}
                             type="button"
                             title={title}
+                            aria-pressed={active}
                             onClick={() => setThemeMode(key)}
                             className={cn(
                               'inline-flex items-center justify-center gap-1 rounded-md px-1.5 py-1 text-[11px] font-medium transition-colors cursor-pointer',
@@ -528,7 +811,7 @@ export function AppLayout() {
                       role="menuitem"
                       onClick={() => {
                         setUserOpen(false);
-                        logout();
+                        void logout();
                       }}
                       className="flex w-full items-center gap-2.5 rounded-lg px-2.5 py-1.5 text-left text-[13px] text-rose-600 hover:bg-rose-50 dark:text-rose-400 dark:hover:bg-rose-500/12 transition-colors cursor-pointer"
                     >
@@ -541,11 +824,17 @@ export function AppLayout() {
             </div>
 
             <button
+              ref={mobileBtnRef}
               type="button"
-              onClick={() => setMobileOpen((v) => !v)}
-              className="lg:hidden inline-flex h-8 w-8 items-center justify-center rounded-lg text-slate-600 hover:bg-slate-100 dark:text-slate-300 dark:hover:bg-[#182235] cursor-pointer"
+              onClick={() => {
+                setMoreOpen(false);
+                setUserOpen(false);
+                setMobileOpen((v) => !v);
+              }}
+              className="lg:hidden inline-flex h-8 w-8 items-center justify-center rounded-lg text-slate-600 hover:bg-slate-100 dark:text-slate-300 dark:hover:bg-[#182235] cursor-pointer shrink-0"
               aria-label="Меню навигации"
               aria-expanded={mobileOpen}
+              aria-controls="k6-mobile-nav"
             >
               {mobileOpen ? <X className="h-4.5 w-4.5" /> : <Menu className="h-4.5 w-4.5" />}
             </button>
@@ -553,8 +842,12 @@ export function AppLayout() {
         </div>
 
         {mobileOpen && (
-          <div className="lg:hidden border-t border-slate-200/90 dark:border-[#1e283c] bg-white dark:bg-[#0d121d] px-4 py-3 space-y-3">
-            <div className="grid grid-cols-2 gap-1">
+          <nav
+            id="k6-mobile-nav"
+            aria-label="Мобильная навигация"
+            className="lg:hidden max-h-[calc(100vh-3.5rem)] overflow-y-auto border-t border-slate-200/90 dark:border-[#1e283c] bg-white dark:bg-[#0d121d] px-4 py-3 space-y-3 shadow-lg"
+          >
+            <div className="grid grid-cols-1 min-[420px]:grid-cols-2 gap-1">
               {visiblePrimary.map((item) => (
                 <NavLink
                   key={item.to}
@@ -581,7 +874,7 @@ export function AppLayout() {
                 <div className="px-1 pb-1 text-[10px] font-semibold uppercase tracking-wider text-slate-400 dark:text-slate-500">
                   {section.group}
                 </div>
-                <div className="grid grid-cols-2 gap-1">
+                <div className="grid grid-cols-1 min-[420px]:grid-cols-2 gap-1">
                   {section.items.map((item) => (
                     <NavLink
                       key={item.to}
@@ -615,12 +908,12 @@ export function AppLayout() {
                 </a>
               </div>
             )}
-          </div>
+          </nav>
         )}
       </header>
 
       <main className="mx-auto w-full max-w-[1600px] flex-1 px-4 py-5">
-        <RouteErrorBoundary resetKey={location.pathname}>
+        <RouteErrorBoundary resetKey={`${location.pathname}${location.search}`}>
           <Outlet />
         </RouteErrorBoundary>
       </main>
@@ -654,73 +947,182 @@ export function AppLayout() {
 
       <Modal
         open={pwdOpen}
-        onClose={() => setPwdOpen(false)}
+        onClose={closePasswordModal}
         title="Сменить пароль"
         maxWidth="max-w-md"
         footer={
           <>
-            <Button variant="outline" size="sm" onClick={() => setPwdOpen(false)} disabled={changingPwd}>
+            <Button variant="outline" size="sm" onClick={closePasswordModal} disabled={changingPwd}>
               Отмена
             </Button>
-            <Button
-              type="submit"
-              form="change-password-form"
-              size="sm"
-              loading={changingPwd}
-              disabled={!currentPassword || newPassword.length < 4 || newPassword !== confirmPassword}
-            >
+            <Button type="submit" form="change-password-form" size="sm" loading={changingPwd} disabled={changingPwd}>
               Сохранить пароль
             </Button>
           </>
         }
       >
-        <form id="change-password-form" onSubmit={handlePasswordSubmit} className="space-y-3.5">
+        <form id="change-password-form" onSubmit={handlePasswordSubmit} noValidate className="space-y-3.5">
+          {pwdError && (
+            <div
+              role="alert"
+              className="flex items-start gap-2 rounded-lg border border-rose-200/90 bg-rose-50/90 px-3 py-2 text-xs text-rose-700 dark:border-rose-500/30 dark:bg-rose-500/10 dark:text-rose-300"
+            >
+              <AlertCircle className="h-3.5 w-3.5 mt-0.5 shrink-0" />
+              <span className="leading-relaxed">{pwdError}</span>
+            </div>
+          )}
+
           <div>
-            <label className="block text-xs font-medium text-slate-700 dark:text-slate-300 mb-1">
+            <label
+              htmlFor="change-pwd-current"
+              className="block text-xs font-medium text-slate-700 dark:text-slate-300 mb-1"
+            >
               Текущий пароль *
             </label>
-            <Input
-              type="password"
-              autoFocus
-              required
-              value={currentPassword}
-              onChange={(e) => setCurrentPassword(e.target.value)}
-            />
+            <div className="relative">
+              <Input
+                ref={currentPwdRef}
+                id="change-pwd-current"
+                name="currentPassword"
+                type={showCurrentPwd ? 'text' : 'password'}
+                autoComplete="current-password"
+                autoFocus
+                required
+                disabled={changingPwd}
+                value={currentPassword}
+                onChange={(e) => {
+                  setCurrentPassword(e.target.value);
+                  if (pwdError) setPwdError(null);
+                }}
+                onKeyDown={syncPwdCapsLock}
+                onKeyUp={syncPwdCapsLock}
+                onClick={syncPwdCapsLock}
+                onBlur={() => setPwdCapsLock(false)}
+                className="pr-9"
+              />
+              <button
+                type="button"
+                disabled={changingPwd}
+                onClick={() => {
+                  setShowCurrentPwd((prev) => !prev);
+                  currentPwdRef.current?.focus({ preventScroll: true });
+                }}
+                title={showCurrentPwd ? 'Скрыть текущий пароль' : 'Показать текущий пароль'}
+                aria-label={showCurrentPwd ? 'Скрыть текущий пароль' : 'Показать текущий пароль'}
+                aria-pressed={showCurrentPwd}
+                className="absolute inset-y-0 right-0 flex w-9 items-center justify-center rounded-r-lg text-slate-400 hover:text-slate-700 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-indigo-500/40 dark:text-slate-500 dark:hover:text-slate-200 transition-colors cursor-pointer"
+              >
+                {showCurrentPwd ? <EyeOff className="h-4 w-4" /> : <Eye className="h-4 w-4" />}
+              </button>
+            </div>
           </div>
+
           <div>
-            <label className="block text-xs font-medium text-slate-700 dark:text-slate-300 mb-1">
+            <label
+              htmlFor="change-pwd-new"
+              className="block text-xs font-medium text-slate-700 dark:text-slate-300 mb-1"
+            >
               Новый пароль *
             </label>
-            <Input
-              type="password"
-              required
-              minLength={4}
-              value={newPassword}
-              onChange={(e) => setNewPassword(e.target.value)}
-              placeholder="Минимум 4 символа"
-            />
+            <div className="relative">
+              <Input
+                ref={newPwdRef}
+                id="change-pwd-new"
+                name="newPassword"
+                type={showNewPwd ? 'text' : 'password'}
+                autoComplete="new-password"
+                required
+                minLength={4}
+                disabled={changingPwd}
+                value={newPassword}
+                onChange={(e) => {
+                  setNewPassword(e.target.value);
+                  if (pwdError) setPwdError(null);
+                }}
+                onKeyDown={syncPwdCapsLock}
+                onKeyUp={syncPwdCapsLock}
+                onClick={syncPwdCapsLock}
+                onBlur={() => setPwdCapsLock(false)}
+                placeholder="Минимум 4 символа"
+                className="pr-9"
+              />
+              <button
+                type="button"
+                disabled={changingPwd}
+                onClick={() => {
+                  setShowNewPwd((prev) => !prev);
+                  newPwdRef.current?.focus({ preventScroll: true });
+                }}
+                title={showNewPwd ? 'Скрыть новый пароль' : 'Показать новый пароль'}
+                aria-label={showNewPwd ? 'Скрыть новый пароль' : 'Показать новый пароль'}
+                aria-pressed={showNewPwd}
+                className="absolute inset-y-0 right-0 flex w-9 items-center justify-center rounded-r-lg text-slate-400 hover:text-slate-700 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-indigo-500/40 dark:text-slate-500 dark:hover:text-slate-200 transition-colors cursor-pointer"
+              >
+                {showNewPwd ? <EyeOff className="h-4 w-4" /> : <Eye className="h-4 w-4" />}
+              </button>
+            </div>
+            {newPassword.length > 0 && newPassword.length < 4 && (
+              <p className="text-[11px] text-amber-700 dark:text-amber-300 mt-1">
+                Минимум 4 символа (введено: {newPassword.length})
+              </p>
+            )}
+            {newPassword.length >= 4 && currentPassword && newPassword === currentPassword && (
+              <p className="text-[11px] text-amber-700 dark:text-amber-300 mt-1">
+                Новый пароль совпадает с текущим
+              </p>
+            )}
           </div>
+
           <div>
-            <label className="block text-xs font-medium text-slate-700 dark:text-slate-300 mb-1">
+            <label
+              htmlFor="change-pwd-confirm"
+              className="block text-xs font-medium text-slate-700 dark:text-slate-300 mb-1"
+            >
               Повторите новый пароль *
             </label>
             <Input
-              type="password"
+              ref={confirmPwdRef}
+              id="change-pwd-confirm"
+              name="confirmPassword"
+              type={showNewPwd ? 'text' : 'password'}
+              autoComplete="new-password"
               required
               minLength={4}
+              disabled={changingPwd}
               value={confirmPassword}
-              onChange={(e) => setConfirmPassword(e.target.value)}
+              onChange={(e) => {
+                setConfirmPassword(e.target.value);
+                if (pwdError) setPwdError(null);
+              }}
+              onKeyDown={syncPwdCapsLock}
+              onKeyUp={syncPwdCapsLock}
+              onClick={syncPwdCapsLock}
+              onBlur={() => setPwdCapsLock(false)}
+              placeholder="Повторите новый пароль"
             />
             {confirmPassword && newPassword !== confirmPassword && (
-              <p className="text-[11px] text-rose-600 dark:text-rose-400 mt-1">Пароли не совпадают</p>
+              <p className="text-[11px] text-rose-600 dark:text-rose-400 mt-1">
+                Новый пароль и подтверждение не совпадают
+              </p>
             )}
           </div>
+
+          {pwdCapsLock && (
+            <div
+              role="status"
+              aria-live="polite"
+              className="flex items-center gap-1.5 text-[11px] font-medium text-amber-700 dark:text-amber-300"
+            >
+              <AlertTriangle className="h-3.5 w-3.5 shrink-0 text-amber-500 dark:text-amber-400" />
+              <span>Включён Caps Lock — проверьте регистр символов</span>
+            </div>
+          )}
         </form>
       </Modal>
 
       {cmdkOpen && (
         <div
-          className="fixed inset-0 z-50 flex items-start justify-center pt-[13vh] px-4 bg-slate-950/45 dark:bg-black/70 backdrop-blur-[2px]"
+          className="fixed inset-0 z-50 flex items-start justify-center pt-[12vh] px-4 bg-slate-950/45 dark:bg-black/70 backdrop-blur-[2px]"
           onMouseDown={() => setCmdkOpen(false)}
         >
           <div
@@ -729,10 +1131,12 @@ export function AppLayout() {
             aria-label="Быстрый переход"
             className="w-full max-w-lg rounded-xl border border-slate-200/95 dark:border-[#2a3650] bg-white dark:bg-[#131a28] shadow-2xl overflow-hidden"
             onMouseDown={(e) => e.stopPropagation()}
+            onKeyDown={handleCmdkDialogKeyDown}
           >
-            <div className="flex items-center gap-2.5 border-b border-slate-100 dark:border-[#222d43] px-3.5 py-2.5">
+            <div className="flex items-center gap-2 border-b border-slate-100 dark:border-[#222d43] px-3.5 py-2.5">
               <Search className="h-4 w-4 text-slate-400 dark:text-slate-500 shrink-0" />
               <input
+                ref={cmdkInputRef}
                 autoFocus
                 type="text"
                 value={cmdkQuery}
@@ -740,31 +1144,25 @@ export function AppLayout() {
                   setCmdkQuery(e.target.value);
                   setCmdkIndex(0);
                 }}
-                onKeyDown={(e) => {
-                  if (e.key === 'ArrowDown') {
-                    e.preventDefault();
-                    if (filteredCmd.length > 0) {
-                      setCmdkIndex((prev) => (prev + 1) % filteredCmd.length);
-                    }
-                  } else if (e.key === 'ArrowUp') {
-                    e.preventDefault();
-                    if (filteredCmd.length > 0) {
-                      setCmdkIndex((prev) => (prev - 1 + filteredCmd.length) % filteredCmd.length);
-                    }
-                  } else if (e.key === 'Enter' && filteredCmd[safeCmdkIndex]) {
-                    e.preventDefault();
-                    const targetTo = filteredCmd[safeCmdkIndex].to;
-                    setCmdkOpen(false);
-                    void requestGuardedNavigate(targetTo, navigate);
-                  } else if (e.key === 'Escape') {
-                    e.preventDefault();
-                    e.stopPropagation();
-                    setCmdkOpen(false);
-                  }
-                }}
-                placeholder="Перейти к разделу: скрипты, запуски, генераторы, настройки…"
+                placeholder="Раздел или #ID запуска (например: #177, запуск 177, скрипты)…"
+                aria-label="Поиск раздела или переход по номеру запуска"
                 className="w-full bg-transparent text-[13px] text-slate-900 dark:text-slate-100 placeholder:text-slate-400 dark:placeholder:text-slate-500 focus:outline-none"
               />
+              {cmdkQuery && (
+                <button
+                  type="button"
+                  onClick={() => {
+                    setCmdkQuery('');
+                    setCmdkIndex(0);
+                    cmdkInputRef.current?.focus({ preventScroll: true });
+                  }}
+                  title="Очистить запрос"
+                  aria-label="Очистить запрос"
+                  className="rounded p-1 text-slate-400 hover:bg-slate-100 hover:text-slate-600 dark:hover:bg-[#1e283d] dark:hover:text-slate-200 cursor-pointer shrink-0"
+                >
+                  <X className="h-3.5 w-3.5" />
+                </button>
+              )}
               <button
                 type="button"
                 onClick={() => setCmdkOpen(false)}
@@ -778,13 +1176,15 @@ export function AppLayout() {
               {filteredCmd.map((item, idx) => {
                 const showGroupHeader = idx === 0 || item.group !== filteredCmd[idx - 1].group;
                 const active = idx === safeCmdkIndex;
-                const isCurrentRoute =
-                  item.to === '/'
+                const isQuickJump = item.group === 'Быстрый переход';
+                const isCurrentRoute = isQuickJump
+                  ? location.pathname === item.to
+                  : item.to === '/'
                     ? location.pathname === '/'
                     : location.pathname === item.to || location.pathname.startsWith(`${item.to}/`);
 
                 return (
-                  <React.Fragment key={item.to}>
+                  <React.Fragment key={`${item.group}:${item.to}`}>
                     {showGroupHeader && (
                       <div
                         className={cn(
@@ -826,6 +1226,11 @@ export function AppLayout() {
                       </span>
                       <span className="font-medium truncate">{item.label}</span>
                       <span className="ml-auto flex items-center gap-2 shrink-0">
+                        {item.hint && (
+                          <span className="font-mono text-[11px] text-slate-400 dark:text-slate-500 tabular-nums">
+                            {item.hint}
+                          </span>
+                        )}
                         {isCurrentRoute && (
                           <span className="text-[10px] font-medium text-slate-400 dark:text-slate-500">
                             Текущий
@@ -839,14 +1244,20 @@ export function AppLayout() {
               })}
 
               {filteredCmd.length === 0 && (
-                <div className="py-8 text-center text-xs text-slate-400 dark:text-slate-500">
-                  По запросу «{cmdkQuery.trim()}» разделов не найдено
+                <div className="py-7 px-4 text-center space-y-1">
+                  <div className="text-xs text-slate-500 dark:text-slate-400">
+                    По запросу «{cmdkQuery.trim()}» разделов не найдено
+                  </div>
+                  <div className="text-[11px] text-slate-400 dark:text-slate-500">
+                    Для прямого перехода введите номер запуска, например: <span className="font-mono">#177</span> или{' '}
+                    <span className="font-mono">запуск 177</span>
+                  </div>
                 </div>
               )}
             </div>
 
             <div className="flex items-center justify-between gap-3 border-t border-slate-100 dark:border-[#222d43] bg-slate-50/70 dark:bg-[#0f1522] px-3.5 py-2 text-[11px] text-slate-400 dark:text-slate-500">
-              <div className="flex items-center gap-3">
+              <div className="flex flex-wrap items-center gap-3">
                 <span className="inline-flex items-center gap-1">
                   <kbd className="rounded border border-slate-200 bg-white px-1 py-0.5 font-mono text-[10px] leading-none text-slate-500 dark:border-[#28354e] dark:bg-[#151d2e] dark:text-slate-400">
                     ↑↓
@@ -861,12 +1272,18 @@ export function AppLayout() {
                 </span>
                 <span className="inline-flex items-center gap-1">
                   <kbd className="rounded border border-slate-200 bg-white px-1.5 py-0.5 font-mono text-[10px] leading-none text-slate-500 dark:border-[#28354e] dark:bg-[#151d2e] dark:text-slate-400">
+                    #ID
+                  </kbd>
+                  <span>запуск</span>
+                </span>
+                <span className="inline-flex items-center gap-1">
+                  <kbd className="rounded border border-slate-200 bg-white px-1.5 py-0.5 font-mono text-[10px] leading-none text-slate-500 dark:border-[#28354e] dark:bg-[#151d2e] dark:text-slate-400">
                     Esc
                   </kbd>
                   <span>закрыть</span>
                 </span>
               </div>
-              <span className="font-mono text-[10px] tabular-nums">{filteredCmd.length} разд.</span>
+              <span className="font-mono text-[10px] tabular-nums shrink-0">{filteredCmd.length} п.</span>
             </div>
           </div>
         </div>

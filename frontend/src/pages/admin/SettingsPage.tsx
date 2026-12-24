@@ -4,7 +4,11 @@ import { useMutation, useQuery, useQueryClient } from '@tanstack/react-query';
 import { toast } from 'sonner';
 import {
   Activity,
+  AlertCircle,
+  Braces,
   CheckCircle2,
+  Eye,
+  EyeOff,
   Maximize2,
   RotateCcw,
   Save,
@@ -21,6 +25,7 @@ import {
   Input,
   KpiTile,
   Modal,
+  openModalStack,
   PageHeader,
   SegmentedControl,
   Select,
@@ -117,6 +122,7 @@ export function SettingsPage() {
   const [authType, setAuthType] = useState<'NONE' | 'BASIC' | 'BEARER'>('NONE');
   const [promUser, setPromUser] = useState('');
   const [promSecret, setPromSecret] = useState('');
+  const [showPromSecret, setShowPromSecret] = useState(false);
   const [grafanaUrlTpl, setGrafanaUrlTpl] = useState('');
   const [histogramMode, setHistogramMode] = useState<'CLASSIC' | 'NATIVE'>('CLASSIC');
   const [pushIntervalSec, setPushIntervalSec] = useState(10);
@@ -293,6 +299,31 @@ export function SettingsPage() {
     return metricNamesJson !== (data.metricNamesJson || '{}');
   }, [data, hydrated, metricNamesJson]);
 
+  const metricNamesError = useMemo(() => {
+    const trimmed = metricNamesJson.trim();
+    if (!trimmed) return 'Введите JSON-объект (например, {})';
+    try {
+      const parsed = JSON.parse(trimmed);
+      if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) {
+        return 'Ожидается JSON-объект вида {"metric_key": "Человекочитаемое название"}';
+      }
+      return null;
+    } catch {
+      return 'Ошибка синтаксиса JSON — проверьте кавычки и запятые';
+    }
+  }, [metricNamesJson]);
+
+  const handleFormatMetricNamesJson = () => {
+    try {
+      const parsed = JSON.parse(metricNamesJson.trim() || '{}');
+      if (parsed && typeof parsed === 'object' && !Array.isArray(parsed)) {
+        setMetricNamesJson(JSON.stringify(parsed, null, 2));
+      }
+    } catch {
+      toast.error('Невозможно отформатировать: исправьте синтаксис JSON');
+    }
+  };
+
   const isPromDirtyRef = useRef(false);
   isPromDirtyRef.current = isPromDirty;
   const isChartsDirtyRef = useRef(false);
@@ -359,12 +390,12 @@ export function SettingsPage() {
       apiFetch('/api/v1/settings/prometheus', {
         method: 'POST',
         body: {
-          rwUrl,
-          queryUrl,
+          rwUrl: rwUrl.trim(),
+          queryUrl: queryUrl.trim(),
           authType,
-          user: promUser,
+          user: promUser.trim(),
           secret: promSecret || null,
-          grafanaUrlTpl,
+          grafanaUrlTpl: grafanaUrlTpl.trim(),
           histogramMode,
           pushIntervalSec: Number(pushIntervalSec) || 10,
         },
@@ -372,6 +403,7 @@ export function SettingsPage() {
     onSuccess: async (res) => {
       toast.success('Параметры Prometheus сохранены');
       setPromSecret('');
+      setShowPromSecret(false);
       await syncSectionAfterSave(applyPromFromServer, isPromDirtyRef, res);
     },
     onError: (e: Error) => toast.error(e.message),
@@ -485,10 +517,31 @@ export function SettingsPage() {
     onError: (e: Error) => toast.error(e.message),
   });
 
+  const handleSelectTab = useCallback(
+    (next: SettingsTab) => {
+      setTab(next);
+      setSearchParams(
+        (prev) => {
+          const sp = new URLSearchParams(prev);
+          if (next === 'prom') sp.delete('tab');
+          else sp.set('tab', next);
+          return sp;
+        },
+        { replace: true }
+      );
+    },
+    [setSearchParams]
+  );
+
   const [savingAll, setSavingAll] = useState(false);
 
   const handleSaveAllDirty = async () => {
     if (!isDirty) return;
+    if (isNamesDirty && metricNamesError) {
+      handleSelectTab('reports');
+      toast.error(`Словарь метрик: ${metricNamesError}`);
+      return;
+    }
     setSavingAll(true);
     try {
       if (isPromDirty) await promMut.mutateAsync();
@@ -501,6 +554,33 @@ export function SettingsPage() {
       setSavingAll(false);
     }
   };
+
+  const isAnyMutating =
+    savingAll || promMut.isPending || chartMut.isPending || limitsMut.isPending || namesMut.isPending;
+
+  const saveShortcutRef = useRef<() => void>(() => {});
+  saveShortcutRef.current = () => {
+    if (isDirty && !isAnyMutating) {
+      void handleSaveAllDirty();
+    }
+  };
+
+  useEffect(() => {
+    const onKeyDown = (e: KeyboardEvent) => {
+      if (e.defaultPrevented || openModalStack.length > 0) return;
+      if (
+        (e.ctrlKey || e.metaKey) &&
+        !e.altKey &&
+        !e.shiftKey &&
+        (e.code === 'KeyS' || e.key.toLowerCase() === 's' || e.key.toLowerCase() === 'ы')
+      ) {
+        e.preventDefault();
+        saveShortcutRef.current();
+      }
+    };
+    window.addEventListener('keydown', onKeyDown);
+    return () => window.removeEventListener('keydown', onKeyDown);
+  }, []);
 
   const handleRevertAllDirty = () => {
     if (!data) return;
@@ -572,13 +652,6 @@ export function SettingsPage() {
   if (isLoading && !data) return <Spinner label="Загрузка настроек платформы…" />;
 
   const diagRunning = !!data?.diagnostics?.running;
-  const isAnyMutating =
-    savingAll || promMut.isPending || chartMut.isPending || limitsMut.isPending || namesMut.isPending;
-
-  const handleSelectTab = (next: SettingsTab) => {
-    setTab(next);
-    setSearchParams(next === 'prom' ? {} : { tab: next }, { replace: true });
-  };
 
   return (
     <div className="space-y-4">
@@ -618,10 +691,16 @@ export function SettingsPage() {
               size="sm"
               disabled={!isDirty}
               loading={isAnyMutating}
+              title="Сохранить все изменённые разделы (Ctrl+S)"
               onClick={() => void handleSaveAllDirty()}
             >
               <Save className="h-3.5 w-3.5" />
               Сохранить настройки
+              {isDirty && (
+                <kbd className="ml-0.5 hidden sm:inline-block rounded bg-white/20 px-1.5 py-0.2 text-[10px] font-mono">
+                  Ctrl+S
+                </kbd>
+              )}
             </Button>
           </>
         }
@@ -692,109 +771,135 @@ export function SettingsPage() {
                   Сохранить
                 </Button>
               </CardHeader>
-              <CardBody className="space-y-3.5">
-                <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
-                  <div>
-                    <label className="block text-xs font-medium text-slate-700 dark:text-slate-300 mb-1">
-                      Remote Write URL (запись с агентов k6)
-                    </label>
-                    <Input
-                      value={rwUrl}
-                      onChange={(e) => setRwUrl(e.target.value)}
-                      placeholder="http://prometheus:9090/api/v1/write"
-                      className="font-mono text-xs"
-                    />
-                  </div>
-                  <div>
-                    <label className="block text-xs font-medium text-slate-700 dark:text-slate-300 mb-1">
-                      Query Base URL (чтение PromQL)
-                    </label>
-                    <Input
-                      value={queryUrl}
-                      onChange={(e) => setQueryUrl(e.target.value)}
-                      placeholder="http://prometheus:9090"
-                      className="font-mono text-xs"
-                    />
-                  </div>
-                </div>
-
-                <div className="grid grid-cols-1 sm:grid-cols-3 gap-3">
-                  <div>
-                    <label className="block text-xs font-medium text-slate-700 dark:text-slate-300 mb-1">
-                      Авторизация
-                    </label>
-                    <Select
-                      value={authType}
-                      onChange={(e) => setAuthType(e.target.value as 'NONE' | 'BASIC' | 'BEARER')}
-                    >
-                      <option value="NONE">Без авторизации</option>
-                      <option value="BASIC">Basic Auth</option>
-                      <option value="BEARER">Bearer Token</option>
-                    </Select>
-                  </div>
-                  {authType === 'BASIC' && (
+              <CardBody>
+                <form
+                  className="space-y-3.5"
+                  onSubmit={(e) => {
+                    e.preventDefault();
+                    if (isPromDirty && !promMut.isPending) {
+                      promMut.mutate();
+                    }
+                  }}
+                >
+                  <button type="submit" className="sr-only" tabIndex={-1} aria-hidden="true" />
+                  <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
                     <div>
                       <label className="block text-xs font-medium text-slate-700 dark:text-slate-300 mb-1">
-                        Логин
-                      </label>
-                      <Input value={promUser} onChange={(e) => setPromUser(e.target.value)} />
-                    </div>
-                  )}
-                  {authType !== 'NONE' && (
-                    <div className={authType === 'BEARER' ? 'sm:col-span-2' : ''}>
-                      <label className="block text-xs font-medium text-slate-700 dark:text-slate-300 mb-1">
-                        {authType === 'BEARER' ? 'Bearer-токен' : 'Пароль'}{' '}
-                        {data?.prometheus.hasSecret && (
-                          <span className="font-normal text-slate-400">(пусто — не менять)</span>
-                        )}
+                        Remote Write URL (запись с агентов k6)
                       </label>
                       <Input
-                        type="password"
-                        value={promSecret}
-                        onChange={(e) => setPromSecret(e.target.value)}
+                        value={rwUrl}
+                        onChange={(e) => setRwUrl(e.target.value)}
+                        onBlur={() => setRwUrl((v) => v.trim())}
+                        placeholder="http://prometheus:9090/api/v1/write"
+                        className="font-mono text-xs"
                       />
                     </div>
-                  )}
-                </div>
+                    <div>
+                      <label className="block text-xs font-medium text-slate-700 dark:text-slate-300 mb-1">
+                        Query Base URL (чтение PromQL)
+                      </label>
+                      <Input
+                        value={queryUrl}
+                        onChange={(e) => setQueryUrl(e.target.value)}
+                        onBlur={() => setQueryUrl((v) => v.trim())}
+                        placeholder="http://prometheus:9090"
+                        className="font-mono text-xs"
+                      />
+                    </div>
+                  </div>
 
-                <div className="grid grid-cols-1 sm:grid-cols-3 gap-3">
-                  <div>
-                    <label className="block text-xs font-medium text-slate-700 dark:text-slate-300 mb-1">
-                      Формат гистограмм k6
-                    </label>
-                    <Select
-                      value={histogramMode}
-                      onChange={(e) => setHistogramMode(e.target.value as 'CLASSIC' | 'NATIVE')}
-                    >
-                      <option value="CLASSIC">CLASSIC (_bucket)</option>
-                      <option value="NATIVE">NATIVE Histograms</option>
-                    </Select>
+                  <div className="grid grid-cols-1 sm:grid-cols-3 gap-3">
+                    <div>
+                      <label className="block text-xs font-medium text-slate-700 dark:text-slate-300 mb-1">
+                        Авторизация
+                      </label>
+                      <Select
+                        value={authType}
+                        onChange={(e) => setAuthType(e.target.value as 'NONE' | 'BASIC' | 'BEARER')}
+                      >
+                        <option value="NONE">Без авторизации</option>
+                        <option value="BASIC">Basic Auth</option>
+                        <option value="BEARER">Bearer Token</option>
+                      </Select>
+                    </div>
+                    {authType === 'BASIC' && (
+                      <div>
+                        <label className="block text-xs font-medium text-slate-700 dark:text-slate-300 mb-1">
+                          Логин
+                        </label>
+                        <Input value={promUser} onChange={(e) => setPromUser(e.target.value)} />
+                      </div>
+                    )}
+                    {authType !== 'NONE' && (
+                      <div className={authType === 'BEARER' ? 'sm:col-span-2' : ''}>
+                        <label className="block text-xs font-medium text-slate-700 dark:text-slate-300 mb-1">
+                          {authType === 'BEARER' ? 'Bearer-токен' : 'Пароль'}{' '}
+                          {data?.prometheus.hasSecret && (
+                            <span className="font-normal text-slate-400">(пусто — не менять)</span>
+                          )}
+                        </label>
+                        <div className="relative">
+                          <Input
+                            type={showPromSecret ? 'text' : 'password'}
+                            value={promSecret}
+                            onChange={(e) => setPromSecret(e.target.value)}
+                            className="pr-8"
+                          />
+                          <button
+                            type="button"
+                            onClick={() => setShowPromSecret((v) => !v)}
+                            className="absolute right-2 top-1/2 -translate-y-1/2 text-slate-400 hover:text-slate-700 dark:hover:text-slate-200 cursor-pointer"
+                            title={showPromSecret ? 'Скрыть' : 'Показать'}
+                            aria-label={showPromSecret ? 'Скрыть секрет' : 'Показать секрет'}
+                          >
+                            {showPromSecret ? <EyeOff className="h-3.5 w-3.5" /> : <Eye className="h-3.5 w-3.5" />}
+                          </button>
+                        </div>
+                      </div>
+                    )}
                   </div>
-                  <div>
-                    <label className="block text-xs font-medium text-slate-700 dark:text-slate-300 mb-1">
-                      Интервал отправки (5–60 с)
-                    </label>
-                    <Input
-                      type="number"
-                      min={5}
-                      max={60}
-                      value={pushIntervalSec}
-                      onChange={(e) => setPushIntervalSec(Number(e.target.value))}
-                      className="tabular-nums"
-                    />
+
+                  <div className="grid grid-cols-1 sm:grid-cols-3 gap-3">
+                    <div>
+                      <label className="block text-xs font-medium text-slate-700 dark:text-slate-300 mb-1">
+                        Формат гистограмм k6
+                      </label>
+                      <Select
+                        value={histogramMode}
+                        onChange={(e) => setHistogramMode(e.target.value as 'CLASSIC' | 'NATIVE')}
+                      >
+                        <option value="CLASSIC">CLASSIC (_bucket)</option>
+                        <option value="NATIVE">NATIVE Histograms</option>
+                      </Select>
+                    </div>
+                    <div>
+                      <label className="block text-xs font-medium text-slate-700 dark:text-slate-300 mb-1">
+                        Интервал отправки (5–60 с)
+                      </label>
+                      <Input
+                        type="number"
+                        min={5}
+                        max={60}
+                        value={pushIntervalSec}
+                        onChange={(e) => setPushIntervalSec(Number(e.target.value))}
+                        className="tabular-nums"
+                      />
+                    </div>
+                    <div>
+                      <label className="block text-xs font-medium text-slate-700 dark:text-slate-300 mb-1">
+                        Шаблон ссылки Grafana
+                      </label>
+                      <Input
+                        value={grafanaUrlTpl}
+                        onChange={(e) => setGrafanaUrlTpl(e.target.value)}
+                        onBlur={() => setGrafanaUrlTpl((v) => v.trim())}
+                        placeholder="https://grafana/d/k6?var-testid={runId}"
+                        className="font-mono text-xs"
+                      />
+                    </div>
                   </div>
-                  <div>
-                    <label className="block text-xs font-medium text-slate-700 dark:text-slate-300 mb-1">
-                      Шаблон ссылки Grafana
-                    </label>
-                    <Input
-                      value={grafanaUrlTpl}
-                      onChange={(e) => setGrafanaUrlTpl(e.target.value)}
-                      placeholder="https://grafana/d/k6?var-testid={runId}"
-                      className="font-mono text-xs"
-                    />
-                  </div>
-                </div>
+                </form>
               </CardBody>
             </Card>
 
@@ -1126,16 +1231,28 @@ export function SettingsPage() {
                     </Badge>
                   )}
                 </div>
-                <Button
-                  size="xs"
-                  variant={isNamesDirty ? 'primary' : 'outline'}
-                  disabled={!isNamesDirty}
-                  loading={namesMut.isPending}
-                  onClick={() => namesMut.mutate()}
-                >
-                  <Save className="h-3 w-3" />
-                  Сохранить словарь
-                </Button>
+                <div className="flex items-center gap-1.5">
+                  <Button
+                    size="xs"
+                    variant="ghost"
+                    disabled={!!metricNamesError}
+                    onClick={handleFormatMetricNamesJson}
+                    title="Отформатировать JSON с отступами"
+                  >
+                    <Braces className="h-3 w-3" />
+                    Форматировать
+                  </Button>
+                  <Button
+                    size="xs"
+                    variant={isNamesDirty ? 'primary' : 'outline'}
+                    disabled={!isNamesDirty || !!metricNamesError}
+                    loading={namesMut.isPending}
+                    onClick={() => namesMut.mutate()}
+                  >
+                    <Save className="h-3 w-3" />
+                    Сохранить словарь
+                  </Button>
+                </div>
               </CardHeader>
               <CardBody className="space-y-2.5">
                 <p className="text-xs text-slate-500 dark:text-slate-400">
@@ -1144,10 +1261,17 @@ export function SettingsPage() {
                 </p>
                 <Textarea
                   rows={7}
-                  className="font-mono text-xs"
+                  spellCheck={false}
+                  className={`font-mono text-xs ${metricNamesError ? 'border-rose-400 focus:border-rose-500 dark:border-rose-500/70' : ''}`}
                   value={metricNamesJson}
                   onChange={(e) => setMetricNamesJson(e.target.value)}
                 />
+                {metricNamesError && (
+                  <div className="flex items-center gap-1.5 text-xs text-rose-600 dark:text-rose-400">
+                    <AlertCircle className="h-3.5 w-3.5 shrink-0" />
+                    <span>{metricNamesError}</span>
+                  </div>
+                )}
               </CardBody>
             </Card>
 

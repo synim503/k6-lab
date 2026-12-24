@@ -2,8 +2,35 @@ import React, { useEffect, useMemo, useRef, useState } from 'react';
 import { useQuery } from '@tanstack/react-query';
 import { apiFetch } from '@/lib/api';
 import { cn } from '@/lib/utils';
-import { AlertCircle, CheckCircle2, Play, Sparkles, X } from 'lucide-react';
+import { AlertCircle, Check, CheckCircle2, Copy, Play, Sparkles, X } from 'lucide-react';
 import { PromSourceSelect, normalizeSourceId } from '@/components/ui/PromSourceSelect';
+
+async function copyPromqlToClipboard(text: string): Promise<boolean> {
+  if (!text) return false;
+  try {
+    if (navigator.clipboard && typeof navigator.clipboard.writeText === 'function') {
+      await navigator.clipboard.writeText(text);
+      return true;
+    }
+  } catch {
+    // fallback below for non-HTTPS internal stands
+  }
+  try {
+    const ta = document.createElement('textarea');
+    ta.value = text;
+    ta.setAttribute('readonly', '');
+    ta.style.position = 'fixed';
+    ta.style.top = '-9999px';
+    ta.style.opacity = '0';
+    document.body.appendChild(ta);
+    ta.select();
+    const ok = document.execCommand('copy');
+    document.body.removeChild(ta);
+    return ok;
+  } catch {
+    return false;
+  }
+}
 
 interface SuggestionItem {
   value: string;
@@ -331,12 +358,17 @@ export function PromqlEditor({
 }: PromqlEditorProps) {
   const sid = normalizeSourceId(sourceId);
   const sourceQs = sid != null ? `sourceId=${sid}` : '';
+  const wrapperRef = useRef<HTMLDivElement | null>(null);
   const innerRef = useRef<HTMLTextAreaElement | null>(null);
   const listRef = useRef<HTMLDivElement | null>(null);
+  const interactingWithPopupRef = useRef(false);
   const blurTimerRef = useRef<number | null>(null);
+  const copyTimerRef = useRef<number | null>(null);
   const testAbortRef = useRef<AbortController | null>(null);
   const [focused, setFocused] = useState(false);
   const [dismissed, setDismissed] = useState(false);
+  const [dropUp, setDropUp] = useState(false);
+  const [copied, setCopied] = useState(false);
   const [ctx, setCtx] = useState<CursorContext | null>(null);
   const [activeIdx, setActiveIdx] = useState(0);
   const [testing, setTesting] = useState(false);
@@ -347,10 +379,20 @@ export function PromqlEditor({
   }, [sid]);
 
   useEffect(() => {
+    if (!value.trim() && copied) {
+      setCopied(false);
+    }
+  }, [value, copied]);
+
+  useEffect(() => {
     return () => {
       if (blurTimerRef.current !== null) {
         window.clearTimeout(blurTimerRef.current);
         blurTimerRef.current = null;
+      }
+      if (copyTimerRef.current !== null) {
+        window.clearTimeout(copyTimerRef.current);
+        copyTimerRef.current = null;
       }
       testAbortRef.current?.abort();
       testAbortRef.current = null;
@@ -498,6 +540,52 @@ export function PromqlEditor({
     activeEl?.scrollIntoView({ block: 'nearest' });
   }, [activeIdx, suggestions.length]);
 
+  const hasSuggestions = suggestions.length > 0;
+
+  useEffect(() => {
+    if (!hasSuggestions) return;
+
+    const updatePlacement = () => {
+      const el = wrapperRef.current;
+      if (!el) return;
+      const rect = el.getBoundingClientRect();
+      const dialogEl = el.closest('[role="dialog"]');
+      const boundaryRect = dialogEl ? dialogEl.getBoundingClientRect() : null;
+      const bottomEdge = boundaryRect ? Math.min(window.innerHeight, boundaryRect.bottom) : window.innerHeight;
+      const topEdge = boundaryRect ? Math.max(0, boundaryRect.top) : 0;
+      const spaceBelow = bottomEdge - rect.bottom;
+      const spaceAbove = rect.top - topEdge;
+      setDropUp(spaceBelow < 240 && spaceAbove > spaceBelow);
+    };
+
+    updatePlacement();
+
+    const onOutsidePointerDown = (ev: PointerEvent) => {
+      if (wrapperRef.current && !wrapperRef.current.contains(ev.target as Node)) {
+        interactingWithPopupRef.current = false;
+        setDismissed(true);
+      }
+    };
+
+    const onWindowPointerUp = () => {
+      if (interactingWithPopupRef.current) {
+        interactingWithPopupRef.current = false;
+        innerRef.current?.focus({ preventScroll: true });
+      }
+    };
+
+    window.addEventListener('resize', updatePlacement);
+    window.addEventListener('scroll', updatePlacement, true);
+    document.addEventListener('pointerdown', onOutsidePointerDown);
+    window.addEventListener('pointerup', onWindowPointerUp);
+    return () => {
+      window.removeEventListener('resize', updatePlacement);
+      window.removeEventListener('scroll', updatePlacement, true);
+      document.removeEventListener('pointerdown', onOutsidePointerDown);
+      window.removeEventListener('pointerup', onWindowPointerUp);
+    };
+  }, [hasSuggestions]);
+
   const refreshCursor = (el: HTMLTextAreaElement) => {
     const pos = el.selectionStart ?? el.value.length;
     setCtx(analyzeCursor(el.value, pos, allowMacros));
@@ -570,6 +658,8 @@ export function PromqlEditor({
       }
       if (e.key === 'Escape') {
         e.preventDefault();
+        e.stopPropagation();
+        e.nativeEvent.stopImmediatePropagation?.();
         setDismissed(true);
         return;
       }
@@ -642,15 +732,27 @@ export function PromqlEditor({
     }
   };
 
+  const handleCopyPromql = async () => {
+    if (!value.trim()) return;
+    const ok = await copyPromqlToClipboard(value);
+    if (!ok) return;
+    setCopied(true);
+    if (copyTimerRef.current !== null) {
+      window.clearTimeout(copyTimerRef.current);
+    }
+    copyTimerRef.current = window.setTimeout(() => {
+      copyTimerRef.current = null;
+      setCopied(false);
+    }, 1800);
+  };
+
   const visibleVariables = variables.slice(0, 8);
   const hiddenVarCount = Math.max(0, variables.length - visibleVariables.length);
+  const hasValue = Boolean(value.trim());
   const hasFooterItems =
     showToolbar &&
-    !disabled &&
-    (Boolean(bracketError) ||
-      visibleVariables.length > 0 ||
-      focused ||
-      (showTestButton && Boolean(value.trim())));
+    (hasValue ||
+      (!disabled && (Boolean(bracketError) || visibleVariables.length > 0 || focused)));
 
   return (
     <div className={cn('space-y-1.5', className)}>
@@ -669,14 +771,14 @@ export function PromqlEditor({
         </div>
       )}
 
-      <div className="relative">
+      <div ref={wrapperRef} className="relative">
         <div
           className={cn(
             'rounded-lg border bg-white dark:bg-[#0b0f18] transition-colors',
             bracketError
               ? 'border-amber-400/90 focus-within:border-amber-500 focus-within:ring-2 focus-within:ring-amber-500/15 dark:border-amber-500/60'
               : 'border-slate-200/95 hover:border-slate-300 focus-within:border-indigo-500 focus-within:ring-2 focus-within:ring-indigo-500/15 dark:border-[#2d3a54] dark:hover:border-[#3b4c6e] dark:focus-within:border-indigo-400',
-            disabled && 'bg-slate-50 dark:bg-[#111723] opacity-60 cursor-not-allowed'
+            disabled && 'bg-slate-50 dark:bg-[#111723]'
           )}
         >
           <textarea
@@ -699,12 +801,15 @@ export function PromqlEditor({
               refreshCursor(e.currentTarget);
             }}
             onBlur={() => {
+              if (interactingWithPopupRef.current) return;
               if (blurTimerRef.current !== null) {
                 window.clearTimeout(blurTimerRef.current);
               }
               blurTimerRef.current = window.setTimeout(() => {
                 blurTimerRef.current = null;
-                setFocused(false);
+                if (!interactingWithPopupRef.current) {
+                  setFocused(false);
+                }
               }, 180);
             }}
             onClick={(e) => {
@@ -726,19 +831,20 @@ export function PromqlEditor({
             }}
             className={cn(
               'block w-full rounded-lg bg-transparent px-3 py-2 font-mono text-[12.5px] leading-[1.55] tracking-[-0.01em] text-slate-900 dark:text-slate-100 placeholder:text-slate-400 dark:placeholder:text-slate-500 focus:outline-none resize-y',
-              disabled && 'cursor-not-allowed'
+              disabled && 'opacity-65 cursor-not-allowed'
             )}
           />
 
           {hasFooterItems && (
             <div className="flex flex-wrap items-center justify-between gap-1.5 border-t border-slate-100 bg-slate-50/70 px-2.5 py-1 text-[11px] rounded-b-lg dark:border-[#1e283c] dark:bg-[#111723]/80">
               <div className="flex flex-wrap items-center gap-1 min-w-0">
-                {bracketError ? (
+                {!disabled && bracketError ? (
                   <span className="inline-flex items-center gap-1 rounded border border-amber-200/90 bg-amber-50 px-1.5 py-0.5 font-medium text-amber-700 dark:border-amber-400/30 dark:bg-amber-500/15 dark:text-amber-300">
                     <AlertCircle className="h-3 w-3 shrink-0" />
                     {bracketError}
                   </span>
                 ) : (
+                  !disabled &&
                   focused && (
                     <span className="inline-flex items-center gap-1 text-[10px] text-slate-400 dark:text-slate-500 mr-1">
                       <Sparkles className="h-2.5 w-2.5 text-indigo-400" />
@@ -748,46 +854,75 @@ export function PromqlEditor({
                   )
                 )}
 
-                {visibleVariables.map((v) => {
-                  const active = usedVarSet.has(v);
-                  const val = varValues?.[v];
-                  return (
-                    <button
-                      key={v}
-                      type="button"
-                      onMouseDown={(e) => {
-                        e.preventDefault();
-                        insertTokenAtCursor(`$${v}`);
-                      }}
-                      title={val ? `$${v} = ${val} (клик — вставить в запрос)` : `Вставить $${v}`}
-                      className={cn(
-                        'inline-flex items-center gap-1 rounded px-1.5 py-0.2 font-mono text-[10.5px] transition-colors cursor-pointer',
-                        active
-                          ? 'bg-emerald-50 text-emerald-700 ring-1 ring-inset ring-emerald-200/90 dark:bg-emerald-500/15 dark:text-emerald-300 dark:ring-emerald-400/30'
-                          : 'bg-white text-slate-600 ring-1 ring-inset ring-slate-200/90 hover:text-indigo-700 hover:ring-indigo-300 dark:bg-[#151d2c] dark:text-slate-300 dark:ring-[#2d3a54] dark:hover:text-indigo-300 dark:hover:ring-indigo-400/40'
-                      )}
-                    >
-                      <span>${v}</span>
-                    </button>
-                  );
-                })}
-                {hiddenVarCount > 0 && (
+                {!disabled &&
+                  visibleVariables.map((v) => {
+                    const active = usedVarSet.has(v);
+                    const val = varValues?.[v];
+                    return (
+                      <button
+                        key={v}
+                        type="button"
+                        onMouseDown={(e) => {
+                          e.preventDefault();
+                          insertTokenAtCursor(`$${v}`);
+                        }}
+                        title={val ? `$${v} = ${val} (клик — вставить в запрос)` : `Вставить $${v}`}
+                        className={cn(
+                          'inline-flex items-center gap-1 rounded px-1.5 py-0.2 font-mono text-[10.5px] transition-colors cursor-pointer',
+                          active
+                            ? 'bg-emerald-50 text-emerald-700 ring-1 ring-inset ring-emerald-200/90 dark:bg-emerald-500/15 dark:text-emerald-300 dark:ring-emerald-400/30'
+                            : 'bg-white text-slate-600 ring-1 ring-inset ring-slate-200/90 hover:text-indigo-700 hover:ring-indigo-300 dark:bg-[#151d2c] dark:text-slate-300 dark:ring-[#2d3a54] dark:hover:text-indigo-300 dark:hover:ring-indigo-400/40'
+                        )}
+                      >
+                        <span>${v}</span>
+                      </button>
+                    );
+                  })}
+                {!disabled && hiddenVarCount > 0 && (
                   <span className="text-[10px] text-slate-400 dark:text-slate-500 tabular-nums">
                     +{hiddenVarCount}
                   </span>
                 )}
               </div>
 
-              {showTestButton && value.trim() && (
-                <button
-                  type="button"
-                  disabled={testing}
-                  onClick={handleTestQuery}
-                  className="inline-flex items-center gap-1 rounded-md border border-slate-200 bg-white px-2 py-0.5 text-[11px] font-medium text-slate-700 hover:border-indigo-300 hover:bg-indigo-50/70 hover:text-indigo-700 disabled:opacity-40 cursor-pointer shrink-0 ml-auto dark:border-[#2d3a54] dark:bg-[#151d2c] dark:text-slate-200 dark:hover:border-indigo-500/50 dark:hover:bg-indigo-500/15 dark:hover:text-indigo-300 transition-colors"
-                >
-                  <Play className="h-2.5 w-2.5 fill-current text-indigo-500 dark:text-indigo-400" />
-                  {testing ? 'Запрос…' : 'Проверить PromQL'}
-                </button>
+              {hasValue && (
+                <div className="inline-flex items-center gap-1.5 shrink-0 ml-auto">
+                  <button
+                    type="button"
+                    onClick={handleCopyPromql}
+                    title="Скопировать PromQL-запрос в буфер обмена"
+                    className={cn(
+                      'inline-flex items-center gap-1 rounded-md border px-2 py-0.5 text-[11px] font-medium cursor-pointer transition-colors',
+                      copied
+                        ? 'border-emerald-300 bg-emerald-50 text-emerald-700 dark:border-emerald-500/50 dark:bg-emerald-500/15 dark:text-emerald-300'
+                        : 'border-slate-200 bg-white text-slate-600 hover:border-slate-300 hover:bg-slate-50 hover:text-slate-900 dark:border-[#2d3a54] dark:bg-[#151d2c] dark:text-slate-300 dark:hover:border-[#3e5075] dark:hover:text-white'
+                    )}
+                  >
+                    {copied ? (
+                      <>
+                        <Check className="h-2.5 w-2.5 text-emerald-600 dark:text-emerald-400" />
+                        <span>Скопировано</span>
+                      </>
+                    ) : (
+                      <>
+                        <Copy className="h-2.5 w-2.5 text-slate-400 dark:text-slate-400" />
+                        <span>Копировать PromQL</span>
+                      </>
+                    )}
+                  </button>
+
+                  {!disabled && showTestButton && (
+                    <button
+                      type="button"
+                      disabled={testing}
+                      onClick={handleTestQuery}
+                      className="inline-flex items-center gap-1 rounded-md border border-slate-200 bg-white px-2 py-0.5 text-[11px] font-medium text-slate-700 hover:border-indigo-300 hover:bg-indigo-50/70 hover:text-indigo-700 disabled:opacity-40 cursor-pointer dark:border-[#2d3a54] dark:bg-[#151d2c] dark:text-slate-200 dark:hover:border-indigo-500/50 dark:hover:bg-indigo-500/15 dark:hover:text-indigo-300 transition-colors"
+                    >
+                      <Play className="h-2.5 w-2.5 fill-current text-indigo-500 dark:text-indigo-400" />
+                      {testing ? 'Запрос…' : 'Проверить PromQL'}
+                    </button>
+                  )}
+                </div>
               )}
             </div>
           )}
@@ -795,7 +930,19 @@ export function PromqlEditor({
 
         {/* Выпадающее меню автодополнения */}
         {suggestions.length > 0 && (
-          <div className="absolute left-0 right-0 top-full z-30 mt-1 overflow-hidden rounded-xl border border-slate-200 bg-white shadow-xl dark:border-[#2d3a54] dark:bg-[#111723]">
+          <div
+            onPointerDown={() => {
+              interactingWithPopupRef.current = true;
+              if (blurTimerRef.current !== null) {
+                window.clearTimeout(blurTimerRef.current);
+                blurTimerRef.current = null;
+              }
+            }}
+            className={cn(
+              'absolute left-0 right-0 z-40 overflow-hidden rounded-xl border border-slate-200 bg-white shadow-xl dark:border-[#2d3a54] dark:bg-[#111723]',
+              dropUp ? 'bottom-full mb-1' : 'top-full mt-1'
+            )}
+          >
             <div
               ref={listRef}
               className="max-h-56 overflow-y-auto divide-y divide-slate-100 dark:divide-[#1e283c]"
@@ -830,7 +977,21 @@ export function PromqlEditor({
             </div>
             <div className="flex items-center justify-between border-t border-slate-100 bg-slate-50/80 px-2.5 py-1 text-[10px] text-slate-400 dark:border-[#1e283c] dark:bg-[#0d121c] dark:text-slate-500">
               <span>↑↓ выбор · Tab / Enter вставить · Esc закрыть</span>
-              <span className="tabular-nums">{suggestions.length} вар.</span>
+              <div className="inline-flex items-center gap-2">
+                <span className="tabular-nums">{suggestions.length} вар.</span>
+                <button
+                  type="button"
+                  onMouseDown={(e) => {
+                    e.preventDefault();
+                    interactingWithPopupRef.current = false;
+                    setDismissed(true);
+                  }}
+                  className="inline-flex items-center gap-0.5 rounded px-1 py-0.2 text-slate-400 hover:bg-slate-200/70 hover:text-slate-700 dark:hover:bg-[#1c263a] dark:hover:text-slate-200 cursor-pointer"
+                  title="Скрыть подсказки (Esc)"
+                >
+                  <X className="h-2.5 w-2.5" />
+                </button>
+              </div>
             </div>
           </div>
         )}

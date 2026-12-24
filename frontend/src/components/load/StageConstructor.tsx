@@ -1,8 +1,9 @@
-import { useEffect, useMemo, useRef, useState } from 'react';
+import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { Badge, Button, Input, SegmentedControl, Select } from '@/components/ui/primitives';
 import { FormulaInput, calcExpr } from './FormulaInput';
 import { cn, fmtDurationSec, parseDurationToSec } from '@/lib/utils';
 import {
+  AlertTriangle,
   ArrowDown,
   ArrowUp,
   Flame,
@@ -97,6 +98,12 @@ export function stepUnitShort(executor: string, timeUnit?: string): string {
   if (!executor.includes('arrival')) return 'VU';
   const tu = String(timeUnit || '1s').trim();
   return !tu || tu === '1s' ? 'оп/с' : `оп/${tu}`;
+}
+
+function isMalformedK6Duration(val?: string | null): boolean {
+  const s = String(val ?? '').trim();
+  if (!s) return false;
+  return !/^(?:(?:\d+(?:\.\d+)?\s*(?:ms|s|m|h)\s*)+|\d+)$/i.test(s);
 }
 
 export function parseStepsFromStages(
@@ -195,6 +202,7 @@ export function StageConstructor({
   const [mode, setMode] = useState<'steps' | 'raw'>(() => (parsed.exact ? 'steps' : 'raw'));
   const [localSteps, setLocalSteps] = useState<LoadStep[]>(() => parsed.steps);
   const lastEmittedStagesRef = useRef<K6Stage[] | null>(null);
+  const containerRef = useRef<HTMLDivElement | null>(null);
   const [ladderOpen, setLadderOpen] = useState(false);
   const [ladStart, setLadStart] = useState<number>(
     parsed.steps[0]?.target || (isRate ? 100 : 20)
@@ -222,6 +230,26 @@ export function StageConstructor({
     () => (stages || []).reduce((acc, s) => acc + parseDurationToSec(s.duration), 0),
     [stages]
   );
+
+  const hasMalformedDuration = useMemo(() => {
+    if (mode === 'steps') {
+      if (parsed.warm && isMalformedK6Duration(parsed.warm.duration)) return true;
+      return localSteps.some((st) => isMalformedK6Duration(st.ramp) || isMalformedK6Duration(st.hold));
+    }
+    return (stages || []).some((st) => isMalformedK6Duration(st.duration));
+  }, [mode, parsed.warm, localSteps, stages]);
+
+  const focusCell = useCallback((kind: 'step' | 'raw', row: number, col: number) => {
+    requestAnimationFrame(() => {
+      const el = containerRef.current?.querySelector<HTMLInputElement>(
+        `[data-${kind}-cell="${row}:${col}"]:not(:disabled)`
+      );
+      if (el) {
+        el.focus();
+        el.select();
+      }
+    });
+  }, []);
 
   const commitSteps = (warm: K6Stage | null, nextSteps: LoadStep[]) => {
     setLocalSteps(nextSteps);
@@ -290,14 +318,160 @@ export function StageConstructor({
     }
     const hold = last?.hold?.trim() ? last.hold : '5m';
     const ramp = last?.ramp?.trim() ? last.ramp : '0s';
+    const nextIdx = cur.length;
     commitSteps(parsed.warm, [...cur, { target: nextTarget, hold, ramp }]);
+    focusCell('step', nextIdx, 0);
+  };
+
+  const handleStepCellKeyDown = (
+    e: React.KeyboardEvent<HTMLInputElement>,
+    sIdx: number,
+    col: 0 | 1 | 2
+  ) => {
+    const el = e.currentTarget;
+    if ((e.ctrlKey || e.metaKey) && e.key === 'Enter') {
+      e.preventDefault();
+      addSmartStep(false);
+      return;
+    }
+    if (e.key === 'ArrowDown' || (e.key === 'Enter' && !e.shiftKey)) {
+      if (sIdx + 1 < localSteps.length) {
+        e.preventDefault();
+        focusCell('step', sIdx + 1, col);
+        return;
+      }
+      if (e.key === 'Enter' && col < 2) {
+        e.preventDefault();
+        const nextCol = col === 0 && sIdx === 0 && parsed.warm ? 2 : ((col + 1) as 1 | 2);
+        focusCell('step', sIdx, nextCol);
+        return;
+      }
+    }
+    if (e.key === 'ArrowUp' || (e.key === 'Enter' && e.shiftKey)) {
+      if (sIdx - 1 >= 0) {
+        e.preventDefault();
+        const targetCol = sIdx - 1 === 0 && col === 1 && parsed.warm ? 0 : col;
+        focusCell('step', sIdx - 1, targetCol);
+        return;
+      }
+    }
+    if (
+      e.key === 'ArrowRight' &&
+      !e.shiftKey &&
+      !e.ctrlKey &&
+      !e.metaKey &&
+      !e.altKey &&
+      el.selectionStart === el.value.length &&
+      el.selectionEnd === el.value.length
+    ) {
+      if (col === 0) {
+        e.preventDefault();
+        focusCell('step', sIdx, sIdx === 0 && parsed.warm ? 2 : 1);
+      } else if (col === 1) {
+        e.preventDefault();
+        focusCell('step', sIdx, 2);
+      } else if (sIdx + 1 < localSteps.length) {
+        e.preventDefault();
+        focusCell('step', sIdx + 1, 0);
+      }
+    }
+    if (
+      e.key === 'ArrowLeft' &&
+      !e.shiftKey &&
+      !e.ctrlKey &&
+      !e.metaKey &&
+      !e.altKey &&
+      el.selectionStart === 0 &&
+      el.selectionEnd === 0
+    ) {
+      if (col === 2) {
+        e.preventDefault();
+        focusCell('step', sIdx, sIdx === 0 && parsed.warm ? 0 : 1);
+      } else if (col === 1) {
+        e.preventDefault();
+        focusCell('step', sIdx, 0);
+      } else if (sIdx - 1 >= 0) {
+        e.preventDefault();
+        focusCell('step', sIdx - 1, 2);
+      }
+    }
+  };
+
+  const handleRawCellKeyDown = (
+    e: React.KeyboardEvent<HTMLInputElement>,
+    sIdx: number,
+    col: 0 | 1
+  ) => {
+    const el = e.currentTarget;
+    if (e.key === 'ArrowDown' || (e.key === 'Enter' && !e.shiftKey)) {
+      let nextRow = sIdx + 1;
+      while (nextRow < stages.length && col === 1 && nextRow < warmupStagesCount) {
+        nextRow += 1;
+      }
+      if (nextRow < stages.length) {
+        e.preventDefault();
+        focusCell('raw', nextRow, col);
+        return;
+      }
+      if (e.key === 'Enter' && col === 0 && sIdx >= warmupStagesCount) {
+        e.preventDefault();
+        focusCell('raw', sIdx, 1);
+        return;
+      }
+    }
+    if (e.key === 'ArrowUp' || (e.key === 'Enter' && e.shiftKey)) {
+      let prevRow = sIdx - 1;
+      if (prevRow >= 0) {
+        e.preventDefault();
+        const targetCol = col === 1 && prevRow < warmupStagesCount ? 0 : col;
+        focusCell('raw', prevRow, targetCol);
+        return;
+      }
+    }
+    if (
+      e.key === 'ArrowRight' &&
+      !e.shiftKey &&
+      !e.ctrlKey &&
+      !e.metaKey &&
+      !e.altKey &&
+      el.selectionStart === el.value.length &&
+      el.selectionEnd === el.value.length
+    ) {
+      if (col === 0 && sIdx >= warmupStagesCount) {
+        e.preventDefault();
+        focusCell('raw', sIdx, 1);
+      } else if (sIdx + 1 < stages.length) {
+        e.preventDefault();
+        focusCell('raw', sIdx + 1, 0);
+      }
+    }
+    if (
+      e.key === 'ArrowLeft' &&
+      !e.shiftKey &&
+      !e.ctrlKey &&
+      !e.metaKey &&
+      !e.altKey &&
+      el.selectionStart === 0 &&
+      el.selectionEnd === 0
+    ) {
+      if (col === 1) {
+        e.preventDefault();
+        focusCell('raw', sIdx, 0);
+      } else if (sIdx - 1 >= 0) {
+        e.preventDefault();
+        focusCell('raw', sIdx - 1, sIdx - 1 >= warmupStagesCount ? 1 : 0);
+      }
+    }
   };
 
   const activeSteps = mode === 'steps' ? localSteps : parsed.steps;
   const baseStepTarget = activeSteps[0]?.target || 0;
 
   return (
-    <div className="rounded-xl border border-slate-200/95 bg-white dark:border-[#232e44] dark:bg-[#111723] p-2.5 space-y-2">
+    <div
+      ref={containerRef}
+      className="rounded-xl border border-slate-200/95 bg-white dark:border-[#232e44] dark:bg-[#111723] p-2.5 space-y-2"
+    >
       {/* Верхняя панель конструктора ступеней */}
       <div className="flex flex-wrap items-center justify-between gap-2">
         <div className="flex flex-wrap items-center gap-2">
@@ -320,15 +494,21 @@ export function StageConstructor({
             ]}
           />
 
-          <span className="text-[11px] text-slate-500 dark:text-slate-400 tabular-nums">
-            Длит.: <b className="text-slate-800 dark:text-slate-200">{fmtDurationSec(totalSec)}</b>
-          </span>
+          {totalSec <= 0 ? (
+            <Badge variant="danger" dot title="Суммарная длительность стадий равна 0 секунд">
+              Длит.: 0 с
+            </Badge>
+          ) : (
+            <span className="text-[11px] text-slate-500 dark:text-slate-400 tabular-nums">
+              Длит.: <b className="text-slate-800 dark:text-slate-200">{fmtDurationSec(totalSec)}</b>
+            </span>
+          )}
           {isRate && (
             <span className="text-[11px] text-slate-400 dark:text-slate-500">
               · {unit} на кластер
             </span>
           )}
-          {mode === 'steps' && localSteps.length >= 2 && (
+          {mode === 'steps' && localSteps.length >= 2 && totalSec > 0 && (
             <Badge variant="success" dot>
               Поиск максимума · {localSteps.length} ступ.
             </Badge>
@@ -461,6 +641,63 @@ export function StageConstructor({
         </div>
       )}
 
+      {/* Явное предупреждение при нулевой длительности или некорректном формате времени */}
+      {(totalSec <= 0 || hasMalformedDuration) && (
+        <div
+          role="alert"
+          className={cn(
+            'flex flex-wrap items-center justify-between gap-2 rounded-lg border px-2.5 py-1.5 text-xs',
+            totalSec <= 0
+              ? 'border-rose-200 bg-rose-50/90 text-rose-800 dark:border-rose-500/35 dark:bg-rose-500/12 dark:text-rose-200'
+              : 'border-amber-200 bg-amber-50/90 text-amber-900 dark:border-amber-500/35 dark:bg-amber-500/12 dark:text-amber-200'
+          )}
+        >
+          <span className="flex items-center gap-1.5">
+            <AlertTriangle className="h-3.5 w-3.5 shrink-0" />
+            <span>
+              {hasMalformedDuration
+                ? 'Некорректный формат времени стадии: используйте латинские суффиксы k6 (например, 30s, 1m, 5m, 1h).'
+                : (mode === 'steps' && localSteps.length === 0) || stages.length === 0
+                ? 'Суммарная длительность сценария — 0 с (нет активных ступеней). Добавьте хотя бы одну ступень.'
+                : 'Суммарная длительность всех стадий равна 0 с — k6 завершит сценарий мгновенно. Задайте длительность полки (например, 5m).'}
+            </span>
+          </span>
+          {totalSec <= 0 && (
+            <Button
+              variant="outline"
+              size="xs"
+              onClick={() => {
+                if (mode === 'steps') {
+                  if (localSteps.length === 0) {
+                    addSmartStep(false);
+                  } else {
+                    commitSteps(
+                      parsed.warm,
+                      localSteps.map((s) => ({
+                        ...s,
+                        hold: parseDurationToSec(s.hold) > 0 ? s.hold : '5m',
+                      }))
+                    );
+                  }
+                } else if (stages.length === 0) {
+                  emitRawStages([{ duration: '5m', target: isRate ? 50 : 20 }]);
+                } else {
+                  emitRawStages(
+                    stages.map((s, idx) =>
+                      idx === stages.length - 1 && parseDurationToSec(s.duration) <= 0
+                        ? { ...s, duration: '5m' }
+                        : s
+                    )
+                  );
+                }
+              }}
+            >
+              {localSteps.length === 0 && mode === 'steps' ? '+ Добавить ступень 5m' : 'Установить полку 5m'}
+            </Button>
+          )}
+        </div>
+      )}
+
       {/* Компактная полоса прогрева */}
       {warmupStagesCount > 0 && parsed.warm && (
         <div className="flex flex-wrap items-center gap-2 rounded-lg border border-amber-200/90 bg-amber-50/70 dark:border-amber-500/30 dark:bg-amber-500/10 px-2.5 py-1 text-xs">
@@ -562,6 +799,9 @@ export function StageConstructor({
                         <td className="px-2 py-1">
                           <FormulaInput
                             value={st.target}
+                            dataStepCell={`${sIdx}:0`}
+                            ariaLabel={`Ступень ${sIdx + 1}: целевой уровень`}
+                            onKeyDown={(e) => handleStepCellKeyDown(e, sIdx, 0)}
                             onChange={(v) => {
                               const next = localSteps.map((x, i) => (i === sIdx ? { ...x, target: v } : x));
                               commitSteps(parsed.warm, next);
@@ -587,6 +827,9 @@ export function StageConstructor({
                           <Input
                             value={sIdx === 0 && parsed.warm ? '0s' : st.ramp}
                             disabled={sIdx === 0 && Boolean(parsed.warm)}
+                            data-step-cell={`${sIdx}:1`}
+                            aria-label={`Ступень ${sIdx + 1}: переход`}
+                            onKeyDown={(e) => handleStepCellKeyDown(e, sIdx, 1)}
                             onChange={(e) => {
                               const next = localSteps.map((x, i) =>
                                 i === sIdx ? { ...x, ramp: e.target.value } : x
@@ -597,14 +840,22 @@ export function StageConstructor({
                             title={
                               sIdx === 0 && parsed.warm
                                 ? 'Выход на 1-ю ступень выполняется стадией прогрева'
-                                : 'Длительность выхода на ступень (0s — скачком, 30s — плавно)'
+                                : 'Длительность выхода на ступень (0s — скачком, 30s — плавно; стрелки ↑↓ / Enter — переход между ступенями)'
                             }
-                            className="h-7.5 w-20 px-2 text-xs font-mono tabular-nums"
+                            className={cn(
+                              'h-7.5 w-20 px-2 text-xs font-mono tabular-nums',
+                              !(sIdx === 0 && parsed.warm) &&
+                                isMalformedK6Duration(st.ramp) &&
+                                'border-rose-400 bg-rose-50/40 dark:border-rose-500/70 dark:bg-rose-950/30'
+                            )}
                           />
                         </td>
                         <td className="px-2 py-1">
                           <Input
                             value={st.hold}
+                            data-step-cell={`${sIdx}:2`}
+                            aria-label={`Ступень ${sIdx + 1}: полка`}
+                            onKeyDown={(e) => handleStepCellKeyDown(e, sIdx, 2)}
                             onChange={(e) => {
                               const next = localSteps.map((x, i) =>
                                 i === sIdx ? { ...x, hold: e.target.value } : x
@@ -620,8 +871,13 @@ export function StageConstructor({
                               }
                             }}
                             placeholder="5m"
-                            title="Длительность полки удержания (3m, 5m, 10m)"
-                            className="h-7.5 w-20 px-2 text-xs font-mono tabular-nums"
+                            title="Длительность полки удержания (3m, 5m, 10m; стрелки ↑↓ / Enter — переход между ступенями)"
+                            className={cn(
+                              'h-7.5 w-20 px-2 text-xs font-mono tabular-nums',
+                              (isMalformedK6Duration(st.hold) ||
+                                (String(st.hold ?? '').trim() !== '' && parseDurationToSec(st.hold) <= 0)) &&
+                                'border-rose-400 bg-rose-50/40 dark:border-rose-500/70 dark:bg-rose-950/30'
+                            )}
                           />
                         </td>
                         <td className="px-2 py-1 text-right">
@@ -675,15 +931,22 @@ export function StageConstructor({
             </div>
           )}
 
-          <div className="flex flex-wrap items-center gap-1.5 pt-0.5">
-            <Button variant="outline" size="xs" onClick={() => addSmartStep(false)}>
-              <Plus className="h-3.5 w-3.5" />
-              Ступень
-            </Button>
-            <Button variant="outline" size="xs" className="tabular-nums" onClick={() => addSmartStep(true)}>
-              <TrendingUp className="h-3.5 w-3.5 text-indigo-600 dark:text-indigo-400" />
-              +20%
-            </Button>
+          <div className="flex flex-wrap items-center justify-between gap-2 pt-0.5">
+            <div className="flex flex-wrap items-center gap-1.5">
+              <Button variant="outline" size="xs" onClick={() => addSmartStep(false)}>
+                <Plus className="h-3.5 w-3.5" />
+                Ступень
+              </Button>
+              <Button variant="outline" size="xs" className="tabular-nums" onClick={() => addSmartStep(true)}>
+                <TrendingUp className="h-3.5 w-3.5 text-indigo-600 dark:text-indigo-400" />
+                +20%
+              </Button>
+            </div>
+            {localSteps.length > 1 && (
+              <span className="hidden sm:inline text-[10px] text-slate-400 dark:text-slate-500">
+                ↑↓ / Enter — по ячейкам · Ctrl+Enter — новая ступень
+              </span>
+            )}
           </div>
         </div>
       ) : (
@@ -708,14 +971,20 @@ export function StageConstructor({
                   </span>
                   <Input
                     value={st.duration ?? '1m'}
+                    data-raw-cell={`${sIdx}:0`}
+                    onKeyDown={(e) => handleRawCellKeyDown(e, sIdx, 0)}
                     onChange={(e) => {
                       const next = [...stages];
                       next[sIdx] = { ...next[sIdx], duration: e.target.value };
                       emitRawStages(next);
                     }}
                     placeholder="5m"
-                    title="Длительность стадии (0s, 30s, 5m)"
-                    className="h-7.5 w-20 px-2 text-xs font-mono tabular-nums"
+                    title="Длительность стадии (0s, 30s, 5m; ↑↓ / Enter — навигация)"
+                    className={cn(
+                      'h-7.5 w-20 px-2 text-xs font-mono tabular-nums',
+                      isMalformedK6Duration(st.duration) &&
+                        'border-rose-400 bg-rose-50/40 dark:border-rose-500/70 dark:bg-rose-950/30'
+                    )}
                   />
                   {isWarmRow ? (
                     <span
@@ -727,6 +996,8 @@ export function StageConstructor({
                   ) : (
                     <FormulaInput
                       value={st.target ?? 0}
+                      dataRawCell={`${sIdx}:1`}
+                      onKeyDown={(e) => handleRawCellKeyDown(e, sIdx, 1)}
                       onChange={(v) => {
                         const next = [...stages];
                         next[sIdx] = { ...next[sIdx], target: v };

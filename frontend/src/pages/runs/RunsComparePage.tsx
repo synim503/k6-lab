@@ -1,4 +1,4 @@
-import React, { useCallback, useEffect, useMemo, useState } from 'react';
+import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { Link, useNavigate, useSearchParams } from 'react-router-dom';
 import { useQuery } from '@tanstack/react-query';
 import {
@@ -14,13 +14,16 @@ import {
 } from 'chart.js';
 import { Bar, Line } from 'react-chartjs-2';
 import {
+  AlertTriangle,
   ArrowLeft,
   Check,
   Clipboard,
   Download,
   ExternalLink,
   GitCompare,
+  Search,
   Star,
+  X,
 } from 'lucide-react';
 import { toast } from 'sonner';
 import { apiFetch } from '@/lib/api';
@@ -33,6 +36,7 @@ import {
   CardBody,
   CardHeader,
   EmptyState,
+  Input,
   KpiTile,
   PageHeader,
   SegmentedControl,
@@ -42,6 +46,7 @@ import {
 import {
   cn,
   conclusionVariant,
+  copyToClipboard,
   fmtDurationSec,
   fmtShortDate,
   naturalCompare,
@@ -245,16 +250,33 @@ function runShortTitle(r: CompareRunDto): string {
   return `#${r.id}${v}${p}`;
 }
 
+type OpMatrixFilterMode = 'all' | 'diff' | 'regressed';
+
 export function RunsComparePage() {
-  const [searchParams] = useSearchParams();
+  const [searchParams, setSearchParams] = useSearchParams();
   const navigate = useNavigate();
   const { resolvedTheme } = useTheme();
   const isDark = resolvedTheme === 'dark';
 
-  const [baselineId, setBaselineId] = useState<number | null>(null);
+  const baseParamId = useMemo(() => {
+    const raw = Number(searchParams.get('base') || '');
+    return Number.isFinite(raw) && raw > 0 ? raw : null;
+  }, [searchParams]);
+
+  const [baselineId, setBaselineId] = useState<number | null>(baseParamId);
   const [opChartMetric, setOpChartMetric] = useState<'p95Ms' | 'p99Ms' | 'avgRps'>('p95Ms');
   const [stepChartMode, setStepChartMode] = useState<'both' | 'rps' | 'p95'>('both');
+  const [opFilterMode, setOpFilterMode] = useState<OpMatrixFilterMode>('all');
+  const [opSearch, setOpSearch] = useState('');
   const [copiedMd, setCopiedMd] = useState(false);
+
+  const copyTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
+
+  useEffect(() => {
+    return () => {
+      if (copyTimerRef.current) clearTimeout(copyTimerRef.current);
+    };
+  }, []);
 
   const idsList = useMemo(() => {
     const raw = (searchParams.get('ids') || '')
@@ -263,6 +285,30 @@ export function RunsComparePage() {
       .filter((n) => Number.isFinite(n) && n > 0);
     return Array.from(new Set(raw));
   }, [searchParams]);
+
+  const selectBaseline = useCallback(
+    (nextId: number) => {
+      setBaselineId(nextId);
+      const nextParams = new URLSearchParams(searchParams);
+      nextParams.set('base', String(nextId));
+      setSearchParams(nextParams, { replace: true });
+    },
+    [searchParams, setSearchParams]
+  );
+
+  const removeRunFromComparison = useCallback(
+    (removeId: number) => {
+      const nextIds = idsList.filter((x) => x !== removeId);
+      if (nextIds.length === 0) return;
+      const nextParams = new URLSearchParams(searchParams);
+      nextParams.set('ids', nextIds.join(','));
+      if (Number(nextParams.get('base')) === removeId) {
+        nextParams.delete('base');
+      }
+      setSearchParams(nextParams, { replace: true });
+    },
+    [idsList, searchParams, setSearchParams]
+  );
 
   const { data, isLoading, error } = useQuery<CompareRunsResponse>({
     queryKey: ['runs-compare', idsList.join(',')],
@@ -280,6 +326,7 @@ export function RunsComparePage() {
   useEffect(() => {
     if (runs.length === 0) return;
     setBaselineId((prev) => {
+      if (baseParamId != null && runs.some((r) => r.id === baseParamId)) return baseParamId;
       if (prev != null && runs.some((r) => r.id === prev)) return prev;
       const pinned = runs.find((r) => r.baseline);
       if (pinned) return pinned.id;
@@ -291,7 +338,7 @@ export function RunsComparePage() {
       })[0];
       return earliest ? earliest.id : runs[0].id;
     });
-  }, [runs]);
+  }, [runs, baseParamId]);
 
   const baselineRun = useMemo(
     () => runs.find((r) => r.id === baselineId) || runs[0] || null,
@@ -353,6 +400,74 @@ export function RunsComparePage() {
     }
     return outer;
   }, [orderedRuns]);
+
+  const opRegressionStats = useMemo(() => {
+    const regressedSet = new Set<string>();
+    const diffSet = new Set<string>();
+    if (!baselineRun) return { regressedSet, diffSet };
+
+    const baseMap = opMapByRun.get(baselineRun.id);
+    const candidateRuns = orderedRuns.filter((r) => r.id !== baselineRun.id);
+
+    for (const opName of allOperationNames) {
+      const baseOp = baseMap?.get(opName);
+      if (candidateRuns.length === 0) {
+        if (baseOp?.slaOk === false) {
+          regressedSet.add(opName);
+          diffSet.add(opName);
+        }
+        continue;
+      }
+
+      for (const r of candidateRuns) {
+        const op = opMapByRun.get(r.id)?.get(opName);
+        if (Boolean(op) !== Boolean(baseOp)) {
+          diffSet.add(opName);
+          if (!op) continue;
+        }
+        if (!op) continue;
+
+        const dRps = computeDelta(op.avgRps, baseOp?.avgRps, 'higher', 'rps');
+        const dP95 = computeDelta(op.p95Ms, baseOp?.p95Ms, 'lower', 'ms');
+        const dP99 = computeDelta(op.p99Ms, baseOp?.p99Ms, 'lower', 'ms');
+        const dErr = computeDelta(op.errorPct, baseOp?.errorPct, 'lower', 'pct');
+        const avgOrMedMs = (op as any).avgMs ?? op.p50Ms;
+        const baseAvgOrMedMs = baseOp ? ((baseOp as any).avgMs ?? baseOp.p50Ms) : null;
+        const dAvgMs = computeDelta(avgOrMedMs, baseAvgOrMedMs, 'lower', 'ms');
+
+        const isRegressed =
+          op.slaOk === false ||
+          dP95?.tone === 'bad' ||
+          dP99?.tone === 'bad' ||
+          dRps?.tone === 'bad' ||
+          dErr?.tone === 'bad';
+
+        const isDifferent =
+          isRegressed ||
+          op.slaOk !== baseOp?.slaOk ||
+          (dRps != null && dRps.tone !== 'neutral') ||
+          (dAvgMs != null && dAvgMs.tone !== 'neutral') ||
+          (dP95 != null && dP95.tone !== 'neutral') ||
+          (dP99 != null && dP99.tone !== 'neutral') ||
+          (dErr != null && dErr.tone !== 'neutral');
+
+        if (isRegressed) regressedSet.add(opName);
+        if (isDifferent) diffSet.add(opName);
+      }
+    }
+
+    return { regressedSet, diffSet };
+  }, [baselineRun, orderedRuns, opMapByRun, allOperationNames]);
+
+  const filteredOperationNames = useMemo(() => {
+    const q = opSearch.trim().toLowerCase();
+    return allOperationNames.filter((opName) => {
+      if (opFilterMode === 'regressed' && !opRegressionStats.regressedSet.has(opName)) return false;
+      if (opFilterMode === 'diff' && !opRegressionStats.diffSet.has(opName)) return false;
+      if (q && !opName.toLowerCase().includes(q)) return false;
+      return true;
+    });
+  }, [allOperationNames, opFilterMode, opRegressionStats, opSearch]);
 
   const summaryTelemetry = useMemo(() => {
     if (!baselineRun) return null;
@@ -668,21 +783,14 @@ export function RunsComparePage() {
   const handleCopyMarkdown = useCallback(async () => {
     const md = buildMarkdownComparison();
     if (!md) return;
-    try {
-      await navigator.clipboard.writeText(md);
+    const ok = await copyToClipboard(md);
+    if (ok) {
       setCopiedMd(true);
-      toast.success('Markdown-сравнение скопировано');
-      setTimeout(() => setCopiedMd(false), 2200);
-    } catch {
-      const ta = document.createElement('textarea');
-      ta.value = md;
-      document.body.appendChild(ta);
-      ta.select();
-      document.execCommand('copy');
-      document.body.removeChild(ta);
-      setCopiedMd(true);
-      toast.success('Markdown-сравнение скопировано');
-      setTimeout(() => setCopiedMd(false), 2200);
+      toast.success('Markdown-сравнение скопировано в буфер обмена');
+      if (copyTimerRef.current) clearTimeout(copyTimerRef.current);
+      copyTimerRef.current = setTimeout(() => setCopiedMd(false), 2400);
+    } else {
+      toast.error('Не удалось скопировать Markdown-сравнение');
     }
   }, [buildMarkdownComparison]);
 
@@ -776,7 +884,7 @@ export function RunsComparePage() {
               </span>
               <Select
                 value={String(baselineRun?.id ?? '')}
-                onChange={(e: React.ChangeEvent<HTMLSelectElement>) => setBaselineId(Number(e.target.value))}
+                onChange={(e: React.ChangeEvent<HTMLSelectElement>) => selectBaseline(Number(e.target.value))}
                 className="h-7 text-xs w-52 border-0 bg-transparent px-1.5 py-0 focus:ring-0"
               >
                 {runs.map((r) => (
@@ -794,13 +902,28 @@ export function RunsComparePage() {
               <Download className="h-3.5 w-3.5" />
               .md
             </Button>
-            <Button variant="primary" size="sm" onClick={handleCopyMarkdown}>
+            <Button variant={copiedMd ? 'success' : 'primary'} size="sm" onClick={handleCopyMarkdown}>
               {copiedMd ? <Check className="h-3.5 w-3.5" /> : <Clipboard className="h-3.5 w-3.5" />}
-              Скопировать Markdown
+              {copiedMd ? 'Скопировано' : 'Скопировать Markdown'}
             </Button>
           </div>
         }
       />
+
+      {orderedRuns.length === 1 && (
+        <div className="rounded-xl border border-amber-300 bg-amber-50/90 px-4 py-2.5 text-xs text-amber-900 dark:border-amber-500/35 dark:bg-amber-500/10 dark:text-amber-200 flex flex-wrap items-center justify-between gap-2">
+          <span className="flex items-center gap-2">
+            <AlertTriangle className="h-4 w-4 text-amber-600 dark:text-amber-400 shrink-0" />
+            <span>
+              Выбран только 1 прогон (#{orderedRuns[0].id}). Отметьте в журнале минимум 2 прогона для расчёта дельт и
+              регрессий.
+            </span>
+          </span>
+          <Link to="/runs" className="font-semibold text-indigo-700 dark:text-indigo-300 hover:underline">
+            К журналу запусков →
+          </Link>
+        </div>
+      )}
 
       {/* Сводные KPI-плитки по последнему сравниваемому прогону относительно базы */}
       {summaryTelemetry && baselineRun && (
@@ -931,14 +1054,27 @@ export function RunsComparePage() {
                         {isBase ? (
                           <Badge variant="info">База</Badge>
                         ) : (
-                          <button
-                            type="button"
-                            onClick={() => setBaselineId(r.id)}
-                            className="text-[10px] font-medium text-slate-400 hover:text-indigo-600 dark:hover:text-indigo-300 cursor-pointer"
-                            title="Сделать этот прогон базовым столбцом сравнения"
-                          >
-                            сделать базой
-                          </button>
+                          <div className="inline-flex items-center gap-1">
+                            <button
+                              type="button"
+                              onClick={() => selectBaseline(r.id)}
+                              className="rounded-md border border-slate-200 bg-white px-2 py-0.5 text-[11px] font-medium text-slate-600 hover:border-indigo-300 hover:bg-indigo-50 hover:text-indigo-700 dark:border-[#2d3a54] dark:bg-[#151d2c] dark:text-slate-300 dark:hover:border-indigo-500/50 dark:hover:bg-indigo-500/15 dark:hover:text-indigo-200 cursor-pointer transition-colors"
+                              title="Сделать этот прогон базовым столбцом сравнения"
+                            >
+                              Сделать базой
+                            </button>
+                            {orderedRuns.length > 2 && (
+                              <button
+                                type="button"
+                                onClick={() => removeRunFromComparison(r.id)}
+                                title={`Убрать #${r.id} из сравнения`}
+                                aria-label={`Убрать прогон #${r.id} из сравнения`}
+                                className="rounded-md p-0.5 text-slate-400 hover:bg-slate-200/70 hover:text-rose-600 dark:hover:bg-[#1e283d] dark:hover:text-rose-400 cursor-pointer transition-colors"
+                              >
+                                <X className="h-3.5 w-3.5" />
+                              </button>
+                            )}
+                          </div>
                         )}
                       </div>
 
@@ -1077,57 +1213,161 @@ export function RunsComparePage() {
       {/* 3. Детальная пооперационная матрица регрессий */}
       {allOperationNames.length > 0 && (
         <Card className="overflow-hidden">
-          <CardHeader>
-            <span className="text-sm font-semibold text-slate-900 dark:text-slate-100">
-              Пооперационная матрица регрессий (SLA, RPS, p50, p95, p99, ошибки)
-            </span>
-            <Badge variant="neutral">{allOperationNames.length} оп.</Badge>
+          <CardHeader className="flex-wrap gap-2.5">
+            <div className="flex flex-wrap items-center gap-2">
+              <span className="text-sm font-semibold text-slate-900 dark:text-slate-100">
+                Пооперационная матрица регрессий (SLA, RPS, p50, p95, p99, ошибки)
+              </span>
+              <Badge variant="neutral">
+                {filteredOperationNames.length === allOperationNames.length
+                  ? `${allOperationNames.length} оп.`
+                  : `${filteredOperationNames.length} из ${allOperationNames.length} оп.`}
+              </Badge>
+            </div>
+
+            <div className="flex flex-wrap items-center gap-2">
+              {allOperationNames.length >= 4 && (
+                <div className="relative w-48">
+                  <Search className="pointer-events-none absolute left-2.5 top-1/2 -translate-y-1/2 h-3.5 w-3.5 text-slate-400" />
+                  <Input
+                    value={opSearch}
+                    onChange={(e: React.ChangeEvent<HTMLInputElement>) => setOpSearch(e.target.value)}
+                    onKeyDown={(e: React.KeyboardEvent<HTMLInputElement>) => {
+                      if (e.key === 'Escape' && opSearch) {
+                        e.preventDefault();
+                        e.stopPropagation();
+                        setOpSearch('');
+                      }
+                    }}
+                    placeholder="Фильтр операций…"
+                    className="h-7 pl-7 pr-6 text-xs"
+                  />
+                  {opSearch && (
+                    <button
+                      type="button"
+                      onClick={() => setOpSearch('')}
+                      aria-label="Очистить фильтр операций"
+                      className="absolute right-1.5 top-1/2 -translate-y-1/2 text-slate-400 hover:text-slate-700 dark:hover:text-slate-200 cursor-pointer"
+                    >
+                      <X className="h-3 w-3" />
+                    </button>
+                  )}
+                </div>
+              )}
+
+              <SegmentedControl<OpMatrixFilterMode>
+                size="xs"
+                value={opFilterMode}
+                onChange={setOpFilterMode}
+                options={[
+                  { value: 'all', label: 'Все', count: allOperationNames.length },
+                  {
+                    value: 'diff',
+                    label: 'Только деградации / различия',
+                    count: opRegressionStats.diffSet.size,
+                  },
+                  {
+                    value: 'regressed',
+                    label: 'Только деградации',
+                    count: opRegressionStats.regressedSet.size,
+                  },
+                ]}
+              />
+            </div>
           </CardHeader>
           <CardBody className="p-0 overflow-x-auto">
-            <table className="w-full text-xs border-collapse tabular-nums">
-              <thead>
-                <tr className="border-b border-slate-200/90 bg-slate-50/90 dark:border-[#1e283c] dark:bg-[#0d1320]">
-                  <th className="text-left px-4 py-2.5 font-semibold text-slate-600 dark:text-slate-300 min-w-[190px] sticky left-0 bg-slate-50 dark:bg-[#0d1320] z-10">
-                    Операция / порог SLA
-                  </th>
-                  {orderedRuns.map((r) => {
-                    const isBase = r.id === baselineRun?.id;
-                    return (
-                      <th
-                        key={r.id}
-                        className="text-left px-4 py-2.5 font-semibold text-slate-700 dark:text-slate-200 min-w-[235px] border-l border-slate-100 dark:border-[#1e283c]"
-                      >
-                        <div className="flex items-center justify-between gap-2">
-                          <span className="font-mono">
-                            #{r.id}
-                            {r.versionNumber != null ? ` · v${r.versionNumber}` : ''}
-                            {r.profileName ? ` · ${r.profileName}` : ''}
-                          </span>
-                          {isBase && <Badge variant="info">База</Badge>}
-                        </div>
-                      </th>
-                    );
-                  })}
-                </tr>
-              </thead>
-              <tbody className="divide-y divide-slate-100 dark:divide-[#1a2336]">
-                {allOperationNames.map((opName) => {
-                  const baseOp = baselineRun ? opMapByRun.get(baselineRun.id)?.get(opName) : undefined;
-                  const sampleOp =
-                    baseOp || orderedRuns.map((r) => opMapByRun.get(r.id)?.get(opName)).find(Boolean);
-
-                  return (
-                    <tr key={opName} className="hover:bg-slate-50/70 dark:hover:bg-[#151e30] align-top">
-                      <td className="px-4 py-2.5 sticky left-0 bg-white dark:bg-[#111723] z-10">
-                        <div className="font-semibold text-slate-900 dark:text-slate-100 break-all">
-                          {opName}
-                        </div>
-                        {sampleOp?.slaThresholdMs != null && (
-                          <div className="mt-0.5 text-[11px] text-slate-400 dark:text-slate-500 tabular-nums">
-                            SLA: p{sampleOp.slaPercentile || 95} ≤ {sampleOp.slaThresholdMs} мс
+            {filteredOperationNames.length === 0 ? (
+              <EmptyState
+                title={
+                  opFilterMode === 'regressed'
+                    ? 'Деградаций по операциям не обнаружено'
+                    : opFilterMode === 'diff'
+                      ? 'Значимых различий или деградаций между прогонами нет'
+                      : 'Операции по запросу не найдены'
+                }
+                description={
+                  opSearch
+                    ? `По фильтру «${opSearch}» нет совпадающих операций в выбранном режиме.`
+                    : `Все ${allOperationNames.length} операций укладываются в базовые показатели прогона #${baselineRun?.id}.`
+                }
+                action={
+                  <Button
+                    variant="outline"
+                    size="xs"
+                    onClick={() => {
+                      setOpFilterMode('all');
+                      setOpSearch('');
+                    }}
+                  >
+                    Показать все операции ({allOperationNames.length})
+                  </Button>
+                }
+              />
+            ) : (
+              <table className="w-full text-xs border-collapse tabular-nums">
+                <thead>
+                  <tr className="border-b border-slate-200/90 bg-slate-50/90 dark:border-[#1e283c] dark:bg-[#0d1320]">
+                    <th className="text-left px-4 py-2.5 font-semibold text-slate-600 dark:text-slate-300 min-w-[190px] sticky left-0 bg-slate-50 dark:bg-[#0d1320] z-10">
+                      Операция / порог SLA
+                    </th>
+                    {orderedRuns.map((r) => {
+                      const isBase = r.id === baselineRun?.id;
+                      return (
+                        <th
+                          key={r.id}
+                          className="text-left px-4 py-2.5 font-semibold text-slate-700 dark:text-slate-200 min-w-[235px] border-l border-slate-100 dark:border-[#1e283c]"
+                        >
+                          <div className="flex items-center justify-between gap-2">
+                            <span className="font-mono">
+                              #{r.id}
+                              {r.versionNumber != null ? ` · v${r.versionNumber}` : ''}
+                              {r.profileName ? ` · ${r.profileName}` : ''}
+                            </span>
+                            {isBase ? (
+                              <Badge variant="info">База</Badge>
+                            ) : (
+                              <button
+                                type="button"
+                                onClick={() => selectBaseline(r.id)}
+                                className="rounded-md border border-slate-200 bg-white px-2 py-0.5 font-sans text-[11px] font-medium text-slate-600 hover:border-indigo-300 hover:bg-indigo-50 hover:text-indigo-700 dark:border-[#2d3a54] dark:bg-[#151d2c] dark:text-slate-300 dark:hover:border-indigo-500/50 dark:hover:bg-indigo-500/15 dark:hover:text-indigo-200 cursor-pointer transition-colors"
+                                title="Сделать этот прогон базовым столбцом сравнения"
+                              >
+                                Сделать базой
+                              </button>
+                            )}
                           </div>
-                        )}
-                      </td>
+                        </th>
+                      );
+                    })}
+                  </tr>
+                </thead>
+                <tbody className="divide-y divide-slate-100 dark:divide-[#1a2336]">
+                  {filteredOperationNames.map((opName) => {
+                    const baseOp = baselineRun ? opMapByRun.get(baselineRun.id)?.get(opName) : undefined;
+                    const sampleOp =
+                      baseOp || orderedRuns.map((r) => opMapByRun.get(r.id)?.get(opName)).find(Boolean);
+                    const isOpRegressed = opRegressionStats.regressedSet.has(opName);
+
+                    return (
+                      <tr key={opName} className="hover:bg-slate-50/70 dark:hover:bg-[#151e30] align-top">
+                        <td
+                          className={cn(
+                            'px-4 py-2.5 sticky left-0 bg-white dark:bg-[#111723] z-10',
+                            isOpRegressed && 'border-l-2 border-l-rose-500'
+                          )}
+                        >
+                          <div className="flex flex-wrap items-center gap-1.5">
+                            <span className="font-semibold text-slate-900 dark:text-slate-100 break-all">
+                              {opName}
+                            </span>
+                            {isOpRegressed && <Badge variant="danger">Деградация</Badge>}
+                          </div>
+                          {sampleOp?.slaThresholdMs != null && (
+                            <div className="mt-0.5 text-[11px] text-slate-400 dark:text-slate-500 tabular-nums">
+                              SLA: p{sampleOp.slaPercentile || 95} ≤ {sampleOp.slaThresholdMs} мс
+                            </div>
+                          )}
+                        </td>
 
                       {orderedRuns.map((r) => {
                         const isBase = r.id === baselineRun?.id;
@@ -1217,8 +1457,9 @@ export function RunsComparePage() {
                     </tr>
                   );
                 })}
-              </tbody>
-            </table>
+                </tbody>
+              </table>
+            )}
           </CardBody>
         </Card>
       )}

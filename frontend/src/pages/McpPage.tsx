@@ -21,7 +21,9 @@ import {
   Textarea,
 } from '@/components/ui/primitives';
 import {
+  AlertCircle,
   ArrowLeft,
+  Braces,
   Check,
   Copy,
   Download,
@@ -34,6 +36,7 @@ import {
   ShieldAlert,
   Terminal,
   Trash2,
+  X,
 } from 'lucide-react';
 
 interface TokenDto {
@@ -138,6 +141,7 @@ export function McpPage() {
   const [tokenRole, setTokenRole] = useState<'VIEWER' | 'USER' | 'ADMIN'>('USER');
   const [expiresDays, setExpiresDays] = useState<string>('90');
   const [freshRawToken, setFreshRawToken] = useState<string | null>(null);
+  const [tokenCreateError, setTokenCreateError] = useState<string | null>(null);
   const [copiedKey, setCopiedKey] = useState<string | null>(null);
   const [preferHttps, setPreferHttps] = useState<boolean>(true);
 
@@ -225,12 +229,17 @@ export function McpPage() {
         },
       }),
     onSuccess: (res) => {
+      setTokenCreateError(null);
       setFreshRawToken(res.rawToken);
       setTokenName('');
       toast.success('API-токен выпущен — скопируйте его сейчас');
       qc.invalidateQueries({ queryKey: ['mcp-info'] });
     },
-    onError: (err: any) => toast.error(err?.message || 'Не удалось создать токен'),
+    onError: (err: any) => {
+      const msg = err?.message || 'Не удалось создать токен';
+      setTokenCreateError(msg);
+      toast.error(msg);
+    },
   });
 
   const revokeTokenMut = useMutation({
@@ -297,6 +306,20 @@ export function McpPage() {
       toast.error(`${vars.toolName}: ${err?.message || 'Ошибка вызова инструмента'}`);
     },
   });
+
+  const playgroundJsonError = useMemo(() => {
+    const trimmed = playgroundArgsText.trim();
+    if (!trimmed) return null;
+    try {
+      const parsed = JSON.parse(trimmed);
+      if (parsed !== null && (typeof parsed !== 'object' || Array.isArray(parsed))) {
+        return 'Аргументы MCP должны быть JSON-объектом {...}';
+      }
+      return null;
+    } catch {
+      return 'Некорректный JSON аргументов — проверьте синтаксис';
+    }
+  }, [playgroundArgsText]);
 
   const filteredTools = useMemo(() => {
     const all = data?.tools || [];
@@ -513,7 +536,7 @@ export function McpPage() {
                 ) : (
                   <Copy className="h-3 w-3" />
                 )}
-                Копировать
+                {copiedKey === 'http-url' ? 'Скопировано' : 'Копировать'}
               </Button>
             </div>
 
@@ -539,7 +562,7 @@ export function McpPage() {
                 ) : (
                   <Copy className="h-3 w-3" />
                 )}
-                Копировать
+                {copiedKey === 'sse-url' ? 'Скопировано' : 'Копировать'}
               </Button>
             </div>
           </div>
@@ -574,7 +597,7 @@ export function McpPage() {
                   ) : (
                     <Copy className="h-3 w-3" />
                   )}
-                  Копировать конфиг
+                  {copiedKey === `snip-${clientTab}` ? 'Скопировано' : 'Копировать конфиг'}
                 </Button>
               </div>
             </div>
@@ -631,7 +654,10 @@ export function McpPage() {
               </label>
               <Input
                 value={tokenName}
-                onChange={(e) => setTokenName(e.target.value)}
+                onChange={(e) => {
+                  setTokenCreateError(null);
+                  setTokenName(e.target.value);
+                }}
                 placeholder="Cursor IDE, Claude Code, CI-пайплайн…"
                 maxLength={120}
               />
@@ -671,29 +697,46 @@ export function McpPage() {
             </div>
           </form>
 
+          {tokenCreateError && (
+            <div className="flex items-start gap-2 rounded-lg bg-rose-50/80 px-3 py-2 text-xs text-rose-800 ring-1 ring-inset ring-rose-200/80 dark:bg-rose-500/10 dark:text-rose-200 dark:ring-rose-400/25">
+              <AlertCircle className="h-4 w-4 shrink-0 text-rose-600 dark:text-rose-400 mt-0.5" />
+              <span>{tokenCreateError}</span>
+            </div>
+          )}
+
           {freshRawToken && (
-            <div className="rounded-lg bg-emerald-50/80 p-3 space-y-2 ring-1 ring-inset ring-emerald-200/90 dark:bg-emerald-500/10 dark:ring-emerald-400/30">
-              <div className="flex flex-wrap items-center justify-between gap-2">
-                <span className="text-xs font-semibold text-emerald-900 dark:text-emerald-200">
-                  Токен выпущен — сохраните секрет сейчас (в БД хранится только SHA-256 хеш)
-                </span>
-                <div className="flex items-center gap-1.5">
+            <div className="rounded-lg bg-amber-50/90 p-3.5 space-y-2.5 ring-2 ring-inset ring-amber-400/80 dark:bg-amber-500/12 dark:ring-amber-400/50">
+              <div className="flex flex-wrap items-start justify-between gap-2">
+                <div className="flex items-start gap-2 min-w-0">
+                  <ShieldAlert className="h-4 w-4 shrink-0 text-amber-600 dark:text-amber-400 mt-0.5" />
+                  <div>
+                    <div className="text-xs font-semibold text-amber-950 dark:text-amber-100">
+                      Сохраните токен сейчас — после закрытия он больше не отобразится
+                    </div>
+                    <div className="text-[11px] text-amber-800/90 dark:text-amber-200/80 mt-0.5">
+                      На сервере хранится только SHA-256 хеш. Токен также автоматически подставлен в примеры конфигурации клиентов выше.
+                    </div>
+                  </div>
+                </div>
+                <div className="flex items-center gap-1.5 shrink-0">
                   <Button
                     variant="success"
                     size="xs"
                     onClick={() => void copyText('fresh-tok', freshRawToken, 'API-токен скопирован')}
                   >
                     {copiedKey === 'fresh-tok' ? <Check className="h-3 w-3" /> : <Copy className="h-3 w-3" />}
-                    Скопировать
+                    {copiedKey === 'fresh-tok' ? 'Скопировано' : 'Скопировать токен'}
                   </Button>
                   <Button variant="ghost" size="xs" onClick={() => setFreshRawToken(null)}>
                     Скрыть
                   </Button>
                 </div>
               </div>
-              <code className="block rounded-md border border-emerald-200/80 bg-white px-3 py-2 font-mono text-xs text-slate-900 break-all select-all dark:border-emerald-500/30 dark:bg-[#0b0f18] dark:text-emerald-200">
-                {freshRawToken}
-              </code>
+              <div className="flex items-center justify-between gap-2 rounded-md border border-amber-300/90 bg-white px-3 py-2 dark:border-amber-400/35 dark:bg-[#0b0f18]">
+                <code className="font-mono text-xs font-semibold text-slate-900 break-all select-all dark:text-emerald-200">
+                  {freshRawToken}
+                </code>
+              </div>
             </div>
           )}
 
@@ -810,22 +853,54 @@ export function McpPage() {
                 count: categoryCounts[catKey] || 0,
               }))}
             />
-            <div className="relative w-full sm:w-56 ml-auto">
-              <Search className="h-3.5 w-3.5 text-slate-400 absolute left-2.5 top-1/2 -translate-y-1/2" />
+            <div className="relative w-full sm:w-60 ml-auto">
+              <Search className="h-3.5 w-3.5 text-slate-400 absolute left-2.5 top-1/2 -translate-y-1/2 pointer-events-none" />
               <Input
                 value={toolSearch}
                 onChange={(e) => setToolSearch(e.target.value)}
+                onKeyDown={(e) => {
+                  if (e.key === 'Escape' && toolSearch) {
+                    e.preventDefault();
+                    e.stopPropagation();
+                    setToolSearch('');
+                  }
+                }}
                 placeholder="Поиск k6lab_*…"
-                className="h-8 pl-8 text-xs"
+                className="h-8 pl-8 pr-7 text-xs"
               />
+              {toolSearch && (
+                <button
+                  type="button"
+                  onClick={() => setToolSearch('')}
+                  className="absolute right-2 top-1/2 -translate-y-1/2 rounded p-0.5 text-slate-400 hover:bg-slate-100 hover:text-slate-700 dark:hover:bg-[#1e283d] dark:hover:text-slate-200 cursor-pointer"
+                  title="Очистить поиск (Esc)"
+                  aria-label="Очистить поиск"
+                >
+                  <X className="h-3.5 w-3.5" />
+                </button>
+              )}
             </div>
           </CardHeader>
 
           {filteredTools.length === 0 ? (
             <EmptyState
               icon={<Terminal className="h-5 w-5" />}
-              title="Инструменты не найдены"
+              title={data.tools.length > 0 ? 'Ничего не найдено по фильтру' : 'Инструменты не найдены'}
               description="Измените категорию или поисковый запрос."
+              action={
+                toolSearch || toolCategory !== 'all' ? (
+                  <Button
+                    variant="outline"
+                    size="xs"
+                    onClick={() => {
+                      setToolSearch('');
+                      setToolCategory('all');
+                    }}
+                  >
+                    Сбросить фильтр
+                  </Button>
+                ) : undefined
+              }
             />
           ) : (
             <div className="max-h-[620px] overflow-y-auto overflow-x-auto">
@@ -913,8 +988,9 @@ export function McpPage() {
               <Button
                 variant="primary"
                 size="sm"
-                disabled={!selectedTool.available}
+                disabled={!selectedTool.available || !!playgroundJsonError}
                 loading={playgroundMut.isPending}
+                title="Выполнить вызов инструмента (Ctrl+Enter)"
                 onClick={() => playgroundMut.mutate({ toolName: selectedTool.name, argsText: playgroundArgsText })}
               >
                 <Play className="h-3.5 w-3.5 fill-current" />
@@ -963,27 +1039,60 @@ export function McpPage() {
                 )}
 
               <div>
-                <div className="flex items-center justify-between mb-1">
+                <div className="flex flex-wrap items-center justify-between gap-2 mb-1">
                   <label className="text-[11px] font-semibold text-slate-600 dark:text-slate-300">
-                    JSON аргументов
+                    JSON аргументов{' '}
+                    <span className="font-normal text-slate-400 dark:text-slate-500">(Ctrl+Enter — выполнить)</span>
                   </label>
-                  <button
-                    type="button"
-                    onClick={() =>
-                      setPlaygroundArgsText(JSON.stringify(selectedTool.exampleArgs || {}, null, 2))
-                    }
-                    className="text-[11px] font-medium text-indigo-600 dark:text-indigo-400 hover:underline cursor-pointer"
-                  >
-                    Сбросить пример
-                  </button>
+                  <div className="flex items-center gap-2.5">
+                    <button
+                      type="button"
+                      disabled={!!playgroundJsonError}
+                      onClick={() => {
+                        try {
+                          const parsed = JSON.parse(playgroundArgsText.trim() || '{}');
+                          setPlaygroundArgsText(JSON.stringify(parsed, null, 2));
+                        } catch {
+                          // ignore if invalid
+                        }
+                      }}
+                      className="inline-flex items-center gap-1 text-[11px] font-medium text-slate-500 hover:text-indigo-600 disabled:opacity-40 dark:text-slate-400 dark:hover:text-indigo-400 cursor-pointer"
+                    >
+                      <Braces className="h-3 w-3" />
+                      Формат
+                    </button>
+                    <button
+                      type="button"
+                      onClick={() =>
+                        setPlaygroundArgsText(JSON.stringify(selectedTool.exampleArgs || {}, null, 2))
+                      }
+                      className="text-[11px] font-medium text-indigo-600 dark:text-indigo-400 hover:underline cursor-pointer"
+                    >
+                      Сбросить пример
+                    </button>
+                  </div>
                 </div>
                 <Textarea
                   rows={5}
                   value={playgroundArgsText}
                   onChange={(e) => setPlaygroundArgsText(e.target.value)}
+                  onKeyDown={(e) => {
+                    if ((e.ctrlKey || e.metaKey) && e.key === 'Enter') {
+                      e.preventDefault();
+                      if (selectedTool.available && !playgroundMut.isPending && !playgroundJsonError) {
+                        playgroundMut.mutate({ toolName: selectedTool.name, argsText: playgroundArgsText });
+                      }
+                    }
+                  }}
                   spellCheck={false}
-                  className="font-mono text-xs"
+                  className={`font-mono text-xs ${playgroundJsonError ? 'border-rose-400 focus:border-rose-500 dark:border-rose-500/70' : ''}`}
                 />
+                {playgroundJsonError && (
+                  <div className="mt-1 flex items-center gap-1.5 text-[11px] text-rose-600 dark:text-rose-400">
+                    <AlertCircle className="h-3.5 w-3.5 shrink-0" />
+                    <span>{playgroundJsonError}</span>
+                  </div>
+                )}
               </div>
 
               {playgroundResult && (
@@ -1042,9 +1151,19 @@ export function McpPage() {
                       <button
                         type="button"
                         onClick={() => void copyText('pg-out', playgroundResult.text, 'Ответ скопирован')}
-                        className="font-medium text-indigo-600 dark:text-indigo-400 hover:underline cursor-pointer"
+                        className="inline-flex items-center gap-1 font-medium text-indigo-600 dark:text-indigo-400 hover:underline cursor-pointer"
                       >
-                        Копировать
+                        {copiedKey === 'pg-out' ? (
+                          <>
+                            <Check className="h-3 w-3 text-emerald-500" />
+                            <span className="text-emerald-600 dark:text-emerald-400">Скопировано</span>
+                          </>
+                        ) : (
+                          <>
+                            <Copy className="h-3 w-3" />
+                            <span>Копировать</span>
+                          </>
+                        )}
                       </button>
                     </div>
                   </div>

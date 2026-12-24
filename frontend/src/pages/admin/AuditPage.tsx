@@ -1,6 +1,6 @@
 import { useEffect, useMemo, useState } from 'react';
 import { useQuery } from '@tanstack/react-query';
-import { Check, ChevronLeft, ChevronRight, Copy, FileSearch, RotateCcw, Search } from 'lucide-react';
+import { Check, ChevronLeft, ChevronRight, Copy, FileSearch, RotateCcw, Search, X } from 'lucide-react';
 import { toast } from 'sonner';
 import { apiFetch } from '@/lib/api';
 import { fmtDateTime } from '@/lib/utils';
@@ -80,18 +80,21 @@ export function AuditPage() {
 
   const items = data?.items || [];
 
-  const userOptions = useMemo(
-    () => Array.from(new Set(items.map((a) => a.username || 'system'))).sort(),
-    [items]
-  );
-  const actionOptions = useMemo(
-    () => Array.from(new Set(items.map((a) => a.action))).sort(),
-    [items]
-  );
-  const entityOptions = useMemo(
-    () => Array.from(new Set(items.map((a) => a.entityType).filter(Boolean) as string[])).sort(),
-    [items]
-  );
+  const userOptions = useMemo(() => {
+    const set = new Set(items.map((a) => a.username || 'system'));
+    if (userFilter !== 'ALL') set.add(userFilter);
+    return Array.from(set).sort();
+  }, [items, userFilter]);
+  const actionOptions = useMemo(() => {
+    const set = new Set(items.map((a) => a.action));
+    if (actionFilter !== 'ALL') set.add(actionFilter);
+    return Array.from(set).sort();
+  }, [items, actionFilter]);
+  const entityOptions = useMemo(() => {
+    const set = new Set(items.map((a) => a.entityType).filter(Boolean) as string[]);
+    if (entityFilter !== 'ALL') set.add(entityFilter);
+    return Array.from(set).sort();
+  }, [items, entityFilter]);
 
   const filteredItems = useMemo(
     () =>
@@ -154,13 +157,37 @@ export function AuditPage() {
       {/* Однострочная панель поиска и фильтрации */}
       <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-12 gap-2.5 items-center">
         <div className="relative lg:col-span-5">
-          <Search className="h-3.5 w-3.5 text-slate-400 absolute left-2.5 top-1/2 -translate-y-1/2" />
+          <Search className="h-3.5 w-3.5 text-slate-400 absolute left-2.5 top-1/2 -translate-y-1/2 pointer-events-none" />
           <Input
             value={inputQ}
             onChange={(e) => setInputQ(e.target.value)}
+            onKeyDown={(e) => {
+              if (e.key === 'Escape' && inputQ) {
+                e.preventDefault();
+                e.stopPropagation();
+                setInputQ('');
+                setQ('');
+                setPage(0);
+              }
+            }}
             placeholder="Поиск по пользователю, действию, объекту, IP…"
-            className="h-8 pl-8 text-xs"
+            className="h-8 pl-8 pr-7 text-xs"
           />
+          {inputQ && (
+            <button
+              type="button"
+              onClick={() => {
+                setInputQ('');
+                setQ('');
+                setPage(0);
+              }}
+              className="absolute right-2 top-1/2 -translate-y-1/2 rounded p-0.5 text-slate-400 hover:bg-slate-100 hover:text-slate-700 dark:hover:bg-[#1e283d] dark:hover:text-slate-200 cursor-pointer"
+              title="Очистить поиск (Esc)"
+              aria-label="Очистить поиск"
+            >
+              <X className="h-3.5 w-3.5" />
+            </button>
+          )}
         </div>
         <div className="lg:col-span-2">
           <Select
@@ -223,7 +250,7 @@ export function AuditPage() {
         {filteredItems.length === 0 ? (
           <EmptyState
             icon={<FileSearch className="h-5 w-5" />}
-            title="Записей не найдено"
+            title={hasFilters ? 'Ничего не найдено по фильтру' : 'Записей аудита пока нет'}
             description={hasFilters ? 'Попробуйте ослабить или сбросить параметры фильтрации.' : undefined}
             action={
               hasFilters ? (
@@ -378,9 +405,33 @@ export function AuditPage() {
                 {selected.ip ? ` · ${selected.ip}` : ''}
               </span>
             </div>
-            <pre className="rounded-lg border border-slate-200/90 bg-slate-50 p-3 font-mono text-xs text-slate-900 overflow-x-auto leading-relaxed dark:border-[#243047] dark:bg-[#0b0f18] dark:text-slate-100">
-              {JSON.stringify(selected.details, null, 2)}
-            </pre>
+            <div className="space-y-1">
+              <div className="flex items-center justify-between gap-2">
+                <span className="text-[11px] font-medium text-slate-500 dark:text-slate-400">
+                  JSON деталей события
+                </span>
+                <button
+                  type="button"
+                  onClick={() => void handleCopyJson()}
+                  className="inline-flex items-center gap-1 text-[11px] font-medium text-indigo-600 hover:underline dark:text-indigo-400 cursor-pointer"
+                >
+                  {copiedJson ? (
+                    <>
+                      <Check className="h-3 w-3 text-emerald-500" />
+                      <span className="text-emerald-600 dark:text-emerald-400">Скопировано</span>
+                    </>
+                  ) : (
+                    <>
+                      <Copy className="h-3 w-3" />
+                      <span>Копировать JSON</span>
+                    </>
+                  )}
+                </button>
+              </div>
+              <pre className="rounded-lg border border-slate-200/90 bg-slate-50 p-3 font-mono text-xs text-slate-900 overflow-x-auto leading-relaxed dark:border-[#243047] dark:bg-[#0b0f18] dark:text-slate-100">
+                {JSON.stringify(selected.details, null, 2)}
+              </pre>
+            </div>
           </div>
         )}
       </Modal>

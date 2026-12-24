@@ -1,4 +1,4 @@
-import React, { useEffect, useMemo, useRef, useState } from 'react';
+import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { createPortal } from 'react-dom';
 import { Link, useNavigate } from 'react-router-dom';
 import { useMutation, useQuery, useQueryClient } from '@tanstack/react-query';
@@ -7,15 +7,20 @@ import {
   AlertOctagon,
   AlertTriangle,
   ArrowRight,
+  ArrowUpRight,
   Calendar,
   ChevronDown,
   ChevronsDown,
   ChevronsUp,
   Play,
   Plus,
+  RefreshCw,
   RotateCw,
+  Search,
+  SlidersHorizontal,
   Square,
   Terminal,
+  X,
 } from 'lucide-react';
 import { apiFetch } from '@/lib/api';
 import {
@@ -24,13 +29,16 @@ import {
   Card,
   CardHeader,
   EmptyState,
+  Input,
   KpiTile,
   PageHeader,
+  SegmentedControl,
+  type SegmentedOption,
   Spinner,
   StatusDot,
 } from '@/components/ui/primitives';
 import { useConfirm } from '@/components/ui/ConfirmContext';
-import { usePromSources } from '@/components/ui/PromSourceSelect';
+import { PROM_SOURCES_QUERY_KEY, usePromSources } from '@/components/ui/PromSourceSelect';
 import { useAuth } from '@/context/AuthContext';
 import {
   cn,
@@ -40,6 +48,175 @@ import {
   fmtShortDate,
   runStatusMeta,
 } from '@/lib/utils';
+
+interface DashboardScriptRef {
+  id: number;
+  name: string;
+}
+
+interface DashboardSummary {
+  totalGenerators?: number;
+  onlineGenerators?: number;
+  busyGenerators?: number;
+  problemsCount?: number;
+  runsCount?: number;
+  scriptsCount?: number;
+  storagePath?: string | null;
+  scriptsWithoutFiles?: DashboardScriptRef[];
+}
+
+interface DashboardRunItem {
+  id: number;
+  scriptId?: number | null;
+  scriptName?: string | null;
+  loadProfileName?: string | null;
+  scheduleId?: number | null;
+  status?: string;
+  conclusion?: string | null;
+  thresholdsFailed?: boolean;
+  degraded?: boolean;
+  baseline?: boolean;
+  error?: string | null;
+  stopReason?: string | null;
+  startedAt?: string | null;
+  finishedAt?: string | null;
+  queuedAt?: string | null;
+  progressPct?: number | null;
+  initializing?: boolean;
+  initElapsedSec?: number | null;
+  currentStep?: number | null;
+  totalSteps?: number | null;
+  currentPhase?: string | null;
+  elapsedSec?: number | null;
+  totalSec?: number | null;
+  generatorsCount?: number | null;
+  maxCpu?: number | null;
+  hotCount?: number | null;
+  offlineCount?: number | null;
+  live?: boolean;
+  canStop?: boolean;
+}
+
+interface DashboardGeneratorItem {
+  id: number;
+  name: string;
+  host?: string | null;
+  status?: string;
+  statusLabel?: string | null;
+  busy?: boolean;
+  maintenance?: boolean;
+  cpu?: number | null;
+  memPct?: number | null;
+  cpuHot?: boolean;
+  k6Version?: string | null;
+  agentVersion?: string | null;
+  agentDrift?: boolean;
+  k6Drift?: boolean;
+  hasDrift?: boolean;
+  clockBad?: boolean;
+  clockWarn?: boolean;
+  clockOffsetMs?: number | null;
+  activeRuns?: number | null;
+  activeRunId?: number | null;
+  currentRunId?: number | null;
+  activeRunIds?: number[] | null;
+}
+
+interface DashboardResponse {
+  summary?: DashboardSummary;
+  running?: DashboardRunItem[];
+  generators?: DashboardGeneratorItem[];
+  problems?: DashboardGeneratorItem[];
+  hot?: DashboardGeneratorItem[];
+  drift?: DashboardGeneratorItem[];
+  lastRuns?: DashboardRunItem[];
+}
+
+interface ScheduleTimelineBar {
+  kind?: string;
+  runId?: number | string | null;
+  generatorId?: number | string | null;
+  genNames?: string | null;
+  status?: string | null;
+  historical?: boolean;
+}
+
+interface ScheduleSlotItem {
+  id: number | string;
+  runAt?: string | null;
+  pending?: boolean;
+  status?: string | null;
+  scriptId?: number | null;
+  scriptName?: string | null;
+  profileName?: string | null;
+  durationSec?: number | null;
+  generatorNames?: string[] | null;
+  generatorCount?: number | null;
+}
+
+interface ScheduleGuardItem {
+  id?: number | string;
+  name: string;
+  enabled?: boolean;
+  lastStatus?: string | null;
+  lastStatusTitle?: string | null;
+}
+
+interface ScheduleResponse {
+  paused?: boolean;
+  pauseReason?: string | null;
+  activeRuns?: unknown[];
+  items?: ScheduleSlotItem[];
+  guards?: ScheduleGuardItem[];
+  timeline?: {
+    bars?: ScheduleTimelineBar[];
+  } | null;
+}
+
+type RecentRunsFilter = 'ALL' | 'ISSUES' | 'SUCCESS';
+
+interface ActionErrorBanner {
+  title: string;
+  message: string;
+  retryLabel: string;
+  onRetry: () => void;
+}
+
+const ACTIVE_RUN_STATUSES = new Set<string>(['QUEUED', 'PREPARING', 'RUNNING', 'STOPPING']);
+const STOPPED_RUN_STATUSES = new Set<string>(['STOPPED', 'CANCELLED', 'ABORTED']);
+
+function classifyRunOutcome(r: DashboardRunItem): 'issue' | 'success' | 'other' {
+  const st = String(r.status || '');
+  if (ACTIVE_RUN_STATUSES.has(st)) return 'other';
+  const cv = conclusionVariant(r.conclusion);
+  if (
+    st === 'FAILED' ||
+    Boolean(r.thresholdsFailed) ||
+    Boolean(r.degraded) ||
+    cv === 'danger' ||
+    cv === 'warning'
+  ) {
+    return 'issue';
+  }
+  if (!STOPPED_RUN_STATUSES.has(st) && (st === 'FINISHED' || st === 'SUCCEEDED' || cv === 'success')) {
+    return 'success';
+  }
+  return 'other';
+}
+
+function extractGeneratorRunIds(g: DashboardGeneratorItem): number[] {
+  if (Array.isArray(g.activeRunIds) && g.activeRunIds.length > 0) {
+    return g.activeRunIds.map((n) => Number(n)).filter((n) => Number.isFinite(n) && n > 0);
+  }
+  const single = Number(g.activeRunId ?? g.currentRunId ?? 0);
+  return Number.isFinite(single) && single > 0 ? [single] : [];
+}
+
+function hasActiveTextSelection(): boolean {
+  if (typeof window === 'undefined') return false;
+  const sel = window.getSelection();
+  return Boolean(sel && sel.toString().trim().length > 0);
+}
 
 function pluralGenWarning(n: number): string {
   const m10 = n % 10;
@@ -60,12 +237,21 @@ function fmtClock(sec?: number | null): string {
   return `${m}:${r < 10 ? '0' : ''}${r}`;
 }
 
-function fmtRunDur(startedAt?: string | null, finishedAt?: string | null): string {
+function fmtTimeWithSec(tsMs: number): string {
+  if (!tsMs || !Number.isFinite(tsMs)) return '';
+  return new Date(tsMs).toLocaleTimeString('ru-RU', {
+    hour: '2-digit',
+    minute: '2-digit',
+    second: '2-digit',
+  });
+}
+
+function fmtRunDur(startedAt?: string | null, finishedAt?: string | null, nowMs: number = Date.now()): string {
   if (!startedAt) return '—';
   const startMs = new Date(startedAt).getTime();
   if (Number.isNaN(startMs)) return '—';
   if (!finishedAt) {
-    const liveSec = Math.max(0, Math.floor((Date.now() - startMs) / 1000));
+    const liveSec = Math.max(0, Math.floor((nowMs - startMs) / 1000));
     return `${fmtDurationSec(liveSec)}…`;
   }
   const endMs = new Date(finishedAt).getTime();
@@ -73,9 +259,9 @@ function fmtRunDur(startedAt?: string | null, finishedAt?: string | null): strin
   return fmtDurationSec(Math.floor((endMs - startMs) / 1000));
 }
 
-function fmtCountdownShort(runAt?: string | null): string {
+function fmtCountdownShort(runAt?: string | null, nowMs: number = Date.now()): string {
   if (!runAt) return '';
-  const diffSec = Math.floor((new Date(runAt).getTime() - Date.now()) / 1000);
+  const diffSec = Math.floor((new Date(runAt).getTime() - nowMs) / 1000);
   if (Number.isNaN(diffSec)) return '';
   if (diffSec <= 5) return 'сейчас';
   if (diffSec < 60) return `через ${diffSec} с`;
@@ -88,16 +274,21 @@ function fmtCountdownShort(runAt?: string | null): string {
 
 function RequeueSplitButton({
   runId,
+  scriptId,
   onRequeue,
+  onConfigureRun,
   pending,
 }: {
   runId: number;
+  scriptId?: number | null;
   onRequeue: (runId: number, pos: 'front' | 'back') => void;
+  onConfigureRun?: (scriptId: number, runId: number) => void;
   pending: boolean;
 }) {
   const [open, setOpen] = useState(false);
   const [menuPos, setMenuPos] = useState<{ top: number; left: number } | null>(null);
   const ref = useRef<HTMLDivElement>(null);
+  const chevronBtnRef = useRef<HTMLButtonElement>(null);
   const menuRef = useRef<HTMLDivElement>(null);
 
   useEffect(() => {
@@ -105,54 +296,95 @@ function RequeueSplitButton({
     const updatePosition = () => {
       if (!ref.current) return;
       const rect = ref.current.getBoundingClientRect();
-      const menuWidth = 248;
-      const menuHeight = 76;
+      if (
+        rect.bottom < 0 ||
+        rect.top > window.innerHeight ||
+        rect.right < 0 ||
+        rect.left > window.innerWidth
+      ) {
+        setOpen(false);
+        return;
+      }
+      const menuWidth = menuRef.current?.offsetWidth || 252;
+      const menuHeight = menuRef.current?.offsetHeight || (scriptId != null && onConfigureRun ? 124 : 80);
       const spaceBelow = window.innerHeight - rect.bottom;
-      const top = spaceBelow >= menuHeight + 8 ? rect.bottom + 4 : Math.max(8, rect.top - menuHeight - 4);
+      const flipUp = spaceBelow < menuHeight + 12 && rect.top > spaceBelow;
+      const top = flipUp
+        ? Math.max(8, rect.top - menuHeight - 4)
+        : Math.min(window.innerHeight - menuHeight - 8, rect.bottom + 4);
       const left = Math.max(8, Math.min(window.innerWidth - menuWidth - 8, rect.right - menuWidth));
       setMenuPos({ top, left });
     };
+
     updatePosition();
-    const onDoc = (e: MouseEvent) => {
+    const rafId = window.requestAnimationFrame(updatePosition);
+
+    const onDocMouseDown = (e: MouseEvent) => {
       const target = e.target as Node;
       if (ref.current?.contains(target) || menuRef.current?.contains(target)) return;
       setOpen(false);
     };
-    const onKey = (e: KeyboardEvent) => {
-      if (e.key === 'Escape') setOpen(false);
+    const onKeyDown = (e: KeyboardEvent) => {
+      if (e.key === 'Escape') {
+        e.preventDefault();
+        e.stopPropagation();
+        setOpen(false);
+        chevronBtnRef.current?.focus({ preventScroll: true });
+      }
     };
-    const onScrollOrResize = () => updatePosition();
-    document.addEventListener('mousedown', onDoc);
-    window.addEventListener('keydown', onKey);
-    window.addEventListener('scroll', onScrollOrResize, true);
-    window.addEventListener('resize', onScrollOrResize);
+
+    document.addEventListener('mousedown', onDocMouseDown);
+    window.addEventListener('keydown', onKeyDown, true);
+    window.addEventListener('scroll', updatePosition, true);
+    window.addEventListener('resize', updatePosition);
     return () => {
-      document.removeEventListener('mousedown', onDoc);
-      window.removeEventListener('keydown', onKey);
-      window.removeEventListener('scroll', onScrollOrResize, true);
-      window.removeEventListener('resize', onScrollOrResize);
+      window.cancelAnimationFrame(rafId);
+      document.removeEventListener('mousedown', onDocMouseDown);
+      window.removeEventListener('keydown', onKeyDown, true);
+      window.removeEventListener('scroll', updatePosition, true);
+      window.removeEventListener('resize', updatePosition);
     };
-  }, [open]);
+  }, [open, scriptId, onConfigureRun]);
 
   return (
-    <div ref={ref} className="relative inline-flex" onClick={(e) => e.stopPropagation()}>
+    <div
+      ref={ref}
+      className="relative inline-flex"
+      onClick={(e) => e.stopPropagation()}
+      onKeyDown={(e) => e.stopPropagation()}
+    >
       <button
         type="button"
         disabled={pending}
-        onClick={() => onRequeue(runId, 'back')}
-        title="Повторить в конец очереди"
-        className="inline-flex items-center justify-center h-6.5 px-1.5 rounded-l-md border border-slate-200 bg-white text-slate-600 hover:bg-slate-50 hover:text-indigo-600 hover:border-slate-300 dark:border-[#2d3a54] dark:bg-[#151d2c] dark:text-slate-300 dark:hover:bg-[#1d273b] dark:hover:text-indigo-300 text-xs cursor-pointer disabled:opacity-50 transition-colors"
+        onClick={(e) => {
+          e.stopPropagation();
+          setOpen(false);
+          onRequeue(runId, 'back');
+        }}
+        title="Повторить прогон (в конец очереди)"
+        aria-label={`Повторить прогон #${runId} в конец очереди`}
+        className="inline-flex items-center justify-center h-7 px-2 rounded-l-md border border-slate-200 bg-white text-slate-600 hover:bg-slate-50 hover:text-indigo-600 hover:border-slate-300 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-indigo-500/40 dark:border-[#2d3a54] dark:bg-[#151d2c] dark:text-slate-300 dark:hover:bg-[#1d273b] dark:hover:text-indigo-300 text-xs cursor-pointer disabled:opacity-50 disabled:cursor-not-allowed transition-colors"
       >
         <RotateCw className={cn('h-3 w-3', pending && 'animate-spin')} />
       </button>
       <button
+        ref={chevronBtnRef}
         type="button"
         disabled={pending}
-        onClick={() => setOpen((v) => !v)}
-        aria-label="Выбрать позицию в очереди"
-        className="inline-flex items-center justify-center h-6.5 px-1 rounded-r-md border border-l-0 border-slate-200 bg-white text-slate-500 hover:bg-slate-50 hover:text-indigo-600 hover:border-slate-300 dark:border-[#2d3a54] dark:bg-[#151d2c] dark:text-slate-400 dark:hover:bg-[#1d273b] dark:hover:text-indigo-300 text-xs cursor-pointer disabled:opacity-50 transition-colors"
+        aria-haspopup="menu"
+        aria-expanded={open}
+        title="Выбрать позицию в очереди"
+        aria-label={`Выбрать позицию в очереди для прогона #${runId}`}
+        onClick={(e) => {
+          e.stopPropagation();
+          setOpen((v) => !v);
+        }}
+        className={cn(
+          'inline-flex items-center justify-center h-7 px-1.5 rounded-r-md border border-l-0 border-slate-200 bg-white text-slate-500 hover:bg-slate-50 hover:text-indigo-600 hover:border-slate-300 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-indigo-500/40 dark:border-[#2d3a54] dark:bg-[#151d2c] dark:text-slate-400 dark:hover:bg-[#1d273b] dark:hover:text-indigo-300 text-xs cursor-pointer disabled:opacity-50 disabled:cursor-not-allowed transition-colors',
+          open && 'bg-slate-50 text-indigo-600 dark:bg-[#1d273b] dark:text-indigo-300'
+        )}
       >
-        <ChevronDown className="h-3 w-3" />
+        <ChevronDown className={cn('h-3 w-3 transition-transform', open && 'rotate-180')} />
       </button>
       {open &&
         menuPos &&
@@ -160,32 +392,56 @@ function RequeueSplitButton({
         createPortal(
           <div
             ref={menuRef}
+            role="menu"
             style={{ top: menuPos.top, left: menuPos.left }}
             onClick={(e) => e.stopPropagation()}
-            className="fixed z-50 w-62 rounded-lg border border-slate-200 dark:border-[#32405f] bg-white dark:bg-[#161d2c] py-1 shadow-xl text-left"
+            onKeyDown={(e) => e.stopPropagation()}
+            className="fixed z-50 w-64 rounded-lg border border-slate-200 dark:border-[#32405f] bg-white dark:bg-[#161d2c] py-1 shadow-xl text-left"
           >
             <button
               type="button"
-              onClick={() => {
+              role="menuitem"
+              onClick={(e) => {
+                e.stopPropagation();
                 setOpen(false);
                 onRequeue(runId, 'front');
               }}
-              className="w-full flex items-center gap-2 px-3 py-1.5 text-xs text-slate-700 dark:text-slate-200 hover:bg-slate-50 dark:hover:bg-[#222d44] cursor-pointer"
+              className="w-full flex items-center gap-2 px-3 py-1.5 text-xs text-slate-700 dark:text-slate-200 hover:bg-slate-50 dark:hover:bg-[#222d44] cursor-pointer transition-colors"
             >
               <ChevronsUp className="h-3.5 w-3.5 text-indigo-600 dark:text-indigo-400 shrink-0" />
-              В начало очереди (после текущего)
+              <span>В начало очереди (после текущего)</span>
             </button>
             <button
               type="button"
-              onClick={() => {
+              role="menuitem"
+              onClick={(e) => {
+                e.stopPropagation();
                 setOpen(false);
                 onRequeue(runId, 'back');
               }}
-              className="w-full flex items-center gap-2 px-3 py-1.5 text-xs text-slate-700 dark:text-slate-200 hover:bg-slate-50 dark:hover:bg-[#222d44] cursor-pointer"
+              className="w-full flex items-center gap-2 px-3 py-1.5 text-xs text-slate-700 dark:text-slate-200 hover:bg-slate-50 dark:hover:bg-[#222d44] cursor-pointer transition-colors"
             >
               <ChevronsDown className="h-3.5 w-3.5 text-indigo-600 dark:text-indigo-400 shrink-0" />
-              В конец очереди
+              <span>В конец очереди</span>
             </button>
+            {scriptId != null && onConfigureRun && (
+              <>
+                <div className="my-1 border-t border-slate-100 dark:border-[#232e44]" />
+                <button
+                  type="button"
+                  role="menuitem"
+                  onClick={(e) => {
+                    e.stopPropagation();
+                    setOpen(false);
+                    onConfigureRun(scriptId, runId);
+                  }}
+                  className="w-full flex items-center gap-2 px-3 py-1.5 text-xs font-medium text-indigo-700 hover:bg-indigo-50/70 dark:text-indigo-300 dark:hover:bg-indigo-500/15 cursor-pointer transition-colors"
+                >
+                  <SlidersHorizontal className="h-3.5 w-3.5 shrink-0" />
+                  <span>Изменить параметры и запустить…</span>
+                </button>
+              </>
+            )}
           </div>,
           document.body
         )}
@@ -198,60 +454,121 @@ export function DashboardPage() {
   const confirm = useConfirm();
   const navigate = useNavigate();
   const qc = useQueryClient();
+
   const [attnOpen, setAttnOpen] = useState(false);
-  const [requeueingIds, setRequeueingIds] = useState<Set<number>>(new Set());
-  const [stoppingIds, setStoppingIds] = useState<Set<number>>(new Set());
+  const [recentFilter, setRecentFilter] = useState<RecentRunsFilter>('ALL');
+  const [recentSearch, setRecentSearch] = useState('');
+  const [requeueingIds, setRequeueingIds] = useState<Set<number>>(() => new Set<number>());
+  const [stoppingIds, setStoppingIds] = useState<Set<number>>(() => new Set<number>());
+  const [actionError, setActionError] = useState<ActionErrorBanner | null>(null);
+  const [nowMs, setNowMs] = useState<number>(() => Date.now());
 
   const { sources: promSources } = usePromSources();
 
-  const { data, isLoading } = useQuery({
+  const {
+    data,
+    isLoading,
+    isFetching: dashboardFetching,
+    isError: dashboardIsError,
+    error: dashboardError,
+    dataUpdatedAt: dashboardUpdatedAt,
+    refetch: refetchDashboard,
+  } = useQuery<DashboardResponse>({
     queryKey: ['dashboard'],
-    queryFn: () => apiFetch('/api/v1/dashboard'),
+    queryFn: () => apiFetch<DashboardResponse>('/api/v1/dashboard'),
     refetchInterval: (query) => {
-      const d = query.state.data as any;
+      const d = query.state.data;
       const hasActive =
         (d?.running?.length || 0) > 0 ||
-        (d?.generators || []).some((g: any) => Boolean(g.busy));
+        (d?.generators || []).some((g) => Boolean(g.busy));
       return hasActive ? 5000 : 25_000;
     },
     refetchIntervalInBackground: false,
   });
 
-  const { data: scheduleData, isLoading: scheduleLoading } = useQuery({
+  const {
+    data: scheduleData,
+    isLoading: scheduleLoading,
+    isFetching: scheduleFetching,
+    isError: scheduleIsError,
+    error: scheduleError,
+    dataUpdatedAt: scheduleUpdatedAt,
+    refetch: refetchSchedule,
+  } = useQuery<ScheduleResponse>({
     queryKey: ['schedule'],
-    queryFn: () => apiFetch('/api/v1/schedule'),
+    queryFn: () => apiFetch<ScheduleResponse>('/api/v1/schedule'),
     refetchInterval: (query) => {
-      const d = query.state.data as any;
+      const d = query.state.data;
       const hasActive =
         (d?.activeRuns?.length || 0) > 0 ||
-        (d?.items || []).some((i: any) => i.pending || i.status === 'STARTING');
+        (d?.items || []).some((i) => Boolean(i.pending) || i.status === 'STARTING');
       return hasActive ? 8000 : 25_000;
     },
     refetchIntervalInBackground: false,
   });
 
+  const hasLiveTimers = useMemo(() => {
+    if ((data?.running?.length || 0) > 0) return true;
+    const slots = scheduleData?.items || [];
+    return slots.some((s) => {
+      if (!s.runAt) return false;
+      const diff = new Date(s.runAt).getTime() - Date.now();
+      return Number.isFinite(diff) && diff > -10_000 && diff <= 10 * 60 * 1000;
+    });
+  }, [data?.running?.length, scheduleData?.items]);
+
+  useEffect(() => {
+    const intervalMs = hasLiveTimers ? 1000 : 15_000;
+    const timer = window.setInterval(() => setNowMs(Date.now()), intervalMs);
+    return () => window.clearInterval(timer);
+  }, [hasLiveTimers]);
+
+  const handleManualRefresh = useCallback(() => {
+    setNowMs(Date.now());
+    void refetchDashboard();
+    void refetchSchedule();
+    void qc.invalidateQueries({ queryKey: PROM_SOURCES_QUERY_KEY });
+  }, [qc, refetchDashboard, refetchSchedule]);
+
   const requeueMut = useMutation({
     mutationFn: ({ runId, position }: { runId: number; position: 'front' | 'back' }) =>
-      apiFetch(`/api/v1/runs/${runId}/requeue`, { method: 'POST', body: { position } }),
+      apiFetch<{ message?: string }>(`/api/v1/runs/${runId}/requeue`, {
+        method: 'POST',
+        body: { position },
+      }),
     onMutate: ({ runId }) => {
+      const id = Number(runId);
+      setActionError(null);
       setRequeueingIds((prev) => {
         const next = new Set(prev);
-        next.add(runId);
+        next.add(id);
         return next;
       });
     },
-    onSuccess: (res: any) => {
+    onSuccess: (res) => {
       toast.success(res?.message || 'Прогон добавлен в очередь', {
         action: { label: 'Расписание', onClick: () => navigate('/schedule') },
       });
-      qc.invalidateQueries({ queryKey: ['dashboard'] });
-      qc.invalidateQueries({ queryKey: ['schedule'] });
+      void qc.invalidateQueries({ queryKey: ['dashboard'] });
+      void qc.invalidateQueries({ queryKey: ['schedule'] });
+      void qc.invalidateQueries({ queryKey: ['runs'] });
     },
-    onError: (err: Error) => toast.error(err.message),
+    onError: (err: Error, vars) => {
+      const id = Number(vars.runId);
+      const msg = err.message || 'Ошибка постановки прогона в очередь';
+      toast.error(`Не удалось повторить прогон #${id}: ${msg}`);
+      setActionError({
+        title: `Не удалось поставить прогон #${id} в очередь`,
+        message: msg,
+        retryLabel: 'Повторить',
+        onRetry: () => requeueMut.mutate({ runId: id, position: vars.position }),
+      });
+    },
     onSettled: (_data, _err, vars) => {
+      const id = Number(vars.runId);
       setRequeueingIds((prev) => {
         const next = new Set(prev);
-        next.delete(vars.runId);
+        next.delete(id);
         return next;
       });
     },
@@ -260,23 +577,36 @@ export function DashboardPage() {
   const stopRunMut = useMutation({
     mutationFn: (runId: number) => apiFetch(`/api/v1/runs/${runId}/stop`, { method: 'POST' }),
     onMutate: (runId) => {
+      const id = Number(runId);
+      setActionError(null);
       setStoppingIds((prev) => {
         const next = new Set(prev);
-        next.add(runId);
+        next.add(id);
         return next;
       });
     },
     onSuccess: (_res, runId) => {
       toast.success(`Запрошена остановка прогона #${runId}`);
-      qc.invalidateQueries({ queryKey: ['dashboard'] });
-      qc.invalidateQueries({ queryKey: ['schedule'] });
-      qc.invalidateQueries({ queryKey: ['runs'] });
+      void qc.invalidateQueries({ queryKey: ['dashboard'] });
+      void qc.invalidateQueries({ queryKey: ['schedule'] });
+      void qc.invalidateQueries({ queryKey: ['runs'] });
     },
-    onError: (err: Error) => toast.error(err.message),
+    onError: (err: Error, runId) => {
+      const id = Number(runId);
+      const msg = err.message || 'Ошибка при остановке прогона';
+      toast.error(`Не удалось остановить прогон #${id}: ${msg}`);
+      setActionError({
+        title: `Не удалось остановить прогон #${id}`,
+        message: msg,
+        retryLabel: 'Повторить остановку',
+        onRetry: () => stopRunMut.mutate(id),
+      });
+    },
     onSettled: (_data, _err, runId) => {
+      const id = Number(runId);
       setStoppingIds((prev) => {
         const next = new Set(prev);
-        next.delete(runId);
+        next.delete(id);
         return next;
       });
     },
@@ -286,7 +616,7 @@ export function DashboardPage() {
     const busyRunIdsByGen = new Map<number, number[]>();
     const genNamesByRun = new Map<number, string>();
     const distinctRunIds24h = new Set<number>();
-    const bars: any[] = scheduleData?.timeline?.bars || [];
+    const bars: ScheduleTimelineBar[] = scheduleData?.timeline?.bars || [];
     for (const b of bars) {
       if (b?.kind !== 'run' || b.runId == null) continue;
       const rid = Number(b.runId);
@@ -308,21 +638,110 @@ export function DashboardPage() {
   }, [scheduleData]);
 
   const pendingSlots = useMemo(() => {
-    const raw: any[] = scheduleData?.items || [];
+    const raw: ScheduleSlotItem[] = scheduleData?.items || [];
     return raw
       .filter((it) => Boolean(it?.pending) || it?.status === 'PENDING' || it?.status === 'STARTING')
       .sort((a, b) => new Date(a.runAt || 0).getTime() - new Date(b.runAt || 0).getTime());
   }, [scheduleData]);
 
   const guardErrors = useMemo(() => {
-    const raw: any[] = scheduleData?.guards || [];
+    const raw: ScheduleGuardItem[] = scheduleData?.guards || [];
     return raw.filter(
       (g) => Boolean(g?.enabled) && (g?.lastStatus === 'PROM_ERROR' || g?.lastStatus === 'SSH_ERROR')
     );
   }, [scheduleData]);
 
-  if (isLoading || !data) {
+  const lastRunsList: DashboardRunItem[] = data?.lastRuns ?? [];
+
+  const recentRunsStats = useMemo(() => {
+    let passCount = 0;
+    let issueCount = 0;
+    for (const r of lastRunsList) {
+      const outcome = classifyRunOutcome(r);
+      if (outcome === 'issue') issueCount += 1;
+      else if (outcome === 'success') passCount += 1;
+    }
+    return { passCount, issueCount };
+  }, [lastRunsList]);
+
+  const filteredLastRuns = useMemo(() => {
+    const q = recentSearch.trim().toLowerCase();
+    return lastRunsList.filter((r) => {
+      if (recentFilter === 'ISSUES' && classifyRunOutcome(r) !== 'issue') return false;
+      if (recentFilter === 'SUCCESS' && classifyRunOutcome(r) !== 'success') return false;
+      if (!q) return true;
+      const meta = runStatusMeta(r.status, r.thresholdsFailed);
+      const idStr = String(r.id);
+      return (
+        idStr.includes(q) ||
+        `#${idStr}`.includes(q) ||
+        (r.scriptName || '').toLowerCase().includes(q) ||
+        (r.loadProfileName || '').toLowerCase().includes(q) ||
+        (r.conclusion || '').toLowerCase().includes(q) ||
+        (r.stopReason || '').toLowerCase().includes(q) ||
+        meta.label.toLowerCase().includes(q)
+      );
+    });
+  }, [lastRunsList, recentFilter, recentSearch]);
+
+  const handleRowNavigate = useCallback(
+    (path: string) => {
+      if (hasActiveTextSelection()) return;
+      navigate(path);
+    },
+    [navigate]
+  );
+
+  const handleRowKeyDown = useCallback(
+    (e: React.KeyboardEvent<HTMLElement>, path: string) => {
+      if (e.target !== e.currentTarget) return;
+      if (e.key === 'Enter' || e.key === ' ') {
+        e.preventDefault();
+        navigate(path);
+      }
+    },
+    [navigate]
+  );
+
+  if (isLoading && !data) {
     return <Spinner label="Загрузка обзора стенда…" />;
+  }
+
+  if (!data) {
+    const errMsg =
+      dashboardError instanceof Error
+        ? dashboardError.message
+        : 'Не удалось получить данные телеметрии стенда';
+    return (
+      <div className="space-y-4">
+        <PageHeader title="Обзор стенда" />
+        <Card className="border-rose-200/95 dark:border-rose-500/35 p-6">
+          <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-4">
+            <div className="flex items-start gap-3 min-w-0">
+              <span className="inline-flex h-9 w-9 shrink-0 items-center justify-center rounded-lg bg-rose-50 text-rose-600 ring-1 ring-inset ring-rose-200 dark:bg-rose-500/15 dark:text-rose-300 dark:ring-rose-400/30">
+                <AlertOctagon className="h-4.5 w-4.5" />
+              </span>
+              <div className="min-w-0">
+                <h2 className="text-sm font-semibold text-slate-900 dark:text-slate-100">
+                  Не удалось загрузить обзор стенда
+                </h2>
+                <p className="mt-0.5 text-xs text-slate-600 dark:text-slate-300 break-words">{errMsg}</p>
+              </div>
+            </div>
+            <Button
+              variant="primary"
+              size="sm"
+              loading={dashboardFetching}
+              onClick={handleManualRefresh}
+              className="shrink-0"
+            >
+              <RefreshCw className="h-3.5 w-3.5" />
+              Повторить загрузку
+            </Button>
+          </div>
+        </Card>
+      </div>
+    );
   }
 
   const {
@@ -335,7 +754,7 @@ export function DashboardPage() {
     lastRuns = [],
   } = data;
 
-  const missingFiles: { id: number; name: string }[] = summary.scriptsWithoutFiles || [];
+  const missingFiles: DashboardScriptRef[] = summary.scriptsWithoutFiles || [];
   const totalGen = Number(summary.totalGenerators || 0);
   const onlineGen = Number(summary.onlineGenerators || 0);
   const busyGen = Number(summary.busyGenerators || 0);
@@ -343,10 +762,10 @@ export function DashboardPage() {
   const unavailableGen = Math.max(0, totalGen - onlineGen);
   const problemsCount = Number(summary.problemsCount ?? problems.length);
 
-  const activeExecutingRuns: any[] = running.filter((r: any) => r.status !== 'QUEUED');
-  const queuedRuns: any[] = running.filter((r: any) => r.status === 'QUEUED');
+  const activeExecutingRuns: DashboardRunItem[] = running.filter((r) => r.status !== 'QUEUED');
+  const queuedRuns: DashboardRunItem[] = running.filter((r) => r.status === 'QUEUED');
 
-  const peakActiveCpu: number | null = activeExecutingRuns.reduce((acc: number | null, r: any) => {
+  const peakActiveCpu: number | null = activeExecutingRuns.reduce<number | null>((acc, r) => {
     if (typeof r.maxCpu !== 'number') return acc;
     return acc === null ? r.maxCpu : Math.max(acc, r.maxCpu);
   }, null);
@@ -357,32 +776,23 @@ export function DashboardPage() {
   const nextSlot = pendingSlots[0] || null;
   const totalQueueCount = queuedRuns.length + pendingSlots.length;
 
-  // Сводка SLA и итогов по последним завершённым прогонам
-  const terminalLastRuns: any[] = lastRuns.filter(
-    (r: any) => !['QUEUED', 'PREPARING', 'RUNNING', 'STOPPING'].includes(String(r.status || ''))
-  );
-  let recentPassCount = 0;
-  let recentFailOrSlaCount = 0;
-  for (const r of terminalLastRuns) {
-    const cv = conclusionVariant(r.conclusion);
-    const isStopped = ['STOPPED', 'CANCELLED', 'ABORTED'].includes(String(r.status || ''));
-    if (r.status === 'FAILED' || r.thresholdsFailed || r.degraded || cv === 'danger' || cv === 'warning') {
-      recentFailOrSlaCount += 1;
-    } else if (!isStopped && (r.status === 'FINISHED' || r.status === 'SUCCEEDED' || cv === 'success')) {
-      recentPassCount += 1;
-    }
-  }
+  const recentPassCount = recentRunsStats.passCount;
+  const recentFailOrSlaCount = recentRunsStats.issueCount;
 
-  const fallback24h = lastRuns.filter((r: any) => {
+  const fallback24h = lastRuns.filter((r) => {
     const ts = new Date(r.startedAt || r.queuedAt || 0).getTime();
-    return Number.isFinite(ts) && Date.now() - ts <= 24 * 3600 * 1000;
+    return Number.isFinite(ts) && nowMs - ts <= 24 * 3600 * 1000;
   }).length;
   const runs24hCount = scheduleData?.timeline ? timelineLookup.runs24hCount : fallback24h;
 
-  const recentFailedRuns: any[] = lastRuns.filter((r: any) => r.status === 'FAILED');
+  const recentFailedRuns: DashboardRunItem[] = lastRuns.filter((r) => r.status === 'FAILED');
 
   // Дедупликация проблемных генераторов (недоступен / перегрев CPU / дрейф версий)
-  type IssueGeneratorEntry = { id: number; name: string; reasons: { text: string; tone: 'danger' | 'warning' }[] };
+  type IssueGeneratorEntry = {
+    id: number;
+    name: string;
+    reasons: { text: string; tone: 'danger' | 'warning' }[];
+  };
   const issueGeneratorsMap = new Map<number, IssueGeneratorEntry>();
   const getIssueEntry = (g: { id: number; name: string }): IssueGeneratorEntry => {
     let entry = issueGeneratorsMap.get(g.id);
@@ -410,7 +820,7 @@ export function DashboardPage() {
       tone: 'warning',
     });
   }
-  const issueGenerators = Array.from(issueGeneratorsMap.values());
+  const issueGenerators: IssueGeneratorEntry[] = Array.from(issueGeneratorsMap.values());
 
   const hasOperationalDiagnostics =
     promNotConfigured ||
@@ -433,24 +843,43 @@ export function DashboardPage() {
             ? { tone: 'warning', pulse: false, label: 'Стенд с предупреждениями' }
             : { tone: 'success', pulse: false, label: 'Стенд готов' };
 
-  const handleStopRun = async (e: React.MouseEvent, r: any) => {
+  const isRefreshing = dashboardFetching || scheduleFetching;
+  const lastUpdatedTs = Math.max(dashboardUpdatedAt || 0, scheduleUpdatedAt || 0);
+  const lastUpdatedLabel = fmtTimeWithSec(lastUpdatedTs);
+  const pollWarningMessage =
+    dashboardIsError && dashboardError instanceof Error
+      ? dashboardError.message
+      : scheduleIsError && scheduleError instanceof Error
+        ? scheduleError.message
+        : dashboardIsError || scheduleIsError
+          ? 'Потеряна связь при фоновом обновлении'
+          : null;
+
+  const recentFilterOptions: SegmentedOption<RecentRunsFilter>[] = [
+    { value: 'ALL', label: 'Все', count: lastRuns.length },
+    { value: 'ISSUES', label: 'С нарушениями и ошибками', count: recentFailOrSlaCount },
+    { value: 'SUCCESS', label: 'Успешные', count: recentPassCount },
+  ];
+
+  const handleStopRun = async (e: React.MouseEvent, r: DashboardRunItem) => {
     e.stopPropagation();
+    const runId = Number(r.id);
     const isQueued = r.status === 'QUEUED';
     const ok = await confirm({
-      title: isQueued ? `Отменить запуск #${r.id}?` : `Остановить прогон #${r.id}?`,
+      title: isQueued ? `Отменить запуск #${runId}?` : `Остановить прогон #${runId}?`,
       message: isQueued
-        ? `Прогон «${r.scriptName}» будет снят с ожидания генераторов.`
-        : `Нагрузочный тест «${r.scriptName}» будет принудительно остановлен на всех генераторах.`,
+        ? `Прогон «${r.scriptName || `#${runId}`}» будет снят с ожидания генераторов.`
+        : `Нагрузочный тест «${r.scriptName || `#${runId}`}» будет принудительно остановлен на всех генераторах.`,
       confirmText: isQueued ? 'Снять из очереди' : 'Остановить тест',
       variant: 'danger',
     });
     if (!ok) return;
-    stopRunMut.mutate(Number(r.id));
+    stopRunMut.mutate(runId);
   };
 
   return (
     <div className="space-y-4">
-      {/* 1. Компактная инженерная шапка со статусом стенда */}
+      {/* 1. Компактная инженерная шапка со статусом стенда и ручным обновлением */}
       <PageHeader
         title="Обзор стенда"
         badge={
@@ -466,21 +895,55 @@ export function DashboardPage() {
             {mainProm && (
               <>
                 <span className="text-slate-300 dark:text-slate-600">·</span>
-                <span
-                  className={
-                    mainProm.queryable
-                      ? 'text-emerald-600 dark:text-emerald-400'
-                      : 'text-amber-600 dark:text-amber-400'
-                  }
-                >
-                  Prometheus {mainProm.queryable ? 'ОК' : 'не настроен'}
-                </span>
+                {!mainProm.queryable && isAdmin ? (
+                  <Link
+                    to="/settings"
+                    className="text-amber-600 hover:underline dark:text-amber-400"
+                    title="Открыть настройки Prometheus"
+                  >
+                    Prometheus не настроен
+                  </Link>
+                ) : (
+                  <span
+                    className={
+                      mainProm.queryable
+                        ? 'text-emerald-600 dark:text-emerald-400'
+                        : 'text-amber-600 dark:text-amber-400'
+                    }
+                  >
+                    Prometheus {mainProm.queryable ? 'ОК' : 'не настроен'}
+                  </span>
+                )}
               </>
             )}
           </span>
         }
         actions={
           <>
+            <div className="inline-flex items-center gap-2">
+              {lastUpdatedLabel && (
+                <span
+                  className="hidden sm:inline text-[11px] text-slate-400 dark:text-slate-500 tabular-nums"
+                  title="Время последнего обновления данных стенда"
+                >
+                  Обновлено {lastUpdatedLabel}
+                </span>
+              )}
+              <Button
+                variant="outline"
+                size="sm"
+                onClick={handleManualRefresh}
+                disabled={isRefreshing}
+                title={
+                  lastUpdatedLabel
+                    ? `Обновить телеметрию стенда (последнее обновление в ${lastUpdatedLabel})`
+                    : 'Обновить телеметрию стенда'
+                }
+              >
+                <RefreshCw className={cn('h-3.5 w-3.5', isRefreshing && 'animate-spin text-indigo-600 dark:text-indigo-400')} />
+                Обновить
+              </Button>
+            </div>
             <Link to="/schedule">
               <Button variant="outline" size="sm">
                 <Calendar className="h-3.5 w-3.5" />
@@ -511,25 +974,33 @@ export function DashboardPage() {
         }
       />
 
-      {/* 2. Полоса KPI телеметрии */}
+      {/* 2. Полоса интерактивных KPI-плиток телеметрии (0 тупиковых метрик) */}
       <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-4 gap-3">
-        <Link to="/runs" className="block group">
+        <Link
+          to="/runs"
+          aria-label="Активные запуски — открыть журнал запусков"
+          title="Перейти в журнал запусков"
+          className="block group rounded-xl focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-indigo-500/45"
+        >
           <KpiTile
-            className="h-full group-hover:border-indigo-300 dark:group-hover:border-indigo-500/50"
+            className="h-full transition-all duration-150 group-hover:border-indigo-300 group-hover:bg-slate-50/45 group-hover:shadow-xs dark:group-hover:border-indigo-500/55 dark:group-hover:bg-[#151e30]"
             label="Активные запуски"
             tone={activeExecutingRuns.length > 0 ? 'success' : queuedRuns.length > 0 ? 'accent' : 'neutral'}
             activePulse={activeExecutingRuns.length > 0}
             value={activeExecutingRuns.length}
             rightSlot={
-              peakActiveCpu !== null ? (
-                <Badge variant={peakActiveCpu > 80 ? 'danger' : 'info'}>
-                  пик CPU {Math.round(peakActiveCpu)}%
-                </Badge>
-              ) : (
-                <span className="text-[11px] font-medium text-slate-400 group-hover:text-indigo-600 dark:group-hover:text-indigo-400 transition-colors">
-                  Журнал →
-                </span>
-              )
+              <span className="inline-flex items-center gap-1">
+                {peakActiveCpu !== null ? (
+                  <Badge variant={peakActiveCpu > 80 ? 'danger' : 'info'}>
+                    пик CPU {Math.round(peakActiveCpu)}%
+                  </Badge>
+                ) : (
+                  <span className="text-[11px] font-medium text-slate-400 group-hover:text-indigo-600 dark:group-hover:text-indigo-400 transition-colors">
+                    Журнал
+                  </span>
+                )}
+                <ArrowUpRight className="h-3.5 w-3.5 text-slate-300 group-hover:text-indigo-600 group-hover:translate-x-0.5 group-hover:-translate-y-0.5 group-focus-visible:text-indigo-600 dark:text-slate-600 dark:group-hover:text-indigo-400 transition-all shrink-0" />
+              </span>
             }
             meta={
               <div className="flex items-center justify-between gap-2">
@@ -540,9 +1011,14 @@ export function DashboardPage() {
           />
         </Link>
 
-        <Link to="/generators" className="block group">
+        <Link
+          to="/generators"
+          aria-label="Пул генераторов — открыть управление генераторами"
+          title="Перейти к пулу генераторов"
+          className="block group rounded-xl focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-indigo-500/45"
+        >
           <KpiTile
-            className="h-full group-hover:border-indigo-300 dark:group-hover:border-indigo-500/50"
+            className="h-full transition-all duration-150 group-hover:border-indigo-300 group-hover:bg-slate-50/45 group-hover:shadow-xs dark:group-hover:border-indigo-500/55 dark:group-hover:bg-[#151e30]"
             label="Пул генераторов"
             tone={
               totalGen === 0
@@ -560,8 +1036,11 @@ export function DashboardPage() {
               </span>
             }
             rightSlot={
-              <span className="text-[11px] font-medium text-emerald-600 dark:text-emerald-400 tabular-nums">
-                {freeGen} своб.
+              <span className="inline-flex items-center gap-1">
+                <span className="text-[11px] font-medium text-emerald-600 dark:text-emerald-400 tabular-nums">
+                  {freeGen} своб.
+                </span>
+                <ArrowUpRight className="h-3.5 w-3.5 text-slate-300 group-hover:text-indigo-600 group-hover:translate-x-0.5 group-hover:-translate-y-0.5 group-focus-visible:text-indigo-600 dark:text-slate-600 dark:group-hover:text-indigo-400 transition-all shrink-0" />
               </span>
             }
             meta={
@@ -600,9 +1079,14 @@ export function DashboardPage() {
           />
         </Link>
 
-        <Link to="/schedule" className="block group">
+        <Link
+          to="/schedule"
+          aria-label="Очередь и расписание — открыть расписание запусков"
+          title="Перейти в очередь и расписание"
+          className="block group rounded-xl focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-indigo-500/45"
+        >
           <KpiTile
-            className="h-full group-hover:border-indigo-300 dark:group-hover:border-indigo-500/50"
+            className="h-full transition-all duration-150 group-hover:border-indigo-300 group-hover:bg-slate-50/45 group-hover:shadow-xs dark:group-hover:border-indigo-500/55 dark:group-hover:bg-[#151e30]"
             label="Очередь и расписание"
             tone={
               isSchedulePaused || guardErrors.length > 0
@@ -613,21 +1097,26 @@ export function DashboardPage() {
             }
             value={totalQueueCount}
             rightSlot={
-              isSchedulePaused ? (
-                <Badge variant="warning" dot>
-                  Пауза
-                </Badge>
-              ) : guardErrors.length > 0 ? (
-                <Badge variant="danger" dot>
-                  Guard ({guardErrors.length})
-                </Badge>
-              ) : nextSlot?.runAt ? (
-                <span className="text-[11px] font-medium text-indigo-600 dark:text-indigo-300 tabular-nums">
-                  {fmtShortDate(nextSlot.runAt)}
-                </span>
-              ) : (
-                <span className="text-[11px] text-slate-400">Пусто</span>
-              )
+              <span className="inline-flex items-center gap-1">
+                {isSchedulePaused ? (
+                  <Badge variant="warning" dot>
+                    Пауза
+                  </Badge>
+                ) : guardErrors.length > 0 ? (
+                  <Badge variant="danger" dot>
+                    Guard ({guardErrors.length})
+                  </Badge>
+                ) : nextSlot?.runAt ? (
+                  <span className="text-[11px] font-medium text-indigo-600 dark:text-indigo-300 tabular-nums">
+                    {fmtShortDate(nextSlot.runAt)}
+                  </span>
+                ) : (
+                  <span className="text-[11px] text-slate-400 group-hover:text-indigo-600 dark:group-hover:text-indigo-400 transition-colors">
+                    Пусто
+                  </span>
+                )}
+                <ArrowUpRight className="h-3.5 w-3.5 text-slate-300 group-hover:text-indigo-600 group-hover:translate-x-0.5 group-hover:-translate-y-0.5 group-focus-visible:text-indigo-600 dark:text-slate-600 dark:group-hover:text-indigo-400 transition-all shrink-0" />
+              </span>
             }
             meta={
               isSchedulePaused ? (
@@ -655,15 +1144,23 @@ export function DashboardPage() {
           />
         </Link>
 
-        <Link to="/scripts" className="block group">
+        <Link
+          to="/scripts"
+          aria-label="Скрипты и SLA — открыть каталог скриптов"
+          title="Перейти в каталог нагрузочных скриптов"
+          className="block group rounded-xl focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-indigo-500/45"
+        >
           <KpiTile
-            className="h-full group-hover:border-indigo-300 dark:group-hover:border-indigo-500/50"
+            className="h-full transition-all duration-150 group-hover:border-indigo-300 group-hover:bg-slate-50/45 group-hover:shadow-xs dark:group-hover:border-indigo-500/55 dark:group-hover:bg-[#151e30]"
             label="Скрипты и SLA"
             tone={missingFiles.length > 0 ? 'danger' : recentFailOrSlaCount > 0 ? 'warning' : 'neutral'}
             value={summary.scriptsCount ?? 0}
             rightSlot={
-              <span className="text-[11px] font-medium text-slate-500 dark:text-slate-400 tabular-nums">
-                за 24ч: {runs24hCount}
+              <span className="inline-flex items-center gap-1">
+                <span className="text-[11px] font-medium text-slate-500 dark:text-slate-400 tabular-nums">
+                  за 24ч: {runs24hCount}
+                </span>
+                <ArrowUpRight className="h-3.5 w-3.5 text-slate-300 group-hover:text-indigo-600 group-hover:translate-x-0.5 group-hover:-translate-y-0.5 group-focus-visible:text-indigo-600 dark:text-slate-600 dark:group-hover:text-indigo-400 transition-all shrink-0" />
               </span>
             }
             meta={
@@ -710,9 +1207,58 @@ export function DashboardPage() {
         </Link>
       </div>
 
-      {/* 3A. Компактная полоса блокеров и диагностики (показывается только при реальных отклонениях) */}
-      {(missingFiles.length > 0 || hasOperationalDiagnostics) && (
+      {/* 3A. Компактная полоса ошибок действий, фонового опроса, блокеров и диагностики */}
+      {(actionError !== null ||
+        pollWarningMessage !== null ||
+        missingFiles.length > 0 ||
+        hasOperationalDiagnostics) && (
         <div className="space-y-2">
+          {actionError && (
+            <div
+              role="alert"
+              className="rounded-lg border border-rose-300/95 bg-rose-50/90 px-3.5 py-2 text-xs text-rose-950 dark:border-rose-500/45 dark:bg-rose-500/15 dark:text-rose-100 flex flex-wrap items-center justify-between gap-2"
+            >
+              <div className="flex flex-wrap items-center gap-x-2 gap-y-1 min-w-0">
+                <AlertOctagon className="h-3.5 w-3.5 text-rose-600 dark:text-rose-400 shrink-0" />
+                <span className="font-semibold">{actionError.title}:</span>
+                <span className="text-rose-800 dark:text-rose-200 break-words">{actionError.message}</span>
+              </div>
+              <div className="flex items-center gap-1.5 shrink-0 ml-auto">
+                <Button variant="outline" size="xs" onClick={actionError.onRetry}>
+                  <RotateCw className="h-3 w-3" />
+                  {actionError.retryLabel}
+                </Button>
+                <button
+                  type="button"
+                  onClick={() => setActionError(null)}
+                  aria-label="Скрыть уведомление об ошибке"
+                  title="Закрыть"
+                  className="rounded-md p-1 text-rose-600 hover:bg-rose-100 dark:text-rose-300 dark:hover:bg-rose-500/25 cursor-pointer transition-colors"
+                >
+                  <X className="h-3.5 w-3.5" />
+                </button>
+              </div>
+            </div>
+          )}
+
+          {pollWarningMessage && (
+            <div
+              role="status"
+              className="rounded-lg border border-amber-200/95 bg-amber-50/75 px-3.5 py-2 text-xs text-amber-950 dark:border-amber-500/35 dark:bg-amber-500/10 dark:text-amber-100 flex flex-wrap items-center justify-between gap-2"
+            >
+              <div className="flex items-center gap-2 min-w-0">
+                <AlertTriangle className="h-3.5 w-3.5 text-amber-600 dark:text-amber-400 shrink-0" />
+                <span className="truncate">
+                  Фоновое обновление временно недоступно ({pollWarningMessage}). Показаны последние полученные данные.
+                </span>
+              </div>
+              <Button variant="outline" size="xs" loading={isRefreshing} onClick={handleManualRefresh}>
+                <RefreshCw className="h-3 w-3" />
+                Повторить
+              </Button>
+            </div>
+          )}
+
           {missingFiles.length > 0 && (
             <div className="rounded-lg border border-rose-200/95 bg-rose-50/75 px-3.5 py-2 text-xs text-rose-900 dark:border-rose-500/35 dark:bg-rose-500/10 dark:text-rose-200 flex flex-wrap items-center gap-x-2 gap-y-1">
               <AlertOctagon className="h-3.5 w-3.5 text-rose-600 dark:text-rose-400 shrink-0" />
@@ -748,7 +1294,10 @@ export function DashboardPage() {
                   <span className="inline-flex items-center gap-1.5">
                     <span>Prometheus не настроен</span>
                     {isAdmin && (
-                      <Link to="/settings" className="font-semibold text-indigo-700 dark:text-indigo-300 hover:underline">
+                      <Link
+                        to="/settings"
+                        className="font-semibold text-indigo-700 dark:text-indigo-300 hover:underline"
+                      >
                         Настройки →
                       </Link>
                     )}
@@ -767,18 +1316,34 @@ export function DashboardPage() {
                   </span>
                 )}
 
-                {problems.length > 0 && <span>{pluralGenWarning(problems.length)}</span>}
+                {problems.length > 0 && (
+                  <button
+                    type="button"
+                    onClick={() => setAttnOpen((v) => !v)}
+                    className="hover:underline cursor-pointer text-left"
+                  >
+                    {pluralGenWarning(problems.length)}
+                  </button>
+                )}
 
                 {hot.length > 0 && (
-                  <span className="text-rose-700 dark:text-rose-300 font-medium">
+                  <button
+                    type="button"
+                    onClick={() => setAttnOpen((v) => !v)}
+                    className="text-rose-700 dark:text-rose-300 font-medium hover:underline cursor-pointer"
+                  >
                     CPU &gt; 80%: {hot.length}
-                  </span>
+                  </button>
                 )}
 
                 {drift.length > 0 && (
-                  <span>
+                  <button
+                    type="button"
+                    onClick={() => setAttnOpen((v) => !v)}
+                    className="hover:underline cursor-pointer"
+                  >
                     Дрейф версий агента/k6: {drift.length}
-                  </span>
+                  </button>
                 )}
 
                 {recentFailedRuns.length > 0 && (
@@ -801,6 +1366,7 @@ export function DashboardPage() {
                   {issueGenerators.length > 0 && (
                     <button
                       type="button"
+                      aria-expanded={attnOpen}
                       onClick={() => setAttnOpen((v) => !v)}
                       className="inline-flex items-center gap-1 font-medium text-amber-800 dark:text-amber-200 hover:underline cursor-pointer"
                     >
@@ -809,7 +1375,10 @@ export function DashboardPage() {
                     </button>
                   )}
                   {drift.length > 0 && canEdit && (
-                    <Link to="/deployments" className="font-medium text-indigo-700 dark:text-indigo-300 hover:underline">
+                    <Link
+                      to="/deployments"
+                      className="font-medium text-indigo-700 dark:text-indigo-300 hover:underline"
+                    >
                       Обновить агенты →
                     </Link>
                   )}
@@ -818,20 +1387,33 @@ export function DashboardPage() {
 
               {attnOpen && issueGenerators.length > 0 && (
                 <div className="mt-2 pt-2 border-t border-amber-200/80 dark:border-amber-500/25 grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-3 gap-1.5">
-                  {issueGenerators.map((g) => (
-                    <div key={g.id} className="flex items-center gap-1.5 min-w-0">
+                  {issueGenerators.map((g) => {
+                    const hasDanger = g.reasons.some((reason) => reason.tone === 'danger');
+                    return (
                       <Link
+                        key={g.id}
                         to={`/generators/${g.id}`}
-                        className="font-semibold text-indigo-700 dark:text-indigo-300 hover:underline truncate"
+                        className="flex items-center justify-between gap-2 rounded-md border border-amber-200/70 bg-white/70 px-2.5 py-1 hover:border-indigo-300 hover:bg-white dark:border-amber-500/25 dark:bg-[#141c2b] dark:hover:border-indigo-400/50 dark:hover:bg-[#1a2438] transition-colors min-w-0"
                       >
-                        {g.name}
+                        <span className="inline-flex items-center gap-1.5 min-w-0">
+                          <StatusDot tone={hasDanger ? 'danger' : 'warning'} />
+                          <span className="font-semibold text-indigo-700 dark:text-indigo-300 truncate">
+                            {g.name}
+                          </span>
+                        </span>
+                        <span
+                          className={cn(
+                            'truncate text-[11px]',
+                            hasDanger
+                              ? 'text-rose-700 dark:text-rose-300 font-medium'
+                              : 'text-slate-600 dark:text-slate-300'
+                          )}
+                        >
+                          {g.reasons.map((r) => r.text).join(' · ')}
+                        </span>
                       </Link>
-                      <span className="text-slate-400">—</span>
-                      <span className="truncate text-slate-700 dark:text-slate-300">
-                        {g.reasons.map((r) => r.text).join(' · ')}
-                      </span>
-                    </div>
-                  ))}
+                    );
+                  })}
                 </div>
               )}
             </div>
@@ -890,10 +1472,12 @@ export function DashboardPage() {
           </CardHeader>
 
           <div className="divide-y divide-slate-100 dark:divide-[#1e283c]">
-            {running.map((r: any) => {
+            {running.map((r) => {
+              const runId = Number(r.id);
+              const runPath = `/runs/${runId}`;
               const meta = runStatusMeta(r.status, r.thresholdsFailed);
               const pct = Math.min(100, Math.max(0, Number(r.progressPct || 0)));
-              const targetGenNames = timelineLookup.genNamesByRun.get(Number(r.id));
+              const targetGenNames = timelineLookup.genNamesByRun.get(runId);
               const phaseLabel = r.initializing
                 ? `Инициализация · ${fmtClock(r.initElapsedSec)}`
                 : [
@@ -907,18 +1491,21 @@ export function DashboardPage() {
 
               return (
                 <div
-                  key={r.id}
-                  onClick={() => navigate(`/runs/${r.id}`)}
-                  className="px-4 py-3 hover:bg-slate-50/80 dark:hover:bg-[#161f31] cursor-pointer transition-colors flex flex-col md:flex-row md:items-center justify-between gap-3"
+                  key={runId}
+                  role="link"
+                  tabIndex={0}
+                  onClick={() => handleRowNavigate(runPath)}
+                  onKeyDown={(e) => handleRowKeyDown(e, runPath)}
+                  className="px-4 py-3 hover:bg-slate-50/80 dark:hover:bg-[#161f31] focus-visible:outline-none focus-visible:bg-indigo-50/40 dark:focus-visible:bg-indigo-500/10 cursor-pointer transition-colors flex flex-col md:flex-row md:items-center justify-between gap-3"
                 >
                   <div className="min-w-0 flex-1 space-y-1">
                     <div className="flex flex-wrap items-center gap-2">
                       <Link
-                        to={`/runs/${r.id}`}
+                        to={runPath}
                         onClick={(e) => e.stopPropagation()}
                         className="font-mono text-xs font-semibold text-indigo-600 hover:underline tabular-nums"
                       >
-                        #{r.id}
+                        #{runId}
                       </Link>
                       <span className="text-sm font-semibold text-slate-900 dark:text-slate-100 truncate">
                         {r.scriptName}
@@ -931,7 +1518,7 @@ export function DashboardPage() {
                         {meta.label}
                       </Badge>
                       {r.live && <Badge variant="purple">Live</Badge>}
-                      {r.offlineCount > 0 && (
+                      {(r.offlineCount ?? 0) > 0 && (
                         <Badge variant="warning">нет связи: {r.offlineCount}</Badge>
                       )}
                     </div>
@@ -949,7 +1536,7 @@ export function DashboardPage() {
                           <span>·</span>
                           <span
                             className={
-                              r.hotCount > 0
+                              (r.hotCount ?? 0) > 0
                                 ? 'font-semibold text-rose-600 dark:text-rose-400'
                                 : 'text-slate-600 dark:text-slate-300'
                             }
@@ -975,7 +1562,7 @@ export function DashboardPage() {
                         <div className="flex items-center justify-between gap-2 text-[11px] tabular-nums">
                           <span className="text-slate-500 dark:text-slate-400 truncate">{phaseLabel}</span>
                           <span className="font-mono font-medium text-slate-700 dark:text-slate-200 shrink-0">
-                            {fmtClock(r.elapsedSec)} / {r.totalSec > 0 ? fmtClock(r.totalSec) : '—'} ({pct}%)
+                            {fmtClock(r.elapsedSec)} / {(r.totalSec ?? 0) > 0 ? fmtClock(r.totalSec) : '—'} ({pct}%)
                           </span>
                         </div>
                         <div className="h-1.5 w-full rounded-full bg-slate-100 dark:bg-[#1c263a] overflow-hidden">
@@ -995,13 +1582,17 @@ export function DashboardPage() {
                     )}
                   </div>
 
-                  <div className="flex items-center justify-end gap-1.5 shrink-0" onClick={(e) => e.stopPropagation()}>
+                  <div
+                    className="flex items-center justify-end gap-1.5 shrink-0"
+                    onClick={(e) => e.stopPropagation()}
+                    onKeyDown={(e) => e.stopPropagation()}
+                  >
                     {canEdit && r.canStop && r.status !== 'STOPPING' && (
                       <Button
                         variant="outline"
                         size="xs"
-                        loading={stoppingIds.has(r.id)}
-                        onClick={(e) => handleStopRun(e, r)}
+                        loading={stoppingIds.has(runId)}
+                        onClick={(e) => void handleStopRun(e, r)}
                         className="text-rose-600 hover:bg-rose-50 hover:border-rose-200 dark:text-rose-300 dark:hover:bg-rose-500/15"
                         title={r.status === 'QUEUED' ? 'Снять прогон из очереди' : 'Остановить прогон'}
                       >
@@ -1009,7 +1600,7 @@ export function DashboardPage() {
                         Стоп
                       </Button>
                     )}
-                    <Link to={`/runs/${r.id}`}>
+                    <Link to={runPath}>
                       <Button variant="secondary" size="xs">
                         Открыть →
                       </Button>
@@ -1024,27 +1615,65 @@ export function DashboardPage() {
 
       {/* 3C. Двухколоночное рабочее пространство 8 / 4 */}
       <div className="grid grid-cols-1 lg:grid-cols-12 gap-4 items-start">
-        {/* Левая колонка: Последние запуски */}
+        {/* Левая колонка: Последние запуски с быстрым фильтром и поиском */}
         <div className="lg:col-span-8">
           <Card className="overflow-visible">
-            <CardHeader>
-              <div className="flex items-baseline gap-2 min-w-0">
-                <h2 className="text-sm font-semibold text-slate-900 dark:text-slate-100">Последние запуски</h2>
-                <span className="text-xs text-slate-500 dark:text-slate-400 tabular-nums">
-                  {lastRuns.length} из {summary.runsCount ?? lastRuns.length}
-                </span>
+            <CardHeader className="flex-col items-stretch gap-2.5">
+              <div className="flex flex-wrap items-center justify-between gap-2">
+                <div className="flex items-baseline gap-2 min-w-0">
+                  <h2 className="text-sm font-semibold text-slate-900 dark:text-slate-100">
+                    Последние запуски
+                  </h2>
+                  <span className="text-xs text-slate-500 dark:text-slate-400 tabular-nums">
+                    {filteredLastRuns.length === lastRuns.length
+                      ? `${lastRuns.length} из ${summary.runsCount ?? lastRuns.length}`
+                      : `${filteredLastRuns.length} из ${lastRuns.length} (всего ${summary.runsCount ?? lastRuns.length})`}
+                  </span>
+                </div>
+                <div className="flex items-center gap-3 shrink-0">
+                  <Link
+                    to="/runs/compare"
+                    className="text-xs font-medium text-slate-500 hover:text-indigo-600 dark:text-slate-400 dark:hover:text-indigo-300"
+                  >
+                    Сравнение
+                  </Link>
+                  <Link to="/runs" className="text-xs font-medium text-indigo-600 hover:underline">
+                    Все запуски →
+                  </Link>
+                </div>
               </div>
-              <div className="flex items-center gap-3 shrink-0">
-                <Link
-                  to="/runs/compare"
-                  className="text-xs font-medium text-slate-500 hover:text-indigo-600 dark:text-slate-400 dark:hover:text-indigo-300"
-                >
-                  Сравнение
-                </Link>
-                <Link to="/runs" className="text-xs font-medium text-indigo-600 hover:underline">
-                  Все запуски →
-                </Link>
-              </div>
+
+              {lastRuns.length > 0 && (
+                <div className="flex flex-wrap items-center justify-between gap-2">
+                  <SegmentedControl<RecentRunsFilter>
+                    size="xs"
+                    value={recentFilter}
+                    onChange={setRecentFilter}
+                    options={recentFilterOptions}
+                  />
+
+                  <div className="relative w-full sm:w-48">
+                    <Search className="pointer-events-none absolute left-2.5 top-1/2 -translate-y-1/2 h-3 w-3 text-slate-400" />
+                    <Input
+                      value={recentSearch}
+                      onChange={(e: React.ChangeEvent<HTMLInputElement>) => setRecentSearch(e.target.value)}
+                      placeholder="Фильтр: #ID, скрипт…"
+                      aria-label="Быстрый поиск по последним запускам"
+                      className="h-7 pl-7 pr-6 py-1 text-xs"
+                    />
+                    {recentSearch && (
+                      <button
+                        type="button"
+                        onClick={() => setRecentSearch('')}
+                        aria-label="Очистить быстрый поиск"
+                        className="absolute right-2 top-1/2 -translate-y-1/2 text-slate-400 hover:text-slate-700 dark:hover:text-slate-200 cursor-pointer"
+                      >
+                        <X className="h-3 w-3" />
+                      </button>
+                    )}
+                  </div>
+                </div>
+              )}
             </CardHeader>
 
             {lastRuns.length === 0 ? (
@@ -1062,6 +1691,38 @@ export function DashboardPage() {
                   ) : undefined
                 }
               />
+            ) : filteredLastRuns.length === 0 ? (
+              <EmptyState
+                title={
+                  recentFilter === 'ISSUES' && !recentSearch.trim()
+                    ? 'Нарушений SLA и ошибок в последних запусках нет'
+                    : 'Среди последних запусков совпадений не найдено'
+                }
+                description={
+                  recentFilter === 'ISSUES' && !recentSearch.trim()
+                    ? 'Все недавние завершённые прогоны уложились в пороги SLA без ошибок выполнения.'
+                    : 'Сбросьте быстрый фильтр или перейдите в полный журнал запусков для поиска по всей истории.'
+                }
+                action={
+                  <div className="flex flex-wrap items-center justify-center gap-2">
+                    <Button
+                      variant="secondary"
+                      size="xs"
+                      onClick={() => {
+                        setRecentFilter('ALL');
+                        setRecentSearch('');
+                      }}
+                    >
+                      Показать все ({lastRuns.length})
+                    </Button>
+                    <Link to="/runs">
+                      <Button variant="outline" size="xs">
+                        Полный журнал запусков →
+                      </Button>
+                    </Link>
+                  </div>
+                }
+              />
             ) : (
               <div className="overflow-x-auto">
                 <table className="w-full text-sm">
@@ -1076,22 +1737,26 @@ export function DashboardPage() {
                     </tr>
                   </thead>
                   <tbody className="divide-y divide-slate-100 dark:divide-[#1e283c]">
-                    {lastRuns.map((r: any) => {
+                    {filteredLastRuns.map((r) => {
+                      const runId = Number(r.id);
+                      const runPath = `/runs/${runId}`;
                       const meta = runStatusMeta(r.status, r.thresholdsFailed);
                       return (
                         <tr
-                          key={r.id}
-                          onClick={() => navigate(`/runs/${r.id}`)}
-                          className="hover:bg-slate-50/80 cursor-pointer transition-colors"
+                          key={runId}
+                          tabIndex={0}
+                          onClick={() => handleRowNavigate(runPath)}
+                          onKeyDown={(e) => handleRowKeyDown(e, runPath)}
+                          className="hover:bg-slate-50/80 dark:hover:bg-[#161f31] focus-visible:outline-none focus-visible:bg-indigo-50/40 dark:focus-visible:bg-indigo-500/10 cursor-pointer transition-colors group"
                         >
                           <td className="px-3.5 py-2.5 whitespace-nowrap align-middle">
                             <div className="flex items-center gap-1.5">
                               <Link
-                                to={`/runs/${r.id}`}
+                                to={runPath}
                                 onClick={(e) => e.stopPropagation()}
-                                className="font-mono text-xs font-semibold text-indigo-600 hover:underline tabular-nums"
+                                className="font-mono text-xs font-semibold text-indigo-600 group-hover:underline hover:underline tabular-nums"
                               >
-                                #{r.id}
+                                #{runId}
                               </Link>
                               {r.baseline && (
                                 <span
@@ -1105,7 +1770,7 @@ export function DashboardPage() {
                           </td>
 
                           <td className="px-3 py-2.5 align-middle max-w-[260px]">
-                            <div className="font-medium text-slate-900 dark:text-slate-100 truncate">
+                            <div className="font-medium text-slate-900 group-hover:text-indigo-600 dark:text-slate-100 dark:group-hover:text-indigo-300 truncate transition-colors">
                               {r.scriptName || '—'}
                             </div>
                             <div className="text-[11px] text-slate-500 dark:text-slate-400 truncate">
@@ -1121,7 +1786,7 @@ export function DashboardPage() {
                           </td>
 
                           <td className="px-3 py-2.5 text-xs text-slate-600 dark:text-slate-300 whitespace-nowrap tabular-nums align-middle">
-                            {fmtRunDur(r.startedAt, r.finishedAt)}
+                            {fmtRunDur(r.startedAt, r.finishedAt, nowMs)}
                           </td>
 
                           <td className="px-3 py-2.5 align-middle">
@@ -1152,9 +1817,13 @@ export function DashboardPage() {
                               </span>
                               {canEdit && r.scriptId != null && (
                                 <RequeueSplitButton
-                                  runId={r.id}
-                                  pending={requeueingIds.has(r.id)}
-                                  onRequeue={(runId, position) => requeueMut.mutate({ runId, position })}
+                                  runId={runId}
+                                  scriptId={Number(r.scriptId)}
+                                  pending={requeueingIds.has(runId)}
+                                  onRequeue={(targetRunId, position) =>
+                                    requeueMut.mutate({ runId: targetRunId, position })
+                                  }
+                                  onConfigureRun={(sid, rid) => navigate(`/scripts/${sid}/run?fromRun=${rid}`)}
                                 />
                               )}
                             </div>
@@ -1204,7 +1873,9 @@ export function DashboardPage() {
               />
             ) : (
               <ul className="divide-y divide-slate-100 dark:divide-[#1e283c]">
-                {generators.map((g: any) => {
+                {generators.map((g) => {
+                  const genId = Number(g.id);
+                  const genPath = `/generators/${genId}`;
                   const isBusy = g.status === 'ONLINE' && Boolean(g.busy);
                   const isOk = g.status === 'ONLINE' && !g.busy && !g.maintenance;
                   const dotTone: 'neutral' | 'success' | 'warning' | 'danger' | 'info' = isBusy
@@ -1226,26 +1897,42 @@ export function DashboardPage() {
                           ? 'warning'
                           : 'danger';
 
-                  const busyRuns = timelineLookup.busyRunIdsByGen.get(Number(g.id)) || [];
+                  const timelineBusyRuns = timelineLookup.busyRunIdsByGen.get(genId) || [];
+                  const busyRuns =
+                    timelineBusyRuns.length > 0 ? timelineBusyRuns : extractGeneratorRunIds(g);
                   const hasTelemetry = g.cpu != null || g.memPct != null;
                   const cpuVal = g.cpu != null ? Math.min(100, Math.max(0, Math.round(g.cpu))) : null;
                   const memVal = g.memPct != null ? Math.min(100, Math.max(0, Math.round(g.memPct))) : null;
 
                   return (
-                    <li key={g.id} className="px-3.5 py-2.5 space-y-1.5">
+                    <li
+                      key={genId}
+                      role="link"
+                      tabIndex={0}
+                      onClick={() => handleRowNavigate(genPath)}
+                      onKeyDown={(e) => handleRowKeyDown(e, genPath)}
+                      className="px-3.5 py-2.5 space-y-1.5 hover:bg-slate-50/80 dark:hover:bg-[#161f31] focus-visible:outline-none focus-visible:bg-indigo-50/40 dark:focus-visible:bg-indigo-500/10 cursor-pointer transition-colors group"
+                    >
                       <div className="flex items-center justify-between gap-2">
                         <div className="flex items-center gap-2 min-w-0">
                           <StatusDot tone={dotTone} pulse={isBusy} />
                           <Link
-                            to={`/generators/${g.id}`}
-                            className="text-xs font-semibold text-slate-900 hover:text-indigo-600 dark:text-slate-100 dark:hover:text-indigo-300 truncate"
+                            to={genPath}
+                            onClick={(e) => e.stopPropagation()}
+                            className="text-xs font-semibold text-slate-900 group-hover:text-indigo-600 hover:underline dark:text-slate-100 dark:group-hover:text-indigo-300 truncate transition-colors"
                           >
                             {g.name}
                           </Link>
                         </div>
 
                         {isBusy && busyRuns.length > 0 ? (
-                          <Link to={`/runs/${busyRuns[0]}`} className="shrink-0">
+                          <Link
+                            to={`/runs/${busyRuns[0]}`}
+                            onClick={(e) => e.stopPropagation()}
+                            onKeyDown={(e) => e.stopPropagation()}
+                            title={`Открыть активный прогон #${busyRuns[0]}`}
+                            className="shrink-0"
+                          >
                             <Badge variant="info" dot pulse className="hover:ring-indigo-400">
                               #{busyRuns[0]}
                               {busyRuns.length > 1 ? ` +${busyRuns.length - 1}` : ''}
@@ -1256,7 +1943,7 @@ export function DashboardPage() {
                             {g.maintenance
                               ? 'обслуживание'
                               : g.busy
-                                ? `занят${g.activeRuns > 1 ? ` (${g.activeRuns})` : ''}`
+                                ? `занят${(g.activeRuns ?? 0) > 1 ? ` (${g.activeRuns})` : ''}`
                                 : g.statusLabel || g.status}
                           </Badge>
                         )}
@@ -1324,7 +2011,13 @@ export function DashboardPage() {
                           <div>
                             <div className="flex items-center justify-between text-[10px] text-slate-500 dark:text-slate-400 tabular-nums">
                               <span>RAM</span>
-                              <span className="text-slate-700 dark:text-slate-300">
+                              <span
+                                className={
+                                  memVal !== null && memVal > 85
+                                    ? 'font-semibold text-rose-600 dark:text-rose-400'
+                                    : 'text-slate-700 dark:text-slate-300'
+                                }
+                              >
                                 {memVal !== null ? `${memVal}%` : '—'}
                               </span>
                             </div>
@@ -1396,14 +2089,21 @@ export function DashboardPage() {
               </div>
             ) : (
               <ul className="divide-y divide-slate-100 dark:divide-[#1e283c]">
-                {pendingSlots.slice(0, 5).map((slot: any) => {
-                  const countdown = fmtCountdownShort(slot.runAt);
+                {pendingSlots.slice(0, 5).map((slot) => {
+                  const countdown = fmtCountdownShort(slot.runAt, nowMs);
                   const genLabel =
                     Array.isArray(slot.generatorNames) && slot.generatorNames.length > 0
                       ? slot.generatorNames.join(', ')
                       : `${slot.generatorCount || 1} ген.`;
                   return (
-                    <li key={slot.id} className="px-3.5 py-2.5 space-y-0.5">
+                    <li
+                      key={slot.id}
+                      role="link"
+                      tabIndex={0}
+                      onClick={() => handleRowNavigate('/schedule')}
+                      onKeyDown={(e) => handleRowKeyDown(e, '/schedule')}
+                      className="px-3.5 py-2.5 space-y-0.5 hover:bg-slate-50/80 dark:hover:bg-[#161f31] focus-visible:outline-none focus-visible:bg-indigo-50/40 dark:focus-visible:bg-indigo-500/10 cursor-pointer transition-colors group"
+                    >
                       <div className="flex items-center justify-between gap-2 text-xs tabular-nums">
                         <span className="font-mono font-semibold text-indigo-600 dark:text-indigo-300">
                           {fmtShortDate(slot.runAt)}
@@ -1421,7 +2121,9 @@ export function DashboardPage() {
                         {slot.scriptId != null ? (
                           <Link
                             to={`/scripts/${slot.scriptId}`}
-                            className="text-xs font-medium text-slate-900 hover:text-indigo-600 dark:text-slate-100 dark:hover:text-indigo-300 truncate"
+                            onClick={(e) => e.stopPropagation()}
+                            onKeyDown={(e) => e.stopPropagation()}
+                            className="text-xs font-medium text-slate-900 hover:text-indigo-600 hover:underline dark:text-slate-100 dark:hover:text-indigo-300 truncate"
                           >
                             {slot.scriptName || `Скрипт #${slot.scriptId}`}
                           </Link>

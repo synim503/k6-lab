@@ -430,6 +430,57 @@ export function SectionHeading({
 export const openModalStack: symbol[] = [];
 let savedBodyOverflow: string | null = null;
 
+/**
+ * Регистрирует полноэкранный слой (Modal, Command Palette, Lightbox, Fullscreen-лог)
+ * в едином LIFO-стеке openModalStack: блокирует фоновую прокрутку документа и гарантирует,
+ * что клавиша Escape закрывает строго верхний открытый слой без двойного срабатывания.
+ */
+export function useOverlayStack(open: boolean, onEscape: () => void): () => boolean {
+  const onEscapeRef = React.useRef(onEscape);
+  onEscapeRef.current = onEscape;
+  const idRef = React.useRef<symbol | null>(null);
+
+  React.useEffect(() => {
+    if (!open) {
+      idRef.current = null;
+      return;
+    }
+    const overlayId = Symbol('k6-overlay');
+    idRef.current = overlayId;
+    if (openModalStack.length === 0 && typeof document !== 'undefined') {
+      savedBodyOverflow = document.body.style.overflow;
+      document.body.style.overflow = 'hidden';
+    }
+    openModalStack.push(overlayId);
+
+    const onKey = (e: KeyboardEvent) => {
+      if (e.key !== 'Escape' || e.defaultPrevented) return;
+      if (openModalStack[openModalStack.length - 1] !== overlayId) return;
+      e.preventDefault();
+      e.stopImmediatePropagation();
+      onEscapeRef.current();
+    };
+    window.addEventListener('keydown', onKey);
+    return () => {
+      window.removeEventListener('keydown', onKey);
+      if (idRef.current === overlayId) {
+        idRef.current = null;
+      }
+      const idx = openModalStack.lastIndexOf(overlayId);
+      if (idx !== -1) openModalStack.splice(idx, 1);
+      if (openModalStack.length === 0 && typeof document !== 'undefined') {
+        document.body.style.overflow = savedBodyOverflow ?? '';
+        savedBodyOverflow = null;
+      }
+    };
+  }, [open]);
+
+  return React.useCallback(
+    () => idRef.current !== null && openModalStack[openModalStack.length - 1] === idRef.current,
+    []
+  );
+}
+
 export function Modal({
   open,
   onClose,
@@ -445,36 +496,7 @@ export function Modal({
   footer?: React.ReactNode;
   maxWidth?: string;
 }) {
-  const onCloseRef = React.useRef(onClose);
-  onCloseRef.current = onClose;
-
-  React.useEffect(() => {
-    if (!open) return;
-    const modalId = Symbol('k6-modal');
-    if (openModalStack.length === 0 && typeof document !== 'undefined') {
-      savedBodyOverflow = document.body.style.overflow;
-      document.body.style.overflow = 'hidden';
-    }
-    openModalStack.push(modalId);
-
-    const onKey = (e: KeyboardEvent) => {
-      if (e.key !== 'Escape' || e.defaultPrevented) return;
-      if (openModalStack[openModalStack.length - 1] !== modalId) return;
-      e.preventDefault();
-      e.stopImmediatePropagation();
-      onCloseRef.current();
-    };
-    window.addEventListener('keydown', onKey);
-    return () => {
-      window.removeEventListener('keydown', onKey);
-      const idx = openModalStack.lastIndexOf(modalId);
-      if (idx !== -1) openModalStack.splice(idx, 1);
-      if (openModalStack.length === 0 && typeof document !== 'undefined') {
-        document.body.style.overflow = savedBodyOverflow ?? '';
-        savedBodyOverflow = null;
-      }
-    };
-  }, [open]);
+  useOverlayStack(open, onClose);
 
   if (!open) return null;
   return (

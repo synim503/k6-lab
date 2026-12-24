@@ -1,4 +1,4 @@
-import React, { useEffect, useMemo, useState } from 'react';
+import React, { useEffect, useMemo, useRef, useState } from 'react';
 import { Link, useNavigate, useSearchParams } from 'react-router-dom';
 import { useMutation, useQuery, useQueryClient } from '@tanstack/react-query';
 import { toast } from 'sonner';
@@ -7,6 +7,8 @@ import {
   AlertTriangle,
   ArrowRight,
   ArrowUpDown,
+  Check,
+  Clipboard,
   HardDrive,
   Network,
   Plus,
@@ -17,9 +19,10 @@ import {
   Sliders,
   Tag,
   Wrench,
+  X,
 } from 'lucide-react';
 import { apiFetch } from '@/lib/api';
-import { cn, fmtShortDate, genStatusMeta } from '@/lib/utils';
+import { cn, copyToClipboard, fmtShortDate, genStatusMeta } from '@/lib/utils';
 import { useAuth } from '@/context/AuthContext';
 import {
   Badge,
@@ -140,6 +143,15 @@ export function GeneratorsListPage(): React.ReactElement {
 
   const [addOpen, setAddOpen] = useState(false);
   const [addTab, setAddTab] = useState<'quick' | 'bulk' | 'advanced'>('quick');
+  const [addFormError, setAddFormError] = useState<string | null>(null);
+  const [copiedHostId, setCopiedHostId] = useState<number | null>(null);
+  const copyTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
+
+  useEffect(() => {
+    return () => {
+      if (copyTimerRef.current) clearTimeout(copyTimerRef.current);
+    };
+  }, []);
 
   // Quick Add state
   const [qName, setQName] = useState('');
@@ -191,7 +203,22 @@ export function GeneratorsListPage(): React.ReactElement {
     if (!aServerUrl) setAServerUrl(defUrl);
     if (!bCredId && firstCred) setBCredId(firstCred);
     if (!aCredId && firstCred) setACredId(firstCred);
+    setAddFormError(null);
     setAddOpen(true);
+  };
+
+  const copyGeneratorHost = (gen: GeneratorItem) => {
+    const addr = `${gen.host}:${gen.sshPort}`;
+    void copyToClipboard(addr).then((ok) => {
+      if (!ok) {
+        toast.error('Не удалось скопировать адрес генератора');
+        return;
+      }
+      setCopiedHostId(gen.id);
+      if (copyTimerRef.current) clearTimeout(copyTimerRef.current);
+      copyTimerRef.current = setTimeout(() => setCopiedHostId(null), 1800);
+      toast.success(`Скопировано: ${addr}`);
+    });
   };
 
   useEffect(() => {
@@ -274,11 +301,15 @@ export function GeneratorsListPage(): React.ReactElement {
       }),
     onSuccess: (res) => {
       toast.success('Установка генератора запущена');
+      setAddFormError(null);
       setAddOpen(false);
       qc.invalidateQueries({ queryKey: ['generators'] });
       navigate(`/deployments/${res.deploymentId}`);
     },
-    onError: (e: Error) => toast.error(e.message),
+    onError: (e: Error) => {
+      setAddFormError(e.message || 'Не удалось запустить установку по SSH');
+      toast.error(e.message);
+    },
   });
 
   const bulkParsedCount = useMemo(
@@ -305,6 +336,7 @@ export function GeneratorsListPage(): React.ReactElement {
       }),
     onSuccess: (res) => {
       toast.success(`Запущена установка ${res.deploymentIds.length} хостов`);
+      setAddFormError(null);
       setAddOpen(false);
       qc.invalidateQueries({ queryKey: ['generators'] });
       if (res.deploymentIds.length === 1) {
@@ -313,7 +345,10 @@ export function GeneratorsListPage(): React.ReactElement {
         navigate('/deployments');
       }
     },
-    onError: (e: Error) => toast.error(e.message),
+    onError: (e: Error) => {
+      setAddFormError(e.message || 'Не удалось запустить массовую установку');
+      toast.error(e.message);
+    },
   });
 
   const advMut = useMutation({
@@ -336,12 +371,76 @@ export function GeneratorsListPage(): React.ReactElement {
       }),
     onSuccess: (res) => {
       toast.success('Установка генератора запущена');
+      setAddFormError(null);
       setAddOpen(false);
       qc.invalidateQueries({ queryKey: ['generators'] });
       navigate(`/deployments/${res.deploymentId}`);
     },
-    onError: (e: Error) => toast.error(e.message),
+    onError: (e: Error) => {
+      setAddFormError(e.message || 'Не удалось запустить установку генератора');
+      toast.error(e.message);
+    },
   });
+
+  const handleAddSubmit = (e?: { preventDefault?: () => void }) => {
+    e?.preventDefault?.();
+    setAddFormError(null);
+    if (addTab === 'quick') {
+      if (quickMut.isPending) return;
+      if (!qHost.trim()) {
+        setAddFormError('Укажите IP-адрес или DNS-имя хоста.');
+        return;
+      }
+      const pNum = Number(qPort);
+      if (!Number.isInteger(pNum) || pNum < 1 || pNum > 65535) {
+        setAddFormError('Укажите корректный SSH-порт (1–65535).');
+        return;
+      }
+      if (!qUser.trim()) {
+        setAddFormError('Укажите имя пользователя SSH (например, root или ubuntu).');
+        return;
+      }
+      if (qAuthType === 'KEY' && !qKey.trim()) {
+        setAddFormError('Вставьте приватный SSH-ключ (PEM / OpenSSH) или переключите вход на пароль.');
+        return;
+      }
+      quickMut.mutate();
+      return;
+    }
+    if (addTab === 'bulk') {
+      if (bulkMut.isPending) return;
+      if (bulkParsedCount === 0) {
+        setAddFormError('Добавьте хотя бы один хост в список для массовой установки.');
+        return;
+      }
+      const pNum = Number(bDefaultPort);
+      if (!Number.isInteger(pNum) || pNum < 1 || pNum > 65535) {
+        setAddFormError('Укажите корректный SSH-порт по умолчанию (1–65535).');
+        return;
+      }
+      if (!bCredId) {
+        setAddFormError('Выберите сохранённую SSH-учётку для подключения к хостам.');
+        return;
+      }
+      bulkMut.mutate();
+      return;
+    }
+    if (advMut.isPending) return;
+    if (!aHost.trim()) {
+      setAddFormError('Укажите IP-адрес или DNS-имя хоста.');
+      return;
+    }
+    const pNum = Number(aPort);
+    if (!Number.isInteger(pNum) || pNum < 1 || pNum > 65535) {
+      setAddFormError('Укажите корректный SSH-порт (1–65535).');
+      return;
+    }
+    if (!aCredId) {
+      setAddFormError('Выберите сохранённую SSH-учётку.');
+      return;
+    }
+    advMut.mutate();
+  };
 
   const toggleSort = (key: SortKey) => {
     if (sortBy === key) {
@@ -560,9 +659,25 @@ export function GeneratorsListPage(): React.ReactElement {
             <Input
               value={search}
               onChange={(e) => setSearch(e.target.value)}
+              onKeyDown={(e) => {
+                if (e.key === 'Escape' && search) {
+                  e.preventDefault();
+                  setSearch('');
+                }
+              }}
               placeholder="Поиск по имени, IP, версии…"
-              className="pl-8 h-8 text-xs"
+              className="pl-8 pr-7 h-8 text-xs"
             />
+            {search && (
+              <button
+                type="button"
+                onClick={() => setSearch('')}
+                title="Очистить поиск (Esc)"
+                className="absolute right-2 top-1/2 -translate-y-1/2 text-slate-400 hover:text-slate-600 dark:hover:text-slate-200 cursor-pointer"
+              >
+                <X className="h-3.5 w-3.5" />
+              </button>
+            )}
           </div>
 
           <SegmentedControl<StatusFilter>
@@ -577,6 +692,22 @@ export function GeneratorsListPage(): React.ReactElement {
               { value: 'MAINT', label: 'Обслуживание', count: summary.maint },
             ]}
           />
+
+          {(search.trim() || statusFilter !== 'ALL' || onlyDrift || selectedTag) && (
+            <Button
+              variant="ghost"
+              size="xs"
+              onClick={() => {
+                setSearch('');
+                setStatusFilter('ALL');
+                setOnlyDrift(false);
+                setSelectedTag(null);
+              }}
+            >
+              <X className="h-3 w-3" />
+              Сбросить фильтры
+            </Button>
+          )}
         </div>
 
         <div className="flex flex-wrap items-center gap-1.5">
@@ -623,18 +754,20 @@ export function GeneratorsListPage(): React.ReactElement {
         {filtered.length === 0 ? (
           <EmptyState
             icon={<Server className="h-5 w-5" />}
-            title={items.length === 0 ? 'Нет подключённых генераторов' : 'Ничего не найдено по фильтру'}
+            title={items.length === 0 ? 'Генераторы не добавлены' : 'По фильтру генераторы не найдены'}
             description={
               items.length === 0
                 ? 'Подключите Linux-хост по SSH — платформа автоматически установит агент и k6.'
-                : 'Сбросьте поиск или выберите другой фильтр статуса.'
+                : 'Измените поисковый запрос или сбросьте выбранные фильтры статуса и тегов.'
             }
             action={
-              items.length === 0 && isAdmin ? (
-                <Button size="sm" onClick={openAddModal}>
-                  <Plus className="h-3.5 w-3.5" />
-                  Добавить генератор
-                </Button>
+              items.length === 0 ? (
+                isAdmin ? (
+                  <Button size="sm" onClick={openAddModal}>
+                    <Plus className="h-3.5 w-3.5" />
+                    Добавить генератор
+                  </Button>
+                ) : undefined
               ) : (
                 <Button
                   variant="outline"
@@ -729,8 +862,30 @@ export function GeneratorsListPage(): React.ReactElement {
                         >
                           {g.name}
                         </Link>
-                        <div className="text-xs text-slate-500 dark:text-slate-400 font-mono tabular-nums">
-                          {g.host}:{g.sshPort}
+                        <div className="mt-0.5 flex items-center gap-1.5 text-xs text-slate-500 dark:text-slate-400 font-mono tabular-nums">
+                          <span>
+                            {g.host}:{g.sshPort}
+                          </span>
+                          <button
+                            type="button"
+                            onClick={() => copyGeneratorHost(g)}
+                            title={`Скопировать ${g.host}:${g.sshPort}`}
+                            className={cn(
+                              'inline-flex items-center gap-0.5 rounded px-1 py-0.5 font-sans text-[10px] font-medium transition-colors cursor-pointer',
+                              copiedHostId === g.id
+                                ? 'bg-emerald-50 text-emerald-700 dark:bg-emerald-500/20 dark:text-emerald-300'
+                                : 'text-slate-400 hover:bg-slate-100 hover:text-slate-700 dark:hover:bg-[#1c263a] dark:hover:text-slate-200'
+                            )}
+                          >
+                            {copiedHostId === g.id ? (
+                              <>
+                                <Check className="h-3 w-3" />
+                                <span>Скопировано</span>
+                              </>
+                            ) : (
+                              <Clipboard className="h-3 w-3" />
+                            )}
+                          </button>
                         </div>
                       </td>
 
@@ -981,30 +1136,33 @@ export function GeneratorsListPage(): React.ReactElement {
             </Button>
             {addTab === 'quick' && (
               <Button
+                type="submit"
+                form="generator-onboarding-form"
                 size="sm"
                 loading={quickMut.isPending}
-                disabled={!qHost.trim() || !qUser.trim()}
-                onClick={() => quickMut.mutate()}
+                disabled={!qHost.trim() || !qUser.trim() || (qAuthType === 'KEY' && !qKey.trim())}
               >
                 Установить по SSH
               </Button>
             )}
             {addTab === 'bulk' && (
               <Button
+                type="submit"
+                form="generator-onboarding-form"
                 size="sm"
                 loading={bulkMut.isPending}
-                disabled={!bHosts.trim() || !bCredId}
-                onClick={() => bulkMut.mutate()}
+                disabled={bulkParsedCount === 0 || !bCredId}
               >
                 Запустить массовую установку
               </Button>
             )}
             {addTab === 'advanced' && (
               <Button
+                type="submit"
+                form="generator-onboarding-form"
                 size="sm"
                 loading={advMut.isPending}
                 disabled={!aHost.trim() || !aCredId}
-                onClick={() => advMut.mutate()}
               >
                 Установить генератор
               </Button>
@@ -1012,10 +1170,13 @@ export function GeneratorsListPage(): React.ReactElement {
           </>
         }
       >
-        <div className="space-y-4">
+        <form id="generator-onboarding-form" onSubmit={handleAddSubmit} className="space-y-4">
           <SegmentedControl<'quick' | 'bulk' | 'advanced'>
             value={addTab}
-            onChange={setAddTab}
+            onChange={(nextTab) => {
+              setAddTab(nextTab);
+              setAddFormError(null);
+            }}
             className="w-full"
             options={[
               { value: 'quick', label: 'Быстрое добавление' },
@@ -1024,6 +1185,47 @@ export function GeneratorsListPage(): React.ReactElement {
             ]}
           />
 
+          {addFormError && (
+            <div className="flex items-start justify-between gap-2 rounded-lg border border-rose-200 bg-rose-50 px-3 py-2 text-xs text-rose-800 dark:border-rose-500/35 dark:bg-rose-500/10 dark:text-rose-200">
+              <div className="flex items-start gap-2 min-w-0">
+                <AlertTriangle className="h-3.5 w-3.5 text-rose-600 dark:text-rose-400 shrink-0 mt-0.5" />
+                <span className="break-words">{addFormError}</span>
+              </div>
+              <button
+                type="button"
+                onClick={() => setAddFormError(null)}
+                className="text-rose-500 hover:text-rose-700 dark:hover:text-rose-200 cursor-pointer shrink-0"
+                aria-label="Скрыть ошибку"
+              >
+                <X className="h-3.5 w-3.5" />
+              </button>
+            </div>
+          )}
+
+          {addTab !== 'quick' && (data?.sshCredentials?.length ?? 0) === 0 && (
+            <div className="flex flex-wrap items-center justify-between gap-2 rounded-lg border border-amber-200 bg-amber-50/80 px-3 py-2 text-xs text-amber-900 dark:border-amber-500/35 dark:bg-amber-500/10 dark:text-amber-200">
+              <span>Нет сохранённых SSH-учёток. Используйте «Быстрое добавление» или создайте учётку в настройках.</span>
+              <div className="flex items-center gap-2">
+                <Button
+                  type="button"
+                  variant="outline"
+                  size="xs"
+                  onClick={() => {
+                    setAddTab('quick');
+                    setAddFormError(null);
+                  }}
+                >
+                  К быстрому вводу
+                </Button>
+                <Link to="/settings" onClick={() => setAddOpen(false)}>
+                  <Button type="button" variant="ghost" size="xs">
+                    Настройки →
+                  </Button>
+                </Link>
+              </div>
+            </div>
+          )}
+
           {addTab === 'quick' && (
             <div className="space-y-3">
               <div className="grid grid-cols-1 sm:grid-cols-3 gap-3">
@@ -1031,11 +1233,29 @@ export function GeneratorsListPage(): React.ReactElement {
                   <label className="block text-xs font-medium text-slate-700 dark:text-slate-300 mb-1">
                     IP или DNS хоста *
                   </label>
-                  <Input value={qHost} onChange={(e) => setQHost(e.target.value)} placeholder="10.0.1.25" />
+                  <Input
+                    autoFocus
+                    required
+                    value={qHost}
+                    onChange={(e) => {
+                      setQHost(e.target.value);
+                      if (addFormError) setAddFormError(null);
+                    }}
+                    placeholder="10.0.1.25"
+                  />
                 </div>
                 <div>
                   <label className="block text-xs font-medium text-slate-700 dark:text-slate-300 mb-1">SSH-порт</label>
-                  <Input type="number" value={qPort} onChange={(e) => setQPort(e.target.value)} />
+                  <Input
+                    type="number"
+                    min={1}
+                    max={65535}
+                    value={qPort}
+                    onChange={(e) => {
+                      setQPort(e.target.value);
+                      if (addFormError) setAddFormError(null);
+                    }}
+                  />
                 </div>
               </div>
               <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
@@ -1049,7 +1269,15 @@ export function GeneratorsListPage(): React.ReactElement {
                   <label className="block text-xs font-medium text-slate-700 dark:text-slate-300 mb-1">
                     Пользователь SSH *
                   </label>
-                  <Input value={qUser} onChange={(e) => setQUser(e.target.value)} placeholder="root / ubuntu" />
+                  <Input
+                    required
+                    value={qUser}
+                    onChange={(e) => {
+                      setQUser(e.target.value);
+                      if (addFormError) setAddFormError(null);
+                    }}
+                    placeholder="root / ubuntu"
+                  />
                 </div>
               </div>
               <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
@@ -1066,7 +1294,13 @@ export function GeneratorsListPage(): React.ReactElement {
                   <label className="block text-xs font-medium text-slate-700 dark:text-slate-300 mb-1">
                     Способ входа
                   </label>
-                  <Select value={qAuthType} onChange={(e) => setQAuthType(e.target.value as 'PASSWORD' | 'KEY')}>
+                  <Select
+                    value={qAuthType}
+                    onChange={(e) => {
+                      setQAuthType(e.target.value as 'PASSWORD' | 'KEY');
+                      if (addFormError) setAddFormError(null);
+                    }}
+                  >
                     <option value="PASSWORD">Пароль</option>
                     <option value="KEY">Приватный SSH-ключ</option>
                   </Select>
@@ -1111,13 +1345,16 @@ export function GeneratorsListPage(): React.ReactElement {
                 <div className="space-y-2">
                   <div>
                     <label className="block text-xs font-medium text-slate-700 dark:text-slate-300 mb-1">
-                      Приватный ключ (PEM / OpenSSH)
+                      Приватный ключ (PEM / OpenSSH) *
                     </label>
                     <Textarea
                       rows={4}
                       className="font-mono text-xs"
                       value={qKey}
-                      onChange={(e) => setQKey(e.target.value)}
+                      onChange={(e) => {
+                        setQKey(e.target.value);
+                        if (addFormError) setAddFormError(null);
+                      }}
                       placeholder="-----BEGIN OPENSSH PRIVATE KEY-----"
                     />
                   </div>
@@ -1162,10 +1399,20 @@ export function GeneratorsListPage(): React.ReactElement {
                   </Badge>
                 </div>
                 <Textarea
+                  autoFocus
                   rows={6}
                   className="font-mono text-xs"
                   value={bHosts}
-                  onChange={(e) => setBHosts(e.target.value)}
+                  onChange={(e) => {
+                    setBHosts(e.target.value);
+                    if (addFormError) setAddFormError(null);
+                  }}
+                  onKeyDown={(e) => {
+                    if ((e.ctrlKey || e.metaKey) && e.key === 'Enter') {
+                      e.preventDefault();
+                      handleAddSubmit(e);
+                    }
+                  }}
                   placeholder={'10.0.1.11 gen-01\n10.0.1.12:2222 gen-02\n# комментарий'}
                 />
               </div>
@@ -1174,7 +1421,13 @@ export function GeneratorsListPage(): React.ReactElement {
                   <label className="block text-xs font-medium text-slate-700 dark:text-slate-300 mb-1">
                     SSH-учётка *
                   </label>
-                  <Select value={bCredId} onChange={(e) => setBCredId(e.target.value)}>
+                  <Select
+                    value={bCredId}
+                    onChange={(e) => {
+                      setBCredId(e.target.value);
+                      if (addFormError) setAddFormError(null);
+                    }}
+                  >
                     <option value="">— Выберите учётку —</option>
                     {data?.sshCredentials.map((c) => (
                       <option key={c.id} value={c.id}>
@@ -1187,7 +1440,16 @@ export function GeneratorsListPage(): React.ReactElement {
                   <label className="block text-xs font-medium text-slate-700 dark:text-slate-300 mb-1">
                     Порт по умолч.
                   </label>
-                  <Input type="number" value={bDefaultPort} onChange={(e) => setBDefaultPort(e.target.value)} />
+                  <Input
+                    type="number"
+                    min={1}
+                    max={65535}
+                    value={bDefaultPort}
+                    onChange={(e) => {
+                      setBDefaultPort(e.target.value);
+                      if (addFormError) setAddFormError(null);
+                    }}
+                  />
                 </div>
                 <div>
                   <label className="block text-xs font-medium text-slate-700 dark:text-slate-300 mb-1">
@@ -1222,11 +1484,29 @@ export function GeneratorsListPage(): React.ReactElement {
                 </div>
                 <div>
                   <label className="block text-xs font-medium text-slate-700 dark:text-slate-300 mb-1">Хост *</label>
-                  <Input value={aHost} onChange={(e) => setAHost(e.target.value)} placeholder="10.0.1.15" />
+                  <Input
+                    autoFocus
+                    required
+                    value={aHost}
+                    onChange={(e) => {
+                      setAHost(e.target.value);
+                      if (addFormError) setAddFormError(null);
+                    }}
+                    placeholder="10.0.1.15"
+                  />
                 </div>
                 <div>
                   <label className="block text-xs font-medium text-slate-700 dark:text-slate-300 mb-1">SSH-порт</label>
-                  <Input type="number" value={aPort} onChange={(e) => setAPort(e.target.value)} />
+                  <Input
+                    type="number"
+                    min={1}
+                    max={65535}
+                    value={aPort}
+                    onChange={(e) => {
+                      setAPort(e.target.value);
+                      if (addFormError) setAddFormError(null);
+                    }}
+                  />
                 </div>
               </div>
               <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
@@ -1234,7 +1514,13 @@ export function GeneratorsListPage(): React.ReactElement {
                   <label className="block text-xs font-medium text-slate-700 dark:text-slate-300 mb-1">
                     SSH-учётка *
                   </label>
-                  <Select value={aCredId} onChange={(e) => setACredId(e.target.value)}>
+                  <Select
+                    value={aCredId}
+                    onChange={(e) => {
+                      setACredId(e.target.value);
+                      if (addFormError) setAddFormError(null);
+                    }}
+                  >
                     <option value="">— Выберите учётку —</option>
                     {data?.sshCredentials.map((c) => (
                       <option key={c.id} value={c.id}>
@@ -1319,7 +1605,7 @@ export function GeneratorsListPage(): React.ReactElement {
               )}
             </div>
           )}
-        </div>
+        </form>
       </Modal>
     </div>
   );

@@ -1,9 +1,100 @@
-import React, { useState } from 'react';
+import React, { useRef, useState } from 'react';
 import { useAuth } from '@/context/AuthContext';
 import { useTheme } from '@/context/ThemeContext';
 import { Button, Card, Input } from '@/components/ui/primitives';
+import { ApiError } from '@/lib/api';
 import { cn, formatUrlHost } from '@/lib/utils';
-import { AlertCircle, Download, Lock, Monitor, Moon, Sun } from 'lucide-react';
+import {
+  AlertCircle,
+  AlertTriangle,
+  Download,
+  Eye,
+  EyeOff,
+  Lock,
+  Monitor,
+  Moon,
+  ShieldAlert,
+  Sun,
+  WifiOff,
+} from 'lucide-react';
+
+type LoginErrorKind = 'credentials' | 'forbidden' | 'network';
+
+interface LoginErrorState {
+  kind: LoginErrorKind;
+  message: string;
+}
+
+function classifyLoginError(err: unknown): LoginErrorState {
+  if (err instanceof ApiError) {
+    const raw = (err.message || '').trim();
+    const isGenericHttpMessage =
+      !raw ||
+      /^Ошибка запроса \(HTTP \d+\)$/i.test(raw) ||
+      /^(unauthorized|bad credentials|forbidden)$/i.test(raw) ||
+      raw === 'Сессия истекла, выполните вход повторно';
+
+    if (err.status === 401) {
+      return {
+        kind: 'credentials',
+        message: isGenericHttpMessage
+          ? 'Неверный логин или пароль. Проверьте учётные данные и раскладку клавиатуры.'
+          : raw,
+      };
+    }
+
+    if (err.status === 403) {
+      return {
+        kind: 'forbidden',
+        message: isGenericHttpMessage
+          ? 'Доступ запрещён (HTTP 403): недостаточно прав для входа или учётная запись ограничена.'
+          : raw,
+      };
+    }
+
+    if (err.status === 429) {
+      return {
+        kind: 'forbidden',
+        message: 'Слишком много попыток входа (HTTP 429). Подождите немного и попробуйте снова.',
+      };
+    }
+
+    if (err.status === 0 || err.status === 502 || err.status === 503 || err.status === 504) {
+      return {
+        kind: 'network',
+        message:
+          err.status > 0
+            ? `Сервер k6-lab временно недоступен или перезапускается (HTTP ${err.status}). Повторите попытку через несколько секунд.`
+            : 'Не удалось связаться с сервером k6-lab. Проверьте сетевое подключение и доступность стенда.',
+      };
+    }
+
+    return {
+      kind: 'credentials',
+      message: isGenericHttpMessage ? `Ошибка сервера при выполнении входа (HTTP ${err.status}).` : raw,
+    };
+  }
+
+  if (typeof navigator !== 'undefined' && navigator.onLine === false) {
+    return {
+      kind: 'network',
+      message: 'Отсутствует подключение к сети. Проверьте интернет или VPN-соединение со стендом.',
+    };
+  }
+
+  if (typeof window !== 'undefined' && window.location.protocol === 'https:') {
+    return {
+      kind: 'network',
+      message:
+        'Не удалось связаться с сервером k6-lab по HTTPS. Проверьте доступность стенда и доверие браузера к TLS-сертификату.',
+    };
+  }
+
+  return {
+    kind: 'network',
+    message: 'Нет связи с сервером k6-lab. Проверьте сетевое подключение и доступность стенда.',
+  };
+}
 
 export function LoginPage() {
   const { login, buildLabel, httpsActive, httpsPort } = useAuth();
@@ -15,23 +106,62 @@ export function LoginPage() {
   const { mode: themeMode, setMode: setThemeMode } = useTheme();
   const [username, setUsername] = useState('');
   const [password, setPassword] = useState('');
-  const [error, setError] = useState<string | null>(null);
+  const [showPassword, setShowPassword] = useState(false);
+  const [capsLockOn, setCapsLockOn] = useState(false);
+  const [errorState, setErrorState] = useState<LoginErrorState | null>(null);
   const [loading, setLoading] = useState(false);
+
+  const usernameRef = useRef<HTMLInputElement>(null);
+  const passwordRef = useRef<HTMLInputElement>(null);
+
+  const syncCapsLock = (e: React.KeyboardEvent<HTMLInputElement> | React.MouseEvent<HTMLInputElement>) => {
+    if (typeof e.getModifierState === 'function') {
+      setCapsLockOn(e.getModifierState('CapsLock'));
+    }
+  };
 
   const onSubmit = async (e: React.FormEvent) => {
     e.preventDefault();
-    setError(null);
+    if (loading) return;
+
+    const cleanUsername = username.trim();
+    if (!cleanUsername) {
+      setErrorState({ kind: 'credentials', message: 'Введите имя пользователя' });
+      usernameRef.current?.focus();
+      return;
+    }
+    if (!password) {
+      setErrorState({ kind: 'credentials', message: 'Введите пароль' });
+      passwordRef.current?.focus();
+      return;
+    }
+
+    setErrorState(null);
     setLoading(true);
     try {
-      await login(username, password);
-    } catch (err: any) {
-      setError(err?.message || 'Неверный логин или пароль');
+      await login(cleanUsername, password);
+    } catch (err: unknown) {
+      const classified = classifyLoginError(err);
+      setErrorState(classified);
+      if (classified.kind === 'credentials') {
+        requestAnimationFrame(() => {
+          passwordRef.current?.focus();
+          passwordRef.current?.select();
+        });
+      }
     } finally {
       setLoading(false);
     }
   };
 
   const versionTag = buildLabel ? (buildLabel.startsWith('v') ? buildLabel : `v${buildLabel}`) : null;
+
+  const ErrorIcon =
+    errorState?.kind === 'network'
+      ? WifiOff
+      : errorState?.kind === 'forbidden'
+        ? ShieldAlert
+        : AlertCircle;
 
   return (
     <div className="relative min-h-screen flex flex-col items-center justify-center bg-[#f8fafc] dark:bg-[#090d16] text-slate-900 dark:text-slate-100 p-4 overflow-hidden transition-colors">
@@ -66,6 +196,7 @@ export function LoginPage() {
             onClick={() => setThemeMode(mKey)}
             title={mTitle}
             aria-label={mTitle}
+            aria-pressed={themeMode === mKey}
             className={cn(
               'rounded-md p-1.5 transition-colors cursor-pointer',
               themeMode === mKey
@@ -102,17 +233,22 @@ export function LoginPage() {
           </div>
         </div>
 
-        {error && (
+        {errorState && (
           <div
             role="alert"
-            className="mb-4 flex items-start gap-2 rounded-lg border border-rose-200/90 bg-rose-50/90 px-3 py-2 text-xs text-rose-700 dark:border-rose-500/30 dark:bg-rose-500/10 dark:text-rose-300"
+            className={cn(
+              'mb-4 flex items-start gap-2 rounded-lg border px-3 py-2 text-xs',
+              errorState.kind === 'network'
+                ? 'border-amber-200/90 bg-amber-50/90 text-amber-800 dark:border-amber-500/35 dark:bg-amber-500/12 dark:text-amber-200'
+                : 'border-rose-200/90 bg-rose-50/90 text-rose-700 dark:border-rose-500/30 dark:bg-rose-500/10 dark:text-rose-300'
+            )}
           >
-            <AlertCircle className="h-3.5 w-3.5 mt-0.5 shrink-0" />
-            <span className="leading-relaxed">{error}</span>
+            <ErrorIcon className="h-3.5 w-3.5 mt-0.5 shrink-0" />
+            <span className="leading-relaxed">{errorState.message}</span>
           </div>
         )}
 
-        <form onSubmit={onSubmit} className="space-y-3.5">
+        <form onSubmit={onSubmit} noValidate className="space-y-3.5">
           <div>
             <label
               className="block text-xs font-medium text-slate-700 dark:text-slate-300 mb-1.5"
@@ -121,9 +257,16 @@ export function LoginPage() {
               Пользователь
             </label>
             <Input
+              ref={usernameRef}
               id="login-user"
+              name="username"
+              type="text"
               autoFocus
               autoComplete="username"
+              autoCapitalize="none"
+              autoCorrect="off"
+              spellCheck={false}
+              disabled={loading}
               value={username}
               onChange={(e) => setUsername(e.target.value)}
               placeholder="admin"
@@ -137,19 +280,53 @@ export function LoginPage() {
             >
               Пароль
             </label>
-            <Input
-              id="login-pass"
-              type="password"
-              autoComplete="current-password"
-              value={password}
-              onChange={(e) => setPassword(e.target.value)}
-              placeholder="••••••••"
-              required
-            />
+            <div className="relative">
+              <Input
+                ref={passwordRef}
+                id="login-pass"
+                name="password"
+                type={showPassword ? 'text' : 'password'}
+                autoComplete="current-password"
+                disabled={loading}
+                value={password}
+                onChange={(e) => setPassword(e.target.value)}
+                onKeyDown={syncCapsLock}
+                onKeyUp={syncCapsLock}
+                onClick={syncCapsLock}
+                onBlur={() => setCapsLockOn(false)}
+                placeholder="••••••••"
+                className="pr-9"
+                required
+              />
+              <button
+                type="button"
+                disabled={loading}
+                onClick={() => {
+                  setShowPassword((prev) => !prev);
+                  passwordRef.current?.focus({ preventScroll: true });
+                }}
+                title={showPassword ? 'Скрыть пароль' : 'Показать пароль'}
+                aria-label={showPassword ? 'Скрыть пароль' : 'Показать пароль'}
+                aria-pressed={showPassword}
+                className="absolute inset-y-0 right-0 flex w-9 items-center justify-center rounded-r-lg text-slate-400 hover:text-slate-700 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-indigo-500/40 disabled:opacity-50 dark:text-slate-500 dark:hover:text-slate-200 transition-colors cursor-pointer"
+              >
+                {showPassword ? <EyeOff className="h-4 w-4" /> : <Eye className="h-4 w-4" />}
+              </button>
+            </div>
+            {capsLockOn && (
+              <div
+                role="status"
+                aria-live="polite"
+                className="mt-1.5 flex items-center gap-1.5 text-[11px] font-medium text-amber-700 dark:text-amber-300"
+              >
+                <AlertTriangle className="h-3.5 w-3.5 shrink-0 text-amber-500 dark:text-amber-400" />
+                <span>Включён Caps Lock — проверьте регистр символов</span>
+              </div>
+            )}
           </div>
           <div className="pt-1">
-            <Button type="submit" className="w-full" size="lg" loading={loading}>
-              Войти
+            <Button type="submit" className="w-full" size="lg" loading={loading} disabled={loading}>
+              {loading ? 'Вход в систему…' : 'Войти'}
             </Button>
           </div>
         </form>

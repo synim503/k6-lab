@@ -1,7 +1,7 @@
 import { useMemo, useState } from 'react';
 import { useMutation, useQuery, useQueryClient } from '@tanstack/react-query';
 import { toast } from 'sonner';
-import { Check, Copy, Edit2, Key, Plus, Search, Trash2, Upload } from 'lucide-react';
+import { AlertCircle, Check, Copy, Edit2, Eye, EyeOff, Key, Plus, Search, Trash2, Upload, X } from 'lucide-react';
 import { apiFetch } from '@/lib/api';
 import { fmtDateTime } from '@/lib/utils';
 import { useConfirm } from '@/components/ui/ConfirmContext';
@@ -68,6 +68,10 @@ export function SshCredentialsPage() {
   const [jumpCredId, setJumpCredId] = useState('');
   const [clearPassphrase, setClearPassphrase] = useState(false);
   const [clearSudo, setClearSudo] = useState(false);
+  const [showPassword, setShowPassword] = useState(false);
+  const [showPassphrase, setShowPassphrase] = useState(false);
+  const [showSudo, setShowSudo] = useState(false);
+  const [modalError, setModalError] = useState<string | null>(null);
 
   const { data, isLoading } = useQuery<{ credentials: SshCredDto[]; knownHosts: KnownHostDto[] }>({
     queryKey: ['ssh-credentials'],
@@ -103,10 +107,14 @@ export function SshCredentialsPage() {
       }),
     onSuccess: () => {
       toast.success('SSH-учётка сохранена');
+      setModalError(null);
       setModalOpen(false);
       invalidateSshDependents();
     },
-    onError: (e: Error) => toast.error(e.message),
+    onError: (e: Error) => {
+      setModalError(e.message || 'Не удалось сохранить SSH-учётку');
+      toast.error(e.message);
+    },
   });
 
   const deleteMut = useMutation({
@@ -127,6 +135,13 @@ export function SshCredentialsPage() {
     onError: (e: Error) => toast.error(e.message),
   });
 
+  const resetModalFlags = () => {
+    setShowPassword(false);
+    setShowPassphrase(false);
+    setShowSudo(false);
+    setModalError(null);
+  };
+
   const openNew = () => {
     setEditId(null);
     setName('');
@@ -140,6 +155,7 @@ export function SshCredentialsPage() {
     setJumpCredId('');
     setClearPassphrase(false);
     setClearSudo(false);
+    resetModalFlags();
     setModalOpen(true);
   };
 
@@ -156,6 +172,7 @@ export function SshCredentialsPage() {
     setJumpCredId(c.jumpCredentialId ? String(c.jumpCredentialId) : '');
     setClearPassphrase(false);
     setClearSudo(false);
+    resetModalFlags();
     setModalOpen(true);
   };
 
@@ -251,13 +268,31 @@ export function SshCredentialsPage() {
             ]}
           />
           <div className="relative w-full sm:w-80">
-            <Search className="h-3.5 w-3.5 text-slate-400 absolute left-2.5 top-1/2 -translate-y-1/2" />
+            <Search className="h-3.5 w-3.5 text-slate-400 absolute left-2.5 top-1/2 -translate-y-1/2 pointer-events-none" />
             <Input
               value={search}
               onChange={(e) => setSearch(e.target.value)}
+              onKeyDown={(e) => {
+                if (e.key === 'Escape' && search) {
+                  e.preventDefault();
+                  e.stopPropagation();
+                  setSearch('');
+                }
+              }}
               placeholder="Поиск по учётке, пользователю, хосту или SHA-256…"
-              className="h-8 pl-8 text-xs"
+              className="h-8 pl-8 pr-7 text-xs"
             />
+            {search && (
+              <button
+                type="button"
+                onClick={() => setSearch('')}
+                className="absolute right-2 top-1/2 -translate-y-1/2 rounded p-0.5 text-slate-400 hover:bg-slate-100 hover:text-slate-700 dark:hover:bg-[#1e283d] dark:hover:text-slate-200 cursor-pointer"
+                title="Очистить поиск (Esc)"
+                aria-label="Очистить поиск"
+              >
+                <X className="h-3.5 w-3.5" />
+              </button>
+            )}
           </div>
         </div>
       )}
@@ -279,8 +314,20 @@ export function SshCredentialsPage() {
         ) : filteredCreds.length === 0 ? (
           <EmptyState
             icon={<Search className="h-5 w-5" />}
-            title="SSH-учётки не найдены"
+            title="Ничего не найдено по фильтру"
             description="Измените фильтр типа аутентификации или поисковый запрос."
+            action={
+              <Button
+                variant="outline"
+                size="xs"
+                onClick={() => {
+                  setSearch('');
+                  setAuthFilter('ALL');
+                }}
+              >
+                Сбросить фильтры
+              </Button>
+            }
           />
         ) : (
           <div className="overflow-x-auto">
@@ -380,9 +427,16 @@ export function SshCredentialsPage() {
             Отпечатки добавляются при подтверждении ключа хоста во время первого SSH-подключения
           </div>
         ) : filteredHosts.length === 0 ? (
-          <div className="px-4 py-7 text-center text-xs text-slate-400 dark:text-slate-500">
-            Доверенные хосты по запросу не найдены
-          </div>
+          <EmptyState
+            icon={<Search className="h-5 w-5" />}
+            title="Ничего не найдено по фильтру"
+            description="Доверенные хосты по текущему поисковому запросу не найдены."
+            action={
+              <Button variant="outline" size="xs" onClick={() => setSearch('')}>
+                Сбросить фильтры
+              </Button>
+            }
+          />
         ) : (
           <div className="overflow-x-auto">
             <table className="w-full text-xs">
@@ -417,11 +471,14 @@ export function SshCredentialsPage() {
                         <button
                           type="button"
                           onClick={() => void handleCopyFingerprint(h)}
-                          className="text-slate-400 hover:text-slate-700 dark:hover:text-slate-200 shrink-0 cursor-pointer"
+                          className="inline-flex items-center gap-1 text-[11px] font-sans text-slate-400 hover:text-slate-700 dark:hover:text-slate-200 shrink-0 cursor-pointer"
                           title="Копировать SHA-256"
                         >
                           {copiedHostId === h.id ? (
-                            <Check className="h-3.5 w-3.5 text-emerald-500" />
+                            <>
+                              <Check className="h-3.5 w-3.5 text-emerald-500" />
+                              <span className="text-emerald-600 dark:text-emerald-400 font-medium">Скопировано</span>
+                            </>
                           ) : (
                             <Copy className="h-3.5 w-3.5" />
                           )}
@@ -461,21 +518,45 @@ export function SshCredentialsPage() {
               Отмена
             </Button>
             <Button
+              type="submit"
+              form="ssh-cred-form"
               size="sm"
               disabled={!name.trim() || !username.trim() || (!editId && !secret)}
               loading={saveMut.isPending}
-              onClick={() => saveMut.mutate()}
             >
               Сохранить
             </Button>
           </>
         }
       >
-        <div className="space-y-3">
+        <form
+          id="ssh-cred-form"
+          className="space-y-3"
+          onSubmit={(e) => {
+            e.preventDefault();
+            if (!name.trim() || !username.trim() || (!editId && !secret) || saveMut.isPending) return;
+            saveMut.mutate();
+          }}
+        >
+          <button type="submit" className="sr-only" tabIndex={-1} aria-hidden="true" />
+          {modalError && (
+            <div className="flex items-start gap-2 rounded-lg bg-rose-50/80 px-3 py-2 text-xs text-rose-800 ring-1 ring-inset ring-rose-200/80 dark:bg-rose-500/10 dark:text-rose-200 dark:ring-rose-400/25">
+              <AlertCircle className="h-4 w-4 shrink-0 text-rose-600 dark:text-rose-400 mt-0.5" />
+              <span>{modalError}</span>
+            </div>
+          )}
           <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
             <div>
               <label className="block text-xs font-medium text-slate-700 dark:text-slate-300 mb-1">Название *</label>
-              <Input value={name} onChange={(e) => setName(e.target.value)} placeholder="prod-gen-ssh" />
+              <Input
+                autoFocus
+                value={name}
+                onChange={(e) => {
+                  setModalError(null);
+                  setName(e.target.value);
+                }}
+                placeholder="prod-gen-ssh"
+              />
             </div>
             <div>
               <label className="block text-xs font-medium text-slate-700 dark:text-slate-300 mb-1">
@@ -483,7 +564,10 @@ export function SshCredentialsPage() {
               </label>
               <Input
                 value={username}
-                onChange={(e) => setUsername(e.target.value)}
+                onChange={(e) => {
+                  setModalError(null);
+                  setUsername(e.target.value);
+                }}
                 placeholder="ubuntu"
                 className="font-mono text-xs"
               />
@@ -493,7 +577,13 @@ export function SshCredentialsPage() {
             <label className="block text-xs font-medium text-slate-700 dark:text-slate-300 mb-1">
               Тип аутентификации
             </label>
-            <Select value={authType} onChange={(e) => setAuthType(e.target.value as 'PASSWORD' | 'KEY')}>
+            <Select
+              value={authType}
+              onChange={(e) => {
+                setModalError(null);
+                setAuthType(e.target.value as 'PASSWORD' | 'KEY');
+              }}
+            >
               <option value="PASSWORD">Пароль</option>
               <option value="KEY">Приватный SSH-ключ</option>
             </Select>
@@ -503,31 +593,52 @@ export function SshCredentialsPage() {
               <label className="block text-xs font-medium text-slate-700 dark:text-slate-300 mb-1">
                 Пароль SSH {editId ? '(пусто — не менять)' : '*'}
               </label>
-              <Input type="password" value={secret} onChange={(e) => setSecret(e.target.value)} />
+              <div className="relative">
+                <Input
+                  type={showPassword ? 'text' : 'password'}
+                  autoComplete="new-password"
+                  value={secret}
+                  onChange={(e) => {
+                    setModalError(null);
+                    setSecret(e.target.value);
+                  }}
+                  className="pr-8"
+                />
+                <button
+                  type="button"
+                  onClick={() => setShowPassword((v) => !v)}
+                  className="absolute right-2 top-1/2 -translate-y-1/2 text-slate-400 hover:text-slate-700 dark:hover:text-slate-200 cursor-pointer"
+                  title={showPassword ? 'Скрыть пароль' : 'Показать пароль'}
+                  aria-label={showPassword ? 'Скрыть пароль' : 'Показать пароль'}
+                >
+                  {showPassword ? <EyeOff className="h-3.5 w-3.5" /> : <Eye className="h-3.5 w-3.5" />}
+                </button>
+              </div>
             </div>
           ) : (
             <>
               <div>
-                <div className="flex items-center justify-between gap-2 mb-1">
+                <div className="flex flex-wrap items-center justify-between gap-2 mb-1">
                   <label className="block text-xs font-medium text-slate-700 dark:text-slate-300">
                     Приватный ключ PEM / OpenSSH {editId ? '(пусто — не менять)' : '*'}
                   </label>
                   <label className="inline-flex items-center gap-1 text-[11px] font-medium text-indigo-600 dark:text-indigo-400 hover:underline cursor-pointer">
                     <Upload className="h-3 w-3" />
-                    Из файла…
+                    Из файла (.key / .pem / .txt)…
                     <input
                       type="file"
-                      accept=".pem,.key,.txt"
+                      accept=".pem,.key,.txt,.ppk,text/plain"
                       className="hidden"
                       onChange={(e) => {
                         const f = e.target.files?.[0];
                         if (!f) return;
                         const reader = new FileReader();
                         reader.onload = () => {
+                          setModalError(null);
                           setSecret(String(reader.result ?? ''));
                           toast.success(`Ключ «${f.name}» загружен`);
                         };
-                        reader.readAsText(f);
+                        reader.readAsText(f, 'utf-8');
                         e.target.value = '';
                       }}
                     />
@@ -535,9 +646,21 @@ export function SshCredentialsPage() {
                 </div>
                 <Textarea
                   rows={4}
+                  spellCheck={false}
                   className="font-mono text-xs"
                   value={secret}
-                  onChange={(e) => setSecret(e.target.value)}
+                  onChange={(e) => {
+                    setModalError(null);
+                    setSecret(e.target.value);
+                  }}
+                  onKeyDown={(e) => {
+                    if ((e.ctrlKey || e.metaKey) && e.key === 'Enter') {
+                      e.preventDefault();
+                      if (name.trim() && username.trim() && (editId || secret) && !saveMut.isPending) {
+                        saveMut.mutate();
+                      }
+                    }
+                  }}
                   placeholder="-----BEGIN OPENSSH PRIVATE KEY-----"
                 />
               </div>
@@ -545,7 +668,27 @@ export function SshCredentialsPage() {
                 <label className="block text-xs font-medium text-slate-700 dark:text-slate-300 mb-1">
                   Passphrase ключа
                 </label>
-                <Input type="password" value={passphrase} onChange={(e) => setPassphrase(e.target.value)} />
+                <div className="relative">
+                  <Input
+                    type={showPassphrase ? 'text' : 'password'}
+                    autoComplete="new-password"
+                    value={passphrase}
+                    onChange={(e) => {
+                      setModalError(null);
+                      setPassphrase(e.target.value);
+                    }}
+                    className="pr-8"
+                  />
+                  <button
+                    type="button"
+                    onClick={() => setShowPassphrase((v) => !v)}
+                    className="absolute right-2 top-1/2 -translate-y-1/2 text-slate-400 hover:text-slate-700 dark:hover:text-slate-200 cursor-pointer"
+                    title={showPassphrase ? 'Скрыть passphrase' : 'Показать passphrase'}
+                    aria-label={showPassphrase ? 'Скрыть passphrase' : 'Показать passphrase'}
+                  >
+                    {showPassphrase ? <EyeOff className="h-3.5 w-3.5" /> : <Eye className="h-3.5 w-3.5" />}
+                  </button>
+                </div>
                 {editId && (
                   <Switch
                     className="mt-1.5"
@@ -561,7 +704,27 @@ export function SshCredentialsPage() {
             <label className="block text-xs font-medium text-slate-700 dark:text-slate-300 mb-1">
               Пароль sudo (опционально)
             </label>
-            <Input type="password" value={sudoPassword} onChange={(e) => setSudoPassword(e.target.value)} />
+            <div className="relative">
+              <Input
+                type={showSudo ? 'text' : 'password'}
+                autoComplete="new-password"
+                value={sudoPassword}
+                onChange={(e) => {
+                  setModalError(null);
+                  setSudoPassword(e.target.value);
+                }}
+                className="pr-8"
+              />
+              <button
+                type="button"
+                onClick={() => setShowSudo((v) => !v)}
+                className="absolute right-2 top-1/2 -translate-y-1/2 text-slate-400 hover:text-slate-700 dark:hover:text-slate-200 cursor-pointer"
+                title={showSudo ? 'Скрыть пароль sudo' : 'Показать пароль sudo'}
+                aria-label={showSudo ? 'Скрыть пароль sudo' : 'Показать пароль sudo'}
+              >
+                {showSudo ? <EyeOff className="h-3.5 w-3.5" /> : <Eye className="h-3.5 w-3.5" />}
+              </button>
+            </div>
             {editId && (
               <Switch
                 className="mt-1.5"
@@ -579,7 +742,10 @@ export function SshCredentialsPage() {
               <div className="col-span-2">
                 <Input
                   value={jumpHost}
-                  onChange={(e) => setJumpHost(e.target.value)}
+                  onChange={(e) => {
+                    setModalError(null);
+                    setJumpHost(e.target.value);
+                  }}
                   placeholder="bastion.example.com"
                   className="text-xs font-mono"
                 />
@@ -588,7 +754,10 @@ export function SshCredentialsPage() {
                 <Input
                   type="number"
                   value={jumpPort}
-                  onChange={(e) => setJumpPort(e.target.value)}
+                  onChange={(e) => {
+                    setModalError(null);
+                    setJumpPort(e.target.value);
+                  }}
                   placeholder="22"
                   className="text-xs tabular-nums"
                 />
@@ -596,7 +765,14 @@ export function SshCredentialsPage() {
             </div>
             {jumpHost.trim() && (
               <div className="mt-2">
-                <Select value={jumpCredId} onChange={(e) => setJumpCredId(e.target.value)} className="text-xs">
+                <Select
+                  value={jumpCredId}
+                  onChange={(e) => {
+                    setModalError(null);
+                    setJumpCredId(e.target.value);
+                  }}
+                  className="text-xs"
+                >
                   <option value="">— Использовать эту же учётку —</option>
                   {creds
                     .filter((x) => x.id !== editId)
@@ -609,7 +785,7 @@ export function SshCredentialsPage() {
               </div>
             )}
           </div>
-        </div>
+        </form>
       </Modal>
     </div>
   );

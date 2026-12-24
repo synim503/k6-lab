@@ -65,7 +65,15 @@ import {
   expandChartTitleWithValues,
 } from '@/lib/promVariables';
 import { ScriptHead } from './ScriptHead';
-import { cn, fmtDurationSec, fmtShortDate, naturalCompare, parseDurationToSec, sortProfilesSmart } from '@/lib/utils';
+import {
+  cn,
+  copyToClipboard,
+  fmtDurationSec,
+  fmtShortDate,
+  naturalCompare,
+  parseDurationToSec,
+  sortProfilesSmart,
+} from '@/lib/utils';
 import {
   AlertTriangle,
   ArrowDownUp,
@@ -789,15 +797,10 @@ const LoadOperationRow = React.memo(function LoadOperationRow({
 
   return (
     <React.Fragment>
-      <tr
-        className={cn(
-          'transition-colors hover:bg-slate-50/70 dark:hover:bg-[#151d2c]/60',
-          !op.enabled && 'opacity-55'
-        )}
-      >
-        {/* 1. Вкл + Сценарий */}
-        <td className="px-3 py-2 align-middle">
-          <div className="flex items-center gap-2 min-w-[230px]">
+      <tr className="group/oprow transition-colors hover:bg-slate-50/70 dark:hover:bg-[#151d2c]/60">
+        {/* 1. Вкл + Сценарий (закреплённая колонка при горизонтальном скролле) */}
+        <td className="sticky left-0 z-10 bg-white group-hover/oprow:bg-slate-50 dark:bg-[#111723] dark:group-hover/oprow:bg-[#161f30] border-r border-slate-100 dark:border-[#1e283c] px-3 py-2 align-middle transition-colors">
+          <div className={cn('flex items-center gap-2 min-w-[230px]', !op.enabled && 'opacity-55')}>
             <button
               type="button"
               onClick={() => onToggleCollapse(opUid)}
@@ -828,7 +831,7 @@ const LoadOperationRow = React.memo(function LoadOperationRow({
         </td>
 
         {/* 2. Режим k6 */}
-        <td className="px-2 py-2 align-middle">
+        <td className={cn('px-2 py-2 align-middle', !op.enabled && 'opacity-55')}>
           <Select
             value={ex}
             disabled={!canEdit}
@@ -845,7 +848,7 @@ const LoadOperationRow = React.memo(function LoadOperationRow({
         </td>
 
         {/* 3. Целевая нагрузка (оп/с · VU) */}
-        <td className="px-2 py-2 align-middle">
+        <td className={cn('px-2 py-2 align-middle', !op.enabled && 'opacity-55')}>
           {ex === 'constant-arrival-rate' ? (
             <FormulaInput
               value={sc.rate ?? 50}
@@ -910,7 +913,7 @@ const LoadOperationRow = React.memo(function LoadOperationRow({
         </td>
 
         {/* 4. Длительность */}
-        <td className="px-2 py-2 align-middle">
+        <td className={cn('px-2 py-2 align-middle', !op.enabled && 'opacity-55')}>
           {ex === 'constant-arrival-rate' || ex === 'constant-vus' || ex === 'externally-controlled' ? (
             <Input
               value={sc.duration ?? '5m'}
@@ -939,7 +942,7 @@ const LoadOperationRow = React.memo(function LoadOperationRow({
         </td>
 
         {/* 5. Порог отклика SLA */}
-        <td className="px-2 py-2 align-middle">
+        <td className={cn('px-2 py-2 align-middle', !op.enabled && 'opacity-55')}>
           <div className="inline-flex items-center gap-1">
             <Select
               value={String(op.slaPercentile || 95)}
@@ -964,7 +967,7 @@ const LoadOperationRow = React.memo(function LoadOperationRow({
         </td>
 
         {/* 6. Ошибки SLA */}
-        <td className="px-2 py-2 align-middle">
+        <td className={cn('px-2 py-2 align-middle', !op.enabled && 'opacity-55')}>
           <div className="inline-flex items-center gap-1">
             <FormulaInput
               value={op.maxErrorPct ?? 1}
@@ -989,7 +992,7 @@ const LoadOperationRow = React.memo(function LoadOperationRow({
         </td>
 
         {/* 7. Действия со строкой */}
-        <td className="px-3 py-2 align-middle text-right">
+        <td className={cn('px-3 py-2 align-middle text-right', !op.enabled && 'opacity-55')}>
           <div className="inline-flex items-center justify-end gap-0.5">
             <button
               type="button"
@@ -1098,6 +1101,19 @@ const LoadOperationRow = React.memo(function LoadOperationRow({
                           className="w-24"
                         />
                       </div>
+                      {canEdit && (Number(sc.preAllocatedVUs ?? 20) || 0) > (Number(sc.maxVUs ?? 100) || 0) && (
+                        <button
+                          type="button"
+                          onClick={() =>
+                            onUpdateScenario(idx, { maxVUs: Math.max(1, Number(sc.preAllocatedVUs ?? 20) || 20) })
+                          }
+                          title="В k6 maxVUs не может быть меньше preAllocatedVUs — нажмите, чтобы выровнять"
+                          className="inline-flex items-center gap-1 rounded-md border border-rose-300 bg-rose-50 px-2 py-0.5 text-[11px] font-medium text-rose-700 hover:bg-rose-100 dark:border-rose-500/45 dark:bg-rose-500/15 dark:text-rose-200 cursor-pointer"
+                        >
+                          <AlertTriangle className="h-3 w-3 shrink-0" />
+                          <span>maxVUs &lt; preAlloc (выровнять: {sc.preAllocatedVUs ?? 20})</span>
+                        </button>
+                      )}
                     </>
                   )}
 
@@ -1299,7 +1315,7 @@ function LoadStudioPageInner() {
   const confirm = useConfirm();
   const qc = useQueryClient();
 
-  const profileParam = searchParams.get('profile');
+  const profileParam = searchParams.get('profile') || searchParams.get('profileId');
 
   const { data: loadState, isLoading } = useQuery({
     queryKey: ['script-load', id, profileParam],
@@ -1346,19 +1362,61 @@ function LoadStudioPageInner() {
   // Command bar popovers & Create Profile modal
   const [profilePickerOpen, setProfilePickerOpen] = useState(false);
   const [pickerSearch, setPickerSearch] = useState('');
+  const [pickerActiveIdx, setPickerActiveIdx] = useState(0);
   const profilePickerRef = useRef<HTMLDivElement | null>(null);
+  const pickerSearchInputRef = useRef<HTMLInputElement | null>(null);
+  const pickerListRef = useRef<HTMLDivElement | null>(null);
 
   const [actionsMenuOpen, setActionsMenuOpen] = useState(false);
   const actionsMenuRef = useRef<HTMLDivElement | null>(null);
 
   const [createProfileModal, setCreateProfileModal] = useState<{ name: string; folder: string } | null>(null);
+  const [launchDirtyModalOpen, setLaunchDirtyModalOpen] = useState(false);
+
+  // Inline save/validation error feedback right below sticky command bar
+  const [saveError, setSaveError] = useState<string | null>(null);
+  const errorBannerRef = useRef<HTMLDivElement | null>(null);
+
+  // Bulk SLA helper & data archive upload state
+  const [bulkSlaOpen, setBulkSlaOpen] = useState(false);
+  const [bulkSlaPercentile, setBulkSlaPercentile] = useState<number>(95);
+  const [bulkSlaThresholdMs, setBulkSlaThresholdMs] = useState<number>(500);
+  const [bulkSlaErrorPct, setBulkSlaErrorPct] = useState<number>(1);
+  const [bulkSlaSource, setBulkSlaSource] = useState<string>('HTTP');
+  const [uploadingDataZip, setUploadingDataZip] = useState(false);
+  const envSectionRef = useRef<HTMLDivElement | null>(null);
+  const promSectionRef = useRef<HTMLDivElement | null>(null);
+
+  const reportSaveError = useCallback((msg: string) => {
+    const clean = (msg || '').trim() || 'Не удалось сохранить изменения';
+    setSaveError(clean);
+    toast.error(clean);
+    requestAnimationFrame(() => {
+      errorBannerRef.current?.scrollIntoView({ behavior: 'smooth', block: 'nearest' });
+    });
+  }, []);
 
   const invalidateScheduleCatalogCaches = useCallback(() => {
     qc.invalidateQueries({ queryKey: ['schedule-catalog-for-batch'] });
     qc.invalidateQueries({ queryKey: ['schedule'] });
   }, [qc]);
 
-  // Close command bar popovers on outside click / Escape
+  // Auto-focus Profile Switcher search input immediately when opened
+  useEffect(() => {
+    if (!profilePickerOpen) return;
+    requestAnimationFrame(() => {
+      pickerSearchInputRef.current?.focus();
+    });
+  }, [profilePickerOpen]);
+
+  // Keep active Profile Switcher item scrolled into view during keyboard navigation
+  useEffect(() => {
+    if (!profilePickerOpen || !pickerListRef.current) return;
+    const activeEl = pickerListRef.current.querySelector<HTMLElement>('[data-picker-active="true"]');
+    activeEl?.scrollIntoView({ block: 'nearest' });
+  }, [profilePickerOpen, pickerActiveIdx, pickerSearch]);
+
+  // Close command bar popovers on outside click / Escape (without closing open Modals)
   useEffect(() => {
     if (!profilePickerOpen && !actionsMenuOpen) return;
     const onMouseDown = (e: MouseEvent) => {
@@ -1372,6 +1430,8 @@ function LoadStudioPageInner() {
     };
     const onKeyDown = (e: KeyboardEvent) => {
       if (e.key === 'Escape' && openModalStack.length === 0) {
+        e.preventDefault();
+        e.stopPropagation();
         setProfilePickerOpen(false);
         setActionsMenuOpen(false);
       }
@@ -1461,6 +1521,22 @@ function LoadStudioPageInner() {
 
   const hasUnsavedChanges = dirty || isRawConfigDirty;
   useUnsavedChangesGuard(canEdit && hasUnsavedChanges);
+
+  const expertJsonError = useMemo(() => {
+    if (!editedConfig.trim()) return null;
+    try {
+      const parsed = JSON.parse(editedConfig);
+      if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) {
+        return 'Конфиг k6 должен быть корневым JSON-объектом { ... }';
+      }
+      if (!parsed.scenarios || typeof parsed.scenarios !== 'object' || Array.isArray(parsed.scenarios)) {
+        return 'В JSON-конфиге отсутствует обязательный объект «scenarios»';
+      }
+      return null;
+    } catch (err: any) {
+      return `Синтаксическая ошибка JSON конфига k6: ${err?.message || 'проверьте синтаксис'}`;
+    }
+  }, [editedConfig]);
 
   useEffect(() => {
     if (!Array.isArray(loadState?.profiles)) return;
@@ -1552,6 +1628,7 @@ function LoadStudioPageInner() {
       setEditedConfig(st.plan?.configJson || '');
     }
     setReqInfo(null);
+    setSaveError(null);
     dirtyRef.current = false;
     setDirty(false);
     setAdvScenarioOpen({});
@@ -1618,7 +1695,7 @@ function LoadStudioPageInner() {
     if (!warmupOn) return true;
     const sec = parseDurationToSec(warmupDur);
     if (sec < 5 || sec > 3600) {
-      toast.error('Длительность общего прогрева должна быть от 5s до 1h (например 30s, 2m, 5m)');
+      reportSaveError('Длительность общего прогрева должна быть от 5s до 1h (например 30s, 2m, 5m)');
       return false;
     }
     return true;
@@ -1670,6 +1747,7 @@ function LoadStudioPageInner() {
   };
 
   const handleSaveBase = async (): Promise<boolean> => {
+    setSaveError(null);
     if (!validateWarmupDuration()) return false;
     setSaving(true);
     try {
@@ -1678,6 +1756,7 @@ function LoadStudioPageInner() {
         body: buildPayloadForm(),
       });
       toast.success(res.message || 'Нагрузка сохранена');
+      setSaveError(null);
       dirtyRef.current = false;
       isRawConfigDirtyRef.current = false;
       setDirty(false);
@@ -1698,7 +1777,7 @@ function LoadStudioPageInner() {
       qc.invalidateQueries({ queryKey: ['run-metrics-history'] });
       return true;
     } catch (err: any) {
-      toast.error(err.message);
+      reportSaveError(err?.message || 'Не удалось сохранить базовую нагрузку');
       return false;
     } finally {
       setSaving(false);
@@ -1709,11 +1788,12 @@ function LoadStudioPageInner() {
     asNew = false,
     overrideMeta?: { name: string; folder: string }
   ): Promise<string | null> => {
+    setSaveError(null);
     if (!validateWarmupDuration()) return null;
     let name = (overrideMeta ? overrideMeta.name : profileName).trim();
     const folder = (overrideMeta ? overrideMeta.folder : profileFolder).trim();
     if (!name) {
-      toast.error('Введите название профиля');
+      reportSaveError('Введите название профиля перед сохранением');
       return null;
     }
     const profilesList: any[] = loadState?.profiles || [];
@@ -1765,6 +1845,7 @@ function LoadStudioPageInner() {
         },
       });
       toast.success(res.message || (asNew ? 'Новый профиль создан' : 'Профиль сохранён'));
+      setSaveError(null);
       setProfileName(name);
       setProfileFolder(folder);
       dirtyRef.current = false;
@@ -1793,7 +1874,7 @@ function LoadStudioPageInner() {
       qc.invalidateQueries({ queryKey: ['run-metrics-history'] });
       return pidStr;
     } catch (err: any) {
-      toast.error(err.message);
+      reportSaveError(err?.message || 'Не удалось сохранить профиль нагрузки');
       return null;
     } finally {
       setSaving(false);
@@ -1802,6 +1883,11 @@ function LoadStudioPageInner() {
 
   const handleSaveRawConfig = async (): Promise<boolean> => {
     if (loadState?.loadedProfileId != null) return false;
+    setSaveError(null);
+    if (expertJsonError) {
+      reportSaveError(expertJsonError);
+      return false;
+    }
     setSaving(true);
     try {
       const res = await apiFetch(`/api/v1/scripts/${id}/load/k6-config`, {
@@ -1809,12 +1895,13 @@ function LoadStudioPageInner() {
         body: { config: editedConfig },
       });
       toast.success(res.message);
+      setSaveError(null);
       isRawConfigDirtyRef.current = false;
       setEditedConfig(res.plan?.configJson || '');
       qc.setQueryData(['script-load', id, profileParam], res);
       return true;
     } catch (err: any) {
-      toast.error(err.message);
+      reportSaveError(err?.message || 'Не удалось сохранить JSON конфиг k6');
       return false;
     } finally {
       setSaving(false);
@@ -1836,7 +1923,12 @@ function LoadStudioPageInner() {
   useEffect(() => {
     const onKeyDown = (e: KeyboardEvent) => {
       if (e.defaultPrevented || openModalStack.length > 0) return;
-      if ((e.ctrlKey || e.metaKey) && (e.key.toLowerCase() === 's' || e.key === 'ы' || e.key === 'Ы')) {
+      if (
+        (e.ctrlKey || e.metaKey) &&
+        !e.altKey &&
+        !e.shiftKey &&
+        (e.code === 'KeyS' || e.key.toLowerCase() === 's' || e.key.toLowerCase() === 'ы')
+      ) {
         e.preventDefault();
         saveActionRef.current();
       }
@@ -1921,6 +2013,7 @@ function LoadStudioPageInner() {
       });
       setPushOpts(sections);
       setBasePushModalOpen(false);
+      setSaveError(null);
       toast.success(res.message);
       dirtyRef.current = false;
       isRawConfigDirtyRef.current = false;
@@ -1943,7 +2036,7 @@ function LoadStudioPageInner() {
       qc.invalidateQueries({ queryKey: ['run-results'] });
       qc.invalidateQueries({ queryKey: ['run-metrics-history'] });
     } catch (err: any) {
-      toast.error(err.message);
+      reportSaveError(err?.message || 'Не удалось отправить параметры базового профиля');
     } finally {
       setSaving(false);
     }
@@ -2415,11 +2508,13 @@ function LoadStudioPageInner() {
   });
 
   // Grouped profiles for fast top command bar dropdown
+  const pickerQuery = pickerSearch.trim().toLowerCase();
+  const showBaseInPicker =
+    !pickerQuery || 'базовый профиль скрипта base'.includes(pickerQuery);
   const pickerFilteredProfiles = sortedProfiles.filter((p: any) => {
-    const q = pickerSearch.trim().toLowerCase();
-    if (!q) return true;
+    if (!pickerQuery) return true;
     const fn = (p.folder || '').trim();
-    return (p.name || '').toLowerCase().includes(q) || fn.toLowerCase().includes(q);
+    return (p.name || '').toLowerCase().includes(pickerQuery) || fn.toLowerCase().includes(pickerQuery);
   });
   const pickerGroups: { folder: string; items: any[] }[] = [];
   const rootPickerItems = pickerFilteredProfiles.filter((p: any) => !(p.folder || '').trim());
@@ -2432,6 +2527,77 @@ function LoadStudioPageInner() {
       pickerGroups.push({ folder: fn, items: inFolder });
     }
   }
+  const pickerFlatItems: { id: number | null }[] = [];
+  const pickerFlatIndexMap = new Map<string, number>();
+  if (showBaseInPicker) {
+    pickerFlatIndexMap.set('base', 0);
+    pickerFlatItems.push({ id: null });
+  }
+  for (const grp of pickerGroups) {
+    for (const item of grp.items) {
+      pickerFlatIndexMap.set(String(item.id), pickerFlatItems.length);
+      pickerFlatItems.push({ id: item.id });
+    }
+  }
+  const safePickerIdx =
+    pickerFlatItems.length === 0 ? 0 : Math.min(pickerActiveIdx, pickerFlatItems.length - 1);
+
+  // Filtered operations & bulk helpers for 18+ PVV-scale methods
+  const opSearchNorm = opSearch.trim().toLowerCase();
+  const searchMatchedOpIndices: number[] = [];
+  const visibleOpIndices: number[] = [];
+  ops.forEach((op, idx) => {
+    const matchesQuery =
+      !opSearchNorm || `${op.name || ''} ${op.execFn || ''}`.toLowerCase().includes(opSearchNorm);
+    if (matchesQuery) {
+      searchMatchedOpIndices.push(idx);
+      if (!onlyEnabled || op.enabled) {
+        visibleOpIndices.push(idx);
+      }
+    }
+  });
+  const allMatchedOpsEnabled =
+    searchMatchedOpIndices.length > 0 && searchMatchedOpIndices.every((i) => !!ops[i]?.enabled);
+  const allMatchedOpsDisabled =
+    searchMatchedOpIndices.length > 0 && searchMatchedOpIndices.every((i) => !ops[i]?.enabled);
+
+  const handleBulkToggleOps = (enable: boolean) => {
+    if (!canEdit || searchMatchedOpIndices.length === 0) return;
+    const targetSet = new Set(searchMatchedOpIndices);
+    setOps((prev) =>
+      prev.map((item, idx) => (targetSet.has(idx) ? { ...item, enabled: enable } : item))
+    );
+    if (!enable && onlyEnabled) {
+      setOnlyEnabled(false);
+    }
+    setDirty(true);
+  };
+
+  const handleApplyBulkSla = (onlyActiveTargets: boolean) => {
+    if (!canEdit) return;
+    const targetSet = new Set(
+      searchMatchedOpIndices.filter((i) => (!onlyActiveTargets ? true : !!ops[i]?.enabled))
+    );
+    if (targetSet.size === 0) {
+      toast.warning('Нет подходящих операций для применения SLA');
+      return;
+    }
+    setOps((prev) =>
+      prev.map((item, idx) =>
+        targetSet.has(idx)
+          ? {
+              ...item,
+              slaPercentile: bulkSlaPercentile,
+              slaThresholdMs: bulkSlaThresholdMs,
+              maxErrorPct: bulkSlaErrorPct,
+              failureSource: bulkSlaSource,
+            }
+          : item
+      )
+    );
+    setDirty(true);
+    toast.success(`Пороги SLA обновлены для операций: ${targetSet.size}`);
+  };
 
   const enabledOpsErrorLimits = ops
     .filter((o: any) => o.enabled !== false)
@@ -2460,6 +2626,7 @@ function LoadStudioPageInner() {
   };
 
   const insertSecretToken = (secName: string) => {
+    setSecOpen((p) => ({ ...p, env: true }));
     const token = `\${secret:${secName}}`;
     if (envMode === 'raw') {
       setEnvRawText((prev) => (prev.trim() ? `${prev.trim()}\n${secName}=${token}` : `${secName}=${token}`));
@@ -2487,6 +2654,131 @@ function LoadStudioPageInner() {
     toast.success(`Подставлен секрет ${token}`);
   };
 
+  const handleAddEnvVariable = () => {
+    const wasOpen = secOpen.env;
+    setSecOpen((p) => ({ ...p, env: true }));
+    if (envMode === 'raw') {
+      const parsed = parseEnvText(envRawText);
+      setEnvRows([...parsed, { k: '', v: '' }]);
+      setEnvMode('table');
+      setDirty(true);
+    } else {
+      const hasTrailingBlank =
+        !wasOpen &&
+        envRows.length > 0 &&
+        !envRows[envRows.length - 1].k.trim() &&
+        !envRows[envRows.length - 1].v.trim();
+      if (!hasTrailingBlank) {
+        setEnvRows((prev) => [...prev, { k: '', v: '' }]);
+        setDirty(true);
+      }
+    }
+    requestAnimationFrame(() => {
+      const inputs = envSectionRef.current?.querySelectorAll<HTMLInputElement>('[data-env-key-input="true"]');
+      const lastInput = inputs && inputs.length > 0 ? inputs[inputs.length - 1] : null;
+      lastInput?.focus();
+    });
+  };
+
+  const handleImportEnvFile = async (file: File) => {
+    setSecOpen((p) => ({ ...p, env: true }));
+    try {
+      const text = await file.text();
+      const imported = parseEnvText(text);
+      if (imported.length === 0) {
+        toast.warning('В файле не найдено переменных формата KEY=VALUE');
+        return;
+      }
+      const existing = envMode === 'raw' ? parseEnvText(envRawText) : envRows.filter((r) => r.k.trim() !== '');
+      const mergedMap = new Map<string, string>();
+      existing.forEach((r) => {
+        if (r.k.trim()) mergedMap.set(r.k.trim(), r.v);
+      });
+      imported.forEach((r) => {
+        if (r.k.trim()) mergedMap.set(r.k.trim(), r.v);
+      });
+      const mergedRows = Array.from(mergedMap.entries()).map(([k, v]) => ({ k, v }));
+      setEnvRows(mergedRows.length > 0 ? mergedRows : [{ k: '', v: '' }]);
+      setEnvRawText(formatEnvRows(mergedRows));
+      setDirty(true);
+      toast.success(`Загружено переменных из «${file.name}»: ${imported.length}`);
+    } catch (err: any) {
+      reportSaveError(err?.message || 'Не удалось прочитать файл переменных');
+    }
+  };
+
+  const handleAddPromCheck = () => {
+    setSecOpen((p) => ({ ...p, stop: true }));
+    setStop((prev: any) => ({
+      ...prev,
+      customChecks: [
+        ...(prev.customChecks || []),
+        {
+          name: '',
+          promql: '',
+          cmp: 'LTE',
+          threshold: 80,
+          unit: '%',
+          agg: 'WORST',
+          stepSla: true,
+          autoStop: false,
+        },
+      ],
+    }));
+    setDirty(true);
+    requestAnimationFrame(() => {
+      const inputs = promSectionRef.current?.querySelectorAll<HTMLInputElement>('[data-prom-name-input="true"]');
+      const lastInput = inputs && inputs.length > 0 ? inputs[inputs.length - 1] : null;
+      lastInput?.focus();
+    });
+  };
+
+  const handleUploadDataArchive = async (file: File) => {
+    setSecOpen((p) => ({ ...p, data: true }));
+    setUploadingDataZip(true);
+    try {
+      const fd = new FormData();
+      fd.append('file', file);
+      fd.append('comment', `Загрузка данных ${file.name}`);
+      const upRes = await apiUpload(`/api/v1/scripts/${id}/versions`, fd);
+      const freshLoad = await apiFetch(
+        `/api/v1/scripts/${id}/load${loadedProfileId ? `?profile=${encodeURIComponent(String(loadedProfileId))}` : ''}`
+      );
+      const freshFiles: any[] = freshLoad?.form?.dataFiles || [];
+      setDataFiles((prev) => {
+        const prevMap = new Map(prev.map((df: any) => [df.path, df]));
+        return freshFiles.map((nf: any) => {
+          const old = prevMap.get(nf.path);
+          return old ? { ...nf, mode: old.mode, hasHeader: old.hasHeader, consumed: old.consumed } : nf;
+        });
+      });
+      qc.invalidateQueries({ queryKey: ['script', id] });
+      qc.invalidateQueries({ queryKey: ['scripts'] });
+      qc.invalidateQueries({ queryKey: ['script-run-init', id] });
+      if (!dirtyRef.current) {
+        qc.setQueryData(['script-load', id, profileParam], freshLoad);
+      }
+      toast.success(
+        `Загружена версия v${upRes?.version?.number ?? ''} · файлов данных: ${freshFiles.length}`
+      );
+    } catch (err: any) {
+      reportSaveError(err?.message || 'Не удалось загрузить архив тестовых данных');
+    } finally {
+      setUploadingDataZip(false);
+    }
+  };
+
+  const allSecondaryOpen = secOpen.env && secOpen.stop && secOpen.data && secOpen.runtime;
+  const toggleAllSecondarySections = () => {
+    const nextVal = !allSecondaryOpen;
+    setSecOpen({
+      env: nextVal,
+      stop: nextVal,
+      data: nextVal,
+      runtime: nextVal,
+    });
+  };
+
   const activeEnvEntries = envMode === 'raw' ? parseEnvText(envRawText) : envRows.filter((r) => r.k.trim());
   const envCount = activeEnvEntries.length;
   const envPreviewKeys = activeEnvEntries
@@ -2510,12 +2802,12 @@ function LoadStudioPageInner() {
   const displayProfileFolder = (profileFolder || loadedProfileFolder || '').trim();
 
   const handleSelectProfile = async (targetProfileId: number | null) => {
+    setProfilePickerOpen(false);
     const currentId = loadedProfileId ?? null;
     if (currentId !== targetProfileId) {
       const ok = await confirmDiscardIfDirty(canEdit && hasUnsavedChanges, confirm);
       if (!ok) return;
     }
-    setProfilePickerOpen(false);
     if (targetProfileId == null) {
       setSearchParams({});
     } else {
@@ -2556,28 +2848,29 @@ function LoadStudioPageInner() {
     await handleSaveBase();
   };
 
-  const handleLaunchClick = async () => {
-    const targetUrl = loadedProfileId
-      ? `/scripts/${script.id}/run?profile=${loadedProfileId}`
-      : `/scripts/${script.id}/run`;
-    if (!hasUnsavedChanges) {
-      void requestGuardedNavigate(targetUrl, navigate);
+  const needsInitialBaseSave =
+    loadedProfileId == null && !loadState.baseDefined && hasLocalEnabledOp;
+
+  const launchTargetUrl = loadedProfileId
+    ? `/scripts/${script.id}/run?profile=${loadedProfileId}`
+    : `/scripts/${script.id}/run`;
+
+  const handleLaunchClick = () => {
+    if (!canEdit || (!hasUnsavedChanges && !needsInitialBaseSave)) {
+      void requestGuardedNavigate(launchTargetUrl, navigate);
       return;
     }
-    const saveFirst = await confirm({
-      title: 'Сохранить изменения перед запуском?',
-      message:
-        'Есть несохранённые правки. Сохранить их сейчас, чтобы запуск прошёл с актуальными параметрами?',
-      confirmText: 'Сохранить и запустить',
-      variant: 'primary',
-    });
-    if (!saveFirst) return;
+    setLaunchDirtyModalOpen(true);
+  };
+
+  const handleConfirmSaveAndLaunch = async () => {
+    setLaunchDirtyModalOpen(false);
     if (loadedProfileId) {
       const savedPid = await handleSaveProfile(false);
       if (savedPid) {
         navigate(`/scripts/${script.id}/run?profile=${savedPid}`);
       }
-    } else if (!dirty && isRawConfigDirty && plan?.configJson) {
+    } else if ((studioMode === 'expert' || !dirty) && isRawConfigDirty && plan?.configJson) {
       const ok = await handleSaveRawConfig();
       if (ok) {
         navigate(`/scripts/${script.id}/run`);
@@ -2590,9 +2883,23 @@ function LoadStudioPageInner() {
     }
   };
 
+  const handleDiscardAndLaunch = () => {
+    setLaunchDirtyModalOpen(false);
+    dirtyRef.current = false;
+    isRawConfigDirtyRef.current = false;
+    setDirty(false);
+    if (loadState?.plan?.configJson != null) {
+      setEditedConfig(loadState.plan.configJson);
+    }
+    navigate(launchTargetUrl);
+  };
+
+  const activeInlineJsonError =
+    (studioMode === 'expert' || isRawConfigDirty) && expertJsonError ? expertJsonError : null;
+
   return (
     <div className="space-y-4 pb-10">
-      <ScriptHead script={script} />
+      <ScriptHead script={script} rightActions={<React.Fragment />} />
 
       <datalist id="load-profile-folders-datalist">
         {folderNames.map((fn) => (
@@ -2600,37 +2907,34 @@ function LoadStudioPageInner() {
         ))}
       </datalist>
 
-      {visiblePlanErrors.length > 0 && (
-        <div className="rounded-xl border border-rose-200 bg-rose-50 dark:border-rose-500/35 dark:bg-rose-500/10 px-4 py-2.5 text-xs text-rose-800 dark:text-rose-200 space-y-1">
-          {visiblePlanErrors.map((e: string, i: number) => (
-            <div key={i}>• {e}</div>
-          ))}
-        </div>
-      )}
-
-      {plan?.warnings?.length > 0 && (
-        <div className="rounded-xl border border-amber-200 bg-amber-50 dark:border-amber-500/35 dark:bg-amber-500/10 px-4 py-2.5 text-xs text-amber-900 dark:text-amber-200 space-y-1">
-          {plan.warnings.map((w: string, i: number) => (
-            <div key={i} className="flex items-start gap-1.5">
-              <AlertTriangle className="h-3.5 w-3.5 text-amber-600 dark:text-amber-400 shrink-0 mt-0.5" />
-              <span>{w}</span>
-            </div>
-          ))}
-        </div>
-      )}
-
-      {/* Липкая панель управления профилем (Profile Command Bar) */}
-      <div className="sticky top-2 z-30 rounded-xl border border-slate-200/95 bg-white/95 dark:border-[#232e44] dark:bg-[#111723]/95 backdrop-blur-md px-3 py-2 shadow-sm">
+      {/* Липкая панель управления профилем (Profile Command Bar — закреплена под topbar h-13 z-40) */}
+      <div className="sticky top-14 z-[35] rounded-xl border border-slate-200/95 bg-white/95 dark:border-[#232e44] dark:bg-[#111723]/95 backdrop-blur-md px-3 py-2 shadow-sm">
         <div className="flex flex-wrap items-center justify-between gap-2.5">
           {/* Левая часть: выбор профиля с группировкой по папкам + индикатор изменений */}
           <div className="flex flex-wrap items-center gap-2 min-w-0">
             <div ref={profilePickerRef} className="relative">
               <button
                 type="button"
+                aria-expanded={profilePickerOpen}
+                aria-haspopup="listbox"
                 onClick={() => {
                   setActionsMenuOpen(false);
-                  setPickerSearch('');
-                  setProfilePickerOpen((v) => !v);
+                  setProfilePickerOpen((prev) => {
+                    const next = !prev;
+                    if (next) {
+                      setPickerSearch('');
+                      const curKey = loadedProfileId == null ? 'base' : String(loadedProfileId);
+                      const sortedIdx =
+                        curKey === 'base'
+                          ? 0
+                          : Math.max(
+                              0,
+                              1 + sortedProfiles.findIndex((p: any) => String(p.id) === curKey)
+                            );
+                      setPickerActiveIdx(sortedIdx);
+                    }
+                    return next;
+                  });
                 }}
                 className="inline-flex items-center gap-2 rounded-lg border border-slate-200 bg-slate-50/80 px-2.5 py-1.5 text-xs font-semibold text-slate-900 hover:bg-slate-100 hover:border-slate-300 dark:border-[#2d3a54] dark:bg-[#151d2c] dark:text-slate-100 dark:hover:bg-[#1d273b] transition-colors cursor-pointer max-w-full"
               >
@@ -2654,102 +2958,184 @@ function LoadStudioPageInner() {
                   )}
                 </span>
                 <Badge variant="neutral">{profiles.length}</Badge>
-                <ChevronDown className="h-3.5 w-3.5 text-slate-400 shrink-0" />
+                <ChevronDown
+                  className={cn(
+                    'h-3.5 w-3.5 text-slate-400 shrink-0 transition-transform duration-150',
+                    profilePickerOpen && 'rotate-180'
+                  )}
+                />
               </button>
 
               {profilePickerOpen && (
-                <div className="absolute left-0 mt-1.5 w-88 sm:w-96 rounded-xl border border-slate-200 bg-white shadow-xl dark:border-[#2a3650] dark:bg-[#131a28] z-40 overflow-hidden">
-                  {profiles.length > 3 && (
-                    <div className="p-2 border-b border-slate-100 dark:border-[#1e283c]">
-                      <div className="relative">
-                        <Search className="h-3.5 w-3.5 text-slate-400 absolute left-2.5 top-1/2 -translate-y-1/2 pointer-events-none" />
-                        <Input
-                          autoFocus
-                          value={pickerSearch}
-                          onChange={(e) => setPickerSearch(e.target.value)}
-                          placeholder="Быстрый переход к профилю…"
-                          className="h-7.5 pl-8 pr-7 text-xs"
-                        />
-                        {pickerSearch && (
-                          <button
-                            type="button"
-                            onClick={() => setPickerSearch('')}
-                            className="absolute right-2 top-1/2 -translate-y-1/2 text-slate-400 hover:text-slate-600 dark:hover:text-slate-200 cursor-pointer"
-                          >
-                            <X className="h-3.5 w-3.5" />
-                          </button>
-                        )}
-                      </div>
-                    </div>
-                  )}
-
-                  <div className="max-h-80 overflow-y-auto py-1 divide-y divide-slate-100 dark:divide-[#1e283c]">
-                    {!pickerSearch.trim() && (
-                      <div className="px-1.5 py-1">
+                <div className="absolute left-0 mt-1.5 w-88 sm:w-96 rounded-xl border border-slate-200 bg-white shadow-xl dark:border-[#2a3650] dark:bg-[#131a28] z-50 overflow-hidden">
+                  <div className="p-2 border-b border-slate-100 dark:border-[#1e283c]">
+                    <div className="relative">
+                      <Search className="h-3.5 w-3.5 text-slate-400 absolute left-2.5 top-1/2 -translate-y-1/2 pointer-events-none" />
+                      <Input
+                        ref={pickerSearchInputRef}
+                        value={pickerSearch}
+                        onChange={(e) => {
+                          setPickerSearch(e.target.value);
+                          setPickerActiveIdx(0);
+                        }}
+                        onKeyDown={(e) => {
+                          if (e.key === 'ArrowDown') {
+                            e.preventDefault();
+                            if (pickerFlatItems.length > 0) {
+                              setPickerActiveIdx((prev) => (prev + 1) % pickerFlatItems.length);
+                            }
+                          } else if (e.key === 'ArrowUp') {
+                            e.preventDefault();
+                            if (pickerFlatItems.length > 0) {
+                              setPickerActiveIdx(
+                                (prev) => (prev - 1 + pickerFlatItems.length) % pickerFlatItems.length
+                              );
+                            }
+                          } else if (e.key === 'Enter') {
+                            e.preventDefault();
+                            const target = pickerFlatItems[safePickerIdx];
+                            if (target !== undefined) {
+                              void handleSelectProfile(target.id);
+                            }
+                          } else if (e.key === 'Escape' && openModalStack.length === 0) {
+                            e.preventDefault();
+                            e.stopPropagation();
+                            setProfilePickerOpen(false);
+                          }
+                        }}
+                        placeholder="Быстрый переход (имя + Enter)…"
+                        className="h-7.5 pl-8 pr-7 text-xs"
+                      />
+                      {pickerSearch && (
                         <button
                           type="button"
-                          onClick={() => void handleSelectProfile(null)}
-                          className={cn(
-                            'flex w-full items-center justify-between gap-2 rounded-lg px-2.5 py-1.5 text-xs transition-colors cursor-pointer',
-                            loadedProfileId == null
-                              ? 'bg-indigo-50 text-indigo-900 font-semibold dark:bg-indigo-500/20 dark:text-indigo-100'
-                              : 'text-slate-700 hover:bg-slate-50 dark:text-slate-200 dark:hover:bg-[#1a2336]'
-                          )}
+                          onClick={() => {
+                            setPickerSearch('');
+                            setPickerActiveIdx(0);
+                            pickerSearchInputRef.current?.focus();
+                          }}
+                          className="absolute right-2 top-1/2 -translate-y-1/2 text-slate-400 hover:text-slate-600 dark:hover:text-slate-200 cursor-pointer"
                         >
-                          <span className="inline-flex items-center gap-2 truncate">
-                            <Star className="h-3.5 w-3.5 text-amber-500 fill-amber-500 shrink-0" />
-                            <span>Базовый профиль скрипта</span>
-                          </span>
-                          {loadedProfileId == null && <Check className="h-3.5 w-3.5 text-indigo-600 dark:text-indigo-300 shrink-0" />}
+                          <X className="h-3.5 w-3.5" />
                         </button>
-                      </div>
-                    )}
+                      )}
+                    </div>
+                  </div>
 
-                    {pickerGroups.length === 0 ? (
+                  <div
+                    ref={pickerListRef}
+                    role="listbox"
+                    className="max-h-80 overflow-y-auto py-1 divide-y divide-slate-100 dark:divide-[#1e283c]"
+                  >
+                    {showBaseInPicker && (() => {
+                      const flatIdx = pickerFlatIndexMap.get('base') ?? 0;
+                      const isHighlighted = flatIdx === safePickerIdx;
+                      const isCurBase = loadedProfileId == null;
+                      return (
+                        <div className="px-1.5 py-1">
+                          <button
+                            type="button"
+                            role="option"
+                            aria-selected={isCurBase}
+                            data-picker-active={isHighlighted ? 'true' : undefined}
+                            onMouseEnter={() => setPickerActiveIdx(flatIdx)}
+                            onClick={() => void handleSelectProfile(null)}
+                            className={cn(
+                              'flex w-full items-center justify-between gap-2 rounded-lg px-2.5 py-1.5 text-xs transition-colors cursor-pointer',
+                              isCurBase
+                                ? 'bg-indigo-50 text-indigo-900 font-semibold dark:bg-indigo-500/20 dark:text-indigo-100'
+                                : isHighlighted
+                                  ? 'bg-slate-100 text-slate-900 dark:bg-[#1c263a] dark:text-slate-100'
+                                  : 'text-slate-700 hover:bg-slate-50 dark:text-slate-200 dark:hover:bg-[#1a2336]'
+                            )}
+                          >
+                            <span className="inline-flex items-center gap-2 truncate">
+                              <Star className="h-3.5 w-3.5 text-amber-500 fill-amber-500 shrink-0" />
+                              <span>Базовый профиль скрипта</span>
+                            </span>
+                            <span className="inline-flex items-center gap-1.5 shrink-0">
+                              {isHighlighted && !isCurBase && (
+                                <kbd className="rounded border border-slate-200 dark:border-[#2e3c59] px-1 py-0 font-mono text-[10px] text-slate-400">
+                                  ↵
+                                </kbd>
+                              )}
+                              {isCurBase && (
+                                <Check className="h-3.5 w-3.5 text-indigo-600 dark:text-indigo-300 shrink-0" />
+                              )}
+                            </span>
+                          </button>
+                        </div>
+                      );
+                    })()}
+
+                    {pickerGroups.length === 0 && !showBaseInPicker ? (
                       <div className="px-3 py-5 text-center text-xs text-slate-400 dark:text-slate-500">
                         {profiles.length === 0 ? 'Сохранённых профилей пока нет' : 'Профили не найдены'}
                       </div>
-                    ) : (
-                      <div className="px-1.5 py-1 space-y-1.5">
-                        {pickerGroups.map((grp) => (
-                          <div key={grp.folder || '__root__'} className="space-y-0.5">
-                            {(grp.folder || folderNames.length > 0) && (
-                              <div className="flex items-center gap-1 px-2 pt-1 text-[10px] font-semibold uppercase tracking-wider text-slate-400 dark:text-slate-500">
-                                <Folder className="h-3 w-3 text-amber-500/80 shrink-0" />
-                                <span className="truncate">{grp.folder || 'Без папки'}</span>
-                              </div>
-                            )}
-                            {grp.items.map((p: any) => {
-                              const isCur = loadedProfileId === p.id;
-                              const meta = summarizeProfileData(p.data, activeFnSet);
-                              return (
-                                <button
-                                  key={p.id}
-                                  type="button"
-                                  onClick={() => void handleSelectProfile(p.id)}
-                                  className={cn(
-                                    'flex w-full items-center justify-between gap-2 rounded-lg px-2.5 py-1.5 text-xs transition-colors cursor-pointer',
-                                    isCur
-                                      ? 'bg-indigo-50 text-indigo-900 font-semibold dark:bg-indigo-500/20 dark:text-indigo-100'
-                                      : 'text-slate-700 hover:bg-slate-50 dark:text-slate-200 dark:hover:bg-[#1a2336]'
-                                  )}
-                                >
-                                  <span className="truncate text-left">{p.name}</span>
-                                  <span className="inline-flex items-center gap-1.5 text-[11px] font-mono tabular-nums text-slate-400 dark:text-slate-400 shrink-0">
-                                    {meta.peakRate > 0
-                                      ? `${meta.peakRate} оп/с`
-                                      : meta.peakVu > 0
-                                      ? `${meta.peakVu} VU`
-                                      : `${meta.opsCnt} оп.`}
-                                    {meta.maxDurSec > 0 && <span>· {fmtDurationSec(meta.maxDurSec)}</span>}
-                                    {isCur && <Check className="h-3.5 w-3.5 text-indigo-600 dark:text-indigo-300" />}
-                                  </span>
-                                </button>
-                              );
-                            })}
-                          </div>
-                        ))}
+                    ) : pickerGroups.length === 0 && profiles.length === 0 ? (
+                      <div className="px-3 py-4 text-center text-xs text-slate-400 dark:text-slate-500">
+                        Сохранённых профилей пока нет
                       </div>
+                    ) : (
+                      pickerGroups.length > 0 && (
+                        <div className="px-1.5 py-1 space-y-1.5">
+                          {pickerGroups.map((grp) => (
+                            <div key={grp.folder || '__root__'} className="space-y-0.5">
+                              {(grp.folder || folderNames.length > 0) && (
+                                <div className="flex items-center gap-1 px-2 pt-1 text-[10px] font-semibold uppercase tracking-wider text-slate-400 dark:text-slate-500">
+                                  <Folder className="h-3 w-3 text-amber-500/80 shrink-0" />
+                                  <span className="truncate">{grp.folder || 'Без папки'}</span>
+                                </div>
+                              )}
+                              {grp.items.map((p: any) => {
+                                const isCur = loadedProfileId === p.id;
+                                const flatIdx = pickerFlatIndexMap.get(String(p.id)) ?? -1;
+                                const isHighlighted = flatIdx === safePickerIdx;
+                                const meta = summarizeProfileData(p.data, activeFnSet);
+                                return (
+                                  <button
+                                    key={p.id}
+                                    type="button"
+                                    role="option"
+                                    aria-selected={isCur}
+                                    data-picker-active={isHighlighted ? 'true' : undefined}
+                                    onMouseEnter={() => {
+                                      if (flatIdx >= 0) setPickerActiveIdx(flatIdx);
+                                    }}
+                                    onClick={() => void handleSelectProfile(p.id)}
+                                    className={cn(
+                                      'flex w-full items-center justify-between gap-2 rounded-lg px-2.5 py-1.5 text-xs transition-colors cursor-pointer',
+                                      isCur
+                                        ? 'bg-indigo-50 text-indigo-900 font-semibold dark:bg-indigo-500/20 dark:text-indigo-100'
+                                        : isHighlighted
+                                          ? 'bg-slate-100 text-slate-900 dark:bg-[#1c263a] dark:text-slate-100'
+                                          : 'text-slate-700 hover:bg-slate-50 dark:text-slate-200 dark:hover:bg-[#1a2336]'
+                                    )}
+                                  >
+                                    <span className="truncate text-left">{p.name}</span>
+                                    <span className="inline-flex items-center gap-1.5 text-[11px] font-mono tabular-nums text-slate-400 dark:text-slate-400 shrink-0">
+                                      {meta.peakRate > 0
+                                        ? `${meta.peakRate} оп/с`
+                                        : meta.peakVu > 0
+                                          ? `${meta.peakVu} VU`
+                                          : `${meta.opsCnt} оп.`}
+                                      {meta.maxDurSec > 0 && <span>· {fmtDurationSec(meta.maxDurSec)}</span>}
+                                      {isHighlighted && !isCur && (
+                                        <kbd className="rounded border border-slate-200 dark:border-[#2e3c59] px-1 py-0 font-mono text-[10px] text-slate-400">
+                                          ↵
+                                        </kbd>
+                                      )}
+                                      {isCur && (
+                                        <Check className="h-3.5 w-3.5 text-indigo-600 dark:text-indigo-300" />
+                                      )}
+                                    </span>
+                                  </button>
+                                );
+                              })}
+                            </div>
+                          ))}
+                        </div>
+                      )
                     )}
                   </div>
 
@@ -2815,17 +3201,27 @@ function LoadStudioPageInner() {
               <Button
                 variant="outline"
                 size="sm"
+                aria-expanded={actionsMenuOpen}
+                aria-haspopup="menu"
                 onClick={() => {
                   setProfilePickerOpen(false);
                   setActionsMenuOpen((v) => !v);
                 }}
               >
                 Действия
-                <ChevronDown className="h-3.5 w-3.5 opacity-70" />
+                <ChevronDown
+                  className={cn(
+                    'h-3.5 w-3.5 opacity-70 transition-transform duration-150',
+                    actionsMenuOpen && 'rotate-180'
+                  )}
+                />
               </Button>
 
               {actionsMenuOpen && (
-                <div className="absolute right-0 mt-1.5 w-64 rounded-xl border border-slate-200 bg-white py-1 shadow-xl dark:border-[#2a3650] dark:bg-[#131a28] z-40 text-xs">
+                <div
+                  role="menu"
+                  className="absolute right-0 mt-1.5 w-64 rounded-xl border border-slate-200 bg-white py-1 shadow-xl dark:border-[#2a3650] dark:bg-[#131a28] z-50 text-xs"
+                >
                   <button
                     type="button"
                     onClick={() => {
@@ -2955,7 +3351,17 @@ function LoadStudioPageInner() {
                   <Save className="h-3.5 w-3.5" />
                   Сохранить
                 </Button>
-                <Button variant="success" size="sm" loading={saving} onClick={() => void handleLaunchClick()}>
+                <Button
+                  variant="success"
+                  size="sm"
+                  loading={saving}
+                  onClick={handleLaunchClick}
+                  title={
+                    hasUnsavedChanges
+                      ? 'Есть несохранённые правки — будет предложено сохранить профиль перед запуском'
+                      : 'Перейти к запуску профиля'
+                  }
+                >
                   <Play className="h-3.5 w-3.5 fill-current" />
                   Запустить
                   <ArrowRight className="h-3.5 w-3.5" />
@@ -2966,9 +3372,79 @@ function LoadStudioPageInner() {
         </div>
       </div>
 
+      {/* Заметный блок ошибок сохранения, синтаксиса JSON и предупреждений плана сразу под липкой панелью */}
+      <div ref={errorBannerRef} className="space-y-2 empty:hidden">
+        {saveError && (
+          <div
+            role="alert"
+            className="flex items-start justify-between gap-3 rounded-xl border border-rose-300 bg-rose-50/95 dark:border-rose-500/45 dark:bg-rose-500/12 px-4 py-2.5 text-xs text-rose-900 dark:text-rose-100 shadow-2xs"
+          >
+            <div className="flex items-start gap-2 min-w-0">
+              <AlertTriangle className="h-4 w-4 text-rose-600 dark:text-rose-400 shrink-0 mt-0.5" />
+              <div className="space-y-0.5 min-w-0">
+                <div className="font-semibold">Не удалось сохранить конфигурацию</div>
+                <div className="text-rose-800 dark:text-rose-200 break-words">{saveError}</div>
+              </div>
+            </div>
+            <button
+              type="button"
+              onClick={() => setSaveError(null)}
+              aria-label="Скрыть уведомление об ошибке"
+              className="rounded-md p-1 text-rose-500 hover:bg-rose-100 dark:hover:bg-rose-500/20 cursor-pointer shrink-0"
+            >
+              <X className="h-3.5 w-3.5" />
+            </button>
+          </div>
+        )}
+
+        {activeInlineJsonError && activeInlineJsonError !== saveError && (
+          <div
+            role="alert"
+            className="flex flex-wrap items-center justify-between gap-2.5 rounded-xl border border-rose-300 bg-rose-50/95 dark:border-rose-500/45 dark:bg-rose-500/12 px-4 py-2.5 text-xs text-rose-900 dark:text-rose-100 shadow-2xs"
+          >
+            <div className="flex items-start gap-2 min-w-0">
+              <AlertTriangle className="h-4 w-4 text-rose-600 dark:text-rose-400 shrink-0 mt-0.5" />
+              <div className="space-y-0.5">
+                <div className="font-semibold">Ошибка в JSON-конфиге k6 (режим «Эксперт»)</div>
+                <div className="font-mono text-[11.5px] text-rose-800 dark:text-rose-200 break-words">
+                  {activeInlineJsonError}
+                </div>
+              </div>
+            </div>
+            {studioMode !== 'expert' && (
+              <Button variant="outline" size="xs" onClick={() => setStudioMode('expert')}>
+                Открыть JSON
+              </Button>
+            )}
+          </div>
+        )}
+
+        {visiblePlanErrors.length > 0 && (
+          <div
+            role="alert"
+            className="rounded-xl border border-rose-200 bg-rose-50 dark:border-rose-500/35 dark:bg-rose-500/10 px-4 py-2.5 text-xs text-rose-800 dark:text-rose-200 space-y-1"
+          >
+            {visiblePlanErrors.map((e: string, i: number) => (
+              <div key={i}>• {e}</div>
+            ))}
+          </div>
+        )}
+
+        {plan?.warnings?.length > 0 && (
+          <div className="rounded-xl border border-amber-200 bg-amber-50 dark:border-amber-500/35 dark:bg-amber-500/10 px-4 py-2.5 text-xs text-amber-900 dark:text-amber-200 space-y-1">
+            {plan.warnings.map((w: string, i: number) => (
+              <div key={i} className="flex items-start gap-1.5">
+                <AlertTriangle className="h-3.5 w-3.5 text-amber-600 dark:text-amber-400 shrink-0 mt-0.5" />
+                <span>{w}</span>
+              </div>
+            ))}
+          </div>
+        )}
+      </div>
+
       {studioMode === 'expert' ? (
-        /* Режим Эксперт (сырой конфиг k6 JSON и расчёт ресурсов) */
-        <Card id="sec-json">
+        /* Режим Эксперт (сырой конфиг k6 JSON и расчёт ресурсов — изолированный z-0 стек под выпадающими меню) */
+        <Card id="sec-json" className="relative z-0 isolate">
           <CardHeader>
             <div className="flex flex-wrap items-center gap-2">
               <span className="text-sm font-semibold text-slate-900 dark:text-slate-100">
@@ -3014,8 +3490,10 @@ function LoadStudioPageInner() {
                   variant="outline"
                   size="xs"
                   onClick={() => {
-                    navigator.clipboard?.writeText(editedConfig);
-                    toast.success('JSON конфиг скопирован');
+                    void copyToClipboard(editedConfig).then((ok) => {
+                      if (ok) toast.success('JSON конфиг скопирован');
+                      else toast.error('Не удалось скопировать JSON конфиг');
+                    });
                   }}
                 >
                   <Copy className="h-3.5 w-3.5" />
@@ -3053,7 +3531,13 @@ function LoadStudioPageInner() {
                 </Button>
               )}
               {canEdit && plan?.configJson && !loadedProfileId && (
-                <Button size="xs" loading={saving} onClick={() => void handleSaveRawConfig()}>
+                <Button
+                  size="xs"
+                  loading={saving}
+                  disabled={!!expertJsonError}
+                  title={expertJsonError || 'Сохранить переопределения JSON конфига k6'}
+                  onClick={() => void handleSaveRawConfig()}
+                >
                   <Save className="h-3.5 w-3.5" />
                   Сохранить JSON
                 </Button>
@@ -3121,10 +3605,10 @@ function LoadStudioPageInner() {
           </CardBody>
         </Card>
       ) : (
-        /* Режим Конструктор: Первичная рабочая зона + Прогрессивное раскрытие */
-        <>
+        /* Режим Конструктор: Первичная рабочая зона + Прогрессивное раскрытие (изолированный z-0 стек) */
+        <div className="relative z-0 isolate space-y-4">
           {/* Компактная сводная телеметрия профиля */}
-          <div id="sec-chart" className="grid grid-cols-2 lg:grid-cols-4 gap-3 scroll-mt-16">
+          <div id="sec-chart" className="grid grid-cols-2 lg:grid-cols-4 gap-3 scroll-mt-28">
             <KpiTile
               label="Длительность"
               value={fmtDurationSec(kpiAndChart.maxDurSec)}
@@ -3259,18 +3743,66 @@ function LoadStudioPageInner() {
           </Card>
 
           {/* Первичная таблица: Операции, ступени и пороги SLA */}
-          <Card id="sec-ops" className="scroll-mt-16 overflow-hidden">
+          <Card id="sec-ops" className="scroll-mt-28 overflow-hidden">
             <CardHeader className="flex-wrap">
-              <div className="flex items-center gap-2">
+              <div className="flex flex-wrap items-center gap-2">
                 <span className="text-sm font-semibold text-slate-900 dark:text-slate-100">
                   Операции и пороги SLA
                 </span>
                 <Badge variant="info">
                   {kpiAndChart.activeCount} / {ops.length}
                 </Badge>
+                {opSearchNorm && (
+                  <span className="text-xs text-slate-400 dark:text-slate-500 tabular-nums">
+                    найдено: {visibleOpIndices.length}
+                  </span>
+                )}
               </div>
 
-              <div className="flex flex-wrap items-center gap-2">
+              <div className="flex flex-wrap items-center gap-1.5">
+                {canEdit && ops.length > 1 && (
+                  <div className="inline-flex items-center rounded-lg border border-slate-200 dark:border-[#2d3a54] bg-white dark:bg-[#151d2c] overflow-hidden">
+                    <button
+                      type="button"
+                      disabled={allMatchedOpsEnabled}
+                      onClick={() => handleBulkToggleOps(true)}
+                      title={
+                        opSearchNorm
+                          ? `Включить отфильтрованные операции (${searchMatchedOpIndices.length})`
+                          : `Включить все операции (${ops.length})`
+                      }
+                      className="px-2 py-1 text-[11px] font-medium text-slate-700 hover:bg-slate-50 hover:text-indigo-600 disabled:opacity-40 disabled:pointer-events-none dark:text-slate-200 dark:hover:bg-[#1d273b] dark:hover:text-indigo-300 cursor-pointer"
+                    >
+                      Вкл. все
+                    </button>
+                    <span className="h-4 w-px bg-slate-200 dark:bg-[#2d3a54]" aria-hidden="true" />
+                    <button
+                      type="button"
+                      disabled={allMatchedOpsDisabled}
+                      onClick={() => handleBulkToggleOps(false)}
+                      title={
+                        opSearchNorm
+                          ? `Выключить отфильтрованные операции (${searchMatchedOpIndices.length})`
+                          : `Выключить все операции (${ops.length})`
+                      }
+                      className="px-2 py-1 text-[11px] font-medium text-slate-700 hover:bg-slate-50 hover:text-rose-600 disabled:opacity-40 disabled:pointer-events-none dark:text-slate-200 dark:hover:bg-[#1d273b] dark:hover:text-rose-300 cursor-pointer"
+                    >
+                      Выкл. все
+                    </button>
+                  </div>
+                )}
+
+                {canEdit && ops.length > 1 && (
+                  <Button
+                    variant={bulkSlaOpen ? 'primary' : 'outline'}
+                    size="xs"
+                    onClick={() => setBulkSlaOpen((v) => !v)}
+                    title="Массово задать пороги отклика и ошибок SLA"
+                  >
+                    Массовый SLA
+                  </Button>
+                )}
+
                 {canEdit && loadedProfileId == null && profiles.length > 0 && (
                   <Button variant="outline" size="xs" onClick={() => openPushFor('sla')}>
                     <Send className="h-3 w-3 text-indigo-600 dark:text-indigo-400" />
@@ -3307,6 +3839,13 @@ function LoadStudioPageInner() {
                   <Input
                     value={opSearch}
                     onChange={(e) => setOpSearch(e.target.value)}
+                    onKeyDown={(e) => {
+                      if (e.key === 'Escape' && opSearch) {
+                        e.preventDefault();
+                        e.stopPropagation();
+                        setOpSearch('');
+                      }
+                    }}
                     placeholder="Фильтр операций…"
                     className="h-7.5 w-44 pl-8 pr-7 text-xs"
                   />
@@ -3314,6 +3853,7 @@ function LoadStudioPageInner() {
                     <button
                       type="button"
                       onClick={() => setOpSearch('')}
+                      title="Очистить фильтр (Esc)"
                       className="absolute right-2 top-1/2 -translate-y-1/2 text-slate-400 hover:text-slate-600 dark:hover:text-slate-200 cursor-pointer"
                     >
                       <X className="h-3.5 w-3.5" />
@@ -3323,11 +3863,80 @@ function LoadStudioPageInner() {
               </div>
             </CardHeader>
 
+            {canEdit && bulkSlaOpen && (
+              <div className="flex flex-wrap items-center justify-between gap-2 border-b border-indigo-100 bg-indigo-50/55 dark:border-indigo-500/25 dark:bg-indigo-500/10 px-4 py-2 text-xs">
+                <div className="flex flex-wrap items-center gap-2">
+                  <span className="font-semibold text-indigo-950 dark:text-indigo-200">
+                    Единый SLA:
+                  </span>
+                  <Select
+                    value={String(bulkSlaPercentile)}
+                    onChange={(e) => setBulkSlaPercentile(Number(e.target.value))}
+                    className="h-7.5 w-16 px-1.5 py-1 text-xs font-mono tabular-nums"
+                  >
+                    <option value="90">p90</option>
+                    <option value="95">p95</option>
+                    <option value="99">p99</option>
+                  </Select>
+                  <FormulaInput
+                    value={bulkSlaThresholdMs}
+                    min={1}
+                    onChange={setBulkSlaThresholdMs}
+                    suffix="мс"
+                    className="w-24"
+                  />
+                  <span className="text-slate-400">·</span>
+                  <span className="text-slate-600 dark:text-slate-300">ошибки ≤</span>
+                  <FormulaInput
+                    value={bulkSlaErrorPct}
+                    min={0}
+                    onChange={setBulkSlaErrorPct}
+                    suffix="%"
+                    className="w-20"
+                  />
+                  <Select
+                    value={bulkSlaSource}
+                    onChange={(e) => setBulkSlaSource(e.target.value)}
+                    className="h-7.5 w-24 px-1.5 py-1 text-xs"
+                  >
+                    <option value="HTTP">HTTP</option>
+                    <option value="CHECKS">check()</option>
+                  </Select>
+                </div>
+                <div className="flex flex-wrap items-center gap-1.5">
+                  <Button
+                    size="xs"
+                    className="tabular-nums"
+                    onClick={() => handleApplyBulkSla(true)}
+                  >
+                    К активным ({searchMatchedOpIndices.filter((i) => !!ops[i]?.enabled).length})
+                  </Button>
+                  <Button
+                    variant="outline"
+                    size="xs"
+                    className="tabular-nums"
+                    onClick={() => handleApplyBulkSla(false)}
+                  >
+                    Ко всем ({searchMatchedOpIndices.length})
+                  </Button>
+                  <button
+                    type="button"
+                    onClick={() => setBulkSlaOpen(false)}
+                    className="p-1 text-slate-400 hover:text-slate-700 dark:hover:text-slate-200 cursor-pointer"
+                  >
+                    <X className="h-3.5 w-3.5" />
+                  </button>
+                </div>
+              </div>
+            )}
+
             <div className="overflow-x-auto">
               <table className="w-full text-xs">
                 <thead className="bg-slate-50/90 dark:bg-[#0d1320] text-[11px] uppercase tracking-wider text-slate-500 dark:text-slate-400 border-b border-slate-200/80 dark:border-[#1e283c]">
                   <tr>
-                    <th className="px-3 py-2 text-left font-semibold">Сценарий / функция</th>
+                    <th className="sticky left-0 z-10 bg-slate-50 dark:bg-[#151d2c] border-r border-slate-200/80 dark:border-[#1e283c] px-3 py-2 text-left font-semibold">
+                      Сценарий / функция
+                    </th>
                     <th className="px-2 py-2 text-left font-semibold">Режим k6</th>
                     <th className="px-2 py-2 text-left font-semibold">Нагрузка</th>
                     <th className="px-2 py-2 text-left font-semibold">Длит.</th>
@@ -3337,50 +3946,95 @@ function LoadStudioPageInner() {
                   </tr>
                 </thead>
                 <tbody className="divide-y divide-slate-100 dark:divide-[#1e283c]">
-                  {ops.map((op, idx) => {
-                    if (onlyEnabled && !op.enabled) return null;
-                    if (
-                      opSearch.trim() &&
-                      !`${op.name} ${op.execFn}`.toLowerCase().includes(opSearch.trim().toLowerCase())
-                    ) {
-                      return null;
-                    }
-                    const opIdentity = `${profileParam || 'base'}:${op.exec || op.execFn || idx}:${op._uid || idx}`;
-                    return (
-                      <LoadOperationRow
-                        key={opIdentity}
-                        stageKey={opIdentity}
-                        canEdit={canEdit}
-                        op={op}
-                        idx={idx}
-                        collapsed={!!collapsedOps[op._uid]}
-                        advOpen={!!advScenarioOpen[op._uid]}
-                        warmupDur={warmupDur}
-                        generatorCount={generatorCount}
-                        hasCopiedScenario={!!copiedScenario}
-                        canRemove={canEdit && (execFnCounts[String(op.execFn || '')] || 0) > 1}
-                        onToggleCollapse={toggleCollapseOp}
-                        onToggleAdv={toggleAdvScenarioOp}
-                        onUpdateOp={updateOp}
-                        onUpdateScenario={updateScenario}
-                        onUpdateScenarioKvRows={updateScenarioKvRows}
-                        onSwitchExecutor={switchExecutor}
-                        onCopyScenario={copyOpScenario}
-                        onPasteScenario={pasteOpScenario}
-                        onDuplicateOp={duplicateOp}
-                        onRemoveOp={removeOp}
-                      />
-                    );
-                  })}
+                  {visibleOpIndices.length === 0 ? (
+                    <tr>
+                      <td colSpan={7} className="px-4 py-7 text-center text-xs text-slate-400 dark:text-slate-500">
+                        <div className="space-y-1.5">
+                          <div>
+                            {opSearchNorm
+                              ? `Операции по запросу «${opSearch.trim()}» не найдены`
+                              : onlyEnabled
+                                ? 'Нет включённых операций в текущем профиле'
+                                : 'В скрипте пока нет экспортированных операций'}
+                          </div>
+                          {(opSearchNorm || onlyEnabled) && (
+                            <div className="flex items-center justify-center gap-3">
+                              {opSearchNorm && (
+                                <button
+                                  type="button"
+                                  onClick={() => setOpSearch('')}
+                                  className="font-medium text-indigo-600 dark:text-indigo-400 hover:underline cursor-pointer"
+                                >
+                                  Сбросить поиск
+                                </button>
+                              )}
+                              {onlyEnabled && (
+                                <button
+                                  type="button"
+                                  onClick={() => setOnlyEnabled(false)}
+                                  className="font-medium text-indigo-600 dark:text-indigo-400 hover:underline cursor-pointer"
+                                >
+                                  Показать все операции ({ops.length})
+                                </button>
+                              )}
+                            </div>
+                          )}
+                        </div>
+                      </td>
+                    </tr>
+                  ) : (
+                    visibleOpIndices.map((idx) => {
+                      const op = ops[idx];
+                      const opIdentity = `${profileParam || 'base'}:${op.exec || op.execFn || idx}:${op._uid || idx}`;
+                      return (
+                        <LoadOperationRow
+                          key={opIdentity}
+                          stageKey={opIdentity}
+                          canEdit={canEdit}
+                          op={op}
+                          idx={idx}
+                          collapsed={!!collapsedOps[op._uid]}
+                          advOpen={!!advScenarioOpen[op._uid]}
+                          warmupDur={warmupDur}
+                          generatorCount={generatorCount}
+                          hasCopiedScenario={!!copiedScenario}
+                          canRemove={canEdit && (execFnCounts[String(op.execFn || '')] || 0) > 1}
+                          onToggleCollapse={toggleCollapseOp}
+                          onToggleAdv={toggleAdvScenarioOp}
+                          onUpdateOp={updateOp}
+                          onUpdateScenario={updateScenario}
+                          onUpdateScenarioKvRows={updateScenarioKvRows}
+                          onSwitchExecutor={switchExecutor}
+                          onCopyScenario={copyOpScenario}
+                          onPasteScenario={pasteOpScenario}
+                          onDuplicateOp={duplicateOp}
+                          onRemoveOp={removeOp}
+                        />
+                      );
+                    })
+                  )}
                 </tbody>
               </table>
             </div>
           </Card>
 
           {/* Вторичные секции конфигурации (прогрессивное раскрытие) */}
-          <div className="space-y-3">
+          <div className="space-y-2.5">
+            <div className="flex items-center justify-between gap-2 px-1">
+              <span className="text-[11px] font-semibold uppercase tracking-wider text-slate-400 dark:text-slate-500">
+                Дополнительная конфигурация профиля
+              </span>
+              <button
+                type="button"
+                onClick={toggleAllSecondarySections}
+                className="text-xs font-medium text-indigo-600 hover:text-indigo-700 dark:text-indigo-400 dark:hover:text-indigo-300 hover:underline cursor-pointer"
+              >
+                {allSecondaryOpen ? 'Свернуть все' : 'Развернуть все'}
+              </button>
+            </div>
+
             {/* 1. Переменные окружения (ENV) */}
-            <Card id="sec-env" className="scroll-mt-16">
+            <Card id="sec-env" className="scroll-mt-28">
               <div
                 onClick={() => setSecOpen((p) => ({ ...p, env: !p.env }))}
                 className={cn(
@@ -3406,7 +4060,7 @@ function LoadStudioPageInner() {
                   )}
                 </div>
 
-                <div className="flex flex-wrap items-center gap-2" onClick={(e) => e.stopPropagation()}>
+                <div className="flex flex-wrap items-center gap-1.5" onClick={(e) => e.stopPropagation()}>
                   {secOpen.env && (
                     <SegmentedControl<'table' | 'raw'>
                       size="xs"
@@ -3442,17 +4096,33 @@ function LoadStudioPageInner() {
                       <ExternalLink className="h-3 w-3" />
                     </Link>
                   )}
-                  {canEdit && secOpen.env && envMode === 'table' && (
+                  {canEdit && (
+                    <label
+                      title="Импортировать переменные из локального .env файла (секция раскроется автоматически)"
+                      className="inline-flex h-7 items-center justify-center gap-1 rounded-md border border-slate-200 bg-white px-2.5 text-xs font-medium text-slate-700 hover:bg-slate-50 hover:border-slate-300 dark:border-[#2d3a54] dark:bg-[#151d2c] dark:text-slate-200 dark:hover:bg-[#1d273b] transition-colors cursor-pointer whitespace-nowrap"
+                    >
+                      <Upload className="h-3 w-3 text-slate-500 dark:text-slate-400" />
+                      <span>.env файл</span>
+                      <input
+                        type="file"
+                        accept=".env,.txt,text/plain"
+                        className="hidden"
+                        onChange={(e) => {
+                          const f = e.target.files?.[0];
+                          e.target.value = '';
+                          if (f) void handleImportEnvFile(f);
+                        }}
+                      />
+                    </label>
+                  )}
+                  {canEdit && (
                     <Button
                       variant="outline"
                       size="xs"
-                      onClick={() => {
-                        setEnvRows((prev) => [...prev, { k: '', v: '' }]);
-                        setDirty(true);
-                      }}
+                      onClick={handleAddEnvVariable}
                     >
                       <Plus className="h-3.5 w-3.5" />
-                      Переменная
+                      Добавить переменную
                     </Button>
                   )}
                 </div>
@@ -3478,11 +4148,12 @@ function LoadStudioPageInner() {
                   )}
 
                   {envMode === 'table' ? (
-                    <div className="space-y-1.5">
+                    <div ref={envSectionRef} className="space-y-1.5">
                       {envRows.map((row, rIdx) => (
                         <div key={rIdx} className="flex items-center gap-2">
                           <Input
                             value={row.k}
+                            data-env-key-input="true"
                             disabled={!canEdit}
                             onFocus={() => setFocusedEnvRowIdx(rIdx)}
                             onChange={(e) => {
@@ -3543,7 +4214,7 @@ function LoadStudioPageInner() {
             </Card>
 
             {/* 2. Проверки Prometheus (SLA и Автостоп) */}
-            <Card id="sec-stop" className="scroll-mt-16">
+            <Card id="sec-stop" className="scroll-mt-28">
               <div
                 onClick={() => setSecOpen((p) => ({ ...p, stop: !p.stop }))}
                 className={cn(
@@ -3567,11 +4238,17 @@ function LoadStudioPageInner() {
                   <Badge variant="neutral">Реакция ≈ {stopEtaSec} с</Badge>
                 </div>
 
-                <div className="flex items-center gap-2" onClick={(e) => e.stopPropagation()}>
+                <div className="flex flex-wrap items-center gap-1.5" onClick={(e) => e.stopPropagation()}>
                   {canEdit && loadedProfileId == null && profiles.length > 0 && (
                     <Button variant="outline" size="xs" onClick={() => openPushFor('stop')}>
                       <Send className="h-3 w-3 text-indigo-600 dark:text-indigo-400" />
                       В профили
+                    </Button>
+                  )}
+                  {canEdit && (
+                    <Button variant="outline" size="xs" onClick={handleAddPromCheck}>
+                      <Plus className="h-3.5 w-3.5" />
+                      Добавить проверку Prometheus
                     </Button>
                   )}
                 </div>
@@ -3858,25 +4535,7 @@ function LoadStudioPageInner() {
                             <Button
                               variant="outline"
                               size="xs"
-                              onClick={() => {
-                                setStop({
-                                  ...stop,
-                                  customChecks: [
-                                    ...(stop.customChecks || []),
-                                    {
-                                      name: '',
-                                      promql: '',
-                                      cmp: 'LTE',
-                                      threshold: 80,
-                                      unit: '%',
-                                      agg: 'WORST',
-                                      stepSla: true,
-                                      autoStop: false,
-                                    },
-                                  ],
-                                });
-                                setDirty(true);
-                              }}
+                              onClick={handleAddPromCheck}
                             >
                               <Plus className="h-3.5 w-3.5" />
                               Правило PromQL
@@ -3890,7 +4549,7 @@ function LoadStudioPageInner() {
                           Пользовательские правила PromQL не добавлены
                         </div>
                       ) : (
-                        <div className="space-y-2.5">
+                        <div ref={promSectionRef} className="space-y-2.5">
                           {promChecks.map((cc: any, cIdx: number) => {
                             const isSla = cc.stepSla !== false;
                             const isAutoStop = !!cc.autoStop;
@@ -3906,6 +4565,7 @@ function LoadStudioPageInner() {
                                   </span>
                                   <Input
                                     value={cc.name || ''}
+                                    data-prom-name-input="true"
                                     onChange={(e) => {
                                       const next = [...stop.customChecks];
                                       next[cIdx] = { ...next[cIdx], name: e.target.value };
@@ -4084,7 +4744,7 @@ function LoadStudioPageInner() {
             </Card>
 
             {/* 3. Тестовые данные / файлы */}
-            <Card id="sec-data" className="scroll-mt-16">
+            <Card id="sec-data" className="scroll-mt-28">
               <div
                 onClick={() => setSecOpen((p) => ({ ...p, data: !p.data }))}
                 className={cn(
@@ -4104,12 +4764,35 @@ function LoadStudioPageInner() {
                   <Badge variant={dataFiles.length > 0 ? 'info' : 'neutral'}>{dataFiles.length}</Badge>
                 </div>
 
-                {canEdit && loadedProfileId == null && profiles.length > 0 && dataFiles.length > 0 && (
-                  <div onClick={(e) => e.stopPropagation()}>
-                    <Button variant="outline" size="xs" onClick={() => openPushFor('data')}>
-                      <Send className="h-3 w-3 text-indigo-600 dark:text-indigo-400" />
-                      В профили
-                    </Button>
+                {canEdit && (
+                  <div className="flex flex-wrap items-center gap-1.5" onClick={(e) => e.stopPropagation()}>
+                    {loadedProfileId == null && profiles.length > 0 && dataFiles.length > 0 && (
+                      <Button variant="outline" size="xs" onClick={() => openPushFor('data')}>
+                        <Send className="h-3 w-3 text-indigo-600 dark:text-indigo-400" />
+                        В профили
+                      </Button>
+                    )}
+                    <label
+                      title="Загрузить ZIP-архив новой версии скрипта с CSV/файлами данных (секция раскроется автоматически)"
+                      className={cn(
+                        'inline-flex h-7 items-center justify-center gap-1 rounded-md border border-slate-200 bg-white px-2.5 text-xs font-medium text-slate-700 hover:bg-slate-50 hover:border-slate-300 dark:border-[#2d3a54] dark:bg-[#151d2c] dark:text-slate-200 dark:hover:bg-[#1d273b] transition-colors cursor-pointer whitespace-nowrap',
+                        uploadingDataZip && 'opacity-55 pointer-events-none'
+                      )}
+                    >
+                      <Upload className="h-3 w-3 text-indigo-600 dark:text-indigo-400" />
+                      <span>{uploadingDataZip ? 'Загрузка…' : 'Загрузить ZIP'}</span>
+                      <input
+                        type="file"
+                        accept=".zip,application/zip"
+                        disabled={uploadingDataZip}
+                        className="hidden"
+                        onChange={(e) => {
+                          const f = e.target.files?.[0];
+                          e.target.value = '';
+                          if (f) void handleUploadDataArchive(f);
+                        }}
+                      />
+                    </label>
                   </div>
                 )}
               </div>
@@ -4187,7 +4870,7 @@ function LoadStudioPageInner() {
             </Card>
 
             {/* 4. Дополнительные параметры запуска и теги */}
-            <Card id="sec-runtime" className="scroll-mt-16">
+            <Card id="sec-runtime" className="scroll-mt-28">
               <div
                 onClick={() => setSecOpen((p) => ({ ...p, runtime: !p.runtime }))}
                 className={cn(
@@ -4425,8 +5108,72 @@ function LoadStudioPageInner() {
               )}
             </Card>
           </div>
-        </>
+        </div>
       )}
+
+      {/* Модальное окно подтверждения перед запуском при наличии несохранённых правок */}
+      <Modal
+        open={launchDirtyModalOpen}
+        onClose={() => setLaunchDirtyModalOpen(false)}
+        maxWidth="max-w-md"
+        title={
+          <span className="flex items-center gap-2">
+            <AlertTriangle className="h-4 w-4 text-amber-500 shrink-0" />
+            <span>
+              {hasUnsavedChanges
+                ? 'Сохранить изменения перед запуском?'
+                : 'Сохранить базовую нагрузку перед запуском?'}
+            </span>
+          </span>
+        }
+        footer={
+          <div className="flex flex-wrap items-center justify-end gap-2 w-full">
+            <Button variant="outline" size="sm" onClick={() => setLaunchDirtyModalOpen(false)}>
+              Отмена
+            </Button>
+            {hasUnsavedChanges && (loadedProfileId != null || loadState.baseDefined) && (
+              <Button
+                variant="outline"
+                size="sm"
+                onClick={handleDiscardAndLaunch}
+                title="Не сохранять текущие правки и перейти к запуску ранее сохранённой версии"
+              >
+                Без сохранения
+              </Button>
+            )}
+            <Button
+              autoFocus
+              variant="success"
+              size="sm"
+              loading={saving}
+              onClick={() => void handleConfirmSaveAndLaunch()}
+            >
+              <Save className="h-3.5 w-3.5" />
+              Сохранить и запустить
+            </Button>
+          </div>
+        }
+      >
+        <div className="space-y-2 text-xs text-slate-600 dark:text-slate-300 leading-relaxed">
+          <p>
+            {hasUnsavedChanges ? (
+              <>
+                В профиле{' '}
+                <b className="text-slate-900 dark:text-slate-100">
+                  {loadedProfileId == null ? '«Базовый профиль»' : `«${displayProfileName}»`}
+                </b>{' '}
+                есть несохранённые изменения нагрузки или SLA. Если перейти к запуску без сохранения, будет
+                использована старая сохранённая конфигурация.
+              </>
+            ) : (
+              <>
+                Базовая нагрузка скрипта ещё не была сохранена на сервере. Сохраните текущие параметры, чтобы
+                сгенерировать актуальный план запуска k6.
+              </>
+            )}
+          </p>
+        </div>
+      </Modal>
 
       {/* Модальное окно создания нового профиля */}
       <Modal
@@ -4660,13 +5407,31 @@ function LoadStudioPageInner() {
             {profiles.length > 0 && (
               <div className="flex flex-wrap items-center gap-2.5">
                 <div className="relative flex-1 min-w-[180px]">
-                  <Search className="h-4 w-4 text-slate-400 absolute left-3 top-2" />
+                  <Search className="h-4 w-4 text-slate-400 absolute left-3 top-2 pointer-events-none" />
                   <Input
+                    autoFocus
                     value={profSearch}
                     onChange={(e) => setProfSearch(e.target.value)}
+                    onKeyDown={(e) => {
+                      if (e.key === 'Escape' && profSearch) {
+                        e.preventDefault();
+                        e.stopPropagation();
+                        setProfSearch('');
+                      }
+                    }}
                     placeholder="Поиск по названию или папке…"
-                    className="pl-9 h-8 text-xs"
+                    className="pl-9 pr-8 h-8 text-xs"
                   />
+                  {profSearch && (
+                    <button
+                      type="button"
+                      onClick={() => setProfSearch('')}
+                      title="Очистить поиск (Esc)"
+                      className="absolute right-2.5 top-1/2 -translate-y-1/2 text-slate-400 hover:text-slate-600 dark:hover:text-slate-200 cursor-pointer"
+                    >
+                      <X className="h-3.5 w-3.5" />
+                    </button>
+                  )}
                 </div>
                 {canEdit && (
                   <label className="inline-flex items-center gap-1.5 text-xs text-slate-600 dark:text-slate-300 cursor-pointer select-none tabular-nums">
@@ -4941,11 +5706,25 @@ function LoadStudioPageInner() {
                         </Button>
                         {canEdit && (
                           <>
-                            <Link to={`/scripts/${script.id}/run?profile=${p.id}`}>
-                              <Button variant="outline" size="xs" title="Запустить">
+                            {isCur && (hasUnsavedChanges || needsInitialBaseSave) ? (
+                              <Button
+                                variant="outline"
+                                size="xs"
+                                title="Запустить (с проверкой несохранённых правок)"
+                                onClick={() => {
+                                  setProfilesModalOpen(false);
+                                  handleLaunchClick();
+                                }}
+                              >
                                 <Play className="h-3.5 w-3.5 text-emerald-600 dark:text-emerald-400 fill-current" />
                               </Button>
-                            </Link>
+                            ) : (
+                              <Link to={`/scripts/${script.id}/run?profile=${p.id}`}>
+                                <Button variant="outline" size="xs" title="Запустить">
+                                  <Play className="h-3.5 w-3.5 text-emerald-600 dark:text-emerald-400 fill-current" />
+                                </Button>
+                              </Link>
+                            )}
                             <Link to={`/scripts/${script.id}/run?profile=${p.id}#schedule`}>
                               <Button variant="outline" size="xs" title="Запланировать">
                                 <CalendarPlus className="h-3.5 w-3.5 text-indigo-600 dark:text-indigo-400" />

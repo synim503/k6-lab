@@ -1,7 +1,7 @@
 import React, { useMemo } from 'react';
-import { Link } from 'react-router-dom';
+import { Link, useNavigate } from 'react-router-dom';
 import { useQuery } from '@tanstack/react-query';
-import { Activity, ArrowLeft, Search, ShieldAlert } from 'lucide-react';
+import { Activity, ArrowLeft, ChevronRight, Search, ShieldAlert, X } from 'lucide-react';
 import { apiFetch } from '@/lib/api';
 import { deployOpLabel, deployStatusMeta, fmtDateTime } from '@/lib/utils';
 import {
@@ -49,6 +49,7 @@ function fmtDeployDuration(startedAt?: string | null, finishedAt?: string | null
 }
 
 export function DeploymentsPage(): React.ReactElement {
+  const navigate = useNavigate();
   const [search, setSearch] = React.useState('');
   const [statusFilter, setStatusFilter] = React.useState<StatusBucket>('ALL');
 
@@ -83,11 +84,17 @@ export function DeploymentsPage(): React.ReactElement {
     return allItems.filter((d) => {
       if (statusFilter !== 'ALL' && classifyStatus(d.status) !== statusFilter) return false;
       if (!q) return true;
-      return `${d.id} ${d.targetHost} ${d.operation} ${deployOpLabel(d.operation)} ${d.status} ${d.startedBy || ''}`
+      return `${d.id} ${d.targetHost} ${d.operation} ${deployOpLabel(d.operation)} ${d.status} ${d.startedBy || ''} ${d.error || ''}`
         .toLowerCase()
         .includes(q);
     });
   }, [allItems, statusFilter, search]);
+
+  const hasActiveFilters = statusFilter !== 'ALL' || Boolean(search.trim());
+  const resetFilters = () => {
+    setStatusFilter('ALL');
+    setSearch('');
+  };
 
   if (isLoading && !data) return <Spinner label="Загрузка операций…" />;
 
@@ -125,26 +132,50 @@ export function DeploymentsPage(): React.ReactElement {
 
       {/* Панель фильтрации */}
       <div className="flex flex-wrap items-center justify-between gap-2.5">
-        <SegmentedControl<StatusBucket>
-          size="xs"
-          value={statusFilter}
-          onChange={setStatusFilter}
-          options={[
-            { value: 'ALL', label: 'Все', count: counts.total },
-            { value: 'ACTIVE', label: 'Выполняются', count: counts.active },
-            { value: 'SUCCEEDED', label: 'Успешные', count: counts.succeeded },
-            { value: 'FAILED', label: 'С ошибками', count: counts.failed },
-          ]}
-        />
+        <div className="flex flex-wrap items-center gap-2">
+          <SegmentedControl<StatusBucket>
+            size="xs"
+            value={statusFilter}
+            onChange={setStatusFilter}
+            options={[
+              { value: 'ALL', label: 'Все', count: counts.total },
+              { value: 'ACTIVE', label: 'Выполняются', count: counts.active },
+              { value: 'SUCCEEDED', label: 'Успешные', count: counts.succeeded },
+              { value: 'FAILED', label: 'С ошибками', count: counts.failed },
+            ]}
+          />
+          {hasActiveFilters && (
+            <Button variant="ghost" size="xs" onClick={resetFilters}>
+              <X className="h-3 w-3" />
+              Сбросить фильтры
+            </Button>
+          )}
+        </div>
 
         <div className="relative w-64">
           <Search className="h-3.5 w-3.5 text-slate-400 absolute left-2.5 top-1/2 -translate-y-1/2 pointer-events-none" />
           <Input
             value={search}
             onChange={(e) => setSearch(e.target.value)}
+            onKeyDown={(e) => {
+              if (e.key === 'Escape' && search) {
+                e.preventDefault();
+                setSearch('');
+              }
+            }}
             placeholder="Поиск по ID, хосту, операции…"
-            className="pl-8 h-8 text-xs"
+            className="pl-8 pr-7 h-8 text-xs"
           />
+          {search && (
+            <button
+              type="button"
+              onClick={() => setSearch('')}
+              title="Очистить поиск (Esc)"
+              className="absolute right-2 top-1/2 -translate-y-1/2 text-slate-400 hover:text-slate-600 dark:hover:text-slate-200 cursor-pointer"
+            >
+              <X className="h-3.5 w-3.5" />
+            </button>
+          )}
         </div>
       </div>
 
@@ -152,18 +183,15 @@ export function DeploymentsPage(): React.ReactElement {
         {items.length === 0 ? (
           <EmptyState
             icon={<Activity className="h-5 w-5" />}
-            title="Операций не найдено"
-            description="Здесь отображаются SSH-задачи установки, обновления, перезапуска и удаления агентов."
+            title={allItems.length === 0 ? 'Операций пока нет' : 'По фильтру операции не найдены'}
+            description={
+              allItems.length === 0
+                ? 'Здесь отображаются SSH-задачи установки, обновления, перезапуска и удаления агентов.'
+                : 'Измените поисковый запрос или сбросьте выбранный фильтр статуса.'
+            }
             action={
-              statusFilter !== 'ALL' || search.trim() ? (
-                <Button
-                  variant="outline"
-                  size="sm"
-                  onClick={() => {
-                    setStatusFilter('ALL');
-                    setSearch('');
-                  }}
-                >
+              hasActiveFilters ? (
+                <Button variant="outline" size="sm" onClick={resetFilters}>
                   Сбросить фильтры
                 </Button>
               ) : undefined
@@ -182,6 +210,7 @@ export function DeploymentsPage(): React.ReactElement {
                   <th className="px-3 py-2.5 text-left font-semibold">Начало</th>
                   <th className="px-3 py-2.5 text-left font-semibold">Длит.</th>
                   <th className="px-4 py-2.5 text-left font-semibold">Детали / Ошибка</th>
+                  <th className="px-3 py-2.5 w-8" />
                 </tr>
               </thead>
               <tbody className="divide-y divide-slate-100 dark:divide-[#1e283c]">
@@ -192,11 +221,21 @@ export function DeploymentsPage(): React.ReactElement {
                   return (
                     <tr
                       key={d.id}
-                      className="hover:bg-slate-50/70 dark:hover:bg-[#151d2c]/70 transition-colors"
+                      tabIndex={0}
+                      role="link"
+                      onClick={() => navigate(`/deployments/${d.id}`)}
+                      onKeyDown={(e) => {
+                        if (e.key === 'Enter' || e.key === ' ') {
+                          e.preventDefault();
+                          navigate(`/deployments/${d.id}`);
+                        }
+                      }}
+                      className="group cursor-pointer hover:bg-slate-50/80 focus-visible:bg-indigo-50/50 focus-visible:outline-none dark:hover:bg-[#151d2c]/80 dark:focus-visible:bg-indigo-500/10 transition-colors"
                     >
                       <td className="px-4 py-2.5 font-mono text-xs tabular-nums">
                         <Link
                           to={`/deployments/${d.id}`}
+                          onClick={(e) => e.stopPropagation()}
                           className="font-semibold text-indigo-600 hover:underline dark:text-indigo-400"
                         >
                           #{d.id}
@@ -206,7 +245,8 @@ export function DeploymentsPage(): React.ReactElement {
                         {d.generatorId ? (
                           <Link
                             to={`/generators/${d.generatorId}`}
-                            className="hover:text-indigo-600 dark:hover:text-indigo-400"
+                            onClick={(e) => e.stopPropagation()}
+                            className="hover:text-indigo-600 hover:underline dark:hover:text-indigo-400"
                           >
                             {d.targetHost}
                           </Link>
@@ -231,10 +271,11 @@ export function DeploymentsPage(): React.ReactElement {
                       <td className="px-3 py-2.5 font-mono text-xs text-slate-500 dark:text-slate-400 tabular-nums whitespace-nowrap">
                         {fmtDeployDuration(d.startedAt, d.finishedAt)}
                       </td>
-                      <td className="px-4 py-2.5 text-xs max-w-sm">
+                      <td className="px-4 py-2.5 text-xs max-w-sm" title={d.error || undefined}>
                         {waitingKey ? (
                           <Link
                             to={`/deployments/${d.id}`}
+                            onClick={(e) => e.stopPropagation()}
                             className="inline-flex items-center gap-1 font-medium text-amber-700 hover:underline dark:text-amber-300"
                           >
                             <ShieldAlert className="h-3.5 w-3.5 shrink-0" />
@@ -245,6 +286,9 @@ export function DeploymentsPage(): React.ReactElement {
                             {d.error || ''}
                           </span>
                         )}
+                      </td>
+                      <td className="px-3 py-2.5 text-right text-slate-300 group-hover:text-indigo-500 dark:text-slate-600 dark:group-hover:text-indigo-400 transition-colors">
+                        <ChevronRight className="h-3.5 w-3.5 inline-block" />
                       </td>
                     </tr>
                   );

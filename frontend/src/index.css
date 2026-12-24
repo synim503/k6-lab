@@ -136,7 +136,11 @@ html.dark {
   }
 
   :where(html.dark) .hover\:bg-slate-50:hover:not([class*="dark:hover:bg-"]),
-  :where(html.dark) .hover\:bg-slate-50\/70:hover:not([class*="dark:hover:bg-"]) {
+  :where(html.dark) .hover\:bg-slate-50\/50:hover:not([class*="dark:hover:bg-"]),
+  :where(html.dark) .hover\:bg-slate-50\/60:hover:not([class*="dark:hover:bg-"]),
+  :where(html.dark) .hover\:bg-slate-50\/70:hover:not([class*="dark:hover:bg-"]),
+  :where(html.dark) .hover\:bg-slate-50\/80:hover:not([class*="dark:hover:bg-"]),
+  :where(html.dark) .hover\:bg-slate-50\/90:hover:not([class*="dark:hover:bg-"]) {
     background-color: #1a2336;
   }
 

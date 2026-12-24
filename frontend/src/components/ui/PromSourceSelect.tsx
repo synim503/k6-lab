@@ -35,6 +35,7 @@ export function normalizeSourceId(v: unknown): number | null {
 export function promSourceName(sources: PromSourceOption[], id: number | null | undefined): string {
   const sid = normalizeSourceId(id);
   if (sid == null) return 'Основной';
+  if (sources.length === 0) return `Источник #${sid}`;
   return sources.find((s) => s.id === sid)?.name ?? `удалён (#${sid})`;
 }
 
@@ -62,10 +63,20 @@ export function PromSourceSelect({
 }: PromSourceSelectProps) {
   const { sources } = usePromSources();
   const sid = normalizeSourceId(value);
-  const missing = sid != null && sources.length > 0 && !sources.some((s) => s.id === sid);
-  if (!alwaysVisible && !missing && sid == null && sources.filter((s) => !s.main).length === 0) {
+  const selectedSource = sources.find((s) => normalizeSourceId(s.id) === sid);
+  const missing = sid != null && sources.length > 0 && !selectedSource;
+  const unconfigured = !missing && Boolean(selectedSource && !selectedSource.queryable);
+  if (!alwaysVisible && !missing && !unconfigured && sid == null && sources.filter((s) => !s.main).length === 0) {
     return null;
   }
+
+  const tooltipText = missing
+    ? `Источник Prometheus #${sid} был удалён — выберите доступный источник`
+    : unconfigured
+      ? `Источник «${selectedSource?.main ? 'Основной' : selectedSource?.name || 'Prometheus'}» не настроен для PromQL-запросов (проверьте Настройки → Prometheus)`
+      : selectedSource?.queryUrl
+        ? `Источник Prometheus: ${selectedSource.main ? 'Основной' : selectedSource.name} (${selectedSource.queryUrl})`
+        : 'Из какого источника Prometheus / VictoriaMetrics выполнять PromQL';
 
   return (
     <label
@@ -76,14 +87,18 @@ export function PromSourceSelect({
           : 'h-7.5 rounded-lg border px-2.5',
         missing
           ? 'border-rose-300 bg-rose-50/70 text-rose-700 dark:border-rose-500/50 dark:bg-rose-500/10 dark:text-rose-300'
-          : 'border-slate-200/95 bg-white text-slate-600 hover:border-slate-300 focus-within:border-indigo-500 focus-within:ring-2 focus-within:ring-indigo-500/15 dark:border-[#2d3a54] dark:bg-[#111723] dark:text-slate-300 dark:hover:border-[#3e5075] dark:focus-within:border-indigo-400',
+          : unconfigured
+            ? 'border-amber-300 bg-amber-50/70 text-amber-800 dark:border-amber-500/45 dark:bg-amber-500/10 dark:text-amber-200'
+            : 'border-slate-200/95 bg-white text-slate-600 hover:border-slate-300 focus-within:border-indigo-500 focus-within:ring-2 focus-within:ring-indigo-500/15 dark:border-[#2d3a54] dark:bg-[#111723] dark:text-slate-300 dark:hover:border-[#3e5075] dark:focus-within:border-indigo-400',
         disabled && 'opacity-60 cursor-not-allowed',
         className
       )}
-      title="Из какого источника Prometheus / VictoriaMetrics выполнять PromQL"
+      title={tooltipText}
     >
       {missing ? (
         <AlertTriangle className="h-3 w-3 shrink-0 text-rose-500 dark:text-rose-400" />
+      ) : unconfigured ? (
+        <AlertTriangle className="h-3 w-3 shrink-0 text-amber-500 dark:text-amber-400" />
       ) : (
         <Database className="h-3 w-3 shrink-0 text-indigo-500 dark:text-indigo-400" />
       )}
@@ -93,22 +108,33 @@ export function PromSourceSelect({
         disabled={disabled}
         onChange={(e) => onChange(normalizeSourceId(e.target.value))}
         className={cn(
-          'min-w-0 max-w-[15rem] truncate border-0 bg-white dark:bg-[#111723] py-0 pr-1 text-[11px] font-medium focus:outline-none',
+          'min-w-0 flex-1 truncate border-0 bg-transparent dark:bg-transparent py-0 pr-1 text-[11px] font-medium focus:outline-none',
+          compact && 'max-w-[14rem]',
           disabled ? 'cursor-not-allowed' : 'cursor-pointer',
           missing
-            ? 'text-rose-700 dark:text-rose-200 bg-transparent dark:bg-transparent'
-            : 'text-slate-800 dark:text-slate-100'
+            ? 'text-rose-700 dark:text-rose-200'
+            : unconfigured
+              ? 'text-amber-800 dark:text-amber-200'
+              : 'text-slate-800 dark:text-slate-100'
         )}
       >
-        {sources.length === 0 && <option value="">Основной</option>}
+        {sources.length === 0 && (
+          <option value="" className="bg-white text-slate-900 dark:bg-[#111723] dark:text-slate-100">
+            Основной
+          </option>
+        )}
         {sources.map((s) => (
-          <option key={s.id ?? 'main'} value={s.id == null ? '' : String(s.id)} className="bg-white dark:bg-[#111723]">
+          <option
+            key={s.id ?? 'main'}
+            value={s.id == null ? '' : String(s.id)}
+            className="bg-white text-slate-900 dark:bg-[#111723] dark:text-slate-100"
+          >
             {s.main ? (compact ? 'Основной' : 'Основной (k6 remote write)') : s.name}
             {!s.queryable ? ' — не настроен' : ''}
           </option>
         ))}
         {missing && (
-          <option value={String(sid)} className="bg-white dark:bg-[#111723]">
+          <option value={String(sid)} className="bg-white text-slate-900 dark:bg-[#111723] dark:text-slate-100">
             Удалённый источник #{sid}
           </option>
         )}

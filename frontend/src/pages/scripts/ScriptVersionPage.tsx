@@ -1,14 +1,15 @@
-import { useMemo, useState } from 'react';
+import { useEffect, useMemo, useRef, useState } from 'react';
 import { Link, useNavigate, useParams } from 'react-router-dom';
 import { useMutation, useQuery, useQueryClient } from '@tanstack/react-query';
 import { apiFetch } from '@/lib/api';
 import { Badge, Button, Card, CardBody, CardHeader, EmptyState, Input, Spinner } from '@/components/ui/primitives';
 import { useAuth } from '@/context/AuthContext';
 import { ScriptHead } from './ScriptHead';
-import { cn, fmtBytes, fmtDateTime } from '@/lib/utils';
+import { cn, copyToClipboard, fmtBytes, fmtDateTime } from '@/lib/utils';
 import {
   AlertTriangle,
   ArrowLeft,
+  Check,
   ChevronDown,
   ChevronRight,
   Code2,
@@ -18,18 +19,23 @@ import {
   FileText,
   Lock,
   Plus,
+  RefreshCw,
   RotateCcw,
+  Search,
   Terminal,
   X,
 } from 'lucide-react';
 import { toast } from 'sonner';
 
 const EDITABLE_DATA_EXT = /\.(csv|json|txt|tsv|xml|ya?ml|proto|pem|crt|cer|key|avsc|sql|graphql|gql|md|env|properties)$/i;
+const JS_IDENT_RE = /^[A-Za-z_$][\w$]*$/;
 
 function isReadableVersionFile(f: any): boolean {
   if (!f) return false;
   return f.kind === 'SCRIPT' || (f.kind === 'DATA' && EDITABLE_DATA_EXT.test(String(f.path || '')));
 }
+
+type CopiedTarget = 'commit' | 'sha' | 'inspect' | 'code' | null;
 
 export function ScriptVersionPage() {
   const { id, vid } = useParams<{ id: string; vid: string }>();
@@ -37,16 +43,53 @@ export function ScriptVersionPage() {
   const navigate = useNavigate();
   const qc = useQueryClient();
   const [newOp, setNewOp] = useState('');
+  const [opError, setOpError] = useState<string | null>(null);
+  const [opQuery, setOpQuery] = useState('');
+  const [fileQuery, setFileQuery] = useState('');
   const [inspectOpen, setInspectOpen] = useState(false);
   const [selectedPath, setSelectedPath] = useState('');
+  const [copiedTarget, setCopiedTarget] = useState<CopiedTarget>(null);
+  const copyTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
+  const fileFilterRef = useRef<HTMLInputElement | null>(null);
 
-  const { data, isLoading } = useQuery({
+  useEffect(() => {
+    return () => {
+      if (copyTimerRef.current) clearTimeout(copyTimerRef.current);
+    };
+  }, []);
+
+  const markCopied = (target: Exclude<CopiedTarget, null>, text: string, toastMsg?: string) => {
+    void copyToClipboard(text).then((ok) => {
+      if (!ok) {
+        toast.error('Не удалось скопировать в буфер обмена');
+        return;
+      }
+      setCopiedTarget(target);
+      if (copyTimerRef.current) clearTimeout(copyTimerRef.current);
+      copyTimerRef.current = setTimeout(() => setCopiedTarget(null), 1800);
+      if (toastMsg) toast.success(toastMsg);
+    });
+  };
+
+  const {
+    data,
+    isLoading,
+    isError,
+    error,
+    refetch,
+  } = useQuery({
     queryKey: ['script-version', id, vid],
     queryFn: () => apiFetch(`/api/v1/scripts/${id}/versions/${vid}`),
   });
 
   const version = data?.version;
-  const files: any[] = version?.files || [];
+  const files: any[] = useMemo(() => version?.files || [], [version?.files]);
+
+  const filteredFiles = useMemo(() => {
+    const term = fileQuery.trim().toLowerCase();
+    if (!term) return files;
+    return files.filter((f) => String(f.path || '').toLowerCase().includes(term));
+  }, [files, fileQuery]);
 
   const activePath = useMemo(() => {
     if (selectedPath && files.some((f) => f.path === selectedPath)) {
@@ -62,7 +105,13 @@ export function ScriptVersionPage() {
   const activeFileObj = useMemo(() => files.find((f) => f.path === activePath) || null, [files, activePath]);
   const canReadActiveFile = Boolean(version?.hasFiles !== false && isReadableVersionFile(activeFileObj));
 
-  const { data: fileContentData, isLoading: fileContentLoading } = useQuery({
+  const {
+    data: fileContentData,
+    isLoading: fileContentLoading,
+    isError: fileContentIsError,
+    error: fileContentError,
+    refetch: refetchFileContent,
+  } = useQuery({
     queryKey: ['script-version-file', id, vid, activePath],
     queryFn: () =>
       apiFetch(`/api/v1/scripts/${id}/versions/${vid}/file?path=${encodeURIComponent(activePath)}`),
@@ -79,6 +128,7 @@ export function ScriptVersionPage() {
       apiFetch(`/api/v1/scripts/${id}/versions/${vid}/operations`, { method: 'POST', body: { name } }),
     onSuccess: () => {
       setNewOp('');
+      setOpError(null);
       qc.invalidateQueries({ queryKey: ['script-version', id, vid] });
       qc.invalidateQueries({ queryKey: ['script-load', id] });
       qc.invalidateQueries({ queryKey: ['script', id] });
@@ -86,7 +136,11 @@ export function ScriptVersionPage() {
       qc.invalidateQueries({ queryKey: ['script-run-init', id] });
       toast.success('Операция добавлена');
     },
-    onError: (err: any) => toast.error(err.message),
+    onError: (err: any) => {
+      const msg = err?.message || 'Не удалось добавить операцию';
+      setOpError(msg);
+      toast.error(msg);
+    },
   });
 
   const delOpMut = useMutation({
@@ -116,9 +170,55 @@ export function ScriptVersionPage() {
     onError: (err: any) => toast.error(err.message),
   });
 
-  if (isLoading || !data) return <Spinner label="Загрузка версии…" />;
+  if (isLoading) return <Spinner label="Загрузка версии…" />;
+
+  if (isError || !data) {
+    return (
+      <Card>
+        <EmptyState
+          icon={<AlertTriangle className="h-5 w-5 text-rose-500" />}
+          title="Не удалось загрузить версию скрипта"
+          description={(error as Error)?.message || 'Версия не найдена или сервер временно недоступен.'}
+          action={
+            <div className="flex items-center gap-2">
+              <Link to={id ? `/scripts/${id}` : '/scripts'}>
+                <Button variant="outline" size="sm">
+                  <ArrowLeft className="h-3.5 w-3.5" />
+                  К скрипту
+                </Button>
+              </Link>
+              <Button size="sm" onClick={() => void refetch()}>
+                <RefreshCw className="h-3.5 w-3.5" />
+                Повторить
+              </Button>
+            </div>
+          }
+        />
+      </Card>
+    );
+  }
 
   const { script, version: v } = data;
+  const allOperations: any[] = v.operations || [];
+  const filteredOperations = opQuery.trim()
+    ? allOperations.filter((op: any) => String(op.name || '').toLowerCase().includes(opQuery.trim().toLowerCase()))
+    : allOperations;
+
+  const handleAddOperationSubmit = (e: React.FormEvent) => {
+    e.preventDefault();
+    const trimmed = newOp.trim();
+    if (!trimmed) return;
+    if (!JS_IDENT_RE.test(trimmed)) {
+      setOpError('Имя операции должно быть корректным идентификатором JS-функции (например, createOrder)');
+      return;
+    }
+    if (allOperations.some((op: any) => op.name === trimmed)) {
+      setOpError(`Операция «${trimmed}» уже присутствует в этой версии`);
+      return;
+    }
+    setOpError(null);
+    addOpMut.mutate(trimmed);
+  };
 
   return (
     <div className="space-y-3.5">
@@ -134,7 +234,7 @@ export function ScriptVersionPage() {
             </Button>
           </Link>
           <span className="text-slate-300 dark:text-slate-700">|</span>
-          <span className="font-mono text-sm font-semibold text-slate-900 dark:text-slate-100">
+          <span className="font-mono text-sm font-semibold text-slate-900 dark:text-slate-100 tabular-nums">
             v{v.number}
           </span>
           <Badge variant="neutral">{v.sourceLabel}</Badge>
@@ -146,15 +246,21 @@ export function ScriptVersionPage() {
           {v.commitHash && (
             <button
               type="button"
-              onClick={() => {
-                navigator.clipboard?.writeText(v.commitHash);
-                toast.info(`Скопирован коммит: ${v.commitHash}`);
-              }}
+              onClick={() => markCopied('commit', v.commitHash, `Скопирован коммит: ${v.commitHash}`)}
               title="Скопировать полный хэш коммита"
-              className="inline-flex items-center gap-1 rounded-md bg-indigo-50 dark:bg-indigo-500/15 border border-indigo-200 dark:border-indigo-400/30 px-2 py-0.5 font-mono text-[11px] text-indigo-700 dark:text-indigo-200 hover:bg-indigo-100 dark:hover:bg-indigo-500/25 cursor-pointer"
+              className="inline-flex items-center gap-1 rounded-md bg-indigo-50 dark:bg-indigo-500/15 border border-indigo-200 dark:border-indigo-400/30 px-2 py-0.5 font-mono text-[11px] text-indigo-700 dark:text-indigo-200 hover:bg-indigo-100 dark:hover:bg-indigo-500/25 cursor-pointer transition-colors"
             >
-              {v.commitHash.slice(0, 8)}
-              <Copy className="h-3 w-3" />
+              {copiedTarget === 'commit' ? (
+                <>
+                  <Check className="h-3 w-3 text-emerald-600 dark:text-emerald-400" />
+                  <span className="font-sans font-medium text-emerald-700 dark:text-emerald-300">Скопировано</span>
+                </>
+              ) : (
+                <>
+                  <span>{v.commitHash.slice(0, 8)}</span>
+                  <Copy className="h-3 w-3" />
+                </>
+              )}
             </button>
           )}
           {v.usesHelper && (
@@ -169,7 +275,7 @@ export function ScriptVersionPage() {
 
         <div className="flex flex-wrap items-center gap-1.5">
           {v.hasFiles !== false && (
-            <a href={`/scripts/${script.id}/versions/${v.id}/download`}>
+            <a href={`/scripts/${script.id}/versions/${v.id}/download`} download>
               <Button variant="outline" size="xs">
                 <Download className="h-3.5 w-3.5" />
                 Скачать ZIP
@@ -224,44 +330,102 @@ export function ScriptVersionPage() {
       {/* Разделённая IDE-инспекция: дерево файлов + k6 inspect слева, просмотр кода справа */}
       <div className="grid grid-cols-1 lg:grid-cols-12 gap-4 items-start">
         <div className="lg:col-span-4 space-y-3.5">
-          {/* Дерево файлов версии */}
+          {/* Дерево файлов версии (масштабируется на 20+ файлов с мгновенным фильтром) */}
           <Card className="overflow-hidden">
             <CardHeader className="py-2">
-              <span className="font-semibold text-xs uppercase tracking-wider text-slate-600 dark:text-slate-300">
-                Файлы ({files.length})
+              <span className="font-semibold text-xs uppercase tracking-wider text-slate-600 dark:text-slate-300 tabular-nums">
+                Файлы ({fileQuery.trim() ? `${filteredFiles.length}/${files.length}` : files.length})
               </span>
               {v.sha256 && (
                 <button
                   type="button"
-                  onClick={() => {
-                    navigator.clipboard?.writeText(v.sha256);
-                    toast.info('SHA-256 архива скопирован');
-                  }}
+                  onClick={() => markCopied('sha', v.sha256, 'SHA-256 архива скопирован')}
                   title="Скопировать полный SHA-256"
-                  className="inline-flex items-center gap-1 text-[11px] font-mono text-slate-400 hover:text-indigo-600 dark:hover:text-indigo-400 cursor-pointer"
+                  className="inline-flex items-center gap-1 text-[11px] font-mono text-slate-400 hover:text-indigo-600 dark:hover:text-indigo-400 cursor-pointer transition-colors"
                 >
-                  {v.sha256.slice(0, 10)}…
-                  <Copy className="h-3 w-3" />
+                  {copiedTarget === 'sha' ? (
+                    <>
+                      <Check className="h-3 w-3 text-emerald-500" />
+                      <span className="font-sans font-medium text-emerald-600 dark:text-emerald-400">Скопировано</span>
+                    </>
+                  ) : (
+                    <>
+                      <span>{v.sha256.slice(0, 10)}…</span>
+                      <Copy className="h-3 w-3" />
+                    </>
+                  )}
                 </button>
               )}
             </CardHeader>
-            <CardBody className="p-0 max-h-72 overflow-y-auto">
+
+            {files.length >= 6 && (
+              <div className="px-2.5 py-1.5 border-b border-slate-100 dark:border-[#1e283c] bg-slate-50/60 dark:bg-[#0d1320]">
+                <div className="relative">
+                  <Search className="h-3.5 w-3.5 text-slate-400 absolute left-2.5 top-2 pointer-events-none" />
+                  <Input
+                    ref={fileFilterRef}
+                    value={fileQuery}
+                    onChange={(e) => setFileQuery(e.target.value)}
+                    onKeyDown={(e) => {
+                      if (e.key === 'Escape') {
+                        if (fileQuery) {
+                          e.preventDefault();
+                          e.stopPropagation();
+                          setFileQuery('');
+                        } else {
+                          fileFilterRef.current?.blur();
+                        }
+                      }
+                    }}
+                    placeholder="Быстрый фильтр файлов…"
+                    className="h-7 pl-7.5 pr-6 text-xs font-mono"
+                  />
+                  {fileQuery && (
+                    <button
+                      type="button"
+                      onClick={() => {
+                        setFileQuery('');
+                        fileFilterRef.current?.focus();
+                      }}
+                      className="absolute right-2 top-1.5 text-slate-400 hover:text-slate-600 dark:hover:text-slate-200 cursor-pointer"
+                      aria-label="Очистить фильтр файлов"
+                    >
+                      <X className="h-3.5 w-3.5" />
+                    </button>
+                  )}
+                </div>
+              </div>
+            )}
+
+            <CardBody className="p-0 max-h-96 overflow-y-auto">
               {files.length === 0 ? (
                 <div className="px-4 py-6 text-center text-xs text-slate-400">Файлы отсутствуют</div>
+              ) : filteredFiles.length === 0 ? (
+                <div className="px-4 py-5 text-center text-xs text-slate-500 dark:text-slate-400 space-y-1.5">
+                  <div>По запросу «{fileQuery.trim()}» файлы не найдены</div>
+                  <button
+                    type="button"
+                    onClick={() => setFileQuery('')}
+                    className="text-indigo-600 dark:text-indigo-400 font-medium hover:underline cursor-pointer"
+                  >
+                    Сбросить фильтр
+                  </button>
+                </div>
               ) : (
                 <div className="divide-y divide-slate-100 dark:divide-[#1e283c]">
-                  {files.map((f: any) => {
+                  {filteredFiles.map((f: any) => {
                     const readable = isReadableVersionFile(f);
                     const selected = f.path === activePath;
                     return (
                       <button
                         key={f.path}
                         type="button"
+                        title={f.path}
                         onClick={() => setSelectedPath(f.path)}
                         className={cn(
                           'w-full flex items-center justify-between gap-2 px-3 py-2 text-left text-xs transition-colors cursor-pointer',
                           selected
-                            ? 'bg-indigo-50/90 text-indigo-700 dark:bg-indigo-500/15 dark:text-indigo-200'
+                            ? 'bg-indigo-50/90 text-indigo-700 font-medium dark:bg-indigo-500/15 dark:text-indigo-200'
                             : 'text-slate-700 hover:bg-slate-50 dark:text-slate-300 dark:hover:bg-[#161f31]'
                         )}
                       >
@@ -301,8 +465,8 @@ export function ScriptVersionPage() {
           {/* Экспортируемые операции и k6 inspect */}
           <Card>
             <CardHeader className="py-2">
-              <span className="font-semibold text-xs uppercase tracking-wider text-slate-600 dark:text-slate-300">
-                Операции ({v.operations?.length || 0})
+              <span className="font-semibold text-xs uppercase tracking-wider text-slate-600 dark:text-slate-300 tabular-nums">
+                Операции ({opQuery.trim() ? `${filteredOperations.length}/${allOperations.length}` : allOperations.length})
               </span>
               {v.inspectStatus && (
                 <Badge
@@ -320,8 +484,37 @@ export function ScriptVersionPage() {
               )}
             </CardHeader>
             <CardBody className="space-y-3 p-3.5">
-              <div className="flex flex-wrap gap-1.5">
-                {(v.operations || []).map((op: any) => {
+              {allOperations.length >= 10 && (
+                <div className="relative">
+                  <Search className="h-3.5 w-3.5 text-slate-400 absolute left-2.5 top-2 pointer-events-none" />
+                  <Input
+                    value={opQuery}
+                    onChange={(e) => setOpQuery(e.target.value)}
+                    onKeyDown={(e) => {
+                      if (e.key === 'Escape' && opQuery) {
+                        e.preventDefault();
+                        e.stopPropagation();
+                        setOpQuery('');
+                      }
+                    }}
+                    placeholder="Поиск операции…"
+                    className="h-7 pl-7.5 pr-6 text-xs font-mono"
+                  />
+                  {opQuery && (
+                    <button
+                      type="button"
+                      onClick={() => setOpQuery('')}
+                      className="absolute right-2 top-1.5 text-slate-400 hover:text-slate-600 dark:hover:text-slate-200 cursor-pointer"
+                      aria-label="Очистить поиск операции"
+                    >
+                      <X className="h-3.5 w-3.5" />
+                    </button>
+                  )}
+                </div>
+              )}
+
+              <div className="flex flex-wrap gap-1.5 max-h-56 overflow-y-auto">
+                {filteredOperations.map((op: any) => {
                   const isManual = op.origin === 'MANUAL';
                   return (
                     <span
@@ -353,30 +546,33 @@ export function ScriptVersionPage() {
                     </span>
                   );
                 })}
-                {(!v.operations || v.operations.length === 0) && (
+                {allOperations.length === 0 && (
                   <span className="text-xs text-slate-400">Экспортируемые операции не найдены</span>
+                )}
+                {allOperations.length > 0 && filteredOperations.length === 0 && (
+                  <span className="text-xs text-slate-400">Нет операций по запросу «{opQuery.trim()}»</span>
                 )}
               </div>
 
               {canEdit && (
-                <form
-                  className="flex gap-1.5 pt-2 border-t border-slate-100 dark:border-[#1e283c]"
-                  onSubmit={(e) => {
-                    e.preventDefault();
-                    if (newOp.trim()) addOpMut.mutate(newOp.trim());
-                  }}
-                >
-                  <Input
-                    value={newOp}
-                    onChange={(e) => setNewOp(e.target.value)}
-                    placeholder="Функция JS (напр. login)"
-                    className="h-7.5 text-xs font-mono"
-                  />
-                  <Button type="submit" variant="outline" size="xs" loading={addOpMut.isPending}>
-                    <Plus className="h-3.5 w-3.5" />
-                    Добавить
-                  </Button>
-                </form>
+                <div className="pt-2 border-t border-slate-100 dark:border-[#1e283c] space-y-1.5">
+                  <form className="flex gap-1.5" onSubmit={handleAddOperationSubmit}>
+                    <Input
+                      value={newOp}
+                      onChange={(e) => {
+                        setNewOp(e.target.value);
+                        if (opError) setOpError(null);
+                      }}
+                      placeholder="Функция JS (напр. login)"
+                      className="h-7.5 text-xs font-mono"
+                    />
+                    <Button type="submit" variant="outline" size="xs" loading={addOpMut.isPending}>
+                      <Plus className="h-3.5 w-3.5" />
+                      Добавить
+                    </Button>
+                  </form>
+                  {opError && <p className="text-[11px] text-rose-600 dark:text-rose-400">{opError}</p>}
+                </div>
               )}
 
               {v.inspectError && (
@@ -400,12 +596,16 @@ export function ScriptVersionPage() {
                     <Button
                       variant="ghost"
                       size="xs"
-                      onClick={() => {
-                        navigator.clipboard?.writeText(v.inspectJson);
-                        toast.success('JSON k6 inspect скопирован');
-                      }}
+                      onClick={() => markCopied('inspect', v.inspectJson, 'JSON k6 inspect скопирован')}
                     >
-                      <Copy className="h-3 w-3" />
+                      {copiedTarget === 'inspect' ? (
+                        <>
+                          <Check className="h-3 w-3 text-emerald-600 dark:text-emerald-400" />
+                          <span className="text-emerald-700 dark:text-emerald-300">Скопировано</span>
+                        </>
+                      ) : (
+                        <Copy className="h-3 w-3" />
+                      )}
                     </Button>
                   </div>
                   {inspectOpen && (
@@ -439,7 +639,10 @@ export function ScriptVersionPage() {
           <CardHeader className="py-2 bg-slate-50/70 dark:bg-[#151d2c]">
             <div className="flex items-center gap-2 min-w-0">
               <FileCode2 className="h-3.5 w-3.5 text-indigo-600 dark:text-indigo-400 shrink-0" />
-              <code className="font-mono text-xs font-semibold text-slate-900 dark:text-slate-100 truncate">
+              <code
+                title={activePath || undefined}
+                className="font-mono text-xs font-semibold text-slate-900 dark:text-slate-100 truncate"
+              >
                 {activePath || 'Просмотр файла'}
               </code>
               {activeFileObj && (
@@ -451,20 +654,26 @@ export function ScriptVersionPage() {
             </div>
 
             <div className="flex items-center gap-1.5 shrink-0">
-              {canReadActiveFile && fileContentData?.content != null && (
+              {canReadActiveFile && !fileContentIsError && fileContentData?.content != null && (
                 <Button
                   variant="ghost"
                   size="xs"
-                  onClick={() => {
-                    navigator.clipboard?.writeText(String(fileContentData.content));
-                    toast.success('Код файла скопирован');
-                  }}
+                  onClick={() => markCopied('code', String(fileContentData.content), 'Код файла скопирован')}
                 >
-                  <Copy className="h-3.5 w-3.5" />
-                  Копировать
+                  {copiedTarget === 'code' ? (
+                    <>
+                      <Check className="h-3.5 w-3.5 text-emerald-600 dark:text-emerald-400" />
+                      <span className="text-emerald-700 dark:text-emerald-300">Скопировано</span>
+                    </>
+                  ) : (
+                    <>
+                      <Copy className="h-3.5 w-3.5" />
+                      <span>Копировать</span>
+                    </>
+                  )}
                 </Button>
               )}
-              {canEdit && canReadActiveFile && (
+              {canEdit && canReadActiveFile && !fileContentIsError && (
                 <Link to={`/scripts/${script.id}/versions/${v.id}/edit?file=${encodeURIComponent(activePath)}`}>
                   <Button variant="outline" size="xs">
                     <Code2 className="h-3.5 w-3.5" />
@@ -488,7 +697,7 @@ export function ScriptVersionPage() {
                 title={`Бинарный файл (${activeFileObj.path})`}
                 description="Предпросмотр доступен только для скриптов и текстовых файлов данных."
                 action={
-                  <a href={`/scripts/${script.id}/versions/${v.id}/download`}>
+                  <a href={`/scripts/${script.id}/versions/${v.id}/download`} download>
                     <Button variant="outline" size="xs">
                       <Download className="h-3.5 w-3.5" />
                       Скачать ZIP-архив
@@ -498,6 +707,29 @@ export function ScriptVersionPage() {
               />
             ) : fileContentLoading ? (
               <Spinner label="Чтение файла…" />
+            ) : fileContentIsError ? (
+              <EmptyState
+                icon={<AlertTriangle className="h-5 w-5 text-amber-500" />}
+                title={`Не удалось отобразить файл ${activePath}`}
+                description={
+                  (fileContentError as Error)?.message ||
+                  'Файл недоступен или превышает лимит веб-просмотра. Скачайте ZIP-архив версии.'
+                }
+                action={
+                  <div className="flex items-center gap-2">
+                    <Button variant="outline" size="xs" onClick={() => void refetchFileContent()}>
+                      <RefreshCw className="h-3.5 w-3.5" />
+                      Повторить
+                    </Button>
+                    <a href={`/scripts/${script.id}/versions/${v.id}/download`} download>
+                      <Button size="xs">
+                        <Download className="h-3.5 w-3.5" />
+                        Скачать ZIP-архив
+                      </Button>
+                    </a>
+                  </div>
+                }
+              />
             ) : (
               <div className="max-h-[70vh] overflow-auto bg-[#0d1117] py-2.5 font-mono text-xs leading-5 text-slate-200">
                 {codeLines.map((line, idx) => (

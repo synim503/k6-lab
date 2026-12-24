@@ -3,6 +3,7 @@ import { Link } from 'react-router-dom';
 import { keepPreviousData, useQuery } from '@tanstack/react-query';
 import {
   AlertTriangle,
+  CalendarClock,
   ChevronLeft,
   ChevronRight,
   ChevronsLeft,
@@ -12,7 +13,7 @@ import {
   X,
 } from 'lucide-react';
 import { apiFetch } from '@/lib/api';
-import { Badge, Button, SegmentedControl, StatusDot } from '@/components/ui/primitives';
+import { Badge, Button, openModalStack, SegmentedControl, StatusDot } from '@/components/ui/primitives';
 import { cn } from '@/lib/utils';
 
 export interface TimelineGenerator {
@@ -838,6 +839,167 @@ export const ScheduleTimeline = React.memo(function ScheduleTimeline({
     return data.bars.find((b) => (b.runId ? `r${b.runId}` : `s${b.scheduleId}`) === shownKey) || null;
   }, [shownKey, data?.bars]);
 
+  const selectedConflict = useMemo(() => {
+    if (!shownKey || !data?.bars) return null;
+    for (const b of data.bars) {
+      const key = b.runId ? `r${b.runId}` : `s${b.scheduleId}`;
+      if (key === shownKey) {
+        const msg = conflictsByBarKey.get(barUniqueKey(b));
+        if (msg) return msg;
+      }
+    }
+    return null;
+  }, [shownKey, data?.bars, conflictsByBarKey]);
+
+  // Закрытие инспектора выбранного слота клавишей Escape (если поверх страницы не открыта модалка)
+  useEffect(() => {
+    if (!shownKey) return;
+    const onKeyDown = (e: KeyboardEvent) => {
+      if (e.key !== 'Escape' || e.defaultPrevented) return;
+      if (openModalStack.length > 0) return;
+      const activeEl = document.activeElement as HTMLElement | null;
+      if (
+        activeEl &&
+        (activeEl.tagName === 'INPUT' ||
+          activeEl.tagName === 'TEXTAREA' ||
+          activeEl.tagName === 'SELECT' ||
+          activeEl.isContentEditable)
+      ) {
+        return;
+      }
+      e.preventDefault();
+      setShownKey(null);
+    };
+    window.addEventListener('keydown', onKeyDown);
+    return () => window.removeEventListener('keydown', onKeyDown);
+  }, [shownKey]);
+
+  const conflictBars = useMemo(() => {
+    if (conflictsByBarKey.size === 0 || !data?.bars) return [] as TimelineBar[];
+    const seen = new Set<string>();
+    const list: TimelineBar[] = [];
+    for (const b of data.bars) {
+      const bKey = barUniqueKey(b);
+      if (!conflictsByBarKey.has(bKey)) continue;
+      const entityKey = b.runId ? `r${b.runId}` : b.scheduleId ? `s${b.scheduleId}` : bKey;
+      if (seen.has(entityKey)) continue;
+      seen.add(entityKey);
+      list.push(b);
+    }
+    list.sort((a, b) => a.from - b.from);
+    return list;
+  }, [conflictsByBarKey, data?.bars]);
+
+  const handleJumpToConflict = useCallback(() => {
+    if (conflictBars.length === 0) return;
+    setHoveredBar(null);
+    const curIdx = shownKey
+      ? conflictBars.findIndex((b) => (b.runId ? `r${b.runId}` : `s${b.scheduleId}`) === shownKey)
+      : -1;
+    const target = conflictBars[(curIdx + 1) % conflictBars.length];
+    const targetKey = target.runId ? `r${target.runId}` : `s${target.scheduleId}`;
+    setShownKey(targetKey);
+    if (target.from < w0 || target.to > w1) {
+      setPinnedStartMs(Math.round(target.from - spanMs * 0.15));
+    }
+    if (target.scheduleId && onJumpToScheduleRow && !interactive) {
+      onJumpToScheduleRow(target.scheduleId);
+    }
+  }, [conflictBars, shownKey, w0, w1, spanMs, onJumpToScheduleRow, interactive]);
+
+  const visiblePoolRows = useMemo(
+    () => poolRows.filter((b) => b.to > w0 && b.from < w1),
+    [poolRows, w0, w1]
+  );
+
+  // Умная подсказка, если все запланированные слоты лежат за пределами выбранного горизонта (например, 6ч / 12ч)
+  const horizonInsight = useMemo(() => {
+    if (!data?.bars?.length) return null;
+    const visibleScheduled = new Set<string>();
+    const futureScheduled = new Map<string, { from: number; to: number; script: string }>();
+    const pastPendingScheduled = new Map<string, { from: number; to: number; script: string }>();
+
+    for (const b of data.bars) {
+      if (b.kind !== 'scheduled') continue;
+      const idKey = b.scheduleId != null ? `s:${b.scheduleId}` : barUniqueKey(b);
+      if (b.to > w0 && b.from < w1) {
+        visibleScheduled.add(idKey);
+      } else if (b.from >= w1) {
+        const prev = futureScheduled.get(idKey);
+        if (!prev || b.from < prev.from) {
+          futureScheduled.set(idKey, { from: b.from, to: b.to, script: b.script });
+        }
+      } else if (b.to <= w0) {
+        const prev = pastPendingScheduled.get(idKey);
+        if (!prev || b.from < prev.from) {
+          pastPendingScheduled.set(idKey, { from: b.from, to: b.to, script: b.script });
+        }
+      }
+    }
+
+    for (const visKey of visibleScheduled) {
+      futureScheduled.delete(visKey);
+      pastPendingScheduled.delete(visKey);
+    }
+
+    if (visibleScheduled.size > 0) return null;
+
+    if (futureScheduled.size > 0) {
+      let nextFromMs = Infinity;
+      let maxToMs = -Infinity;
+      let nextScript = '';
+      for (const item of futureScheduled.values()) {
+        if (item.from < nextFromMs) {
+          nextFromMs = item.from;
+          nextScript = item.script;
+        }
+        if (item.to > maxToMs) {
+          maxToMs = item.to;
+        }
+      }
+      const curScaleLabel = SCALES.find((s) => s.h === hours)?.label || `${hours}ч`;
+      // Подбираем масштаб из SCALES (вплоть до 7д), который вместит все будущие слоты или хотя бы ближайший от текущего якоря
+      const fitAllScale = SCALES.find(
+        (s) => s.h > hours && defaultStartMs + s.h * 3_600_000 >= maxToMs
+      );
+      const fitFirstScale = SCALES.find(
+        (s) => s.h > hours && defaultStartMs + s.h * 3_600_000 > nextFromMs + 15 * 60_000
+      );
+      const suggestedScale = fitAllScale || fitFirstScale || null;
+
+      return {
+        direction: 'future' as const,
+        count: futureScheduled.size,
+        targetMs: nextFromMs,
+        nextScript,
+        curScaleLabel,
+        suggestedScale,
+      };
+    }
+
+    if (pastPendingScheduled.size > 0) {
+      let earliestMs = Infinity;
+      let nextScript = '';
+      for (const item of pastPendingScheduled.values()) {
+        if (item.from < earliestMs) {
+          earliestMs = item.from;
+          nextScript = item.script;
+        }
+      }
+      const curScaleLabel = SCALES.find((s) => s.h === hours)?.label || `${hours}ч`;
+      return {
+        direction: 'earlier' as const,
+        count: pastPendingScheduled.size,
+        targetMs: earliestMs,
+        nextScript,
+        curScaleLabel,
+        suggestedScale: null,
+      };
+    }
+
+    return null;
+  }, [data?.bars, w0, w1, hours, defaultStartMs]);
+
   const beginTrackDrag = (clientX: number, mode: 'pan' | 'pick') => {
     const rect = measureTrackRect() || { left: 0, width: 600 };
     setHoveredBar(null);
@@ -920,7 +1082,6 @@ export const ScheduleTimeline = React.memo(function ScheduleTimeline({
   const nowLeftPct = data ? pct(data.nowMs) : 0;
 
   const hoveredConflict = hoveredBar ? conflictsByBarKey.get(barUniqueKey(hoveredBar)) : null;
-  const selectedConflict = selectedBar ? conflictsByBarKey.get(barUniqueKey(selectedBar)) : null;
 
   return (
     <div ref={containerRef} className="relative space-y-2.5">
@@ -934,9 +1095,16 @@ export const ScheduleTimeline = React.memo(function ScheduleTimeline({
             {dm(w0)} — {dm(w1)}
           </span>
           {conflictCount > 0 && (
-            <Badge variant="danger" dot>
-              Конфликтов: {conflictCount}
-            </Badge>
+            <button
+              type="button"
+              onClick={handleJumpToConflict}
+              title="Нажмите, чтобы перейти к конфликтному слоту и открыть детали"
+              className="cursor-pointer transition-transform active:scale-98"
+            >
+              <Badge variant="danger" dot className="hover:brightness-95">
+                Конфликтов: {conflictCount} →
+              </Badge>
+            </button>
           )}
         </div>
 
@@ -961,10 +1129,15 @@ export const ScheduleTimeline = React.memo(function ScheduleTimeline({
             </button>
             <button
               type="button"
+              title={
+                isPanned || !nowVisible
+                  ? 'Вернуться к текущему времени'
+                  : 'Окно привязано к текущему времени'
+              }
               onClick={handleResetToNow}
               className={cn(
                 'inline-flex items-center gap-1 px-2.5 py-1 text-[11px] font-medium border-r border-slate-200/80 dark:border-[#243047] transition-colors cursor-pointer',
-                isPanned
+                isPanned || !nowVisible
                   ? 'bg-indigo-50 text-indigo-700 font-semibold hover:bg-indigo-100 dark:bg-indigo-500/20 dark:text-indigo-200 dark:hover:bg-indigo-500/30'
                   : 'text-slate-600 hover:bg-slate-100 dark:text-slate-300 dark:hover:bg-[#1e283d]'
               )}
@@ -990,6 +1163,13 @@ export const ScheduleTimeline = React.memo(function ScheduleTimeline({
             </button>
           </div>
 
+          {!nowVisible && !panning && (
+            <Button variant="outline" size="xs" onClick={handleResetToNow} title="Вернуть шкалу к текущему моменту">
+              <Crosshair className="h-3 w-3 text-rose-500" />
+              К текущему времени
+            </Button>
+          )}
+
           {/* Горизонт масштаба */}
           <SegmentedControl
             size="xs"
@@ -1006,6 +1186,59 @@ export const ScheduleTimeline = React.memo(function ScheduleTimeline({
           )}
         </div>
       </div>
+
+      {/* Подсказка пустого горизонта, если все запланированные запуски находятся за пределами текущего окна */}
+      {horizonInsight && (
+        <div className="flex flex-wrap items-center justify-between gap-2 rounded-xl border border-amber-200/90 bg-amber-50/75 dark:border-amber-500/30 dark:bg-amber-500/10 px-3 py-2 text-xs text-amber-950 dark:text-amber-100 tabular-nums">
+          <div className="flex items-center gap-2 min-w-0">
+            <CalendarClock className="h-3.5 w-3.5 text-amber-600 dark:text-amber-400 shrink-0" />
+            <span>
+              {horizonInsight.direction === 'future' ? (
+                <>
+                  В выбранном окне <strong>{horizonInsight.curScaleLabel}</strong> слотов нет, но далее запланировано{' '}
+                  <strong>{horizonInsight.count}</strong> (ближайший: <strong>{dm(horizonInsight.targetMs)}</strong>
+                  {horizonInsight.nextScript ? ` · ${horizonInsight.nextScript}` : ''}).
+                </>
+              ) : (
+                <>
+                  В текущем окне <strong>{horizonInsight.curScaleLabel}</strong> слотов нет — запланированные записи (
+                  <strong>{horizonInsight.count}</strong>) находятся раньше по шкале (с{' '}
+                  <strong>{dm(horizonInsight.targetMs)}</strong>).
+                </>
+              )}
+            </span>
+          </div>
+          <div className="flex flex-wrap items-center gap-1.5 shrink-0">
+            {horizonInsight.suggestedScale && (
+              <Button
+                variant="outline"
+                size="xs"
+                onClick={() => {
+                  setHoveredBar(null);
+                  setHours(horizonInsight.suggestedScale!.h);
+                  setPinnedStartMs(null);
+                }}
+                className="border-amber-300 bg-white text-amber-900 hover:bg-amber-100/70 dark:border-amber-400/40 dark:bg-[#151d2c] dark:text-amber-100 dark:hover:bg-amber-500/20"
+              >
+                Показать {horizonInsight.suggestedScale.label}
+              </Button>
+            )}
+            <Button
+              variant="outline"
+              size="xs"
+              onClick={() => {
+                setHoveredBar(null);
+                setPinnedStartMs(
+                  Math.max(defaultStartMs, Math.round(horizonInsight.targetMs - spanMs * 0.12))
+                );
+              }}
+              className="border-amber-300 bg-white text-amber-900 hover:bg-amber-100/70 dark:border-amber-400/40 dark:bg-[#151d2c] dark:text-amber-100 dark:hover:bg-amber-500/20"
+            >
+              Перейти к слоту →
+            </Button>
+          </div>
+        </div>
+      )}
 
       {/* Инженерное полотно Ганта */}
       <div
@@ -1068,7 +1301,7 @@ export const ScheduleTimeline = React.memo(function ScheduleTimeline({
                 interactive ? 'cursor-crosshair' : panning ? 'cursor-grabbing' : 'cursor-grab'
               )}
             >
-              {(poolRows.length > 0 || data.generators.length > 0) && (
+              {(visiblePoolRows.length > 0 || data.generators.length > 0) && (
                 <div className="pointer-events-none absolute inset-y-0 left-40 sm:left-48 right-0 z-[5] overflow-hidden">
                   {ticks.map((t, idx) => (
                     <div
@@ -1087,7 +1320,7 @@ export const ScheduleTimeline = React.memo(function ScheduleTimeline({
               )}
 
               {/* Строки пула («любые свободные») */}
-              {poolRows.map((b) => (
+              {visiblePoolRows.map((b) => (
                 <div key={`pool-${b.scheduleId}`} className="flex h-8 items-stretch">
                   <div
                     className="w-40 sm:w-48 shrink-0 truncate px-2.5 flex items-center gap-1.5 text-[11px] font-medium text-amber-800 dark:text-amber-300 border-r border-b border-slate-200/80 dark:border-[#1f293d] bg-amber-50/45 dark:bg-amber-500/10 tabular-nums"
@@ -1295,8 +1528,9 @@ export const ScheduleTimeline = React.memo(function ScheduleTimeline({
             <button
               type="button"
               onClick={() => setShownKey(null)}
+              title="Закрыть инспектор (Esc)"
               className="rounded-md p-1 text-slate-400 hover:bg-slate-200/70 hover:text-slate-700 dark:hover:bg-[#1e283d] dark:hover:text-slate-200 cursor-pointer"
-              aria-label="Закрыть"
+              aria-label="Закрыть инспектор"
             >
               <X className="h-3.5 w-3.5" />
             </button>

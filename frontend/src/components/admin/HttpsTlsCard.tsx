@@ -1,17 +1,21 @@
-import { type ChangeEvent, useEffect, useState } from 'react';
+import { type ChangeEvent, type DragEvent, useEffect, useState } from 'react';
 import { useMutation, useQuery, useQueryClient } from '@tanstack/react-query';
 import { toast } from 'sonner';
 import {
+  AlertCircle,
   Check,
   Copy,
   Download,
   ExternalLink,
+  Eye,
+  EyeOff,
   FolderOpen,
   Lock,
   RefreshCw,
   RotateCcw,
   ShieldAlert,
   Upload,
+  X,
 } from 'lucide-react';
 import { apiFetch } from '@/lib/api';
 import { useAuth } from '@/context/AuthContext';
@@ -149,13 +153,22 @@ export function HttpsTlsCard() {
   const [importFormat, setImportFormat] = useState<'pem' | 'p12'>('pem');
 
   const [certPem, setCertPem] = useState('');
+  const [certFileName, setCertFileName] = useState('');
   const [keyPem, setKeyPem] = useState('');
+  const [keyFileName, setKeyFileName] = useState('');
   const [caChainPem, setCaChainPem] = useState('');
+  const [caChainFileName, setCaChainFileName] = useState('');
   const [keyPassword, setKeyPassword] = useState('');
+  const [showKeyPassword, setShowKeyPassword] = useState(false);
 
   const [p12FileName, setP12FileName] = useState('');
   const [p12Base64, setP12Base64] = useState('');
   const [p12Password, setP12Password] = useState('');
+  const [showP12Password, setShowP12Password] = useState(false);
+
+  const [dragSlot, setDragSlot] = useState<'cert' | 'key' | 'chain' | 'p12' | null>(null);
+  const [regenError, setRegenError] = useState<string | null>(null);
+  const [importError, setImportError] = useState<string | null>(null);
 
   const { data, isLoading } = useQuery<TlsStatusResponse>({
     queryKey: ['tls-status'],
@@ -207,6 +220,7 @@ export function HttpsTlsCard() {
         },
       }),
     onSuccess: (res) => {
+      setRegenError(null);
       setExtraSansText((res.extraSans || []).join('\n'));
       setRotateRootCa(false);
       applyUpdatedTlsResponse(res);
@@ -216,7 +230,11 @@ export function HttpsTlsCard() {
           : 'Сертификат перевыпущен и сохранён на сервере'
       );
     },
-    onError: (e: Error) => toast.error(e.message || 'Не удалось перевыпустить сертификат'),
+    onError: (e: Error) => {
+      const msg = e.message || 'Не удалось перевыпустить сертификат';
+      setRegenError(msg);
+      toast.error(msg);
+    },
   });
 
   const uploadCustomCaMut = useMutation({
@@ -232,20 +250,25 @@ export function HttpsTlsCard() {
                 includeCurrentHost: true,
               }
             : {
-                caCertPem: certPem,
-                caKeyPem: keyPem,
+                caCertPem: certPem.trim(),
+                caKeyPem: keyPem.trim(),
                 keyPassword: keyPassword || undefined,
                 extraSans: parseExtraSansList(),
                 includeCurrentHost: true,
               },
       }),
     onSuccess: (res) => {
+      setImportError(null);
       setCertPem('');
+      setCertFileName('');
       setKeyPem('');
+      setKeyFileName('');
       setKeyPassword('');
+      setShowKeyPassword(false);
       setP12Base64('');
       setP12FileName('');
       setP12Password('');
+      setShowP12Password(false);
       setExtraSansText((res.extraSans || []).join('\n'));
       applyUpdatedTlsResponse(res);
       toast.success(
@@ -254,7 +277,11 @@ export function HttpsTlsCard() {
           : 'CA установлен и серверный сертификат выпущен'
       );
     },
-    onError: (e: Error) => toast.error(e.message || 'Не удалось установить CA-сертификат'),
+    onError: (e: Error) => {
+      const msg = e.message || 'Не удалось установить CA-сертификат';
+      setImportError(msg);
+      toast.error(msg);
+    },
   });
 
   const uploadCustomServerMut = useMutation({
@@ -268,20 +295,26 @@ export function HttpsTlsCard() {
                 p12Password,
               }
             : {
-                certPem,
-                keyPem,
-                caChainPem: caChainPem || undefined,
+                certPem: certPem.trim(),
+                keyPem: keyPem.trim(),
+                caChainPem: caChainPem.trim() || undefined,
                 keyPassword: keyPassword || undefined,
               },
       }),
     onSuccess: (res) => {
+      setImportError(null);
       setCertPem('');
+      setCertFileName('');
       setKeyPem('');
+      setKeyFileName('');
       setCaChainPem('');
+      setCaChainFileName('');
       setKeyPassword('');
+      setShowKeyPassword(false);
       setP12Base64('');
       setP12FileName('');
       setP12Password('');
+      setShowP12Password(false);
       applyUpdatedTlsResponse(res);
       toast.success(
         res.hotReloaded
@@ -289,7 +322,11 @@ export function HttpsTlsCard() {
           : 'Сертификат сервера установлен'
       );
     },
-    onError: (e: Error) => toast.error(e.message || 'Не удалось установить сертификат сервера'),
+    onError: (e: Error) => {
+      const msg = e.message || 'Не удалось установить сертификат сервера';
+      setImportError(msg);
+      toast.error(msg);
+    },
   });
 
   const resetAutoMut = useMutation({
@@ -308,16 +345,42 @@ export function HttpsTlsCard() {
     onError: (e: Error) => toast.error(e.message || 'Не удалось сбросить режим сертификата'),
   });
 
-  const handleLoadTextFile = async (e: ChangeEvent<HTMLInputElement>, setter: (v: string) => void) => {
-    const file = e.target.files?.[0];
-    e.target.value = '';
-    if (!file) return;
+  const applyTextFile = async (
+    file: File,
+    setter: (v: string) => void,
+    nameSetter: (v: string) => void
+  ) => {
     try {
       const txt = await readFileAsText(file);
       setter(txt);
+      nameSetter(file.name);
+      setImportError(null);
       toast.success(`Загружен файл ${file.name}`);
     } catch (err: any) {
       toast.error(err?.message || 'Ошибка чтения файла');
+    }
+  };
+
+  const handleLoadTextFile = async (
+    e: ChangeEvent<HTMLInputElement>,
+    setter: (v: string) => void,
+    nameSetter: (v: string) => void
+  ) => {
+    const file = e.target.files?.[0];
+    e.target.value = '';
+    if (!file) return;
+    await applyTextFile(file, setter, nameSetter);
+  };
+
+  const applyP12File = async (file: File) => {
+    try {
+      const b64 = await readFileAsBase64(file);
+      setP12Base64(b64);
+      setP12FileName(file.name);
+      setImportError(null);
+      toast.success(`Выбран файл ${file.name}`);
+    } catch (err: any) {
+      toast.error(err?.message || 'Ошибка чтения PKCS#12 файла');
     }
   };
 
@@ -325,14 +388,25 @@ export function HttpsTlsCard() {
     const file = e.target.files?.[0];
     e.target.value = '';
     if (!file) return;
-    try {
-      const b64 = await readFileAsBase64(file);
-      setP12Base64(b64);
-      setP12FileName(file.name);
-      toast.success(`Выбран файл ${file.name}`);
-    } catch (err: any) {
-      toast.error(err?.message || 'Ошибка чтения PKCS#12 файла');
-    }
+    await applyP12File(file);
+  };
+
+  const handleDropText = (
+    e: DragEvent<HTMLDivElement>,
+    setter: (v: string) => void,
+    nameSetter: (v: string) => void
+  ) => {
+    e.preventDefault();
+    setDragSlot(null);
+    const file = e.dataTransfer.files?.[0];
+    if (file) void applyTextFile(file, setter, nameSetter);
+  };
+
+  const handleDropP12 = (e: DragEvent<HTMLDivElement>) => {
+    e.preventDefault();
+    setDragSlot(null);
+    const file = e.dataTransfer.files?.[0];
+    if (file) void applyP12File(file);
   };
 
   if (isLoading && !data) {
@@ -492,7 +566,7 @@ sudo cp k6-lab-root-ca.crt /usr/local/share/ca-certificates/ && sudo update-ca-c
                   ) : (
                     <Copy className="h-3 w-3" />
                   )}
-                  Копировать
+                  {copiedKey === 'https-app' ? 'Скопировано' : 'Копировать'}
                 </Button>
                 {data.active && (
                   <a
@@ -527,7 +601,7 @@ sudo cp k6-lab-root-ca.crt /usr/local/share/ca-certificates/ && sudo update-ca-c
                 ) : (
                   <Copy className="h-3 w-3" />
                 )}
-                Копировать
+                {copiedKey === 'https-mcp' ? 'Скопировано' : 'Копировать'}
               </Button>
             </div>
           </div>
@@ -569,10 +643,17 @@ sudo cp k6-lab-root-ca.crt /usr/local/share/ca-certificates/ && sudo update-ca-c
                 <button
                   type="button"
                   onClick={() => void copyItem('leaf-fp', data.sha256Fingerprint, 'Отпечаток сервера скопирован')}
-                  className="text-slate-400 hover:text-slate-700 dark:hover:text-slate-200 shrink-0 cursor-pointer"
+                  className="inline-flex items-center gap-1 text-[11px] font-medium text-slate-500 hover:text-slate-800 dark:text-slate-400 dark:hover:text-slate-200 shrink-0 cursor-pointer"
                   title="Копировать SHA-256"
                 >
-                  {copiedKey === 'leaf-fp' ? <Check className="h-3.5 w-3.5 text-emerald-500" /> : <Copy className="h-3.5 w-3.5" />}
+                  {copiedKey === 'leaf-fp' ? (
+                    <>
+                      <Check className="h-3.5 w-3.5 text-emerald-500" />
+                      <span className="text-emerald-600 dark:text-emerald-400">Скопировано</span>
+                    </>
+                  ) : (
+                    <Copy className="h-3.5 w-3.5" />
+                  )}
                 </button>
               </div>
             </div>
@@ -605,10 +686,17 @@ sudo cp k6-lab-root-ca.crt /usr/local/share/ca-certificates/ && sudo update-ca-c
                 <button
                   type="button"
                   onClick={() => void copyItem('ca-fp', data.caSha256Fingerprint, 'Отпечаток CA скопирован')}
-                  className="text-slate-400 hover:text-slate-700 dark:hover:text-slate-200 shrink-0 cursor-pointer"
+                  className="inline-flex items-center gap-1 text-[11px] font-medium text-slate-500 hover:text-slate-800 dark:text-slate-400 dark:hover:text-slate-200 shrink-0 cursor-pointer"
                   title="Копировать SHA-256"
                 >
-                  {copiedKey === 'ca-fp' ? <Check className="h-3.5 w-3.5 text-emerald-500" /> : <Copy className="h-3.5 w-3.5" />}
+                  {copiedKey === 'ca-fp' ? (
+                    <>
+                      <Check className="h-3.5 w-3.5 text-emerald-500" />
+                      <span className="text-emerald-600 dark:text-emerald-400">Скопировано</span>
+                    </>
+                  ) : (
+                    <Copy className="h-3.5 w-3.5" />
+                  )}
                 </button>
               </div>
             </div>
@@ -661,6 +749,12 @@ sudo cp k6-lab-root-ca.crt /usr/local/share/ca-certificates/ && sudo update-ca-c
           </div>
         </CardHeader>
         <CardBody className="space-y-3">
+          {regenError && (
+            <div className="flex items-start gap-2 rounded-lg bg-rose-50/80 px-3 py-2 text-xs text-rose-800 ring-1 ring-inset ring-rose-200/80 dark:bg-rose-500/10 dark:text-rose-200 dark:ring-rose-400/25">
+              <AlertCircle className="h-4 w-4 shrink-0 text-rose-600 dark:text-rose-400 mt-0.5" />
+              <span>{regenError}</span>
+            </div>
+          )}
           <div>
             <label className="block text-xs font-medium text-slate-700 dark:text-slate-300 mb-1">
               Дополнительные DNS-имена и IP (по одному в строке или через запятую, поддерживается{' '}
@@ -672,7 +766,10 @@ sudo cp k6-lab-root-ca.crt /usr/local/share/ca-certificates/ && sudo update-ca-c
               placeholder={'k6lab.corp.internal\n*.load.corp\n10.20.30.40'}
               value={extraSansText}
               disabled={data.mode === 'CUSTOM_SERVER_CERT'}
-              onChange={(e) => setExtraSansText(e.target.value)}
+              onChange={(e) => {
+                setRegenError(null);
+                setExtraSansText(e.target.value);
+              }}
             />
           </div>
 
@@ -728,7 +825,10 @@ sudo cp k6-lab-root-ca.crt /usr/local/share/ca-certificates/ && sudo update-ca-c
             <SegmentedControl
               size="xs"
               value={importKind}
-              onChange={setImportKind}
+              onChange={(v) => {
+                setImportError(null);
+                setImportKind(v);
+              }}
               options={[
                 { value: 'ca', label: 'Свой Root / Intermediate CA' },
                 { value: 'server', label: 'Сертификат сервера' },
@@ -737,10 +837,13 @@ sudo cp k6-lab-root-ca.crt /usr/local/share/ca-certificates/ && sudo update-ca-c
             <SegmentedControl
               size="xs"
               value={importFormat}
-              onChange={setImportFormat}
+              onChange={(v) => {
+                setImportError(null);
+                setImportFormat(v);
+              }}
               options={[
-                { value: 'pem', label: 'PEM (.crt + .key)' },
-                { value: 'p12', label: 'PKCS#12 (.p12)' },
+                { value: 'pem', label: 'PEM (.crt / .pem / .txt + .key)' },
+                { value: 'p12', label: 'PKCS#12 (.p12 / .pfx)' },
               ]}
             />
           </div>
@@ -749,87 +852,212 @@ sudo cp k6-lab-root-ca.crt /usr/local/share/ca-certificates/ && sudo update-ca-c
         <CardBody className="space-y-3.5">
           <p className="text-xs text-slate-600 dark:text-slate-400">
             {importKind === 'ca'
-              ? 'Загрузите сертификат и закрытый ключ вашего CA — платформа автоматически выпустит и будет продлевать серверный SAN-сертификат от него.'
-              : 'Загрузите готовый серверный сертификат и закрытый ключ, выданные внешним корпоративным УЦ (PKI / Vault / FreeIPA / AD CS).'}
+              ? 'Загрузите сертификат и закрытый ключ вашего CA — платформа автоматически выпустит и будет продлевать серверный SAN-сертификат от него. Поддерживаются корпоративные текстовые PEM-выгрузки (.pem, .crt, .cer, .txt, перетаскивание файлов).'
+              : 'Загрузите готовый серверный сертификат и закрытый ключ корпоративного УЦ (PKI / Vault / FreeIPA / AD CS). Поддерживаются файлы .pem, .crt, .cer, .key и корпоративные выгрузки published_pem.txt / chain_pem.txt (включая Drag & Drop).'}
           </p>
+
+          {importError && (
+            <div className="flex items-start gap-2 rounded-lg bg-rose-50/80 px-3.5 py-2.5 text-xs text-rose-800 ring-1 ring-inset ring-rose-200/80 dark:bg-rose-500/10 dark:text-rose-200 dark:ring-rose-400/25">
+              <AlertCircle className="h-4 w-4 shrink-0 text-rose-600 dark:text-rose-400 mt-0.5" />
+              <span className="break-words">{importError}</span>
+            </div>
+          )}
 
           {importFormat === 'pem' ? (
             <div className="space-y-3">
               <div className="grid grid-cols-1 lg:grid-cols-2 gap-3">
-                <div className="space-y-1">
-                  <div className="flex items-center justify-between gap-2">
+                <div
+                  className={`space-y-1 rounded-lg transition-colors ${
+                    dragSlot === 'cert' ? 'ring-2 ring-indigo-500 bg-indigo-50/40 dark:bg-indigo-500/10 p-1 -m-1' : ''
+                  }`}
+                  onDragOver={(e) => {
+                    e.preventDefault();
+                    if (dragSlot !== 'cert') setDragSlot('cert');
+                  }}
+                  onDragLeave={() => setDragSlot((prev) => (prev === 'cert' ? null : prev))}
+                  onDrop={(e) => handleDropText(e, setCertPem, setCertFileName)}
+                >
+                  <div className="flex flex-wrap items-center justify-between gap-2">
                     <label className="text-xs font-medium text-slate-700 dark:text-slate-300">
-                      {importKind === 'ca' ? 'Сертификат CA (PEM)' : 'Сертификат сервера (PEM)'}
+                      {importKind === 'ca' ? 'Сертификат CA (PEM)' : 'Сертификат сервера (PEM)'}{' '}
+                      <span className="font-normal text-slate-400 dark:text-slate-500">
+                        (.pem, .crt, .cer, .txt)
+                      </span>
                     </label>
-                    <label className="inline-flex items-center gap-1 text-xs font-medium text-indigo-600 dark:text-indigo-400 hover:underline cursor-pointer">
-                      <FolderOpen className="h-3.5 w-3.5" />
-                      <span>Из файла…</span>
-                      <input
-                        type="file"
-                        accept=".crt,.pem,.cer,text/plain"
-                        className="hidden"
-                        onChange={(e) => void handleLoadTextFile(e, setCertPem)}
-                      />
-                    </label>
+                    <div className="flex items-center gap-2">
+                      {certFileName && (
+                        <Badge variant="info" className="font-mono max-w-40 truncate" title={certFileName}>
+                          {certFileName}
+                        </Badge>
+                      )}
+                      {certPem && (
+                        <button
+                          type="button"
+                          onClick={() => {
+                            setCertPem('');
+                            setCertFileName('');
+                          }}
+                          className="inline-flex items-center gap-0.5 text-[11px] text-slate-400 hover:text-rose-600 dark:hover:text-rose-400 cursor-pointer"
+                          title="Очистить поле сертификата"
+                        >
+                          <X className="h-3 w-3" />
+                          Очистить
+                        </button>
+                      )}
+                      <label className="inline-flex items-center gap-1 text-xs font-medium text-indigo-600 dark:text-indigo-400 hover:underline cursor-pointer">
+                        <FolderOpen className="h-3.5 w-3.5" />
+                        <span>Из файла…</span>
+                        <input
+                          type="file"
+                          accept=".pem,.crt,.cer,.key,.txt,text/plain"
+                          className="hidden"
+                          onChange={(e) => void handleLoadTextFile(e, setCertPem, setCertFileName)}
+                        />
+                      </label>
+                    </div>
                   </div>
                   <Textarea
                     rows={5}
+                    spellCheck={false}
                     className="font-mono text-[11px]"
-                    placeholder={'-----BEGIN CERTIFICATE-----\n...\n-----END CERTIFICATE-----'}
+                    placeholder={
+                      '-----BEGIN CERTIFICATE-----\n... (вставьте PEM или перетащите .pem / .crt / .cer / published_pem.txt)\n-----END CERTIFICATE-----'
+                    }
                     value={certPem}
-                    onChange={(e) => setCertPem(e.target.value)}
+                    onChange={(e) => {
+                      setImportError(null);
+                      setCertPem(e.target.value);
+                    }}
                   />
                 </div>
 
-                <div className="space-y-1">
-                  <div className="flex items-center justify-between gap-2">
+                <div
+                  className={`space-y-1 rounded-lg transition-colors ${
+                    dragSlot === 'key' ? 'ring-2 ring-indigo-500 bg-indigo-50/40 dark:bg-indigo-500/10 p-1 -m-1' : ''
+                  }`}
+                  onDragOver={(e) => {
+                    e.preventDefault();
+                    if (dragSlot !== 'key') setDragSlot('key');
+                  }}
+                  onDragLeave={() => setDragSlot((prev) => (prev === 'key' ? null : prev))}
+                  onDrop={(e) => handleDropText(e, setKeyPem, setKeyFileName)}
+                >
+                  <div className="flex flex-wrap items-center justify-between gap-2">
                     <label className="text-xs font-medium text-slate-700 dark:text-slate-300">
-                      {importKind === 'ca' ? 'Закрытый ключ CA (PEM)' : 'Закрытый ключ сервера (PEM)'}
+                      {importKind === 'ca' ? 'Закрытый ключ CA (PEM)' : 'Закрытый ключ сервера (PEM)'}{' '}
+                      <span className="font-normal text-slate-400 dark:text-slate-500">(.key, .pem, .txt)</span>
                     </label>
-                    <label className="inline-flex items-center gap-1 text-xs font-medium text-indigo-600 dark:text-indigo-400 hover:underline cursor-pointer">
-                      <FolderOpen className="h-3.5 w-3.5" />
-                      <span>Из файла…</span>
-                      <input
-                        type="file"
-                        accept=".key,.pem,text/plain"
-                        className="hidden"
-                        onChange={(e) => void handleLoadTextFile(e, setKeyPem)}
-                      />
-                    </label>
+                    <div className="flex items-center gap-2">
+                      {keyFileName && (
+                        <Badge variant="info" className="font-mono max-w-40 truncate" title={keyFileName}>
+                          {keyFileName}
+                        </Badge>
+                      )}
+                      {keyPem && (
+                        <button
+                          type="button"
+                          onClick={() => {
+                            setKeyPem('');
+                            setKeyFileName('');
+                          }}
+                          className="inline-flex items-center gap-0.5 text-[11px] text-slate-400 hover:text-rose-600 dark:hover:text-rose-400 cursor-pointer"
+                          title="Очистить поле ключа"
+                        >
+                          <X className="h-3 w-3" />
+                          Очистить
+                        </button>
+                      )}
+                      <label className="inline-flex items-center gap-1 text-xs font-medium text-indigo-600 dark:text-indigo-400 hover:underline cursor-pointer">
+                        <FolderOpen className="h-3.5 w-3.5" />
+                        <span>Из файла…</span>
+                        <input
+                          type="file"
+                          accept=".key,.pem,.txt,.crt,.cer,text/plain"
+                          className="hidden"
+                          onChange={(e) => void handleLoadTextFile(e, setKeyPem, setKeyFileName)}
+                        />
+                      </label>
+                    </div>
                   </div>
                   <Textarea
                     rows={5}
+                    spellCheck={false}
                     className="font-mono text-[11px]"
-                    placeholder={'-----BEGIN PRIVATE KEY-----\n...\n-----END PRIVATE KEY-----'}
+                    placeholder={
+                      '-----BEGIN PRIVATE KEY-----\n... (вставьте PEM или перетащите .key / .pem / .txt)\n-----END PRIVATE KEY-----'
+                    }
                     value={keyPem}
-                    onChange={(e) => setKeyPem(e.target.value)}
+                    onChange={(e) => {
+                      setImportError(null);
+                      setKeyPem(e.target.value);
+                    }}
                   />
                 </div>
               </div>
 
               {importKind === 'server' && (
-                <div className="space-y-1">
-                  <div className="flex items-center justify-between gap-2">
+                <div
+                  className={`space-y-1 rounded-lg transition-colors ${
+                    dragSlot === 'chain' ? 'ring-2 ring-indigo-500 bg-indigo-50/40 dark:bg-indigo-500/10 p-1 -m-1' : ''
+                  }`}
+                  onDragOver={(e) => {
+                    e.preventDefault();
+                    if (dragSlot !== 'chain') setDragSlot('chain');
+                  }}
+                  onDragLeave={() => setDragSlot((prev) => (prev === 'chain' ? null : prev))}
+                  onDrop={(e) => handleDropText(e, setCaChainPem, setCaChainFileName)}
+                >
+                  <div className="flex flex-wrap items-center justify-between gap-2">
                     <label className="text-xs font-medium text-slate-700 dark:text-slate-300">
-                      Цепочка корневого / промежуточного CA (PEM, опционально)
+                      Цепочка корневого / промежуточного CA (PEM, опционально){' '}
+                      <span className="font-normal text-slate-400 dark:text-slate-500">
+                        (.pem, .crt, .cer, .txt — например chain_pem.txt)
+                      </span>
                     </label>
-                    <label className="inline-flex items-center gap-1 text-xs font-medium text-indigo-600 dark:text-indigo-400 hover:underline cursor-pointer">
-                      <FolderOpen className="h-3.5 w-3.5" />
-                      <span>Из файла…</span>
-                      <input
-                        type="file"
-                        accept=".crt,.pem,.cer,text/plain"
-                        className="hidden"
-                        onChange={(e) => void handleLoadTextFile(e, setCaChainPem)}
-                      />
-                    </label>
+                    <div className="flex items-center gap-2">
+                      {caChainFileName && (
+                        <Badge variant="info" className="font-mono max-w-44 truncate" title={caChainFileName}>
+                          {caChainFileName}
+                        </Badge>
+                      )}
+                      {caChainPem && (
+                        <button
+                          type="button"
+                          onClick={() => {
+                            setCaChainPem('');
+                            setCaChainFileName('');
+                          }}
+                          className="inline-flex items-center gap-0.5 text-[11px] text-slate-400 hover:text-rose-600 dark:hover:text-rose-400 cursor-pointer"
+                          title="Очистить цепочку CA"
+                        >
+                          <X className="h-3 w-3" />
+                          Очистить
+                        </button>
+                      )}
+                      <label className="inline-flex items-center gap-1 text-xs font-medium text-indigo-600 dark:text-indigo-400 hover:underline cursor-pointer">
+                        <FolderOpen className="h-3.5 w-3.5" />
+                        <span>Из файла…</span>
+                        <input
+                          type="file"
+                          accept=".pem,.crt,.cer,.txt,text/plain"
+                          className="hidden"
+                          onChange={(e) => void handleLoadTextFile(e, setCaChainPem, setCaChainFileName)}
+                        />
+                      </label>
+                    </div>
                   </div>
                   <Textarea
                     rows={3}
+                    spellCheck={false}
                     className="font-mono text-[11px]"
-                    placeholder={'-----BEGIN CERTIFICATE-----\n...\n-----END CERTIFICATE-----'}
+                    placeholder={
+                      '-----BEGIN CERTIFICATE-----\n... (перетащите или выберите chain_pem.txt / ca-bundle.crt)\n-----END CERTIFICATE-----'
+                    }
                     value={caChainPem}
-                    onChange={(e) => setCaChainPem(e.target.value)}
+                    onChange={(e) => {
+                      setImportError(null);
+                      setCaChainPem(e.target.value);
+                    }}
                   />
                 </div>
               )}
@@ -838,24 +1066,52 @@ sudo cp k6-lab-root-ca.crt /usr/local/share/ca-certificates/ && sudo update-ca-c
                 <label className="block text-xs font-medium text-slate-700 dark:text-slate-300 mb-1">
                   Пароль закрытого ключа (если ключ зашифрован)
                 </label>
-                <Input
-                  type="password"
-                  autoComplete="new-password"
-                  placeholder="Не требуется для незашифрованного PEM"
-                  value={keyPassword}
-                  onChange={(e) => setKeyPassword(e.target.value)}
-                />
+                <div className="relative">
+                  <Input
+                    type={showKeyPassword ? 'text' : 'password'}
+                    autoComplete="new-password"
+                    placeholder="Не требуется для незашифрованного PEM"
+                    value={keyPassword}
+                    onChange={(e) => {
+                      setImportError(null);
+                      setKeyPassword(e.target.value);
+                    }}
+                    className="pr-8"
+                  />
+                  <button
+                    type="button"
+                    onClick={() => setShowKeyPassword((v) => !v)}
+                    className="absolute right-2 top-1/2 -translate-y-1/2 text-slate-400 hover:text-slate-700 dark:hover:text-slate-200 cursor-pointer"
+                    title={showKeyPassword ? 'Скрыть пароль' : 'Показать пароль'}
+                    aria-label={showKeyPassword ? 'Скрыть пароль' : 'Показать пароль'}
+                  >
+                    {showKeyPassword ? <EyeOff className="h-3.5 w-3.5" /> : <Eye className="h-3.5 w-3.5" />}
+                  </button>
+                </div>
               </div>
             </div>
           ) : (
             <div className="grid grid-cols-1 md:grid-cols-2 gap-3 items-end">
-              <div>
+              <div
+                onDragOver={(e) => {
+                  e.preventDefault();
+                  if (dragSlot !== 'p12') setDragSlot('p12');
+                }}
+                onDragLeave={() => setDragSlot((prev) => (prev === 'p12' ? null : prev))}
+                onDrop={handleDropP12}
+              >
                 <label className="block text-xs font-medium text-slate-700 dark:text-slate-300 mb-1">
                   Контейнер PKCS#12 (<code className="font-mono">.p12</code> / <code className="font-mono">.pfx</code>)
                 </label>
-                <label className="flex h-8.5 items-center justify-between gap-2 rounded-lg border border-dashed border-slate-300 bg-slate-50 px-3 text-xs cursor-pointer hover:border-indigo-400 dark:border-[#2d3a54] dark:bg-[#0b0f18]">
+                <label
+                  className={`flex h-8.5 items-center justify-between gap-2 rounded-lg border border-dashed px-3 text-xs cursor-pointer transition-colors ${
+                    dragSlot === 'p12'
+                      ? 'border-indigo-500 bg-indigo-50/60 dark:border-indigo-400 dark:bg-indigo-500/15'
+                      : 'border-slate-300 bg-slate-50 hover:border-indigo-400 dark:border-[#2d3a54] dark:bg-[#0b0f18]'
+                  }`}
+                >
                   <span className="truncate text-slate-700 dark:text-slate-200">
-                    {p12FileName ? `Файл: ${p12FileName}` : 'Выбрать .p12 или .pfx…'}
+                    {p12FileName ? `Файл: ${p12FileName}` : 'Выбрать или перетащить .p12 / .pfx…'}
                   </span>
                   <span className="inline-flex items-center gap-1 font-medium text-indigo-600 dark:text-indigo-400 shrink-0">
                     <FolderOpen className="h-3.5 w-3.5" />
@@ -873,13 +1129,28 @@ sudo cp k6-lab-root-ca.crt /usr/local/share/ca-certificates/ && sudo update-ca-c
                 <label className="block text-xs font-medium text-slate-700 dark:text-slate-300 mb-1">
                   Пароль хранилища PKCS#12
                 </label>
-                <Input
-                  type="password"
-                  autoComplete="new-password"
-                  placeholder="Пароль контейнера (если задан)"
-                  value={p12Password}
-                  onChange={(e) => setP12Password(e.target.value)}
-                />
+                <div className="relative">
+                  <Input
+                    type={showP12Password ? 'text' : 'password'}
+                    autoComplete="new-password"
+                    placeholder="Пароль контейнера (если задан)"
+                    value={p12Password}
+                    onChange={(e) => {
+                      setImportError(null);
+                      setP12Password(e.target.value);
+                    }}
+                    className="pr-8"
+                  />
+                  <button
+                    type="button"
+                    onClick={() => setShowP12Password((v) => !v)}
+                    className="absolute right-2 top-1/2 -translate-y-1/2 text-slate-400 hover:text-slate-700 dark:hover:text-slate-200 cursor-pointer"
+                    title={showP12Password ? 'Скрыть пароль' : 'Показать пароль'}
+                    aria-label={showP12Password ? 'Скрыть пароль' : 'Показать пароль'}
+                  >
+                    {showP12Password ? <EyeOff className="h-3.5 w-3.5" /> : <Eye className="h-3.5 w-3.5" />}
+                  </button>
+                </div>
               </div>
             </div>
           )}
@@ -926,7 +1197,7 @@ sudo cp k6-lab-root-ca.crt /usr/local/share/ca-certificates/ && sudo update-ca-c
             ) : (
               <Copy className="h-3.5 w-3.5" />
             )}
-            Копировать команды Linux / Node
+            {copiedKey === 'linux-ca-cmd' ? 'Скопировано' : 'Копировать команды Linux / Node'}
           </Button>
         </CardHeader>
         <CardBody className="grid grid-cols-1 md:grid-cols-2 gap-3 text-xs">

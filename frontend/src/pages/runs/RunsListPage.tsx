@@ -1,4 +1,5 @@
-import React, { useCallback, useEffect, useMemo, useState } from 'react';
+import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
+import { createPortal } from 'react-dom';
 import { Link, useNavigate } from 'react-router-dom';
 import { useMutation, useQuery, useQueryClient } from '@tanstack/react-query';
 import { apiFetch } from '@/lib/api';
@@ -12,6 +13,7 @@ import {
   SegmentedControl,
   Select,
   Spinner,
+  openModalStack,
 } from '@/components/ui/primitives';
 import { useConfirm } from '@/components/ui/ConfirmContext';
 import { useAuth } from '@/context/AuthContext';
@@ -27,6 +29,7 @@ import {
   AlertTriangle,
   ArrowRight,
   CalendarClock,
+  ChevronDown,
   ChevronLeft,
   ChevronRight,
   GitCompare,
@@ -34,6 +37,7 @@ import {
   PlayCircle,
   RotateCcw,
   Search,
+  SlidersHorizontal,
   Square,
   Trash2,
   X,
@@ -41,6 +45,14 @@ import {
 import { toast } from 'sonner';
 
 type RunGroupKey = '' | 'ACTIVE' | 'OK' | 'ISSUES' | 'STOPPED';
+
+interface RequeuePopoverState {
+  runId: number;
+  scriptId: number | null;
+  right: number;
+  top?: number;
+  bottom?: number;
+}
 
 const ACTIVE_STATUSES = new Set(['RUNNING', 'PREPARING', 'QUEUED', 'STOPPING']);
 
@@ -58,6 +70,28 @@ export function RunsListPage() {
   const [stoppingRunIds, setStoppingRunIds] = useState<Set<number>>(new Set());
   const [deletingRunIds, setDeletingRunIds] = useState<Set<number>>(new Set());
   const [requeueingById, setRequeueingById] = useState<Record<number, 'front' | 'back' | undefined>>({});
+  const [requeueMenu, setRequeueMenu] = useState<RequeuePopoverState | null>(null);
+
+  const searchInputRef = useRef<HTMLInputElement | null>(null);
+  const requeueMenuRef = useRef<HTMLDivElement | null>(null);
+  const requeueTriggerRef = useRef<HTMLButtonElement | null>(null);
+
+  const resetFilters = useCallback(() => {
+    setScriptId('');
+    setGroup('');
+    setSearchInput('');
+    setDebouncedQuery('');
+    setPage(0);
+  }, []);
+
+  const clearSearch = useCallback((focusAfter = false) => {
+    setSearchInput('');
+    setDebouncedQuery('');
+    setPage(0);
+    if (focusAfter) {
+      searchInputRef.current?.focus();
+    }
+  }, []);
 
   useEffect(() => {
     const t = setTimeout(() => {
@@ -66,6 +100,58 @@ export function RunsListPage() {
     }, 240);
     return () => clearTimeout(t);
   }, [searchInput]);
+
+  // Закрытие поповера повтора при клике снаружи, прокрутке или ресайзе
+  useEffect(() => {
+    if (!requeueMenu) return;
+    const handleMouseDown = (e: MouseEvent) => {
+      const target = e.target as Node | null;
+      if (!target) return;
+      if (requeueMenuRef.current?.contains(target)) return;
+      if (requeueTriggerRef.current?.contains(target)) return;
+      setRequeueMenu(null);
+    };
+    const handleScrollOrResize = () => setRequeueMenu(null);
+    document.addEventListener('mousedown', handleMouseDown);
+    window.addEventListener('scroll', handleScrollOrResize, true);
+    window.addEventListener('resize', handleScrollOrResize);
+    return () => {
+      document.removeEventListener('mousedown', handleMouseDown);
+      window.removeEventListener('scroll', handleScrollOrResize, true);
+      window.removeEventListener('resize', handleScrollOrResize);
+    };
+  }, [requeueMenu]);
+
+  // Глобальный Escape: сначала закрывает поповер повтора, затем сбрасывает выбор для сравнения (если нет модалки и фокуса в поле ввода)
+  useEffect(() => {
+    if (!requeueMenu && selectedIds.length === 0) return;
+    const onKeyDown = (e: KeyboardEvent) => {
+      if (e.key !== 'Escape' || e.defaultPrevented) return;
+      if (openModalStack.length > 0) return;
+      if (requeueMenu) {
+        e.preventDefault();
+        e.stopImmediatePropagation();
+        setRequeueMenu(null);
+        return;
+      }
+      const activeEl = document.activeElement as HTMLElement | null;
+      if (
+        activeEl &&
+        (activeEl.tagName === 'INPUT' ||
+          activeEl.tagName === 'TEXTAREA' ||
+          activeEl.tagName === 'SELECT' ||
+          activeEl.isContentEditable)
+      ) {
+        return;
+      }
+      if (selectedIds.length > 0) {
+        e.preventDefault();
+        setSelectedIds([]);
+      }
+    };
+    window.addEventListener('keydown', onKeyDown);
+    return () => window.removeEventListener('keydown', onKeyDown);
+  }, [requeueMenu, selectedIds.length]);
 
   const { data, isLoading } = useQuery({
     queryKey: ['runs', scriptId, group, debouncedQuery, page],
@@ -94,7 +180,12 @@ export function RunsListPage() {
       setRequeueingById((prev) => ({ ...prev, [id]: position }));
     },
     onSuccess: (res) => {
-      toast.success(res.message || 'Прогон поставлен в очередь');
+      toast.success(res.message || 'Прогон поставлен в очередь', {
+        action: {
+          label: 'Расписание',
+          onClick: () => navigate('/schedule'),
+        },
+      });
       qc.invalidateQueries({ queryKey: ['runs'] });
       qc.invalidateQueries({ queryKey: ['schedule'] });
       qc.invalidateQueries({ queryKey: ['dashboard'] });
@@ -217,10 +308,54 @@ export function RunsListPage() {
     return groups;
   }, [items]);
 
+  const openRequeuePopover = useCallback(
+    (btn: HTMLButtonElement, runId: number, rowScriptId: number | null | undefined) => {
+      setRequeueMenu((prev) => {
+        if (prev && prev.runId === runId) return null;
+        requeueTriggerRef.current = btn;
+        const rect = btn.getBoundingClientRect();
+        const right = Math.max(8, window.innerWidth - rect.right);
+        const spaceBelow = window.innerHeight - rect.bottom;
+        const parsedScriptId =
+          rowScriptId != null && Number.isFinite(Number(rowScriptId)) ? Number(rowScriptId) : null;
+        if (spaceBelow < 150) {
+          return {
+            runId,
+            scriptId: parsedScriptId,
+            right,
+            bottom: window.innerHeight - rect.top + 4,
+          };
+        }
+        return {
+          runId,
+          scriptId: parsedScriptId,
+          right,
+          top: rect.bottom + 4,
+        };
+      });
+    },
+    []
+  );
+
+  const handleRowNavigate = useCallback(
+    (e: React.MouseEvent<HTMLElement>, runId: number) => {
+      if (window.getSelection()?.toString()) return;
+      const target = e.target as HTMLElement | null;
+      if (target?.closest('a, button, input, select, textarea, label, [data-no-row-nav]')) return;
+      if (e.metaKey || e.ctrlKey) {
+        window.open(`/runs/${runId}`, '_blank', 'noopener,noreferrer');
+        return;
+      }
+      navigate(`/runs/${runId}`);
+    },
+    [navigate]
+  );
+
   if (isLoading && !data) return <Spinner label="Загрузка запусков…" />;
 
-  const hasFilters = Boolean(scriptId || group || searchInput.trim());
+  const hasFilters = Boolean(scriptId || group || searchInput.trim() || debouncedQuery);
   const totalCount = data?.totalElements ?? counts.all ?? 0;
+  const totalUnfilteredRuns = counts.all ?? 0;
   const activeCount = counts.active ?? activeRuns.length ?? 0;
 
   const headerBadges: React.ReactNode = (
@@ -245,16 +380,27 @@ export function RunsListPage() {
   ];
 
   return (
-    <div className="space-y-3.5 pb-14">
+    <div className={cn('space-y-3.5', selectedIds.length >= 2 ? 'pb-20' : 'pb-8')}>
       <PageHeader
         title="Запуски"
         badge={headerBadges}
         actions={
           <div className="flex items-center gap-2">
             {selectedIds.length === 1 && (
-              <span className="text-xs text-slate-500 dark:text-slate-400">
-                Выбран <strong className="font-mono text-slate-800 dark:text-slate-200">#{selectedIds[0]}</strong> —
-                отметьте ещё 1 для сравнения
+              <span className="inline-flex items-center gap-1.5 rounded-lg border border-indigo-200 bg-indigo-50/70 px-2.5 py-1 text-xs text-slate-700 dark:border-indigo-500/35 dark:bg-indigo-500/10 dark:text-slate-200">
+                <span>
+                  Выбран <strong className="font-mono text-indigo-700 dark:text-indigo-300">#{selectedIds[0]}</strong> —
+                  отметьте ещё 1 для сравнения
+                </span>
+                <button
+                  type="button"
+                  onClick={() => setSelectedIds([])}
+                  title="Сбросить выбор"
+                  aria-label="Сбросить выбор"
+                  className="text-slate-400 hover:text-slate-700 dark:hover:text-white cursor-pointer"
+                >
+                  <X className="h-3.5 w-3.5" />
+                </button>
               </span>
             )}
             <Link to="/schedule">
@@ -277,7 +423,8 @@ export function RunsListPage() {
             return (
               <div
                 key={ar.id}
-                className="rounded-xl border border-indigo-300/90 bg-indigo-50/45 px-3.5 py-2.5 dark:border-indigo-500/40 dark:bg-indigo-500/10 flex flex-col gap-2"
+                onClick={(e) => handleRowNavigate(e, ar.id)}
+                className="rounded-xl border border-indigo-300/90 bg-indigo-50/45 px-3.5 py-2.5 hover:bg-indigo-50/80 dark:border-indigo-500/40 dark:bg-indigo-500/10 dark:hover:bg-indigo-500/15 flex flex-col gap-2 cursor-pointer transition-colors"
               >
                 <div className="flex items-center justify-between gap-2.5">
                   <div className="flex flex-wrap items-center gap-2 min-w-0">
@@ -359,15 +506,28 @@ export function RunsListPage() {
           <div className="relative w-full sm:w-64 shrink-0">
             <Search className="pointer-events-none absolute left-2.5 top-1/2 -translate-y-1/2 h-3.5 w-3.5 text-slate-400" />
             <Input
+              ref={searchInputRef}
               value={searchInput}
               onChange={(e: React.ChangeEvent<HTMLInputElement>) => setSearchInput(e.target.value)}
+              onKeyDown={(e: React.KeyboardEvent<HTMLInputElement>) => {
+                if (e.key === 'Escape') {
+                  if (searchInput || debouncedQuery) {
+                    e.preventDefault();
+                    e.stopPropagation();
+                    clearSearch(false);
+                  } else {
+                    e.currentTarget.blur();
+                  }
+                }
+              }}
               placeholder="Поиск: #ID, скрипт, автор, вердикт…"
               className="h-8 pl-8 pr-7 text-xs"
             />
             {searchInput && (
               <button
                 type="button"
-                onClick={() => setSearchInput('')}
+                onClick={() => clearSearch(true)}
+                title="Очистить поиск (Esc)"
                 className="absolute right-2 top-1/2 -translate-y-1/2 text-slate-400 hover:text-slate-700 dark:hover:text-slate-200 cursor-pointer"
                 aria-label="Очистить поиск"
               >
@@ -405,19 +565,9 @@ export function RunsListPage() {
           </Select>
 
           {hasFilters && (
-            <Button
-              variant="ghost"
-              size="xs"
-              onClick={() => {
-                setScriptId('');
-                setGroup('');
-                setSearchInput('');
-                setDebouncedQuery('');
-                setPage(0);
-              }}
-            >
+            <Button variant="ghost" size="xs" onClick={resetFilters}>
               <X className="h-3.5 w-3.5" />
-              Сбросить
+              Сбросить фильтры
             </Button>
           )}
         </div>
@@ -425,21 +575,22 @@ export function RunsListPage() {
 
       {/* Плавающая панель сравнения при выборе ≥ 2 прогонов */}
       {selectedIds.length >= 2 && (
-        <div className="fixed bottom-5 left-1/2 -translate-x-1/2 z-30 flex flex-wrap items-center gap-3 rounded-xl border border-slate-300 bg-slate-900/95 px-4 py-2.5 text-xs text-white shadow-xl backdrop-blur dark:border-indigo-500/45 dark:bg-[#131b2e]/95">
-          <div className="flex items-center gap-2">
+        <div className="fixed bottom-5 left-1/2 -translate-x-1/2 z-30 flex flex-wrap items-center gap-3 rounded-xl border border-slate-300 bg-slate-900/95 px-4 py-2.5 text-xs text-white shadow-xl backdrop-blur max-w-[calc(100vw-1.5rem)] dark:border-indigo-500/45 dark:bg-[#131b2e]/95">
+          <div className="flex flex-wrap items-center gap-2">
             <GitCompare className="h-4 w-4 text-indigo-400 shrink-0" />
             <span className="font-semibold tabular-nums">Выбрано: {selectedIds.length}</span>
-            <div className="hidden sm:flex items-center gap-1">
+            <div className="flex flex-wrap items-center gap-1">
               {selectedIds.map((sid) => (
                 <button
                   key={sid}
                   type="button"
                   onClick={() => toggleSelectRun(sid)}
-                  title={`Убрать #${sid}`}
+                  title={`Убрать #${sid} из сравнения`}
+                  aria-label={`Убрать прогон #${sid} из сравнения`}
                   className="inline-flex items-center gap-1 rounded bg-white/10 hover:bg-white/20 px-1.5 py-0.5 font-mono text-[11px] tabular-nums cursor-pointer transition-colors"
                 >
                   #{sid}
-                  <X className="h-2.5 w-2.5 opacity-70" />
+                  <X className="h-2.5 w-2.5 opacity-80" />
                 </button>
               ))}
             </div>
@@ -456,9 +607,10 @@ export function RunsListPage() {
             <button
               type="button"
               onClick={() => setSelectedIds([])}
+              title="Сбросить выбор (Esc)"
               className="rounded-md px-2 py-1 text-xs text-slate-300 hover:bg-white/10 hover:text-white cursor-pointer transition-colors"
             >
-              Сбросить
+              Сбросить (Esc)
             </button>
           </div>
         </div>
@@ -469,11 +621,29 @@ export function RunsListPage() {
         <Card>
           <EmptyState
             icon={<PlayCircle className="h-5 w-5" />}
-            title={hasFilters ? 'По выбранным фильтрам запусков не найдено' : 'Запусков пока нет'}
+            title={
+              hasFilters || totalUnfilteredRuns > 0
+                ? 'По выбранным фильтрам запусков не найдено'
+                : 'Запусков пока нет'
+            }
             description={
-              hasFilters
-                ? 'Сбросьте фильтры или уточните поисковый запрос.'
+              hasFilters || totalUnfilteredRuns > 0
+                ? 'Сбросьте активные фильтры или уточните поисковый запрос.'
                 : 'Откройте нужный сценарий, чтобы запустить первый нагрузочный тест.'
+            }
+            action={
+              hasFilters || totalUnfilteredRuns > 0 ? (
+                <Button variant="outline" size="sm" onClick={resetFilters}>
+                  <RotateCcw className="h-3.5 w-3.5" />
+                  Сбросить фильтры
+                </Button>
+              ) : (
+                <Link to="/scripts">
+                  <Button variant="primary" size="sm">
+                    Перейти к скриптам
+                  </Button>
+                </Link>
+              )
             }
           />
         </Card>
@@ -547,15 +717,24 @@ export function RunsListPage() {
                       return (
                         <tr
                           key={r.id}
+                          onClick={(e) => handleRowNavigate(e, r.id)}
                           className={cn(
-                            'transition-colors hover:bg-slate-50/80 dark:hover:bg-[#151e30]',
+                            'cursor-pointer transition-colors hover:bg-slate-50/80 dark:hover:bg-[#151e30]',
                             isSelected && 'bg-indigo-50/55 dark:bg-indigo-500/10'
                           )}
                         >
-                          <td className="px-3 py-2.5 align-middle">
+                          <td
+                            data-no-row-nav=""
+                            onClick={(e) => {
+                              e.stopPropagation();
+                              toggleSelectRun(r.id);
+                            }}
+                            className="px-3 py-2.5 align-middle"
+                          >
                             <input
                               type="checkbox"
                               checked={isSelected}
+                              onClick={(e) => e.stopPropagation()}
                               onChange={() => toggleSelectRun(r.id)}
                               title="Выбрать прогон для сравнения (от 2 до 6)"
                               className="h-3.5 w-3.5 rounded border-slate-300 text-indigo-600 focus:ring-indigo-500 cursor-pointer"
@@ -625,7 +804,11 @@ export function RunsListPage() {
                             {r.createdBy || '—'}
                           </td>
 
-                          <td className="px-3 py-2.5 align-middle whitespace-nowrap text-right">
+                          <td
+                            data-no-row-nav=""
+                            onClick={(e) => e.stopPropagation()}
+                            className="px-3 py-2.5 align-middle whitespace-nowrap text-right"
+                          >
                             <div className="inline-flex items-center justify-end gap-1">
                               {canStopRow && (
                                 <Button
@@ -633,7 +816,10 @@ export function RunsListPage() {
                                   size="xs"
                                   loading={stoppingRunIds.has(r.id)}
                                   title="Остановить активный прогон"
-                                  onClick={() => handleStopRun(r)}
+                                  onClick={(e) => {
+                                    e.stopPropagation();
+                                    handleStopRun(r);
+                                  }}
                                   className="text-rose-600 hover:text-rose-700 hover:bg-rose-50 dark:text-rose-400 dark:hover:bg-rose-500/15"
                                 >
                                   <Square className="h-3 w-3 fill-current" />
@@ -642,30 +828,41 @@ export function RunsListPage() {
                               )}
 
                               {canEdit && !isActive && (
-                                <>
-                                  <Button
-                                    variant="ghost"
-                                    size="icon"
-                                    loading={requeueingById[r.id] === 'back'}
+                                <div className="inline-flex items-center rounded-md border border-slate-200 bg-white dark:border-[#2d3a54] dark:bg-[#151d2c]">
+                                  <button
+                                    type="button"
                                     disabled={Boolean(requeueingById[r.id])}
                                     title="Повторить в конец очереди"
-                                    onClick={() => requeueMut.mutate({ id: r.id, position: 'back' })}
-                                    className="h-7 w-7"
+                                    onClick={(e) => {
+                                      e.stopPropagation();
+                                      setRequeueMenu(null);
+                                      requeueMut.mutate({ id: r.id, position: 'back' });
+                                    }}
+                                    className="inline-flex h-7 items-center gap-1 rounded-l-md px-2 text-xs font-medium text-slate-700 hover:bg-slate-50 disabled:opacity-50 dark:text-slate-200 dark:hover:bg-[#1d273b] cursor-pointer"
                                   >
-                                    <RotateCcw className="h-3.5 w-3.5" />
-                                  </Button>
-                                  <Button
-                                    variant="ghost"
-                                    size="icon"
-                                    loading={requeueingById[r.id] === 'front'}
+                                    <RotateCcw
+                                      className={cn(
+                                        'h-3.5 w-3.5 text-indigo-600 dark:text-indigo-400',
+                                        Boolean(requeueingById[r.id]) && 'animate-spin'
+                                      )}
+                                    />
+                                    <span className="hidden 2xl:inline">Повторить</span>
+                                  </button>
+                                  <button
+                                    type="button"
                                     disabled={Boolean(requeueingById[r.id])}
-                                    title="Поставить первым в очередь"
-                                    onClick={() => requeueMut.mutate({ id: r.id, position: 'front' })}
-                                    className="h-7 w-7"
+                                    title="Варианты повтора прогона"
+                                    aria-label="Варианты повтора прогона"
+                                    aria-expanded={requeueMenu?.runId === r.id}
+                                    onClick={(e) => {
+                                      e.stopPropagation();
+                                      openRequeuePopover(e.currentTarget, r.id, r.scriptId);
+                                    }}
+                                    className="inline-flex h-7 items-center justify-center rounded-r-md border-l border-slate-200 px-1 text-slate-500 hover:bg-slate-50 hover:text-slate-800 disabled:opacity-50 dark:border-[#2d3a54] dark:text-slate-400 dark:hover:bg-[#1d273b] dark:hover:text-white cursor-pointer"
                                   >
-                                    <ListPlus className="h-3.5 w-3.5 text-indigo-600 dark:text-indigo-400" />
-                                  </Button>
-                                </>
+                                    <ChevronDown className="h-3 w-3" />
+                                  </button>
+                                </div>
                               )}
 
                               {canEdit && Boolean(r.canDelete) && !isActive && (
@@ -674,14 +871,17 @@ export function RunsListPage() {
                                   size="icon"
                                   loading={deletingRunIds.has(r.id)}
                                   title="Удалить прогон"
-                                  onClick={() => handleDeleteRun(r)}
+                                  onClick={(e) => {
+                                    e.stopPropagation();
+                                    handleDeleteRun(r);
+                                  }}
                                   className="h-7 w-7 text-slate-400 hover:text-rose-600 dark:hover:text-rose-400"
                                 >
                                   <Trash2 className="h-3.5 w-3.5" />
                                 </Button>
                               )}
 
-                              <Link to={`/runs/${r.id}`}>
+                              <Link to={`/runs/${r.id}`} onClick={(e) => e.stopPropagation()}>
                                 <Button variant="outline" size="xs">
                                   Отчёт
                                 </Button>
@@ -722,6 +922,72 @@ export function RunsListPage() {
           )}
         </Card>
       )}
+
+      {/* Портальный поповер повтора прогона (не обрезается overflow-x-auto / overflow-hidden) */}
+      {requeueMenu &&
+        typeof document !== 'undefined' &&
+        createPortal(
+          <div
+            ref={requeueMenuRef}
+            role="menu"
+            style={{
+              position: 'fixed',
+              right: requeueMenu.right,
+              ...(requeueMenu.top !== undefined ? { top: requeueMenu.top } : {}),
+              ...(requeueMenu.bottom !== undefined ? { bottom: requeueMenu.bottom } : {}),
+            }}
+            className="z-50 w-64 rounded-lg border border-slate-200 bg-white py-1 shadow-xl dark:border-[#32405f] dark:bg-[#161d2c]"
+          >
+            <div className="px-3 py-1 text-[11px] font-semibold text-slate-400 dark:text-slate-500 border-b border-slate-100 dark:border-[#232e44]">
+              Повтор прогона #{requeueMenu.runId}
+            </div>
+            <button
+              type="button"
+              role="menuitem"
+              onClick={() => {
+                const targetId = requeueMenu.runId;
+                setRequeueMenu(null);
+                requeueMut.mutate({ id: targetId, position: 'front' });
+              }}
+              className="w-full flex items-center gap-2 px-3 py-1.5 text-left text-xs text-slate-700 hover:bg-slate-50 dark:text-slate-200 dark:hover:bg-[#1e283d] cursor-pointer"
+            >
+              <ListPlus className="h-3.5 w-3.5 text-indigo-600 dark:text-indigo-400 shrink-0" />
+              <span>Первым в очередь (после текущего)</span>
+            </button>
+            <button
+              type="button"
+              role="menuitem"
+              onClick={() => {
+                const targetId = requeueMenu.runId;
+                setRequeueMenu(null);
+                requeueMut.mutate({ id: targetId, position: 'back' });
+              }}
+              className="w-full flex items-center gap-2 px-3 py-1.5 text-left text-xs text-slate-700 hover:bg-slate-50 dark:text-slate-200 dark:hover:bg-[#1e283d] cursor-pointer"
+            >
+              <RotateCcw className="h-3.5 w-3.5 text-indigo-600 dark:text-indigo-400 shrink-0" />
+              <span>В конец очереди</span>
+            </button>
+            {requeueMenu.scriptId != null && (
+              <>
+                <div className="my-1 border-t border-slate-100 dark:border-[#232e44]" />
+                <button
+                  type="button"
+                  role="menuitem"
+                  onClick={() => {
+                    const { scriptId: sid, runId: rid } = requeueMenu;
+                    setRequeueMenu(null);
+                    navigate(`/scripts/${sid}/run?fromRun=${rid}`);
+                  }}
+                  className="w-full flex items-center gap-2 px-3 py-1.5 text-left text-xs font-medium text-indigo-700 hover:bg-indigo-50/70 dark:text-indigo-300 dark:hover:bg-indigo-500/15 cursor-pointer"
+                >
+                  <SlidersHorizontal className="h-3.5 w-3.5 shrink-0" />
+                  <span>Изменить параметры и запустить…</span>
+                </button>
+              </>
+            )}
+          </div>,
+          document.body
+        )}
     </div>
   );
 }
