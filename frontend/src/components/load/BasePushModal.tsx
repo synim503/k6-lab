@@ -1,4 +1,4 @@
-import { useEffect, useMemo, useRef, useState } from 'react';
+import React, { useEffect, useMemo, useRef, useState } from 'react';
 import { AlertTriangle, Check, Folder, Layers, RefreshCw, Replace, Search, Send, X } from 'lucide-react';
 import { Badge, Button, Input, Modal, SegmentedControl } from '@/components/ui/primitives';
 import { cn, naturalCompare, sortProfilesSmart } from '@/lib/utils';
@@ -41,6 +41,15 @@ interface BasePushModalProps {
   }) => Promise<void> | void;
 }
 
+interface EnrichedPushProfile extends BasePushProfileItem {
+  folderTrimmed: string;
+  nameLower: string;
+  folderLower: string;
+  enabledOpsCount: number;
+  stagesCount: number;
+  envLinesCount: number;
+}
+
 const SECTION_META: { key: BasePushSectionKey; label: string; short: string }[] = [
   { key: 'sla', label: 'SLA операций (p90/p95/p99, % ошибок)', short: 'SLA операций' },
   { key: 'env', label: 'Переменные окружения и секреты', short: 'Переменные (ENV)' },
@@ -50,7 +59,25 @@ const SECTION_META: { key: BasePushSectionKey; label: string; short: string }[] 
   { key: 'generators', label: 'Число генераторов', short: 'Генераторы' },
 ];
 
-export function BasePushModal({
+function computeInitialMode(
+  initialSections: BasePushSectionsState,
+  baseSummary?: BasePushSummary
+): BasePushSyncMode {
+  const checkedKeys = SECTION_META.filter((m) => initialSections[m.key]).map((m) => m.key);
+  const onlyEmptyStop =
+    checkedKeys.length === 1 &&
+    checkedKeys[0] === 'stop' &&
+    baseSummary != null &&
+    baseSummary.customChecksCount === 0;
+  const onlyEmptyEnv =
+    checkedKeys.length === 1 &&
+    checkedKeys[0] === 'env' &&
+    baseSummary != null &&
+    baseSummary.envCount === 0;
+  return onlyEmptyStop || onlyEmptyEnv ? 'REPLACE' : 'MERGE';
+}
+
+function BasePushModalInner({
   open,
   onClose,
   profiles,
@@ -60,7 +87,9 @@ export function BasePushModal({
   onSubmit,
 }: BasePushModalProps) {
   const [sections, setSections] = useState<BasePushSectionsState>(initialSections);
-  const [mode, setMode] = useState<BasePushSyncMode>('MERGE');
+  const [mode, setMode] = useState<BasePushSyncMode>(() =>
+    computeInitialMode(initialSections, baseSummary)
+  );
   const [targetScope, setTargetScope] = useState<'ALL' | 'SELECTED'>('ALL');
   const [selectedIds, setSelectedIds] = useState<Set<number>>(new Set());
   const [folderFilter, setFolderFilter] = useState<string>('__ALL__');
@@ -71,11 +100,52 @@ export function BasePushModal({
   const searchInputRef = useRef<HTMLInputElement | null>(null);
   const listRef = useRef<HTMLDivElement | null>(null);
 
-  const sortedProfiles = useMemo(() => sortProfilesSmart(profiles || []), [profiles]);
+  const sortedProfiles = useMemo<EnrichedPushProfile[]>(() => {
+    const sorted = sortProfilesSmart(profiles || []);
+    return sorted.map((p) => {
+      const folderTrimmed = (p.folder || '').trim();
+      const rawOps = Array.isArray(p.data?.operations)
+        ? p.data.operations
+        : Array.isArray(p.data?.ops)
+          ? p.data.ops
+          : [];
+      let enabledOpsCount = 0;
+      let stagesCount = 0;
+      for (let i = 0; i < rawOps.length; i += 1) {
+        const op = rawOps[i];
+        if (op?.enabled !== false) {
+          enabledOpsCount += 1;
+          if (Array.isArray(op?.scenario?.stages)) {
+            stagesCount += op.scenario.stages.length;
+          }
+        }
+      }
+      const envLinesCount =
+        p.data?.env && typeof p.data.env === 'object' && !Array.isArray(p.data.env)
+          ? Object.keys(p.data.env).length
+          : String(p.data?.envText || '')
+              .split(/\r?\n/)
+              .filter((l) => {
+                const t = l.trim();
+                return t !== '' && !t.startsWith('#');
+              }).length;
+
+      return {
+        ...p,
+        folderTrimmed,
+        nameLower: (p.name || '').toLowerCase(),
+        folderLower: folderTrimmed.toLowerCase(),
+        enabledOpsCount,
+        stagesCount,
+        envLinesCount,
+      };
+    });
+  }, [profiles]);
 
   useEffect(() => {
     const validSet = new Set(sortedProfiles.map((p) => p.id));
     setSelectedIds((prev) => {
+      if (prev.size === 0) return prev;
       let changed = false;
       const next = new Set<number>();
       for (const pid of prev) {
@@ -89,18 +159,7 @@ export function BasePushModal({
   useEffect(() => {
     if (open && !wasOpenRef.current) {
       setSections(initialSections);
-      const checkedKeys = SECTION_META.filter((m) => initialSections[m.key]).map((m) => m.key);
-      const onlyEmptyStop =
-        checkedKeys.length === 1 &&
-        checkedKeys[0] === 'stop' &&
-        baseSummary != null &&
-        baseSummary.customChecksCount === 0;
-      const onlyEmptyEnv =
-        checkedKeys.length === 1 &&
-        checkedKeys[0] === 'env' &&
-        baseSummary != null &&
-        baseSummary.envCount === 0;
-      setMode(onlyEmptyStop || onlyEmptyEnv ? 'REPLACE' : 'MERGE');
+      setMode(computeInitialMode(initialSections, baseSummary));
       setTargetScope('ALL');
       setFolderFilter('__ALL__');
       setSearch('');
@@ -124,31 +183,37 @@ export function BasePushModal({
   }, [open, targetScope]);
 
   const folderStats = useMemo(() => {
-    const counts = new Map<string, number>();
-    let rootCount = 0;
+    const buckets = new Map<string, number[]>();
+    const rootIds: number[] = [];
     for (const p of sortedProfiles) {
-      const f = (p.folder || '').trim();
-      if (!f) rootCount += 1;
-      else counts.set(f, (counts.get(f) || 0) + 1);
+      if (!p.folderTrimmed) {
+        rootIds.push(p.id);
+      } else {
+        const arr = buckets.get(p.folderTrimmed);
+        if (arr) arr.push(p.id);
+        else buckets.set(p.folderTrimmed, [p.id]);
+      }
     }
-    const folders = Array.from(counts.entries())
+    const folders = Array.from(buckets.entries())
       .sort((a, b) => naturalCompare(a[0], b[0]))
-      .map(([name, count]) => ({ name, count }));
-    return { rootCount, folders };
+      .map(([name, ids]) => ({ name, count: ids.length, ids }));
+    return { rootCount: rootIds.length, rootIds, folders };
   }, [sortedProfiles]);
 
-  const visibleProfiles = useMemo(() => {
+  const filteredProfiles = useMemo(() => {
     const q = search.trim().toLowerCase();
     return sortedProfiles.filter((p) => {
-      const f = (p.folder || '').trim();
-      if (folderFilter === '__ROOT__' && f !== '') return false;
-      if (folderFilter !== '__ALL__' && folderFilter !== '__ROOT__' && f !== folderFilter) return false;
+      if (folderFilter === '__ROOT__' && p.folderTrimmed !== '') return false;
+      if (folderFilter !== '__ALL__' && folderFilter !== '__ROOT__' && p.folderTrimmed !== folderFilter) {
+        return false;
+      }
       if (!q) return true;
-      return p.name.toLowerCase().includes(q) || f.toLowerCase().includes(q);
+      return p.nameLower.includes(q) || p.folderLower.includes(q);
     });
   }, [sortedProfiles, folderFilter, search]);
 
-  const safeActiveIdx = visibleProfiles.length === 0 ? 0 : Math.min(activeIdx, visibleProfiles.length - 1);
+  const safeActiveIdx =
+    filteredProfiles.length === 0 ? 0 : Math.min(activeIdx, filteredProfiles.length - 1);
 
   useEffect(() => {
     if (targetScope !== 'SELECTED' || !listRef.current) return;
@@ -157,7 +222,7 @@ export function BasePushModal({
   }, [safeActiveIdx, targetScope]);
 
   const allVisibleSelected =
-    visibleProfiles.length > 0 && visibleProfiles.every((p) => selectedIds.has(p.id));
+    filteredProfiles.length > 0 && filteredProfiles.every((p) => selectedIds.has(p.id));
 
   const activeSectionKeys = useMemo(
     () => SECTION_META.filter((m) => sections[m.key]).map((m) => m.key),
@@ -191,7 +256,7 @@ export function BasePushModal({
         const lo = Math.min(lastClickedIdxRef.current, idx);
         const hi = Math.max(lastClickedIdxRef.current, idx);
         for (let i = lo; i <= hi; i += 1) {
-          const pid = visibleProfiles[i]?.id;
+          const pid = filteredProfiles[i]?.id;
           if (pid != null) {
             if (willCheck) next.add(pid);
             else next.delete(pid);
@@ -206,15 +271,14 @@ export function BasePushModal({
     });
   };
 
-  const toggleFolderAll = (folderName: string) => {
-    const inFolder = sortedProfiles.filter((p) => (p.folder || '').trim() === folderName);
-    if (inFolder.length === 0) return;
+  const toggleFolderIds = (ids: number[]) => {
+    if (ids.length === 0) return;
     setSelectedIds((prev) => {
       const next = new Set(prev);
-      const allChecked = inFolder.every((p) => next.has(p.id));
-      for (const p of inFolder) {
-        if (allChecked) next.delete(p.id);
-        else next.add(p.id);
+      const allChecked = ids.every((pid) => next.has(pid));
+      for (const pid of ids) {
+        if (allChecked) next.delete(pid);
+        else next.add(pid);
       }
       return next;
     });
@@ -234,6 +298,14 @@ export function BasePushModal({
     }
     return 'Раздать параметры базового профиля';
   }, [activeSectionKeys]);
+
+  const scopeOptions = useMemo(
+    () => [
+      { value: 'ALL' as const, label: 'Все профили', count: sortedProfiles.length },
+      { value: 'SELECTED' as const, label: 'Выбранные', count: selectedIds.size },
+    ],
+    [sortedProfiles.length, selectedIds.size]
+  );
 
   return (
     <Modal
@@ -404,10 +476,7 @@ export function BasePushModal({
               size="xs"
               value={targetScope}
               onChange={setTargetScope}
-              options={[
-                { value: 'ALL', label: 'Все профили', count: sortedProfiles.length },
-                { value: 'SELECTED', label: 'Выбранные', count: selectedIds.size },
-              ]}
+              options={scopeOptions}
             />
           </div>
 
@@ -449,8 +518,9 @@ export function BasePushModal({
                       Все ({sortedProfiles.length})
                     </button>
                     {folderStats.rootCount > 0 && (() => {
-                      const rootItems = sortedProfiles.filter((p) => !(p.folder || '').trim());
-                      const allRootChecked = rootItems.length > 0 && rootItems.every((p) => selectedIds.has(p.id));
+                      const allRootChecked =
+                        folderStats.rootIds.length > 0 &&
+                        folderStats.rootIds.every((pid) => selectedIds.has(pid));
                       return (
                         <div className="inline-flex items-center rounded-md overflow-hidden border border-slate-200 dark:border-[#2d3a54]">
                           <button
@@ -471,7 +541,7 @@ export function BasePushModal({
                           <button
                             type="button"
                             title="Отметить/снять профили без папки"
-                            onClick={() => toggleFolderAll('')}
+                            onClick={() => toggleFolderIds(folderStats.rootIds)}
                             className={cn(
                               'px-1.5 py-0.5 text-[10px] font-semibold border-l border-slate-200 dark:border-[#2d3a54] cursor-pointer',
                               allRootChecked
@@ -485,8 +555,8 @@ export function BasePushModal({
                       );
                     })()}
                     {folderStats.folders.map((f) => {
-                      const inFolder = sortedProfiles.filter((p) => (p.folder || '').trim() === f.name);
-                      const allFolderChecked = inFolder.length > 0 && inFolder.every((p) => selectedIds.has(p.id));
+                      const allFolderChecked =
+                        f.ids.length > 0 && f.ids.every((pid) => selectedIds.has(pid));
                       return (
                         <div
                           key={f.name}
@@ -512,7 +582,7 @@ export function BasePushModal({
                           <button
                             type="button"
                             title={`Отметить/снять папку «${f.name}»`}
-                            onClick={() => toggleFolderAll(f.name)}
+                            onClick={() => toggleFolderIds(f.ids)}
                             className={cn(
                               'px-1.5 py-0.5 text-[10px] font-semibold border-l border-slate-200 dark:border-[#2d3a54] cursor-pointer',
                               allFolderChecked
@@ -544,15 +614,17 @@ export function BasePushModal({
                           e.stopPropagation();
                           setSearch('');
                           setActiveIdx(0);
-                        } else if (e.key === 'ArrowDown' && visibleProfiles.length > 0) {
+                        } else if (e.key === 'ArrowDown' && filteredProfiles.length > 0) {
                           e.preventDefault();
-                          setActiveIdx((prev) => (prev + 1) % visibleProfiles.length);
-                        } else if (e.key === 'ArrowUp' && visibleProfiles.length > 0) {
+                          setActiveIdx((prev) => (prev + 1) % filteredProfiles.length);
+                        } else if (e.key === 'ArrowUp' && filteredProfiles.length > 0) {
                           e.preventDefault();
-                          setActiveIdx((prev) => (prev - 1 + visibleProfiles.length) % visibleProfiles.length);
-                        } else if (e.key === 'Enter' && visibleProfiles[safeActiveIdx]) {
+                          setActiveIdx(
+                            (prev) => (prev - 1 + filteredProfiles.length) % filteredProfiles.length
+                          );
+                        } else if (e.key === 'Enter' && filteredProfiles[safeActiveIdx]) {
                           e.preventDefault();
-                          toggleProfile(visibleProfiles[safeActiveIdx].id, safeActiveIdx, e.shiftKey);
+                          toggleProfile(filteredProfiles[safeActiveIdx].id, safeActiveIdx, e.shiftKey);
                         }
                       }}
                       placeholder="Быстрый поиск профилей (↑↓ + Enter — отметить, Shift+клик — диапазон)…"
@@ -575,18 +647,18 @@ export function BasePushModal({
                   </div>
                   {(search.trim() || folderFilter !== '__ALL__') && (
                     <span className="text-[11px] text-slate-500 dark:text-slate-400 tabular-nums">
-                      {visibleProfiles.length} из {sortedProfiles.length}
+                      {filteredProfiles.length} из {sortedProfiles.length}
                     </span>
                   )}
                   <Button
                     variant="outline"
                     size="xs"
                     className="tabular-nums"
-                    disabled={visibleProfiles.length === 0}
+                    disabled={filteredProfiles.length === 0}
                     onClick={() => {
                       setSelectedIds((prev) => {
                         const next = new Set(prev);
-                        visibleProfiles.forEach((p) => {
+                        filteredProfiles.forEach((p) => {
                           if (allVisibleSelected) next.delete(p.id);
                           else next.add(p.id);
                         });
@@ -595,8 +667,8 @@ export function BasePushModal({
                     }}
                   >
                     {allVisibleSelected
-                      ? `Снять видимые (${visibleProfiles.length})`
-                      : `Выбрать видимые (${visibleProfiles.length})`}
+                      ? `Снять видимые (${filteredProfiles.length})`
+                      : `Выбрать видимые (${filteredProfiles.length})`}
                   </Button>
                   {selectedIds.size > 0 && (
                     <Button variant="ghost" size="xs" onClick={() => setSelectedIds(new Set())}>
@@ -607,7 +679,7 @@ export function BasePushModal({
               </div>
 
               <div ref={listRef} className="max-h-60 overflow-y-auto divide-y divide-slate-200/60 dark:divide-[#1e283c]">
-                {visibleProfiles.length === 0 ? (
+                {filteredProfiles.length === 0 ? (
                   <div className="py-6 text-center text-slate-400 dark:text-slate-500 space-y-1">
                     <div>Профили по запросу не найдены</div>
                     {(search.trim() || folderFilter !== '__ALL__') && (
@@ -625,27 +697,15 @@ export function BasePushModal({
                     )}
                   </div>
                 ) : (
-                  visibleProfiles.map((p, idx) => {
+                  filteredProfiles.map((p, idx) => {
                     const checked = selectedIds.has(p.id);
                     const isActiveRow = idx === safeActiveIdx;
-                    const rawOps = Array.isArray(p.data?.operations)
-                      ? p.data.operations
-                      : Array.isArray(p.data?.ops)
-                        ? p.data.ops
-                        : [];
-                    const opsCnt = rawOps.filter((o: any) => o?.enabled !== false).length;
-                    const envLines =
-                      p.data?.env && typeof p.data.env === 'object' && !Array.isArray(p.data.env)
-                        ? Object.keys(p.data.env).length
-                        : String(p.data?.envText || '')
-                            .split(/\r?\n/)
-                            .filter((l) => l.trim() && !l.trim().startsWith('#')).length;
 
                     return (
                       <div
                         key={p.id}
                         data-push-prof-idx={idx}
-                        onMouseEnter={() => setActiveIdx(idx)}
+                        onMouseEnter={() => setActiveIdx((prev) => (prev === idx ? prev : idx))}
                         onClick={(e) => toggleProfile(p.id, idx, e.shiftKey)}
                         className={cn(
                           'px-3 py-1.5 flex items-center justify-between gap-2 cursor-pointer select-none transition-colors',
@@ -669,16 +729,16 @@ export function BasePushModal({
                           </div>
                           <Layers className="h-3.5 w-3.5 text-slate-400 shrink-0" />
                           <span className="font-medium text-slate-900 dark:text-slate-100 truncate">{p.name}</span>
-                          {folderFilter === '__ALL__' && p.folder && (
+                          {folderFilter === '__ALL__' && p.folderTrimmed && (
                             <span className="inline-flex items-center gap-0.5 rounded bg-slate-200/70 dark:bg-[#1c263a] px-1.5 py-0.5 text-[10px] text-slate-600 dark:text-slate-300 shrink-0">
                               <Folder className="h-2.5 w-2.5" />
-                              {p.folder}
+                              {p.folderTrimmed}
                             </span>
                           )}
                         </div>
                         <div className="flex items-center gap-2 text-[11px] text-slate-500 dark:text-slate-400 tabular-nums shrink-0">
-                          {opsCnt > 0 && <span>оп: {opsCnt}</span>}
-                          {envLines > 0 && <span>env: {envLines}</span>}
+                          {p.enabledOpsCount > 0 && <span>оп: {p.enabledOpsCount}</span>}
+                          {p.envLinesCount > 0 && <span>env: {p.envLinesCount}</span>}
                         </div>
                       </div>
                     );
@@ -692,3 +752,8 @@ export function BasePushModal({
     </Modal>
   );
 }
+
+export const BasePushModal = React.memo(function BasePushModal(props: BasePushModalProps) {
+  if (!props.open) return null;
+  return <BasePushModalInner {...props} />;
+});

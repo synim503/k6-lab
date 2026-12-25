@@ -77,6 +77,11 @@ public class AgentPortConfig {
 
                     AbstractHttp11Protocol<?> protocol = (AbstractHttp11Protocol<?>) httpsConnector.getProtocolHandler();
                     protocol.setSSLEnabled(true);
+                    protocol.setCompression("on");
+                    protocol.setCompressionMinSize(1024);
+                    protocol.setCompressibleMimeType(
+                            "text/html,text/xml,text/plain,text/css,text/javascript,text/markdown,"
+                                    + "application/javascript,application/json,application/xml,image/svg+xml,font/ttf,application/x-font-ttf");
 
                     SSLHostConfig sslConfig = new SSLHostConfig();
                     sslConfig.setProtocols("TLSv1.2+TLSv1.3");
@@ -246,6 +251,12 @@ public class AgentPortConfig {
                 response.setHeader("Cache-Control", "no-cache, no-store, must-revalidate");
                 response.setHeader("Pragma", "no-cache");
                 response.setDateHeader("Expires", 0L);
+            } else if (normUri.startsWith("/app/assets/")) {
+                response.setHeader("Cache-Control", "public, max-age=31536000, immutable");
+            } else if (normUri.startsWith("/webjars/")) {
+                response.setHeader("Cache-Control", "public, max-age=2592000");
+            } else if (normUri.startsWith("/vendor/") || normUri.startsWith("/css/") || normUri.startsWith("/js/")) {
+                response.setHeader("Cache-Control", "public, max-age=86400, must-revalidate");
             }
             chain.doFilter(request, response);
         }

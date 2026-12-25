@@ -1,4 +1,4 @@
-import React, { createContext, useContext, useEffect, useMemo, useState } from 'react';
+import React, { createContext, useCallback, useContext, useEffect, useMemo, useState } from 'react';
 
 export type ThemeMode = 'light' | 'dark' | 'system';
 
@@ -54,23 +54,30 @@ export function ThemeProvider({ children }: { children: React.ReactNode }) {
     root.style.colorScheme = isDark ? 'dark' : 'light';
   }, [resolvedTheme]);
 
-  const setMode = (next: ThemeMode) => {
+  const setMode = useCallback((next: ThemeMode) => {
     setModeState(next);
     try {
       localStorage.setItem(STORAGE_KEY, next);
     } catch {
       // ignore
     }
-  };
+  }, []);
 
-  const cycleTheme = () => {
-    const next: ThemeMode = mode === 'light' ? 'dark' : mode === 'dark' ? 'system' : 'light';
-    setMode(next);
-  };
+  const cycleTheme = useCallback(() => {
+    setModeState((prev) => {
+      const next: ThemeMode = prev === 'light' ? 'dark' : prev === 'dark' ? 'system' : 'light';
+      try {
+        localStorage.setItem(STORAGE_KEY, next);
+      } catch {
+        // ignore
+      }
+      return next;
+    });
+  }, []);
 
   const value = useMemo(
     () => ({ mode, resolvedTheme, setMode, cycleTheme }),
-    [mode, resolvedTheme]
+    [mode, resolvedTheme, setMode, cycleTheme]
   );
 
   return <ThemeContext.Provider value={value}>{children}</ThemeContext.Provider>;

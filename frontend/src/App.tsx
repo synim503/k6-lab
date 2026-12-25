@@ -4,6 +4,7 @@ import { QueryClient, QueryClientProvider } from '@tanstack/react-query';
 import { Toaster } from 'sonner';
 import { Download, ExternalLink, RefreshCw, ShieldAlert } from 'lucide-react';
 import { AuthProvider, useAuth } from '@/context/AuthContext';
+import { ApiError } from '@/lib/api';
 import { ThemeProvider, useTheme } from '@/context/ThemeContext';
 import { ConfirmProvider } from '@/components/ui/ConfirmContext';
 import { AppLayout } from '@/components/layout/AppLayout';
@@ -81,12 +82,51 @@ const McpPage = lazyPage(() => import('@/pages/McpPage').then((m) => ({ default:
 const queryClient = new QueryClient({
   defaultOptions: {
     queries: {
-      retry: 1,
+      staleTime: 5_000,
+      retry: (failureCount, error) => {
+        if (
+          error instanceof ApiError &&
+          error.status >= 400 &&
+          error.status < 500 &&
+          error.status !== 408 &&
+          error.status !== 429
+        ) {
+          return false;
+        }
+        return failureCount < 1;
+      },
       refetchOnWindowFocus: false,
       refetchIntervalInBackground: false,
     },
   },
 });
+
+// Предзагружаем JS-чанк текущего маршрута параллельно с проверкой /api/v1/auth/me (убирает последовательный waterfall)
+if (typeof window !== 'undefined') {
+  const p = window.location.pathname.replace(/^\/app(?=\/|$)/, '') || '/';
+  if (p === '/' || p === '') void import('@/pages/DashboardPage');
+  else if (p === '/scripts') void import('@/pages/scripts/ScriptsListPage');
+  else if (p === '/scripts/new') void import('@/pages/scripts/ScriptNewPage');
+  else if (/^\/scripts\/\d+\/load(\/|$)/.test(p)) void import('@/pages/scripts/LoadStudioPage');
+  else if (/^\/scripts\/\d+\/charts(\/|$)/.test(p)) void import('@/pages/scripts/ChartsStudioPage');
+  else if (/^\/scripts\/\d+\/run(\/|$)/.test(p)) void import('@/pages/runs/ScriptRunPage');
+  else if (/^\/scripts\/\d+\/versions\/\d+\/edit(\/|$)/.test(p)) void import('@/pages/scripts/ScriptEditorPage');
+  else if (/^\/scripts\/\d+\/versions\/\d+(\/|$)/.test(p)) void import('@/pages/scripts/ScriptVersionPage');
+  else if (/^\/scripts\/\d+(\/|$)/.test(p)) void import('@/pages/scripts/ScriptDetailPage');
+  else if (p === '/runs') void import('@/pages/runs/RunsListPage');
+  else if (p.startsWith('/runs/compare')) void import('@/pages/runs/RunsComparePage');
+  else if (/^\/runs\/\d+(\/|$)/.test(p)) void import('@/pages/runs/RunDetailPage');
+  else if (p.startsWith('/schedule')) void import('@/pages/SchedulePage');
+  else if (p.startsWith('/sandbox')) void import('@/pages/SandboxPage');
+  else if (p === '/generators') void import('@/pages/generators/GeneratorsListPage');
+  else if (/^\/generators\/\d+(\/|$)/.test(p)) void import('@/pages/generators/GeneratorDetailPage');
+  else if (p === '/deployments') void import('@/pages/deployments/DeploymentsPage');
+  else if (/^\/deployments\/\d+(\/|$)/.test(p)) void import('@/pages/deployments/DeploymentDetailPage');
+  else if (p.startsWith('/tuning')) void import('@/pages/TuningPage');
+  else if (p.startsWith('/settings')) void import('@/pages/admin/SettingsPage');
+  else if (p.startsWith('/audit')) void import('@/pages/admin/AuditPage');
+  else if (p.startsWith('/mcp')) void import('@/pages/McpPage');
+}
 
 function AdminRoute({ children }: { children: React.ReactElement }) {
   const { isAdmin } = useAuth();

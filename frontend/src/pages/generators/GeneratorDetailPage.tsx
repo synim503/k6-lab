@@ -1,4 +1,4 @@
-import React, { useEffect, useMemo, useRef, useState } from 'react';
+import React, { memo, useCallback, useDeferredValue, useEffect, useMemo, useRef, useState } from 'react';
 import { Link, useNavigate, useParams } from 'react-router-dom';
 import { useMutation, useQuery, useQueryClient } from '@tanstack/react-query';
 import { toast } from 'sonner';
@@ -132,6 +132,268 @@ function fmtDuration(startedAt?: string | null, finishedAt?: string | null): str
   return rem > 0 ? `${min} м ${rem} с` : `${min} м`;
 }
 
+interface AgentLogModalProps {
+  generatorId: string;
+  generatorName: string;
+  onClose: () => void;
+}
+
+const AgentLogModal = memo(function AgentLogModal({
+  generatorId,
+  generatorName,
+  onClose,
+}: AgentLogModalProps) {
+  const [logLines, setLogLines] = useState(200);
+  const [logFilter, setLogFilter] = useState('');
+  const deferredLogFilter = useDeferredValue(logFilter);
+  const [logCopied, setLogCopied] = useState(false);
+  const logPreRef = useRef<HTMLPreElement | null>(null);
+  const logCopyTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
+
+  useEffect(() => {
+    return () => {
+      if (logCopyTimerRef.current) clearTimeout(logCopyTimerRef.current);
+    };
+  }, []);
+
+  const logQuery = useQuery<{ log: string }>({
+    queryKey: ['generator-log', generatorId, logLines],
+    queryFn: ({ signal }) =>
+      apiFetch(`/api/v1/generators/${generatorId}/agent-log?lines=${logLines}`, { signal }),
+    enabled: !!generatorId,
+  });
+
+  const filteredLines = useMemo(() => {
+    const raw = logQuery.data?.log || '';
+    if (!raw) return { isFiltered: false, lines: [] as string[] };
+    const allLines = raw.split(/\r?\n/);
+    const q = deferredLogFilter.trim().toLowerCase();
+    if (!q) return { isFiltered: false, lines: allLines };
+    const matches: string[] = [];
+    for (let i = 0; i < allLines.length; i++) {
+      const ln = allLines[i];
+      if (ln.toLowerCase().includes(q)) {
+        matches.push(`[L${i + 1}] ${ln}`);
+      }
+    }
+    return { isFiltered: true, lines: matches };
+  }, [logQuery.data?.log, deferredLogFilter]);
+
+  const handleCopyAgentLog = () => {
+    const textToCopy = filteredLines.isFiltered
+      ? filteredLines.lines.join('\n')
+      : logQuery.data?.log || '';
+    void copyToClipboard(textToCopy).then((ok) => {
+      if (!ok) {
+        toast.error('Не удалось скопировать лог в буфер обмена');
+        return;
+      }
+      setLogCopied(true);
+      if (logCopyTimerRef.current) clearTimeout(logCopyTimerRef.current);
+      logCopyTimerRef.current = setTimeout(() => setLogCopied(false), 2000);
+      toast.success(
+        filteredLines.isFiltered ? 'Отфильтрованные строки скопированы' : 'Лог скопирован в буфер обмена'
+      );
+    });
+  };
+
+  return (
+    <Modal
+      open={true}
+      onClose={onClose}
+      title={`Журнал службы агента — ${generatorName}`}
+      maxWidth="max-w-4xl"
+      footer={
+        <div className="flex flex-wrap items-center justify-between w-full gap-2">
+          <div className="flex flex-wrap items-center gap-2">
+            <Select
+              value={String(logLines)}
+              onChange={(e) => setLogLines(Number(e.target.value))}
+              className="w-36 h-8 text-xs"
+            >
+              <option value="100">100 строк</option>
+              <option value="200">200 строк</option>
+              <option value="500">500 строк</option>
+              <option value="1000">1000 строк</option>
+            </Select>
+            <div className="relative w-48">
+              <Search className="h-3.5 w-3.5 text-slate-400 absolute left-2.5 top-1/2 -translate-y-1/2 pointer-events-none" />
+              <Input
+                value={logFilter}
+                onChange={(e) => setLogFilter(e.target.value)}
+                onKeyDown={(e) => {
+                  if (e.key === 'Escape' && logFilter) {
+                    e.preventDefault();
+                    e.stopPropagation();
+                    setLogFilter('');
+                  }
+                }}
+                placeholder="Фильтр лога…"
+                className="pl-8 pr-7 h-8 text-xs font-mono"
+              />
+              {logFilter && (
+                <button
+                  type="button"
+                  onClick={() => setLogFilter('')}
+                  title="Очистить фильтр (Esc)"
+                  className="absolute right-2 top-1/2 -translate-y-1/2 text-slate-400 hover:text-slate-600 dark:hover:text-slate-200 cursor-pointer"
+                >
+                  <X className="h-3.5 w-3.5" />
+                </button>
+              )}
+            </div>
+            <Button variant="outline" size="sm" onClick={() => void logQuery.refetch()} loading={logQuery.isFetching}>
+              <RefreshCw className="h-3.5 w-3.5" />
+              Обновить
+            </Button>
+            {logQuery.data?.log && (
+              <>
+                <Button
+                  variant="ghost"
+                  size="sm"
+                  onClick={() => {
+                    if (logPreRef.current) logPreRef.current.scrollTop = 0;
+                  }}
+                  title="В начало журнала"
+                >
+                  <ArrowUp className="h-3.5 w-3.5" />
+                  Наверх
+                </Button>
+                <Button
+                  variant="ghost"
+                  size="sm"
+                  onClick={() => {
+                    if (logPreRef.current) logPreRef.current.scrollTop = logPreRef.current.scrollHeight;
+                  }}
+                  title="В конец журнала"
+                >
+                  <ArrowDown className="h-3.5 w-3.5" />
+                  Вниз
+                </Button>
+                <Button
+                  variant={logCopied ? 'secondary' : 'ghost'}
+                  size="sm"
+                  onClick={handleCopyAgentLog}
+                  className={
+                    logCopied
+                      ? 'text-emerald-700 bg-emerald-50 dark:text-emerald-300 dark:bg-emerald-500/20'
+                      : undefined
+                  }
+                >
+                  {logCopied ? (
+                    <>
+                      <Check className="h-3.5 w-3.5 text-emerald-600 dark:text-emerald-400" />
+                      Скопировано
+                    </>
+                  ) : (
+                    <>
+                      <Clipboard className="h-3.5 w-3.5" />
+                      Копировать
+                    </>
+                  )}
+                </Button>
+              </>
+            )}
+          </div>
+          <Button variant="outline" size="sm" onClick={onClose}>
+            Закрыть
+          </Button>
+        </div>
+      }
+    >
+      {logQuery.isLoading ? (
+        <Spinner label="Чтение журнала по SSH…" />
+      ) : logQuery.error ? (
+        <div className="flex flex-wrap items-center justify-between gap-2 rounded-lg bg-rose-50 border border-rose-200 p-3 text-xs text-rose-700 dark:bg-rose-500/10 dark:border-rose-500/30 dark:text-rose-300">
+          <span>{(logQuery.error as Error).message}</span>
+          <Button variant="outline" size="xs" loading={logQuery.isFetching} onClick={() => void logQuery.refetch()}>
+            <RefreshCw className="h-3 w-3" />
+            Повторить
+          </Button>
+        </div>
+      ) : filteredLines.isFiltered && filteredLines.lines.length === 0 ? (
+        <div className="flex items-center justify-between gap-2 rounded-xl border border-[#232e44] bg-[#0b0f18] p-4 text-xs text-slate-400">
+          <span>Строки по запросу «{logFilter}» не найдены.</span>
+          <Button variant="outline" size="xs" onClick={() => setLogFilter('')}>
+            Сбросить фильтр
+          </Button>
+        </div>
+      ) : (
+        <pre
+          ref={logPreRef}
+          className="rounded-xl border border-[#232e44] bg-[#0b0f18] text-slate-100 p-4 text-xs font-mono overflow-x-auto max-h-[62vh] whitespace-pre-wrap leading-relaxed"
+        >
+          {filteredLines.lines.length === 0
+            ? '(пусто)'
+            : filteredLines.lines.map((ln, idx) => (
+                <div key={idx} className="cv-log-line">
+                  {ln || <br />}
+                </div>
+              ))}
+        </pre>
+      )}
+    </Modal>
+  );
+});
+
+const GeneratorDeployHistoryRow = memo(function GeneratorDeployHistoryRow({
+  d,
+  onOpen,
+}: {
+  d: DeploymentItem;
+  onOpen: (id: number) => void;
+}) {
+  const dst = deployStatusMeta(d.status);
+  const isActive = ['RUNNING', 'PENDING', 'WAITING_HOST_KEY'].includes(
+    String(d.status || '').toUpperCase()
+  );
+  const waitingKey = d.status === 'WAITING_HOST_KEY';
+
+  return (
+    <tr
+      onClick={() => onOpen(d.id)}
+      className="cv-row cursor-pointer hover:bg-slate-50/80 dark:hover:bg-[#151d2c]/80 transition-colors"
+    >
+      <td className="px-4 py-2.5 font-mono text-xs tabular-nums">
+        <Link
+          to={`/deployments/${d.id}`}
+          onClick={(e) => e.stopPropagation()}
+          className="font-semibold text-indigo-600 hover:underline dark:text-indigo-400"
+        >
+          #{d.id}
+        </Link>
+      </td>
+      <td className="px-3 py-2.5 text-xs font-medium text-slate-800 dark:text-slate-200">
+        {deployOpLabel(d.operation)}
+      </td>
+      <td className="px-3 py-2.5">
+        <Badge variant={dst.variant} dot pulse={isActive}>
+          {dst.label}
+        </Badge>
+      </td>
+      <td className="px-3 py-2.5 text-xs text-slate-600 dark:text-slate-400">
+        {d.startedBy || '—'}
+      </td>
+      <td className="px-3 py-2.5 text-xs text-slate-500 dark:text-slate-400 tabular-nums">
+        {fmtDateTime(d.startedAt)}
+      </td>
+      <td className="px-3 py-2.5 font-mono text-xs text-slate-500 dark:text-slate-400 tabular-nums">
+        {fmtDuration(d.startedAt, d.finishedAt)}
+      </td>
+      <td className="px-4 py-2.5 text-xs max-w-xs" title={d.error || undefined}>
+        {waitingKey ? (
+          <span className="inline-flex items-center gap-1 font-medium text-amber-700 dark:text-amber-300">
+            <ShieldAlert className="h-3.5 w-3.5 shrink-0" />
+            Подтвердить SSH-ключ →
+          </span>
+        ) : (
+          <span className="text-rose-600 dark:text-rose-400 truncate block">{d.error || ''}</span>
+        )}
+      </td>
+    </tr>
+  );
+});
+
 function GeneratorDetailPageInner() {
   const { id } = useParams<{ id: string }>();
   const navigate = useNavigate();
@@ -143,20 +405,14 @@ function GeneratorDetailPageInner() {
   const [agentArtifactId, setAgentArtifactId] = useState('');
   const [k6ArtifactId, setK6ArtifactId] = useState('');
   const [logOpen, setLogOpen] = useState(false);
-  const [logLines, setLogLines] = useState(200);
-  const [logFilter, setLogFilter] = useState('');
-  const [logCopied, setLogCopied] = useState(false);
   const [hostCopied, setHostCopied] = useState(false);
   const [actionError, setActionError] = useState<string | null>(null);
   const [dangerMenuOpen, setDangerMenuOpen] = useState(false);
   const dangerMenuRef = useRef<HTMLDivElement | null>(null);
-  const logPreRef = useRef<HTMLPreElement | null>(null);
-  const logCopyTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
   const hostCopyTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
 
   useEffect(() => {
     return () => {
-      if (logCopyTimerRef.current) clearTimeout(logCopyTimerRef.current);
       if (hostCopyTimerRef.current) clearTimeout(hostCopyTimerRef.current);
     };
   }, []);
@@ -185,8 +441,23 @@ function GeneratorDetailPageInner() {
 
   const { data, isLoading, error, refetch, isFetching } = useQuery<GeneratorDetailResponse>({
     queryKey: ['generator', id],
-    queryFn: () => apiFetch(`/api/v1/generators/${id}`),
-    refetchInterval: (q) => (q.state.status === 'error' ? false : 5000),
+    queryFn: ({ signal }) => apiFetch(`/api/v1/generators/${id}`, { signal }),
+    refetchInterval: (q) => {
+      if (q.state.status === 'error') return false;
+      const gen = q.state.data?.generator;
+      const hist = q.state.data?.history || [];
+      const hasActiveDeploy = hist.some((d) =>
+        ['RUNNING', 'PENDING', 'WAITING_HOST_KEY', 'QUEUED'].includes(String(d.status || '').toUpperCase())
+      );
+      const st = String(gen?.status || '').toUpperCase();
+      const isBusyOrDeploying =
+        Boolean(gen?.busy) ||
+        (gen?.activeRuns ?? 0) > 0 ||
+        ['INSTALLING', 'UPDATING', 'DEPLOYING', 'PENDING', 'RUNNING'].includes(st) ||
+        hasActiveDeploy;
+      return isBusyOrDeploying ? 5_000 : 15_000;
+    },
+    refetchIntervalInBackground: false,
     enabled: !!id,
   });
 
@@ -196,11 +467,16 @@ function GeneratorDetailPageInner() {
     }
   }, [data?.generator?.maxConcurrentRuns]);
 
-  const logQuery = useQuery<{ log: string }>({
-    queryKey: ['generator-log', id, logLines],
-    queryFn: () => apiFetch(`/api/v1/generators/${id}/agent-log?lines=${logLines}`),
-    enabled: logOpen && !!id && isAdmin,
-  });
+  const handleCloseLogModal = useCallback(() => {
+    setLogOpen(false);
+  }, []);
+
+  const handleOpenDeployment = useCallback(
+    (depId: number) => {
+      navigate(`/deployments/${depId}`);
+    },
+    [navigate]
+  );
 
   const maintMut = useMutation({
     mutationFn: (on: boolean) =>
@@ -312,18 +588,6 @@ function GeneratorDetailPageInner() {
     },
   });
 
-  const filteredAgentLog = useMemo(() => {
-    const raw = logQuery.data?.log || '';
-    const q = logFilter.trim().toLowerCase();
-    if (!raw || !q) return raw;
-    return raw
-      .split(/\r?\n/)
-      .map((line, idx) => ({ line, num: idx + 1 }))
-      .filter((item) => item.line.toLowerCase().includes(q))
-      .map((item) => `[L${item.num}] ${item.line}`)
-      .join('\n');
-  }, [logQuery.data?.log, logFilter]);
-
   if (error) {
     return (
       <Card className="p-6 max-w-xl mx-auto mt-6 space-y-4">
@@ -381,22 +645,6 @@ function GeneratorDetailPageInner() {
       if (hostCopyTimerRef.current) clearTimeout(hostCopyTimerRef.current);
       hostCopyTimerRef.current = setTimeout(() => setHostCopied(false), 1800);
       toast.success(`Скопировано: ${addr}`);
-    });
-  };
-
-  const handleCopyAgentLog = () => {
-    const textToCopy = logFilter.trim() ? filteredAgentLog : logQuery.data?.log || '';
-    void copyToClipboard(textToCopy).then((ok) => {
-      if (!ok) {
-        toast.error('Не удалось скопировать лог в буфер обмена');
-        return;
-      }
-      setLogCopied(true);
-      if (logCopyTimerRef.current) clearTimeout(logCopyTimerRef.current);
-      logCopyTimerRef.current = setTimeout(() => setLogCopied(false), 2000);
-      toast.success(
-        logFilter.trim() ? 'Отфильтрованные строки скопированы' : 'Лог скопирован в буфер обмена'
-      );
     });
   };
 
@@ -1001,57 +1249,9 @@ function GeneratorDetailPageInner() {
                       </td>
                     </tr>
                   ) : (
-                    data.history.map((d) => {
-                      const dst = deployStatusMeta(d.status);
-                      const isActive = ['RUNNING', 'PENDING', 'WAITING_HOST_KEY'].includes(
-                        String(d.status || '').toUpperCase()
-                      );
-                      const waitingKey = d.status === 'WAITING_HOST_KEY';
-                      return (
-                        <tr
-                          key={d.id}
-                          onClick={() => navigate(`/deployments/${d.id}`)}
-                          className="cursor-pointer hover:bg-slate-50/80 dark:hover:bg-[#151d2c]/80 transition-colors"
-                        >
-                          <td className="px-4 py-2.5 font-mono text-xs tabular-nums">
-                            <Link
-                              to={`/deployments/${d.id}`}
-                              onClick={(e) => e.stopPropagation()}
-                              className="font-semibold text-indigo-600 hover:underline dark:text-indigo-400"
-                            >
-                              #{d.id}
-                            </Link>
-                          </td>
-                          <td className="px-3 py-2.5 text-xs font-medium text-slate-800 dark:text-slate-200">
-                            {deployOpLabel(d.operation)}
-                          </td>
-                          <td className="px-3 py-2.5">
-                            <Badge variant={dst.variant} dot pulse={isActive}>
-                              {dst.label}
-                            </Badge>
-                          </td>
-                          <td className="px-3 py-2.5 text-xs text-slate-600 dark:text-slate-400">
-                            {d.startedBy || '—'}
-                          </td>
-                          <td className="px-3 py-2.5 text-xs text-slate-500 dark:text-slate-400 tabular-nums">
-                            {fmtDateTime(d.startedAt)}
-                          </td>
-                          <td className="px-3 py-2.5 font-mono text-xs text-slate-500 dark:text-slate-400 tabular-nums">
-                            {fmtDuration(d.startedAt, d.finishedAt)}
-                          </td>
-                          <td className="px-4 py-2.5 text-xs max-w-xs" title={d.error || undefined}>
-                            {waitingKey ? (
-                              <span className="inline-flex items-center gap-1 font-medium text-amber-700 dark:text-amber-300">
-                                <ShieldAlert className="h-3.5 w-3.5 shrink-0" />
-                                Подтвердить SSH-ключ →
-                              </span>
-                            ) : (
-                              <span className="text-rose-600 dark:text-rose-400 truncate block">{d.error || ''}</span>
-                            )}
-                          </td>
-                        </tr>
-                      );
-                    })
+                    data.history.map((d) => (
+                      <GeneratorDeployHistoryRow key={d.id} d={d} onOpen={handleOpenDeployment} />
+                    ))
                   )}
                 </tbody>
               </table>
@@ -1060,136 +1260,10 @@ function GeneratorDetailPageInner() {
         </div>
       )}
 
-      {/* Модальное окно просмотра лога агента */}
-      <Modal
-        open={logOpen}
-        onClose={() => setLogOpen(false)}
-        title={`Журнал службы агента — ${g.name}`}
-        maxWidth="max-w-4xl"
-        footer={
-          <div className="flex flex-wrap items-center justify-between w-full gap-2">
-            <div className="flex flex-wrap items-center gap-2">
-              <Select
-                value={String(logLines)}
-                onChange={(e) => setLogLines(Number(e.target.value))}
-                className="w-36 h-8 text-xs"
-              >
-                <option value="100">100 строк</option>
-                <option value="200">200 строк</option>
-                <option value="500">500 строк</option>
-                <option value="1000">1000 строк</option>
-              </Select>
-              <div className="relative w-48">
-                <Search className="h-3.5 w-3.5 text-slate-400 absolute left-2.5 top-1/2 -translate-y-1/2 pointer-events-none" />
-                <Input
-                  value={logFilter}
-                  onChange={(e) => setLogFilter(e.target.value)}
-                  onKeyDown={(e) => {
-                    if (e.key === 'Escape' && logFilter) {
-                      e.preventDefault();
-                      e.stopPropagation();
-                      setLogFilter('');
-                    }
-                  }}
-                  placeholder="Фильтр лога…"
-                  className="pl-8 pr-7 h-8 text-xs font-mono"
-                />
-                {logFilter && (
-                  <button
-                    type="button"
-                    onClick={() => setLogFilter('')}
-                    title="Очистить фильтр (Esc)"
-                    className="absolute right-2 top-1/2 -translate-y-1/2 text-slate-400 hover:text-slate-600 dark:hover:text-slate-200 cursor-pointer"
-                  >
-                    <X className="h-3.5 w-3.5" />
-                  </button>
-                )}
-              </div>
-              <Button variant="outline" size="sm" onClick={() => logQuery.refetch()} loading={logQuery.isFetching}>
-                <RefreshCw className="h-3.5 w-3.5" />
-                Обновить
-              </Button>
-              {logQuery.data?.log && (
-                <>
-                  <Button
-                    variant="ghost"
-                    size="sm"
-                    onClick={() => {
-                      if (logPreRef.current) logPreRef.current.scrollTop = 0;
-                    }}
-                    title="В начало журнала"
-                  >
-                    <ArrowUp className="h-3.5 w-3.5" />
-                    Наверх
-                  </Button>
-                  <Button
-                    variant="ghost"
-                    size="sm"
-                    onClick={() => {
-                      if (logPreRef.current) logPreRef.current.scrollTop = logPreRef.current.scrollHeight;
-                    }}
-                    title="В конец журнала"
-                  >
-                    <ArrowDown className="h-3.5 w-3.5" />
-                    Вниз
-                  </Button>
-                  <Button
-                    variant={logCopied ? 'secondary' : 'ghost'}
-                    size="sm"
-                    onClick={handleCopyAgentLog}
-                    className={
-                      logCopied
-                        ? 'text-emerald-700 bg-emerald-50 dark:text-emerald-300 dark:bg-emerald-500/20'
-                        : undefined
-                    }
-                  >
-                    {logCopied ? (
-                      <>
-                        <Check className="h-3.5 w-3.5 text-emerald-600 dark:text-emerald-400" />
-                        Скопировано
-                      </>
-                    ) : (
-                      <>
-                        <Clipboard className="h-3.5 w-3.5" />
-                        Копировать
-                      </>
-                    )}
-                  </Button>
-                </>
-              )}
-            </div>
-            <Button variant="outline" size="sm" onClick={() => setLogOpen(false)}>
-              Закрыть
-            </Button>
-          </div>
-        }
-      >
-        {logQuery.isLoading ? (
-          <Spinner label="Чтение журнала по SSH…" />
-        ) : logQuery.error ? (
-          <div className="flex flex-wrap items-center justify-between gap-2 rounded-lg bg-rose-50 border border-rose-200 p-3 text-xs text-rose-700 dark:bg-rose-500/10 dark:border-rose-500/30 dark:text-rose-300">
-            <span>{(logQuery.error as Error).message}</span>
-            <Button variant="outline" size="xs" loading={logQuery.isFetching} onClick={() => void logQuery.refetch()}>
-              <RefreshCw className="h-3 w-3" />
-              Повторить
-            </Button>
-          </div>
-        ) : logFilter.trim() && !filteredAgentLog ? (
-          <div className="flex items-center justify-between gap-2 rounded-xl border border-[#232e44] bg-[#0b0f18] p-4 text-xs text-slate-400">
-            <span>Строки по запросу «{logFilter}» не найдены.</span>
-            <Button variant="outline" size="xs" onClick={() => setLogFilter('')}>
-              Сбросить фильтр
-            </Button>
-          </div>
-        ) : (
-          <pre
-            ref={logPreRef}
-            className="rounded-xl border border-[#232e44] bg-[#0b0f18] text-slate-100 p-4 text-xs font-mono overflow-x-auto max-h-[62vh] whitespace-pre-wrap leading-relaxed"
-          >
-            {(logFilter.trim() ? filteredAgentLog : logQuery.data?.log) || '(пусто)'}
-          </pre>
-        )}
-      </Modal>
+      {/* Изолированное модальное окно просмотра лога агента */}
+      {logOpen && id && isAdmin && (
+        <AgentLogModal generatorId={id} generatorName={g.name} onClose={handleCloseLogModal} />
+      )}
     </div>
   );
 }

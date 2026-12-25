@@ -1,4 +1,4 @@
-import React, { useEffect, useMemo, useRef, useState } from 'react';
+import React, { useCallback, useDeferredValue, useEffect, useMemo, useRef, useState } from 'react';
 import { Link, useNavigate } from 'react-router-dom';
 import { useMutation, useQuery, useQueryClient } from '@tanstack/react-query';
 import { apiFetch } from '@/lib/api';
@@ -45,12 +45,209 @@ interface ActionNotice {
   text: string;
 }
 
+interface ScriptTableRowProps {
+  script: any;
+  canEdit: boolean;
+  isStopping: boolean;
+  isDeleting: boolean;
+  onRowClick: (e: React.MouseEvent<HTMLTableRowElement>, scriptId: number) => void;
+  onStopActiveRun: (runId: number, scriptName: string) => void;
+  onDeleteScript: (scriptId: number, scriptName: string) => void;
+}
+
+const ScriptTableRow = React.memo(function ScriptTableRow({
+  script: s,
+  canEdit,
+  isStopping,
+  isDeleting,
+  onRowClick,
+  onStopActiveRun,
+  onDeleteScript,
+}: ScriptTableRowProps) {
+  const v = s.latestVersion;
+  const activeRun = s.activeRun;
+  const lastRun = s.lastRun;
+  const codeHref = v
+    ? canEdit && v.hasFiles !== false
+      ? `/scripts/${s.id}/versions/${v.id}/edit`
+      : `/scripts/${s.id}/versions/${v.id}`
+    : `/scripts/${s.id}`;
+
+  const lastRunMeta = lastRun ? runStatusMeta(lastRun.status, lastRun.thresholdsFailed) : null;
+
+  return (
+    <tr
+      onClick={(e) => onRowClick(e, s.id)}
+      className="hover:bg-slate-50/80 dark:hover:bg-[#161f31]/80 transition-colors group cursor-pointer"
+    >
+      <td className="px-4 py-2.5 max-w-xs">
+        <div className="flex items-center gap-1.5 flex-wrap">
+          <Link
+            to={`/scripts/${s.id}`}
+            className="font-medium text-slate-900 dark:text-slate-100 group-hover:text-indigo-600 dark:group-hover:text-indigo-400 hover:underline transition-colors"
+          >
+            {s.name}
+          </Link>
+          {v && !v.hasFiles && (
+            <Badge variant="danger">
+              <AlertTriangle className="h-3 w-3" />
+              Нет файлов
+            </Badge>
+          )}
+          {v && v.hasFiles && !v.validForModel && <Badge variant="warning">Ошибка опций</Badge>}
+        </div>
+        {s.description && (
+          <div title={s.description} className="text-xs text-slate-500 dark:text-slate-400 mt-0.5 line-clamp-1">
+            {s.description}
+          </div>
+        )}
+      </td>
+
+      <td className="px-3 py-2.5 whitespace-nowrap">
+        {v ? (
+          <div className="flex items-center gap-1.5">
+            <Link to={`/scripts/${s.id}/versions/${v.id}`}>
+              <Badge
+                variant="neutral"
+                className="font-mono hover:ring-indigo-400 dark:hover:ring-indigo-400 transition-all"
+              >
+                v{v.number}
+              </Badge>
+            </Link>
+            <span
+              title={v.entrypoint}
+              className="text-xs font-mono text-slate-600 dark:text-slate-300 truncate max-w-[130px]"
+            >
+              {v.entrypoint}
+            </span>
+            <span className="text-[11px] text-slate-400 tabular-nums">· {v.operationsCount} оп.</span>
+          </div>
+        ) : (
+          <span className="text-xs text-slate-400">—</span>
+        )}
+      </td>
+
+      <td className="px-3 py-2.5 whitespace-nowrap">
+        <div className="flex items-center gap-1.5 flex-wrap">
+          {s.gitBranch ? (
+            <Badge variant="info" className="font-mono">
+              <GitBranch className="h-3 w-3" />
+              {s.gitRepoName ? `${s.gitRepoName}:` : ''}
+              {s.gitBranch}
+            </Badge>
+          ) : (
+            <Badge variant="neutral">{v?.sourceLabel || 'Локальный'}</Badge>
+          )}
+          {s.profilesCount > 0 ? (
+            <Badge variant="default">
+              <Layers className="h-3 w-3" />
+              {s.profilesCount} проф.
+            </Badge>
+          ) : s.loadDefined ? (
+            <Badge variant="success">База</Badge>
+          ) : null}
+        </div>
+      </td>
+
+      <td className="px-3 py-2.5 whitespace-nowrap" data-no-row-nav={activeRun ? 'true' : undefined}>
+        {activeRun ? (
+          <div className="inline-flex items-center gap-2" onClick={(e) => e.stopPropagation()}>
+            <Link to={`/runs/${activeRun.id}`}>
+              <Badge variant="success" dot pulse>
+                #{activeRun.id} идёт
+              </Badge>
+            </Link>
+            {canEdit && (
+              <Button
+                variant="danger"
+                size="xs"
+                className="h-6.5 px-2"
+                loading={isStopping}
+                title={`Остановить активный прогон #${activeRun.id}`}
+                onClick={(e) => {
+                  e.stopPropagation();
+                  onStopActiveRun(activeRun.id, s.name);
+                }}
+              >
+                <Square className="h-2.5 w-2.5 fill-current" />
+                <span className="hidden xl:inline text-[11px]">Стоп</span>
+              </Button>
+            )}
+          </div>
+        ) : lastRun && lastRunMeta ? (
+          <Link to={`/runs/${lastRun.id}`} className="inline-flex items-center">
+            <Badge variant={lastRunMeta.variant} dot>
+              #{lastRun.id} · {lastRunMeta.label}
+            </Badge>
+          </Link>
+        ) : (
+          <span className="text-xs text-slate-400 dark:text-slate-500">—</span>
+        )}
+      </td>
+
+      <td className="px-3 py-2.5 whitespace-nowrap text-xs text-slate-500 dark:text-slate-400 tabular-nums">
+        {v?.createdAt ? fmtShortDate(v.createdAt) : '—'}
+      </td>
+
+      <td
+        className="px-4 py-2.5 text-right whitespace-nowrap cursor-default"
+        data-no-row-nav="true"
+        onClick={(e) => e.stopPropagation()}
+      >
+        <div className="inline-flex items-center gap-1.5">
+          <Link to={codeHref}>
+            <Button variant="ghost" size="xs" title="Код и файлы">
+              <Code2 className="h-3.5 w-3.5" />
+              <span className="hidden xl:inline">Код</span>
+            </Button>
+          </Link>
+          <Link to={`/scripts/${s.id}/load`}>
+            <Button variant="outline" size="xs" title="Нагрузка и профили">
+              <Sliders className="h-3.5 w-3.5" />
+              <span className="hidden lg:inline">Нагрузка</span>
+            </Button>
+          </Link>
+          {canEdit && (
+            <Link to={`/scripts/${s.id}/run`}>
+              <Button variant="primary" size="xs">
+                <Play className="h-3 w-3 fill-current" />
+                Запустить
+              </Button>
+            </Link>
+          )}
+          {canEdit && !activeRun && (
+            <span className="pl-1.5 ml-0.5 border-l border-slate-200/80 dark:border-[#243047] inline-flex">
+              <Button
+                variant="ghost"
+                size="icon"
+                loading={isDeleting}
+                title={`Удалить «${s.name}»`}
+                aria-label={`Удалить скрипт ${s.name}`}
+                className="h-7 w-7 text-slate-400 hover:text-rose-600 hover:bg-rose-50 dark:text-slate-500 dark:hover:text-rose-400 dark:hover:bg-rose-500/10"
+                onClick={(e) => {
+                  e.stopPropagation();
+                  onDeleteScript(s.id, s.name);
+                }}
+              >
+                <Trash2 className="h-3.5 w-3.5" />
+              </Button>
+            </span>
+          )}
+        </div>
+      </td>
+    </tr>
+  );
+});
+
 export function ScriptsListPage() {
   const { isAdmin, canEdit } = useAuth();
   const navigate = useNavigate();
   const confirm = useConfirm();
+  const confirmRef = useRef(confirm);
+  confirmRef.current = confirm;
   const qc = useQueryClient();
   const [q, setQ] = useState('');
+  const deferredQ = useDeferredValue(q);
   const [sourceFilter, setSourceFilter] = useState<SourceFilter>('all');
   const [stoppingIds, setStoppingIds] = useState<Set<number>>(new Set());
   const [deletingIds, setDeletingIds] = useState<Set<number>>(new Set());
@@ -89,7 +286,7 @@ export function ScriptsListPage() {
     refetch,
   } = useQuery({
     queryKey: ['scripts'],
-    queryFn: () => apiFetch('/api/v1/scripts'),
+    queryFn: ({ signal }) => apiFetch('/api/v1/scripts', { signal }),
     refetchInterval: (query) => {
       const d = query.state.data as any;
       const hasActive = (d?.items || []).some((s: any) => Boolean(s.activeRun));
@@ -98,10 +295,11 @@ export function ScriptsListPage() {
     refetchIntervalInBackground: false,
   });
 
-  const { data: bkData } = useQuery({
+  const { data: bkData, isLoading: bkLoading } = useQuery({
     queryKey: ['git-backup'],
-    queryFn: () => apiFetch('/api/v1/git-backup'),
-    enabled: isAdmin,
+    queryFn: ({ signal }) => apiFetch('/api/v1/git-backup', { signal }),
+    enabled: isAdmin && menuOpen,
+    staleTime: 60_000,
   });
 
   const pushBackupMut = useMutation({
@@ -191,7 +389,49 @@ export function ScriptsListPage() {
     },
   });
 
-  const items: any[] = data?.items || [];
+  const stopMutateRef = useRef(stopMutation.mutate);
+  stopMutateRef.current = stopMutation.mutate;
+  const deleteMutateRef = useRef(deleteMutation.mutate);
+  deleteMutateRef.current = deleteMutation.mutate;
+
+  const handleStopActiveRun = useCallback(async (runId: number, scriptName: string) => {
+    const ok = await confirmRef.current({
+      title: 'Остановить выполняющийся скрипт?',
+      message: `Остановить активный запуск #${runId} скрипта «${scriptName}»?`,
+      confirmText: 'Остановить',
+      variant: 'warning',
+    });
+    if (ok) stopMutateRef.current(runId);
+  }, []);
+
+  const handleDeleteScript = useCallback(async (scriptId: number, scriptName: string) => {
+    const ok = await confirmRef.current({
+      title: 'Удалить скрипт и все его версии?',
+      message: `Скрипт «${scriptName}» и все его версии будут удалены безвозвратно.`,
+      confirmText: 'Удалить скрипт',
+      variant: 'danger',
+    });
+    if (ok) deleteMutateRef.current(scriptId);
+  }, []);
+
+  const handleRowClick = useCallback(
+    (e: React.MouseEvent<HTMLTableRowElement>, scriptId: number) => {
+      if (e.defaultPrevented) return;
+      if (e.metaKey || e.ctrlKey || e.shiftKey || e.altKey) return;
+      const target = e.target as HTMLElement | null;
+      if (target?.closest('a, button, input, select, textarea, [role="button"], [data-no-row-nav]')) {
+        return;
+      }
+      const selection = window.getSelection?.();
+      if (selection && selection.toString().trim().length > 0) {
+        return;
+      }
+      navigate(`/scripts/${scriptId}`);
+    },
+    [navigate]
+  );
+
+  const items: any[] = useMemo(() => data?.items || [], [data?.items]);
 
   const counts = useMemo(() => {
     let git = 0;
@@ -206,7 +446,7 @@ export function ScriptsListPage() {
   }, [items]);
 
   const filtered = useMemo(() => {
-    const term = q.trim().toLowerCase();
+    const term = deferredQ.trim().toLowerCase();
     return items.filter((s) => {
       const isGit = Boolean(s.gitBranch || s.gitRepoId);
       if (sourceFilter === 'git' && !isGit) return false;
@@ -221,7 +461,7 @@ export function ScriptsListPage() {
         (s.latestVersion?.entrypoint || '').toLowerCase().includes(term)
       );
     });
-  }, [items, q, sourceFilter]);
+  }, [items, deferredQ, sourceFilter]);
 
   const resetFilters = () => {
     setQ('');
@@ -264,6 +504,7 @@ export function ScriptsListPage() {
   const hasActiveFilter = Boolean(q.trim() || sourceFilter !== 'all');
 
   const handleTriggerGitBackup = () => {
+    if (bkLoading && !bkData) return;
     setMenuOpen(false);
     if (!bkData?.config?.repoId) {
       navigate('/git-repos#backup');
@@ -271,20 +512,6 @@ export function ScriptsListPage() {
       return;
     }
     pushBackupMut.mutate();
-  };
-
-  const handleRowClick = (e: React.MouseEvent<HTMLTableRowElement>, scriptId: number) => {
-    if (e.defaultPrevented) return;
-    if (e.metaKey || e.ctrlKey || e.shiftKey || e.altKey) return;
-    const target = e.target as HTMLElement | null;
-    if (target?.closest('a, button, input, select, textarea, [role="button"], [data-no-row-nav]')) {
-      return;
-    }
-    const selection = window.getSelection?.();
-    if (selection && selection.toString().trim().length > 0) {
-      return;
-    }
-    navigate(`/scripts/${scriptId}`);
   };
 
   return (
@@ -325,14 +552,18 @@ export function ScriptsListPage() {
                     <button
                       type="button"
                       role="menuitem"
-                      disabled={pushBackupMut.isPending}
+                      disabled={pushBackupMut.isPending || (bkLoading && !bkData)}
                       onClick={handleTriggerGitBackup}
                       className="flex w-full items-center gap-2.5 px-3.5 py-2 text-left text-xs text-slate-700 hover:bg-slate-50 dark:text-slate-200 dark:hover:bg-[#1c263a] cursor-pointer disabled:opacity-50"
                     >
                       <CloudUpload className="h-3.5 w-3.5 text-indigo-600 dark:text-indigo-400 shrink-0" />
                       <div className="min-w-0">
                         <div className="font-medium">
-                          {bkData?.config?.repoId ? 'Бэкап в Git' : 'Настроить Git-бэкап'}
+                          {bkLoading && !bkData
+                            ? 'Проверка Git-бэкапа…'
+                            : bkData?.config?.repoId
+                              ? 'Бэкап в Git'
+                              : 'Настроить Git-бэкап'}
                         </div>
                         {bkData?.config?.repoId && (
                           <div className="text-[11px] text-slate-400 truncate">
@@ -391,8 +622,8 @@ export function ScriptsListPage() {
             notice.tone === 'danger'
               ? 'rounded-xl border border-rose-200 bg-rose-50/90 dark:border-rose-500/35 dark:bg-rose-950/30 px-3.5 py-2 text-xs text-rose-800 dark:text-rose-200 flex items-center justify-between gap-2'
               : notice.tone === 'success'
-              ? 'rounded-xl border border-emerald-200 bg-emerald-50/90 dark:border-emerald-500/35 dark:bg-emerald-950/30 px-3.5 py-2 text-xs text-emerald-900 dark:text-emerald-200 flex items-center justify-between gap-2'
-              : 'rounded-xl border border-indigo-200 bg-indigo-50/90 dark:border-indigo-500/35 dark:bg-indigo-950/30 px-3.5 py-2 text-xs text-indigo-900 dark:text-indigo-200 flex items-center justify-between gap-2'
+                ? 'rounded-xl border border-emerald-200 bg-emerald-50/90 dark:border-emerald-500/35 dark:bg-emerald-950/30 px-3.5 py-2 text-xs text-emerald-900 dark:text-emerald-200 flex items-center justify-between gap-2'
+                : 'rounded-xl border border-indigo-200 bg-indigo-50/90 dark:border-indigo-500/35 dark:bg-indigo-950/30 px-3.5 py-2 text-xs text-indigo-900 dark:text-indigo-200 flex items-center justify-between gap-2'
           }
         >
           <div className="flex items-center gap-2 min-w-0">
@@ -496,8 +727,8 @@ export function ScriptsListPage() {
             icon={<Search className="h-5 w-5" />}
             title="По запросу ничего не найдено"
             description={
-              q.trim()
-                ? `Нет совпадений для «${q.trim()}»${sourceFilter !== 'all' ? ' в выбранной категории' : ''}.`
+              deferredQ.trim()
+                ? `Нет совпадений для «${deferredQ.trim()}»${sourceFilter !== 'all' ? ' в выбранной категории' : ''}.`
                 : 'В выбранной категории сейчас нет скриптов.'
             }
             action={
@@ -521,205 +752,18 @@ export function ScriptsListPage() {
                 </tr>
               </thead>
               <tbody className="divide-y divide-slate-100 dark:divide-[#1e283c]">
-                {filtered.map((s) => {
-                  const v = s.latestVersion;
-                  const activeRun = s.activeRun;
-                  const lastRun = s.lastRun;
-                  const codeHref = v
-                    ? canEdit && v.hasFiles !== false
-                      ? `/scripts/${s.id}/versions/${v.id}/edit`
-                      : `/scripts/${s.id}/versions/${v.id}`
-                    : `/scripts/${s.id}`;
-
-                  return (
-                    <tr
-                      key={s.id}
-                      onClick={(e) => handleRowClick(e, s.id)}
-                      className="hover:bg-slate-50/80 dark:hover:bg-[#161f31]/80 transition-colors group cursor-pointer"
-                    >
-                      <td className="px-4 py-2.5 max-w-xs">
-                        <div className="flex items-center gap-1.5 flex-wrap">
-                          <Link
-                            to={`/scripts/${s.id}`}
-                            className="font-medium text-slate-900 dark:text-slate-100 group-hover:text-indigo-600 dark:group-hover:text-indigo-400 hover:underline transition-colors"
-                          >
-                            {s.name}
-                          </Link>
-                          {v && !v.hasFiles && (
-                            <Badge variant="danger">
-                              <AlertTriangle className="h-3 w-3" />
-                              Нет файлов
-                            </Badge>
-                          )}
-                          {v && v.hasFiles && !v.validForModel && (
-                            <Badge variant="warning">Ошибка опций</Badge>
-                          )}
-                        </div>
-                        {s.description && (
-                          <div
-                            title={s.description}
-                            className="text-xs text-slate-500 dark:text-slate-400 mt-0.5 line-clamp-1"
-                          >
-                            {s.description}
-                          </div>
-                        )}
-                      </td>
-
-                      <td className="px-3 py-2.5 whitespace-nowrap">
-                        {v ? (
-                          <div className="flex items-center gap-1.5">
-                            <Link to={`/scripts/${s.id}/versions/${v.id}`}>
-                              <Badge
-                                variant="neutral"
-                                className="font-mono hover:ring-indigo-400 dark:hover:ring-indigo-400 transition-all"
-                              >
-                                v{v.number}
-                              </Badge>
-                            </Link>
-                            <span
-                              title={v.entrypoint}
-                              className="text-xs font-mono text-slate-600 dark:text-slate-300 truncate max-w-[130px]"
-                            >
-                              {v.entrypoint}
-                            </span>
-                            <span className="text-[11px] text-slate-400 tabular-nums">
-                              · {v.operationsCount} оп.
-                            </span>
-                          </div>
-                        ) : (
-                          <span className="text-xs text-slate-400">—</span>
-                        )}
-                      </td>
-
-                      <td className="px-3 py-2.5 whitespace-nowrap">
-                        <div className="flex items-center gap-1.5 flex-wrap">
-                          {s.gitBranch ? (
-                            <Badge variant="info" className="font-mono">
-                              <GitBranch className="h-3 w-3" />
-                              {s.gitRepoName ? `${s.gitRepoName}:` : ''}
-                              {s.gitBranch}
-                            </Badge>
-                          ) : (
-                            <Badge variant="neutral">{v?.sourceLabel || 'Локальный'}</Badge>
-                          )}
-                          {s.profilesCount > 0 ? (
-                            <Badge variant="default">
-                              <Layers className="h-3 w-3" />
-                              {s.profilesCount} проф.
-                            </Badge>
-                          ) : s.loadDefined ? (
-                            <Badge variant="success">База</Badge>
-                          ) : null}
-                        </div>
-                      </td>
-
-                      <td
-                        className="px-3 py-2.5 whitespace-nowrap"
-                        data-no-row-nav={activeRun ? 'true' : undefined}
-                      >
-                        {activeRun ? (
-                          <div
-                            className="inline-flex items-center gap-2"
-                            onClick={(e) => e.stopPropagation()}
-                          >
-                            <Link to={`/runs/${activeRun.id}`}>
-                              <Badge variant="success" dot pulse>
-                                #{activeRun.id} идёт
-                              </Badge>
-                            </Link>
-                            {canEdit && (
-                              <Button
-                                variant="danger"
-                                size="xs"
-                                className="h-6.5 px-2"
-                                loading={stoppingIds.has(activeRun.id)}
-                                title={`Остановить активный прогон #${activeRun.id}`}
-                                onClick={async (e) => {
-                                  e.stopPropagation();
-                                  const ok = await confirm({
-                                    title: 'Остановить выполняющийся скрипт?',
-                                    message: `Остановить активный запуск #${activeRun.id} скрипта «${s.name}»?`,
-                                    confirmText: 'Остановить',
-                                    variant: 'warning',
-                                  });
-                                  if (ok) stopMutation.mutate(activeRun.id);
-                                }}
-                              >
-                                <Square className="h-2.5 w-2.5 fill-current" />
-                                <span className="hidden xl:inline text-[11px]">Стоп</span>
-                              </Button>
-                            )}
-                          </div>
-                        ) : lastRun ? (
-                          <Link to={`/runs/${lastRun.id}`} className="inline-flex items-center">
-                            <Badge variant={runStatusMeta(lastRun.status, lastRun.thresholdsFailed).variant} dot>
-                              #{lastRun.id} · {runStatusMeta(lastRun.status, lastRun.thresholdsFailed).label}
-                            </Badge>
-                          </Link>
-                        ) : (
-                          <span className="text-xs text-slate-400 dark:text-slate-500">—</span>
-                        )}
-                      </td>
-
-                      <td className="px-3 py-2.5 whitespace-nowrap text-xs text-slate-500 dark:text-slate-400 tabular-nums">
-                        {v?.createdAt ? fmtShortDate(v.createdAt) : '—'}
-                      </td>
-
-                      <td
-                        className="px-4 py-2.5 text-right whitespace-nowrap cursor-default"
-                        data-no-row-nav="true"
-                        onClick={(e) => e.stopPropagation()}
-                      >
-                        <div className="inline-flex items-center gap-1.5">
-                          <Link to={codeHref}>
-                            <Button variant="ghost" size="xs" title="Код и файлы">
-                              <Code2 className="h-3.5 w-3.5" />
-                              <span className="hidden xl:inline">Код</span>
-                            </Button>
-                          </Link>
-                          <Link to={`/scripts/${s.id}/load`}>
-                            <Button variant="outline" size="xs" title="Нагрузка и профили">
-                              <Sliders className="h-3.5 w-3.5" />
-                              <span className="hidden lg:inline">Нагрузка</span>
-                            </Button>
-                          </Link>
-                          {canEdit && (
-                            <Link to={`/scripts/${s.id}/run`}>
-                              <Button variant="primary" size="xs">
-                                <Play className="h-3 w-3 fill-current" />
-                                Запустить
-                              </Button>
-                            </Link>
-                          )}
-                          {canEdit && !activeRun && (
-                            <span className="pl-1.5 ml-0.5 border-l border-slate-200/80 dark:border-[#243047] inline-flex">
-                              <Button
-                                variant="ghost"
-                                size="icon"
-                                loading={deletingIds.has(s.id)}
-                                title={`Удалить «${s.name}»`}
-                                aria-label={`Удалить скрипт ${s.name}`}
-                                className="h-7 w-7 text-slate-400 hover:text-rose-600 hover:bg-rose-50 dark:text-slate-500 dark:hover:text-rose-400 dark:hover:bg-rose-500/10"
-                                onClick={async (e) => {
-                                  e.stopPropagation();
-                                  const ok = await confirm({
-                                    title: 'Удалить скрипт и все его версии?',
-                                    message: `Скрипт «${s.name}» и все его версии будут удалены безвозвратно.`,
-                                    confirmText: 'Удалить скрипт',
-                                    variant: 'danger',
-                                  });
-                                  if (ok) deleteMutation.mutate(s.id);
-                                }}
-                              >
-                                <Trash2 className="h-3.5 w-3.5" />
-                              </Button>
-                            </span>
-                          )}
-                        </div>
-                      </td>
-                    </tr>
-                  );
-                })}
+                {filtered.map((s) => (
+                  <ScriptTableRow
+                    key={s.id}
+                    script={s}
+                    canEdit={canEdit}
+                    isStopping={Boolean(s.activeRun && stoppingIds.has(s.activeRun.id))}
+                    isDeleting={deletingIds.has(s.id)}
+                    onRowClick={handleRowClick}
+                    onStopActiveRun={handleStopActiveRun}
+                    onDeleteScript={handleDeleteScript}
+                  />
+                ))}
               </tbody>
             </table>
           </div>

@@ -74,6 +74,8 @@ export async function requestGuardedNavigate(to: string, navigate: (to: string) 
 export function useUnsavedChangesGuard(isDirty: boolean, options?: UnsavedChangesGuardOptions) {
   const confirm = useConfirm();
   const navigate = useNavigate();
+  const navigateRef = useRef(navigate);
+  navigateRef.current = navigate;
   const confirmRef = useRef(confirm);
   confirmRef.current = confirm;
   const optionsRef = useRef(options);
@@ -141,12 +143,12 @@ export function useUnsavedChangesGuard(isDirty: boolean, options?: UnsavedChange
       e.preventDefault();
       e.stopPropagation();
 
-      void requestGuardedNavigate(spaPath, navigate);
+      void requestGuardedNavigate(spaPath, navigateRef.current);
     };
 
     document.addEventListener('click', handleDocClickCapture, true);
     return () => document.removeEventListener('click', handleDocClickCapture, true);
-  }, [isDirty, navigate]);
+  }, [isDirty]);
 }
 
 /**

@@ -1,7 +1,7 @@
-import React, { useMemo, useRef, useState } from 'react';
+import React, { useEffect, useMemo, useRef, useState } from 'react';
 import { Link, useNavigate } from 'react-router-dom';
 import { useQuery, useQueryClient } from '@tanstack/react-query';
-import { apiFetch, apiUpload } from '@/lib/api';
+import { apiFetch, apiUploadWithProgress } from '@/lib/api';
 import {
   Badge,
   Button,
@@ -39,9 +39,7 @@ type CreationMode = 'upload' | 'git' | 'examples';
 const ALLOWED_SCRIPT_EXT = /\.(tar\.gz|tgz|zip|js|mjs|cjs|ts)$/i;
 
 function deriveScriptNameFromFilename(filename: string): string {
-  return filename
-    .replace(/\.(tar\.gz|tgz|zip|js|mjs|cjs|ts)$/i, '')
-    .trim();
+  return filename.replace(/\.(tar\.gz|tgz|zip|js|mjs|cjs|ts)$/i, '').trim();
 }
 
 export function ScriptNewPage() {
@@ -64,6 +62,7 @@ export function ScriptNewPage() {
   const [file, setFile] = useState<File | null>(null);
   const [dragOver, setDragOver] = useState(false);
   const [submitting, setSubmitting] = useState(false);
+  const [uploadPct, setUploadPct] = useState<number | null>(null);
   const [formError, setFormError] = useState<string | null>(null);
 
   // Git state
@@ -76,16 +75,26 @@ export function ScriptNewPage() {
 
   const fileInputRef = useRef<HTMLInputElement | null>(null);
   const copyTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
+  const uploadAbortRef = useRef<AbortController | null>(null);
+
+  useEffect(() => {
+    return () => {
+      if (copyTimerRef.current) clearTimeout(copyTimerRef.current);
+      uploadAbortRef.current?.abort();
+    };
+  }, []);
 
   const { data: reposData } = useQuery({
     queryKey: ['git-repos'],
-    queryFn: () => apiFetch('/api/v1/git-repos'),
+    queryFn: ({ signal }) => apiFetch('/api/v1/git-repos', { signal }),
+    enabled: mode === 'git',
+    staleTime: 30_000,
   });
   const repos: any[] = reposData?.items || [];
 
   const { data: scriptsCatalog } = useQuery({
     queryKey: ['scripts'],
-    queryFn: () => apiFetch('/api/v1/scripts'),
+    queryFn: ({ signal }) => apiFetch('/api/v1/scripts', { signal }),
     staleTime: 30_000,
   });
 
@@ -180,6 +189,9 @@ export function ScriptNewPage() {
       return;
     }
     setSubmitting(true);
+    setUploadPct(0);
+    const ac = new AbortController();
+    uploadAbortRef.current = ac;
     try {
       const fd = new FormData();
       fd.append('name', cleanName);
@@ -187,16 +199,28 @@ export function ScriptNewPage() {
       fd.append('entrypoint', entrypoint.trim());
       fd.append('comment', comment);
       fd.append('file', file);
-      const res = await apiUpload('/api/v1/scripts', fd);
+      const res = await apiUploadWithProgress('/api/v1/scripts', fd, {
+        signal: ac.signal,
+        onProgress: (loaded, total) => {
+          if (total > 0) {
+            setUploadPct(Math.min(100, Math.round((loaded / total) * 100)));
+          }
+        },
+      });
       qc.invalidateQueries({ queryKey: ['scripts'] });
       toast.success('Скрипт создан');
       navigate(`/scripts/${res.scriptId}`);
     } catch (err: any) {
+      if (err?.name === 'AbortError') return;
       const msg = err?.message || 'Не удалось создать скрипт';
       setFormError(msg);
       toast.error(msg);
     } finally {
+      if (uploadAbortRef.current === ac) {
+        uploadAbortRef.current = null;
+      }
       setSubmitting(false);
+      setUploadPct(null);
     }
   };
 
@@ -652,7 +676,10 @@ export function ScriptNewPage() {
                   e.preventDefault();
                   setDragOver(true);
                 }}
-                onDragLeave={() => setDragOver(false)}
+                onDragLeave={(e) => {
+                  if (e.currentTarget.contains(e.relatedTarget as Node | null)) return;
+                  setDragOver(false);
+                }}
                 onDrop={(e) => {
                   e.preventDefault();
                   setDragOver(false);
@@ -663,8 +690,8 @@ export function ScriptNewPage() {
                   dragOver
                     ? 'border-indigo-500 bg-indigo-50/70 dark:bg-indigo-500/15'
                     : file
-                    ? 'border-emerald-400/80 bg-emerald-50/30 dark:border-emerald-500/40 dark:bg-emerald-950/15'
-                    : 'border-slate-300 bg-slate-50/50 hover:border-indigo-300 dark:border-[#2d3a54] dark:bg-[#0d1320]'
+                      ? 'border-emerald-400/80 bg-emerald-50/30 dark:border-emerald-500/40 dark:bg-emerald-950/15'
+                      : 'border-slate-300 bg-slate-50/50 hover:border-indigo-300 dark:border-[#2d3a54] dark:bg-[#0d1320]'
                 )}
               >
                 <label className="cursor-pointer flex flex-col items-center gap-1">
@@ -687,8 +714,9 @@ export function ScriptNewPage() {
                 {file && (
                   <button
                     type="button"
+                    disabled={submitting}
                     onClick={() => applySelectedFile(null)}
-                    className="mt-2 inline-flex items-center gap-1 rounded-md border border-slate-200 dark:border-[#2d3a54] bg-white dark:bg-[#151d2c] px-2 py-0.5 text-[11px] text-slate-600 hover:text-rose-600 dark:text-slate-300 dark:hover:text-rose-400 cursor-pointer"
+                    className="mt-2 inline-flex items-center gap-1 rounded-md border border-slate-200 dark:border-[#2d3a54] bg-white dark:bg-[#151d2c] px-2 py-0.5 text-[11px] text-slate-600 hover:text-rose-600 dark:text-slate-300 dark:hover:text-rose-400 cursor-pointer disabled:opacity-50"
                   >
                     <X className="h-3 w-3" />
                     Убрать файл
@@ -759,6 +787,25 @@ export function ScriptNewPage() {
                 </div>
               </div>
 
+              {submitting && uploadPct !== null && (
+                <div className="rounded-lg border border-indigo-200/80 bg-indigo-50/50 dark:border-indigo-500/30 dark:bg-indigo-950/20 px-3 py-2 space-y-1.5 text-xs">
+                  <div className="flex items-center justify-between text-slate-700 dark:text-slate-200 tabular-nums">
+                    <span className="font-medium">
+                      {uploadPct < 100
+                        ? `Загрузка ${file ? `«${file.name}»` : 'файла'} на сервер…`
+                        : 'Распаковка и проверка сценария k6…'}
+                    </span>
+                    <span className="font-mono font-semibold text-indigo-600 dark:text-indigo-400">{uploadPct}%</span>
+                  </div>
+                  <div className="h-1.5 w-full overflow-hidden rounded-full bg-slate-200 dark:bg-[#1e283d]">
+                    <div
+                      className="h-full bg-indigo-600 dark:bg-indigo-400 transition-[width] duration-150"
+                      style={{ width: `${uploadPct}%` }}
+                    />
+                  </div>
+                </div>
+              )}
+
               <div className="flex justify-end gap-2 pt-1">
                 <Link to="/scripts">
                   <Button variant="outline" size="sm">
@@ -766,7 +813,11 @@ export function ScriptNewPage() {
                   </Button>
                 </Link>
                 <Button type="submit" size="sm" loading={submitting}>
-                  Создать скрипт
+                  {submitting && uploadPct !== null
+                    ? uploadPct < 100
+                      ? `Загрузка ${uploadPct}%…`
+                      : 'Проверка k6…'
+                    : 'Создать скрипт'}
                 </Button>
               </div>
             </form>

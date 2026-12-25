@@ -1,4 +1,4 @@
-import React, { useEffect, useMemo, useState } from 'react';
+import React, { memo, useCallback, useDeferredValue, useEffect, useMemo, useState } from 'react';
 import { Link } from 'react-router-dom';
 import { useMutation, useQuery, useQueryClient } from '@tanstack/react-query';
 import { toast } from 'sonner';
@@ -236,6 +236,114 @@ function SysctlDiffPill({
   );
 }
 
+interface TuningHostRowProps {
+  r: TuningRow;
+  isSelected: boolean;
+  isInspected: boolean;
+  onSelectHost: (id: number) => void;
+  onToggleSelect: (id: number) => void;
+}
+
+const TuningHostRow = memo(function TuningHostRow({
+  r,
+  isSelected,
+  isInspected,
+  onSelectHost,
+  onToggleSelect,
+}: TuningHostRowProps) {
+  const gst = genStatusMeta(r.status);
+  const findings = Array.isArray(r.profile?.findings) ? r.profile!.findings! : [];
+  let critCount = 0;
+  let warnCount = 0;
+  for (const f of findings) {
+    if (f.severity === 'CRIT') critCount++;
+    else if (f.severity === 'WARN') warnCount++;
+  }
+
+  return (
+    <tr
+      onClick={() => onSelectHost(r.id)}
+      className={cn(
+        'cv-row cursor-pointer transition-colors',
+        isInspected
+          ? 'bg-indigo-50/60 dark:bg-indigo-500/12'
+          : 'hover:bg-slate-50/70 dark:hover:bg-[#151d2c]/70'
+      )}
+    >
+      <td className="px-3.5 py-2.5" onClick={(e) => e.stopPropagation()}>
+        <input
+          type="checkbox"
+          checked={isSelected}
+          onChange={() => onToggleSelect(r.id)}
+          className="rounded border-slate-300"
+        />
+      </td>
+      <td className="px-3 py-2.5">
+        <div className="font-semibold text-slate-900 dark:text-slate-100">{r.name}</div>
+        <div className="text-xs font-mono text-slate-500 dark:text-slate-400">{r.host}</div>
+      </td>
+      <td className="px-3 py-2.5">
+        <Badge variant={gst.variant} dot>
+          {gst.label}
+        </Badge>
+      </td>
+      <td className="px-3 py-2.5 text-xs">
+        {r.profile ? (
+          <div>
+            <Badge
+              variant={
+                r.profile.status === 'DONE'
+                  ? 'success'
+                  : r.profile.status === 'RUNNING'
+                    ? 'info'
+                    : 'danger'
+              }
+              dot={r.profile.status === 'RUNNING'}
+              pulse={r.profile.status === 'RUNNING'}
+            >
+              {r.profile.status}
+            </Badge>
+            <div className="text-[11px] text-slate-400 mt-0.5 tabular-nums">
+              {fmtDateTime(r.profile.startedAt)}
+            </div>
+          </div>
+        ) : (
+          <span className="text-slate-400">Нет замера</span>
+        )}
+      </td>
+      <td className="px-3 py-2.5 text-xs">
+        {findings.length > 0 ? (
+          <div className="flex flex-wrap gap-1">
+            {critCount > 0 && <Badge variant="danger">CRIT {critCount}</Badge>}
+            {warnCount > 0 && <Badge variant="warning">WARN {warnCount}</Badge>}
+            {critCount === 0 && warnCount === 0 && <Badge variant="info">INFO {findings.length}</Badge>}
+          </div>
+        ) : r.profile?.status === 'DONE' ? (
+          <span className="text-emerald-600 dark:text-emerald-400 font-medium">Оптимально</span>
+        ) : (
+          <span className="text-slate-400">—</span>
+        )}
+      </td>
+      <td className="px-3.5 py-2.5 text-xs">
+        {r.tuned ? (
+          <div>
+            <Badge variant="success" dot>
+              Применён
+            </Badge>
+            <div className="text-[11px] text-slate-400 mt-0.5 tabular-nums">
+              {fmtDateTime(r.tuning?.appliedAt)}
+            </div>
+          </div>
+        ) : r.tuning?.status === 'ROLLED_BACK' ? (
+          <Badge variant="neutral">Откачен</Badge>
+        ) : (
+          <span className="text-slate-400">Нет</span>
+        )}
+      </td>
+    </tr>
+  );
+});
+
 interface OpFeedbackState {
   tone: 'success' | 'warning' | 'danger';
   title: string;
@@ -249,7 +357,9 @@ export function TuningPage(): React.ReactElement {
   const [viewTab, setViewTab] = useState<MainViewTab>('hosts');
   const [selectedIds, setSelectedIds] = useState<number[]>([]);
   const [hostSearch, setHostSearch] = useState('');
+  const deferredHostSearch = useDeferredValue(hostSearch);
   const [historySearch, setHistorySearch] = useState('');
+  const deferredHistorySearch = useDeferredValue(historySearch);
   const [expandedHistoryIds, setExpandedHistoryIds] = useState<Record<number, boolean>>({});
   const [seconds, setSeconds] = useState('30');
   const [refHostId, setRefHostId] = useState('');
@@ -259,7 +369,9 @@ export function TuningPage(): React.ReactElement {
   const [activeHostId, setActiveHostId] = useState<number | null>(null);
   const [inspectorTab, setInspectorTab] = useState<InspectorTab>('findings');
   const [sysctlFilter, setSysctlFilter] = useState('');
+  const deferredSysctlFilter = useDeferredValue(sysctlFilter);
   const [modalSysctlFilter, setModalSysctlFilter] = useState('');
+  const deferredModalSysctlFilter = useDeferredValue(modalSysctlFilter);
   const [inspectModalRowId, setInspectModalRowId] = useState<number | null>(null);
 
   // Unified Create / Edit Optimization Profile modal
@@ -273,8 +385,9 @@ export function TuningPage(): React.ReactElement {
 
   const { data, isLoading } = useQuery<TuningIndexResponse>({
     queryKey: ['tuning'],
-    queryFn: () => apiFetch('/api/v1/tuning'),
+    queryFn: ({ signal }) => apiFetch('/api/v1/tuning', { signal }),
     refetchInterval: (q) => {
+      if (q.state.status === 'error') return false;
       const list = q.state.data?.rows || [];
       const hasActive = list.some((r) => {
         const pSt = String(r.profile?.status || '').toUpperCase();
@@ -291,35 +404,37 @@ export function TuningPage(): React.ReactElement {
 
   const rows = data?.rows || [];
 
+  const rowById = useMemo(() => new Map(rows.map((r) => [r.id, r])), [rows]);
+  const selectedIdSet = useMemo(() => new Set(selectedIds), [selectedIds]);
+
   useEffect(() => {
     if (!Array.isArray(data?.rows)) return;
-    const validIds = new Set<number>(data.rows.map((r) => r.id));
     setSelectedIds((prev) => {
       if (prev.length === 0) return prev;
-      const next = prev.filter((id) => validIds.has(id));
+      const next = prev.filter((id) => rowById.has(id));
       return next.length === prev.length ? prev : next;
     });
-  }, [data?.rows]);
+  }, [data?.rows, rowById]);
 
   useEffect(() => {
     if (rows.length === 0) {
       setActiveHostId(null);
       return;
     }
-    if (activeHostId == null || !rows.some((r) => r.id === activeHostId)) {
+    if (activeHostId == null || !rowById.has(activeHostId)) {
       const preferred = rows.find((r) => r.profile || r.tuning) || rows[0];
       setActiveHostId(preferred.id);
     }
-  }, [rows, activeHostId]);
+  }, [rows, rowById, activeHostId]);
 
   const activeHost = useMemo(
-    () => (activeHostId != null ? rows.find((r) => r.id === activeHostId) ?? null : null),
-    [rows, activeHostId]
+    () => (activeHostId != null ? rowById.get(activeHostId) ?? null : null),
+    [rowById, activeHostId]
   );
 
   const inspectModalRow = useMemo(
-    () => (inspectModalRowId != null ? rows.find((r) => r.id === inspectModalRowId) ?? null : null),
-    [rows, inspectModalRowId]
+    () => (inspectModalRowId != null ? rowById.get(inspectModalRowId) ?? null : null),
+    [rowById, inspectModalRowId]
   );
 
   const allKeys = data?.allKeys || [];
@@ -338,15 +453,83 @@ export function TuningPage(): React.ReactElement {
   }, [profiledRows, refHostId]);
 
   const filteredRows = useMemo(() => {
-    const q = hostSearch.trim().toLowerCase();
+    const q = deferredHostSearch.trim().toLowerCase();
     if (!q) return rows;
     return rows.filter((r) => `${r.name} ${r.host}`.toLowerCase().includes(q));
-  }, [rows, hostSearch]);
+  }, [rows, deferredHostSearch]);
 
   const targetIds = useMemo(
-    () => (selectedIds.length > 0 ? selectedIds : (hostSearch.trim() ? filteredRows : rows).map((r) => r.id)),
-    [selectedIds, hostSearch, filteredRows, rows]
+    () => (selectedIds.length > 0 ? selectedIds : (deferredHostSearch.trim() ? filteredRows : rows).map((r) => r.id)),
+    [selectedIds, deferredHostSearch, filteredRows, rows]
   );
+
+  const refRow = useMemo(
+    () => (refHostId ? rowById.get(Number(refHostId)) ?? undefined : undefined),
+    [rowById, refHostId]
+  );
+
+  const refSettingsFindings = useMemo(
+    () => (refRow?.profile?.findings || []).filter((f) => f.key && f.recommended),
+    [refRow?.profile?.findings]
+  );
+
+  const freeOptKeys = useMemo(() => {
+    const usedOptKeys = new Set(profSettingsRows.map((r) => r.k));
+    return allKeys.filter((k) => !usedOptKeys.has(k));
+  }, [allKeys, profSettingsRows]);
+
+  const activeFindings = useMemo(
+    () => (Array.isArray(activeHost?.profile?.findings) ? activeHost!.profile!.findings! : []),
+    [activeHost?.profile?.findings]
+  );
+
+  const activeChanges = useMemo(
+    () => normalizeTuningChanges(activeHost?.tuning?.changes),
+    [activeHost?.tuning?.changes]
+  );
+
+  const activeSysctlEntries = useMemo(() => {
+    const entries = Object.entries(activeHost?.profile?.metrics?.sysctl || {});
+    const q = deferredSysctlFilter.trim().toLowerCase();
+    if (!q) return entries;
+    return entries.filter(([k, v]) => `${k} ${v}`.toLowerCase().includes(q));
+  }, [activeHost?.profile?.metrics?.sysctl, deferredSysctlFilter]);
+
+  const modalSysctlData = useMemo(() => {
+    const raw = inspectModalRow?.profile?.metrics?.sysctl;
+    if (!raw) return { totalCount: 0, entries: [] as [string, string][] };
+    const allEntries = Object.entries(raw);
+    const mq = deferredModalSysctlFilter.trim().toLowerCase();
+    const entries = mq
+      ? allEntries.filter(([k, v]) => `${k} ${v}`.toLowerCase().includes(mq))
+      : allEntries;
+    return { totalCount: allEntries.length, entries };
+  }, [inspectModalRow?.profile?.metrics?.sysctl, deferredModalSysctlFilter]);
+
+  const activeRunningHosts = useMemo(
+    () =>
+      rows.filter((r) => {
+        const pSt = String(r.profile?.status || '').toUpperCase();
+        const tSt = String(r.tuning?.status || '').toUpperCase();
+        return (
+          ['RUNNING', 'PENDING', 'WAITING_HOST_KEY'].includes(pSt) ||
+          ['RUNNING', 'PENDING', 'WAITING_HOST_KEY'].includes(tSt)
+        );
+      }),
+    [rows]
+  );
+
+  const filteredHistory = useMemo(() => {
+    const hist = data?.history || [];
+    const q = deferredHistorySearch.trim().toLowerCase();
+    if (!q) return hist;
+    return hist.filter((h) => {
+      const chKeys = normalizeTuningChanges(h.changes)
+        .map((c) => `${c.key} ${c.previous || ''} ${c.applied || ''}`)
+        .join(' ');
+      return `${h.generatorName} ${h.status} ${h.appliedBy} ${h.error || ''} ${chKeys}`.toLowerCase().includes(q);
+    });
+  }, [data?.history, deferredHistorySearch]);
 
   const showProfileMessages = (res: { messages?: string[] }, requestedCount: number, fallback: string) => {
     const msgs = res.messages || [];
@@ -506,6 +689,14 @@ export function TuningPage(): React.ReactElement {
     onError: (e: Error) => toast.error(e.message),
   });
 
+  const handleSelectHost = useCallback((id: number) => {
+    setActiveHostId(id);
+  }, []);
+
+  const toggleOne = useCallback((id: number) => {
+    setSelectedIds((prev) => (prev.includes(id) ? prev.filter((x) => x !== id) : [...prev, id]));
+  }, []);
+
   const openOptCreatorFromHost = (hostRow?: TuningRow | null) => {
     setEditingOptId(null);
     const src = hostRow || profiledRows[0];
@@ -544,17 +735,16 @@ export function TuningPage(): React.ReactElement {
 
   if (isLoading && !data) return <Spinner label="Загрузка тюнинга хостов…" />;
 
-  const allSelected = filteredRows.length > 0 && filteredRows.every((r) => selectedIds.includes(r.id));
+  const allSelected = filteredRows.length > 0 && filteredRows.every((r) => selectedIdSet.has(r.id));
 
-  const toggleOne = (id: number) => {
-    setSelectedIds((prev) => (prev.includes(id) ? prev.filter((x) => x !== id) : [...prev, id]));
+  const describeHostIds = (ids: number[]): string[] => {
+    const out: string[] = [];
+    for (const id of ids) {
+      const r = rowById.get(id);
+      if (r) out.push(`${r.name} (${r.host})`);
+    }
+    return out;
   };
-
-  const describeHostIds = (ids: number[]): string[] =>
-    ids
-      .map((id) => rows.find((r) => r.id === id))
-      .filter((r): r is TuningRow => Boolean(r))
-      .map((r) => `${r.name} (${r.host})`);
 
   const handleRollbackAll = async () => {
     const tunedHosts = rows.filter((r) => r.tuned).map((r) => `${r.name} (${r.host})`);
@@ -568,29 +758,6 @@ export function TuningPage(): React.ReactElement {
     if (ok) rollbackAllMut.mutate();
   };
 
-  const refRow = rows.find((r) => String(r.id) === refHostId);
-  const refSettingsFindings = (refRow?.profile?.findings || []).filter((f) => f.key && f.recommended);
-
-  const usedOptKeys = new Set(profSettingsRows.map((r) => r.k));
-  const freeOptKeys = allKeys.filter((k) => !usedOptKeys.has(k));
-
-  const activeFindings = Array.isArray(activeHost?.profile?.findings) ? activeHost!.profile!.findings! : [];
-  const activeChanges = normalizeTuningChanges(activeHost?.tuning?.changes);
-  const activeSysctlEntries = Object.entries(activeHost?.profile?.metrics?.sysctl || {}).filter(([k, v]) => {
-    const q = sysctlFilter.trim().toLowerCase();
-    if (!q) return true;
-    return `${k} ${v}`.toLowerCase().includes(q);
-  });
-
-  const activeRunningHosts = rows.filter((r) => {
-    const pSt = String(r.profile?.status || '').toUpperCase();
-    const tSt = String(r.tuning?.status || '').toUpperCase();
-    return (
-      ['RUNNING', 'PENDING', 'WAITING_HOST_KEY'].includes(pSt) ||
-      ['RUNNING', 'PENDING', 'WAITING_HOST_KEY'].includes(tSt)
-    );
-  });
-
   const anyKernelMutPending =
     profileMut.isPending ||
     applyMut.isPending ||
@@ -598,15 +765,6 @@ export function TuningPage(): React.ReactElement {
     rollbackMut.isPending ||
     rollbackAllMut.isPending ||
     applyOptMut.isPending;
-
-  const filteredHistory = (data?.history || []).filter((h) => {
-    const q = historySearch.trim().toLowerCase();
-    if (!q) return true;
-    const chKeys = normalizeTuningChanges(h.changes)
-      .map((c) => `${c.key} ${c.previous || ''} ${c.applied || ''}`)
-      .join(' ');
-    return `${h.generatorName} ${h.status} ${h.appliedBy} ${h.error || ''} ${chKeys}`.toLowerCase().includes(q);
-  });
 
   return (
     <div className="space-y-4">
@@ -945,7 +1103,7 @@ export function TuningPage(): React.ReactElement {
                               const visSet = new Set(filteredRows.map((r) => r.id));
                               setSelectedIds((prev) => prev.filter((id) => !visSet.has(id)));
                             } else {
-                              const next = new Set(selectedIds);
+                              const next = new Set(selectedIdSet);
                               filteredRows.forEach((r) => next.add(r.id));
                               setSelectedIds(Array.from(next));
                             }
@@ -961,99 +1119,16 @@ export function TuningPage(): React.ReactElement {
                     </tr>
                   </thead>
                   <tbody className="divide-y divide-slate-100 dark:divide-[#1e283c]">
-                    {filteredRows.map((r) => {
-                      const gst = genStatusMeta(r.status);
-                      const findings = Array.isArray(r.profile?.findings) ? r.profile!.findings! : [];
-                      const critCount = findings.filter((f) => f.severity === 'CRIT').length;
-                      const warnCount = findings.filter((f) => f.severity === 'WARN').length;
-                      const isInspected = activeHost?.id === r.id;
-
-                      return (
-                        <tr
-                          key={r.id}
-                          onClick={() => setActiveHostId(r.id)}
-                          className={cn(
-                            'cursor-pointer transition-colors',
-                            isInspected
-                              ? 'bg-indigo-50/60 dark:bg-indigo-500/12'
-                              : 'hover:bg-slate-50/70 dark:hover:bg-[#151d2c]/70'
-                          )}
-                        >
-                          <td className="px-3.5 py-2.5" onClick={(e) => e.stopPropagation()}>
-                            <input
-                              type="checkbox"
-                              checked={selectedIds.includes(r.id)}
-                              onChange={() => toggleOne(r.id)}
-                              className="rounded border-slate-300"
-                            />
-                          </td>
-                          <td className="px-3 py-2.5">
-                            <div className="font-semibold text-slate-900 dark:text-slate-100">{r.name}</div>
-                            <div className="text-xs font-mono text-slate-500 dark:text-slate-400">{r.host}</div>
-                          </td>
-                          <td className="px-3 py-2.5">
-                            <Badge variant={gst.variant} dot>
-                              {gst.label}
-                            </Badge>
-                          </td>
-                          <td className="px-3 py-2.5 text-xs">
-                            {r.profile ? (
-                              <div>
-                                <Badge
-                                  variant={
-                                    r.profile.status === 'DONE'
-                                      ? 'success'
-                                      : r.profile.status === 'RUNNING'
-                                        ? 'info'
-                                        : 'danger'
-                                  }
-                                  dot={r.profile.status === 'RUNNING'}
-                                  pulse={r.profile.status === 'RUNNING'}
-                                >
-                                  {r.profile.status}
-                                </Badge>
-                                <div className="text-[11px] text-slate-400 mt-0.5 tabular-nums">
-                                  {fmtDateTime(r.profile.startedAt)}
-                                </div>
-                              </div>
-                            ) : (
-                              <span className="text-slate-400">Нет замера</span>
-                            )}
-                          </td>
-                          <td className="px-3 py-2.5 text-xs">
-                            {findings.length > 0 ? (
-                              <div className="flex flex-wrap gap-1">
-                                {critCount > 0 && <Badge variant="danger">CRIT {critCount}</Badge>}
-                                {warnCount > 0 && <Badge variant="warning">WARN {warnCount}</Badge>}
-                                {critCount === 0 && warnCount === 0 && (
-                                  <Badge variant="info">INFO {findings.length}</Badge>
-                                )}
-                              </div>
-                            ) : r.profile?.status === 'DONE' ? (
-                              <span className="text-emerald-600 dark:text-emerald-400 font-medium">Оптимально</span>
-                            ) : (
-                              <span className="text-slate-400">—</span>
-                            )}
-                          </td>
-                          <td className="px-3.5 py-2.5 text-xs">
-                            {r.tuned ? (
-                              <div>
-                                <Badge variant="success" dot>
-                                  Применён
-                                </Badge>
-                                <div className="text-[11px] text-slate-400 mt-0.5 tabular-nums">
-                                  {fmtDateTime(r.tuning?.appliedAt)}
-                                </div>
-                              </div>
-                            ) : r.tuning?.status === 'ROLLED_BACK' ? (
-                              <Badge variant="neutral">Откачен</Badge>
-                            ) : (
-                              <span className="text-slate-400">Нет</span>
-                            )}
-                          </td>
-                        </tr>
-                      );
-                    })}
+                    {filteredRows.map((r) => (
+                      <TuningHostRow
+                        key={r.id}
+                        r={r}
+                        isSelected={selectedIdSet.has(r.id)}
+                        isInspected={activeHost?.id === r.id}
+                        onSelectHost={handleSelectHost}
+                        onToggleSelect={toggleOne}
+                      />
+                    ))}
                   </tbody>
                 </table>
               </div>
@@ -1373,7 +1448,7 @@ export function TuningPage(): React.ReactElement {
                           {activeSysctlEntries.map(([k, v]) => (
                             <div
                               key={k}
-                              className="px-2.5 py-1.5 flex items-center justify-between gap-2 font-mono text-[11px]"
+                              className="cv-row px-2.5 py-1.5 flex items-center justify-between gap-2 font-mono text-[11px]"
                             >
                               <span className="text-slate-600 dark:text-slate-300 truncate">{k}</span>
                               <span className="font-semibold text-slate-900 dark:text-slate-100 tabular-nums shrink-0">
@@ -1661,7 +1736,7 @@ export function TuningPage(): React.ReactElement {
                     const isExpanded = Boolean(expandedHistoryIds[h.id]);
                     const shownChanges = isExpanded ? chList : chList.slice(0, 6);
                     return (
-                      <tr key={h.id} className="text-xs align-top hover:bg-slate-50/70 dark:hover:bg-[#151d2c]/70">
+                      <tr key={h.id} className="cv-row text-xs align-top hover:bg-slate-50/70 dark:hover:bg-[#151d2c]/70">
                         <td className="px-4 py-2.5 text-slate-500 dark:text-slate-400 whitespace-nowrap tabular-nums">
                           {fmtDateTime(h.appliedAt)}
                         </td>
@@ -1733,16 +1808,16 @@ export function TuningPage(): React.ReactElement {
       )}
 
       {/* Полный модальный отчёт профилирования хоста */}
-      <Modal
-        open={!!inspectModalRow}
-        onClose={() => {
-          setInspectModalRowId(null);
-          setModalSysctlFilter('');
-        }}
-        title={`Профиль ОС генератора — ${inspectModalRow?.name || ''} (${inspectModalRow?.host || ''})`}
-        maxWidth="max-w-4xl"
-      >
-        {inspectModalRow && (
+      {inspectModalRow && (
+        <Modal
+          open={true}
+          onClose={() => {
+            setInspectModalRowId(null);
+            setModalSysctlFilter('');
+          }}
+          title={`Профиль ОС генератора — ${inspectModalRow.name} (${inspectModalRow.host})`}
+          maxWidth="max-w-4xl"
+        >
           <div className="space-y-4 text-xs">
             {inspectModalRow.profile?.error && (
               <div className="flex items-start gap-2 rounded-xl border border-rose-200 bg-rose-50 px-3.5 py-2.5 text-rose-800 dark:border-rose-500/35 dark:bg-rose-500/10 dark:text-rose-200">
@@ -1870,67 +1945,61 @@ export function TuningPage(): React.ReactElement {
               </div>
             )}
 
-            {inspectModalRow.profile?.metrics?.sysctl &&
-              Object.keys(inspectModalRow.profile.metrics.sysctl).length > 0 &&
-              (() => {
-                const allModalEntries = Object.entries(inspectModalRow.profile!.metrics!.sysctl!);
-                const mq = modalSysctlFilter.trim().toLowerCase();
-                const shownModalEntries = mq
-                  ? allModalEntries.filter(([k, v]) => `${k} ${v}`.toLowerCase().includes(mq))
-                  : allModalEntries;
-                return (
-                  <details className="rounded-xl border border-slate-200 overflow-hidden dark:border-[#232e44]">
-                    <summary className="px-3 py-2 bg-slate-50 font-semibold text-slate-700 cursor-pointer dark:bg-[#0e1420] dark:text-slate-200">
-                      Текущие значения sysctl на хосте ({allModalEntries.length})
-                    </summary>
-                    <div className="p-2 border-b border-slate-100 dark:border-[#1e283c] bg-white dark:bg-[#111723]">
-                      <div className="relative">
-                        <Search className="h-3.5 w-3.5 text-slate-400 absolute left-2.5 top-1/2 -translate-y-1/2 pointer-events-none" />
-                        <Input
-                          value={modalSysctlFilter}
-                          onChange={(e) => setModalSysctlFilter(e.target.value)}
-                          onKeyDown={(e) => {
-                            if (e.key === 'Escape' && modalSysctlFilter) {
-                              e.preventDefault();
-                              e.stopPropagation();
-                              setModalSysctlFilter('');
-                            }
-                          }}
-                          placeholder="Фильтр по ключу или значению sysctl…"
-                          className="pl-8 pr-7 h-7 text-xs font-mono"
-                        />
-                        {modalSysctlFilter && (
-                          <button
-                            type="button"
-                            onClick={() => setModalSysctlFilter('')}
-                            title="Очистить фильтр (Esc)"
-                            className="absolute right-2 top-1/2 -translate-y-1/2 text-slate-400 hover:text-slate-600 dark:hover:text-slate-200 cursor-pointer"
-                          >
-                            <X className="h-3.5 w-3.5" />
-                          </button>
-                        )}
-                      </div>
-                    </div>
-                    {shownModalEntries.length === 0 ? (
-                      <div className="py-4 text-center space-y-2 text-slate-400">
-                        <div>Ключи по запросу «{modalSysctlFilter}» не найдены</div>
-                        <Button variant="outline" size="xs" onClick={() => setModalSysctlFilter('')}>
-                          Сбросить фильтр
-                        </Button>
-                      </div>
-                    ) : (
-                      <div className="max-h-56 overflow-y-auto divide-y divide-slate-100 dark:divide-[#1e283c]">
-                        {shownModalEntries.map(([k, v]) => (
-                          <div key={k} className="px-3 py-1.5 flex items-center justify-between font-mono text-[11px]">
-                            <span className="text-slate-700 dark:text-slate-300">{k}</span>
-                            <span className="text-slate-900 dark:text-slate-100 font-semibold tabular-nums">{v}</span>
-                          </div>
-                        ))}
-                      </div>
+            {modalSysctlData.totalCount > 0 && (
+              <details className="rounded-xl border border-slate-200 overflow-hidden dark:border-[#232e44]">
+                <summary className="px-3 py-2 bg-slate-50 font-semibold text-slate-700 cursor-pointer dark:bg-[#0e1420] dark:text-slate-200">
+                  Текущие значения sysctl на хосте ({modalSysctlData.totalCount})
+                </summary>
+                <div className="p-2 border-b border-slate-100 dark:border-[#1e283c] bg-white dark:bg-[#111723]">
+                  <div className="relative">
+                    <Search className="h-3.5 w-3.5 text-slate-400 absolute left-2.5 top-1/2 -translate-y-1/2 pointer-events-none" />
+                    <Input
+                      value={modalSysctlFilter}
+                      onChange={(e) => setModalSysctlFilter(e.target.value)}
+                      onKeyDown={(e) => {
+                        if (e.key === 'Escape' && modalSysctlFilter) {
+                          e.preventDefault();
+                          e.stopPropagation();
+                          setModalSysctlFilter('');
+                        }
+                      }}
+                      placeholder="Фильтр по ключу или значению sysctl…"
+                      className="pl-8 pr-7 h-7 text-xs font-mono"
+                    />
+                    {modalSysctlFilter && (
+                      <button
+                        type="button"
+                        onClick={() => setModalSysctlFilter('')}
+                        title="Очистить фильтр (Esc)"
+                        className="absolute right-2 top-1/2 -translate-y-1/2 text-slate-400 hover:text-slate-600 dark:hover:text-slate-200 cursor-pointer"
+                      >
+                        <X className="h-3.5 w-3.5" />
+                      </button>
                     )}
-                  </details>
-                );
-              })()}
+                  </div>
+                </div>
+                {modalSysctlData.entries.length === 0 ? (
+                  <div className="py-4 text-center space-y-2 text-slate-400">
+                    <div>Ключи по запросу «{modalSysctlFilter}» не найдены</div>
+                    <Button variant="outline" size="xs" onClick={() => setModalSysctlFilter('')}>
+                      Сбросить фильтр
+                    </Button>
+                  </div>
+                ) : (
+                  <div className="max-h-56 overflow-y-auto divide-y divide-slate-100 dark:divide-[#1e283c]">
+                    {modalSysctlData.entries.map(([k, v]) => (
+                      <div
+                        key={k}
+                        className="cv-row px-3 py-1.5 flex items-center justify-between font-mono text-[11px]"
+                      >
+                        <span className="text-slate-700 dark:text-slate-300">{k}</span>
+                        <span className="text-slate-900 dark:text-slate-100 font-semibold tabular-nums">{v}</span>
+                      </div>
+                    ))}
+                  </div>
+                )}
+              </details>
+            )}
 
             {inspectModalRow.tuning?.changes &&
               (() => {
@@ -1974,219 +2043,219 @@ export function TuningPage(): React.ReactElement {
                 );
               })()}
           </div>
-        )}
-      </Modal>
+        </Modal>
+      )}
 
       {/* Конструктор / редактор профиля оптимизации ОС */}
-      <Modal
-        open={optEditorOpen}
-        onClose={() => setOptEditorOpen(false)}
-        title={
-          editingOptId
-            ? `Редактирование профиля оптимизации #${editingOptId}`
-            : 'Новый профиль оптимизации ОС'
-        }
-        maxWidth="max-w-3xl"
-        footer={
-          <>
-            <Button variant="outline" size="sm" onClick={() => setOptEditorOpen(false)}>
-              Отмена
-            </Button>
-            <Button
-              type="submit"
-              form="opt-profile-editor-form"
-              size="sm"
-              disabled={!profName.trim() || profSettingsRows.length === 0}
-              loading={saveOptMut.isPending}
-            >
-              {editingOptId ? 'Сохранить изменения' : 'Создать профиль'}
-            </Button>
-          </>
-        }
-      >
-        <form
-          id="opt-profile-editor-form"
-          onSubmit={(e) => {
-            e.preventDefault();
-            if (!profName.trim() || profSettingsRows.length === 0 || saveOptMut.isPending) return;
-            saveOptMut.mutate();
-          }}
-          className="space-y-3.5 text-xs"
+      {optEditorOpen && (
+        <Modal
+          open={true}
+          onClose={() => setOptEditorOpen(false)}
+          title={
+            editingOptId
+              ? `Редактирование профиля оптимизации #${editingOptId}`
+              : 'Новый профиль оптимизации ОС'
+          }
+          maxWidth="max-w-3xl"
+          footer={
+            <>
+              <Button variant="outline" size="sm" onClick={() => setOptEditorOpen(false)}>
+                Отмена
+              </Button>
+              <Button
+                type="submit"
+                form="opt-profile-editor-form"
+                size="sm"
+                disabled={!profName.trim() || profSettingsRows.length === 0}
+                loading={saveOptMut.isPending}
+              >
+                {editingOptId ? 'Сохранить изменения' : 'Создать профиль'}
+              </Button>
+            </>
+          }
         >
-          <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
-            <div>
-              <label className="block font-medium text-slate-700 dark:text-slate-300 mb-1">Название профиля *</label>
-              <Input
-                value={profName}
-                onChange={(e) => setProfName(e.target.value)}
-                placeholder="High-RPS 10Gbps Linux"
-              />
-            </div>
-            <div>
-              <label className="block font-medium text-slate-700 dark:text-slate-300 mb-1">Описание</label>
-              <Input
-                value={profDesc}
-                onChange={(e) => setProfDesc(e.target.value)}
-                placeholder="Оптимальные буферы TCP и порты для генераторов"
-              />
-            </div>
-          </div>
-
-          {!editingOptId && profiledRows.length > 0 && (
-            <div className="flex flex-wrap items-center gap-2 rounded-lg border border-slate-200 bg-slate-50 px-3 py-2 dark:border-[#232e44] dark:bg-[#0e1420]">
-              <span className="text-slate-600 dark:text-slate-300">Заполнить из рекомендаций хоста:</span>
-              <Select
-                value=""
-                onChange={(e) => {
-                  const hr = profiledRows.find((x) => String(x.id) === e.target.value);
-                  if (!hr) return;
-                  const recs = (hr.profile?.findings || [])
-                    .filter((f) => f.key && f.recommended)
-                    .map((f) => ({ k: f.key!, v: f.recommended! }));
-                  if (recs.length > 0) {
-                    setProfSettingsRows(recs);
-                    toast.info(`Загружено рекомендаций: ${recs.length}`);
-                  } else {
-                    toast.info('На этом хосте нет рекомендаций sysctl');
-                  }
-                }}
-                className="h-7 text-xs w-56"
-              >
-                <option value="">— выбрать хост —</option>
-                {profiledRows.map((r) => (
-                  <option key={r.id} value={r.id}>
-                    {r.name} ({r.host})
-                  </option>
-                ))}
-              </Select>
-            </div>
-          )}
-
-          <div className="space-y-2 max-h-72 overflow-y-auto rounded-xl border border-slate-200 p-2.5 bg-slate-50/50 dark:border-[#232e44] dark:bg-[#0e1420]">
-            {profSettingsRows.map((row, idx) => (
-              <div
-                key={row.k}
-                className="flex flex-wrap items-center gap-2 rounded-lg bg-white border border-slate-200 px-2.5 py-1.5 dark:bg-[#131a28] dark:border-[#243047]"
-              >
-                <div className="min-w-[210px] flex-1">
-                  <div className="font-mono font-semibold text-slate-800 dark:text-slate-100">{row.k}</div>
-                  {keyDesc[row.k] && (
-                    <div className="text-[10px] text-slate-400">{keyDesc[row.k]}</div>
-                  )}
-                </div>
-
-                {row.k === 'sys.thp' ? (
-                  <Select
-                    value={row.v}
-                    onChange={(e) =>
-                      setProfSettingsRows((prev) =>
-                        prev.map((it, i) => (i === idx ? { ...it, v: e.target.value } : it))
-                      )
-                    }
-                    className="h-7 w-40 font-mono text-xs"
-                  >
-                    <option value="never">never</option>
-                    <option value="madvise">madvise</option>
-                    <option value="always">always</option>
-                  </Select>
-                ) : row.k === 'sys.cpu_governor' ? (
-                  <Select
-                    value={row.v}
-                    onChange={(e) =>
-                      setProfSettingsRows((prev) =>
-                        prev.map((it, i) => (i === idx ? { ...it, v: e.target.value } : it))
-                      )
-                    }
-                    className="h-7 w-40 font-mono text-xs"
-                  >
-                    <option value="performance">performance</option>
-                    <option value="schedutil">schedutil</option>
-                    <option value="ondemand">ondemand</option>
-                    <option value="powersave">powersave</option>
-                  </Select>
-                ) : (
-                  <Input
-                    value={row.v}
-                    onChange={(e) =>
-                      setProfSettingsRows((prev) =>
-                        prev.map((it, i) => (i === idx ? { ...it, v: e.target.value } : it))
-                      )
-                    }
-                    placeholder="Значение (например 65535)"
-                    className="h-7 w-48 font-mono text-xs"
-                  />
-                )}
-
-                <button
-                  type="button"
-                  onClick={() => setProfSettingsRows((prev) => prev.filter((_, i) => i !== idx))}
-                  className="text-slate-400 hover:text-rose-600 cursor-pointer"
-                >
-                  <X className="h-3.5 w-3.5" />
-                </button>
+          <form
+            id="opt-profile-editor-form"
+            onSubmit={(e) => {
+              e.preventDefault();
+              if (!profName.trim() || profSettingsRows.length === 0 || saveOptMut.isPending) return;
+              saveOptMut.mutate();
+            }}
+            className="space-y-3.5 text-xs"
+          >
+            <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
+              <div>
+                <label className="block font-medium text-slate-700 dark:text-slate-300 mb-1">Название профиля *</label>
+                <Input
+                  value={profName}
+                  onChange={(e) => setProfName(e.target.value)}
+                  placeholder="High-RPS 10Gbps Linux"
+                />
               </div>
-            ))}
-          </div>
+              <div>
+                <label className="block font-medium text-slate-700 dark:text-slate-300 mb-1">Описание</label>
+                <Input
+                  value={profDesc}
+                  onChange={(e) => setProfDesc(e.target.value)}
+                  placeholder="Оптимальные буферы TCP и порты для генераторов"
+                />
+              </div>
+            </div>
 
-          {freeOptKeys.length > 0 && (
-            <div className="flex flex-wrap items-center gap-2 pt-1">
-              <Select
-                value={newParamKey}
-                onChange={(e) => {
-                  const k = e.target.value;
-                  setNewParamKey(k);
-                  if (k === 'sys.thp') setNewParamVal('never');
-                  else if (k === 'sys.cpu_governor') setNewParamVal('performance');
-                  else if (k === 'net.ipv4.ip_local_port_range') setNewParamVal('10240 65535');
-                  else if (k === 'net.ipv4.tcp_tw_reuse') setNewParamVal('1');
-                  else setNewParamVal('');
-                }}
-                className="h-8 flex-1 text-xs font-mono"
-              >
-                <option value="">+ Добавить параметр ядра из белого списка…</option>
-                {freeOptKeys.map((k) => (
-                  <option key={k} value={k}>
-                    {k} {keyDesc[k] ? `— ${keyDesc[k]}` : ''}
-                  </option>
-                ))}
-              </Select>
-              {newParamKey && (
-                <>
-                  <Input
-                    value={newParamVal}
-                    onChange={(e) => setNewParamVal(e.target.value)}
-                    onKeyDown={(e) => {
-                      if (e.key === 'Enter') {
-                        e.preventDefault();
+            {!editingOptId && profiledRows.length > 0 && (
+              <div className="flex flex-wrap items-center gap-2 rounded-lg border border-slate-200 bg-slate-50 px-3 py-2 dark:border-[#232e44] dark:bg-[#0e1420]">
+                <span className="text-slate-600 dark:text-slate-300">Заполнить из рекомендаций хоста:</span>
+                <Select
+                  value=""
+                  onChange={(e) => {
+                    const hr = rowById.get(Number(e.target.value));
+                    if (!hr) return;
+                    const recs = (hr.profile?.findings || [])
+                      .filter((f) => f.key && f.recommended)
+                      .map((f) => ({ k: f.key!, v: f.recommended! }));
+                    if (recs.length > 0) {
+                      setProfSettingsRows(recs);
+                      toast.info(`Загружено рекомендаций: ${recs.length}`);
+                    } else {
+                      toast.info('На этом хосте нет рекомендаций sysctl');
+                    }
+                  }}
+                  className="h-7 text-xs w-56"
+                >
+                  <option value="">— выбрать хост —</option>
+                  {profiledRows.map((r) => (
+                    <option key={r.id} value={r.id}>
+                      {r.name} ({r.host})
+                    </option>
+                  ))}
+                </Select>
+              </div>
+            )}
+
+            <div className="space-y-2 max-h-72 overflow-y-auto rounded-xl border border-slate-200 p-2.5 bg-slate-50/50 dark:border-[#232e44] dark:bg-[#0e1420]">
+              {profSettingsRows.map((row, idx) => (
+                <div
+                  key={row.k}
+                  className="flex flex-wrap items-center gap-2 rounded-lg bg-white border border-slate-200 px-2.5 py-1.5 dark:bg-[#131a28] dark:border-[#243047]"
+                >
+                  <div className="min-w-[210px] flex-1">
+                    <div className="font-mono font-semibold text-slate-800 dark:text-slate-100">{row.k}</div>
+                    {keyDesc[row.k] && <div className="text-[10px] text-slate-400">{keyDesc[row.k]}</div>}
+                  </div>
+
+                  {row.k === 'sys.thp' ? (
+                    <Select
+                      value={row.v}
+                      onChange={(e) =>
+                        setProfSettingsRows((prev) =>
+                          prev.map((it, i) => (i === idx ? { ...it, v: e.target.value } : it))
+                        )
+                      }
+                      className="h-7 w-40 font-mono text-xs"
+                    >
+                      <option value="never">never</option>
+                      <option value="madvise">madvise</option>
+                      <option value="always">always</option>
+                    </Select>
+                  ) : row.k === 'sys.cpu_governor' ? (
+                    <Select
+                      value={row.v}
+                      onChange={(e) =>
+                        setProfSettingsRows((prev) =>
+                          prev.map((it, i) => (i === idx ? { ...it, v: e.target.value } : it))
+                        )
+                      }
+                      className="h-7 w-40 font-mono text-xs"
+                    >
+                      <option value="performance">performance</option>
+                      <option value="schedutil">schedutil</option>
+                      <option value="ondemand">ondemand</option>
+                      <option value="powersave">powersave</option>
+                    </Select>
+                  ) : (
+                    <Input
+                      value={row.v}
+                      onChange={(e) =>
+                        setProfSettingsRows((prev) =>
+                          prev.map((it, i) => (i === idx ? { ...it, v: e.target.value } : it))
+                        )
+                      }
+                      placeholder="Значение (например 65535)"
+                      className="h-7 w-48 font-mono text-xs"
+                    />
+                  )}
+
+                  <button
+                    type="button"
+                    onClick={() => setProfSettingsRows((prev) => prev.filter((_, i) => i !== idx))}
+                    className="text-slate-400 hover:text-rose-600 cursor-pointer"
+                  >
+                    <X className="h-3.5 w-3.5" />
+                  </button>
+                </div>
+              ))}
+            </div>
+
+            {freeOptKeys.length > 0 && (
+              <div className="flex flex-wrap items-center gap-2 pt-1">
+                <Select
+                  value={newParamKey}
+                  onChange={(e) => {
+                    const k = e.target.value;
+                    setNewParamKey(k);
+                    if (k === 'sys.thp') setNewParamVal('never');
+                    else if (k === 'sys.cpu_governor') setNewParamVal('performance');
+                    else if (k === 'net.ipv4.ip_local_port_range') setNewParamVal('10240 65535');
+                    else if (k === 'net.ipv4.tcp_tw_reuse') setNewParamVal('1');
+                    else setNewParamVal('');
+                  }}
+                  className="h-8 flex-1 text-xs font-mono"
+                >
+                  <option value="">+ Добавить параметр ядра из белого списка…</option>
+                  {freeOptKeys.map((k) => (
+                    <option key={k} value={k}>
+                      {k} {keyDesc[k] ? `— ${keyDesc[k]}` : ''}
+                    </option>
+                  ))}
+                </Select>
+                {newParamKey && (
+                  <>
+                    <Input
+                      value={newParamVal}
+                      onChange={(e) => setNewParamVal(e.target.value)}
+                      onKeyDown={(e) => {
+                        if (e.key === 'Enter') {
+                          e.preventDefault();
+                          if (!newParamKey || !newParamVal.trim()) return;
+                          setProfSettingsRows((prev) => [...prev, { k: newParamKey, v: newParamVal.trim() }]);
+                          setNewParamKey('');
+                          setNewParamVal('');
+                        }
+                      }}
+                      placeholder="Значение"
+                      className="h-8 w-40 font-mono text-xs"
+                    />
+                    <Button
+                      type="button"
+                      variant="outline"
+                      size="sm"
+                      onClick={() => {
                         if (!newParamKey || !newParamVal.trim()) return;
                         setProfSettingsRows((prev) => [...prev, { k: newParamKey, v: newParamVal.trim() }]);
                         setNewParamKey('');
                         setNewParamVal('');
-                      }
-                    }}
-                    placeholder="Значение"
-                    className="h-8 w-40 font-mono text-xs"
-                  />
-                  <Button
-                    type="button"
-                    variant="outline"
-                    size="sm"
-                    onClick={() => {
-                      if (!newParamKey || !newParamVal.trim()) return;
-                      setProfSettingsRows((prev) => [...prev, { k: newParamKey, v: newParamVal.trim() }]);
-                      setNewParamKey('');
-                      setNewParamVal('');
-                    }}
-                  >
-                    <Plus className="h-3.5 w-3.5" />
-                    Добавить
-                  </Button>
-                </>
-              )}
-            </div>
-          )}
-        </form>
-      </Modal>
+                      }}
+                    >
+                      <Plus className="h-3.5 w-3.5" />
+                      Добавить
+                    </Button>
+                  </>
+                )}
+              </div>
+            )}
+          </form>
+        </Modal>
+      )}
     </div>
   );
 }

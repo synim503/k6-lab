@@ -1,6 +1,6 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { Link, useNavigate, useParams } from 'react-router-dom';
-import { useMutation, useQuery, useQueryClient } from '@tanstack/react-query';
+import { keepPreviousData, useMutation, useQuery, useQueryClient } from '@tanstack/react-query';
 import {
   CategoryScale,
   Chart as ChartJS,
@@ -13,7 +13,7 @@ import {
   type ChartOptions,
 } from 'chart.js';
 import { Line } from 'react-chartjs-2';
-import { apiFetch, apiUpload } from '@/lib/api';
+import { apiFetch, apiUploadWithProgress } from '@/lib/api';
 import {
   Badge,
   Button,
@@ -139,6 +139,7 @@ function ScriptDetailPageInner() {
   const [uploadOpen, setUploadOpen] = useState(false);
   const [uploadDragOver, setUploadDragOver] = useState(false);
   const [uploadError, setUploadError] = useState<string | null>(null);
+  const [uploadPct, setUploadPct] = useState<number | null>(null);
   const [gitOpen, setGitOpen] = useState(false);
   const [gitImportError, setGitImportError] = useState<string | null>(null);
 
@@ -167,13 +168,14 @@ function ScriptDetailPageInner() {
     isError,
     error,
     refetch,
-  } = useQuery({
+  } = useQuery<any>({
     queryKey: ['script', id, page, size, statusFilter],
-    queryFn: () => {
+    queryFn: ({ signal }) => {
       const sp = new URLSearchParams({ page: String(page), size: String(size) });
       if (statusFilter) sp.set('status', statusFilter);
-      return apiFetch(`/api/v1/scripts/${id}?${sp.toString()}`);
+      return apiFetch(`/api/v1/scripts/${id}?${sp.toString()}`, { signal });
     },
+    placeholderData: keepPreviousData,
     refetchInterval: (query) => (hasActiveScriptRuns(query.state.data) ? 5000 : 30_000),
     refetchIntervalInBackground: false,
   });
@@ -187,15 +189,18 @@ function ScriptDetailPageInner() {
     prevScriptActiveRef.current = isScriptActive;
   }, [isScriptActive, qc, id]);
 
+  // Тренды агрегируют только завершённые прогоны — не опрашиваем их каждые 15с во время активного прогона
+  // (они автоматически инвалидируются в момент завершения активного прогона выше).
   const { data: trendsData, isLoading: trendsLoading } = useQuery<ScriptTrendsResponse>({
     queryKey: ['script-trends', id, trendProfile],
-    queryFn: () => {
+    queryFn: ({ signal }) => {
       const sp = new URLSearchParams({ limit: '30' });
       if (trendProfile) sp.set('profileName', trendProfile);
-      return apiFetch(`/api/v1/scripts/${id}/trends?${sp.toString()}`);
+      return apiFetch(`/api/v1/scripts/${id}/trends?${sp.toString()}`, { signal });
     },
     enabled: Boolean(id),
-    refetchInterval: isScriptActive ? 15_000 : false,
+    placeholderData: keepPreviousData,
+    refetchInterval: false,
     refetchIntervalInBackground: false,
   });
 
@@ -610,9 +615,47 @@ function ScriptDetailPageInner() {
     setUpFile(f);
   };
 
-  if (isLoading) return <Spinner label="Загрузка скрипта…" />;
+  const latestEntrypoint = data?.latestVersion?.entrypoint || '';
 
-  if (isError || !data) {
+  const openUploadModal = useCallback(() => {
+    setUploadError(null);
+    setUpFile(null);
+    setUpEntry(latestEntrypoint);
+    setUpComment('');
+    setUploadPct(null);
+    setUploadOpen(true);
+  }, [latestEntrypoint]);
+
+  const headScript = useMemo(() => {
+    if (!data?.script) return null;
+    return {
+      ...data.script,
+      latestVersion: data.latestVersion ?? null,
+      hasActiveRun: isScriptActive,
+    };
+  }, [data?.script, data?.latestVersion, isScriptActive]);
+
+  const headRightActions = useMemo(() => {
+    if (!canEdit || !data?.script) return undefined;
+    return (
+      <div className="flex flex-wrap items-center gap-1.5">
+        <Button variant="outline" size="sm" onClick={openUploadModal}>
+          <FileUp className="h-3.5 w-3.5" />
+          <span className="hidden sm:inline">Новая версия</span>
+        </Button>
+        <Link to={`/scripts/${data.script.id}/run`}>
+          <Button variant="primary" size="sm">
+            <Play className="h-3.5 w-3.5 fill-current" />
+            Запустить
+          </Button>
+        </Link>
+      </div>
+    );
+  }, [canEdit, data?.script, openUploadModal]);
+
+  if (isLoading && !data) return <Spinner label="Загрузка скрипта…" />;
+
+  if (isError && !data) {
     return (
       <Card>
         <EmptyState
@@ -638,6 +681,8 @@ function ScriptDetailPageInner() {
     );
   }
 
+  if (!data || !headScript) return <Spinner label="Загрузка скрипта…" />;
+
   const {
     script,
     latestVersion,
@@ -654,7 +699,6 @@ function ScriptDetailPageInner() {
 
   const enabledOpsCount = activeOperations.filter((o: any) => o.enabled !== false).length;
 
-  // Объединяем недавние профили и ещё не запускавшиеся профили для быстрого запуска
   const quickProfiles = (() => {
     const seen = new Set<number>();
     const out: any[] = [];
@@ -673,7 +717,6 @@ function ScriptDetailPageInner() {
     return out;
   })();
 
-  // Удобный выбор последних 2 прогонов для сравнения (предпочитаем завершённые)
   const runItems: any[] = runs?.items || [];
   const latestTwoComparableIds: number[] = (() => {
     const terminal = runItems.filter((r) => TERMINAL_RUN_STATUSES.has(String(r.status || '')));
@@ -693,14 +736,6 @@ function ScriptDetailPageInner() {
         );
       })
     : activeOperations;
-
-  const openUploadModal = () => {
-    setUploadError(null);
-    setUpFile(null);
-    setUpEntry(latestVersion?.entrypoint || '');
-    setUpComment('');
-    setUploadOpen(true);
-  };
 
   const openGitImportModal = () => {
     if (!gitRepos.length) {
@@ -722,25 +757,7 @@ function ScriptDetailPageInner() {
 
   return (
     <div className="space-y-4">
-      <ScriptHead
-        script={script}
-        rightActions={
-          canEdit ? (
-            <div className="flex flex-wrap items-center gap-1.5">
-              <Button variant="outline" size="sm" onClick={openUploadModal}>
-                <FileUp className="h-3.5 w-3.5" />
-                <span className="hidden sm:inline">Новая версия</span>
-              </Button>
-              <Link to={`/scripts/${script.id}/run`}>
-                <Button variant="primary" size="sm">
-                  <Play className="h-3.5 w-3.5 fill-current" />
-                  Запустить
-                </Button>
-              </Link>
-            </div>
-          ) : undefined
-        }
-      />
+      <ScriptHead script={headScript} rightActions={headRightActions} />
 
       {/* Активный прогон */}
       {activeRuns.length > 0 && (
@@ -964,8 +981,8 @@ function ScriptDetailPageInner() {
                 gitSyncNote.tone === 'danger'
                   ? 'text-rose-700 dark:text-rose-300'
                   : gitSyncNote.tone === 'success'
-                  ? 'text-emerald-700 dark:text-emerald-300'
-                  : 'text-slate-600 dark:text-slate-300'
+                    ? 'text-emerald-700 dark:text-emerald-300'
+                    : 'text-slate-600 dark:text-slate-300'
               )}
             >
               <div className="flex items-center gap-1.5 min-w-0">
@@ -1077,8 +1094,8 @@ function ScriptDetailPageInner() {
                     {singleTrendPoint.avgRps != null && singleTrendPoint.p95Ms != null
                       ? `, p95 ${Math.round(Number(singleTrendPoint.p95Ms))} мс)`
                       : singleTrendPoint.avgRps != null
-                      ? ')'
-                      : ''}
+                        ? ')'
+                        : ''}
                     .
                   </span>
                 ) : trendProfile ? (
@@ -1142,9 +1159,7 @@ function ScriptDetailPageInner() {
         <div className="sticky top-14 z-30 rounded-xl border border-indigo-300 dark:border-indigo-500/40 bg-indigo-50/95 dark:bg-[#141c2e]/95 backdrop-blur px-4 py-2 shadow-sm flex flex-wrap items-center justify-between gap-3">
           <div className="flex flex-wrap items-center gap-2 text-xs">
             <GitCompare className="h-4 w-4 text-indigo-600 dark:text-indigo-400 shrink-0" />
-            <span className="font-semibold text-slate-900 dark:text-slate-100">
-              Выбрано для сравнения:
-            </span>
+            <span className="font-semibold text-slate-900 dark:text-slate-100">Выбрано для сравнения:</span>
             <div className="flex flex-wrap items-center gap-1">
               {selectedRunIds.map((sid) => (
                 <span
@@ -1678,7 +1693,7 @@ function ScriptDetailPageInner() {
         </CardBody>
       </Card>
 
-      {/* Модалка загрузки новой версии с Drag & Drop */}
+      {/* Модалка загрузки новой версии с Drag & Drop и прогрессом */}
       <Modal open={uploadOpen} onClose={() => setUploadOpen(false)} title="Загрузить новую версию">
         <form
           className="space-y-3"
@@ -1690,13 +1705,20 @@ function ScriptDetailPageInner() {
               return;
             }
             setUploading(true);
+            setUploadPct(0);
             setUploadError(null);
             try {
               const fd = new FormData();
               fd.append('file', upFile);
               fd.append('entrypoint', upEntry.trim());
               fd.append('comment', upComment);
-              const res = await apiUpload(`/api/v1/scripts/${script.id}/versions`, fd);
+              const res = await apiUploadWithProgress(`/api/v1/scripts/${script.id}/versions`, fd, {
+                onProgress: (loaded, total) => {
+                  if (total > 0) {
+                    setUploadPct(Math.min(100, Math.round((loaded / total) * 100)));
+                  }
+                },
+              });
               toast.success(`Загружена версия v${res.version.number}`);
               setUploadOpen(false);
               setUpFile(null);
@@ -1711,6 +1733,7 @@ function ScriptDetailPageInner() {
               toast.error(msg);
             } finally {
               setUploading(false);
+              setUploadPct(null);
             }
           }}
         >
@@ -1729,7 +1752,10 @@ function ScriptDetailPageInner() {
               e.preventDefault();
               setUploadDragOver(true);
             }}
-            onDragLeave={() => setUploadDragOver(false)}
+            onDragLeave={(e) => {
+              if (e.currentTarget.contains(e.relatedTarget as Node | null)) return;
+              setUploadDragOver(false);
+            }}
             onDrop={(e) => {
               e.preventDefault();
               setUploadDragOver(false);
@@ -1782,12 +1808,26 @@ function ScriptDetailPageInner() {
             <label className="block text-xs font-medium text-slate-700 dark:text-slate-300 mb-1">Комментарий</label>
             <Input value={upComment} onChange={(e) => setUpComment(e.target.value)} placeholder="Что изменилось" />
           </div>
+          {uploading && uploadPct !== null && (
+            <div className="space-y-1 text-xs">
+              <div className="flex items-center justify-between text-slate-500 dark:text-slate-400 tabular-nums">
+                <span>{uploadPct < 100 ? 'Загрузка файла…' : 'Проверка сценария k6…'}</span>
+                <span>{uploadPct}%</span>
+              </div>
+              <div className="h-1.5 w-full overflow-hidden rounded-full bg-slate-200 dark:bg-[#1e283d]">
+                <div
+                  className="h-full bg-indigo-600 dark:bg-indigo-400 transition-[width] duration-150"
+                  style={{ width: `${uploadPct}%` }}
+                />
+              </div>
+            </div>
+          )}
           <div className="flex justify-end gap-2 pt-2">
             <Button variant="outline" size="sm" onClick={() => setUploadOpen(false)}>
               Отмена
             </Button>
             <Button type="submit" size="sm" loading={uploading}>
-              Загрузить версию
+              {uploading && uploadPct !== null ? `Загрузка ${uploadPct}%` : 'Загрузить версию'}
             </Button>
           </div>
         </form>

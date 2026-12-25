@@ -35,6 +35,22 @@ spring:
 
 server:
   port: ${K6LAB_HTTP_PORT:8080}
+  compression:
+    enabled: true
+    min-response-size: 1024
+    mime-types:
+      - text/html
+      - text/xml
+      - text/plain
+      - text/css
+      - text/javascript
+      - text/markdown
+      - application/javascript
+      - application/json
+      - application/xml
+      - image/svg+xml
+      - font/ttf
+      - application/x-font-ttf
   servlet:
     session:
       timeout: 12h

@@ -34,6 +34,11 @@ public class ScheduleTimelineService {
     static final int TAIL_SEC = 300;
     /** Если длительность запланированного запуска не удалось рассчитать. */
     static final int FALLBACK_SEC = 30 * 60;
+    /** TTL кэша плановой длительности (ключ включает версии скрипта и updatedAt профиля/скрипта). */
+    static final long DURATION_CACHE_TTL_MS = 15 * 60_000L;
+    private static final int MAX_DURATION_CACHE_ENTRIES = 2048;
+    private static final int MAX_ACTIVE_SPAN_CACHE_ENTRIES = 256;
+    private static final com.fasterxml.jackson.databind.ObjectMapper TIMELINE_MAPPER = new com.fasterxml.jackson.databind.ObjectMapper();
 
     /** Лёгкий снимок занятости генераторов для быстрого расчёта слотов (в памяти, без повторных запросов к БД и планировщику). */
     static final class Snapshot {
@@ -79,21 +84,65 @@ public class ScheduleTimelineService {
     private final RunPlanner planner;
     private final LoadService load;
     private final ScriptService scripts;
+    private final org.springframework.jdbc.core.JdbcTemplate jdbc;
+
+    private record DurationCacheKey(long scriptId, long latestVersionId, String versionSha,
+                                    long scriptUpdatedAtMillis, long profileIdOrZero,
+                                    long profileUpdatedAtMillis, int generatorCount) {
+    }
 
     private record CachedPlanDuration(long expiresAtMs, int sec) {
     }
 
-    private final java.util.concurrent.ConcurrentHashMap<String, CachedPlanDuration> durationCache =
-            new java.util.concurrent.ConcurrentHashMap<>();
+    private record ScriptStamp(long updatedAtMillis, long latestVersionId, String versionSha) {
+    }
+
+    private record ActiveRunLite(long id, String scriptName, String profileName, String status,
+                                 Instant queuedAt, Instant plannedStartAt, Instant startedAt,
+                                 String createdBy, boolean scheduled, List<Long> requestGenIds,
+                                 long configSpanSec) {
+    }
+
+    private record FinishedRunLite(long id, String scriptName, String profileName, String status,
+                                   Instant queuedAt, Instant plannedStartAt, Instant startedAt,
+                                   Instant finishedAt, String createdBy, boolean scheduled) {
+    }
+
+    private record RunGenLite(long runId, Long generatorId, boolean done) {
+    }
+
+    private final Map<DurationCacheKey, CachedPlanDuration> durationCache = java.util.Collections.synchronizedMap(
+            new LinkedHashMap<>(256, 0.75f, true) {
+                @Override
+                protected boolean removeEldestEntry(Map.Entry<DurationCacheKey, CachedPlanDuration> eldest) {
+                    return size() > MAX_DURATION_CACHE_ENTRIES;
+                }
+            });
+
+    private final Map<Long, Long> activeRunSpanCache = java.util.Collections.synchronizedMap(
+            new LinkedHashMap<>(64, 0.75f, true) {
+                @Override
+                protected boolean removeEldestEntry(Map.Entry<Long, Long> eldest) {
+                    return size() > MAX_ACTIVE_SPAN_CACHE_ENTRIES;
+                }
+            });
 
     public ScheduleTimelineService(RunService runs, ScheduledRunStore store, GeneratorRepository generators, RunPlanner planner,
                                    LoadService load, ScriptService scripts) {
+        this(runs, store, generators, planner, load, scripts, null);
+    }
+
+    @org.springframework.beans.factory.annotation.Autowired
+    public ScheduleTimelineService(RunService runs, ScheduledRunStore store, GeneratorRepository generators, RunPlanner planner,
+                                   LoadService load, ScriptService scripts,
+                                   org.springframework.jdbc.core.JdbcTemplate jdbc) {
         this.runs = runs;
         this.store = store;
         this.generators = generators;
         this.planner = planner;
         this.load = load;
         this.scripts = scripts;
+        this.jdbc = jdbc;
     }
 
     /**
@@ -143,81 +192,154 @@ public class ScheduleTimelineService {
 
         List<Map<String, Object>> bars = new ArrayList<>();
         java.util.Set<Long> seenRuns = new java.util.HashSet<>();
-        List<Run> activeList = runs.activeAndQueuedRuns();
-        List<Run> finishedList = runs.finishedSince(Instant.ofEpochMilli(historyCutoff), 300);
+        if (jdbc != null) {
+            List<ActiveRunLite> activeList = queryActiveRunsLite();
+            List<FinishedRunLite> finishedList = queryFinishedRunsLite(Instant.ofEpochMilli(historyCutoff), 300);
 
-        List<Long> allRunIds = new ArrayList<>(activeList.size() + finishedList.size());
-        activeList.forEach(r -> allRunIds.add(r.getId()));
-        finishedList.forEach(r -> allRunIds.add(r.getId()));
-        Map<Long, List<RunGenerator>> gensByRun = runs.generatorsByRunIds(allRunIds);
+            List<Long> allRunIds = new ArrayList<>(activeList.size() + finishedList.size());
+            activeList.forEach(r -> allRunIds.add(r.id()));
+            finishedList.forEach(r -> allRunIds.add(r.id()));
+            Map<Long, List<RunGenLite>> gensByRun = queryRunGeneratorsLite(allRunIds);
 
-        for (Run r : activeList) {
-            seenRuns.add(r.getId());
-            long from = (r.getPlannedStartAt() != null ? r.getPlannedStartAt() : r.getStartedAt() != null ? r.getStartedAt() : r.getQueuedAt())
-                    .toEpochMilli();
-            long effectiveStart = (r.getPlannedStartAt() == null && r.getStartedAt() == null) ? Math.max(now, from) : from;
-            long span = ConfigDuration.of(r.getK6Config()).totalSec();
-            long runEnd = Math.max(now + 15_000, effectiveStart + Math.max(15L, span) * 1000L);
-            long busyTo = Math.max(now + 30_000, effectiveStart + (span + TAIL_SEC) * 1000L);
-            Object pn = r.getRequest() == null ? null : r.getRequest().get("loadProfileName");
-            String profile = pn == null ? null : String.valueOf(pn);
-            List<Long> genIds = activeGeneratorIdsOf(r, gensByRun.getOrDefault(r.getId(), List.of()));
-            String genNames = genIds.stream().map(gid -> names.getOrDefault(gid, "#" + gid)).collect(Collectors.joining(", "));
-            for (Long gid : genIds) {
-                Map<String, Object> b = bar("run", gid, 1, r.getScriptName(), profile, from, runEnd, r.getId(), null);
-                b.put("busyTo", busyTo);
-                b.put("by", r.getCreatedBy());
-                b.put("status", r.getStatus().name());
-                b.put("genCount", genIds.size());
-                b.put("genNames", genNames);
-                b.put("scheduled", r.getRequest() != null && r.getRequest().get("scheduleId") != null);
-                bars.add(b);
+            for (ActiveRunLite r : activeList) {
+                seenRuns.add(r.id());
+                Instant startAnchor = r.plannedStartAt() != null ? r.plannedStartAt()
+                        : (r.startedAt() != null ? r.startedAt() : r.queuedAt());
+                if (startAnchor == null) {
+                    continue;
+                }
+                long from = startAnchor.toEpochMilli();
+                long effectiveStart = (r.plannedStartAt() == null && r.startedAt() == null) ? Math.max(now, from) : from;
+                long span = r.configSpanSec();
+                long runEnd = Math.max(now + 15_000, effectiveStart + Math.max(15L, span) * 1000L);
+                long busyTo = Math.max(now + 30_000, effectiveStart + (span + TAIL_SEC) * 1000L);
+                List<Long> genIds = activeGeneratorIdsOfLite(r, gensByRun.getOrDefault(r.id(), List.of()));
+                String genNames = genIds.stream().map(gid -> names.getOrDefault(gid, "#" + gid)).collect(Collectors.joining(", "));
+                for (Long gid : genIds) {
+                    Map<String, Object> b = bar("run", gid, 1, r.scriptName(), r.profileName(), from, runEnd, r.id(), null);
+                    b.put("busyTo", busyTo);
+                    b.put("by", r.createdBy());
+                    b.put("status", r.status());
+                    b.put("genCount", genIds.size());
+                    b.put("genNames", genNames);
+                    b.put("scheduled", r.scheduled());
+                    bars.add(b);
+                }
+            }
+
+            for (FinishedRunLite r : finishedList) {
+                if (seenRuns.contains(r.id()) || r.finishedAt() == null) {
+                    continue;
+                }
+                long finMs = r.finishedAt().toEpochMilli();
+                if (finMs < historyCutoff) {
+                    continue;
+                }
+                Instant startAnchor = r.startedAt() != null ? r.startedAt()
+                        : (r.plannedStartAt() != null ? r.plannedStartAt() : r.queuedAt());
+                if (startAnchor == null) {
+                    continue;
+                }
+                long startMs = startAnchor.toEpochMilli();
+                if (startMs > maxFutureMs) {
+                    continue;
+                }
+                long endMs = Math.max(startMs + 15_000L, finMs);
+                List<Long> genIds = gensByRun.getOrDefault(r.id(), List.of()).stream()
+                        .map(RunGenLite::generatorId)
+                        .filter(java.util.Objects::nonNull)
+                        .distinct()
+                        .toList();
+                String genNames = genIds.stream().map(gid -> names.getOrDefault(gid, "#" + gid)).collect(Collectors.joining(", "));
+                List<Long> targets = genIds.isEmpty() ? java.util.Collections.singletonList(null) : genIds;
+                for (Long gid : targets) {
+                    Map<String, Object> b = bar("run", gid, 1, r.scriptName(), r.profileName(), startMs, endMs, r.id(), null);
+                    b.put("busyTo", endMs);
+                    b.put("by", r.createdBy());
+                    b.put("status", r.status());
+                    b.put("genCount", Math.max(1, genIds.size()));
+                    b.put("genNames", genNames);
+                    b.put("scheduled", r.scheduled());
+                    b.put("historical", true);
+                    bars.add(b);
+                }
+            }
+        } else {
+            List<Run> activeList = runs.activeAndQueuedRuns();
+            List<Run> finishedList = runs.finishedSince(Instant.ofEpochMilli(historyCutoff), 300);
+
+            List<Long> allRunIds = new ArrayList<>(activeList.size() + finishedList.size());
+            activeList.forEach(r -> allRunIds.add(r.getId()));
+            finishedList.forEach(r -> allRunIds.add(r.getId()));
+            Map<Long, List<RunGenerator>> gensByRun = runs.generatorsByRunIds(allRunIds);
+
+            for (Run r : activeList) {
+                seenRuns.add(r.getId());
+                long from = (r.getPlannedStartAt() != null ? r.getPlannedStartAt() : r.getStartedAt() != null ? r.getStartedAt() : r.getQueuedAt())
+                        .toEpochMilli();
+                long effectiveStart = (r.getPlannedStartAt() == null && r.getStartedAt() == null) ? Math.max(now, from) : from;
+                long span = ConfigDuration.of(r.getK6Config()).totalSec();
+                long runEnd = Math.max(now + 15_000, effectiveStart + Math.max(15L, span) * 1000L);
+                long busyTo = Math.max(now + 30_000, effectiveStart + (span + TAIL_SEC) * 1000L);
+                Object pn = r.getRequest() == null ? null : r.getRequest().get("loadProfileName");
+                String profile = pn == null ? null : String.valueOf(pn);
+                List<Long> genIds = activeGeneratorIdsOf(r, gensByRun.getOrDefault(r.getId(), List.of()));
+                String genNames = genIds.stream().map(gid -> names.getOrDefault(gid, "#" + gid)).collect(Collectors.joining(", "));
+                for (Long gid : genIds) {
+                    Map<String, Object> b = bar("run", gid, 1, r.getScriptName(), profile, from, runEnd, r.getId(), null);
+                    b.put("busyTo", busyTo);
+                    b.put("by", r.getCreatedBy());
+                    b.put("status", r.getStatus().name());
+                    b.put("genCount", genIds.size());
+                    b.put("genNames", genNames);
+                    b.put("scheduled", r.getRequest() != null && r.getRequest().get("scheduleId") != null);
+                    bars.add(b);
+                }
+            }
+
+            // Недавние и исторические завершённые запуски (одним пакетным чтением без N+1 запросов)
+            for (Run r : finishedList) {
+                if (seenRuns.contains(r.getId()) || r.getFinishedAt() == null) {
+                    continue;
+                }
+                long finMs = r.getFinishedAt().toEpochMilli();
+                if (finMs < historyCutoff) {
+                    continue;
+                }
+                long startMs = (r.getStartedAt() != null ? r.getStartedAt() : r.getPlannedStartAt() != null ? r.getPlannedStartAt() : r.getQueuedAt())
+                        .toEpochMilli();
+                if (startMs > maxFutureMs) {
+                    continue;
+                }
+                long endMs = Math.max(startMs + 15_000L, finMs);
+                Object pn = r.getRequest() == null ? null : r.getRequest().get("loadProfileName");
+                String profile = pn == null ? null : String.valueOf(pn);
+                List<Long> genIds = gensByRun.getOrDefault(r.getId(), List.of()).stream()
+                        .map(RunGenerator::getGeneratorId)
+                        .filter(java.util.Objects::nonNull)
+                        .distinct()
+                        .toList();
+                String genNames = genIds.stream().map(gid -> names.getOrDefault(gid, "#" + gid)).collect(Collectors.joining(", "));
+                List<Long> targets = genIds.isEmpty() ? java.util.Collections.singletonList(null) : genIds;
+                for (Long gid : targets) {
+                    Map<String, Object> b = bar("run", gid, 1, r.getScriptName(), profile, startMs, endMs, r.getId(), null);
+                    b.put("busyTo", endMs);
+                    b.put("by", r.getCreatedBy());
+                    b.put("status", r.getStatus().name());
+                    b.put("genCount", Math.max(1, genIds.size()));
+                    b.put("genNames", genNames);
+                    b.put("scheduled", r.getRequest() != null && r.getRequest().get("scheduleId") != null);
+                    b.put("historical", true);
+                    bars.add(b);
+                }
             }
         }
 
-        // Недавние и исторические завершённые запуски (одним пакетным чтением без N+1 запросов)
-        for (Run r : finishedList) {
-            if (seenRuns.contains(r.getId()) || r.getFinishedAt() == null) {
-                continue;
-            }
-            long finMs = r.getFinishedAt().toEpochMilli();
-            if (finMs < historyCutoff) {
-                continue;
-            }
-            long startMs = (r.getStartedAt() != null ? r.getStartedAt() : r.getPlannedStartAt() != null ? r.getPlannedStartAt() : r.getQueuedAt())
-                    .toEpochMilli();
-            if (startMs > maxFutureMs) {
-                continue;
-            }
-            long endMs = Math.max(startMs + 15_000L, finMs);
-            Object pn = r.getRequest() == null ? null : r.getRequest().get("loadProfileName");
-            String profile = pn == null ? null : String.valueOf(pn);
-            List<Long> genIds = gensByRun.getOrDefault(r.getId(), List.of()).stream()
-                    .map(RunGenerator::getGeneratorId)
-                    .filter(java.util.Objects::nonNull)
-                    .distinct()
-                    .toList();
-            String genNames = genIds.stream().map(gid -> names.getOrDefault(gid, "#" + gid)).collect(Collectors.joining(", "));
-            List<Long> targets = genIds.isEmpty() ? java.util.Collections.singletonList(null) : genIds;
-            for (Long gid : targets) {
-                Map<String, Object> b = bar("run", gid, 1, r.getScriptName(), profile, startMs, endMs, r.getId(), null);
-                b.put("busyTo", endMs);
-                b.put("by", r.getCreatedBy());
-                b.put("status", r.getStatus().name());
-                b.put("genCount", Math.max(1, genIds.size()));
-                b.put("genNames", genNames);
-                b.put("scheduled", r.getRequest() != null && r.getRequest().get("scheduleId") != null);
-                b.put("historical", true);
-                bars.add(b);
-            }
-        }
-
-        Map<String, Integer> durations = new HashMap<>();
-        for (ScheduledRunStore.Item it : store.active()) {
+        List<ScheduledRunStore.Item> activeScheduled = store.active();
+        Map<Long, Integer> scheduledDurations = durationsForItems(activeScheduled);
+        for (ScheduledRunStore.Item it : activeScheduled) {
             int n = !it.generatorIds().isEmpty() ? it.generatorIds().size() : it.generatorCount() == null ? 1 : it.generatorCount();
-            int baseSec = durations.computeIfAbsent(it.scriptId() + ":" + it.profileId() + ":" + n,
-                    k -> durationSec(it.scriptId(), it.profileId(), n));
-            int sec = hasLiveControl(it) ? Math.max(60, baseSec) : baseSec;
+            int sec = scheduledDurations.getOrDefault(it.id(), durationSecFor(it));
             long from = it.runAt().toEpochMilli();
             long runEnd = from + Math.max(15L, sec) * 1000L;
             long busyTo = from + (sec + TAIL_SEC) * 1000L;
@@ -260,47 +382,87 @@ public class ScheduleTimelineService {
         }
         List<Snapshot.SlotBar> bars = new ArrayList<>();
         java.util.Set<Long> activeRunIds = new java.util.HashSet<>();
-        List<Run> activeList = runs.activeAndQueuedRuns();
         long cooldownCutoff = now - TAIL_SEC * 1000L;
-        List<Run> cooldownRuns = runs.finishedSince(Instant.ofEpochMilli(cooldownCutoff), 30);
+        if (jdbc != null) {
+            List<ActiveRunLite> activeList = queryActiveRunsLite();
+            List<FinishedRunLite> cooldownRuns = queryFinishedRunsLite(Instant.ofEpochMilli(cooldownCutoff), 30);
 
-        List<Long> batchIds = new ArrayList<>(activeList.size() + cooldownRuns.size());
-        activeList.forEach(r -> batchIds.add(r.getId()));
-        cooldownRuns.forEach(r -> batchIds.add(r.getId()));
-        Map<Long, List<RunGenerator>> gensByRun = runs.generatorsByRunIds(batchIds);
+            List<Long> batchIds = new ArrayList<>(activeList.size() + cooldownRuns.size());
+            activeList.forEach(r -> batchIds.add(r.id()));
+            cooldownRuns.forEach(r -> batchIds.add(r.id()));
+            Map<Long, List<RunGenLite>> gensByRun = queryRunGeneratorsLite(batchIds);
 
-        for (Run r : activeList) {
-            activeRunIds.add(r.getId());
-            long from = (r.getPlannedStartAt() != null ? r.getPlannedStartAt() : r.getStartedAt() != null ? r.getStartedAt() : r.getQueuedAt())
-                    .toEpochMilli();
-            long effectiveStart = (r.getPlannedStartAt() == null && r.getStartedAt() == null) ? Math.max(now, from) : from;
-            long span = ConfigDuration.of(r.getK6Config()).totalSec();
-            long to = Math.max(now + 30_000, effectiveStart + (span + TAIL_SEC) * 1000L);
-            for (Long gid : activeGeneratorIdsOf(r, gensByRun.getOrDefault(r.getId(), List.of()))) {
-                bars.add(new Snapshot.SlotBar(from, to, gid, null, 1));
+            for (ActiveRunLite r : activeList) {
+                activeRunIds.add(r.id());
+                Instant startAnchor = r.plannedStartAt() != null ? r.plannedStartAt()
+                        : (r.startedAt() != null ? r.startedAt() : r.queuedAt());
+                if (startAnchor == null) {
+                    continue;
+                }
+                long from = startAnchor.toEpochMilli();
+                long effectiveStart = (r.plannedStartAt() == null && r.startedAt() == null) ? Math.max(now, from) : from;
+                long span = r.configSpanSec();
+                long to = Math.max(now + 30_000, effectiveStart + (span + TAIL_SEC) * 1000L);
+                for (Long gid : activeGeneratorIdsOfLite(r, gensByRun.getOrDefault(r.id(), List.of()))) {
+                    bars.add(new Snapshot.SlotBar(from, to, gid, null, 1));
+                }
             }
-        }
-        for (Run r : cooldownRuns) {
-            if (activeRunIds.contains(r.getId()) || r.getFinishedAt() == null) {
-                continue;
+            for (FinishedRunLite r : cooldownRuns) {
+                if (activeRunIds.contains(r.id()) || r.finishedAt() == null) {
+                    continue;
+                }
+                long fin = r.finishedAt().toEpochMilli();
+                if (fin <= cooldownCutoff) {
+                    continue;
+                }
+                long to = fin + TAIL_SEC * 1000L;
+                for (RunGenLite rg : gensByRun.getOrDefault(r.id(), List.of())) {
+                    if (rg.generatorId() != null) {
+                        bars.add(new Snapshot.SlotBar(fin, to, rg.generatorId(), null, 1));
+                    }
+                }
             }
-            long fin = r.getFinishedAt().toEpochMilli();
-            if (fin <= cooldownCutoff) {
-                continue;
+        } else {
+            List<Run> activeList = runs.activeAndQueuedRuns();
+            List<Run> cooldownRuns = runs.finishedSince(Instant.ofEpochMilli(cooldownCutoff), 30);
+
+            List<Long> batchIds = new ArrayList<>(activeList.size() + cooldownRuns.size());
+            activeList.forEach(r -> batchIds.add(r.getId()));
+            cooldownRuns.forEach(r -> batchIds.add(r.getId()));
+            Map<Long, List<RunGenerator>> gensByRun = runs.generatorsByRunIds(batchIds);
+
+            for (Run r : activeList) {
+                activeRunIds.add(r.getId());
+                long from = (r.getPlannedStartAt() != null ? r.getPlannedStartAt() : r.getStartedAt() != null ? r.getStartedAt() : r.getQueuedAt())
+                        .toEpochMilli();
+                long effectiveStart = (r.getPlannedStartAt() == null && r.getStartedAt() == null) ? Math.max(now, from) : from;
+                long span = ConfigDuration.of(r.getK6Config()).totalSec();
+                long to = Math.max(now + 30_000, effectiveStart + (span + TAIL_SEC) * 1000L);
+                for (Long gid : activeGeneratorIdsOf(r, gensByRun.getOrDefault(r.getId(), List.of()))) {
+                    bars.add(new Snapshot.SlotBar(from, to, gid, null, 1));
+                }
             }
-            long to = fin + TAIL_SEC * 1000L;
-            for (RunGenerator rg : gensByRun.getOrDefault(r.getId(), List.of())) {
-                if (rg.getGeneratorId() != null) {
-                    bars.add(new Snapshot.SlotBar(fin, to, rg.getGeneratorId(), null, 1));
+            for (Run r : cooldownRuns) {
+                if (activeRunIds.contains(r.getId()) || r.getFinishedAt() == null) {
+                    continue;
+                }
+                long fin = r.getFinishedAt().toEpochMilli();
+                if (fin <= cooldownCutoff) {
+                    continue;
+                }
+                long to = fin + TAIL_SEC * 1000L;
+                for (RunGenerator rg : gensByRun.getOrDefault(r.getId(), List.of())) {
+                    if (rg.getGeneratorId() != null) {
+                        bars.add(new Snapshot.SlotBar(fin, to, rg.getGeneratorId(), null, 1));
+                    }
                 }
             }
         }
-        Map<String, Integer> durations = new HashMap<>();
-        for (ScheduledRunStore.Item it : store.active()) {
+        List<ScheduledRunStore.Item> activeScheduled = store.active();
+        Map<Long, Integer> scheduledDurations = durationsForItems(activeScheduled);
+        for (ScheduledRunStore.Item it : activeScheduled) {
             int n = !it.generatorIds().isEmpty() ? it.generatorIds().size() : it.generatorCount() == null ? 1 : it.generatorCount();
-            int baseSec = durations.computeIfAbsent(it.scriptId() + ":" + it.profileId() + ":" + n,
-                    k -> durationSec(it.scriptId(), it.profileId(), n));
-            int sec = hasLiveControl(it) ? Math.max(60, baseSec) : baseSec;
+            int sec = scheduledDurations.getOrDefault(it.id(), durationSecFor(it));
             long from = it.runAt().toEpochMilli();
             long to = from + (sec + TAIL_SEC) * 1000L;
             if (it.generatorIds().isEmpty()) {
@@ -328,16 +490,35 @@ public class ScheduleTimelineService {
                     Math.max(1, g.getMaxConcurrentRuns())));
         }
         List<Snapshot.SlotBar> bars = new ArrayList<>();
-        List<Run> activeList = runs.activeAndQueuedRuns();
-        Map<Long, List<RunGenerator>> gensByRun = runs.generatorsByRunIds(activeList.stream().map(Run::getId).toList());
-        for (Run r : activeList) {
-            long from = (r.getPlannedStartAt() != null ? r.getPlannedStartAt() : r.getStartedAt() != null ? r.getStartedAt() : r.getQueuedAt())
-                    .toEpochMilli();
-            long effectiveStart = (r.getPlannedStartAt() == null && r.getStartedAt() == null) ? Math.max(now, from) : from;
-            long span = ConfigDuration.of(r.getK6Config()).totalSec();
-            long to = Math.max(now + 30_000, effectiveStart + (span + TAIL_SEC) * 1000L);
-            for (Long gid : activeGeneratorIdsOf(r, gensByRun.getOrDefault(r.getId(), List.of()))) {
-                bars.add(new Snapshot.SlotBar(from, to, gid, null, 1));
+        if (jdbc != null) {
+            List<ActiveRunLite> activeList = queryActiveRunsLite();
+            Map<Long, List<RunGenLite>> gensByRun = queryRunGeneratorsLite(activeList.stream().map(ActiveRunLite::id).toList());
+            for (ActiveRunLite r : activeList) {
+                Instant startAnchor = r.plannedStartAt() != null ? r.plannedStartAt()
+                        : (r.startedAt() != null ? r.startedAt() : r.queuedAt());
+                if (startAnchor == null) {
+                    continue;
+                }
+                long from = startAnchor.toEpochMilli();
+                long effectiveStart = (r.plannedStartAt() == null && r.startedAt() == null) ? Math.max(now, from) : from;
+                long span = r.configSpanSec();
+                long to = Math.max(now + 30_000, effectiveStart + (span + TAIL_SEC) * 1000L);
+                for (Long gid : activeGeneratorIdsOfLite(r, gensByRun.getOrDefault(r.id(), List.of()))) {
+                    bars.add(new Snapshot.SlotBar(from, to, gid, null, 1));
+                }
+            }
+        } else {
+            List<Run> activeList = runs.activeAndQueuedRuns();
+            Map<Long, List<RunGenerator>> gensByRun = runs.generatorsByRunIds(activeList.stream().map(Run::getId).toList());
+            for (Run r : activeList) {
+                long from = (r.getPlannedStartAt() != null ? r.getPlannedStartAt() : r.getStartedAt() != null ? r.getStartedAt() : r.getQueuedAt())
+                        .toEpochMilli();
+                long effectiveStart = (r.getPlannedStartAt() == null && r.getStartedAt() == null) ? Math.max(now, from) : from;
+                long span = ConfigDuration.of(r.getK6Config()).totalSec();
+                long to = Math.max(now + 30_000, effectiveStart + (span + TAIL_SEC) * 1000L);
+                for (Long gid : activeGeneratorIdsOf(r, gensByRun.getOrDefault(r.getId(), List.of()))) {
+                    bars.add(new Snapshot.SlotBar(from, to, gid, null, 1));
+                }
             }
         }
         return new Snapshot(gens, bars);
@@ -373,8 +554,31 @@ public class ScheduleTimelineService {
         Snapshot snap = snapshotRunningOnly();
         long now = Instant.now().toEpochMilli();
         java.util.Set<Long> activeRunIds = new java.util.HashSet<>();
-        runs.activeAndQueuedRuns().forEach(r -> activeRunIds.add(r.getId()));
         long cooldownCutoff = now - TAIL_SEC * 1000L;
+        if (jdbc != null) {
+            jdbc.query("select id from run where status in ('QUEUED', 'PREPARING', 'RUNNING', 'STOPPING')", rs -> {
+                activeRunIds.add(rs.getLong(1));
+            });
+            List<FinishedRunLite> cooldownRuns = queryFinishedRunsLite(Instant.ofEpochMilli(cooldownCutoff), 30);
+            Map<Long, List<RunGenLite>> gensByRun = queryRunGeneratorsLite(cooldownRuns.stream().map(FinishedRunLite::id).toList());
+            for (FinishedRunLite r : cooldownRuns) {
+                if (activeRunIds.contains(r.id()) || r.finishedAt() == null) {
+                    continue;
+                }
+                long fin = r.finishedAt().toEpochMilli();
+                if (fin <= cooldownCutoff) {
+                    continue;
+                }
+                long to = fin + TAIL_SEC * 1000L;
+                for (RunGenLite rg : gensByRun.getOrDefault(r.id(), List.of())) {
+                    if (rg.generatorId() != null) {
+                        snap.bars.add(new Snapshot.SlotBar(fin, to, rg.generatorId(), null, 1));
+                    }
+                }
+            }
+            return snap;
+        }
+        runs.activeAndQueuedRuns().forEach(r -> activeRunIds.add(r.getId()));
         List<Run> cooldownRuns = runs.finishedSince(Instant.ofEpochMilli(cooldownCutoff), 30);
         Map<Long, List<RunGenerator>> gensByRun = runs.generatorsByRunIds(cooldownRuns.stream().map(Run::getId).toList());
         for (Run r : cooldownRuns) {
@@ -711,8 +915,65 @@ public class ScheduleTimelineService {
         return null;
     }
 
+    /**
+     * Пакетный расчёт плановых длительностей для списка записей расписания без N+1 запросов к PostgreSQL:
+     * метаданные версий скриптов и updatedAt профилей загружаются двумя лёгкими проекционными запросами без TOAST JSONB,
+     * а результаты кэшируются на 15 минут по ключу (scriptId, latestVersionId, versionSha, scriptUpdatedAt, profileId, profileUpdatedAt, generatorCount).
+     */
+    public Map<Long, Integer> durationsForItems(java.util.Collection<ScheduledRunStore.Item> items) {
+        if (items == null || items.isEmpty()) {
+            return Map.of();
+        }
+        long now = System.currentTimeMillis();
+        java.util.Set<Long> scriptIds = new java.util.LinkedHashSet<>();
+        java.util.Set<Long> profileIds = new java.util.LinkedHashSet<>();
+        for (ScheduledRunStore.Item it : items) {
+            if (it != null) {
+                scriptIds.add(it.scriptId());
+                if (it.profileId() != null) {
+                    profileIds.add(it.profileId());
+                }
+            }
+        }
+        Map<Long, ScriptStamp> scriptStamps = fetchScriptStamps(scriptIds);
+        Map<Long, Long> profileStamps = fetchProfileUpdatedMillis(profileIds);
+
+        Map<Long, ru.k6lab.server.script.Script> missScriptCache = new HashMap<>();
+        Map<Long, ru.k6lab.server.script.ScriptVersion> missVerCache = new HashMap<>();
+        Map<Long, List<ru.k6lab.server.load.LoadOperation>> missOpsCache = new HashMap<>();
+
+        Map<Long, Integer> out = new LinkedHashMap<>(items.size());
+        for (ScheduledRunStore.Item it : items) {
+            if (it == null) {
+                continue;
+            }
+            int n = !it.generatorIds().isEmpty()
+                    ? it.generatorIds().size()
+                    : (it.generatorCount() == null ? 1 : Math.max(1, it.generatorCount()));
+            ScriptStamp ss = scriptStamps.getOrDefault(it.scriptId(), new ScriptStamp(0L, 0L, ""));
+            long profId = it.profileId() != null ? it.profileId() : 0L;
+            long profUpd = it.profileId() == null ? 0L : profileStamps.getOrDefault(it.profileId(), -1L);
+            DurationCacheKey key = new DurationCacheKey(
+                    it.scriptId(), ss.latestVersionId(), ss.versionSha(),
+                    ss.updatedAtMillis(), profId, profUpd, n);
+            CachedPlanDuration hit = durationCache.get(key);
+            int baseSec;
+            if (hit != null && hit.expiresAtMs() > now) {
+                baseSec = hit.sec();
+            } else {
+                baseSec = computeDurationWithMissCaches(it.scriptId(), it.profileId(), n,
+                        missScriptCache, missVerCache, missOpsCache);
+                durationCache.put(key, new CachedPlanDuration(now + DURATION_CACHE_TTL_MS, baseSec));
+            }
+            int effSec = hasLiveControl(it) ? Math.max(60, baseSec) : baseSec;
+            out.put(it.id(), effSec);
+        }
+        return out;
+    }
+
     private int durationSec(long scriptId, Long profileId, int n) {
-        String key = scriptId + ":" + profileId + ":" + n;
+        int gens = Math.max(1, n);
+        DurationCacheKey key = resolveSingleDurationKey(scriptId, profileId, gens);
         long now = System.currentTimeMillis();
         CachedPlanDuration hit = durationCache.get(key);
         if (hit != null && hit.expiresAtMs() > now) {
@@ -721,17 +982,307 @@ public class ScheduleTimelineService {
         int computed;
         try {
             LoadService.BuiltLoad built = profileId == null ? null : load.fromProfile(scriptId, profileId);
-            RunPlan plan = planner.plan(scriptId, n, built);
+            RunPlan plan = planner.plan(scriptId, gens, built);
             int sec = plan.totalSec();
             computed = sec > 0 ? sec : FALLBACK_SEC;
         } catch (RuntimeException e) {
             computed = FALLBACK_SEC;
         }
-        if (durationCache.size() > 2000) {
-            durationCache.clear();
-        }
-        durationCache.put(key, new CachedPlanDuration(now + 5_000L, computed));
+        durationCache.put(key, new CachedPlanDuration(now + DURATION_CACHE_TTL_MS, computed));
         return computed;
+    }
+
+    private int computeDurationWithMissCaches(long scriptId, Long profileId, int gens,
+                                              Map<Long, ru.k6lab.server.script.Script> scriptCache,
+                                              Map<Long, ru.k6lab.server.script.ScriptVersion> verCache,
+                                              Map<Long, List<ru.k6lab.server.load.LoadOperation>> opsCache) {
+        try {
+            ru.k6lab.server.script.Script s = scriptCache.computeIfAbsent(scriptId, scripts::get);
+            if (!verCache.containsKey(scriptId)) {
+                verCache.put(scriptId, scripts.latest(scriptId).orElse(null));
+            }
+            ru.k6lab.server.script.ScriptVersion latest = verCache.get(scriptId);
+            List<ru.k6lab.server.load.LoadOperation> baseOps = opsCache.computeIfAbsent(scriptId, sid ->
+                    load.activeOf(latest, load.operations(sid)).stream()
+                            .filter(ru.k6lab.server.load.LoadOperation::isEnabled)
+                            .toList());
+            LoadService.BuiltLoad built = profileId == null ? null : load.fromProfile(scriptId, profileId);
+            RunPlan plan = planner.plan(s, latest, baseOps, gens, built);
+            if (plan == null) {
+                plan = planner.plan(scriptId, gens, built);
+            }
+            int sec = plan != null ? plan.totalSec() : 0;
+            return sec > 0 ? sec : FALLBACK_SEC;
+        } catch (RuntimeException e) {
+            return FALLBACK_SEC;
+        }
+    }
+
+    private DurationCacheKey resolveSingleDurationKey(long scriptId, Long profileId, int gens) {
+        if (jdbc != null) {
+            if (profileId == null) {
+                List<DurationCacheKey> rows = jdbc.query("""
+                        select s.updated_at, v.id as vid, v.sha256 as vsha
+                        from script s
+                        left join lateral (
+                            select id, sha256 from script_version sv
+                            where sv.script_id = s.id
+                            order by sv.number desc
+                            limit 1
+                        ) v on true
+                        where s.id = ?
+                        """, (rs, rn) -> {
+                    java.sql.Timestamp su = rs.getTimestamp("updated_at");
+                    long suMs = su != null ? su.getTime() : 0L;
+                    long vid = rs.getLong("vid");
+                    if (rs.wasNull()) vid = 0L;
+                    String vsha = rs.getString("vsha");
+                    return new DurationCacheKey(scriptId, vid, vsha != null ? vsha : "", suMs, 0L, 0L, gens);
+                }, scriptId);
+                if (!rows.isEmpty()) {
+                    return rows.get(0);
+                }
+            } else {
+                List<DurationCacheKey> rows = jdbc.query("""
+                        select s.updated_at, v.id as vid, v.sha256 as vsha, p.updated_at as pupd
+                        from script s
+                        left join lateral (
+                            select id, sha256 from script_version sv
+                            where sv.script_id = s.id
+                            order by sv.number desc
+                            limit 1
+                        ) v on true
+                        left join load_profile p on p.script_id = s.id and p.id = ?
+                        where s.id = ?
+                        """, (rs, rn) -> {
+                    java.sql.Timestamp su = rs.getTimestamp("updated_at");
+                    long suMs = su != null ? su.getTime() : 0L;
+                    long vid = rs.getLong("vid");
+                    if (rs.wasNull()) vid = 0L;
+                    String vsha = rs.getString("vsha");
+                    java.sql.Timestamp pu = rs.getTimestamp("pupd");
+                    long puMs = pu != null ? pu.getTime() : -1L;
+                    return new DurationCacheKey(scriptId, vid, vsha != null ? vsha : "", suMs, profileId, puMs, gens);
+                }, profileId, scriptId);
+                if (!rows.isEmpty()) {
+                    return rows.get(0);
+                }
+            }
+            return new DurationCacheKey(scriptId, 0L, "", -1L, profileId != null ? profileId : 0L, -1L, gens);
+        }
+        long suMs = 0L;
+        long vid = 0L;
+        String vsha = "";
+        try {
+            var s = scripts.get(scriptId);
+            if (s != null && s.getUpdatedAt() != null) {
+                suMs = s.getUpdatedAt().toEpochMilli();
+            }
+            var vOpt = scripts.latest(scriptId);
+            if (vOpt != null && vOpt.isPresent()) {
+                var v = vOpt.get();
+                vid = v.getId() != null ? v.getId() : 0L;
+                vsha = v.getSha256() != null ? v.getSha256() : "";
+            }
+        } catch (RuntimeException ignored) {
+        }
+        return new DurationCacheKey(scriptId, vid, vsha, suMs, profileId != null ? profileId : 0L, 0L, gens);
+    }
+
+    private Map<Long, ScriptStamp> fetchScriptStamps(java.util.Collection<Long> scriptIds) {
+        if (scriptIds == null || scriptIds.isEmpty()) {
+            return Map.of();
+        }
+        if (jdbc != null) {
+            String marks = String.join(",", java.util.Collections.nCopies(scriptIds.size(), "?"));
+            Map<Long, ScriptStamp> out = new HashMap<>(scriptIds.size());
+            jdbc.query("""
+                    select s.id, s.updated_at, v.id as vid, v.sha256 as vsha
+                    from script s
+                    left join lateral (
+                        select id, sha256 from script_version sv
+                        where sv.script_id = s.id
+                        order by sv.number desc
+                        limit 1
+                    ) v on true
+                    where s.id in (""" + marks + ")", rs -> {
+                long sid = rs.getLong("id");
+                java.sql.Timestamp su = rs.getTimestamp("updated_at");
+                long suMs = su != null ? su.getTime() : 0L;
+                long vid = rs.getLong("vid");
+                if (rs.wasNull()) vid = 0L;
+                String vsha = rs.getString("vsha");
+                out.put(sid, new ScriptStamp(suMs, vid, vsha != null ? vsha : ""));
+            }, scriptIds.toArray());
+            return out;
+        }
+        Map<Long, ScriptStamp> out = new HashMap<>(scriptIds.size());
+        for (Long sid : scriptIds) {
+            DurationCacheKey k = resolveSingleDurationKey(sid, null, 1);
+            out.put(sid, new ScriptStamp(k.scriptUpdatedAtMillis(), k.latestVersionId(), k.versionSha()));
+        }
+        return out;
+    }
+
+    private Map<Long, Long> fetchProfileUpdatedMillis(java.util.Collection<Long> profileIds) {
+        if (profileIds == null || profileIds.isEmpty() || jdbc == null) {
+            return Map.of();
+        }
+        String marks = String.join(",", java.util.Collections.nCopies(profileIds.size(), "?"));
+        Map<Long, Long> out = new HashMap<>(profileIds.size());
+        jdbc.query("select id, updated_at from load_profile where id in (" + marks + ")", rs -> {
+            java.sql.Timestamp ts = rs.getTimestamp("updated_at");
+            out.put(rs.getLong("id"), ts != null ? ts.getTime() : 0L);
+        }, profileIds.toArray());
+        return out;
+    }
+
+    private List<ActiveRunLite> queryActiveRunsLite() {
+        record RawActive(long id, String scriptName, String profileName, String status,
+                         Instant queuedAt, Instant plannedStartAt, Instant startedAt,
+                         String createdBy, boolean scheduled, List<Long> reqGenIds) {
+        }
+        List<RawActive> rawRows = jdbc.query("""
+                select id, script_name, status, queued_at, planned_start_at, started_at, created_by,
+                       request ->> 'loadProfileName' as profile_name,
+                       (request ->> 'scheduleId') is not null as is_scheduled,
+                       (request -> 'generators')::text as req_gens
+                from run
+                where status in ('QUEUED', 'PREPARING', 'RUNNING', 'STOPPING')
+                """, (rs, rn) -> {
+            java.sql.Timestamp qa = rs.getTimestamp("queued_at");
+            java.sql.Timestamp pa = rs.getTimestamp("planned_start_at");
+            java.sql.Timestamp sa = rs.getTimestamp("started_at");
+            return new RawActive(
+                    rs.getLong("id"),
+                    rs.getString("script_name"),
+                    rs.getString("profile_name"),
+                    rs.getString("status"),
+                    qa != null ? qa.toInstant() : null,
+                    pa != null ? pa.toInstant() : null,
+                    sa != null ? sa.toInstant() : null,
+                    rs.getString("created_by"),
+                    rs.getBoolean("is_scheduled"),
+                    parseRequestGenIds(rs.getString("req_gens"))
+            );
+        });
+        if (rawRows.isEmpty()) {
+            return List.of();
+        }
+        List<Long> missingSpanIds = new ArrayList<>();
+        for (RawActive r : rawRows) {
+            if (!activeRunSpanCache.containsKey(r.id())) {
+                missingSpanIds.add(r.id());
+            }
+        }
+        if (!missingSpanIds.isEmpty()) {
+            String marks = String.join(",", java.util.Collections.nCopies(missingSpanIds.size(), "?"));
+            jdbc.query("select id, k6_config::text from run where id in (" + marks + ")", rs -> {
+                long rid = rs.getLong(1);
+                String cfgJson = rs.getString(2);
+                long span = 0L;
+                if (cfgJson != null && !cfgJson.isBlank()) {
+                    try {
+                        span = ConfigDuration.of(TIMELINE_MAPPER.readTree(cfgJson)).totalSec();
+                    } catch (Exception ignored) {
+                    }
+                }
+                activeRunSpanCache.put(rid, span);
+            }, missingSpanIds.toArray());
+        }
+        List<ActiveRunLite> out = new ArrayList<>(rawRows.size());
+        for (RawActive r : rawRows) {
+            out.add(new ActiveRunLite(
+                    r.id(), r.scriptName(), r.profileName(), r.status(),
+                    r.queuedAt(), r.plannedStartAt(), r.startedAt(),
+                    r.createdBy(), r.scheduled(), r.reqGenIds(),
+                    activeRunSpanCache.getOrDefault(r.id(), 0L)
+            ));
+        }
+        return out;
+    }
+
+    private static List<Long> parseRequestGenIds(String rawJson) {
+        if (rawJson == null || rawJson.isBlank()) {
+            return List.of();
+        }
+        try {
+            com.fasterxml.jackson.databind.JsonNode arr = TIMELINE_MAPPER.readTree(rawJson);
+            if (arr == null || !arr.isArray()) {
+                return List.of();
+            }
+            List<Long> out = new ArrayList<>(arr.size());
+            for (com.fasterxml.jackson.databind.JsonNode item : arr) {
+                if (item != null && item.isObject() && item.hasNonNull("id") && item.get("id").isNumber()) {
+                    out.add(item.get("id").longValue());
+                }
+            }
+            return out;
+        } catch (Exception e) {
+            return List.of();
+        }
+    }
+
+    private List<FinishedRunLite> queryFinishedRunsLite(Instant cutoff, int limit) {
+        return jdbc.query("""
+                select id, script_name, status, queued_at, planned_start_at, started_at, finished_at, created_by,
+                       request ->> 'loadProfileName' as profile_name,
+                       (request ->> 'scheduleId') is not null as is_scheduled
+                from run
+                where finished_at is not null and finished_at >= ?
+                order by finished_at desc
+                limit ?
+                """, (rs, rn) -> {
+            java.sql.Timestamp qa = rs.getTimestamp("queued_at");
+            java.sql.Timestamp pa = rs.getTimestamp("planned_start_at");
+            java.sql.Timestamp sa = rs.getTimestamp("started_at");
+            java.sql.Timestamp fa = rs.getTimestamp("finished_at");
+            return new FinishedRunLite(
+                    rs.getLong("id"),
+                    rs.getString("script_name"),
+                    rs.getString("profile_name"),
+                    rs.getString("status"),
+                    qa != null ? qa.toInstant() : null,
+                    pa != null ? pa.toInstant() : null,
+                    sa != null ? sa.toInstant() : null,
+                    fa != null ? fa.toInstant() : null,
+                    rs.getString("created_by"),
+                    rs.getBoolean("is_scheduled")
+            );
+        }, java.sql.Timestamp.from(cutoff), Math.max(1, Math.min(500, limit)));
+    }
+
+    private Map<Long, List<RunGenLite>> queryRunGeneratorsLite(java.util.Collection<Long> runIds) {
+        if (runIds == null || runIds.isEmpty()) {
+            return Map.of();
+        }
+        String marks = String.join(",", java.util.Collections.nCopies(runIds.size(), "?"));
+        Map<Long, List<RunGenLite>> out = new HashMap<>();
+        jdbc.query("select run_id, generator_id, status from run_generator where run_id in (" + marks
+                + ") order by run_id asc, seq_index asc", rs -> {
+            long runId = rs.getLong("run_id");
+            long gidRaw = rs.getLong("generator_id");
+            Long gid = rs.wasNull() ? null : gidRaw;
+            String st = rs.getString("status");
+            boolean done = "EXITED".equals(st) || "FAILED".equals(st) || "LOST".equals(st);
+            out.computeIfAbsent(runId, k -> new ArrayList<>()).add(new RunGenLite(runId, gid, done));
+        }, runIds.toArray());
+        return out;
+    }
+
+    private static List<Long> activeGeneratorIdsOfLite(ActiveRunLite r, List<RunGenLite> assigned) {
+        List<Long> out = new ArrayList<>();
+        if (assigned != null) {
+            for (RunGenLite rg : assigned) {
+                if (rg.generatorId() != null && !rg.done()) {
+                    out.add(rg.generatorId());
+                }
+            }
+        }
+        if (out.isEmpty() && r.requestGenIds() != null) {
+            out.addAll(r.requestGenIds());
+        }
+        return out;
     }
 
     private static Map<String, Object> bar(String kind, Long generatorId, int count, String script, String profile, long from, long to,

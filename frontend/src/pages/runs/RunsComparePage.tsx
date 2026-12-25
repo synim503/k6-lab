@@ -1,6 +1,6 @@
-import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
+import React, { useCallback, useDeferredValue, useEffect, useMemo, useRef, useState } from 'react';
 import { Link, useNavigate, useSearchParams } from 'react-router-dom';
-import { useQuery } from '@tanstack/react-query';
+import { keepPreviousData, useQuery, useQueryClient } from '@tanstack/react-query';
 import {
   BarElement,
   CategoryScale,
@@ -133,6 +133,18 @@ const KPI_ROWS: KpiRowSpec[] = [
   },
 ];
 
+const OP_CHART_METRIC_OPTIONS: { value: 'p95Ms' | 'p99Ms' | 'avgRps'; label: string }[] = [
+  { value: 'p95Ms', label: 'p95 мс' },
+  { value: 'p99Ms', label: 'p99 мс' },
+  { value: 'avgRps', label: 'Средний RPS' },
+];
+
+const STEP_CHART_MODE_OPTIONS: { value: 'both' | 'rps' | 'p95'; label: string }[] = [
+  { value: 'both', label: 'RPS + p95' },
+  { value: 'rps', label: 'Только RPS' },
+  { value: 'p95', label: 'Только p95' },
+];
+
 function fmtMetricVal(val: number | null | undefined, kind: MetricKind): string {
   if (val == null || Number.isNaN(Number(val))) return '—';
   const n = Number(val);
@@ -220,7 +232,7 @@ function computeDelta(
   return { text: pctStr, tone: 'neutral' };
 }
 
-function DeltaPill({ delta }: { delta: DeltaInfo | null }) {
+const DeltaPill = React.memo(function DeltaPill({ delta }: { delta: DeltaInfo | null }) {
   if (!delta) return null;
   const cls =
     delta.tone === 'good'
@@ -242,7 +254,7 @@ function DeltaPill({ delta }: { delta: DeltaInfo | null }) {
       {delta.text}
     </span>
   );
-}
+});
 
 function runShortTitle(r: CompareRunDto): string {
   const v = r.versionNumber != null ? ` · v${r.versionNumber}` : '';
@@ -252,9 +264,217 @@ function runShortTitle(r: CompareRunDto): string {
 
 type OpMatrixFilterMode = 'all' | 'diff' | 'regressed';
 
+interface PrecomputedOpCell {
+  runId: number;
+  isBase: boolean;
+  present: boolean;
+  slaOk: boolean | null | undefined;
+  avgLabel: 'avg' | 'p50';
+  rpsFormatted: string;
+  avgMsFormatted: string;
+  p95Formatted: string;
+  p99Formatted: string;
+  errFormatted: string;
+  dRps: DeltaInfo | null;
+  dAvgMs: DeltaInfo | null;
+  dP95: DeltaInfo | null;
+  dP99: DeltaInfo | null;
+  dErr: DeltaInfo | null;
+}
+
+interface PrecomputedOpRow {
+  opName: string;
+  opNameLower: string;
+  slaThresholdMs: number | null | undefined;
+  slaPercentile: number | null | undefined;
+  isRegressed: boolean;
+  isDifferent: boolean;
+  cells: PrecomputedOpCell[];
+}
+
+const OperationComparisonRow = React.memo(function OperationComparisonRow({ row }: { row: PrecomputedOpRow }) {
+  return (
+    <tr className="hover:bg-slate-50/70 dark:hover:bg-[#151e30] align-top">
+      <td
+        className={cn(
+          'px-4 py-2.5 sticky left-0 bg-white dark:bg-[#111723] z-10',
+          row.isRegressed && 'border-l-2 border-l-rose-500'
+        )}
+      >
+        <div className="flex flex-wrap items-center gap-1.5">
+          <span className="font-semibold text-slate-900 dark:text-slate-100 break-all">
+            {row.opName}
+          </span>
+          {row.isRegressed && <Badge variant="danger">Деградация</Badge>}
+        </div>
+        {row.slaThresholdMs != null && (
+          <div className="mt-0.5 text-[11px] text-slate-400 dark:text-slate-500 tabular-nums">
+            SLA: p{row.slaPercentile || 95} ≤ {row.slaThresholdMs} мс
+          </div>
+        )}
+      </td>
+
+      {row.cells.map((cell) => {
+        if (!cell.present) {
+          return (
+            <td
+              key={cell.runId}
+              className="px-4 py-2.5 text-slate-400 dark:text-slate-500 border-l border-slate-100 dark:border-[#1e283c]"
+            >
+              Нет в прогоне
+            </td>
+          );
+        }
+
+        return (
+          <td
+            key={cell.runId}
+            className="px-4 py-2.5 border-l border-slate-100 dark:border-[#1e283c] space-y-1 tabular-nums"
+          >
+            <div className="flex items-center justify-between gap-2 pb-0.5">
+              <span className="text-[11px] text-slate-400 dark:text-slate-500">Статус SLA</span>
+              {cell.slaOk === false ? (
+                <Badge variant="danger" dot>
+                  SLA нарушен
+                </Badge>
+              ) : cell.slaOk === true ? (
+                <Badge variant="success" dot>
+                  SLA OK
+                </Badge>
+              ) : (
+                <span className="text-slate-400">—</span>
+              )}
+            </div>
+
+            <div className="flex items-center justify-between gap-2 font-mono">
+              <span className="text-[11px] font-sans text-slate-500 dark:text-slate-400">RPS</span>
+              <span className="inline-flex items-center gap-1.5 font-semibold text-slate-900 dark:text-slate-100">
+                {cell.rpsFormatted} оп/с
+                {!cell.isBase && <DeltaPill delta={cell.dRps} />}
+              </span>
+            </div>
+
+            <div className="flex items-center justify-between gap-2 font-mono">
+              <span className="text-[11px] font-sans text-slate-500 dark:text-slate-400">{cell.avgLabel}</span>
+              <span className="inline-flex items-center gap-1.5 font-medium text-slate-700 dark:text-slate-300">
+                {cell.avgMsFormatted} мс
+                {!cell.isBase && <DeltaPill delta={cell.dAvgMs} />}
+              </span>
+            </div>
+
+            <div className="flex items-center justify-between gap-2 font-mono">
+              <span className="text-[11px] font-sans text-slate-500 dark:text-slate-400">p95</span>
+              <span className="inline-flex items-center gap-1.5 font-semibold text-slate-900 dark:text-slate-100">
+                {cell.p95Formatted} мс
+                {!cell.isBase && <DeltaPill delta={cell.dP95} />}
+              </span>
+            </div>
+
+            <div className="flex items-center justify-between gap-2 font-mono">
+              <span className="text-[11px] font-sans text-slate-500 dark:text-slate-400">p99</span>
+              <span className="inline-flex items-center gap-1.5 font-semibold text-slate-900 dark:text-slate-100">
+                {cell.p99Formatted} мс
+                {!cell.isBase && <DeltaPill delta={cell.dP99} />}
+              </span>
+            </div>
+
+            <div className="flex items-center justify-between gap-2 font-mono">
+              <span className="text-[11px] font-sans text-slate-500 dark:text-slate-400">Ошибки</span>
+              <span className="inline-flex items-center gap-1.5 font-semibold text-slate-900 dark:text-slate-100">
+                {cell.errFormatted}
+                {!cell.isBase && <DeltaPill delta={cell.dErr} />}
+              </span>
+            </div>
+          </td>
+        );
+      })}
+    </tr>
+  );
+});
+
+interface CompareChartsSectionProps {
+  allOperationNames: string[];
+  allStepsMeta: { stepNo: number; label: string }[];
+  opChartMetric: 'p95Ms' | 'p99Ms' | 'avgRps';
+  onChangeOpChartMetric: (next: 'p95Ms' | 'p99Ms' | 'avgRps') => void;
+  opBarChartData: any;
+  opBarChartOptions: ChartOptions<'bar'>;
+  stepChartMode: 'both' | 'rps' | 'p95';
+  onChangeStepChartMode: (next: 'both' | 'rps' | 'p95') => void;
+  stepLineChartData: any;
+  stepLineChartOptions: ChartOptions<'line'>;
+}
+
+const CompareChartsSection = React.memo(function CompareChartsSection({
+  allOperationNames,
+  allStepsMeta,
+  opChartMetric,
+  onChangeOpChartMetric,
+  opBarChartData,
+  opBarChartOptions,
+  stepChartMode,
+  onChangeStepChartMode,
+  stepLineChartData,
+  stepLineChartOptions,
+}: CompareChartsSectionProps) {
+  return (
+    <div className="grid grid-cols-1 xl:grid-cols-2 gap-4">
+      <Card>
+        <CardHeader>
+          <span className="text-sm font-semibold text-slate-900 dark:text-slate-100">
+            Сравнение по операциям сценария
+          </span>
+          <SegmentedControl<'p95Ms' | 'p99Ms' | 'avgRps'>
+            size="xs"
+            value={opChartMetric}
+            onChange={onChangeOpChartMetric}
+            options={OP_CHART_METRIC_OPTIONS}
+          />
+        </CardHeader>
+        <CardBody>
+          {allOperationNames.length === 0 ? (
+            <EmptyState title="Пооперационные метрики отсутствуют" />
+          ) : (
+            <div className="h-68">
+              <Bar data={opBarChartData} options={opBarChartOptions} />
+            </div>
+          )}
+        </CardBody>
+      </Card>
+
+      <Card>
+        <CardHeader>
+          <span className="text-sm font-semibold text-slate-900 dark:text-slate-100">
+            RPS и p95 по ступеням нагрузки
+          </span>
+          <SegmentedControl<'both' | 'rps' | 'p95'>
+            size="xs"
+            value={stepChartMode}
+            onChange={onChangeStepChartMode}
+            options={STEP_CHART_MODE_OPTIONS}
+          />
+        </CardHeader>
+        <CardBody>
+          {allStepsMeta.length === 0 ? (
+            <EmptyState
+              title="Ступени нагрузки не выделены"
+              description="Сравниваемые прогоны выполнялись с постоянным профилем без многоступенчатой лестницы."
+            />
+          ) : (
+            <div className="h-68">
+              <Line data={stepLineChartData} options={stepLineChartOptions} />
+            </div>
+          )}
+        </CardBody>
+      </Card>
+    </div>
+  );
+});
+
 export function RunsComparePage() {
   const [searchParams, setSearchParams] = useSearchParams();
   const navigate = useNavigate();
+  const qc = useQueryClient();
   const { resolvedTheme } = useTheme();
   const isDark = resolvedTheme === 'dark';
 
@@ -268,9 +488,18 @@ export function RunsComparePage() {
   const [stepChartMode, setStepChartMode] = useState<'both' | 'rps' | 'p95'>('both');
   const [opFilterMode, setOpFilterMode] = useState<OpMatrixFilterMode>('all');
   const [opSearch, setOpSearch] = useState('');
+  const deferredOpSearch = useDeferredValue(opSearch);
   const [copiedMd, setCopiedMd] = useState(false);
 
   const copyTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
+  const prevBaseParamIdRef = useRef<number | null>(baseParamId);
+
+  if (prevBaseParamIdRef.current !== baseParamId) {
+    prevBaseParamIdRef.current = baseParamId;
+    if (baseParamId !== baselineId) {
+      setBaselineId(baseParamId);
+    }
+  }
 
   useEffect(() => {
     return () => {
@@ -286,6 +515,24 @@ export function RunsComparePage() {
     return Array.from(new Set(raw));
   }, [searchParams]);
 
+  const canonicalIdsKey = useMemo(
+    () => [...idsList].sort((a, b) => a - b).join(','),
+    [idsList]
+  );
+
+  const { data, isLoading, isFetching, error } = useQuery<CompareRunsResponse>({
+    queryKey: ['runs-compare', canonicalIdsKey],
+    queryFn: async ({ signal }) => {
+      const res = await apiFetch(`/api/v1/runs/compare?ids=${canonicalIdsKey}`, { signal });
+      if (Array.isArray(res)) return { runs: res as CompareRunDto[] };
+      return (res as CompareRunsResponse) || { runs: [] };
+    },
+    enabled: idsList.length >= 1,
+    staleTime: 30_000,
+    placeholderData: keepPreviousData,
+    refetchIntervalInBackground: false,
+  });
+
   const selectBaseline = useCallback(
     (nextId: number) => {
       setBaselineId(nextId);
@@ -300,6 +547,16 @@ export function RunsComparePage() {
     (removeId: number) => {
       const nextIds = idsList.filter((x) => x !== removeId);
       if (nextIds.length === 0) return;
+      const nextCanonicalKey = [...nextIds].sort((a, b) => a - b).join(',');
+      if (data?.runs) {
+        qc.setQueryData<CompareRunsResponse>(['runs-compare', nextCanonicalKey], {
+          ...data,
+          runs: data.runs.filter((r) => r.id !== removeId),
+        });
+      }
+      if (baselineId === removeId) {
+        setBaselineId(null);
+      }
       const nextParams = new URLSearchParams(searchParams);
       nextParams.set('ids', nextIds.join(','));
       if (Number(nextParams.get('base')) === removeId) {
@@ -307,42 +564,54 @@ export function RunsComparePage() {
       }
       setSearchParams(nextParams, { replace: true });
     },
-    [idsList, searchParams, setSearchParams]
+    [idsList, data, qc, baselineId, searchParams, setSearchParams]
   );
 
-  const { data, isLoading, error } = useQuery<CompareRunsResponse>({
-    queryKey: ['runs-compare', idsList.join(',')],
-    queryFn: async () => {
-      const res = await apiFetch(`/api/v1/runs/compare?ids=${idsList.join(',')}`);
-      if (Array.isArray(res)) return { runs: res as CompareRunDto[] };
-      return (res as CompareRunsResponse) || { runs: [] };
-    },
-    enabled: idsList.length >= 1,
-    refetchIntervalInBackground: false,
-  });
+  const runs = useMemo<CompareRunDto[]>(() => {
+    const raw = data?.runs || [];
+    if (raw.length === 0) return raw;
+    const orderMap = new Map<number, number>(idsList.map((id, idx) => [id, idx]));
+    const matching = raw.filter((r) => orderMap.has(r.id));
+    if (matching.length === 0) {
+      return isFetching ? raw : [];
+    }
+    matching.sort((a, b) => (orderMap.get(a.id) ?? 0) - (orderMap.get(b.id) ?? 0));
+    return matching;
+  }, [data, idsList, isFetching]);
 
-  const runs = useMemo<CompareRunDto[]>(() => data?.runs || [], [data]);
-
-  useEffect(() => {
-    if (runs.length === 0) return;
-    setBaselineId((prev) => {
-      if (baseParamId != null && runs.some((r) => r.id === baseParamId)) return baseParamId;
-      if (prev != null && runs.some((r) => r.id === prev)) return prev;
-      const pinned = runs.find((r) => r.baseline);
-      if (pinned) return pinned.id;
-      const earliest = [...runs].sort((a, b) => {
-        const ta = a.startedAt ? new Date(a.startedAt).getTime() : 0;
-        const tb = b.startedAt ? new Date(b.startedAt).getTime() : 0;
-        if (ta && tb && ta !== tb) return ta - tb;
-        return a.id - b.id;
-      })[0];
-      return earliest ? earliest.id : runs[0].id;
-    });
+  // Синхронное определение базового прогона (без post-mount useEffect -> setBaselineId, исключает двойную инициализацию Chart.js)
+  const defaultBaselineId = useMemo<number | null>(() => {
+    if (runs.length === 0) return null;
+    if (baseParamId != null && runs.some((r) => r.id === baseParamId)) return baseParamId;
+    const pinned = runs.find((r) => r.baseline);
+    if (pinned) return pinned.id;
+    let earliest = runs[0];
+    let earliestTs = earliest.startedAt ? Date.parse(earliest.startedAt) : 0;
+    for (let i = 1; i < runs.length; i += 1) {
+      const r = runs[i];
+      const ts = r.startedAt ? Date.parse(r.startedAt) : 0;
+      if (ts && earliestTs && ts !== earliestTs) {
+        if (ts < earliestTs) {
+          earliest = r;
+          earliestTs = ts;
+        }
+      } else if (r.id < earliest.id) {
+        earliest = r;
+        earliestTs = ts;
+      }
+    }
+    return earliest.id;
   }, [runs, baseParamId]);
 
+  const effectiveBaselineId = useMemo<number | null>(() => {
+    if (runs.length === 0) return null;
+    if (baselineId != null && runs.some((r) => r.id === baselineId)) return baselineId;
+    return defaultBaselineId;
+  }, [runs, baselineId, defaultBaselineId]);
+
   const baselineRun = useMemo(
-    () => runs.find((r) => r.id === baselineId) || runs[0] || null,
-    [runs, baselineId]
+    () => (effectiveBaselineId != null ? runs.find((r) => r.id === effectiveBaselineId) : null) || runs[0] || null,
+    [runs, effectiveBaselineId]
   );
 
   const orderedRuns = useMemo(() => {
@@ -401,73 +670,133 @@ export function RunsComparePage() {
     return outer;
   }, [orderedRuns]);
 
-  const opRegressionStats = useMemo(() => {
-    const regressedSet = new Set<string>();
-    const diffSet = new Set<string>();
-    if (!baselineRun) return { regressedSet, diffSet };
+  // Предрасчёт всех пооперационных метрик и дельт один раз до фильтрации по deferredOpSearch
+  const precomputedOpMatrix = useMemo(() => {
+    const rows: PrecomputedOpRow[] = [];
+    let regressedCount = 0;
+    let diffCount = 0;
+
+    if (!baselineRun) {
+      return { rows, regressedCount, diffCount };
+    }
 
     const baseMap = opMapByRun.get(baselineRun.id);
-    const candidateRuns = orderedRuns.filter((r) => r.id !== baselineRun.id);
+    const hasCandidates = orderedRuns.length > 1;
 
     for (const opName of allOperationNames) {
       const baseOp = baseMap?.get(opName);
-      if (candidateRuns.length === 0) {
-        if (baseOp?.slaOk === false) {
-          regressedSet.add(opName);
-          diffSet.add(opName);
-        }
-        continue;
-      }
+      const baseAvgOrMedMs = baseOp ? ((baseOp as any).avgMs ?? baseOp.p50Ms) : null;
+      let sampleOp: CompareOpDto | undefined = baseOp;
+      let rowRegressed = !hasCandidates && baseOp?.slaOk === false;
+      let rowDifferent = rowRegressed;
 
-      for (const r of candidateRuns) {
+      const cells: PrecomputedOpCell[] = orderedRuns.map((r) => {
+        const isBase = r.id === baselineRun.id;
         const op = opMapByRun.get(r.id)?.get(opName);
-        if (Boolean(op) !== Boolean(baseOp)) {
-          diffSet.add(opName);
-          if (!op) continue;
+        if (!sampleOp && op) sampleOp = op;
+
+        if (!op) {
+          if (!isBase && Boolean(op) !== Boolean(baseOp)) {
+            rowDifferent = true;
+          }
+          return {
+            runId: r.id,
+            isBase,
+            present: false,
+            slaOk: undefined,
+            avgLabel: 'p50',
+            rpsFormatted: '—',
+            avgMsFormatted: '—',
+            p95Formatted: '—',
+            p99Formatted: '—',
+            errFormatted: '—',
+            dRps: null,
+            dAvgMs: null,
+            dP95: null,
+            dP99: null,
+            dErr: null,
+          };
         }
-        if (!op) continue;
 
-        const dRps = computeDelta(op.avgRps, baseOp?.avgRps, 'higher', 'rps');
-        const dP95 = computeDelta(op.p95Ms, baseOp?.p95Ms, 'lower', 'ms');
-        const dP99 = computeDelta(op.p99Ms, baseOp?.p99Ms, 'lower', 'ms');
-        const dErr = computeDelta(op.errorPct, baseOp?.errorPct, 'lower', 'pct');
         const avgOrMedMs = (op as any).avgMs ?? op.p50Ms;
-        const baseAvgOrMedMs = baseOp ? ((baseOp as any).avgMs ?? baseOp.p50Ms) : null;
-        const dAvgMs = computeDelta(avgOrMedMs, baseAvgOrMedMs, 'lower', 'ms');
+        const avgLabel: 'avg' | 'p50' = (op as any).avgMs != null ? 'avg' : 'p50';
 
-        const isRegressed =
-          op.slaOk === false ||
-          dP95?.tone === 'bad' ||
-          dP99?.tone === 'bad' ||
-          dRps?.tone === 'bad' ||
-          dErr?.tone === 'bad';
+        const dRps = !isBase ? computeDelta(op.avgRps, baseOp?.avgRps, 'higher', 'rps') : null;
+        const dAvgMs = !isBase ? computeDelta(avgOrMedMs, baseAvgOrMedMs, 'lower', 'ms') : null;
+        const dP95 = !isBase ? computeDelta(op.p95Ms, baseOp?.p95Ms, 'lower', 'ms') : null;
+        const dP99 = !isBase ? computeDelta(op.p99Ms, baseOp?.p99Ms, 'lower', 'ms') : null;
+        const dErr = !isBase ? computeDelta(op.errorPct, baseOp?.errorPct, 'lower', 'pct') : null;
 
-        const isDifferent =
-          isRegressed ||
-          op.slaOk !== baseOp?.slaOk ||
-          (dRps != null && dRps.tone !== 'neutral') ||
-          (dAvgMs != null && dAvgMs.tone !== 'neutral') ||
-          (dP95 != null && dP95.tone !== 'neutral') ||
-          (dP99 != null && dP99.tone !== 'neutral') ||
-          (dErr != null && dErr.tone !== 'neutral');
+        if (!isBase) {
+          if (!baseOp) {
+            rowDifferent = true;
+          }
+          const cellRegressed =
+            op.slaOk === false ||
+            dP95?.tone === 'bad' ||
+            dP99?.tone === 'bad' ||
+            dRps?.tone === 'bad' ||
+            dErr?.tone === 'bad';
 
-        if (isRegressed) regressedSet.add(opName);
-        if (isDifferent) diffSet.add(opName);
-      }
+          const cellDifferent =
+            cellRegressed ||
+            op.slaOk !== baseOp?.slaOk ||
+            (dRps != null && dRps.tone !== 'neutral') ||
+            (dAvgMs != null && dAvgMs.tone !== 'neutral') ||
+            (dP95 != null && dP95.tone !== 'neutral') ||
+            (dP99 != null && dP99.tone !== 'neutral') ||
+            (dErr != null && dErr.tone !== 'neutral');
+
+          if (cellRegressed) rowRegressed = true;
+          if (cellDifferent) rowDifferent = true;
+        }
+
+        return {
+          runId: r.id,
+          isBase,
+          present: true,
+          slaOk: op.slaOk,
+          avgLabel,
+          rpsFormatted: fmtMetricVal(op.avgRps, 'rps'),
+          avgMsFormatted: fmtMetricVal(avgOrMedMs, 'ms'),
+          p95Formatted: fmtMetricVal(op.p95Ms, 'ms'),
+          p99Formatted: fmtMetricVal(op.p99Ms, 'ms'),
+          errFormatted: fmtMetricVal(op.errorPct, 'pct'),
+          dRps,
+          dAvgMs,
+          dP95,
+          dP99,
+          dErr,
+        };
+      });
+
+      if (rowRegressed) regressedCount += 1;
+      if (rowDifferent) diffCount += 1;
+
+      rows.push({
+        opName,
+        opNameLower: opName.toLowerCase(),
+        slaThresholdMs: sampleOp?.slaThresholdMs,
+        slaPercentile: sampleOp?.slaPercentile,
+        isRegressed: rowRegressed,
+        isDifferent: rowDifferent,
+        cells,
+      });
     }
 
-    return { regressedSet, diffSet };
+    return { rows, regressedCount, diffCount };
   }, [baselineRun, orderedRuns, opMapByRun, allOperationNames]);
 
-  const filteredOperationNames = useMemo(() => {
-    const q = opSearch.trim().toLowerCase();
-    return allOperationNames.filter((opName) => {
-      if (opFilterMode === 'regressed' && !opRegressionStats.regressedSet.has(opName)) return false;
-      if (opFilterMode === 'diff' && !opRegressionStats.diffSet.has(opName)) return false;
-      if (q && !opName.toLowerCase().includes(q)) return false;
+  const filteredOpRows = useMemo(() => {
+    const q = deferredOpSearch.trim().toLowerCase();
+    if (opFilterMode === 'all' && !q) return precomputedOpMatrix.rows;
+    return precomputedOpMatrix.rows.filter((row) => {
+      if (opFilterMode === 'regressed' && !row.isRegressed) return false;
+      if (opFilterMode === 'diff' && !row.isDifferent) return false;
+      if (q && !row.opNameLower.includes(q)) return false;
       return true;
     });
-  }, [allOperationNames, opFilterMode, opRegressionStats, opSearch]);
+  }, [precomputedOpMatrix.rows, opFilterMode, deferredOpSearch]);
 
   const summaryTelemetry = useMemo(() => {
     if (!baselineRun) return null;
@@ -480,17 +809,15 @@ export function RunsComparePage() {
     let regressedOps = 0;
     let improvedOps = 0;
     let slaFailedOps = 0;
-    const baseMap = opMapByRun.get(baselineRun.id);
-    const candMap = opMapByRun.get(candidate.id);
+    const candIdx = orderedRuns.length - 1;
 
-    for (const opName of allOperationNames) {
-      const cOp = candMap?.get(opName);
-      const bOp = baseMap?.get(opName);
-      if (cOp?.slaOk === false) slaFailedOps += 1;
-      if (!isSelf && cOp && bOp) {
-        const dp = computeDelta(cOp.p95Ms, bOp.p95Ms, 'lower', 'ms');
-        if (dp?.tone === 'bad') regressedOps += 1;
-        else if (dp?.tone === 'good') improvedOps += 1;
+    for (const row of precomputedOpMatrix.rows) {
+      const cCell = row.cells[candIdx];
+      if (!cCell?.present) continue;
+      if (cCell.slaOk === false) slaFailedOps += 1;
+      if (!isSelf && cCell.dP95) {
+        if (cCell.dP95.tone === 'bad') regressedOps += 1;
+        else if (cCell.dP95.tone === 'good') improvedOps += 1;
       }
     }
 
@@ -504,7 +831,7 @@ export function RunsComparePage() {
       improvedOps,
       slaFailedOps,
     };
-  }, [baselineRun, orderedRuns, opMapByRun, allOperationNames]);
+  }, [baselineRun, orderedRuns, precomputedOpMatrix.rows]);
 
   const opBarChartData = useMemo(() => {
     return {
@@ -748,29 +1075,27 @@ export function RunsComparePage() {
     }
     lines.push('');
 
-    if (allOperationNames.length > 0) {
+    if (precomputedOpMatrix.rows.length > 0) {
       lines.push('## 3. Сравнение по операциям (SLA и задержки)');
       lines.push('');
       lines.push('| Операция | Прогон | Средний RPS | p95, мс | p99, мс | Ошибки, % | SLA |');
       lines.push('| :--- | :--- | ---: | ---: | ---: | ---: | :---: |');
-      for (const opName of allOperationNames) {
-        const baseOp = opMapByRun.get(baselineRun.id)?.get(opName);
-        orderedRuns.forEach((r, idx) => {
-          const op = opMapByRun.get(r.id)?.get(opName);
-          const isBase = r.id === baselineRun.id;
-          const dRps = !isBase ? computeDelta(op?.avgRps, baseOp?.avgRps, 'higher', 'rps') : null;
-          const dP95 = !isBase ? computeDelta(op?.p95Ms, baseOp?.p95Ms, 'lower', 'ms') : null;
-          const dP99 = !isBase ? computeDelta(op?.p99Ms, baseOp?.p99Ms, 'lower', 'ms') : null;
-          const dErr = !isBase ? computeDelta(op?.errorPct, baseOp?.errorPct, 'lower', 'pct') : null;
-
-          const rpsCell = `${fmtMetricVal(op?.avgRps, 'rps')}${dRps ? ` (${dRps.text})` : ''}`;
-          const p95Cell = `${fmtMetricVal(op?.p95Ms, 'ms')}${dP95 ? ` (${dP95.text})` : ''}`;
-          const p99Cell = `${fmtMetricVal(op?.p99Ms, 'ms')}${dP99 ? ` (${dP99.text})` : ''}`;
-          const errCell = `${fmtMetricVal(op?.errorPct, 'pct')}${dErr ? ` (${dErr.text})` : ''}`;
-          const slaCell = op ? (op.slaOk === false ? 'FAIL' : op.slaOk === true ? 'OK' : '—') : '—';
+      for (const opRow of precomputedOpMatrix.rows) {
+        opRow.cells.forEach((cell, idx) => {
+          const rpsCell = `${cell.rpsFormatted}${cell.dRps ? ` (${cell.dRps.text})` : ''}`;
+          const p95Cell = `${cell.p95Formatted}${cell.dP95 ? ` (${cell.dP95.text})` : ''}`;
+          const p99Cell = `${cell.p99Formatted}${cell.dP99 ? ` (${cell.dP99.text})` : ''}`;
+          const errCell = `${cell.errFormatted}${cell.dErr ? ` (${cell.dErr.text})` : ''}`;
+          const slaCell = cell.present
+            ? cell.slaOk === false
+              ? 'FAIL'
+              : cell.slaOk === true
+                ? 'OK'
+                : '—'
+            : '—';
 
           lines.push(
-            `| ${idx === 0 ? `**${opName}**` : ''} | #${r.id}${isBase ? ' [База]' : ''} | ${rpsCell} | ${p95Cell} | ${p99Cell} | ${errCell} | ${slaCell} |`
+            `| ${idx === 0 ? `**${opRow.opName}**` : ''} | #${cell.runId}${cell.isBase ? ' [База]' : ''} | ${rpsCell} | ${p95Cell} | ${p99Cell} | ${errCell} | ${slaCell} |`
           );
         });
       }
@@ -778,7 +1103,7 @@ export function RunsComparePage() {
     }
 
     return lines.join('\n');
-  }, [baselineRun, orderedRuns, allOperationNames, opMapByRun]);
+  }, [baselineRun, orderedRuns, precomputedOpMatrix.rows]);
 
   const handleCopyMarkdown = useCallback(async () => {
     const md = buildMarkdownComparison();
@@ -807,6 +1132,23 @@ export function RunsComparePage() {
     document.body.removeChild(a);
     URL.revokeObjectURL(url);
   }, [buildMarkdownComparison, orderedRuns]);
+
+  const opFilterOptions = useMemo(
+    () => [
+      { value: 'all' as OpMatrixFilterMode, label: 'Все', count: allOperationNames.length },
+      {
+        value: 'diff' as OpMatrixFilterMode,
+        label: 'Только деградации / различия',
+        count: precomputedOpMatrix.diffCount,
+      },
+      {
+        value: 'regressed' as OpMatrixFilterMode,
+        label: 'Только деградации',
+        count: precomputedOpMatrix.regressedCount,
+      },
+    ],
+    [allOperationNames.length, precomputedOpMatrix.diffCount, precomputedOpMatrix.regressedCount]
+  );
 
   const breadcrumbsNode = (
     <nav className="inline-flex items-center gap-1.5">
@@ -842,7 +1184,7 @@ export function RunsComparePage() {
     );
   }
 
-  if (isLoading) {
+  if ((isLoading || isFetching) && orderedRuns.length === 0 && !error) {
     return <Spinner label="Загрузка метрик сравниваемых прогонов…" />;
   }
 
@@ -1151,64 +1493,18 @@ export function RunsComparePage() {
       </Card>
 
       {/* 2. Графики наложения (По операциям + По ступеням нагрузки) */}
-      <div className="grid grid-cols-1 xl:grid-cols-2 gap-4">
-        <Card>
-          <CardHeader>
-            <span className="text-sm font-semibold text-slate-900 dark:text-slate-100">
-              Сравнение по операциям сценария
-            </span>
-            <SegmentedControl<'p95Ms' | 'p99Ms' | 'avgRps'>
-              size="xs"
-              value={opChartMetric}
-              onChange={setOpChartMetric}
-              options={[
-                { value: 'p95Ms', label: 'p95 мс' },
-                { value: 'p99Ms', label: 'p99 мс' },
-                { value: 'avgRps', label: 'Средний RPS' },
-              ]}
-            />
-          </CardHeader>
-          <CardBody>
-            {allOperationNames.length === 0 ? (
-              <EmptyState title="Пооперационные метрики отсутствуют" />
-            ) : (
-              <div className="h-68">
-                <Bar data={opBarChartData} options={opBarChartOptions} />
-              </div>
-            )}
-          </CardBody>
-        </Card>
-
-        <Card>
-          <CardHeader>
-            <span className="text-sm font-semibold text-slate-900 dark:text-slate-100">
-              RPS и p95 по ступеням нагрузки
-            </span>
-            <SegmentedControl<'both' | 'rps' | 'p95'>
-              size="xs"
-              value={stepChartMode}
-              onChange={setStepChartMode}
-              options={[
-                { value: 'both', label: 'RPS + p95' },
-                { value: 'rps', label: 'Только RPS' },
-                { value: 'p95', label: 'Только p95' },
-              ]}
-            />
-          </CardHeader>
-          <CardBody>
-            {allStepsMeta.length === 0 ? (
-              <EmptyState
-                title="Ступени нагрузки не выделены"
-                description="Сравниваемые прогоны выполнялись с постоянным профилем без многоступенчатой лестницы."
-              />
-            ) : (
-              <div className="h-68">
-                <Line data={stepLineChartData} options={stepLineChartOptions} />
-              </div>
-            )}
-          </CardBody>
-        </Card>
-      </div>
+      <CompareChartsSection
+        allOperationNames={allOperationNames}
+        allStepsMeta={allStepsMeta}
+        opChartMetric={opChartMetric}
+        onChangeOpChartMetric={setOpChartMetric}
+        opBarChartData={opBarChartData}
+        opBarChartOptions={opBarChartOptions}
+        stepChartMode={stepChartMode}
+        onChangeStepChartMode={setStepChartMode}
+        stepLineChartData={stepLineChartData}
+        stepLineChartOptions={stepLineChartOptions}
+      />
 
       {/* 3. Детальная пооперационная матрица регрессий */}
       {allOperationNames.length > 0 && (
@@ -1219,9 +1515,9 @@ export function RunsComparePage() {
                 Пооперационная матрица регрессий (SLA, RPS, p50, p95, p99, ошибки)
               </span>
               <Badge variant="neutral">
-                {filteredOperationNames.length === allOperationNames.length
+                {filteredOpRows.length === allOperationNames.length
                   ? `${allOperationNames.length} оп.`
-                  : `${filteredOperationNames.length} из ${allOperationNames.length} оп.`}
+                  : `${filteredOpRows.length} из ${allOperationNames.length} оп.`}
               </Badge>
             </div>
 
@@ -1259,24 +1555,12 @@ export function RunsComparePage() {
                 size="xs"
                 value={opFilterMode}
                 onChange={setOpFilterMode}
-                options={[
-                  { value: 'all', label: 'Все', count: allOperationNames.length },
-                  {
-                    value: 'diff',
-                    label: 'Только деградации / различия',
-                    count: opRegressionStats.diffSet.size,
-                  },
-                  {
-                    value: 'regressed',
-                    label: 'Только деградации',
-                    count: opRegressionStats.regressedSet.size,
-                  },
-                ]}
+                options={opFilterOptions}
               />
             </div>
           </CardHeader>
           <CardBody className="p-0 overflow-x-auto">
-            {filteredOperationNames.length === 0 ? (
+            {filteredOpRows.length === 0 ? (
               <EmptyState
                 title={
                   opFilterMode === 'regressed'
@@ -1342,121 +1626,9 @@ export function RunsComparePage() {
                   </tr>
                 </thead>
                 <tbody className="divide-y divide-slate-100 dark:divide-[#1a2336]">
-                  {filteredOperationNames.map((opName) => {
-                    const baseOp = baselineRun ? opMapByRun.get(baselineRun.id)?.get(opName) : undefined;
-                    const sampleOp =
-                      baseOp || orderedRuns.map((r) => opMapByRun.get(r.id)?.get(opName)).find(Boolean);
-                    const isOpRegressed = opRegressionStats.regressedSet.has(opName);
-
-                    return (
-                      <tr key={opName} className="hover:bg-slate-50/70 dark:hover:bg-[#151e30] align-top">
-                        <td
-                          className={cn(
-                            'px-4 py-2.5 sticky left-0 bg-white dark:bg-[#111723] z-10',
-                            isOpRegressed && 'border-l-2 border-l-rose-500'
-                          )}
-                        >
-                          <div className="flex flex-wrap items-center gap-1.5">
-                            <span className="font-semibold text-slate-900 dark:text-slate-100 break-all">
-                              {opName}
-                            </span>
-                            {isOpRegressed && <Badge variant="danger">Деградация</Badge>}
-                          </div>
-                          {sampleOp?.slaThresholdMs != null && (
-                            <div className="mt-0.5 text-[11px] text-slate-400 dark:text-slate-500 tabular-nums">
-                              SLA: p{sampleOp.slaPercentile || 95} ≤ {sampleOp.slaThresholdMs} мс
-                            </div>
-                          )}
-                        </td>
-
-                      {orderedRuns.map((r) => {
-                        const isBase = r.id === baselineRun?.id;
-                        const op = opMapByRun.get(r.id)?.get(opName);
-                        if (!op) {
-                          return (
-                            <td
-                              key={r.id}
-                              className="px-4 py-2.5 text-slate-400 dark:text-slate-500 border-l border-slate-100 dark:border-[#1e283c]"
-                            >
-                              Нет в прогоне
-                            </td>
-                          );
-                        }
-
-                        const dRps = !isBase ? computeDelta(op.avgRps, baseOp?.avgRps, 'higher', 'rps') : null;
-                        const dP95 = !isBase ? computeDelta(op.p95Ms, baseOp?.p95Ms, 'lower', 'ms') : null;
-                        const dP99 = !isBase ? computeDelta(op.p99Ms, baseOp?.p99Ms, 'lower', 'ms') : null;
-                        const dErr = !isBase ? computeDelta(op.errorPct, baseOp?.errorPct, 'lower', 'pct') : null;
-                        const avgOrMedMs = (op as any).avgMs ?? op.p50Ms;
-                        const baseAvgOrMedMs = baseOp ? ((baseOp as any).avgMs ?? baseOp.p50Ms) : null;
-                        const avgLabel = (op as any).avgMs != null ? 'avg' : 'p50';
-                        const dAvgMs = !isBase ? computeDelta(avgOrMedMs, baseAvgOrMedMs, 'lower', 'ms') : null;
-
-                        return (
-                          <td
-                            key={r.id}
-                            className="px-4 py-2.5 border-l border-slate-100 dark:border-[#1e283c] space-y-1 tabular-nums"
-                          >
-                            <div className="flex items-center justify-between gap-2 pb-0.5">
-                              <span className="text-[11px] text-slate-400 dark:text-slate-500">Статус SLA</span>
-                              {op.slaOk === false ? (
-                                <Badge variant="danger" dot>
-                                  SLA нарушен
-                                </Badge>
-                              ) : op.slaOk === true ? (
-                                <Badge variant="success" dot>
-                                  SLA OK
-                                </Badge>
-                              ) : (
-                                <span className="text-slate-400">—</span>
-                              )}
-                            </div>
-
-                            <div className="flex items-center justify-between gap-2 font-mono">
-                              <span className="text-[11px] font-sans text-slate-500 dark:text-slate-400">RPS</span>
-                              <span className="inline-flex items-center gap-1.5 font-semibold text-slate-900 dark:text-slate-100">
-                                {fmtMetricVal(op.avgRps, 'rps')} оп/с
-                                {!isBase && <DeltaPill delta={dRps} />}
-                              </span>
-                            </div>
-
-                            <div className="flex items-center justify-between gap-2 font-mono">
-                              <span className="text-[11px] font-sans text-slate-500 dark:text-slate-400">{avgLabel}</span>
-                              <span className="inline-flex items-center gap-1.5 font-medium text-slate-700 dark:text-slate-300">
-                                {fmtMetricVal(avgOrMedMs, 'ms')} мс
-                                {!isBase && <DeltaPill delta={dAvgMs} />}
-                              </span>
-                            </div>
-
-                            <div className="flex items-center justify-between gap-2 font-mono">
-                              <span className="text-[11px] font-sans text-slate-500 dark:text-slate-400">p95</span>
-                              <span className="inline-flex items-center gap-1.5 font-semibold text-slate-900 dark:text-slate-100">
-                                {fmtMetricVal(op.p95Ms, 'ms')} мс
-                                {!isBase && <DeltaPill delta={dP95} />}
-                              </span>
-                            </div>
-
-                            <div className="flex items-center justify-between gap-2 font-mono">
-                              <span className="text-[11px] font-sans text-slate-500 dark:text-slate-400">p99</span>
-                              <span className="inline-flex items-center gap-1.5 font-semibold text-slate-900 dark:text-slate-100">
-                                {fmtMetricVal(op.p99Ms, 'ms')} мс
-                                {!isBase && <DeltaPill delta={dP99} />}
-                              </span>
-                            </div>
-
-                            <div className="flex items-center justify-between gap-2 font-mono">
-                              <span className="text-[11px] font-sans text-slate-500 dark:text-slate-400">Ошибки</span>
-                              <span className="inline-flex items-center gap-1.5 font-semibold text-slate-900 dark:text-slate-100">
-                                {fmtMetricVal(op.errorPct, 'pct')}
-                                {!isBase && <DeltaPill delta={dErr} />}
-                              </span>
-                            </div>
-                          </td>
-                        );
-                      })}
-                    </tr>
-                  );
-                })}
+                  {filteredOpRows.map((row) => (
+                    <OperationComparisonRow key={row.opName} row={row} />
+                  ))}
                 </tbody>
               </table>
             )}

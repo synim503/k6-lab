@@ -1,4 +1,12 @@
-import React, { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react';
+import React, {
+  useCallback,
+  useDeferredValue,
+  useEffect,
+  useLayoutEffect,
+  useMemo,
+  useRef,
+  useState,
+} from 'react';
 import { Link, useNavigate, useSearchParams } from 'react-router-dom';
 import { useQuery, useQueryClient } from '@tanstack/react-query';
 import { apiFetch, getCsrf } from '@/lib/api';
@@ -24,7 +32,8 @@ import {
   appendSandboxLogLines,
   createSandboxLogParserState,
   formatEntriesForClipboard,
-  getSandboxEntrySearchText,
+  formatLogBodyForDisplay,
+  matchesSandboxEntrySearch,
   type ParsedSandboxEntry,
   type SandboxLogCounts,
 } from '@/lib/k6LogFormatter';
@@ -79,6 +88,7 @@ export default function () {
 
 const TEXT_EXT = /\.(js|mjs|cjs|ts|json|csv|tsv|txt|md|yaml|yml|xml|html|env|properties|sql|proto|pem|crt|cer|key|avsc|graphql|gql)$/i;
 const JS_EXT = /\.(js|mjs|cjs|ts)$/i;
+const MAX_SANDBOX_IMPORT_BYTES = 2 * 1024 * 1024; // 2 МБ
 
 interface SbFile {
   text: string | null;
@@ -94,12 +104,78 @@ function clampInt(raw: string, min: number, max: number, fallback: number): numb
   return Math.max(min, Math.min(max, n));
 }
 
-const LOG_WINDOW_STEP = 400;
+const VIRTUAL_LOG_THRESHOLD = 80;
+const VIRTUAL_LOG_OVERSCAN = 18;
+const CARD_BODY_TRUNCATE_CHARS = 3_072; // 3 КБ
+const LAZY_JSON_PARSE_COLLAPSED_CAP = 32_768; // 32 КБ
 const EMPTY_LOG_COUNTS: SandboxLogCounts = createSandboxLogParserState().counts;
-const LOG_CARD_CV_STYLE: React.CSSProperties = {
-  contentVisibility: 'auto',
-  containIntrinsicSize: '0 36px',
-};
+
+type RenderGroup =
+  | { type: 'entry'; entry: ParsedSandboxEntry; vkey: number }
+  | { type: 'summary-block'; entries: ParsedSandboxEntry[]; vkey: number };
+
+function findIndexAtOffset(offsets: Float64Array, count: number, target: number): number {
+  if (count <= 0 || target <= 0) return 0;
+  let lo = 0;
+  let hi = count - 1;
+  while (lo < hi) {
+    const mid = (lo + hi) >>> 1;
+    if (offsets[mid + 1] <= target) {
+      lo = mid + 1;
+    } else {
+      hi = mid;
+    }
+  }
+  return lo;
+}
+
+function estimateGroupHeight(
+  grp: RenderGroup,
+  openHttpHeaders: Record<number, boolean>,
+  expandedBodies: Record<number, boolean>
+): number {
+  if (grp.type === 'summary-block') {
+    return 52 + grp.entries.length * 20;
+  }
+  const e = grp.entry;
+  if (e.kind === 'http' && e.http) {
+    const hdrOpen = openHttpHeaders[e.index] ?? e.http.headers.length <= 6;
+    const hdrH = e.http.headers.length > 0 ? (hdrOpen ? Math.min(260, e.http.headers.length * 18 + 24) : 24) : 0;
+    const bodyH = e.http.body ? (expandedBodies[e.index] ? 260 : 140) : 0;
+    return 62 + hdrH + bodyH;
+  }
+  if (e.kind === 'console') {
+    return e.jsonBlock ? (expandedBodies[e.index] ? 220 : 120) : 44;
+  }
+  if (e.kind === 'error') {
+    return e.body ? 120 : 62;
+  }
+  return 34;
+}
+
+function prepareCardBody(
+  rawBody: string,
+  isJson: boolean,
+  isExpanded: boolean
+): { display: string; truncated: boolean; fullKb: number } {
+  const formatted =
+    isJson && (isExpanded || rawBody.length <= LAZY_JSON_PARSE_COLLAPSED_CAP)
+      ? formatLogBodyForDisplay(rawBody)
+      : rawBody;
+  const fullKb = Math.max(1, Math.round(Math.max(rawBody.length, formatted.length) / 1024));
+  if (!isExpanded && formatted.length > CARD_BODY_TRUNCATE_CHARS) {
+    return {
+      display: formatted.slice(0, CARD_BODY_TRUNCATE_CHARS),
+      truncated: true,
+      fullKb,
+    };
+  }
+  return {
+    display: formatted,
+    truncated: false,
+    fullKb,
+  };
+}
 
 interface SandboxLogConsoleProps {
   entries: ParsedSandboxEntry[];
@@ -142,6 +218,7 @@ const SandboxLogConsole = React.memo(function SandboxLogConsole({
 }: SandboxLogConsoleProps) {
   const [logFilter, setLogFilter] = useState<'ALL' | 'CONSOLE' | 'HTTP' | 'SUMMARY' | 'WARN' | 'ERROR'>('ALL');
   const [logSearch, setLogSearch] = useState('');
+  const deferredLogSearch = useDeferredValue(logSearch);
   const [logRawMode, setLogRawMode] = useState(false);
   const [logWrap, setLogWrap] = useState(true);
   const [logExpanded, setLogExpanded] = useState(false);
@@ -155,32 +232,49 @@ const SandboxLogConsole = React.memo(function SandboxLogConsole({
     return 400;
   });
   const [openHttpHeaders, setOpenHttpHeaders] = useState<Record<number, boolean>>({});
-  const [visibleLimit, setVisibleLimit] = useState(LOG_WINDOW_STEP);
+  const [expandedBodies, setExpandedBodies] = useState<Record<number, boolean>>({});
   const [logCopied, setLogCopied] = useState(false);
+  const [scrollWindow, setScrollWindow] = useState({ top: 0, viewport: 480 });
 
   const logBoxRef = useRef<HTMLDivElement | null>(null);
+  const virtualInnerRef = useRef<HTMLElement | null>(null);
+  const setVirtualInnerNode = useCallback((el: HTMLElement | null) => {
+    virtualInnerRef.current = el;
+  }, []);
+  const heightCacheRef = useRef<Map<number, number>>(new Map());
+  const scrollRafRef = useRef<number | null>(null);
+  const lastCommittedTopRef = useRef(0);
   const copyTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
   const logHeightRef = useRef(logHeight);
   logHeightRef.current = logHeight;
   const autoScrollRef = useRef(true);
-  const pendingPrependScrollRef = useRef<number | null>(null);
 
   useEffect(() => {
     return () => {
       if (copyTimerRef.current) clearTimeout(copyTimerRef.current);
+      if (scrollRafRef.current !== null) cancelAnimationFrame(scrollRafRef.current);
     };
   }, []);
 
   useEffect(() => {
     setOpenHttpHeaders({});
-    setVisibleLimit(LOG_WINDOW_STEP);
+    setExpandedBodies({});
+    heightCacheRef.current.clear();
     autoScrollRef.current = true;
-    pendingPrependScrollRef.current = null;
+    lastCommittedTopRef.current = 0;
+    setScrollWindow((prev) => ({ top: 0, viewport: prev.viewport }));
   }, [runResetKey]);
 
   useEffect(() => {
-    setVisibleLimit(LOG_WINDOW_STEP);
-  }, [logFilter, logSearch]);
+    heightCacheRef.current.clear();
+  }, [logRawMode, logWrap]);
+
+  useEffect(() => {
+    const el = logBoxRef.current;
+    if (el && el.clientHeight > 0) {
+      setScrollWindow({ top: el.scrollTop, viewport: el.clientHeight });
+    }
+  }, [logFilter, deferredLogSearch, logExpanded, splitLayout, logHeight]);
 
   const closeLogExpanded = useCallback(() => setLogExpanded(false), []);
   useOverlayStack(logExpanded, closeLogExpanded);
@@ -189,52 +283,69 @@ const SandboxLogConsole = React.memo(function SandboxLogConsole({
     const el = logBoxRef.current;
     if (!el) return;
     const distFromBottom = el.scrollHeight - el.scrollTop - el.clientHeight;
-    autoScrollRef.current = distFromBottom <= 40;
+    autoScrollRef.current = distFromBottom <= 48;
+
+    if (scrollRafRef.current !== null) return;
+    scrollRafRef.current = requestAnimationFrame(() => {
+      scrollRafRef.current = null;
+      const box = logBoxRef.current;
+      if (!box) return;
+      const top = box.scrollTop;
+      const vp = box.clientHeight || 480;
+      const atEdge = top <= 4 || box.scrollHeight - top - vp <= 48;
+      if (atEdge || Math.abs(top - lastCommittedTopRef.current) >= 64) {
+        lastCommittedTopRef.current = top;
+        setScrollWindow((prev) => (prev.top === top && prev.viewport === vp ? prev : { top, viewport: vp }));
+      }
+    });
   }, []);
 
-  useLayoutEffect(() => {
-    if (pendingPrependScrollRef.current !== null && logBoxRef.current) {
-      const prevHeight = pendingPrependScrollRef.current;
-      pendingPrependScrollRef.current = null;
-      const delta = logBoxRef.current.scrollHeight - prevHeight;
-      if (delta > 0) {
-        logBoxRef.current.scrollTop += delta;
-      }
-    }
-  }, [visibleLimit]);
-
-  useEffect(() => {
-    if (!autoScrollRef.current) return;
-    const el = logBoxRef.current;
-    if (el) {
-      el.scrollTop = el.scrollHeight;
-    }
-  }, [entries, rawLineCount]);
-
+  // Плавное изменение высоты консоли через прямой DOM-апдейт в requestAnimationFrame и единый коммит на mouseup
   const startResizeLogHeight = useCallback((e: React.MouseEvent<HTMLDivElement>, direction: 1 | -1) => {
     e.preventDefault();
     const startY = e.clientY;
     const startH = logHeightRef.current;
+    let latestH = startH;
+    let rafId: number | null = null;
+
     const onMove = (ev: MouseEvent) => {
       const delta = (ev.clientY - startY) * direction;
-      const next = Math.max(240, Math.min(960, Math.round(startH + delta)));
-      setLogHeight(next);
+      latestH = Math.max(240, Math.min(960, Math.round(startH + delta)));
+      if (rafId === null) {
+        rafId = window.requestAnimationFrame(() => {
+          rafId = null;
+          if (logBoxRef.current) {
+            logBoxRef.current.style.height = `${latestH}px`;
+          }
+        });
+      }
+    };
+
+    const onUp = () => {
+      window.removeEventListener('mousemove', onMove);
+      window.removeEventListener('mouseup', onUp);
+      if (rafId !== null) {
+        window.cancelAnimationFrame(rafId);
+        rafId = null;
+      }
+      if (logBoxRef.current) {
+        logBoxRef.current.style.height = `${latestH}px`;
+      }
+      logHeightRef.current = latestH;
+      setLogHeight(latestH);
       try {
-        localStorage.setItem('k6lab.sandbox.logHeight', String(next));
+        localStorage.setItem('k6lab.sandbox.logHeight', String(latestH));
       } catch {
         // ignore
       }
     };
-    const onUp = () => {
-      window.removeEventListener('mousemove', onMove);
-      window.removeEventListener('mouseup', onUp);
-    };
+
     window.addEventListener('mousemove', onMove);
     window.addEventListener('mouseup', onUp);
   }, []);
 
   const filteredEntries = useMemo(() => {
-    const q = logSearch.trim().toLowerCase();
+    const q = deferredLogSearch.trim().toLowerCase();
     if (logFilter === 'ALL' && !q) {
       return entries;
     }
@@ -244,70 +355,133 @@ const SandboxLogConsole = React.memo(function SandboxLogConsole({
       if (logFilter === 'SUMMARY' && e.kind !== 'summary') return false;
       if (logFilter === 'ERROR' && e.level !== 'ERROR') return false;
       if (logFilter === 'WARN' && e.level !== 'WARN' && e.level !== 'ERROR') return false;
-      if (q && !getSandboxEntrySearchText(e).includes(q)) return false;
+      if (q && !matchesSandboxEntrySearch(e, q)) return false;
       return true;
     });
-  }, [entries, logFilter, logSearch]);
+  }, [entries, logFilter, deferredLogSearch]);
 
-  const { visibleEntries, hiddenCount } = useMemo(() => {
-    if (filteredEntries.length <= visibleLimit) {
-      return { visibleEntries: filteredEntries, hiddenCount: 0 };
-    }
-    let startIdx = filteredEntries.length - visibleLimit;
-    while (
-      startIdx > 0 &&
-      filteredEntries[startIdx]?.kind === 'summary' &&
-      filteredEntries[startIdx - 1]?.kind === 'summary'
-    ) {
-      startIdx--;
-    }
-    return {
-      visibleEntries: filteredEntries.slice(startIdx),
-      hiddenCount: startIdx,
-    };
-  }, [filteredEntries, visibleLimit]);
-
-  const renderGroups = useMemo(() => {
+  const renderGroups = useMemo<RenderGroup[]>(() => {
     if (logRawMode) return [];
-    const groups: (
-      | { type: 'entry'; entry: ParsedSandboxEntry }
-      | { type: 'summary-block'; entries: ParsedSandboxEntry[] }
-    )[] = [];
-    for (const entry of visibleEntries) {
+    const groups: RenderGroup[] = [];
+    for (let i = 0; i < filteredEntries.length; i++) {
+      const entry = filteredEntries[i];
       if (entry.kind === 'summary') {
         const prev = groups[groups.length - 1];
         if (prev && prev.type === 'summary-block') {
           prev.entries.push(entry);
         } else {
-          groups.push({ type: 'summary-block', entries: [entry] });
+          groups.push({ type: 'summary-block', entries: [entry], vkey: -(entry.index + 1) });
         }
       } else {
-        groups.push({ type: 'entry', entry });
+        groups.push({ type: 'entry', entry, vkey: entry.index });
       }
     }
     return groups;
-  }, [visibleEntries, logRawMode]);
+  }, [filteredEntries, logRawMode]);
 
-  const handleShowEarlier = useCallback(() => {
-    if (logBoxRef.current) {
-      pendingPrependScrollRef.current = logBoxRef.current.scrollHeight;
+  const shouldVirtualize =
+    filteredEntries.length > VIRTUAL_LOG_THRESHOLD &&
+    (logRawMode || renderGroups.length > VIRTUAL_LOG_THRESHOLD);
+
+  const virtualSlice = useMemo(() => {
+    const count = logRawMode ? filteredEntries.length : renderGroups.length;
+    if (!shouldVirtualize || count === 0) {
+      return {
+        startIdx: 0,
+        endIdx: count,
+        topPad: 0,
+        bottomPad: 0,
+      };
     }
-    autoScrollRef.current = false;
-    setVisibleLimit((prev) => prev + LOG_WINDOW_STEP);
+
+    const offsets = new Float64Array(count + 1);
+    const cache = heightCacheRef.current;
+    if (logRawMode) {
+      for (let i = 0; i < count; i++) {
+        const vkey = filteredEntries[i].index;
+        const h = (!logWrap ? 20 : cache.get(vkey)) ?? 20;
+        offsets[i + 1] = offsets[i] + h;
+      }
+    } else {
+      for (let i = 0; i < count; i++) {
+        const grp = renderGroups[i];
+        const h = cache.get(grp.vkey) ?? estimateGroupHeight(grp, openHttpHeaders, expandedBodies);
+        offsets[i + 1] = offsets[i] + h;
+      }
+    }
+
+    const totalHeight = offsets[count];
+    const vp = Math.max(scrollWindow.viewport, 480);
+    const effectiveTop = autoScrollRef.current ? Math.max(0, totalHeight - vp) : scrollWindow.top;
+    const effectiveBottom = autoScrollRef.current ? totalHeight : scrollWindow.top + vp;
+
+    const firstVisible = findIndexAtOffset(offsets, count, effectiveTop);
+    const lastVisible = findIndexAtOffset(offsets, count, effectiveBottom);
+    const startIdx = Math.max(0, firstVisible - VIRTUAL_LOG_OVERSCAN);
+    const endIdx = Math.min(count, lastVisible + VIRTUAL_LOG_OVERSCAN + 1);
+
+    return {
+      startIdx,
+      endIdx,
+      topPad: Math.round(offsets[startIdx]),
+      bottomPad: Math.max(0, Math.round(totalHeight - offsets[endIdx])),
+    };
+  }, [
+    shouldVirtualize,
+    logRawMode,
+    logWrap,
+    filteredEntries,
+    renderGroups,
+    openHttpHeaders,
+    expandedBodies,
+    scrollWindow.top,
+    scrollWindow.viewport,
+  ]);
+
+  // Измерение фактической высоты отрисованных карточек окна в едином чтении layout (без layout thrashing)
+  useLayoutEffect(() => {
+    if (!shouldVirtualize) return;
+    const container = virtualInnerRef.current;
+    if (!container) return;
+    const children = container.children;
+    const cache = heightCacheRef.current;
+    for (let i = 0; i < children.length; i++) {
+      const child = children[i] as HTMLElement;
+      const rawKey = child.dataset.vkey;
+      if (rawKey === undefined) continue;
+      const numKey = Number(rawKey);
+      const h = child.offsetHeight;
+      if (h > 0) {
+        cache.set(numKey, h);
+      }
+    }
+  });
+
+  useLayoutEffect(() => {
+    if (!autoScrollRef.current) return;
+    const el = logBoxRef.current;
+    if (el) {
+      el.scrollTop = el.scrollHeight;
+      lastCommittedTopRef.current = el.scrollTop;
+    }
+  }, [entries, rawLineCount, logRawMode]);
+
+  const toggleBodyExpand = useCallback((entryIdx: number) => {
+    heightCacheRef.current.delete(entryIdx);
+    setExpandedBodies((prev) => ({ ...prev, [entryIdx]: !prev[entryIdx] }));
   }, []);
 
-  const handleShowAllEarlier = useCallback(() => {
-    if (logBoxRef.current) {
-      pendingPrependScrollRef.current = logBoxRef.current.scrollHeight;
-    }
-    autoScrollRef.current = false;
-    setVisibleLimit(filteredEntries.length);
-  }, [filteredEntries.length]);
+  const toggleHttpHeaders = useCallback((entryIdx: number, currentOpen: boolean) => {
+    heightCacheRef.current.delete(entryIdx);
+    setOpenHttpHeaders((prev) => ({ ...prev, [entryIdx]: !currentOpen }));
+  }, []);
 
   const scrollLogToTop = useCallback(() => {
     const el = logBoxRef.current;
     if (!el) return;
     autoScrollRef.current = false;
+    lastCommittedTopRef.current = 0;
+    setScrollWindow({ top: 0, viewport: el.clientHeight || 480 });
     el.scrollTop = 0;
   }, []);
 
@@ -316,6 +490,8 @@ const SandboxLogConsole = React.memo(function SandboxLogConsole({
     if (!el) return;
     autoScrollRef.current = true;
     el.scrollTop = el.scrollHeight;
+    lastCommittedTopRef.current = el.scrollTop;
+    setScrollWindow({ top: el.scrollTop, viewport: el.clientHeight || 480 });
   }, []);
 
   const copyCurrentLog = useCallback(() => {
@@ -347,8 +523,13 @@ const SandboxLogConsole = React.memo(function SandboxLogConsole({
     URL.revokeObjectURL(url);
   }, [filteredEntries, logRawMode, scriptName]);
 
-  const nextStepCount = Math.min(LOG_WINDOW_STEP, hiddenCount);
   const isVerticalSplit = splitLayout === 'vertical';
+  const visibleRawEntries = shouldVirtualize
+    ? filteredEntries.slice(virtualSlice.startIdx, virtualSlice.endIdx)
+    : filteredEntries;
+  const visibleGroups = shouldVirtualize
+    ? renderGroups.slice(virtualSlice.startIdx, virtualSlice.endIdx)
+    : renderGroups;
 
   return (
     <>
@@ -557,7 +738,7 @@ const SandboxLogConsole = React.memo(function SandboxLogConsole({
             >
               <WrapText className="h-3.5 w-3.5" />
             </button>
-            {visibleEntries.length > 12 && (
+            {filteredEntries.length > 12 && (
               <>
                 <button
                   type="button"
@@ -688,66 +869,49 @@ const SandboxLogConsole = React.memo(function SandboxLogConsole({
                 </span>
               )}
             </div>
-          ) : (
-            <>
-              {hiddenCount > 0 && (
-                <div className="mb-2 flex flex-wrap items-center justify-between gap-2 rounded-lg border border-[#1e283c] bg-[#101624] px-3 py-1.5 text-[11px] text-slate-400">
-                  <span>
-                    Показаны последние {visibleEntries.length} из {filteredEntries.length} (скрыто: {hiddenCount})
-                  </span>
-                  <div className="flex items-center gap-1.5">
-                    <button
-                      type="button"
-                      onClick={handleShowEarlier}
-                      className="rounded-md border border-indigo-700/70 bg-indigo-950/60 hover:bg-indigo-900/70 px-2.5 py-0.5 font-medium text-indigo-200 cursor-pointer transition-colors"
-                    >
-                      +{nextStepCount} ранних
-                    </button>
-                    {hiddenCount > LOG_WINDOW_STEP && (
-                      <button
-                        type="button"
-                        onClick={handleShowAllEarlier}
-                        className="rounded-md border border-[#2a3650] bg-[#151d2c] hover:bg-[#1e283d] px-2 py-0.5 text-slate-300 cursor-pointer transition-colors"
-                      >
-                        Все ({hiddenCount})
-                      </button>
-                    )}
-                  </div>
-                </div>
+          ) : logRawMode ? (
+            <div>
+              {shouldVirtualize && virtualSlice.topPad > 0 && (
+                <div style={{ height: `${virtualSlice.topPad}px` }} aria-hidden="true" />
               )}
-
-              {logRawMode ? (
-                <pre
-                  className={cn(
-                    'm-0 font-mono text-xs leading-5',
-                    logWrap ? 'whitespace-pre-wrap break-words' : 'whitespace-pre'
-                  )}
-                >
-                  {visibleEntries.map((e) => (
-                    <div
-                      key={e.index}
-                      className={
-                        e.level === 'ERROR'
-                          ? 'text-rose-400'
-                          : e.level === 'WARN'
-                            ? 'text-amber-300'
-                            : 'text-slate-200'
-                      }
-                    >
-                      {e.rawText}
-                    </div>
-                  ))}
-                </pre>
-              ) : (
-                <div className="space-y-1.5">
-                  {renderGroups.map((grp, gIdx) => {
-                    if (grp.type === 'summary-block') {
-                      return (
-                        <div
-                          key={`sum-${grp.entries[0]?.index ?? gIdx}`}
-                          style={LOG_CARD_CV_STYLE}
-                          className="rounded-lg border border-[#1e283c] bg-[#101624] px-3.5 py-2.5 overflow-x-auto"
-                        >
+              <pre
+                ref={setVirtualInnerNode}
+                className={cn(
+                  'm-0 font-mono text-xs leading-5',
+                  logWrap ? 'whitespace-pre-wrap break-words' : 'whitespace-pre'
+                )}
+              >
+                {visibleRawEntries.map((e) => (
+                  <div
+                    key={e.index}
+                    data-vkey={e.index}
+                    className={
+                      e.level === 'ERROR'
+                        ? 'text-rose-400'
+                        : e.level === 'WARN'
+                          ? 'text-amber-300'
+                          : 'text-slate-200'
+                    }
+                  >
+                    {e.rawText}
+                  </div>
+                ))}
+              </pre>
+              {shouldVirtualize && virtualSlice.bottomPad > 0 && (
+                <div style={{ height: `${virtualSlice.bottomPad}px` }} aria-hidden="true" />
+              )}
+            </div>
+          ) : (
+            <div>
+              {shouldVirtualize && virtualSlice.topPad > 0 && (
+                <div style={{ height: `${virtualSlice.topPad}px` }} aria-hidden="true" />
+              )}
+              <div ref={setVirtualInnerNode}>
+                {visibleGroups.map((grp) => {
+                  if (grp.type === 'summary-block') {
+                    return (
+                      <div key={`sum-${grp.vkey}`} data-vkey={grp.vkey} className="pb-1.5">
+                        <div className="rounded-lg border border-[#1e283c] bg-[#101624] px-3.5 py-2.5 overflow-x-auto">
                           <div className="mb-1.5 flex items-center justify-between border-b border-[#1e283c] pb-1 text-[11px] text-slate-400">
                             <span className="font-semibold text-indigo-300">Сводка метрик и проверок k6</span>
                             <span>{grp.entries.filter((x) => x.summaryStyle !== 'blank').length} стр.</span>
@@ -777,31 +941,30 @@ const SandboxLogConsole = React.memo(function SandboxLogConsole({
                             })}
                           </div>
                         </div>
-                      );
-                    }
+                      </div>
+                    );
+                  }
 
-                    const e = grp.entry;
+                  const e = grp.entry;
+                  const isBodyExpanded = Boolean(expandedBodies[e.index]);
 
-                    if (e.kind === 'command') {
-                      return (
-                        <div
-                          key={e.index}
-                          style={LOG_CARD_CV_STYLE}
-                          className="flex items-center gap-2 rounded-lg border border-[#1e283c] bg-[#101624] px-3 py-1.5 text-[11px] text-slate-300"
-                        >
+                  if (e.kind === 'command') {
+                    return (
+                      <div key={e.index} data-vkey={grp.vkey} className="pb-1.5">
+                        <div className="flex items-center gap-2 rounded-lg border border-[#1e283c] bg-[#101624] px-3 py-1.5 text-[11px] text-slate-300">
                           <span className="text-indigo-400 font-bold select-none">❯</span>
                           <span className={logWrap ? 'whitespace-pre-wrap break-words' : 'whitespace-pre'}>
                             {e.title.replace(/^\$\s*/, '')}
                           </span>
                         </div>
-                      );
-                    }
+                      </div>
+                    );
+                  }
 
-                    if (e.kind === 'system') {
-                      return (
+                  if (e.kind === 'system') {
+                    return (
+                      <div key={e.index} data-vkey={grp.vkey} className="pb-1.5">
                         <div
-                          key={e.index}
-                          style={LOG_CARD_CV_STYLE}
                           className={cn(
                             'flex items-start gap-2 rounded-md px-2.5 py-1 text-[11px]',
                             e.level === 'WARN'
@@ -817,21 +980,30 @@ const SandboxLogConsole = React.memo(function SandboxLogConsole({
                             {e.title}
                           </span>
                         </div>
-                      );
-                    }
+                      </div>
+                    );
+                  }
 
-                    if (e.kind === 'console') {
-                      const badgeCls =
-                        e.level === 'ERROR'
-                          ? 'bg-rose-950 text-rose-300 border-rose-800/70'
-                          : e.level === 'WARN'
-                            ? 'bg-amber-950 text-amber-300 border-amber-800/70'
-                            : 'bg-cyan-950/70 text-cyan-300 border-cyan-800/60';
-                      const badgeLabel = e.level === 'ERROR' ? 'ERR' : e.level === 'WARN' ? 'WARN' : 'LOG';
-                      return (
+                  if (e.kind === 'console') {
+                    const badgeCls =
+                      e.level === 'ERROR'
+                        ? 'bg-rose-950 text-rose-300 border-rose-800/70'
+                        : e.level === 'WARN'
+                          ? 'bg-amber-950 text-amber-300 border-amber-800/70'
+                          : 'bg-cyan-950/70 text-cyan-300 border-cyan-800/60';
+                    const badgeLabel = e.level === 'ERROR' ? 'ERR' : e.level === 'WARN' ? 'WARN' : 'LOG';
+                    const titleInfo = e.title ? prepareCardBody(e.title, false, isBodyExpanded) : null;
+                    const jsonInfo = e.jsonBlock ? prepareCardBody(e.jsonBlock, true, isBodyExpanded) : null;
+                    const showToggle =
+                      Boolean(titleInfo?.truncated || jsonInfo?.truncated) ||
+                      (isBodyExpanded &&
+                        ((e.title?.length ?? 0) > CARD_BODY_TRUNCATE_CHARS ||
+                          (e.jsonBlock?.length ?? 0) > CARD_BODY_TRUNCATE_CHARS));
+                    const toggleKb = Math.max(titleInfo?.fullKb ?? 0, jsonInfo?.fullKb ?? 0);
+
+                    return (
+                      <div key={e.index} data-vkey={grp.vkey} className="pb-1.5">
                         <div
-                          key={e.index}
-                          style={LOG_CARD_CV_STYLE}
                           className={cn(
                             'rounded-lg border px-3 py-1.5',
                             e.level === 'ERROR'
@@ -861,7 +1033,7 @@ const SandboxLogConsole = React.memo(function SandboxLogConsole({
                               </span>
                             )}
                             <div className="min-w-0 flex-1 space-y-1.5">
-                              {e.title && (
+                              {titleInfo && (
                                 <div
                                   className={cn(
                                     logWrap ? 'whitespace-pre-wrap break-words' : 'whitespace-pre overflow-x-auto',
@@ -872,55 +1044,75 @@ const SandboxLogConsole = React.memo(function SandboxLogConsole({
                                         : 'text-slate-100'
                                   )}
                                 >
-                                  {e.title}
+                                  {titleInfo.display}
+                                  {titleInfo.truncated ? '…' : ''}
                                 </div>
                               )}
-                              {e.jsonBlock && (
+                              {jsonInfo && (
                                 <pre
                                   className={cn(
                                     'm-0 rounded-md border border-[#1e283c] bg-[#070a10] px-3 py-2 text-[11px] leading-5 text-emerald-200 overflow-x-auto',
                                     logWrap ? 'whitespace-pre-wrap break-words' : 'whitespace-pre'
                                   )}
                                 >
-                                  {e.jsonBlock}
+                                  {jsonInfo.display}
+                                  {jsonInfo.truncated ? '\n…' : ''}
                                 </pre>
+                              )}
+                              {showToggle && (
+                                <button
+                                  type="button"
+                                  onClick={() => toggleBodyExpand(e.index)}
+                                  className="inline-flex items-center rounded border border-indigo-500/40 bg-indigo-500/15 hover:bg-indigo-500/25 px-2 py-0.5 text-[11px] font-sans font-medium text-indigo-200 cursor-pointer transition-colors"
+                                >
+                                  {isBodyExpanded ? 'Свернуть' : `Показать полностью (${toggleKb} КБ)`}
+                                </button>
                               )}
                             </div>
                           </div>
                         </div>
-                      );
-                    }
+                      </div>
+                    );
+                  }
 
-                    if (e.kind === 'http' && e.http) {
-                      const isReq = e.http.direction === 'request';
-                      const sc = e.http.statusCode;
-                      const statusBorder = isReq
-                        ? 'border-sky-900/60 bg-sky-950/15'
-                        : sc !== null && sc >= 500
-                          ? 'border-rose-900/70 bg-rose-950/20'
-                          : sc !== null && sc >= 400
-                            ? 'border-amber-900/70 bg-amber-950/20'
-                            : 'border-emerald-900/60 bg-emerald-950/15';
-                      const pillCls = isReq
-                        ? 'bg-sky-950 text-sky-300 border-sky-800'
-                        : sc !== null && sc >= 500
-                          ? 'bg-rose-950 text-rose-300 border-rose-800'
-                          : sc !== null && sc >= 400
-                            ? 'bg-amber-950 text-amber-300 border-amber-800'
-                            : 'bg-emerald-950 text-emerald-300 border-emerald-800';
-                      const headersOpen = openHttpHeaders[e.index] ?? e.http.headers.length <= 6;
+                  if (e.kind === 'http' && e.http) {
+                    const isReq = e.http.direction === 'request';
+                    const sc = e.http.statusCode;
+                    const statusBorder = isReq
+                      ? 'border-sky-900/60 bg-sky-950/15'
+                      : sc !== null && sc >= 500
+                        ? 'border-rose-900/70 bg-rose-950/20'
+                        : sc !== null && sc >= 400
+                          ? 'border-amber-900/70 bg-amber-950/20'
+                          : 'border-emerald-900/60 bg-emerald-950/15';
+                    const pillCls = isReq
+                      ? 'bg-sky-950 text-sky-300 border-sky-800'
+                      : sc !== null && sc >= 500
+                        ? 'bg-rose-950 text-rose-300 border-rose-800'
+                        : sc !== null && sc >= 400
+                          ? 'bg-amber-950 text-amber-300 border-amber-800'
+                          : 'bg-emerald-950 text-emerald-300 border-emerald-800';
+                    const headersOpen = openHttpHeaders[e.index] ?? e.http.headers.length <= 6;
+                    const httpBodyInfo = e.http.body
+                      ? prepareCardBody(e.http.body, e.http.isJsonBody, isBodyExpanded)
+                      : null;
+                    const showBodyToggle =
+                      Boolean(httpBodyInfo?.truncated) ||
+                      (isBodyExpanded && (e.http.body?.length ?? 0) > CARD_BODY_TRUNCATE_CHARS);
 
-                      return (
-                        <div
-                          key={e.index}
-                          style={LOG_CARD_CV_STYLE}
-                          className={cn('rounded-lg border p-2.5 space-y-2', statusBorder)}
-                        >
+                    return (
+                      <div key={e.index} data-vkey={grp.vkey} className="pb-1.5">
+                        <div className={cn('rounded-lg border p-2.5 space-y-2', statusBorder)}>
                           <div className="flex flex-wrap items-center gap-2">
                             {e.timeShort && (
                               <span className="text-slate-500 text-[11px] tabular-nums">{e.timeShort}</span>
                             )}
-                            <span className={cn('rounded border px-1.5 py-0.5 text-[10px] font-bold tabular-nums', pillCls)}>
+                            <span
+                              className={cn(
+                                'rounded border px-1.5 py-0.5 text-[10px] font-bold tabular-nums',
+                                pillCls
+                              )}
+                            >
                               {isReq ? '→ REQ' : `← RES${sc ? ` ${sc}` : ''}`}
                             </span>
                             <span className="font-semibold text-slate-100 break-all">{e.http.firstLine}</span>
@@ -935,9 +1127,7 @@ const SandboxLogConsole = React.memo(function SandboxLogConsole({
                             <div>
                               <button
                                 type="button"
-                                onClick={() =>
-                                  setOpenHttpHeaders((prev) => ({ ...prev, [e.index]: !headersOpen }))
-                                }
+                                onClick={() => toggleHttpHeaders(e.index, headersOpen)}
                                 className="inline-flex items-center gap-1 text-[11px] text-slate-400 hover:text-slate-200 cursor-pointer"
                               >
                                 {headersOpen ? (
@@ -960,10 +1150,21 @@ const SandboxLogConsole = React.memo(function SandboxLogConsole({
                             </div>
                           )}
 
-                          {e.http.body && (
-                            <div>
-                              <div className="text-[10px] uppercase tracking-wider text-slate-400 mb-1">
-                                Тело {e.http.isJsonBody ? '(JSON)' : `(${e.http.body.length} симв.)`}
+                          {httpBodyInfo && e.http.body && (
+                            <div className="space-y-1.5">
+                              <div className="flex items-center justify-between gap-2">
+                                <span className="text-[10px] uppercase tracking-wider text-slate-400">
+                                  Тело {e.http.isJsonBody ? '(JSON)' : `(${e.http.body.length} симв.)`}
+                                </span>
+                                {showBodyToggle && (
+                                  <button
+                                    type="button"
+                                    onClick={() => toggleBodyExpand(e.index)}
+                                    className="inline-flex items-center rounded border border-sky-500/40 bg-sky-500/15 hover:bg-sky-500/25 px-2 py-0.5 text-[11px] font-sans font-medium text-sky-200 cursor-pointer transition-colors"
+                                  >
+                                    {isBodyExpanded ? 'Свернуть' : `Показать полностью (${httpBodyInfo.fullKb} КБ)`}
+                                  </button>
+                                )}
                               </div>
                               <pre
                                 className={cn(
@@ -972,20 +1173,26 @@ const SandboxLogConsole = React.memo(function SandboxLogConsole({
                                   logWrap ? 'whitespace-pre-wrap break-words' : 'whitespace-pre'
                                 )}
                               >
-                                {e.http.body}
+                                {httpBodyInfo.display}
+                                {httpBodyInfo.truncated ? '\n…' : ''}
                               </pre>
                             </div>
                           )}
                         </div>
-                      );
-                    }
+                      </div>
+                    );
+                  }
 
-                    if (e.kind === 'error') {
-                      const isErr = e.level === 'ERROR';
-                      return (
+                  if (e.kind === 'error') {
+                    const isErr = e.level === 'ERROR';
+                    const errBodyInfo = e.body ? prepareCardBody(e.body, false, isBodyExpanded) : null;
+                    const showErrToggle =
+                      Boolean(errBodyInfo?.truncated) ||
+                      (isBodyExpanded && (e.body?.length ?? 0) > CARD_BODY_TRUNCATE_CHARS);
+
+                    return (
+                      <div key={e.index} data-vkey={grp.vkey} className="pb-1.5">
                         <div
-                          key={e.index}
-                          style={LOG_CARD_CV_STYLE}
                           className={cn(
                             'rounded-lg border-l-4 border px-3 py-2 space-y-1',
                             isErr
@@ -1007,16 +1214,28 @@ const SandboxLogConsole = React.memo(function SandboxLogConsole({
                             </span>
                             <span className="font-semibold">{e.title}</span>
                           </div>
-                          {e.body && (
-                            <pre
-                              className={cn(
-                                'm-0 pt-1 text-[11px] leading-5',
-                                isErr ? 'text-rose-200/95' : 'text-amber-200/95',
-                                logWrap ? 'whitespace-pre-wrap break-words' : 'whitespace-pre overflow-x-auto'
+                          {errBodyInfo && (
+                            <>
+                              <pre
+                                className={cn(
+                                  'm-0 pt-1 text-[11px] leading-5',
+                                  isErr ? 'text-rose-200/95' : 'text-amber-200/95',
+                                  logWrap ? 'whitespace-pre-wrap break-words' : 'whitespace-pre overflow-x-auto'
+                                )}
+                              >
+                                {errBodyInfo.display}
+                                {errBodyInfo.truncated ? '\n…' : ''}
+                              </pre>
+                              {showErrToggle && (
+                                <button
+                                  type="button"
+                                  onClick={() => toggleBodyExpand(e.index)}
+                                  className="inline-flex items-center rounded border border-rose-500/40 bg-rose-500/15 hover:bg-rose-500/25 px-2 py-0.5 text-[11px] font-sans font-medium text-rose-200 cursor-pointer transition-colors"
+                                >
+                                  {isBodyExpanded ? 'Свернуть' : `Показать полностью (${errBodyInfo.fullKb} КБ)`}
+                                </button>
                               )}
-                            >
-                              {e.body}
-                            </pre>
+                            </>
                           )}
                           {e.errorDetail && (
                             <div className="text-[11px] pt-0.5 break-words">
@@ -1031,13 +1250,13 @@ const SandboxLogConsole = React.memo(function SandboxLogConsole({
                             </div>
                           )}
                         </div>
-                      );
-                    }
+                      </div>
+                    );
+                  }
 
-                    return (
+                  return (
+                    <div key={e.index} data-vkey={grp.vkey} className="pb-1">
                       <div
-                        key={e.index}
-                        style={LOG_CARD_CV_STYLE}
                         className={cn(
                           'px-2 py-0.5 text-slate-200',
                           logWrap ? 'whitespace-pre-wrap break-words' : 'whitespace-pre'
@@ -1045,11 +1264,14 @@ const SandboxLogConsole = React.memo(function SandboxLogConsole({
                       >
                         {e.title}
                       </div>
-                    );
-                  })}
-                </div>
+                    </div>
+                  );
+                })}
+              </div>
+              {shouldVirtualize && virtualSlice.bottomPad > 0 && (
+                <div style={{ height: `${virtualSlice.bottomPad}px` }} aria-hidden="true" />
               )}
-            </>
+            </div>
           )}
         </div>
 
@@ -1079,9 +1301,18 @@ export function SandboxPage() {
   const [files, setFiles] = useState<Record<string, SbFile>>({
     'main.js': { text: DEFAULT_TEMPLATE, b64: null },
   });
+  // Живые тексты редактируемых файлов без клонирования `files` и перерисовки страницы на каждый символ в Monaco
+  const fileContentsRef = useRef<Record<string, string>>({
+    'main.js': DEFAULT_TEMPLATE,
+  });
+  const [editorSyncVersion, setEditorSyncVersion] = useState(0);
   const [currentPath, setCurrentPath] = useState('main.js');
+  const currentPathRef = useRef(currentPath);
+  currentPathRef.current = currentPath;
   const [entry, setEntry] = useState('main.js');
   const [dirty, setDirty] = useState(false);
+  const dirtyRef = useRef(false);
+  dirtyRef.current = dirty;
 
   useUnsavedChangesGuard(dirty);
 
@@ -1134,10 +1365,12 @@ export function SandboxPage() {
 
   const loadSeqRef = useRef(0);
   const runSeqRef = useRef(0);
+  const fnInspectTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
+  const fnInspectAbortRef = useRef<AbortController | null>(null);
 
   const { data: initData, isLoading } = useQuery({
     queryKey: ['sandbox-init'],
-    queryFn: () => apiFetch('/api/v1/sandbox/init'),
+    queryFn: ({ signal }) => apiFetch('/api/v1/sandbox/init', { signal }),
   });
 
   const canRun = Boolean(initData?.k6Version) && Object.keys(files).length > 0;
@@ -1182,6 +1415,57 @@ export function SandboxPage() {
   const [saveDesc, setSaveDesc] = useState('');
   const [saveComment, setSaveComment] = useState('');
   const [saving, setSaving] = useState(false);
+
+  const scheduleEntryFunctionInspect = useCallback((source: string | null, delayMs = 350) => {
+    if (fnInspectTimerRef.current) {
+      clearTimeout(fnInspectTimerRef.current);
+      fnInspectTimerRef.current = null;
+    }
+    fnInspectAbortRef.current?.abort();
+    fnInspectAbortRef.current = null;
+
+    if (source == null) {
+      setFns((prev) => (prev.length === 0 ? prev : []));
+      if (liveStateRef.current.execFn !== 'default') {
+        liveStateRef.current.execFn = 'default';
+        setExecFn('default');
+      }
+      return;
+    }
+
+    fnInspectTimerRef.current = setTimeout(() => {
+      fnInspectTimerRef.current = null;
+      const ac = new AbortController();
+      fnInspectAbortRef.current = ac;
+      apiFetch('/api/v1/sandbox/functions', {
+        method: 'POST',
+        body: { source },
+        signal: ac.signal,
+      })
+        .then((res) => {
+          if (ac.signal.aborted) return;
+          const list: string[] = res.functions || [];
+          setFns((prev) => {
+            if (prev.length === list.length && prev.every((item, idx) => item === list[idx])) {
+              return prev;
+            }
+            return list;
+          });
+          if (liveStateRef.current.execFn !== 'default' && !list.includes(liveStateRef.current.execFn)) {
+            liveStateRef.current.execFn = 'default';
+            setExecFn('default');
+          }
+        })
+        .catch(() => {});
+    }, delayMs);
+  }, []);
+
+  useEffect(() => {
+    return () => {
+      if (fnInspectTimerRef.current) clearTimeout(fnInspectTimerRef.current);
+      fnInspectAbortRef.current?.abort();
+    };
+  }, []);
 
   const toggleSplitLayout = useCallback(() => {
     setSplitLayout((prev) => {
@@ -1236,9 +1520,12 @@ export function SandboxPage() {
       stopActiveSessionSilently(true);
       ++loadSeqRef.current;
       const nextFiles: Record<string, SbFile> = {};
+      const nextContents: Record<string, string> = {};
       for (const [p, content] of Object.entries(tpl.files)) {
         nextFiles[p] = { text: content, b64: null };
+        nextContents[p] = content;
       }
+      fileContentsRef.current = nextContents;
       const envStr = Object.entries(tpl.env)
         .map(([k, v]) => `${k}=${v}`)
         .join('\n');
@@ -1251,6 +1538,7 @@ export function SandboxPage() {
       setExistingScript(null);
       setSelectedScriptId('');
       setFiles(nextFiles);
+      setEditorSyncVersion((v) => v + 1);
       setEntry(tpl.entrypoint);
       setCurrentPath(tpl.entrypoint);
       setExecFn(tpl.defaultExecFn || 'default');
@@ -1258,6 +1546,7 @@ export function SandboxPage() {
       setSaveName(tpl.suggestedName);
       setSaveDesc(tpl.title);
       setFileFilter('');
+      dirtyRef.current = false;
       setDirty(false);
       setExamplesModal(false);
       toast.success(`Загружен пример: «${tpl.title}»`);
@@ -1274,16 +1563,19 @@ export function SandboxPage() {
       if (!idStr) {
         setExistingScript(null);
         const initFiles = { 'main.js': { text: DEFAULT_TEMPLATE, b64: null } };
+        fileContentsRef.current = { 'main.js': DEFAULT_TEMPLATE };
         liveStateRef.current.files = initFiles;
         liveStateRef.current.entry = 'main.js';
         liveStateRef.current.execFn = 'default';
         liveStateRef.current.envText = '';
         setFiles(initFiles);
+        setEditorSyncVersion((v) => v + 1);
         setEntry('main.js');
         setCurrentPath('main.js');
         setExecFn('default');
         setEnvText('');
         setFileFilter('');
+        dirtyRef.current = false;
         setDirty(false);
         return;
       }
@@ -1291,9 +1583,15 @@ export function SandboxPage() {
         const data = await apiFetch(`/api/v1/sandbox/script/${idStr}`);
         if (mySeq !== loadSeqRef.current) return;
         const nextFiles: Record<string, SbFile> = {};
+        const nextContents: Record<string, string> = {};
         for (const f of data.files || []) {
-          nextFiles[f.path] = { text: f.text ?? null, b64: f.base64 ?? null };
+          const txt = f.text ?? null;
+          nextFiles[f.path] = { text: txt, b64: f.base64 ?? null };
+          if (txt !== null) {
+            nextContents[f.path] = txt;
+          }
         }
+        fileContentsRef.current = nextContents;
         const keys = Object.keys(nextFiles).sort();
         const ent =
           data.entrypoint && nextFiles[data.entrypoint]
@@ -1314,11 +1612,13 @@ export function SandboxPage() {
           version: data.version ?? data.versionNumber,
         });
         setFiles(nextFiles);
+        setEditorSyncVersion((v) => v + 1);
         setEntry(ent);
         setCurrentPath(ent);
         setExecFn('default');
         setEnvText(envStr);
         setFileFilter('');
+        dirtyRef.current = false;
         setDirty(false);
       } catch (err: any) {
         if (mySeq === loadSeqRef.current) toast.error(err.message);
@@ -1329,59 +1629,68 @@ export function SandboxPage() {
 
   useEffect(() => {
     if (preselectId) {
-      loadScriptById(preselectId);
+      void loadScriptById(preselectId);
     } else if (preselectExample) {
       const found = SCRIPT_EXAMPLES.find((ex) => ex.id === preselectExample);
       if (found) applyExampleTemplate(found);
     }
   }, [preselectId, preselectExample, loadScriptById, applyExampleTemplate]);
 
-  const entrySource = files[entry]?.text ?? null;
   useEffect(() => {
-    if (entrySource == null) {
-      setFns([]);
-      if (liveStateRef.current.execFn !== 'default') {
-        liveStateRef.current.execFn = 'default';
-        setExecFn('default');
-      }
-      return;
-    }
-    let cancelled = false;
-    const timer = setTimeout(() => {
-      apiFetch('/api/v1/sandbox/functions', {
-        method: 'POST',
-        body: { source: entrySource },
-      })
-        .then((res) => {
-          if (cancelled) return;
-          const list: string[] = res.functions || [];
-          setFns(list);
-          if (liveStateRef.current.execFn !== 'default' && !list.includes(liveStateRef.current.execFn)) {
-            liveStateRef.current.execFn = 'default';
-            setExecFn('default');
-          }
-        })
-        .catch(() => {});
-    }, 200);
-    return () => {
-      cancelled = true;
-      clearTimeout(timer);
-    };
-  }, [entrySource, entry]);
+    const entryMeta = files[entry];
+    const isBin = entryMeta && entryMeta.text === null && entryMeta.b64 !== null;
+    const src = !entryMeta || isBin ? null : (fileContentsRef.current[entry] ?? entryMeta.text ?? null);
+    scheduleEntryFunctionInspect(src, 200);
+  }, [entry, files, scheduleEntryFunctionInspect]);
 
+  // Опрос логов песочницы с паузой в фоновой вкладке, AbortController и адаптивным интервалом (350ms -> 1000ms)
   useEffect(() => {
     if (!activeSession) return;
     const { id: sid, seq } = activeSession;
     let cancelled = false;
     let nextIdx = 0;
     let sawErrorLine = false;
+    let idleStreak = 0;
     let timerId: ReturnType<typeof setTimeout> | null = null;
+    let currentAbort: AbortController | null = null;
+    let inFlight = false;
+
+    const clearTimer = () => {
+      if (timerId !== null) {
+        clearTimeout(timerId);
+        timerId = null;
+      }
+    };
+
+    const scheduleNext = (delayMs: number) => {
+      clearTimer();
+      if (cancelled || seq !== runSeqRef.current) return;
+      if (typeof document !== 'undefined' && document.visibilityState === 'hidden') {
+        return;
+      }
+      timerId = setTimeout(() => {
+        timerId = null;
+        void poll();
+      }, delayMs);
+    };
 
     const poll = async () => {
+      if (cancelled || seq !== runSeqRef.current || inFlight) return;
+      if (typeof document !== 'undefined' && document.visibilityState === 'hidden') return;
+
+      inFlight = true;
+      const ac = new AbortController();
+      currentAbort = ac;
+      let hadNewLines = false;
+
       try {
-        const chunk = await apiFetch(`/api/v1/sandbox/${sid}/log?from=${nextIdx}`);
-        if (cancelled || seq !== runSeqRef.current) return;
+        const chunk = await apiFetch(`/api/v1/sandbox/${sid}/log?from=${nextIdx}`, {
+          signal: ac.signal,
+        });
+        if (cancelled || ac.signal.aborted || seq !== runSeqRef.current) return;
         if (chunk.lines?.length) {
+          hadNewLines = true;
+          idleStreak = 0;
           if (chunk.lines.some((ln: any) => String(ln.level || '').toUpperCase() === 'ERROR')) {
             sawErrorLine = true;
           }
@@ -1392,6 +1701,8 @@ export function SandboxPage() {
             counts: parser.counts,
             rawCount: parser.rawCount,
           });
+        } else {
+          idleStreak++;
         }
         nextIdx = chunk.next ?? nextIdx;
         if (chunk.done) {
@@ -1410,21 +1721,44 @@ export function SandboxPage() {
           return;
         }
       } catch (err: any) {
-        if (!cancelled && seq === runSeqRef.current) {
-          setRunning(false);
-          setExitInfo({ text: err?.message || 'Сессия завершена', ok: false });
+        if (cancelled || ac.signal.aborted || err?.name === 'AbortError' || seq !== runSeqRef.current) {
+          return;
         }
+        setRunning(false);
+        setExitInfo({ text: err?.message || 'Сессия завершена', ok: false });
         return;
+      } finally {
+        if (currentAbort === ac) {
+          currentAbort = null;
+        }
+        inFlight = false;
       }
+
       if (!cancelled && seq === runSeqRef.current) {
-        timerId = setTimeout(poll, 300);
+        const nextDelay = hadNewLines ? 350 : Math.min(1000, 350 + idleStreak * 150);
+        scheduleNext(nextDelay);
       }
     };
 
-    poll();
+    const onVisibilityChange = () => {
+      if (cancelled || seq !== runSeqRef.current) return;
+      if (document.visibilityState === 'hidden') {
+        clearTimer();
+      } else {
+        idleStreak = 0;
+        clearTimer();
+        void poll();
+      }
+    };
+
+    document.addEventListener('visibilitychange', onVisibilityChange);
+    void poll();
+
     return () => {
       cancelled = true;
-      if (timerId) clearTimeout(timerId);
+      clearTimer();
+      currentAbort?.abort();
+      document.removeEventListener('visibilitychange', onVisibilityChange);
     };
   }, [activeSession]);
 
@@ -1442,7 +1776,7 @@ export function SandboxPage() {
   const buildPayloadFiles = (map: Record<string, SbFile>) =>
     Object.entries(map).map(([path, f]) => ({
       path,
-      text: f.text,
+      text: f.b64 !== null && f.text === null ? null : (fileContentsRef.current[path] ?? f.text),
       base64: f.b64,
     }));
 
@@ -1524,15 +1858,18 @@ export function SandboxPage() {
 
   const handleEditorChange = useCallback(
     (val: string) => {
-      const next = {
-        ...liveStateRef.current.files,
-        [currentPath]: { text: val, b64: null },
-      };
-      liveStateRef.current.files = next;
-      setFiles(next);
-      setDirty(true);
+      const path = currentPathRef.current;
+      if (!path) return;
+      fileContentsRef.current[path] = val;
+      if (!dirtyRef.current) {
+        dirtyRef.current = true;
+        setDirty(true);
+      }
+      if (path === liveStateRef.current.entry) {
+        scheduleEntryFunctionInspect(val, 400);
+      }
     },
-    [currentPath]
+    [scheduleEntryFunctionInspect]
   );
 
   useEffect(() => {
@@ -1602,43 +1939,79 @@ export function SandboxPage() {
     return () => window.removeEventListener('keydown', onKeyDown);
   }, [handleRun]);
 
-  const importLocalFiles = (fileList: FileList | File[]) => {
+  const importLocalFiles = useCallback((fileList: FileList | File[]) => {
     const arr = Array.from(fileList);
     if (arr.length === 0) return;
-    arr.forEach((f) => {
+
+    const valid: Array<{ file: File; cleanName: string }> = [];
+    const oversizedNames: string[] = [];
+
+    for (const f of arr) {
       const cleanName = f.name.replace(/^\/+/, '');
-      if (!cleanName) return;
-      if (TEXT_EXT.test(cleanName)) {
-        const reader = new FileReader();
-        reader.onload = () => {
-          const txt = String(reader.result ?? '');
-          const next = { ...liveStateRef.current.files, [cleanName]: { text: txt, b64: null, size: f.size } };
-          liveStateRef.current.files = next;
-          setFiles(next);
-          setCurrentPath(cleanName);
-          setDirty(true);
-        };
-        reader.readAsText(f);
-      } else {
-        const reader = new FileReader();
-        reader.onload = () => {
-          const dataUrl = String(reader.result ?? '');
-          const comma = dataUrl.indexOf(',');
-          const b64 = comma >= 0 ? dataUrl.slice(comma + 1) : dataUrl;
-          const next = { ...liveStateRef.current.files, [cleanName]: { text: null, b64, size: f.size } };
-          liveStateRef.current.files = next;
-          setFiles(next);
-          setCurrentPath(cleanName);
-          setDirty(true);
-        };
-        reader.readAsDataURL(f);
+      if (!cleanName) continue;
+      if (f.size > MAX_SANDBOX_IMPORT_BYTES) {
+        oversizedNames.push(cleanName);
+        continue;
       }
-    });
-  };
+      valid.push({ file: f, cleanName });
+    }
+
+    if (oversizedNames.length > 0) {
+      toast.warning(
+        `Пропущены файлы крупнее 2 МБ (${oversizedNames.join(', ')}): для больших датасетов загрузите ZIP-архив версии скрипта.`
+      );
+    }
+    if (valid.length === 0) return;
+
+    const readSingle = ({ file: f, cleanName }: { file: File; cleanName: string }): Promise<[string, SbFile]> =>
+      new Promise((resolve, reject) => {
+        const reader = new FileReader();
+        reader.onerror = () => reject(new Error(`Не удалось прочитать файл «${cleanName}»`));
+        if (TEXT_EXT.test(cleanName)) {
+          reader.onload = () => {
+            const txt = String(reader.result ?? '');
+            resolve([cleanName, { text: txt, b64: null, size: f.size }]);
+          };
+          reader.readAsText(f);
+        } else {
+          reader.onload = () => {
+            const dataUrl = String(reader.result ?? '');
+            const comma = dataUrl.indexOf(',');
+            const b64 = comma >= 0 ? dataUrl.slice(comma + 1) : dataUrl;
+            resolve([cleanName, { text: null, b64, size: f.size }]);
+          };
+          reader.readAsDataURL(f);
+        }
+      });
+
+    void Promise.all(valid.map(readSingle))
+      .then((loadedEntries) => {
+        if (loadedEntries.length === 0) return;
+        const next: Record<string, SbFile> = { ...liveStateRef.current.files };
+        for (const [cleanName, sbFile] of loadedEntries) {
+          next[cleanName] = sbFile;
+          if (sbFile.text !== null) {
+            fileContentsRef.current[cleanName] = sbFile.text;
+          } else {
+            delete fileContentsRef.current[cleanName];
+          }
+        }
+        liveStateRef.current.files = next;
+        setFiles(next);
+        setEditorSyncVersion((v) => v + 1);
+        setCurrentPath(loadedEntries[loadedEntries.length - 1][0]);
+        dirtyRef.current = true;
+        setDirty(true);
+      })
+      .catch((err: any) => {
+        toast.error(err?.message || 'Ошибка чтения локального файла');
+      });
+  }, []);
 
   const deleteFile = (p: string) => {
     const copy = { ...liveStateRef.current.files };
     delete copy[p];
+    delete fileContentsRef.current[p];
     liveStateRef.current.files = copy;
     const rem = Object.keys(copy).sort();
     setFiles(copy);
@@ -1650,13 +2023,15 @@ export function SandboxPage() {
       liveStateRef.current.entry = nextEnt;
       setEntry(nextEnt);
     }
+    dirtyRef.current = true;
     setDirty(true);
   };
 
   const requestDeleteFile = async (p: string) => {
     if (Object.keys(liveStateRef.current.files).length <= 1) return;
     const target = liveStateRef.current.files[p];
-    const hasContent = Boolean(target?.b64) || Boolean(target?.text && target.text.trim().length > 0);
+    const liveTxt = fileContentsRef.current[p] ?? target?.text;
+    const hasContent = Boolean(target?.b64) || Boolean(liveTxt && liveTxt.trim().length > 0);
     if (hasContent) {
       const ok = await confirm({
         title: 'Удалить файл из сценария?',
@@ -1690,6 +2065,7 @@ export function SandboxPage() {
       const savedName = res.name || res.scriptName || existingScript?.name || saveName.trim();
       setSaveModal(false);
       setSaveComment('');
+      dirtyRef.current = false;
       setDirty(false);
       setExistingScript({ id: res.scriptId, name: savedName, version: verNum });
       setSelectedScriptId(String(res.scriptId));
@@ -1718,7 +2094,8 @@ export function SandboxPage() {
     ? fileKeys.filter((p) => p.toLowerCase().includes(fileFilter.trim().toLowerCase()))
     : fileKeys;
   const curFile = files[currentPath];
-  const isBinary = curFile && curFile.text === null && curFile.b64 !== null;
+  const isBinary = Boolean(curFile && curFile.text === null && curFile.b64 !== null);
+  const activeEditorValue = isBinary ? '' : (fileContentsRef.current[currentPath] ?? curFile?.text ?? '');
   const k6Flags: any[] = initData?.k6Flags || [];
   const envCount = Object.keys(parseEnvFromText(envText)).length;
   const activeFlagsCount = selectedFlags.length + (httpDebug ? 1 : 0);
@@ -1962,6 +2339,7 @@ export function SandboxPage() {
                   onChange={(e) => {
                     liveStateRef.current.envText = e.target.value;
                     setEnvText(e.target.value);
+                    dirtyRef.current = true;
                     setDirty(true);
                   }}
                   placeholder={'BASE_URL=http://stand.example\nAPI_USER=test'}
@@ -2033,7 +2411,10 @@ export function SandboxPage() {
             e.preventDefault();
             setDragOver(true);
           }}
-          onDragLeave={() => setDragOver(false)}
+          onDragLeave={(e) => {
+            if (e.currentTarget.contains(e.relatedTarget as Node | null)) return;
+            setDragOver(false);
+          }}
           onDrop={(e) => {
             e.preventDefault();
             setDragOver(false);
@@ -2111,6 +2492,7 @@ export function SandboxPage() {
                           ev.stopPropagation();
                           liveStateRef.current.entry = p;
                           setEntry(p);
+                          dirtyRef.current = true;
                           setDirty(true);
                         }}
                         title={isEnt ? 'Основной файл запуска (entrypoint)' : 'Сделать основным файлом запуска'}
@@ -2155,7 +2537,7 @@ export function SandboxPage() {
                 <FilePlus className="h-3.5 w-3.5" />
               </button>
               <label
-                title="Импортировать локальные файлы (JS, JSON, CSV, сертификаты)"
+                title="Импортировать локальные файлы (JS, JSON, CSV, сертификаты — до 2 МБ)"
                 className="inline-flex items-center justify-center rounded-md p-1 text-slate-500 hover:bg-slate-200/70 hover:text-slate-800 dark:text-slate-400 dark:hover:bg-[#1c263a] dark:hover:text-slate-100 cursor-pointer"
               >
                 <Upload className="h-3.5 w-3.5" />
@@ -2266,6 +2648,7 @@ export function SandboxPage() {
                               ev.stopPropagation();
                               liveStateRef.current.entry = p;
                               setEntry(p);
+                              dirtyRef.current = true;
                               setDirty(true);
                             }}
                             title={p === entry ? 'Основной файл запуска' : 'Сделать основным файлом запуска'}
@@ -2313,7 +2696,8 @@ export function SandboxPage() {
             </div>
           ) : (
             <MonacoEditor
-              value={curFile?.text ?? ''}
+              value={activeEditorValue}
+              syncVersion={editorSyncVersion}
               onChange={handleEditorChange}
               language={/\.json$/i.test(currentPath) ? 'json' : JS_EXT.test(currentPath) ? 'javascript' : 'plaintext'}
               height={isHorizontal ? 'calc(100vh - 200px)' : '46vh'}
@@ -2359,10 +2743,13 @@ export function SandboxPage() {
               toast.error(`Файл «${p}» уже существует`);
               return;
             }
+            fileContentsRef.current[p] = '';
             const next = { ...liveStateRef.current.files, [p]: { text: '', b64: null } };
             liveStateRef.current.files = next;
             setFiles(next);
+            setEditorSyncVersion((v) => v + 1);
             setCurrentPath(p);
+            dirtyRef.current = true;
             setDirty(true);
             setNewFileName('');
             setNewFileModal(false);

@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
+import { memo, useCallback, useDeferredValue, useEffect, useMemo, useRef, useState } from 'react';
 import { useLocation } from 'react-router-dom';
 import { useMutation, useQuery, useQueryClient } from '@tanstack/react-query';
 import { apiFetch } from '@/lib/api';
@@ -21,7 +21,7 @@ import { useConfirm } from '@/components/ui/ConfirmContext';
 import { HostKeyConfirmModal } from '@/components/shared/HostKeyConfirmModal';
 import { useAuth } from '@/context/AuthContext';
 import { useUnsavedChangesGuard } from '@/hooks/useUnsavedChangesGuard';
-import { fmtShortDate } from '@/lib/utils';
+import { copyToClipboard, fmtShortDate } from '@/lib/utils';
 import type { HostKeyPromptState } from '@/types/domain';
 import {
   AlertCircle,
@@ -46,6 +46,133 @@ import { toast } from 'sonner';
 
 type RepoAuthFilter = 'ALL' | 'SSH' | 'HTTPS_TOKEN' | 'NONE';
 
+const REFS_PAGE_STEP = 150;
+
+interface GitRepoRowProps {
+  r: any;
+  isBackupRepo: boolean;
+  bkBranch: string;
+  isAdmin: boolean;
+  isCopied: boolean;
+  isRefreshing: boolean;
+  isDeleting: boolean;
+  onCopyUrl: (id: number, url: string) => void;
+  onRefresh: (repo: any) => void;
+  onEdit: (repo: any) => void;
+  onDelete: (repo: any) => void;
+}
+
+const GitRepoTableRow = memo(function GitRepoTableRow({
+  r,
+  isBackupRepo,
+  bkBranch,
+  isAdmin,
+  isCopied,
+  isRefreshing,
+  isDeleting,
+  onCopyUrl,
+  onRefresh,
+  onEdit,
+  onDelete,
+}: GitRepoRowProps) {
+  const defaultRef =
+    isBackupRepo && bkBranch
+      ? bkBranch
+      : r.cachedRefs?.find((rf: any) => rf.name === 'main' || rf.name === 'master')?.name ||
+        r.cachedRefs?.[0]?.name ||
+        null;
+
+  return (
+    <tr className="cv-row hover:bg-slate-50/70 dark:hover:bg-[#161f33]/70 transition-colors">
+      <td className="px-4 py-3 font-semibold text-slate-900 dark:text-slate-100 whitespace-nowrap">
+        <div className="flex items-center gap-2">
+          <span>{r.name}</span>
+          {isBackupRepo && (
+            <Badge variant="info" dot>
+              бэкап
+            </Badge>
+          )}
+        </div>
+      </td>
+      <td className="px-3 py-3 max-w-md">
+        <div className="flex items-center gap-1.5 min-w-0">
+          <code className="font-mono text-xs text-slate-700 dark:text-slate-300 truncate">{r.url}</code>
+          <button
+            type="button"
+            onClick={() => onCopyUrl(r.id, r.url)}
+            className="inline-flex items-center gap-1 text-[11px] font-sans text-slate-400 hover:text-slate-700 dark:hover:text-slate-200 shrink-0 cursor-pointer"
+            title="Копировать URL"
+          >
+            {isCopied ? (
+              <>
+                <Check className="h-3.5 w-3.5 text-emerald-500" />
+                <span className="text-emerald-600 dark:text-emerald-400 font-medium">Скопировано</span>
+              </>
+            ) : (
+              <Copy className="h-3.5 w-3.5" />
+            )}
+          </button>
+        </div>
+        {r.subdir && (
+          <div className="mt-0.5 font-mono text-[11px] text-slate-400 dark:text-slate-500">/{r.subdir}</div>
+        )}
+      </td>
+      <td className="px-3 py-3 whitespace-nowrap">
+        <div className="flex items-center gap-1.5">
+          {defaultRef && (
+            <code className="rounded border border-slate-200/80 bg-slate-50 px-1.5 py-0.5 font-mono text-[11px] text-slate-700 dark:border-[#243047] dark:bg-[#0b0f18] dark:text-slate-300">
+              {defaultRef}
+            </code>
+          )}
+          <span className="text-slate-400 dark:text-slate-500 tabular-nums">
+            {r.cachedRefs?.length || 0} refs
+          </span>
+        </div>
+      </td>
+      <td className="px-3 py-3 whitespace-nowrap">
+        {r.authType === 'SSH' ? (
+          <Badge variant="info" dot>
+            SSH-ключ
+          </Badge>
+        ) : r.authType === 'HTTPS_TOKEN' ? (
+          <Badge variant="purple" dot={!!r.hasToken}>
+            {r.hasToken ? 'HTTPS · токен' : 'HTTPS'}
+          </Badge>
+        ) : (
+          <Badge variant="neutral">Без авторизации</Badge>
+        )}
+      </td>
+      <td className="px-3 py-3 text-slate-500 dark:text-slate-400 tabular-nums whitespace-nowrap">
+        {fmtShortDate(r.updatedAt)}
+      </td>
+      <td className="px-4 py-3 text-right whitespace-nowrap">
+        <div className="inline-flex items-center gap-1">
+          <Button variant="outline" size="xs" loading={isRefreshing} onClick={() => onRefresh(r)}>
+            <RefreshCw className="h-3 w-3" />
+            Проверить ({r.cachedRefs?.length || 0})
+          </Button>
+          {isAdmin && (
+            <>
+              <Button variant="ghost" size="xs" title="Редактировать" onClick={() => onEdit(r)}>
+                <Pencil className="h-3.5 w-3.5" />
+              </Button>
+              <Button
+                variant="ghost"
+                size="xs"
+                title="Удалить"
+                loading={isDeleting}
+                onClick={() => onDelete(r)}
+              >
+                <Trash2 className="h-3.5 w-3.5 text-rose-500" />
+              </Button>
+            </>
+          )}
+        </div>
+      </td>
+    </tr>
+  );
+});
+
 export function GitReposPage() {
   const { isAdmin, canEdit } = useAuth();
   const location = useLocation();
@@ -53,6 +180,7 @@ export function GitReposPage() {
   const qc = useQueryClient();
 
   const [search, setSearch] = useState('');
+  const deferredSearch = useDeferredValue(search);
   const [authFilter, setAuthFilter] = useState<RepoAuthFilter>('ALL');
   const [copiedId, setCopiedId] = useState<number | null>(null);
   const [copiedRefKey, setCopiedRefKey] = useState<string | null>(null);
@@ -60,9 +188,14 @@ export function GitReposPage() {
   const [editModal, setEditModal] = useState<any | null>(null);
   const [modalError, setModalError] = useState<string | null>(null);
   const [showRepoToken, setShowRepoToken] = useState(false);
+
   const [refsModal, setRefsModal] = useState<{ repo: any; refs: any[] } | null>(null);
+  const [refsSearch, setRefsSearch] = useState('');
+  const deferredRefsSearch = useDeferredValue(refsSearch);
+  const [refsLimit, setRefsLimit] = useState(REFS_PAGE_STEP);
+
   const [hostKeyPrompt, setHostKeyPrompt] = useState<HostKeyPromptState | null>(null);
-  const [refreshingId, setRefreshingId] = useState<number | null>(null);
+  const [refreshingIds, setRefreshingIds] = useState<Record<number, boolean>>({});
 
   // Git Backup config state
   const [bkRepoId, setBkRepoId] = useState<string>('');
@@ -84,14 +217,15 @@ export function GitReposPage() {
 
   const { data, isLoading } = useQuery({
     queryKey: ['git-repos'],
-    queryFn: () => apiFetch('/api/v1/git-repos'),
+    queryFn: ({ signal }) => apiFetch('/api/v1/git-repos', { signal }),
   });
 
   const { data: bkData } = useQuery({
     queryKey: ['git-backup'],
-    queryFn: () => apiFetch('/api/v1/git-backup'),
+    queryFn: ({ signal }) => apiFetch('/api/v1/git-backup', { signal }),
     enabled: isAdmin,
     refetchInterval: 30000,
+    refetchIntervalInBackground: false,
   });
 
   const applyBackupConfigFromServer = useCallback((c: any) => {
@@ -148,53 +282,56 @@ export function GitReposPage() {
     }
   }, [data?.items, bkRepoId]);
 
-  const handleCopyUrl = async (id: number, url: string) => {
-    try {
-      if (navigator.clipboard && window.isSecureContext) {
-        await navigator.clipboard.writeText(url);
-      } else {
-        const ta = document.createElement('textarea');
-        ta.value = url;
-        ta.style.position = 'fixed';
-        ta.style.left = '-9999px';
-        document.body.appendChild(ta);
-        ta.focus();
-        ta.select();
-        document.execCommand('copy');
-        document.body.removeChild(ta);
+  const openRefsDialog = useCallback((repo: any, refs: any[]) => {
+    setRefsSearch('');
+    setRefsLimit(REFS_PAGE_STEP);
+    setRefsModal({ repo, refs });
+  }, []);
+
+  const handleCopyUrl = useCallback((id: number, url: string) => {
+    void copyToClipboard(url).then((ok) => {
+      if (!ok) {
+        toast.error('Не удалось скопировать URL');
+        return;
       }
       setCopiedId(id);
       toast.success('URL репозитория скопирован');
       setTimeout(() => setCopiedId((prev) => (prev === id ? null : prev)), 1800);
-    } catch {
-      toast.error('Не удалось скопировать URL');
-    }
-  };
+    });
+  }, []);
 
-  const handleRefresh = async (repo: any, silentSuccessModal = false) => {
-    if (!canEdit) {
-      setRefsModal({ repo, refs: repo.cachedRefs || [] });
-      return;
-    }
-    setRefreshingId(repo.id);
-    try {
-      const res = await apiFetch(`/api/v1/git-repos/${repo.id}/refresh`, { method: 'POST' });
-      qc.invalidateQueries({ queryKey: ['git-repos'] });
-      if (!silentSuccessModal) {
-        setRefsModal({ repo, refs: res.refs || [] });
-      } else {
-        toast.success(`Доступ к «${repo.name}» проверен: веток и тегов ${res.refs?.length || 0}`);
+  const handleRefresh = useCallback(
+    async (repo: any, silentSuccessModal = false) => {
+      if (!canEdit) {
+        openRefsDialog(repo, repo.cachedRefs || []);
+        return;
       }
-    } catch (err: any) {
-      if (err?.data?.hostKeyRequired) {
-        setHostKeyPrompt(err.data);
-      } else {
-        toast.error(err.message);
+      setRefreshingIds((prev) => ({ ...prev, [repo.id]: true }));
+      try {
+        const res = await apiFetch(`/api/v1/git-repos/${repo.id}/refresh`, { method: 'POST' });
+        qc.invalidateQueries({ queryKey: ['git-repos'] });
+        if (!silentSuccessModal) {
+          openRefsDialog(repo, res.refs || []);
+        } else {
+          toast.success(`Доступ к «${repo.name}» проверен: веток и тегов ${res.refs?.length || 0}`);
+        }
+      } catch (err: any) {
+        if (err?.data?.hostKeyRequired) {
+          setHostKeyPrompt(err.data);
+        } else {
+          toast.error(err.message);
+        }
+      } finally {
+        setRefreshingIds((prev) => {
+          if (!prev[repo.id]) return prev;
+          const next = { ...prev };
+          delete next[repo.id];
+          return next;
+        });
       }
-    } finally {
-      setRefreshingId(null);
-    }
-  };
+    },
+    [canEdit, openRefsDialog, qc]
+  );
 
   const saveMut = useMutation({
     mutationFn: (payload: any) => apiFetch('/api/v1/git-repos', { method: 'POST', body: payload }),
@@ -385,41 +522,79 @@ export function GitReposPage() {
     }
   };
 
-  const openRepoModal = (initial: any) => {
+  const openRepoModal = useCallback((initial: any) => {
     setModalError(null);
     setShowRepoToken(false);
     setEditModal(initial);
-  };
+  }, []);
 
-  const handleCopyRef = async (key: string, val: string) => {
-    try {
-      if (navigator.clipboard && window.isSecureContext) {
-        await navigator.clipboard.writeText(val);
-      } else {
-        const ta = document.createElement('textarea');
-        ta.value = val;
-        ta.style.position = 'fixed';
-        ta.style.left = '-9999px';
-        document.body.appendChild(ta);
-        ta.focus();
-        ta.select();
-        document.execCommand('copy');
-        document.body.removeChild(ta);
+  const handleEditRepoRow = useCallback(
+    (r: any) => {
+      openRepoModal({
+        id: r.id,
+        name: r.name,
+        url: r.url,
+        authType: r.authType,
+        token: '',
+        hasToken: r.hasToken,
+        sshCredentialId: r.sshCredentialId || '',
+        subdir: r.subdir || '',
+        clearToken: false,
+      });
+    },
+    [openRepoModal]
+  );
+
+  const handleDeleteRepoRow = useCallback(
+    async (r: any) => {
+      const ok = await confirm({
+        title: 'Удалить репозиторий?',
+        message: `Удалить «${r.name}»? Уже загруженные версии скриптов сохранятся.`,
+        confirmText: 'Удалить',
+        variant: 'danger',
+      });
+      if (ok) delMut.mutate(r.id);
+    },
+    [confirm, delMut]
+  );
+
+  const handleRefreshRepoRow = useCallback(
+    (r: any) => {
+      void handleRefresh(r);
+    },
+    [handleRefresh]
+  );
+
+  const handleCopyRef = useCallback((key: string, val: string) => {
+    void copyToClipboard(val).then((ok) => {
+      if (!ok) {
+        toast.error('Не удалось скопировать');
+        return;
       }
       setCopiedRefKey(key);
       toast.success(`Скопировано: ${val}`);
       setTimeout(() => setCopiedRefKey((prev) => (prev === key ? null : prev)), 1800);
-    } catch {
-      toast.error('Не удалось скопировать');
-    }
-  };
+    });
+  }, []);
 
   const items: any[] = data?.items || [];
   const sshCreds: any[] = data?.sshCredentials || [];
   const bkCfg = bkData?.config || {};
 
+  const authCounts = useMemo(() => {
+    let ssh = 0;
+    let https = 0;
+    let none = 0;
+    for (const i of items) {
+      if (i.authType === 'SSH') ssh++;
+      else if (i.authType === 'HTTPS_TOKEN') https++;
+      else none++;
+    }
+    return { total: items.length, ssh, https, none };
+  }, [items]);
+
   const filteredItems = useMemo(() => {
-    const q = search.trim().toLowerCase();
+    const q = deferredSearch.trim().toLowerCase();
     return items.filter((r) => {
       if (authFilter !== 'ALL' && r.authType !== authFilter) return false;
       if (!q) return true;
@@ -429,7 +604,24 @@ export function GitReposPage() {
         String(r.subdir || '').toLowerCase().includes(q)
       );
     });
-  }, [items, authFilter, search]);
+  }, [items, authFilter, deferredSearch]);
+
+  const allModalRefs = refsModal?.refs || [];
+  const filteredModalRefs = useMemo(() => {
+    const q = deferredRefsSearch.trim().toLowerCase();
+    if (!q) return allModalRefs;
+    return allModalRefs.filter(
+      (rf: any) =>
+        String(rf.name || '').toLowerCase().includes(q) ||
+        String(rf.kind || '').toLowerCase().includes(q) ||
+        String(rf.commit || '').toLowerCase().includes(q)
+    );
+  }, [allModalRefs, deferredRefsSearch]);
+
+  const visibleModalRefs = useMemo(
+    () => (filteredModalRefs.length > refsLimit ? filteredModalRefs.slice(0, refsLimit) : filteredModalRefs),
+    [filteredModalRefs, refsLimit]
+  );
 
   useEffect(() => {
     if (isLoading || location.hash !== '#backup') return;
@@ -439,7 +631,7 @@ export function GitReposPage() {
     return () => cancelAnimationFrame(frame);
   }, [isLoading, location.hash]);
 
-  if (isLoading) return <Spinner label="Загрузка Git-репозиториев…" />;
+  if (isLoading && !data) return <Spinner label="Загрузка Git-репозиториев…" />;
 
   return (
     <div className="space-y-4">
@@ -518,14 +710,10 @@ export function GitReposPage() {
             value={authFilter}
             onChange={setAuthFilter}
             options={[
-              { value: 'ALL', label: 'Все', count: items.length },
-              { value: 'SSH', label: 'SSH', count: items.filter((i) => i.authType === 'SSH').length },
-              {
-                value: 'HTTPS_TOKEN',
-                label: 'HTTPS Token',
-                count: items.filter((i) => i.authType === 'HTTPS_TOKEN').length,
-              },
-              { value: 'NONE', label: 'Без авторизации', count: items.filter((i) => i.authType === 'NONE').length },
+              { value: 'ALL', label: 'Все', count: authCounts.total },
+              { value: 'SSH', label: 'SSH', count: authCounts.ssh },
+              { value: 'HTTPS_TOKEN', label: 'HTTPS Token', count: authCounts.https },
+              { value: 'NONE', label: 'Без авторизации', count: authCounts.none },
             ]}
           />
           <div className="relative w-full sm:w-72">
@@ -620,141 +808,22 @@ export function GitReposPage() {
                 </tr>
               </thead>
               <tbody className="divide-y divide-slate-100 dark:divide-[#1e283c]">
-                {filteredItems.map((r) => {
-                  const isBackupRepo = bkCfg.repoId === r.id;
-                  const defaultRef =
-                    isBackupRepo && bkBranch
-                      ? bkBranch
-                      : r.cachedRefs?.find((rf: any) => rf.name === 'main' || rf.name === 'master')?.name ||
-                        r.cachedRefs?.[0]?.name ||
-                        null;
-                  return (
-                    <tr
-                      key={r.id}
-                      className="hover:bg-slate-50/70 dark:hover:bg-[#161f33]/70 transition-colors"
-                    >
-                      <td className="px-4 py-3 font-semibold text-slate-900 dark:text-slate-100 whitespace-nowrap">
-                        <div className="flex items-center gap-2">
-                          <span>{r.name}</span>
-                          {isBackupRepo && (
-                            <Badge variant="info" dot>
-                              бэкап
-                            </Badge>
-                          )}
-                        </div>
-                      </td>
-                      <td className="px-3 py-3 max-w-md">
-                        <div className="flex items-center gap-1.5 min-w-0">
-                          <code className="font-mono text-xs text-slate-700 dark:text-slate-300 truncate">
-                            {r.url}
-                          </code>
-                          <button
-                            type="button"
-                            onClick={() => void handleCopyUrl(r.id, r.url)}
-                            className="inline-flex items-center gap-1 text-[11px] font-sans text-slate-400 hover:text-slate-700 dark:hover:text-slate-200 shrink-0 cursor-pointer"
-                            title="Копировать URL"
-                          >
-                            {copiedId === r.id ? (
-                              <>
-                                <Check className="h-3.5 w-3.5 text-emerald-500" />
-                                <span className="text-emerald-600 dark:text-emerald-400 font-medium">Скопировано</span>
-                              </>
-                            ) : (
-                              <Copy className="h-3.5 w-3.5" />
-                            )}
-                          </button>
-                        </div>
-                        {r.subdir && (
-                          <div className="mt-0.5 font-mono text-[11px] text-slate-400 dark:text-slate-500">
-                            /{r.subdir}
-                          </div>
-                        )}
-                      </td>
-                      <td className="px-3 py-3 whitespace-nowrap">
-                        <div className="flex items-center gap-1.5">
-                          {defaultRef && (
-                            <code className="rounded border border-slate-200/80 bg-slate-50 px-1.5 py-0.5 font-mono text-[11px] text-slate-700 dark:border-[#243047] dark:bg-[#0b0f18] dark:text-slate-300">
-                              {defaultRef}
-                            </code>
-                          )}
-                          <span className="text-slate-400 dark:text-slate-500 tabular-nums">
-                            {r.cachedRefs?.length || 0} refs
-                          </span>
-                        </div>
-                      </td>
-                      <td className="px-3 py-3 whitespace-nowrap">
-                        {r.authType === 'SSH' ? (
-                          <Badge variant="info" dot>
-                            SSH-ключ
-                          </Badge>
-                        ) : r.authType === 'HTTPS_TOKEN' ? (
-                          <Badge variant="purple" dot={!!r.hasToken}>
-                            {r.hasToken ? 'HTTPS · токен' : 'HTTPS'}
-                          </Badge>
-                        ) : (
-                          <Badge variant="neutral">Без авторизации</Badge>
-                        )}
-                      </td>
-                      <td className="px-3 py-3 text-slate-500 dark:text-slate-400 tabular-nums whitespace-nowrap">
-                        {fmtShortDate(r.updatedAt)}
-                      </td>
-                      <td className="px-4 py-3 text-right whitespace-nowrap">
-                        <div className="inline-flex items-center gap-1">
-                          <Button
-                            variant="outline"
-                            size="xs"
-                            loading={refreshingId === r.id}
-                            onClick={() => void handleRefresh(r)}
-                          >
-                            <RefreshCw className="h-3 w-3" />
-                            Проверить ({r.cachedRefs?.length || 0})
-                          </Button>
-                          {isAdmin && (
-                            <>
-                              <Button
-                                variant="ghost"
-                                size="xs"
-                                title="Редактировать"
-                                onClick={() =>
-                                  openRepoModal({
-                                    id: r.id,
-                                    name: r.name,
-                                    url: r.url,
-                                    authType: r.authType,
-                                    token: '',
-                                    hasToken: r.hasToken,
-                                    sshCredentialId: r.sshCredentialId || '',
-                                    subdir: r.subdir || '',
-                                    clearToken: false,
-                                  })
-                                }
-                              >
-                                <Pencil className="h-3.5 w-3.5" />
-                              </Button>
-                              <Button
-                                variant="ghost"
-                                size="xs"
-                                title="Удалить"
-                                loading={delMut.isPending && delMut.variables === r.id}
-                                onClick={async () => {
-                                  const ok = await confirm({
-                                    title: 'Удалить репозиторий?',
-                                    message: `Удалить «${r.name}»? Уже загруженные версии скриптов сохранятся.`,
-                                    confirmText: 'Удалить',
-                                    variant: 'danger',
-                                  });
-                                  if (ok) delMut.mutate(r.id);
-                                }}
-                              >
-                                <Trash2 className="h-3.5 w-3.5 text-rose-500" />
-                              </Button>
-                            </>
-                          )}
-                        </div>
-                      </td>
-                    </tr>
-                  );
-                })}
+                {filteredItems.map((r) => (
+                  <GitRepoTableRow
+                    key={r.id}
+                    r={r}
+                    isBackupRepo={bkCfg.repoId === r.id}
+                    bkBranch={bkBranch}
+                    isAdmin={isAdmin}
+                    isCopied={copiedId === r.id}
+                    isRefreshing={Boolean(refreshingIds[r.id])}
+                    isDeleting={delMut.isPending && delMut.variables === r.id}
+                    onCopyUrl={handleCopyUrl}
+                    onRefresh={handleRefreshRepoRow}
+                    onEdit={handleEditRepoRow}
+                    onDelete={handleDeleteRepoRow}
+                  />
+                ))}
               </tbody>
             </table>
           </div>
@@ -889,132 +958,134 @@ export function GitReposPage() {
       </Card>
 
       {/* Модалка восстановления скриптов из Git */}
-      <Modal
-        open={restoreOpen}
-        onClose={() => setRestoreOpen(false)}
-        title={`Восстановление скриптов из Git (${bkBranch || 'main'})`}
-        maxWidth="max-w-3xl"
-        footer={
-          remoteScripts.length > 0 ? (
-            <>
-              <Button variant="outline" size="sm" onClick={() => setRestoreOpen(false)}>
-                Отмена
-              </Button>
-              {isAdmin && (
-                <Button
-                  size="sm"
-                  loading={restoring}
-                  disabled={selectedSlugs.size === 0}
-                  onClick={() => void handleExecuteRestore()}
-                >
-                  <ArchiveRestore className="h-3.5 w-3.5" />
-                  Восстановить выбранные ({selectedSlugs.size})
+      {restoreOpen && (
+        <Modal
+          open={true}
+          onClose={() => setRestoreOpen(false)}
+          title={`Восстановление скриптов из Git (${bkBranch || 'main'})`}
+          maxWidth="max-w-3xl"
+          footer={
+            remoteScripts.length > 0 ? (
+              <>
+                <Button variant="outline" size="sm" onClick={() => setRestoreOpen(false)}>
+                  Отмена
                 </Button>
-              )}
-            </>
-          ) : undefined
-        }
-      >
-        <div className="space-y-3 text-xs">
-          {remoteScripts.length === 0 ? (
-            <div className="py-8 text-center text-slate-500 dark:text-slate-400">
-              В выбранной ветке не обнаружено снимков в формате{' '}
-              <code className="font-mono">scripts/*/k6lab-script.json</code>.
-            </div>
-          ) : (
-            <>
-              <div className="flex flex-wrap items-center justify-between gap-2">
-                <span className="text-slate-600 dark:text-slate-300 tabular-nums">
-                  Найдено в ветке: <strong>{remoteScripts.length}</strong> · выбрано:{' '}
-                  <strong>{selectedSlugs.size}</strong>
-                </span>
-                <div className="flex items-center gap-1.5">
+                {isAdmin && (
                   <Button
-                    variant="ghost"
-                    size="xs"
-                    onClick={() => setSelectedSlugs(new Set(remoteScripts.map((s) => s.slug)))}
+                    size="sm"
+                    loading={restoring}
+                    disabled={selectedSlugs.size === 0}
+                    onClick={() => void handleExecuteRestore()}
                   >
-                    Выбрать все
+                    <ArchiveRestore className="h-3.5 w-3.5" />
+                    Восстановить выбранные ({selectedSlugs.size})
                   </Button>
-                  <Button variant="ghost" size="xs" onClick={() => setSelectedSlugs(new Set())}>
-                    Снять все
-                  </Button>
-                </div>
+                )}
+              </>
+            ) : undefined
+          }
+        >
+          <div className="space-y-3 text-xs">
+            {remoteScripts.length === 0 ? (
+              <div className="py-8 text-center text-slate-500 dark:text-slate-400">
+                В выбранной ветке не обнаружено снимков в формате{' '}
+                <code className="font-mono">scripts/*/k6lab-script.json</code>.
               </div>
-
-              <div className="max-h-80 overflow-y-auto rounded-lg border border-slate-200/90 divide-y divide-slate-100 dark:border-[#243047] dark:divide-[#1e283c]">
-                {remoteScripts.map((rs) => {
-                  const checked = selectedSlugs.has(rs.slug);
-                  return (
-                    <label
-                      key={rs.slug}
-                      className="flex items-center justify-between gap-3 px-3.5 py-2.5 hover:bg-slate-50/70 dark:hover:bg-[#161f33]/70 cursor-pointer"
+            ) : (
+              <>
+                <div className="flex flex-wrap items-center justify-between gap-2">
+                  <span className="text-slate-600 dark:text-slate-300 tabular-nums">
+                    Найдено в ветке: <strong>{remoteScripts.length}</strong> · выбрано:{' '}
+                    <strong>{selectedSlugs.size}</strong>
+                  </span>
+                  <div className="flex items-center gap-1.5">
+                    <Button
+                      variant="ghost"
+                      size="xs"
+                      onClick={() => setSelectedSlugs(new Set(remoteScripts.map((s) => s.slug)))}
                     >
-                      <div className="flex items-center gap-2.5 min-w-0">
-                        <input
-                          type="checkbox"
-                          checked={checked}
-                          onChange={(e) => {
-                            const next = new Set(selectedSlugs);
-                            if (e.target.checked) next.add(rs.slug);
-                            else next.delete(rs.slug);
-                            setSelectedSlugs(next);
-                          }}
-                        />
-                        <div className="min-w-0">
-                          <div className="font-semibold text-slate-900 dark:text-slate-100 flex items-center gap-2 flex-wrap">
-                            <span>{rs.name}</span>
-                            {!rs.existsLocally ? (
-                              <Badge variant="success" dot>
-                                новый
-                              </Badge>
-                            ) : rs.filesMissingLocally ? (
-                              <Badge variant="danger" dot>
-                                нет файлов
-                              </Badge>
-                            ) : rs.codeDiffers ? (
-                              <Badge variant="warning" dot>
-                                изменён
-                              </Badge>
-                            ) : (
-                              <Badge variant="neutral">совпадает</Badge>
-                            )}
-                          </div>
-                          <div className="text-[11px] text-slate-500 dark:text-slate-400 truncate tabular-nums">
-                            <code className="font-mono">{rs.entrypoint || 'auto'}</code> · файлов: {rs.fileCount} ·
-                            профилей: {rs.profileCount} · графиков: {rs.chartCount}
+                      Выбрать все
+                    </Button>
+                    <Button variant="ghost" size="xs" onClick={() => setSelectedSlugs(new Set())}>
+                      Снять все
+                    </Button>
+                  </div>
+                </div>
+
+                <div className="max-h-80 overflow-y-auto rounded-lg border border-slate-200/90 divide-y divide-slate-100 dark:border-[#243047] dark:divide-[#1e283c]">
+                  {remoteScripts.map((rs) => {
+                    const checked = selectedSlugs.has(rs.slug);
+                    return (
+                      <label
+                        key={rs.slug}
+                        className="cv-row flex items-center justify-between gap-3 px-3.5 py-2.5 hover:bg-slate-50/70 dark:hover:bg-[#161f33]/70 cursor-pointer"
+                      >
+                        <div className="flex items-center gap-2.5 min-w-0">
+                          <input
+                            type="checkbox"
+                            checked={checked}
+                            onChange={(e) => {
+                              const next = new Set(selectedSlugs);
+                              if (e.target.checked) next.add(rs.slug);
+                              else next.delete(rs.slug);
+                              setSelectedSlugs(next);
+                            }}
+                          />
+                          <div className="min-w-0">
+                            <div className="font-semibold text-slate-900 dark:text-slate-100 flex items-center gap-2 flex-wrap">
+                              <span>{rs.name}</span>
+                              {!rs.existsLocally ? (
+                                <Badge variant="success" dot>
+                                  новый
+                                </Badge>
+                              ) : rs.filesMissingLocally ? (
+                                <Badge variant="danger" dot>
+                                  нет файлов
+                                </Badge>
+                              ) : rs.codeDiffers ? (
+                                <Badge variant="warning" dot>
+                                  изменён
+                                </Badge>
+                              ) : (
+                                <Badge variant="neutral">совпадает</Badge>
+                              )}
+                            </div>
+                            <div className="text-[11px] text-slate-500 dark:text-slate-400 truncate tabular-nums">
+                              <code className="font-mono">{rs.entrypoint || 'auto'}</code> · файлов: {rs.fileCount} ·
+                              профилей: {rs.profileCount} · графиков: {rs.chartCount}
+                            </div>
                           </div>
                         </div>
-                      </div>
-                      <code className="font-mono text-[11px] text-slate-400 shrink-0">scripts/{rs.slug}</code>
-                    </label>
-                  );
-                })}
-              </div>
+                        <code className="font-mono text-[11px] text-slate-400 shrink-0">scripts/{rs.slug}</code>
+                      </label>
+                    );
+                  })}
+                </div>
 
-              <div className="rounded-lg border border-slate-200/90 bg-slate-50 p-3 dark:border-[#243047] dark:bg-[#0b0f18]">
-                <Switch
-                  checked={overwriteExisting}
-                  onChange={setOverwriteExisting}
-                  label={
-                    <span className="text-xs">
-                      Обновлять существующие скрипты (новая версия при отличии кода + синхронизация профилей и графиков)
-                    </span>
-                  }
-                />
-              </div>
-            </>
-          )}
-        </div>
-      </Modal>
+                <div className="rounded-lg border border-slate-200/90 bg-slate-50 p-3 dark:border-[#243047] dark:bg-[#0b0f18]">
+                  <Switch
+                    checked={overwriteExisting}
+                    onChange={setOverwriteExisting}
+                    label={
+                      <span className="text-xs">
+                        Обновлять существующие скрипты (новая версия при отличии кода + синхронизация профилей и графиков)
+                      </span>
+                    }
+                  />
+                </div>
+              </>
+            )}
+          </div>
+        </Modal>
+      )}
 
       {/* Модалка создания / редактирования репозитория */}
-      <Modal
-        open={!!editModal}
-        onClose={() => setEditModal(null)}
-        title={editModal?.id ? 'Редактировать Git-репозиторий' : 'Новый Git-репозиторий'}
-        footer={
-          editModal ? (
+      {editModal && (
+        <Modal
+          open={true}
+          onClose={() => setEditModal(null)}
+          title={editModal.id ? 'Редактировать Git-репозиторий' : 'Новый Git-репозиторий'}
+          footer={
             <>
               <Button variant="outline" size="sm" onClick={() => setEditModal(null)}>
                 Отмена
@@ -1033,10 +1104,8 @@ export function GitReposPage() {
                 Сохранить
               </Button>
             </>
-          ) : undefined
-        }
-      >
-        {editModal && (
+          }
+        >
           <form
             id="git-repo-form"
             className="space-y-3"
@@ -1186,50 +1255,116 @@ export function GitReposPage() {
               </div>
             )}
           </form>
-        )}
-      </Modal>
+        </Modal>
+      )}
 
-      {/* Модалка веток и тегов */}
-      <Modal
-        open={!!refsModal}
-        onClose={() => setRefsModal(null)}
-        title={`Ветки и теги · ${refsModal?.repo?.name || ''}`}
-      >
-        <div className="max-h-80 overflow-y-auto divide-y divide-slate-100 dark:divide-[#1e283c] text-xs">
-          {(refsModal?.refs || []).map((rf) => {
-            const refKey = `${rf.kind}-${rf.name}`;
-            return (
-              <div key={refKey} className="py-2 flex items-center justify-between gap-2">
-                <div className="flex items-center gap-2 min-w-0">
-                  <Badge variant={rf.kind === 'branch' ? 'info' : 'neutral'}>{rf.kind}</Badge>
-                  <span className="font-mono font-medium text-slate-900 dark:text-slate-100 truncate">{rf.name}</span>
-                  <button
-                    type="button"
-                    onClick={() => void handleCopyRef(refKey, rf.name)}
-                    className="inline-flex items-center gap-1 text-[11px] text-slate-400 hover:text-indigo-600 dark:hover:text-indigo-300 shrink-0 cursor-pointer"
-                    title="Копировать имя ветки / тега"
-                  >
-                    {copiedRefKey === refKey ? (
-                      <>
-                        <Check className="h-3 w-3 text-emerald-500" />
-                        <span className="text-emerald-600 dark:text-emerald-400 font-medium">Скопировано</span>
-                      </>
-                    ) : (
-                      <Copy className="h-3 w-3" />
-                    )}
-                  </button>
+      {/* Модалка веток и тегов с поиском и ограничением рендера до 150 */}
+      {refsModal && (
+        <Modal
+          open={true}
+          onClose={() => setRefsModal(null)}
+          title={`Ветки и теги · ${refsModal.repo?.name || ''}`}
+        >
+          <div className="space-y-2.5 text-xs">
+            {allModalRefs.length > 0 && (
+              <div className="flex items-center justify-between gap-2">
+                <div className="relative flex-1">
+                  <Search className="h-3.5 w-3.5 text-slate-400 absolute left-2.5 top-1/2 -translate-y-1/2 pointer-events-none" />
+                  <Input
+                    value={refsSearch}
+                    onChange={(e) => {
+                      setRefsSearch(e.target.value);
+                      setRefsLimit(REFS_PAGE_STEP);
+                    }}
+                    onKeyDown={(e) => {
+                      if (e.key === 'Escape' && refsSearch) {
+                        e.preventDefault();
+                        e.stopPropagation();
+                        setRefsSearch('');
+                        setRefsLimit(REFS_PAGE_STEP);
+                      }
+                    }}
+                    placeholder="Поиск ветки, тега или SHA…"
+                    className="h-8 pl-8 pr-7 text-xs font-mono"
+                  />
+                  {refsSearch && (
+                    <button
+                      type="button"
+                      onClick={() => {
+                        setRefsSearch('');
+                        setRefsLimit(REFS_PAGE_STEP);
+                      }}
+                      className="absolute right-2 top-1/2 -translate-y-1/2 rounded p-0.5 text-slate-400 hover:bg-slate-100 hover:text-slate-700 dark:hover:bg-[#1e283d] dark:hover:text-slate-200 cursor-pointer"
+                      title="Очистить поиск (Esc)"
+                      aria-label="Очистить поиск"
+                    >
+                      <X className="h-3.5 w-3.5" />
+                    </button>
+                  )}
                 </div>
-                <code className="font-mono text-slate-400 dark:text-slate-500 shrink-0">
-                  {rf.commit?.slice(0, 10)}
-                </code>
+                <span className="text-[11px] text-slate-500 dark:text-slate-400 tabular-nums shrink-0">
+                  {visibleModalRefs.length} из {filteredModalRefs.length}
+                </span>
               </div>
-            );
-          })}
-          {refsModal?.refs?.length === 0 && (
-            <div className="py-6 text-center text-slate-400 dark:text-slate-500">Ветки и теги не найдены</div>
-          )}
-        </div>
-      </Modal>
+            )}
+
+            <div className="max-h-80 overflow-y-auto divide-y divide-slate-100 dark:divide-[#1e283c]">
+              {visibleModalRefs.map((rf: any) => {
+                const refKey = `${rf.kind}-${rf.name}`;
+                return (
+                  <div key={refKey} className="cv-row py-2 flex items-center justify-between gap-2">
+                    <div className="flex items-center gap-2 min-w-0">
+                      <Badge variant={rf.kind === 'branch' ? 'info' : 'neutral'}>{rf.kind}</Badge>
+                      <span className="font-mono font-medium text-slate-900 dark:text-slate-100 truncate">
+                        {rf.name}
+                      </span>
+                      <button
+                        type="button"
+                        onClick={() => handleCopyRef(refKey, rf.name)}
+                        className="inline-flex items-center gap-1 text-[11px] text-slate-400 hover:text-indigo-600 dark:hover:text-indigo-300 shrink-0 cursor-pointer"
+                        title="Копировать имя ветки / тега"
+                      >
+                        {copiedRefKey === refKey ? (
+                          <>
+                            <Check className="h-3 w-3 text-emerald-500" />
+                            <span className="text-emerald-600 dark:text-emerald-400 font-medium">Скопировано</span>
+                          </>
+                        ) : (
+                          <Copy className="h-3 w-3" />
+                        )}
+                      </button>
+                    </div>
+                    <code className="font-mono text-slate-400 dark:text-slate-500 shrink-0">
+                      {rf.commit?.slice(0, 10)}
+                    </code>
+                  </div>
+                );
+              })}
+
+              {allModalRefs.length === 0 ? (
+                <div className="py-6 text-center text-slate-400 dark:text-slate-500">Ветки и теги не найдены</div>
+              ) : filteredModalRefs.length === 0 ? (
+                <div className="py-6 text-center text-slate-400 dark:text-slate-500">
+                  По запросу «{refsSearch}» совпадений нет
+                </div>
+              ) : null}
+            </div>
+
+            {filteredModalRefs.length > refsLimit && (
+              <div className="pt-1 flex justify-center">
+                <Button
+                  variant="outline"
+                  size="xs"
+                  onClick={() => setRefsLimit((prev) => prev + REFS_PAGE_STEP)}
+                >
+                  Показать ещё ({Math.min(REFS_PAGE_STEP, filteredModalRefs.length - refsLimit)} из{' '}
+                  {filteredModalRefs.length - refsLimit})
+                </Button>
+              </div>
+            )}
+          </div>
+        </Modal>
+      )}
 
       <HostKeyConfirmModal
         prompt={hostKeyPrompt}

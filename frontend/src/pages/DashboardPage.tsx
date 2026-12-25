@@ -1,4 +1,4 @@
-import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
+import React, { useCallback, useDeferredValue, useEffect, useMemo, useRef, useState } from 'react';
 import { createPortal } from 'react-dom';
 import { Link, useNavigate } from 'react-router-dom';
 import { useMutation, useQuery, useQueryClient } from '@tanstack/react-query';
@@ -44,6 +44,7 @@ import {
   cn,
   conclusionVariant,
   fmtClockTime,
+  fmtClockTimeSec,
   fmtDurationSec,
   fmtShortDate,
   runStatusMeta,
@@ -90,6 +91,8 @@ interface DashboardRunItem {
   elapsedSec?: number | null;
   totalSec?: number | null;
   generatorsCount?: number | null;
+  generatorNames?: string[] | null;
+  genNames?: string | null;
   maxCpu?: number | null;
   hotCount?: number | null;
   offlineCount?: number | null;
@@ -122,16 +125,6 @@ interface DashboardGeneratorItem {
   activeRunIds?: number[] | null;
 }
 
-interface DashboardResponse {
-  summary?: DashboardSummary;
-  running?: DashboardRunItem[];
-  generators?: DashboardGeneratorItem[];
-  problems?: DashboardGeneratorItem[];
-  hot?: DashboardGeneratorItem[];
-  drift?: DashboardGeneratorItem[];
-  lastRuns?: DashboardRunItem[];
-}
-
 interface ScheduleTimelineBar {
   kind?: string;
   runId?: number | string | null;
@@ -160,6 +153,32 @@ interface ScheduleGuardItem {
   enabled?: boolean;
   lastStatus?: string | null;
   lastStatusTitle?: string | null;
+}
+
+interface DashboardScheduleSummary {
+  paused?: boolean;
+  pauseReason?: string | null;
+  pendingCount?: number | null;
+  totalPending?: number | null;
+  nextSlots?: ScheduleSlotItem[] | null;
+  pendingSlots?: ScheduleSlotItem[] | null;
+  items?: ScheduleSlotItem[] | null;
+  guardErrors?: ScheduleGuardItem[] | null;
+  guards?: ScheduleGuardItem[] | null;
+  runs24hCount?: number | null;
+  busyRunIdsByGen?: Record<string, number[]> | null;
+  genNamesByRun?: Record<string, string> | null;
+}
+
+interface DashboardResponse {
+  summary?: DashboardSummary;
+  running?: DashboardRunItem[];
+  generators?: DashboardGeneratorItem[];
+  problems?: DashboardGeneratorItem[];
+  hot?: DashboardGeneratorItem[];
+  drift?: DashboardGeneratorItem[];
+  lastRuns?: DashboardRunItem[];
+  scheduleSummary?: DashboardScheduleSummary | null;
 }
 
 interface ScheduleResponse {
@@ -239,29 +258,25 @@ function fmtClock(sec?: number | null): string {
 
 function fmtTimeWithSec(tsMs: number): string {
   if (!tsMs || !Number.isFinite(tsMs)) return '';
-  return new Date(tsMs).toLocaleTimeString('ru-RU', {
-    hour: '2-digit',
-    minute: '2-digit',
-    second: '2-digit',
-  });
+  return fmtClockTimeSec(tsMs);
 }
 
 function fmtRunDur(startedAt?: string | null, finishedAt?: string | null, nowMs: number = Date.now()): string {
   if (!startedAt) return '—';
-  const startMs = new Date(startedAt).getTime();
+  const startMs = Date.parse(startedAt);
   if (Number.isNaN(startMs)) return '—';
   if (!finishedAt) {
     const liveSec = Math.max(0, Math.floor((nowMs - startMs) / 1000));
     return `${fmtDurationSec(liveSec)}…`;
   }
-  const endMs = new Date(finishedAt).getTime();
+  const endMs = Date.parse(finishedAt);
   if (Number.isNaN(endMs) || endMs < startMs) return '—';
   return fmtDurationSec(Math.floor((endMs - startMs) / 1000));
 }
 
 function fmtCountdownShort(runAt?: string | null, nowMs: number = Date.now()): string {
   if (!runAt) return '';
-  const diffSec = Math.floor((new Date(runAt).getTime() - nowMs) / 1000);
+  const diffSec = Math.floor((Date.parse(runAt) - nowMs) / 1000);
   if (Number.isNaN(diffSec)) return '';
   if (diffSec <= 5) return 'сейчас';
   if (diffSec < 60) return `через ${diffSec} с`;
@@ -272,7 +287,112 @@ function fmtCountdownShort(runAt?: string | null, nowMs: number = Date.now()): s
   return rm > 0 ? `через ${h} ч ${rm} мин` : `через ${h} ч`;
 }
 
-function RequeueSplitButton({
+/** Изолированный живой счётчик длительности для незавершённых прогонов (ставится на паузу в фоновой вкладке). */
+const LiveDurationText = React.memo(function LiveDurationText({
+  startedAt,
+  finishedAt,
+}: {
+  startedAt?: string | null;
+  finishedAt?: string | null;
+}) {
+  const [, setTick] = useState(0);
+  const isLive = Boolean(startedAt && !finishedAt);
+
+  useEffect(() => {
+    if (!isLive) return;
+    let timerId: number | null = null;
+
+    const startTimer = () => {
+      if (timerId !== null) return;
+      if (typeof document !== 'undefined' && document.visibilityState === 'hidden') return;
+      timerId = window.setInterval(() => {
+        setTick((n) => (n + 1) & 0xffff);
+      }, 1_000);
+    };
+
+    const stopTimer = () => {
+      if (timerId !== null) {
+        window.clearInterval(timerId);
+        timerId = null;
+      }
+    };
+
+    const onVisibilityChange = () => {
+      if (document.visibilityState === 'visible') {
+        setTick((n) => (n + 1) & 0xffff);
+        startTimer();
+      } else {
+        stopTimer();
+      }
+    };
+
+    startTimer();
+    document.addEventListener('visibilitychange', onVisibilityChange);
+    return () => {
+      stopTimer();
+      document.removeEventListener('visibilitychange', onVisibilityChange);
+    };
+  }, [isLive]);
+
+  return <>{fmtRunDur(startedAt, finishedAt)}</>;
+});
+
+/** Изолированный живой обратный отсчёт до старта слота расписания (ставится на паузу в фоновой вкладке). */
+const LiveCountdownText = React.memo(function LiveCountdownText({
+  targetAt,
+}: {
+  targetAt?: string | null;
+}) {
+  const [, setTick] = useState(0);
+
+  useEffect(() => {
+    if (!targetAt) return;
+    const targetMs = Date.parse(targetAt);
+    if (!Number.isFinite(targetMs)) return;
+
+    let timerId: number | null = null;
+    const scheduleNext = () => {
+      if (timerId !== null) window.clearTimeout(timerId);
+      if (typeof document !== 'undefined' && document.visibilityState === 'hidden') {
+        timerId = null;
+        return;
+      }
+      const diffMs = targetMs - Date.now();
+      const delay = diffMs <= 90_000 && diffMs > -15_000 ? 1_000 : 15_000;
+      timerId = window.setTimeout(() => {
+        setTick((n) => (n + 1) & 0xffff);
+        scheduleNext();
+      }, delay);
+    };
+
+    const onVisibilityChange = () => {
+      if (document.visibilityState === 'visible') {
+        setTick((n) => (n + 1) & 0xffff);
+        scheduleNext();
+      } else if (timerId !== null) {
+        window.clearTimeout(timerId);
+        timerId = null;
+      }
+    };
+
+    scheduleNext();
+    document.addEventListener('visibilitychange', onVisibilityChange);
+    return () => {
+      if (timerId !== null) window.clearTimeout(timerId);
+      document.removeEventListener('visibilitychange', onVisibilityChange);
+    };
+  }, [targetAt]);
+
+  const countdown = fmtCountdownShort(targetAt);
+  if (!countdown) return null;
+  return (
+    <span className="ml-1.5 font-sans font-normal text-[11px] text-slate-500 dark:text-slate-400">
+      ({countdown})
+    </span>
+  );
+});
+
+const RequeueSplitButton = React.memo(function RequeueSplitButton({
   runId,
   scriptId,
   onRequeue,
@@ -291,6 +411,8 @@ function RequeueSplitButton({
   const chevronBtnRef = useRef<HTMLButtonElement>(null);
   const menuRef = useRef<HTMLDivElement>(null);
 
+  const hasConfigureOption = scriptId != null && Boolean(onConfigureRun);
+
   useEffect(() => {
     if (!open) return;
     const updatePosition = () => {
@@ -306,7 +428,7 @@ function RequeueSplitButton({
         return;
       }
       const menuWidth = menuRef.current?.offsetWidth || 252;
-      const menuHeight = menuRef.current?.offsetHeight || (scriptId != null && onConfigureRun ? 124 : 80);
+      const menuHeight = menuRef.current?.offsetHeight || (hasConfigureOption ? 124 : 80);
       const spaceBelow = window.innerHeight - rect.bottom;
       const flipUp = spaceBelow < menuHeight + 12 && rect.top > spaceBelow;
       const top = flipUp
@@ -344,7 +466,7 @@ function RequeueSplitButton({
       window.removeEventListener('scroll', updatePosition, true);
       window.removeEventListener('resize', updatePosition);
     };
-  }, [open, scriptId, onConfigureRun]);
+  }, [open, hasConfigureOption]);
 
   return (
     <div
@@ -447,7 +569,900 @@ function RequeueSplitButton({
         )}
     </div>
   );
+});
+
+interface ActiveRunsSectionProps {
+  running: DashboardRunItem[];
+  activeExecutingCount: number;
+  freeGen: number;
+  totalGen: number;
+  canEdit: boolean;
+  genNamesByRun: Map<number, string>;
+  stoppingIds: Set<number>;
+  onRowNavigate: (path: string) => void;
+  onRowKeyDown: (e: React.KeyboardEvent<HTMLElement>, path: string) => void;
+  onStopRun: (e: React.MouseEvent, r: DashboardRunItem) => void;
 }
+
+const ActiveRunsSection = React.memo(function ActiveRunsSection({
+  running,
+  activeExecutingCount,
+  freeGen,
+  totalGen,
+  canEdit,
+  genNamesByRun,
+  stoppingIds,
+  onRowNavigate,
+  onRowKeyDown,
+  onStopRun,
+}: ActiveRunsSectionProps) {
+  if (running.length === 0) {
+    return (
+      <div className="flex flex-wrap items-center justify-between gap-3 rounded-xl border border-slate-200/95 bg-white px-4 py-2.5 dark:border-[#232e44] dark:bg-[#111723]">
+        <div className="flex flex-wrap items-center gap-2 text-xs">
+          <StatusDot tone="neutral" />
+          <span className="font-medium text-slate-700 dark:text-slate-200">Сейчас активных прогонов нет</span>
+          <span className="hidden sm:inline text-slate-300 dark:text-slate-600">·</span>
+          <span className="hidden sm:inline text-slate-500 dark:text-slate-400 tabular-nums">
+            Свободно генераторов: {freeGen} из {totalGen}
+          </span>
+        </div>
+        <div className="flex items-center gap-2.5">
+          <Link
+            to="/runs"
+            className="text-xs font-medium text-slate-500 hover:text-indigo-600 dark:text-slate-400 dark:hover:text-indigo-300"
+          >
+            История запусков →
+          </Link>
+          {canEdit && (
+            <Link to="/scripts">
+              <Button variant="secondary" size="xs">
+                <Play className="h-3 w-3 fill-current" />
+                Запустить
+              </Button>
+            </Link>
+          )}
+        </div>
+      </div>
+    );
+  }
+
+  return (
+    <Card className="border-indigo-200/90 dark:border-indigo-500/35 overflow-hidden">
+      <CardHeader className="bg-indigo-50/35 dark:bg-indigo-500/8">
+        <div className="flex items-center gap-2 min-w-0">
+          <StatusDot
+            tone={activeExecutingCount > 0 ? 'success' : 'info'}
+            pulse={activeExecutingCount > 0}
+          />
+          <h2 className="text-xs font-semibold uppercase tracking-wider text-slate-800 dark:text-slate-100">
+            Активные и ожидающие прогоны
+          </h2>
+          <Badge variant={activeExecutingCount > 0 ? 'success' : 'info'}>{running.length}</Badge>
+        </div>
+        <Link
+          to="/runs"
+          className="inline-flex items-center gap-1 text-xs font-medium text-indigo-600 hover:underline"
+        >
+          Все прогоны
+          <ArrowRight className="h-3 w-3" />
+        </Link>
+      </CardHeader>
+
+      <div className="divide-y divide-slate-100 dark:divide-[#1e283c]">
+        {running.map((r) => {
+          const runId = Number(r.id);
+          const runPath = `/runs/${runId}`;
+          const meta = runStatusMeta(r.status, r.thresholdsFailed);
+          const pct = Math.min(100, Math.max(0, Number(r.progressPct || 0)));
+          const targetGenNames =
+            genNamesByRun.get(runId) ||
+            (Array.isArray(r.generatorNames) && r.generatorNames.length > 0
+              ? r.generatorNames.join(', ')
+              : r.genNames || undefined);
+          const phaseLabel = r.initializing
+            ? `Инициализация · ${fmtClock(r.initElapsedSec)}`
+            : [
+                r.currentStep != null
+                  ? `Ступень ${r.currentStep}${r.totalSteps ? '/' + r.totalSteps : ''}`
+                  : null,
+                r.currentPhase || null,
+              ]
+                .filter(Boolean)
+                .join(' · ') || 'Выполнение';
+
+          return (
+            <div
+              key={runId}
+              role="link"
+              tabIndex={0}
+              onClick={() => onRowNavigate(runPath)}
+              onKeyDown={(e) => onRowKeyDown(e, runPath)}
+              className="px-4 py-3 hover:bg-slate-50/80 dark:hover:bg-[#161f31] focus-visible:outline-none focus-visible:bg-indigo-50/40 dark:focus-visible:bg-indigo-500/10 cursor-pointer transition-colors flex flex-col md:flex-row md:items-center justify-between gap-3"
+            >
+              <div className="min-w-0 flex-1 space-y-1">
+                <div className="flex flex-wrap items-center gap-2">
+                  <Link
+                    to={runPath}
+                    onClick={(e) => e.stopPropagation()}
+                    className="font-mono text-xs font-semibold text-indigo-600 hover:underline tabular-nums"
+                  >
+                    #{runId}
+                  </Link>
+                  <span className="text-sm font-semibold text-slate-900 dark:text-slate-100 truncate">
+                    {r.scriptName}
+                  </span>
+                  <Badge
+                    variant={meta.variant}
+                    dot
+                    pulse={r.status === 'RUNNING' || r.status === 'PREPARING'}
+                  >
+                    {meta.label}
+                  </Badge>
+                  {r.live && <Badge variant="purple">Live</Badge>}
+                  {(r.offlineCount ?? 0) > 0 && (
+                    <Badge variant="warning">нет связи: {r.offlineCount}</Badge>
+                  )}
+                </div>
+
+                <div className="flex flex-wrap items-center gap-x-2.5 gap-y-0.5 text-xs text-slate-500 dark:text-slate-400 tabular-nums">
+                  <span className="font-medium text-slate-700 dark:text-slate-300">
+                    {r.loadProfileName || 'Базовая нагрузка'}
+                  </span>
+                  <span>·</span>
+                  <span className="truncate max-w-xs" title={targetGenNames || undefined}>
+                    {targetGenNames || `Генераторов: ${r.generatorsCount ?? 0}`}
+                  </span>
+                  {r.maxCpu != null && (
+                    <>
+                      <span>·</span>
+                      <span
+                        className={
+                          (r.hotCount ?? 0) > 0
+                            ? 'font-semibold text-rose-600 dark:text-rose-400'
+                            : 'text-slate-600 dark:text-slate-300'
+                        }
+                      >
+                        CPU {Math.round(r.maxCpu)}%
+                      </span>
+                    </>
+                  )}
+                </div>
+              </div>
+
+              <div className="w-full md:w-72 shrink-0">
+                {r.status === 'QUEUED' ? (
+                  <div className="space-y-1">
+                    <div className="flex items-center justify-between text-[11px] text-slate-500 dark:text-slate-400 tabular-nums">
+                      <span>Ожидает свободные генераторы</span>
+                      <span>{fmtClockTime(r.queuedAt)}</span>
+                    </div>
+                    <div className="h-1.5 w-full rounded-full bg-slate-100 dark:bg-[#1c263a]" />
+                  </div>
+                ) : (
+                  <div className="space-y-1">
+                    <div className="flex items-center justify-between gap-2 text-[11px] tabular-nums">
+                      <span className="text-slate-500 dark:text-slate-400 truncate">{phaseLabel}</span>
+                      <span className="font-mono font-medium text-slate-700 dark:text-slate-200 shrink-0">
+                        {fmtClock(r.elapsedSec)} / {(r.totalSec ?? 0) > 0 ? fmtClock(r.totalSec) : '—'} ({pct}%)
+                      </span>
+                    </div>
+                    <div className="h-1.5 w-full rounded-full bg-slate-100 dark:bg-[#1c263a] overflow-hidden">
+                      <div
+                        className={cn(
+                          'h-full w-full origin-left rounded-full transition-transform duration-300 will-change-transform',
+                          r.status === 'STOPPING'
+                            ? 'bg-amber-500'
+                            : r.status === 'RUNNING' && !r.initializing
+                              ? 'bg-emerald-500'
+                              : 'bg-indigo-500'
+                        )}
+                        style={{ transform: `scaleX(${(r.initializing ? 8 : pct) / 100})` }}
+                      />
+                    </div>
+                  </div>
+                )}
+              </div>
+
+              <div
+                className="flex items-center justify-end gap-1.5 shrink-0"
+                onClick={(e) => e.stopPropagation()}
+                onKeyDown={(e) => e.stopPropagation()}
+              >
+                {canEdit && r.canStop && r.status !== 'STOPPING' && (
+                  <Button
+                    variant="outline"
+                    size="xs"
+                    loading={stoppingIds.has(runId)}
+                    onClick={(e) => void onStopRun(e, r)}
+                    className="text-rose-600 hover:bg-rose-50 hover:border-rose-200 dark:text-rose-300 dark:hover:bg-rose-500/15"
+                    title={r.status === 'QUEUED' ? 'Снять прогон из очереди' : 'Остановить прогон'}
+                  >
+                    <Square className="h-2.5 w-2.5 fill-current" />
+                    Стоп
+                  </Button>
+                )}
+                <Link to={runPath}>
+                  <Button variant="secondary" size="xs">
+                    Открыть →
+                  </Button>
+                </Link>
+              </div>
+            </div>
+          );
+        })}
+      </div>
+    </Card>
+  );
+});
+
+interface RecentRunRowProps {
+  run: DashboardRunItem;
+  canEdit: boolean;
+  isRequeueing: boolean;
+  onRowNavigate: (path: string) => void;
+  onRowKeyDown: (e: React.KeyboardEvent<HTMLElement>, path: string) => void;
+  onRequeue: (runId: number, pos: 'front' | 'back') => void;
+  onConfigureRun: (scriptId: number, runId: number) => void;
+}
+
+const RecentRunRow = React.memo(function RecentRunRow({
+  run: r,
+  canEdit,
+  isRequeueing,
+  onRowNavigate,
+  onRowKeyDown,
+  onRequeue,
+  onConfigureRun,
+}: RecentRunRowProps) {
+  const runId = Number(r.id);
+  const runPath = `/runs/${runId}`;
+  const meta = runStatusMeta(r.status, r.thresholdsFailed);
+
+  return (
+    <tr
+      tabIndex={0}
+      onClick={() => onRowNavigate(runPath)}
+      onKeyDown={(e) => onRowKeyDown(e, runPath)}
+      className="hover:bg-slate-50/80 dark:hover:bg-[#161f31] focus-visible:outline-none focus-visible:bg-indigo-50/40 dark:focus-visible:bg-indigo-500/10 cursor-pointer transition-colors group"
+    >
+      <td className="px-3.5 py-2.5 whitespace-nowrap align-middle">
+        <div className="flex items-center gap-1.5">
+          <Link
+            to={runPath}
+            onClick={(e) => e.stopPropagation()}
+            className="font-mono text-xs font-semibold text-indigo-600 group-hover:underline hover:underline tabular-nums"
+          >
+            #{runId}
+          </Link>
+          {r.baseline && (
+            <span
+              className="rounded bg-indigo-50 px-1 py-0.2 text-[10px] font-semibold text-indigo-700 dark:bg-indigo-500/20 dark:text-indigo-200"
+              title="Эталонный прогон (baseline)"
+            >
+              Эталон
+            </span>
+          )}
+        </div>
+      </td>
+
+      <td className="px-3 py-2.5 align-middle max-w-[260px]">
+        <div className="font-medium text-slate-900 group-hover:text-indigo-600 dark:text-slate-100 dark:group-hover:text-indigo-300 truncate transition-colors">
+          {r.scriptName || '—'}
+        </div>
+        <div className="text-[11px] text-slate-500 dark:text-slate-400 truncate">
+          {r.loadProfileName || 'Базовая нагрузка'}
+          {r.scheduleId != null ? ' · по расписанию' : ''}
+        </div>
+      </td>
+
+      <td className="px-3 py-2.5 whitespace-nowrap align-middle">
+        <Badge variant={meta.variant} dot pulse={meta.active}>
+          {meta.label}
+        </Badge>
+      </td>
+
+      <td className="px-3 py-2.5 text-xs text-slate-600 dark:text-slate-300 whitespace-nowrap tabular-nums align-middle">
+        <LiveDurationText startedAt={r.startedAt} finishedAt={r.finishedAt} />
+      </td>
+
+      <td className="px-3 py-2.5 align-middle">
+        {r.conclusion ? (
+          <Badge variant={conclusionVariant(r.conclusion)}>{r.conclusion}</Badge>
+        ) : r.thresholdsFailed ? (
+          <Badge variant="warning">Нарушение SLA</Badge>
+        ) : r.degraded ? (
+          <Badge variant="danger">Деградация</Badge>
+        ) : r.status === 'FAILED' ? (
+          <span
+            className="text-xs text-rose-600 dark:text-rose-400 truncate max-w-[165px] inline-block align-middle"
+            title={r.error || r.stopReason || undefined}
+          >
+            {r.stopReason || 'Ошибка выполнения'}
+          </span>
+        ) : r.status === 'FINISHED' || r.status === 'SUCCEEDED' ? (
+          <span className="text-xs text-emerald-600 dark:text-emerald-400">SLA в норме</span>
+        ) : (
+          <span className="text-xs text-slate-400">—</span>
+        )}
+      </td>
+
+      <td className="px-3.5 py-2.5 text-right whitespace-nowrap align-middle">
+        <div className="inline-flex items-center justify-end gap-2">
+          <span className="text-xs text-slate-500 dark:text-slate-400 tabular-nums">
+            {fmtShortDate(r.startedAt || r.queuedAt)}
+          </span>
+          {canEdit && r.scriptId != null && (
+            <RequeueSplitButton
+              runId={runId}
+              scriptId={Number(r.scriptId)}
+              pending={isRequeueing}
+              onRequeue={onRequeue}
+              onConfigureRun={onConfigureRun}
+            />
+          )}
+        </div>
+      </td>
+    </tr>
+  );
+});
+
+interface RecentRunsTableProps {
+  lastRuns: DashboardRunItem[];
+  totalRunsCount: number;
+  recentPassCount: number;
+  recentFailOrSlaCount: number;
+  canEdit: boolean;
+  requeueingIds: Set<number>;
+  onRowNavigate: (path: string) => void;
+  onRowKeyDown: (e: React.KeyboardEvent<HTMLElement>, path: string) => void;
+  onRequeue: (runId: number, pos: 'front' | 'back') => void;
+  onConfigureRun: (scriptId: number, runId: number) => void;
+}
+
+const RecentRunsTable = React.memo(function RecentRunsTable({
+  lastRuns,
+  totalRunsCount,
+  recentPassCount,
+  recentFailOrSlaCount,
+  canEdit,
+  requeueingIds,
+  onRowNavigate,
+  onRowKeyDown,
+  onRequeue,
+  onConfigureRun,
+}: RecentRunsTableProps) {
+  const [recentFilter, setRecentFilter] = useState<RecentRunsFilter>('ALL');
+  const [recentSearch, setRecentSearch] = useState('');
+  const deferredSearch = useDeferredValue(recentSearch);
+
+  const recentFilterOptions = useMemo<SegmentedOption<RecentRunsFilter>[]>(
+    () => [
+      { value: 'ALL', label: 'Все', count: lastRuns.length },
+      { value: 'ISSUES', label: 'С нарушениями и ошибками', count: recentFailOrSlaCount },
+      { value: 'SUCCESS', label: 'Успешные', count: recentPassCount },
+    ],
+    [lastRuns.length, recentFailOrSlaCount, recentPassCount]
+  );
+
+  const decoratedRuns = useMemo(() => {
+    return lastRuns.map((r) => {
+      const meta = runStatusMeta(r.status, r.thresholdsFailed);
+      const idStr = String(r.id);
+      return {
+        run: r,
+        outcome: classifyRunOutcome(r),
+        haystack: `#${idStr} ${r.scriptName || ''} ${r.loadProfileName || ''} ${r.conclusion || ''} ${
+          r.stopReason || ''
+        } ${meta.label}`.toLowerCase(),
+      };
+    });
+  }, [lastRuns]);
+
+  const filteredLastRuns = useMemo(() => {
+    const q = deferredSearch.trim().toLowerCase();
+    return decoratedRuns
+      .filter((entry) => {
+        if (recentFilter === 'ISSUES' && entry.outcome !== 'issue') return false;
+        if (recentFilter === 'SUCCESS' && entry.outcome !== 'success') return false;
+        if (q && !entry.haystack.includes(q)) return false;
+        return true;
+      })
+      .map((entry) => entry.run);
+  }, [decoratedRuns, recentFilter, deferredSearch]);
+
+  return (
+    <Card className="overflow-visible">
+      <CardHeader className="flex-col items-stretch gap-2.5">
+        <div className="flex flex-wrap items-center justify-between gap-2">
+          <div className="flex items-baseline gap-2 min-w-0">
+            <h2 className="text-sm font-semibold text-slate-900 dark:text-slate-100">
+              Последние запуски
+            </h2>
+            <span className="text-xs text-slate-500 dark:text-slate-400 tabular-nums">
+              {filteredLastRuns.length === lastRuns.length
+                ? `${lastRuns.length} из ${totalRunsCount}`
+                : `${filteredLastRuns.length} из ${lastRuns.length} (всего ${totalRunsCount})`}
+            </span>
+          </div>
+          <div className="flex items-center gap-3 shrink-0">
+            <Link
+              to="/runs/compare"
+              className="text-xs font-medium text-slate-500 hover:text-indigo-600 dark:text-slate-400 dark:hover:text-indigo-300"
+            >
+              Сравнение
+            </Link>
+            <Link to="/runs" className="text-xs font-medium text-indigo-600 hover:underline">
+              Все запуски →
+            </Link>
+          </div>
+        </div>
+
+        {lastRuns.length > 0 && (
+          <div className="flex flex-wrap items-center justify-between gap-2">
+            <SegmentedControl<RecentRunsFilter>
+              size="xs"
+              value={recentFilter}
+              onChange={setRecentFilter}
+              options={recentFilterOptions}
+            />
+
+            <div className="relative w-full sm:w-48">
+              <Search className="pointer-events-none absolute left-2.5 top-1/2 -translate-y-1/2 h-3 w-3 text-slate-400" />
+              <Input
+                value={recentSearch}
+                onChange={(e: React.ChangeEvent<HTMLInputElement>) => setRecentSearch(e.target.value)}
+                placeholder="Фильтр: #ID, скрипт…"
+                aria-label="Быстрый поиск по последним запускам"
+                className="h-7 pl-7 pr-6 py-1 text-xs"
+              />
+              {recentSearch && (
+                <button
+                  type="button"
+                  onClick={() => setRecentSearch('')}
+                  aria-label="Очистить быстрый поиск"
+                  className="absolute right-2 top-1/2 -translate-y-1/2 text-slate-400 hover:text-slate-700 dark:hover:text-slate-200 cursor-pointer"
+                >
+                  <X className="h-3 w-3" />
+                </button>
+              )}
+            </div>
+          </div>
+        )}
+      </CardHeader>
+
+      {lastRuns.length === 0 ? (
+        <EmptyState
+          title="Запусков ещё не было"
+          description="Выберите нагрузочный скрипт и запустите первый прогон для сбора метрик."
+          action={
+            canEdit ? (
+              <Link to="/scripts">
+                <Button size="sm">
+                  <Play className="h-3.5 w-3.5 fill-current" />
+                  Запустить тест
+                </Button>
+              </Link>
+            ) : undefined
+          }
+        />
+      ) : filteredLastRuns.length === 0 ? (
+        <EmptyState
+          title={
+            recentFilter === 'ISSUES' && !recentSearch.trim()
+              ? 'Нарушений SLA и ошибок в последних запусках нет'
+              : 'Среди последних запусков совпадений не найдено'
+          }
+          description={
+            recentFilter === 'ISSUES' && !recentSearch.trim()
+              ? 'Все недавние завершённые прогоны уложились в пороги SLA без ошибок выполнения.'
+              : 'Сбросьте быстрый фильтр или перейдите в полный журнал запусков для поиска по всей истории.'
+          }
+          action={
+            <div className="flex flex-wrap items-center justify-center gap-2">
+              <Button
+                variant="secondary"
+                size="xs"
+                onClick={() => {
+                  setRecentFilter('ALL');
+                  setRecentSearch('');
+                }}
+              >
+                Показать все ({lastRuns.length})
+              </Button>
+              <Link to="/runs">
+                <Button variant="outline" size="xs">
+                  Полный журнал запусков →
+                </Button>
+              </Link>
+            </div>
+          }
+        />
+      ) : (
+        <div className="overflow-x-auto">
+          <table className="w-full text-sm">
+            <thead className="bg-slate-50/80 border-b border-slate-200/80 text-slate-500 dark:bg-[#151d2c] dark:border-[#232e44]">
+              <tr>
+                <th className="px-3.5 py-2 text-left">#ID</th>
+                <th className="px-3 py-2 text-left">Скрипт и профиль</th>
+                <th className="px-3 py-2 text-left">Статус</th>
+                <th className="px-3 py-2 text-left">Длительность</th>
+                <th className="px-3 py-2 text-left">Заключение / SLA</th>
+                <th className="px-3.5 py-2 text-right">Время</th>
+              </tr>
+            </thead>
+            <tbody className="divide-y divide-slate-100 dark:divide-[#1e283c]">
+              {filteredLastRuns.map((r) => (
+                <RecentRunRow
+                  key={r.id}
+                  run={r}
+                  canEdit={canEdit}
+                  isRequeueing={requeueingIds.has(Number(r.id))}
+                  onRowNavigate={onRowNavigate}
+                  onRowKeyDown={onRowKeyDown}
+                  onRequeue={onRequeue}
+                  onConfigureRun={onConfigureRun}
+                />
+              ))}
+            </tbody>
+          </table>
+        </div>
+      )}
+    </Card>
+  );
+});
+
+interface GeneratorsStripProps {
+  generators: DashboardGeneratorItem[];
+  onlineGen: number;
+  totalGen: number;
+  isAdmin: boolean;
+  busyRunIdsByGen: Map<number, number[]>;
+  onRowNavigate: (path: string) => void;
+  onRowKeyDown: (e: React.KeyboardEvent<HTMLElement>, path: string) => void;
+}
+
+const GeneratorsStrip = React.memo(function GeneratorsStrip({
+  generators,
+  onlineGen,
+  totalGen,
+  isAdmin,
+  busyRunIdsByGen,
+  onRowNavigate,
+  onRowKeyDown,
+}: GeneratorsStripProps) {
+  return (
+    <Card className="overflow-hidden">
+      <CardHeader>
+        <div className="flex items-baseline gap-2 min-w-0">
+          <h2 className="text-sm font-semibold text-slate-900 dark:text-slate-100">
+            Состояние генераторов
+          </h2>
+          <span className="text-xs text-slate-500 dark:text-slate-400 tabular-nums">
+            {onlineGen}/{totalGen}
+          </span>
+        </div>
+        <Link to="/generators" className="text-xs font-medium text-indigo-600 hover:underline shrink-0">
+          {totalGen > generators.length ? `Все ${totalGen} →` : 'Все →'}
+        </Link>
+      </CardHeader>
+
+      {generators.length === 0 ? (
+        <EmptyState
+          title="Серверы не добавлены"
+          description="Подключите нагрузочные генераторы для запуска тестов."
+          action={
+            isAdmin ? (
+              <Link to="/generators?add=1">
+                <Button variant="outline" size="xs">
+                  <Plus className="h-3.5 w-3.5" />
+                  Добавить сервер
+                </Button>
+              </Link>
+            ) : undefined
+          }
+        />
+      ) : (
+        <ul className="divide-y divide-slate-100 dark:divide-[#1e283c]">
+          {generators.map((g) => {
+            const genId = Number(g.id);
+            const genPath = `/generators/${genId}`;
+            const isBusy = g.status === 'ONLINE' && Boolean(g.busy);
+            const isOk = g.status === 'ONLINE' && !g.busy && !g.maintenance;
+            const dotTone: 'neutral' | 'success' | 'warning' | 'danger' | 'info' = isBusy
+              ? 'info'
+              : isOk
+                ? 'success'
+                : g.maintenance
+                  ? 'neutral'
+                  : g.status === 'OFFLINE'
+                    ? 'warning'
+                    : 'danger';
+            const badgeVariant = isBusy
+              ? 'info'
+              : isOk
+                ? 'success'
+                : g.maintenance
+                  ? 'neutral'
+                  : g.status === 'OFFLINE'
+                    ? 'warning'
+                    : 'danger';
+
+            const timelineBusyRuns = busyRunIdsByGen.get(genId) || [];
+            const busyRuns =
+              timelineBusyRuns.length > 0 ? timelineBusyRuns : extractGeneratorRunIds(g);
+            const hasTelemetry = g.cpu != null || g.memPct != null;
+            const cpuVal = g.cpu != null ? Math.min(100, Math.max(0, Math.round(g.cpu))) : null;
+            const memVal = g.memPct != null ? Math.min(100, Math.max(0, Math.round(g.memPct))) : null;
+
+            return (
+              <li
+                key={genId}
+                role="link"
+                tabIndex={0}
+                onClick={() => onRowNavigate(genPath)}
+                onKeyDown={(e) => onRowKeyDown(e, genPath)}
+                className="px-3.5 py-2.5 space-y-1.5 hover:bg-slate-50/80 dark:hover:bg-[#161f31] focus-visible:outline-none focus-visible:bg-indigo-50/40 dark:focus-visible:bg-indigo-500/10 cursor-pointer transition-colors group"
+              >
+                <div className="flex items-center justify-between gap-2">
+                  <div className="flex items-center gap-2 min-w-0">
+                    <StatusDot tone={dotTone} pulse={isBusy} />
+                    <Link
+                      to={genPath}
+                      onClick={(e) => e.stopPropagation()}
+                      className="text-xs font-semibold text-slate-900 group-hover:text-indigo-600 hover:underline dark:text-slate-100 dark:group-hover:text-indigo-300 truncate transition-colors"
+                    >
+                      {g.name}
+                    </Link>
+                  </div>
+
+                  {isBusy && busyRuns.length > 0 ? (
+                    <Link
+                      to={`/runs/${busyRuns[0]}`}
+                      onClick={(e) => e.stopPropagation()}
+                      onKeyDown={(e) => e.stopPropagation()}
+                      title={`Открыть активный прогон #${busyRuns[0]}`}
+                      className="shrink-0"
+                    >
+                      <Badge variant="info" dot pulse className="hover:ring-indigo-400">
+                        #{busyRuns[0]}
+                        {busyRuns.length > 1 ? ` +${busyRuns.length - 1}` : ''}
+                      </Badge>
+                    </Link>
+                  ) : (
+                    <Badge variant={badgeVariant} className="shrink-0">
+                      {g.maintenance
+                        ? 'обслуживание'
+                        : g.busy
+                          ? `занят${(g.activeRuns ?? 0) > 1 ? ` (${g.activeRuns})` : ''}`
+                          : g.statusLabel || g.status}
+                    </Badge>
+                  )}
+                </div>
+
+                <div className="flex flex-wrap items-center gap-1.5 pl-4">
+                  <span className="font-mono text-[11px] text-slate-500 dark:text-slate-400 truncate">
+                    {g.host}
+                  </span>
+                  {g.k6Version && (
+                    <span className="rounded bg-slate-100 px-1.5 py-0.2 font-mono text-[10px] text-slate-600 dark:bg-[#1c263a] dark:text-slate-300">
+                      k6 {g.k6Version}
+                    </span>
+                  )}
+                  {g.hasDrift && (
+                    <span
+                      className="rounded bg-amber-50 px-1.5 py-0.2 text-[10px] font-medium text-amber-700 ring-1 ring-inset ring-amber-200/80 dark:bg-amber-500/15 dark:text-amber-300 dark:ring-amber-400/30"
+                      title="Версия агента или k6 отличается от основного дистрибутива"
+                    >
+                      дрейф
+                    </span>
+                  )}
+                  {(g.clockBad || g.clockWarn) && (
+                    <span
+                      className="rounded bg-amber-50 px-1.5 py-0.2 text-[10px] font-medium text-amber-700 dark:bg-amber-500/15 dark:text-amber-300"
+                      title={`Рассинхрон времени: ${g.clockOffsetMs ?? '—'} мс`}
+                    >
+                      NTP Δ
+                    </span>
+                  )}
+                </div>
+
+                {hasTelemetry && (
+                  <div className="grid grid-cols-2 gap-2.5 pl-4 pt-0.5">
+                    <div>
+                      <div className="flex items-center justify-between text-[10px] text-slate-500 dark:text-slate-400 tabular-nums">
+                        <span>CPU</span>
+                        <span
+                          className={
+                            cpuVal !== null && (g.cpuHot || cpuVal > 80)
+                              ? 'font-semibold text-rose-600 dark:text-rose-400'
+                              : 'text-slate-700 dark:text-slate-300'
+                          }
+                        >
+                          {cpuVal !== null ? `${cpuVal}%` : '—'}
+                        </span>
+                      </div>
+                      <div className="mt-0.5 h-1 rounded-full bg-slate-100 dark:bg-[#1c263a] overflow-hidden">
+                        {cpuVal !== null && (
+                          <div
+                            className={cn(
+                              'h-full w-full origin-left rounded-full transition-transform duration-300',
+                              g.cpuHot || cpuVal > 80
+                                ? 'bg-rose-500'
+                                : cpuVal > 60
+                                  ? 'bg-amber-500'
+                                  : 'bg-indigo-500'
+                            )}
+                            style={{ transform: `scaleX(${cpuVal / 100})` }}
+                          />
+                        )}
+                      </div>
+                    </div>
+
+                    <div>
+                      <div className="flex items-center justify-between text-[10px] text-slate-500 dark:text-slate-400 tabular-nums">
+                        <span>RAM</span>
+                        <span
+                          className={
+                            memVal !== null && memVal > 85
+                              ? 'font-semibold text-rose-600 dark:text-rose-400'
+                              : 'text-slate-700 dark:text-slate-300'
+                          }
+                        >
+                          {memVal !== null ? `${memVal}%` : '—'}
+                        </span>
+                      </div>
+                      <div className="mt-0.5 h-1 rounded-full bg-slate-100 dark:bg-[#1c263a] overflow-hidden">
+                        {memVal !== null && (
+                          <div
+                            className={cn(
+                              'h-full w-full origin-left rounded-full transition-transform duration-300',
+                              memVal > 85
+                                ? 'bg-rose-500'
+                                : memVal > 70
+                                  ? 'bg-amber-500'
+                                  : 'bg-emerald-500'
+                            )}
+                            style={{ transform: `scaleX(${memVal / 100})` }}
+                          />
+                        )}
+                      </div>
+                    </div>
+                  </div>
+                )}
+              </li>
+            );
+          })}
+          {totalGen > generators.length && (
+            <li className="px-3.5 py-2 text-center text-xs bg-slate-50/70 dark:bg-[#151d2c]">
+              <Link to="/generators" className="font-medium text-indigo-600 hover:underline">
+                Показано {generators.length} из {totalGen} · Открыть пул →
+              </Link>
+            </li>
+          )}
+        </ul>
+      )}
+    </Card>
+  );
+});
+
+interface UpcomingScheduleCardProps {
+  isSchedulePaused: boolean;
+  isScheduleInitialLoading: boolean;
+  pendingSlots: ScheduleSlotItem[];
+  pendingTotalCount: number;
+  canEdit: boolean;
+  onRowNavigate: (path: string) => void;
+  onRowKeyDown: (e: React.KeyboardEvent<HTMLElement>, path: string) => void;
+}
+
+const UpcomingScheduleCard = React.memo(function UpcomingScheduleCard({
+  isSchedulePaused,
+  isScheduleInitialLoading,
+  pendingSlots,
+  pendingTotalCount,
+  canEdit,
+  onRowNavigate,
+  onRowKeyDown,
+}: UpcomingScheduleCardProps) {
+  const topSlots = pendingSlots.slice(0, 5);
+  const remainingCount = Math.max(0, pendingTotalCount - topSlots.length);
+
+  return (
+    <Card className="overflow-hidden">
+      <CardHeader>
+        <div className="flex items-center gap-2 min-w-0">
+          <h2 className="text-sm font-semibold text-slate-900 dark:text-slate-100 truncate">
+            Ближайшие слоты расписания
+          </h2>
+          {isSchedulePaused && (
+            <Badge variant="warning" dot>
+              Пауза
+            </Badge>
+          )}
+        </div>
+        <Link to="/schedule" className="text-xs font-medium text-indigo-600 hover:underline shrink-0">
+          Расписание →
+        </Link>
+      </CardHeader>
+
+      {isScheduleInitialLoading ? (
+        <div className="px-4 py-5 text-center text-xs text-slate-500 dark:text-slate-400">
+          Загрузка расписания…
+        </div>
+      ) : topSlots.length === 0 ? (
+        <div className="px-4 py-5 text-center">
+          <div className="text-xs text-slate-500 dark:text-slate-400">Запланированных запусков нет</div>
+          {canEdit && (
+            <Link
+              to="/schedule"
+              className="mt-1.5 inline-block text-xs font-medium text-indigo-600 hover:underline"
+            >
+              Запланировать прогон →
+            </Link>
+          )}
+        </div>
+      ) : (
+        <ul className="divide-y divide-slate-100 dark:divide-[#1e283c]">
+          {topSlots.map((slot) => {
+            const genLabel =
+              Array.isArray(slot.generatorNames) && slot.generatorNames.length > 0
+                ? slot.generatorNames.join(', ')
+                : `${slot.generatorCount || 1} ген.`;
+            return (
+              <li
+                key={slot.id}
+                role="link"
+                tabIndex={0}
+                onClick={() => onRowNavigate('/schedule')}
+                onKeyDown={(e) => onRowKeyDown(e, '/schedule')}
+                className="px-3.5 py-2.5 space-y-0.5 hover:bg-slate-50/80 dark:hover:bg-[#161f31] focus-visible:outline-none focus-visible:bg-indigo-50/40 dark:focus-visible:bg-indigo-500/10 cursor-pointer transition-colors group"
+              >
+                <div className="flex items-center justify-between gap-2 text-xs tabular-nums">
+                  <span className="font-mono font-semibold text-indigo-600 dark:text-indigo-300">
+                    {fmtShortDate(slot.runAt)}
+                    <LiveCountdownText targetAt={slot.runAt} />
+                  </span>
+                  <span className="text-[11px] text-slate-500 dark:text-slate-400 truncate max-w-[140px]">
+                    {slot.durationSec ? fmtDurationSec(slot.durationSec) : '—'} · {genLabel}
+                  </span>
+                </div>
+                <div className="flex items-baseline gap-1.5 min-w-0">
+                  {slot.scriptId != null ? (
+                    <Link
+                      to={`/scripts/${slot.scriptId}`}
+                      onClick={(e) => e.stopPropagation()}
+                      onKeyDown={(e) => e.stopPropagation()}
+                      className="text-xs font-medium text-slate-900 hover:text-indigo-600 hover:underline dark:text-slate-100 dark:hover:text-indigo-300 truncate"
+                    >
+                      {slot.scriptName || `Скрипт #${slot.scriptId}`}
+                    </Link>
+                  ) : (
+                    <span className="text-xs font-medium text-slate-900 dark:text-slate-100 truncate">
+                      {slot.scriptName || '—'}
+                    </span>
+                  )}
+                  {slot.profileName && (
+                    <span className="text-[11px] text-slate-500 dark:text-slate-400 truncate">
+                      · {slot.profileName}
+                    </span>
+                  )}
+                </div>
+              </li>
+            );
+          })}
+          {remainingCount > 0 && (
+            <li className="px-3.5 py-2 text-center text-xs bg-slate-50/70 dark:bg-[#151d2c]">
+              <Link to="/schedule" className="font-medium text-indigo-600 hover:underline">
+                Ещё в очереди: {remainingCount} · Открыть расписание →
+              </Link>
+            </li>
+          )}
+        </ul>
+      )}
+    </Card>
+  );
+});
 
 export function DashboardPage() {
   const { isAdmin, canEdit } = useAuth();
@@ -456,12 +1471,9 @@ export function DashboardPage() {
   const qc = useQueryClient();
 
   const [attnOpen, setAttnOpen] = useState(false);
-  const [recentFilter, setRecentFilter] = useState<RecentRunsFilter>('ALL');
-  const [recentSearch, setRecentSearch] = useState('');
   const [requeueingIds, setRequeueingIds] = useState<Set<number>>(() => new Set<number>());
   const [stoppingIds, setStoppingIds] = useState<Set<number>>(() => new Set<number>());
   const [actionError, setActionError] = useState<ActionErrorBanner | null>(null);
-  const [nowMs, setNowMs] = useState<number>(() => Date.now());
 
   const { sources: promSources } = usePromSources();
 
@@ -475,16 +1487,22 @@ export function DashboardPage() {
     refetch: refetchDashboard,
   } = useQuery<DashboardResponse>({
     queryKey: ['dashboard'],
-    queryFn: () => apiFetch<DashboardResponse>('/api/v1/dashboard'),
+    queryFn: ({ signal }) => apiFetch<DashboardResponse>('/api/v1/dashboard', { signal }),
     refetchInterval: (query) => {
       const d = query.state.data;
       const hasActive =
         (d?.running?.length || 0) > 0 ||
         (d?.generators || []).some((g) => Boolean(g.busy));
-      return hasActive ? 5000 : 25_000;
+      return hasActive ? 5_000 : 25_000;
     },
     refetchIntervalInBackground: false,
   });
+
+  const embeddedScheduleSummary = (data as any)?.scheduleSummary as
+    | DashboardScheduleSummary
+    | null
+    | undefined;
+  const shouldFetchScheduleFallback = Boolean(data && !embeddedScheduleSummary);
 
   const {
     data: scheduleData,
@@ -496,39 +1514,19 @@ export function DashboardPage() {
     refetch: refetchSchedule,
   } = useQuery<ScheduleResponse>({
     queryKey: ['schedule'],
-    queryFn: () => apiFetch<ScheduleResponse>('/api/v1/schedule'),
-    refetchInterval: (query) => {
-      const d = query.state.data;
-      const hasActive =
-        (d?.activeRuns?.length || 0) > 0 ||
-        (d?.items || []).some((i) => Boolean(i.pending) || i.status === 'STARTING');
-      return hasActive ? 8000 : 25_000;
-    },
+    queryFn: ({ signal }) => apiFetch<ScheduleResponse>('/api/v1/schedule', { signal }),
+    enabled: shouldFetchScheduleFallback,
+    refetchInterval: 25_000,
     refetchIntervalInBackground: false,
   });
 
-  const hasLiveTimers = useMemo(() => {
-    if ((data?.running?.length || 0) > 0) return true;
-    const slots = scheduleData?.items || [];
-    return slots.some((s) => {
-      if (!s.runAt) return false;
-      const diff = new Date(s.runAt).getTime() - Date.now();
-      return Number.isFinite(diff) && diff > -10_000 && diff <= 10 * 60 * 1000;
-    });
-  }, [data?.running?.length, scheduleData?.items]);
-
-  useEffect(() => {
-    const intervalMs = hasLiveTimers ? 1000 : 15_000;
-    const timer = window.setInterval(() => setNowMs(Date.now()), intervalMs);
-    return () => window.clearInterval(timer);
-  }, [hasLiveTimers]);
-
   const handleManualRefresh = useCallback(() => {
-    setNowMs(Date.now());
     void refetchDashboard();
-    void refetchSchedule();
+    if (shouldFetchScheduleFallback) {
+      void refetchSchedule();
+    }
     void qc.invalidateQueries({ queryKey: PROM_SOURCES_QUERY_KEY });
-  }, [qc, refetchDashboard, refetchSchedule]);
+  }, [qc, refetchDashboard, refetchSchedule, shouldFetchScheduleFallback]);
 
   const requeueMut = useMutation({
     mutationFn: ({ runId, position }: { runId: number; position: 'front' | 'back' }) =>
@@ -612,10 +1610,69 @@ export function DashboardPage() {
     },
   });
 
+  const requeueMutate = requeueMut.mutate;
+  const stopRunMutate = stopRunMut.mutate;
+
+  const handleRequeueRun = useCallback(
+    (targetRunId: number, position: 'front' | 'back') => {
+      requeueMutate({ runId: targetRunId, position });
+    },
+    [requeueMutate]
+  );
+
+  const handleConfigureRun = useCallback(
+    (sid: number, rid: number) => {
+      navigate(`/scripts/${sid}/run?fromRun=${rid}`);
+    },
+    [navigate]
+  );
+
+  const handleStopRun = useCallback(
+    async (e: React.MouseEvent, r: DashboardRunItem) => {
+      e.stopPropagation();
+      const runId = Number(r.id);
+      const isQueued = r.status === 'QUEUED';
+      const ok = await confirm({
+        title: isQueued ? `Отменить запуск #${runId}?` : `Остановить прогон #${runId}?`,
+        message: isQueued
+          ? `Прогон «${r.scriptName || `#${runId}`}» будет снят с ожидания генераторов.`
+          : `Нагрузочный тест «${r.scriptName || `#${runId}`}» будет принудительно остановлен на всех генераторах.`,
+        confirmText: isQueued ? 'Снять из очереди' : 'Остановить тест',
+        variant: 'danger',
+      });
+      if (!ok) return;
+      stopRunMutate(runId);
+    },
+    [confirm, stopRunMutate]
+  );
+
   const timelineLookup = useMemo(() => {
     const busyRunIdsByGen = new Map<number, number[]>();
     const genNamesByRun = new Map<number, string>();
     const distinctRunIds24h = new Set<number>();
+
+    if (embeddedScheduleSummary) {
+      if (embeddedScheduleSummary.busyRunIdsByGen) {
+        for (const [gidKey, runIds] of Object.entries(embeddedScheduleSummary.busyRunIdsByGen)) {
+          const gid = Number(gidKey);
+          if (Number.isFinite(gid) && Array.isArray(runIds)) {
+            busyRunIdsByGen.set(
+              gid,
+              runIds.map((n) => Number(n)).filter((n) => Number.isFinite(n) && n > 0)
+            );
+          }
+        }
+      }
+      if (embeddedScheduleSummary.genNamesByRun) {
+        for (const [ridKey, names] of Object.entries(embeddedScheduleSummary.genNamesByRun)) {
+          const rid = Number(ridKey);
+          if (Number.isFinite(rid) && typeof names === 'string' && names.trim()) {
+            genNamesByRun.set(rid, names.trim());
+          }
+        }
+      }
+    }
+
     const bars: ScheduleTimelineBar[] = scheduleData?.timeline?.bars || [];
     for (const b of bars) {
       if (b?.kind !== 'run' || b.runId == null) continue;
@@ -635,54 +1692,68 @@ export function DashboardPage() {
       }
     }
     return { busyRunIdsByGen, genNamesByRun, runs24hCount: distinctRunIds24h.size };
-  }, [scheduleData]);
+  }, [embeddedScheduleSummary, scheduleData]);
 
-  const pendingSlots = useMemo(() => {
+  const pendingSlots = useMemo<ScheduleSlotItem[]>(() => {
+    if (embeddedScheduleSummary) {
+      const rawSlots =
+        embeddedScheduleSummary.nextSlots ??
+        embeddedScheduleSummary.pendingSlots ??
+        embeddedScheduleSummary.items ??
+        [];
+      return [...rawSlots]
+        .filter((it) => it && (it.pending !== false || it.status === 'PENDING' || it.status === 'STARTING'))
+        .sort((a, b) => (Date.parse(a.runAt || '') || 0) - (Date.parse(b.runAt || '') || 0));
+    }
     const raw: ScheduleSlotItem[] = scheduleData?.items || [];
     return raw
       .filter((it) => Boolean(it?.pending) || it?.status === 'PENDING' || it?.status === 'STARTING')
-      .sort((a, b) => new Date(a.runAt || 0).getTime() - new Date(b.runAt || 0).getTime());
-  }, [scheduleData]);
+      .sort((a, b) => (Date.parse(a.runAt || '') || 0) - (Date.parse(b.runAt || '') || 0));
+  }, [embeddedScheduleSummary, scheduleData]);
 
-  const guardErrors = useMemo(() => {
+  const pendingSlotsTotalCount =
+    embeddedScheduleSummary?.pendingCount != null
+      ? Number(embeddedScheduleSummary.pendingCount)
+      : embeddedScheduleSummary?.totalPending != null
+        ? Number(embeddedScheduleSummary.totalPending)
+        : pendingSlots.length;
+
+  const guardErrors = useMemo<ScheduleGuardItem[]>(() => {
+    if (embeddedScheduleSummary) {
+      if (Array.isArray(embeddedScheduleSummary.guardErrors)) {
+        return embeddedScheduleSummary.guardErrors;
+      }
+      if (Array.isArray(embeddedScheduleSummary.guards)) {
+        return embeddedScheduleSummary.guards.filter(
+          (g) => Boolean(g?.enabled) && (g?.lastStatus === 'PROM_ERROR' || g?.lastStatus === 'SSH_ERROR')
+        );
+      }
+      return [];
+    }
     const raw: ScheduleGuardItem[] = scheduleData?.guards || [];
     return raw.filter(
       (g) => Boolean(g?.enabled) && (g?.lastStatus === 'PROM_ERROR' || g?.lastStatus === 'SSH_ERROR')
     );
-  }, [scheduleData]);
+  }, [embeddedScheduleSummary, scheduleData]);
 
   const lastRunsList: DashboardRunItem[] = data?.lastRuns ?? [];
 
   const recentRunsStats = useMemo(() => {
     let passCount = 0;
     let issueCount = 0;
+    const cutoff24h = Date.now() - 24 * 3600 * 1000;
+    let fallback24h = 0;
     for (const r of lastRunsList) {
       const outcome = classifyRunOutcome(r);
       if (outcome === 'issue') issueCount += 1;
       else if (outcome === 'success') passCount += 1;
+      const ts = Date.parse(r.startedAt || r.queuedAt || '');
+      if (Number.isFinite(ts) && ts >= cutoff24h) {
+        fallback24h += 1;
+      }
     }
-    return { passCount, issueCount };
+    return { passCount, issueCount, fallback24h };
   }, [lastRunsList]);
-
-  const filteredLastRuns = useMemo(() => {
-    const q = recentSearch.trim().toLowerCase();
-    return lastRunsList.filter((r) => {
-      if (recentFilter === 'ISSUES' && classifyRunOutcome(r) !== 'issue') return false;
-      if (recentFilter === 'SUCCESS' && classifyRunOutcome(r) !== 'success') return false;
-      if (!q) return true;
-      const meta = runStatusMeta(r.status, r.thresholdsFailed);
-      const idStr = String(r.id);
-      return (
-        idStr.includes(q) ||
-        `#${idStr}`.includes(q) ||
-        (r.scriptName || '').toLowerCase().includes(q) ||
-        (r.loadProfileName || '').toLowerCase().includes(q) ||
-        (r.conclusion || '').toLowerCase().includes(q) ||
-        (r.stopReason || '').toLowerCase().includes(q) ||
-        meta.label.toLowerCase().includes(q)
-      );
-    });
-  }, [lastRunsList, recentFilter, recentSearch]);
 
   const handleRowNavigate = useCallback(
     (path: string) => {
@@ -772,18 +1843,23 @@ export function DashboardPage() {
 
   const mainProm = promSources.find((s) => s.main) ?? null;
   const promNotConfigured = mainProm !== null && !mainProm.queryable;
-  const isSchedulePaused = Boolean(scheduleData?.paused);
+  const isSchedulePaused = Boolean(
+    embeddedScheduleSummary ? embeddedScheduleSummary.paused : scheduleData?.paused
+  );
+  const schedulePauseReason =
+    (embeddedScheduleSummary ? embeddedScheduleSummary.pauseReason : scheduleData?.pauseReason) ?? null;
   const nextSlot = pendingSlots[0] || null;
-  const totalQueueCount = queuedRuns.length + pendingSlots.length;
+  const totalQueueCount = queuedRuns.length + pendingSlotsTotalCount;
 
   const recentPassCount = recentRunsStats.passCount;
   const recentFailOrSlaCount = recentRunsStats.issueCount;
 
-  const fallback24h = lastRuns.filter((r) => {
-    const ts = new Date(r.startedAt || r.queuedAt || 0).getTime();
-    return Number.isFinite(ts) && nowMs - ts <= 24 * 3600 * 1000;
-  }).length;
-  const runs24hCount = scheduleData?.timeline ? timelineLookup.runs24hCount : fallback24h;
+  const runs24hCount =
+    embeddedScheduleSummary?.runs24hCount != null
+      ? Number(embeddedScheduleSummary.runs24hCount)
+      : scheduleData?.timeline
+        ? timelineLookup.runs24hCount
+        : recentRunsStats.fallback24h;
 
   const recentFailedRuns: DashboardRunItem[] = lastRuns.filter((r) => r.status === 'FAILED');
 
@@ -843,39 +1919,20 @@ export function DashboardPage() {
             ? { tone: 'warning', pulse: false, label: 'Стенд с предупреждениями' }
             : { tone: 'success', pulse: false, label: 'Стенд готов' };
 
-  const isRefreshing = dashboardFetching || scheduleFetching;
-  const lastUpdatedTs = Math.max(dashboardUpdatedAt || 0, scheduleUpdatedAt || 0);
+  const isRefreshing = dashboardFetching || (shouldFetchScheduleFallback && scheduleFetching);
+  const lastUpdatedTs = Math.max(
+    dashboardUpdatedAt || 0,
+    shouldFetchScheduleFallback ? scheduleUpdatedAt || 0 : 0
+  );
   const lastUpdatedLabel = fmtTimeWithSec(lastUpdatedTs);
   const pollWarningMessage =
     dashboardIsError && dashboardError instanceof Error
       ? dashboardError.message
-      : scheduleIsError && scheduleError instanceof Error
+      : shouldFetchScheduleFallback && scheduleIsError && scheduleError instanceof Error
         ? scheduleError.message
-        : dashboardIsError || scheduleIsError
+        : dashboardIsError || (shouldFetchScheduleFallback && scheduleIsError)
           ? 'Потеряна связь при фоновом обновлении'
           : null;
-
-  const recentFilterOptions: SegmentedOption<RecentRunsFilter>[] = [
-    { value: 'ALL', label: 'Все', count: lastRuns.length },
-    { value: 'ISSUES', label: 'С нарушениями и ошибками', count: recentFailOrSlaCount },
-    { value: 'SUCCESS', label: 'Успешные', count: recentPassCount },
-  ];
-
-  const handleStopRun = async (e: React.MouseEvent, r: DashboardRunItem) => {
-    e.stopPropagation();
-    const runId = Number(r.id);
-    const isQueued = r.status === 'QUEUED';
-    const ok = await confirm({
-      title: isQueued ? `Отменить запуск #${runId}?` : `Остановить прогон #${runId}?`,
-      message: isQueued
-        ? `Прогон «${r.scriptName || `#${runId}`}» будет снят с ожидания генераторов.`
-        : `Нагрузочный тест «${r.scriptName || `#${runId}`}» будет принудительно остановлен на всех генераторах.`,
-      confirmText: isQueued ? 'Снять из очереди' : 'Остановить тест',
-      variant: 'danger',
-    });
-    if (!ok) return;
-    stopRunMut.mutate(runId);
-  };
 
   return (
     <div className="space-y-4">
@@ -983,7 +2040,7 @@ export function DashboardPage() {
           className="block group rounded-xl focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-indigo-500/45"
         >
           <KpiTile
-            className="h-full transition-all duration-150 group-hover:border-indigo-300 group-hover:bg-slate-50/45 group-hover:shadow-xs dark:group-hover:border-indigo-500/55 dark:group-hover:bg-[#151e30]"
+            className="h-full transition-colors duration-150 group-hover:border-indigo-300 group-hover:bg-slate-50/45 group-hover:shadow-xs dark:group-hover:border-indigo-500/55 dark:group-hover:bg-[#151e30]"
             label="Активные запуски"
             tone={activeExecutingRuns.length > 0 ? 'success' : queuedRuns.length > 0 ? 'accent' : 'neutral'}
             activePulse={activeExecutingRuns.length > 0}
@@ -1018,7 +2075,7 @@ export function DashboardPage() {
           className="block group rounded-xl focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-indigo-500/45"
         >
           <KpiTile
-            className="h-full transition-all duration-150 group-hover:border-indigo-300 group-hover:bg-slate-50/45 group-hover:shadow-xs dark:group-hover:border-indigo-500/55 dark:group-hover:bg-[#151e30]"
+            className="h-full transition-colors duration-150 group-hover:border-indigo-300 group-hover:bg-slate-50/45 group-hover:shadow-xs dark:group-hover:border-indigo-500/55 dark:group-hover:bg-[#151e30]"
             label="Пул генераторов"
             tone={
               totalGen === 0
@@ -1048,21 +2105,21 @@ export function DashboardPage() {
                 <div className="flex h-1.5 w-full overflow-hidden rounded-full bg-slate-100 dark:bg-[#1c263a]">
                   {totalGen > 0 && freeGen > 0 && (
                     <div
-                      className="h-full bg-emerald-500 transition-all"
+                      className="h-full bg-emerald-500"
                       style={{ width: `${(freeGen / totalGen) * 100}%` }}
                       title={`Свободны: ${freeGen}`}
                     />
                   )}
                   {totalGen > 0 && busyGen > 0 && (
                     <div
-                      className="h-full bg-indigo-500 transition-all"
+                      className="h-full bg-indigo-500"
                       style={{ width: `${(busyGen / totalGen) * 100}%` }}
                       title={`Заняты: ${busyGen}`}
                     />
                   )}
                   {totalGen > 0 && unavailableGen > 0 && (
                     <div
-                      className="h-full bg-rose-400/85 dark:bg-rose-500/75 transition-all"
+                      className="h-full bg-rose-400/85 dark:bg-rose-500/75"
                       style={{ width: `${(unavailableGen / totalGen) * 100}%` }}
                       title={`Недоступны или на обслуживании: ${unavailableGen}`}
                     />
@@ -1086,7 +2143,7 @@ export function DashboardPage() {
           className="block group rounded-xl focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-indigo-500/45"
         >
           <KpiTile
-            className="h-full transition-all duration-150 group-hover:border-indigo-300 group-hover:bg-slate-50/45 group-hover:shadow-xs dark:group-hover:border-indigo-500/55 dark:group-hover:bg-[#151e30]"
+            className="h-full transition-colors duration-150 group-hover:border-indigo-300 group-hover:bg-slate-50/45 group-hover:shadow-xs dark:group-hover:border-indigo-500/55 dark:group-hover:bg-[#151e30]"
             label="Очередь и расписание"
             tone={
               isSchedulePaused || guardErrors.length > 0
@@ -1122,9 +2179,9 @@ export function DashboardPage() {
               isSchedulePaused ? (
                 <span
                   className="text-amber-700 dark:text-amber-300 truncate block"
-                  title={scheduleData?.pauseReason || undefined}
+                  title={schedulePauseReason || undefined}
                 >
-                  Очередь на паузе{scheduleData?.pauseReason ? ` · ${scheduleData.pauseReason}` : ''}
+                  Очередь на паузе{schedulePauseReason ? ` · ${schedulePauseReason}` : ''}
                 </span>
               ) : guardErrors.length > 0 ? (
                 <span className="text-rose-600 dark:text-rose-300 truncate block">
@@ -1151,7 +2208,7 @@ export function DashboardPage() {
           className="block group rounded-xl focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-indigo-500/45"
         >
           <KpiTile
-            className="h-full transition-all duration-150 group-hover:border-indigo-300 group-hover:bg-slate-50/45 group-hover:shadow-xs dark:group-hover:border-indigo-500/55 dark:group-hover:bg-[#151e30]"
+            className="h-full transition-colors duration-150 group-hover:border-indigo-300 group-hover:bg-slate-50/45 group-hover:shadow-xs dark:group-hover:border-indigo-500/55 dark:group-hover:bg-[#151e30]"
             label="Скрипты и SLA"
             tone={missingFiles.length > 0 ? 'danger' : recentFailOrSlaCount > 0 ? 'warning' : 'neutral'}
             value={summary.scriptsCount ?? 0}
@@ -1169,7 +2226,7 @@ export function DashboardPage() {
                   <div className="flex h-1.5 w-full overflow-hidden rounded-full bg-slate-100 dark:bg-[#1c263a]">
                     {recentPassCount > 0 && (
                       <div
-                        className="h-full bg-emerald-500 transition-all"
+                        className="h-full bg-emerald-500"
                         style={{
                           width: `${(recentPassCount / (recentPassCount + recentFailOrSlaCount)) * 100}%`,
                         }}
@@ -1177,7 +2234,7 @@ export function DashboardPage() {
                     )}
                     {recentFailOrSlaCount > 0 && (
                       <div
-                        className="h-full bg-rose-500 transition-all"
+                        className="h-full bg-rose-500"
                         style={{
                           width: `${(recentFailOrSlaCount / (recentPassCount + recentFailOrSlaCount)) * 100}%`,
                         }}
@@ -1421,736 +2478,59 @@ export function DashboardPage() {
         </div>
       )}
 
-      {/* 3B. Живая панель активных и ожидающих прогонов (или компактная однострочная плашка простоя) */}
-      {running.length === 0 ? (
-        <div className="flex flex-wrap items-center justify-between gap-3 rounded-xl border border-slate-200/95 bg-white px-4 py-2.5 dark:border-[#232e44] dark:bg-[#111723]">
-          <div className="flex flex-wrap items-center gap-2 text-xs">
-            <StatusDot tone="neutral" />
-            <span className="font-medium text-slate-700 dark:text-slate-200">Сейчас активных прогонов нет</span>
-            <span className="hidden sm:inline text-slate-300 dark:text-slate-600">·</span>
-            <span className="hidden sm:inline text-slate-500 dark:text-slate-400 tabular-nums">
-              Свободно генераторов: {freeGen} из {totalGen}
-            </span>
-          </div>
-          <div className="flex items-center gap-2.5">
-            <Link
-              to="/runs"
-              className="text-xs font-medium text-slate-500 hover:text-indigo-600 dark:text-slate-400 dark:hover:text-indigo-300"
-            >
-              История запусков →
-            </Link>
-            {canEdit && (
-              <Link to="/scripts">
-                <Button variant="secondary" size="xs">
-                  <Play className="h-3 w-3 fill-current" />
-                  Запустить
-                </Button>
-              </Link>
-            )}
-          </div>
-        </div>
-      ) : (
-        <Card className="border-indigo-200/90 dark:border-indigo-500/35 overflow-hidden">
-          <CardHeader className="bg-indigo-50/35 dark:bg-indigo-500/8">
-            <div className="flex items-center gap-2 min-w-0">
-              <StatusDot
-                tone={activeExecutingRuns.length > 0 ? 'success' : 'info'}
-                pulse={activeExecutingRuns.length > 0}
-              />
-              <h2 className="text-xs font-semibold uppercase tracking-wider text-slate-800 dark:text-slate-100">
-                Активные и ожидающие прогоны
-              </h2>
-              <Badge variant={activeExecutingRuns.length > 0 ? 'success' : 'info'}>{running.length}</Badge>
-            </div>
-            <Link
-              to="/runs"
-              className="inline-flex items-center gap-1 text-xs font-medium text-indigo-600 hover:underline"
-            >
-              Все прогоны
-              <ArrowRight className="h-3 w-3" />
-            </Link>
-          </CardHeader>
-
-          <div className="divide-y divide-slate-100 dark:divide-[#1e283c]">
-            {running.map((r) => {
-              const runId = Number(r.id);
-              const runPath = `/runs/${runId}`;
-              const meta = runStatusMeta(r.status, r.thresholdsFailed);
-              const pct = Math.min(100, Math.max(0, Number(r.progressPct || 0)));
-              const targetGenNames = timelineLookup.genNamesByRun.get(runId);
-              const phaseLabel = r.initializing
-                ? `Инициализация · ${fmtClock(r.initElapsedSec)}`
-                : [
-                    r.currentStep != null
-                      ? `Ступень ${r.currentStep}${r.totalSteps ? '/' + r.totalSteps : ''}`
-                      : null,
-                    r.currentPhase || null,
-                  ]
-                    .filter(Boolean)
-                    .join(' · ') || 'Выполнение';
-
-              return (
-                <div
-                  key={runId}
-                  role="link"
-                  tabIndex={0}
-                  onClick={() => handleRowNavigate(runPath)}
-                  onKeyDown={(e) => handleRowKeyDown(e, runPath)}
-                  className="px-4 py-3 hover:bg-slate-50/80 dark:hover:bg-[#161f31] focus-visible:outline-none focus-visible:bg-indigo-50/40 dark:focus-visible:bg-indigo-500/10 cursor-pointer transition-colors flex flex-col md:flex-row md:items-center justify-between gap-3"
-                >
-                  <div className="min-w-0 flex-1 space-y-1">
-                    <div className="flex flex-wrap items-center gap-2">
-                      <Link
-                        to={runPath}
-                        onClick={(e) => e.stopPropagation()}
-                        className="font-mono text-xs font-semibold text-indigo-600 hover:underline tabular-nums"
-                      >
-                        #{runId}
-                      </Link>
-                      <span className="text-sm font-semibold text-slate-900 dark:text-slate-100 truncate">
-                        {r.scriptName}
-                      </span>
-                      <Badge
-                        variant={meta.variant}
-                        dot
-                        pulse={r.status === 'RUNNING' || r.status === 'PREPARING'}
-                      >
-                        {meta.label}
-                      </Badge>
-                      {r.live && <Badge variant="purple">Live</Badge>}
-                      {(r.offlineCount ?? 0) > 0 && (
-                        <Badge variant="warning">нет связи: {r.offlineCount}</Badge>
-                      )}
-                    </div>
-
-                    <div className="flex flex-wrap items-center gap-x-2.5 gap-y-0.5 text-xs text-slate-500 dark:text-slate-400 tabular-nums">
-                      <span className="font-medium text-slate-700 dark:text-slate-300">
-                        {r.loadProfileName || 'Базовая нагрузка'}
-                      </span>
-                      <span>·</span>
-                      <span className="truncate max-w-xs" title={targetGenNames || undefined}>
-                        {targetGenNames || `Генераторов: ${r.generatorsCount ?? 0}`}
-                      </span>
-                      {r.maxCpu != null && (
-                        <>
-                          <span>·</span>
-                          <span
-                            className={
-                              (r.hotCount ?? 0) > 0
-                                ? 'font-semibold text-rose-600 dark:text-rose-400'
-                                : 'text-slate-600 dark:text-slate-300'
-                            }
-                          >
-                            CPU {Math.round(r.maxCpu)}%
-                          </span>
-                        </>
-                      )}
-                    </div>
-                  </div>
-
-                  <div className="w-full md:w-72 shrink-0">
-                    {r.status === 'QUEUED' ? (
-                      <div className="space-y-1">
-                        <div className="flex items-center justify-between text-[11px] text-slate-500 dark:text-slate-400 tabular-nums">
-                          <span>Ожидает свободные генераторы</span>
-                          <span>{fmtClockTime(r.queuedAt)}</span>
-                        </div>
-                        <div className="h-1.5 w-full rounded-full bg-slate-100 dark:bg-[#1c263a]" />
-                      </div>
-                    ) : (
-                      <div className="space-y-1">
-                        <div className="flex items-center justify-between gap-2 text-[11px] tabular-nums">
-                          <span className="text-slate-500 dark:text-slate-400 truncate">{phaseLabel}</span>
-                          <span className="font-mono font-medium text-slate-700 dark:text-slate-200 shrink-0">
-                            {fmtClock(r.elapsedSec)} / {(r.totalSec ?? 0) > 0 ? fmtClock(r.totalSec) : '—'} ({pct}%)
-                          </span>
-                        </div>
-                        <div className="h-1.5 w-full rounded-full bg-slate-100 dark:bg-[#1c263a] overflow-hidden">
-                          <div
-                            className={cn(
-                              'h-full rounded-full transition-all',
-                              r.status === 'STOPPING'
-                                ? 'bg-amber-500'
-                                : r.status === 'RUNNING' && !r.initializing
-                                  ? 'bg-emerald-500'
-                                  : 'bg-indigo-500'
-                            )}
-                            style={{ width: `${r.initializing ? 8 : pct}%` }}
-                          />
-                        </div>
-                      </div>
-                    )}
-                  </div>
-
-                  <div
-                    className="flex items-center justify-end gap-1.5 shrink-0"
-                    onClick={(e) => e.stopPropagation()}
-                    onKeyDown={(e) => e.stopPropagation()}
-                  >
-                    {canEdit && r.canStop && r.status !== 'STOPPING' && (
-                      <Button
-                        variant="outline"
-                        size="xs"
-                        loading={stoppingIds.has(runId)}
-                        onClick={(e) => void handleStopRun(e, r)}
-                        className="text-rose-600 hover:bg-rose-50 hover:border-rose-200 dark:text-rose-300 dark:hover:bg-rose-500/15"
-                        title={r.status === 'QUEUED' ? 'Снять прогон из очереди' : 'Остановить прогон'}
-                      >
-                        <Square className="h-2.5 w-2.5 fill-current" />
-                        Стоп
-                      </Button>
-                    )}
-                    <Link to={runPath}>
-                      <Button variant="secondary" size="xs">
-                        Открыть →
-                      </Button>
-                    </Link>
-                  </div>
-                </div>
-              );
-            })}
-          </div>
-        </Card>
-      )}
+      {/* 3B. Живая панель активных и ожидающих прогонов */}
+      <ActiveRunsSection
+        running={running}
+        activeExecutingCount={activeExecutingRuns.length}
+        freeGen={freeGen}
+        totalGen={totalGen}
+        canEdit={canEdit}
+        genNamesByRun={timelineLookup.genNamesByRun}
+        stoppingIds={stoppingIds}
+        onRowNavigate={handleRowNavigate}
+        onRowKeyDown={handleRowKeyDown}
+        onStopRun={handleStopRun}
+      />
 
       {/* 3C. Двухколоночное рабочее пространство 8 / 4 */}
       <div className="grid grid-cols-1 lg:grid-cols-12 gap-4 items-start">
         {/* Левая колонка: Последние запуски с быстрым фильтром и поиском */}
         <div className="lg:col-span-8">
-          <Card className="overflow-visible">
-            <CardHeader className="flex-col items-stretch gap-2.5">
-              <div className="flex flex-wrap items-center justify-between gap-2">
-                <div className="flex items-baseline gap-2 min-w-0">
-                  <h2 className="text-sm font-semibold text-slate-900 dark:text-slate-100">
-                    Последние запуски
-                  </h2>
-                  <span className="text-xs text-slate-500 dark:text-slate-400 tabular-nums">
-                    {filteredLastRuns.length === lastRuns.length
-                      ? `${lastRuns.length} из ${summary.runsCount ?? lastRuns.length}`
-                      : `${filteredLastRuns.length} из ${lastRuns.length} (всего ${summary.runsCount ?? lastRuns.length})`}
-                  </span>
-                </div>
-                <div className="flex items-center gap-3 shrink-0">
-                  <Link
-                    to="/runs/compare"
-                    className="text-xs font-medium text-slate-500 hover:text-indigo-600 dark:text-slate-400 dark:hover:text-indigo-300"
-                  >
-                    Сравнение
-                  </Link>
-                  <Link to="/runs" className="text-xs font-medium text-indigo-600 hover:underline">
-                    Все запуски →
-                  </Link>
-                </div>
-              </div>
-
-              {lastRuns.length > 0 && (
-                <div className="flex flex-wrap items-center justify-between gap-2">
-                  <SegmentedControl<RecentRunsFilter>
-                    size="xs"
-                    value={recentFilter}
-                    onChange={setRecentFilter}
-                    options={recentFilterOptions}
-                  />
-
-                  <div className="relative w-full sm:w-48">
-                    <Search className="pointer-events-none absolute left-2.5 top-1/2 -translate-y-1/2 h-3 w-3 text-slate-400" />
-                    <Input
-                      value={recentSearch}
-                      onChange={(e: React.ChangeEvent<HTMLInputElement>) => setRecentSearch(e.target.value)}
-                      placeholder="Фильтр: #ID, скрипт…"
-                      aria-label="Быстрый поиск по последним запускам"
-                      className="h-7 pl-7 pr-6 py-1 text-xs"
-                    />
-                    {recentSearch && (
-                      <button
-                        type="button"
-                        onClick={() => setRecentSearch('')}
-                        aria-label="Очистить быстрый поиск"
-                        className="absolute right-2 top-1/2 -translate-y-1/2 text-slate-400 hover:text-slate-700 dark:hover:text-slate-200 cursor-pointer"
-                      >
-                        <X className="h-3 w-3" />
-                      </button>
-                    )}
-                  </div>
-                </div>
-              )}
-            </CardHeader>
-
-            {lastRuns.length === 0 ? (
-              <EmptyState
-                title="Запусков ещё не было"
-                description="Выберите нагрузочный скрипт и запустите первый прогон для сбора метрик."
-                action={
-                  canEdit ? (
-                    <Link to="/scripts">
-                      <Button size="sm">
-                        <Play className="h-3.5 w-3.5 fill-current" />
-                        Запустить тест
-                      </Button>
-                    </Link>
-                  ) : undefined
-                }
-              />
-            ) : filteredLastRuns.length === 0 ? (
-              <EmptyState
-                title={
-                  recentFilter === 'ISSUES' && !recentSearch.trim()
-                    ? 'Нарушений SLA и ошибок в последних запусках нет'
-                    : 'Среди последних запусков совпадений не найдено'
-                }
-                description={
-                  recentFilter === 'ISSUES' && !recentSearch.trim()
-                    ? 'Все недавние завершённые прогоны уложились в пороги SLA без ошибок выполнения.'
-                    : 'Сбросьте быстрый фильтр или перейдите в полный журнал запусков для поиска по всей истории.'
-                }
-                action={
-                  <div className="flex flex-wrap items-center justify-center gap-2">
-                    <Button
-                      variant="secondary"
-                      size="xs"
-                      onClick={() => {
-                        setRecentFilter('ALL');
-                        setRecentSearch('');
-                      }}
-                    >
-                      Показать все ({lastRuns.length})
-                    </Button>
-                    <Link to="/runs">
-                      <Button variant="outline" size="xs">
-                        Полный журнал запусков →
-                      </Button>
-                    </Link>
-                  </div>
-                }
-              />
-            ) : (
-              <div className="overflow-x-auto">
-                <table className="w-full text-sm">
-                  <thead className="bg-slate-50/80 border-b border-slate-200/80 text-slate-500 dark:bg-[#151d2c] dark:border-[#232e44]">
-                    <tr>
-                      <th className="px-3.5 py-2 text-left">#ID</th>
-                      <th className="px-3 py-2 text-left">Скрипт и профиль</th>
-                      <th className="px-3 py-2 text-left">Статус</th>
-                      <th className="px-3 py-2 text-left">Длительность</th>
-                      <th className="px-3 py-2 text-left">Заключение / SLA</th>
-                      <th className="px-3.5 py-2 text-right">Время</th>
-                    </tr>
-                  </thead>
-                  <tbody className="divide-y divide-slate-100 dark:divide-[#1e283c]">
-                    {filteredLastRuns.map((r) => {
-                      const runId = Number(r.id);
-                      const runPath = `/runs/${runId}`;
-                      const meta = runStatusMeta(r.status, r.thresholdsFailed);
-                      return (
-                        <tr
-                          key={runId}
-                          tabIndex={0}
-                          onClick={() => handleRowNavigate(runPath)}
-                          onKeyDown={(e) => handleRowKeyDown(e, runPath)}
-                          className="hover:bg-slate-50/80 dark:hover:bg-[#161f31] focus-visible:outline-none focus-visible:bg-indigo-50/40 dark:focus-visible:bg-indigo-500/10 cursor-pointer transition-colors group"
-                        >
-                          <td className="px-3.5 py-2.5 whitespace-nowrap align-middle">
-                            <div className="flex items-center gap-1.5">
-                              <Link
-                                to={runPath}
-                                onClick={(e) => e.stopPropagation()}
-                                className="font-mono text-xs font-semibold text-indigo-600 group-hover:underline hover:underline tabular-nums"
-                              >
-                                #{runId}
-                              </Link>
-                              {r.baseline && (
-                                <span
-                                  className="rounded bg-indigo-50 px-1 py-0.2 text-[10px] font-semibold text-indigo-700 dark:bg-indigo-500/20 dark:text-indigo-200"
-                                  title="Эталонный прогон (baseline)"
-                                >
-                                  Эталон
-                                </span>
-                              )}
-                            </div>
-                          </td>
-
-                          <td className="px-3 py-2.5 align-middle max-w-[260px]">
-                            <div className="font-medium text-slate-900 group-hover:text-indigo-600 dark:text-slate-100 dark:group-hover:text-indigo-300 truncate transition-colors">
-                              {r.scriptName || '—'}
-                            </div>
-                            <div className="text-[11px] text-slate-500 dark:text-slate-400 truncate">
-                              {r.loadProfileName || 'Базовая нагрузка'}
-                              {r.scheduleId != null ? ' · по расписанию' : ''}
-                            </div>
-                          </td>
-
-                          <td className="px-3 py-2.5 whitespace-nowrap align-middle">
-                            <Badge variant={meta.variant} dot pulse={meta.active}>
-                              {meta.label}
-                            </Badge>
-                          </td>
-
-                          <td className="px-3 py-2.5 text-xs text-slate-600 dark:text-slate-300 whitespace-nowrap tabular-nums align-middle">
-                            {fmtRunDur(r.startedAt, r.finishedAt, nowMs)}
-                          </td>
-
-                          <td className="px-3 py-2.5 align-middle">
-                            {r.conclusion ? (
-                              <Badge variant={conclusionVariant(r.conclusion)}>{r.conclusion}</Badge>
-                            ) : r.thresholdsFailed ? (
-                              <Badge variant="warning">Нарушение SLA</Badge>
-                            ) : r.degraded ? (
-                              <Badge variant="danger">Деградация</Badge>
-                            ) : r.status === 'FAILED' ? (
-                              <span
-                                className="text-xs text-rose-600 dark:text-rose-400 truncate max-w-[165px] inline-block align-middle"
-                                title={r.error || r.stopReason || undefined}
-                              >
-                                {r.stopReason || 'Ошибка выполнения'}
-                              </span>
-                            ) : r.status === 'FINISHED' || r.status === 'SUCCEEDED' ? (
-                              <span className="text-xs text-emerald-600 dark:text-emerald-400">SLA в норме</span>
-                            ) : (
-                              <span className="text-xs text-slate-400">—</span>
-                            )}
-                          </td>
-
-                          <td className="px-3.5 py-2.5 text-right whitespace-nowrap align-middle">
-                            <div className="inline-flex items-center justify-end gap-2">
-                              <span className="text-xs text-slate-500 dark:text-slate-400 tabular-nums">
-                                {fmtShortDate(r.startedAt || r.queuedAt)}
-                              </span>
-                              {canEdit && r.scriptId != null && (
-                                <RequeueSplitButton
-                                  runId={runId}
-                                  scriptId={Number(r.scriptId)}
-                                  pending={requeueingIds.has(runId)}
-                                  onRequeue={(targetRunId, position) =>
-                                    requeueMut.mutate({ runId: targetRunId, position })
-                                  }
-                                  onConfigureRun={(sid, rid) => navigate(`/scripts/${sid}/run?fromRun=${rid}`)}
-                                />
-                              )}
-                            </div>
-                          </td>
-                        </tr>
-                      );
-                    })}
-                  </tbody>
-                </table>
-              </div>
-            )}
-          </Card>
+          <RecentRunsTable
+            lastRuns={lastRuns}
+            totalRunsCount={summary.runsCount ?? lastRuns.length}
+            recentPassCount={recentPassCount}
+            recentFailOrSlaCount={recentFailOrSlaCount}
+            canEdit={canEdit}
+            requeueingIds={requeueingIds}
+            onRowNavigate={handleRowNavigate}
+            onRowKeyDown={handleRowKeyDown}
+            onRequeue={handleRequeueRun}
+            onConfigureRun={handleConfigureRun}
+          />
         </div>
 
         {/* Правая колонка: Состояние генераторов + Ближайшие слоты расписания */}
         <div className="lg:col-span-4 space-y-4">
-          {/* Состояние генераторов */}
-          <Card className="overflow-hidden">
-            <CardHeader>
-              <div className="flex items-baseline gap-2 min-w-0">
-                <h2 className="text-sm font-semibold text-slate-900 dark:text-slate-100">
-                  Состояние генераторов
-                </h2>
-                <span className="text-xs text-slate-500 dark:text-slate-400 tabular-nums">
-                  {onlineGen}/{totalGen}
-                </span>
-              </div>
-              <Link to="/generators" className="text-xs font-medium text-indigo-600 hover:underline shrink-0">
-                {totalGen > generators.length ? `Все ${totalGen} →` : 'Все →'}
-              </Link>
-            </CardHeader>
+          <GeneratorsStrip
+            generators={generators}
+            onlineGen={onlineGen}
+            totalGen={totalGen}
+            isAdmin={isAdmin}
+            busyRunIdsByGen={timelineLookup.busyRunIdsByGen}
+            onRowNavigate={handleRowNavigate}
+            onRowKeyDown={handleRowKeyDown}
+          />
 
-            {generators.length === 0 ? (
-              <EmptyState
-                title="Серверы не добавлены"
-                description="Подключите нагрузочные генераторы для запуска тестов."
-                action={
-                  isAdmin ? (
-                    <Link to="/generators?add=1">
-                      <Button variant="outline" size="xs">
-                        <Plus className="h-3.5 w-3.5" />
-                        Добавить сервер
-                      </Button>
-                    </Link>
-                  ) : undefined
-                }
-              />
-            ) : (
-              <ul className="divide-y divide-slate-100 dark:divide-[#1e283c]">
-                {generators.map((g) => {
-                  const genId = Number(g.id);
-                  const genPath = `/generators/${genId}`;
-                  const isBusy = g.status === 'ONLINE' && Boolean(g.busy);
-                  const isOk = g.status === 'ONLINE' && !g.busy && !g.maintenance;
-                  const dotTone: 'neutral' | 'success' | 'warning' | 'danger' | 'info' = isBusy
-                    ? 'info'
-                    : isOk
-                      ? 'success'
-                      : g.maintenance
-                        ? 'neutral'
-                        : g.status === 'OFFLINE'
-                          ? 'warning'
-                          : 'danger';
-                  const badgeVariant = isBusy
-                    ? 'info'
-                    : isOk
-                      ? 'success'
-                      : g.maintenance
-                        ? 'neutral'
-                        : g.status === 'OFFLINE'
-                          ? 'warning'
-                          : 'danger';
-
-                  const timelineBusyRuns = timelineLookup.busyRunIdsByGen.get(genId) || [];
-                  const busyRuns =
-                    timelineBusyRuns.length > 0 ? timelineBusyRuns : extractGeneratorRunIds(g);
-                  const hasTelemetry = g.cpu != null || g.memPct != null;
-                  const cpuVal = g.cpu != null ? Math.min(100, Math.max(0, Math.round(g.cpu))) : null;
-                  const memVal = g.memPct != null ? Math.min(100, Math.max(0, Math.round(g.memPct))) : null;
-
-                  return (
-                    <li
-                      key={genId}
-                      role="link"
-                      tabIndex={0}
-                      onClick={() => handleRowNavigate(genPath)}
-                      onKeyDown={(e) => handleRowKeyDown(e, genPath)}
-                      className="px-3.5 py-2.5 space-y-1.5 hover:bg-slate-50/80 dark:hover:bg-[#161f31] focus-visible:outline-none focus-visible:bg-indigo-50/40 dark:focus-visible:bg-indigo-500/10 cursor-pointer transition-colors group"
-                    >
-                      <div className="flex items-center justify-between gap-2">
-                        <div className="flex items-center gap-2 min-w-0">
-                          <StatusDot tone={dotTone} pulse={isBusy} />
-                          <Link
-                            to={genPath}
-                            onClick={(e) => e.stopPropagation()}
-                            className="text-xs font-semibold text-slate-900 group-hover:text-indigo-600 hover:underline dark:text-slate-100 dark:group-hover:text-indigo-300 truncate transition-colors"
-                          >
-                            {g.name}
-                          </Link>
-                        </div>
-
-                        {isBusy && busyRuns.length > 0 ? (
-                          <Link
-                            to={`/runs/${busyRuns[0]}`}
-                            onClick={(e) => e.stopPropagation()}
-                            onKeyDown={(e) => e.stopPropagation()}
-                            title={`Открыть активный прогон #${busyRuns[0]}`}
-                            className="shrink-0"
-                          >
-                            <Badge variant="info" dot pulse className="hover:ring-indigo-400">
-                              #{busyRuns[0]}
-                              {busyRuns.length > 1 ? ` +${busyRuns.length - 1}` : ''}
-                            </Badge>
-                          </Link>
-                        ) : (
-                          <Badge variant={badgeVariant} className="shrink-0">
-                            {g.maintenance
-                              ? 'обслуживание'
-                              : g.busy
-                                ? `занят${(g.activeRuns ?? 0) > 1 ? ` (${g.activeRuns})` : ''}`
-                                : g.statusLabel || g.status}
-                          </Badge>
-                        )}
-                      </div>
-
-                      <div className="flex flex-wrap items-center gap-1.5 pl-4">
-                        <span className="font-mono text-[11px] text-slate-500 dark:text-slate-400 truncate">
-                          {g.host}
-                        </span>
-                        {g.k6Version && (
-                          <span className="rounded bg-slate-100 px-1.5 py-0.2 font-mono text-[10px] text-slate-600 dark:bg-[#1c263a] dark:text-slate-300">
-                            k6 {g.k6Version}
-                          </span>
-                        )}
-                        {g.hasDrift && (
-                          <span
-                            className="rounded bg-amber-50 px-1.5 py-0.2 text-[10px] font-medium text-amber-700 ring-1 ring-inset ring-amber-200/80 dark:bg-amber-500/15 dark:text-amber-300 dark:ring-amber-400/30"
-                            title="Версия агента или k6 отличается от основного дистрибутива"
-                          >
-                            дрейф
-                          </span>
-                        )}
-                        {(g.clockBad || g.clockWarn) && (
-                          <span
-                            className="rounded bg-amber-50 px-1.5 py-0.2 text-[10px] font-medium text-amber-700 dark:bg-amber-500/15 dark:text-amber-300"
-                            title={`Рассинхрон времени: ${g.clockOffsetMs ?? '—'} мс`}
-                          >
-                            NTP Δ
-                          </span>
-                        )}
-                      </div>
-
-                      {hasTelemetry && (
-                        <div className="grid grid-cols-2 gap-2.5 pl-4 pt-0.5">
-                          <div>
-                            <div className="flex items-center justify-between text-[10px] text-slate-500 dark:text-slate-400 tabular-nums">
-                              <span>CPU</span>
-                              <span
-                                className={
-                                  cpuVal !== null && (g.cpuHot || cpuVal > 80)
-                                    ? 'font-semibold text-rose-600 dark:text-rose-400'
-                                    : 'text-slate-700 dark:text-slate-300'
-                                }
-                              >
-                                {cpuVal !== null ? `${cpuVal}%` : '—'}
-                              </span>
-                            </div>
-                            <div className="mt-0.5 h-1 rounded-full bg-slate-100 dark:bg-[#1c263a] overflow-hidden">
-                              {cpuVal !== null && (
-                                <div
-                                  className={cn(
-                                    'h-full rounded-full transition-all',
-                                    g.cpuHot || cpuVal > 80
-                                      ? 'bg-rose-500'
-                                      : cpuVal > 60
-                                        ? 'bg-amber-500'
-                                        : 'bg-indigo-500'
-                                  )}
-                                  style={{ width: `${cpuVal}%` }}
-                                />
-                              )}
-                            </div>
-                          </div>
-
-                          <div>
-                            <div className="flex items-center justify-between text-[10px] text-slate-500 dark:text-slate-400 tabular-nums">
-                              <span>RAM</span>
-                              <span
-                                className={
-                                  memVal !== null && memVal > 85
-                                    ? 'font-semibold text-rose-600 dark:text-rose-400'
-                                    : 'text-slate-700 dark:text-slate-300'
-                                }
-                              >
-                                {memVal !== null ? `${memVal}%` : '—'}
-                              </span>
-                            </div>
-                            <div className="mt-0.5 h-1 rounded-full bg-slate-100 dark:bg-[#1c263a] overflow-hidden">
-                              {memVal !== null && (
-                                <div
-                                  className={cn(
-                                    'h-full rounded-full transition-all',
-                                    memVal > 85
-                                      ? 'bg-rose-500'
-                                      : memVal > 70
-                                        ? 'bg-amber-500'
-                                        : 'bg-emerald-500'
-                                  )}
-                                  style={{ width: `${memVal}%` }}
-                                />
-                              )}
-                            </div>
-                          </div>
-                        </div>
-                      )}
-                    </li>
-                  );
-                })}
-                {totalGen > generators.length && (
-                  <li className="px-3.5 py-2 text-center text-xs bg-slate-50/70 dark:bg-[#151d2c]">
-                    <Link to="/generators" className="font-medium text-indigo-600 hover:underline">
-                      Показано {generators.length} из {totalGen} · Открыть пул →
-                    </Link>
-                  </li>
-                )}
-              </ul>
-            )}
-          </Card>
-
-          {/* Ближайшие слоты расписания */}
-          <Card className="overflow-hidden">
-            <CardHeader>
-              <div className="flex items-center gap-2 min-w-0">
-                <h2 className="text-sm font-semibold text-slate-900 dark:text-slate-100 truncate">
-                  Ближайшие слоты расписания
-                </h2>
-                {isSchedulePaused && (
-                  <Badge variant="warning" dot>
-                    Пауза
-                  </Badge>
-                )}
-              </div>
-              <Link to="/schedule" className="text-xs font-medium text-indigo-600 hover:underline shrink-0">
-                Расписание →
-              </Link>
-            </CardHeader>
-
-            {scheduleLoading && !scheduleData ? (
-              <div className="px-4 py-5 text-center text-xs text-slate-500 dark:text-slate-400">
-                Загрузка расписания…
-              </div>
-            ) : pendingSlots.length === 0 ? (
-              <div className="px-4 py-5 text-center">
-                <div className="text-xs text-slate-500 dark:text-slate-400">Запланированных запусков нет</div>
-                {canEdit && (
-                  <Link
-                    to="/schedule"
-                    className="mt-1.5 inline-block text-xs font-medium text-indigo-600 hover:underline"
-                  >
-                    Запланировать прогон →
-                  </Link>
-                )}
-              </div>
-            ) : (
-              <ul className="divide-y divide-slate-100 dark:divide-[#1e283c]">
-                {pendingSlots.slice(0, 5).map((slot) => {
-                  const countdown = fmtCountdownShort(slot.runAt, nowMs);
-                  const genLabel =
-                    Array.isArray(slot.generatorNames) && slot.generatorNames.length > 0
-                      ? slot.generatorNames.join(', ')
-                      : `${slot.generatorCount || 1} ген.`;
-                  return (
-                    <li
-                      key={slot.id}
-                      role="link"
-                      tabIndex={0}
-                      onClick={() => handleRowNavigate('/schedule')}
-                      onKeyDown={(e) => handleRowKeyDown(e, '/schedule')}
-                      className="px-3.5 py-2.5 space-y-0.5 hover:bg-slate-50/80 dark:hover:bg-[#161f31] focus-visible:outline-none focus-visible:bg-indigo-50/40 dark:focus-visible:bg-indigo-500/10 cursor-pointer transition-colors group"
-                    >
-                      <div className="flex items-center justify-between gap-2 text-xs tabular-nums">
-                        <span className="font-mono font-semibold text-indigo-600 dark:text-indigo-300">
-                          {fmtShortDate(slot.runAt)}
-                          {countdown ? (
-                            <span className="ml-1.5 font-sans font-normal text-[11px] text-slate-500 dark:text-slate-400">
-                              ({countdown})
-                            </span>
-                          ) : null}
-                        </span>
-                        <span className="text-[11px] text-slate-500 dark:text-slate-400 truncate max-w-[140px]">
-                          {slot.durationSec ? fmtDurationSec(slot.durationSec) : '—'} · {genLabel}
-                        </span>
-                      </div>
-                      <div className="flex items-baseline gap-1.5 min-w-0">
-                        {slot.scriptId != null ? (
-                          <Link
-                            to={`/scripts/${slot.scriptId}`}
-                            onClick={(e) => e.stopPropagation()}
-                            onKeyDown={(e) => e.stopPropagation()}
-                            className="text-xs font-medium text-slate-900 hover:text-indigo-600 hover:underline dark:text-slate-100 dark:hover:text-indigo-300 truncate"
-                          >
-                            {slot.scriptName || `Скрипт #${slot.scriptId}`}
-                          </Link>
-                        ) : (
-                          <span className="text-xs font-medium text-slate-900 dark:text-slate-100 truncate">
-                            {slot.scriptName || '—'}
-                          </span>
-                        )}
-                        {slot.profileName && (
-                          <span className="text-[11px] text-slate-500 dark:text-slate-400 truncate">
-                            · {slot.profileName}
-                          </span>
-                        )}
-                      </div>
-                    </li>
-                  );
-                })}
-                {pendingSlots.length > 5 && (
-                  <li className="px-3.5 py-2 text-center text-xs bg-slate-50/70 dark:bg-[#151d2c]">
-                    <Link to="/schedule" className="font-medium text-indigo-600 hover:underline">
-                      Ещё в очереди: {pendingSlots.length - 5} · Открыть расписание →
-                    </Link>
-                  </li>
-                )}
-              </ul>
-            )}
-          </Card>
+          <UpcomingScheduleCard
+            isSchedulePaused={isSchedulePaused}
+            isScheduleInitialLoading={shouldFetchScheduleFallback && scheduleLoading && !scheduleData}
+            pendingSlots={pendingSlots}
+            pendingTotalCount={pendingSlotsTotalCount}
+            canEdit={canEdit}
+            onRowNavigate={handleRowNavigate}
+            onRowKeyDown={handleRowKeyDown}
+          />
         </div>
       </div>
     </div>

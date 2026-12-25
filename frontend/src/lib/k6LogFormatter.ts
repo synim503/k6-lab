@@ -47,8 +47,8 @@ export interface ParsedSandboxEntry {
   scenario: string | null;
   http: HttpDebugInfo | null;
   summaryStyle: SummaryRowStyle | null;
-  /** Лениво вычисляемый нижний регистр для быстрого поиска по логу без повторных аллокаций */
-  _searchText?: string;
+  /** Компактный нижний регистр только заголовков/метаданных (без многомегабайтных HTTP-дампов) */
+  _headerLower?: string;
 }
 
 export interface SandboxLogCounts {
@@ -83,27 +83,141 @@ export function createSandboxLogParserState(): SandboxLogParserState {
   };
 }
 
-export function getSandboxEntrySearchText(e: ParsedSandboxEntry): string {
-  if (e._searchText === undefined) {
-    e._searchText = [
-      e.title,
-      e.body,
-      e.jsonBlock || '',
-      e.errorDetail || '',
-      e.hintDetail || '',
-      e.rawText,
-    ]
-      .join('\n')
-      .toLowerCase();
+const HEADER_TITLE_CACHE_CAP = 512;
+
+function buildHeaderLower(
+  title: string,
+  errorDetail: string | null,
+  hintDetail: string | null,
+  scenario: string | null,
+  sourceOrKind: string,
+  vu: string | null
+): string {
+  const shortTitle = title.length > HEADER_TITLE_CACHE_CAP ? title.slice(0, HEADER_TITLE_CACHE_CAP) : title;
+  let out = shortTitle;
+  if (errorDetail) out += '\n' + errorDetail;
+  if (hintDetail) out += '\n' + hintDetail;
+  if (scenario) out += '\n' + scenario;
+  if (sourceOrKind) out += '\n' + sourceOrKind;
+  if (vu) out += '\nvu#' + vu;
+  return out.toLowerCase();
+}
+
+function getHeaderLower(e: ParsedSandboxEntry): string {
+  if (e._headerLower === undefined) {
+    e._headerLower = buildHeaderLower(e.title, e.errorDetail, e.hintDetail, e.scenario, e.kind, e.vu);
   }
-  return e._searchText;
+  return e._headerLower;
+}
+
+function includesIgnoreCase(haystack: string | null | undefined, needleLower: string): boolean {
+  if (!haystack || !needleLower) return false;
+  const nLen = needleLower.length;
+  if (haystack.length < nLen) return false;
+  if (haystack.length <= 16_384) {
+    return haystack.toLowerCase().includes(needleLower);
+  }
+  const step = 16_384;
+  const overlap = Math.max(0, nLen - 1);
+  for (let pos = 0; pos < haystack.length; pos += step) {
+    const end = Math.min(haystack.length, pos + step + overlap);
+    if (haystack.slice(pos, end).toLowerCase().includes(needleLower)) {
+      return true;
+    }
+    if (end === haystack.length) break;
+  }
+  return false;
+}
+
+/**
+ * Быстрая фильтрация по поисковому запросу (queryLower уже в нижнем регистре):
+ * сначала проверяет компактный `_headerLower`, и лишь при промахе лениво сканирует `body` / `jsonBlock` / HTTP-заголовки
+ * без постоянного удержания `.toLowerCase()` копий многомегабайтных HTTP-дампов в RAM.
+ */
+export function matchesSandboxEntrySearch(e: ParsedSandboxEntry, queryLower: string): boolean {
+  if (!queryLower) return true;
+  if (getHeaderLower(e).includes(queryLower)) return true;
+  if (e.title.length > HEADER_TITLE_CACHE_CAP && includesIgnoreCase(e.title, queryLower)) return true;
+  if (e.http && e.http.headers.length > 0) {
+    for (let i = 0; i < e.http.headers.length; i++) {
+      const h = e.http.headers[i];
+      if (includesIgnoreCase(h.name, queryLower) || includesIgnoreCase(h.value, queryLower)) {
+        return true;
+      }
+    }
+  }
+  if (e.body && includesIgnoreCase(e.body, queryLower)) return true;
+  if (e.jsonBlock && includesIgnoreCase(e.jsonBlock, queryLower)) return true;
+  if (e.kind === 'summary' && includesIgnoreCase(e.rawText, queryLower)) return true;
+  return false;
+}
+
+/** Обратная совместимость без постоянного кэширования полных тел в памяти записи */
+export function getSandboxEntrySearchText(e: ParsedSandboxEntry): string {
+  return [
+    getHeaderLower(e),
+    e.body ? e.body.toLowerCase() : '',
+    e.jsonBlock ? e.jsonBlock.toLowerCase() : '',
+  ].join('\n');
 }
 
 const SANDBOX_TMP_PATH_RE =
   /(?:file:\/\/\/)?(?:[A-Za-z]:)?(?:\/|\\)[^\s"'()]*?k6lab-sandbox[^/\\\s"'()]+(?:\/|\\)/g;
 
 export const MAX_SANDBOX_LOG_ENTRIES = 25_000;
-const MAX_PRETTY_JSON_CHARS = 65_536;
+const DEFAULT_MAX_PRETTY_JSON_CHARS = 256_000;
+const DISPLAY_BODY_LRU_LIMIT = 200;
+const displayBodyCache = new Map<string, string>();
+
+/**
+ * Ленивое форматирование JSON-тел только для видимых карточек лога с ограниченным LRU-кэшем (~200 записей).
+ * Пропускает `JSON.parse` для тел крупнее `maxPrettyLen` (по умолчанию 256 КБ).
+ */
+export function formatLogBodyForDisplay(
+  body: string,
+  maxPrettyLen: number = DEFAULT_MAX_PRETTY_JSON_CHARS
+): string {
+  if (!body || body.length < 2 || body.length > maxPrettyLen) {
+    return body || '';
+  }
+  const trimmed = body.trim();
+  if (trimmed.length < 2 || trimmed.length > maxPrettyLen) {
+    return body;
+  }
+  const first = trimmed.charCodeAt(0);
+  const last = trimmed.charCodeAt(trimmed.length - 1);
+  // '{' = 123, '}' = 125, '[' = 91, ']' = 93
+  if (!((first === 123 && last === 125) || (first === 91 && last === 93))) {
+    return body;
+  }
+
+  const cacheKey = maxPrettyLen === DEFAULT_MAX_PRETTY_JSON_CHARS ? trimmed : `${maxPrettyLen}:${trimmed}`;
+  const cached = displayBodyCache.get(cacheKey);
+  if (cached !== undefined) {
+    displayBodyCache.delete(cacheKey);
+    displayBodyCache.set(cacheKey, cached);
+    return cached;
+  }
+
+  let formatted = body;
+  try {
+    const parsed = JSON.parse(trimmed);
+    if (parsed !== null && typeof parsed === 'object') {
+      formatted = JSON.stringify(parsed, null, 2);
+    }
+  } catch {
+    formatted = body;
+  }
+
+  if (displayBodyCache.size >= DISPLAY_BODY_LRU_LIMIT) {
+    const oldestKey = displayBodyCache.keys().next().value;
+    if (oldestKey !== undefined) {
+      displayBodyCache.delete(oldestKey);
+    }
+  }
+  displayBodyCache.set(cacheKey, formatted);
+  return formatted;
+}
 
 export function cleanSandboxPaths(text: string): string {
   if (!text || !text.includes('k6lab-sandbox')) return text || '';
@@ -125,10 +239,21 @@ function formatTimeFromIsoOrEpoch(iso: string | undefined, epochMs: number): str
   return '';
 }
 
+function isHexCode(code: number): boolean {
+  return (code >= 48 && code <= 57) || (code >= 65 && code <= 70) || (code >= 97 && code <= 102);
+}
+
+function hasHexSpan(str: string, start: number, count: number): boolean {
+  if (start + count > str.length) return false;
+  for (let k = 0; k < count; k++) {
+    if (!isHexCode(str.charCodeAt(start + k))) return false;
+  }
+  return true;
+}
+
 /**
- * Посимвольный разбор Go logrus logfmt-строки k6:
- * time="2026-12-16T10:10:12+03:00" level=info msg="...\n\"..." group= iter=0 source=console vu=1
- * Устойчив к пустым значениям (group= iter=0) и к строкам, обрезанным по лимиту длины.
+ * Быстрый разбор Go logrus logfmt-строки k6 со срезами непрерывных диапазонов `raw.slice(...)`
+ * вместо посимвольных аллокаций `out += c` (обработка escape-последовательностей только при встрече `\\` внутри кавычек).
  */
 export function parseLogfmtFields(line: string): Record<string, string> | null {
   if (!line.startsWith('time="') && !line.startsWith('time=') && !line.startsWith('level=')) {
@@ -137,6 +262,7 @@ export function parseLogfmtFields(line: string): Record<string, string> | null {
   const fields: Record<string, string> = {};
   let i = 0;
   const n = line.length;
+  let fieldCount = 0;
 
   while (i < n) {
     while (i < n && line.charCodeAt(i) <= 32) i++;
@@ -144,32 +270,45 @@ export function parseLogfmtFields(line: string): Record<string, string> | null {
 
     const keyStart = i;
     while (i < n) {
-      const ch = line[i];
-      if (ch === '=' || ch === ' ' || ch === '\t') break;
+      const code = line.charCodeAt(i);
+      if (code === 61 || code === 32 || code === 9) break; // '=', ' ', '\t'
       i++;
     }
-    if (i >= n || line[i] !== '=' || i === keyStart) {
+    if (i >= n || line.charCodeAt(i) !== 61 || i === keyStart) {
       // Некорректный хвост (например «…» после обрезки длинной строки)
       break;
     }
     const key = line.slice(keyStart, i);
     i++; // пропускаем '='
 
-    if (i >= n || line[i] === ' ' || line[i] === '\t') {
+    if (i >= n || line.charCodeAt(i) === 32 || line.charCodeAt(i) === 9) {
       fields[key] = '';
+      fieldCount++;
       continue;
     }
 
-    if (line[i] === '"') {
+    if (line.charCodeAt(i) === 34) {
+      // Значение в двойных кавычках — режем непрерывными кусками между '\\' и '\r'
       i++; // открывающая кавычка
+      let segStart = i;
       let out = '';
+      let closed = false;
       while (i < n) {
-        const c = line[i];
-        if (c === '"') {
+        const code = line.charCodeAt(i);
+        if (code === 34) {
+          out = out ? out + line.slice(segStart, i) : line.slice(segStart, i);
           i++;
+          closed = true;
           break;
         }
-        if (c === '\\' && i + 1 < n) {
+        if (code === 13) {
+          if (i > segStart) out += line.slice(segStart, i);
+          i++;
+          segStart = i;
+          continue;
+        }
+        if (code === 92 && i + 1 < n) {
+          if (i > segStart) out += line.slice(segStart, i);
           const next = line[i + 1];
           if (next === 'n') {
             out += '\n';
@@ -182,30 +321,39 @@ export function parseLogfmtFields(line: string): Record<string, string> | null {
           } else if (next === '"' || next === '\\' || next === '/') {
             out += next;
             i += 2;
-          } else if (next === 'x' && i + 3 < n && /^[0-9A-Fa-f]{2}$/.test(line.slice(i + 2, i + 4))) {
+          } else if (next === 'x' && hasHexSpan(line, i + 2, 2)) {
             out += String.fromCharCode(parseInt(line.slice(i + 2, i + 4), 16));
             i += 4;
-          } else if (next === 'u' && i + 5 < n && /^[0-9A-Fa-f]{4}$/.test(line.slice(i + 2, i + 6))) {
+          } else if (next === 'u' && hasHexSpan(line, i + 2, 4)) {
             out += String.fromCharCode(parseInt(line.slice(i + 2, i + 6), 16));
             i += 6;
           } else {
             out += next;
             i += 2;
           }
-        } else {
-          if (c !== '\r') out += c;
-          i++;
+          segStart = i;
+          continue;
         }
+        i++;
+      }
+      if (!closed && i > segStart) {
+        out = out ? out + line.slice(segStart, i) : line.slice(segStart, i);
       }
       fields[key] = out;
+      fieldCount++;
     } else {
       const valStart = i;
-      while (i < n && line[i] !== ' ' && line[i] !== '\t') i++;
+      while (i < n) {
+        const code = line.charCodeAt(i);
+        if (code === 32 || code === 9) break;
+        i++;
+      }
       fields[key] = line.slice(valStart, i);
+      fieldCount++;
     }
   }
 
-  return Object.keys(fields).length >= 2 && ('msg' in fields || 'level' in fields) ? fields : null;
+  return fieldCount >= 2 && ('msg' in fields || 'level' in fields) ? fields : null;
 }
 
 function normalizeLevel(rawLevel: string | undefined, fallbackLevel: string): 'INFO' | 'WARN' | 'ERROR' | 'DEBUG' {
@@ -216,37 +364,40 @@ function normalizeLevel(rawLevel: string | undefined, fallbackLevel: string): 'I
   return 'INFO';
 }
 
-function tryFormatJsonText(candidate: string): string | null {
-  if (!candidate || candidate.length > MAX_PRETTY_JSON_CHARS) return null;
+function looksLikeJsonCandidate(candidate: string): boolean {
+  if (!candidate || candidate.length < 2) return false;
   const trimmed = candidate.trim();
-  if (trimmed.length < 2 || trimmed.length > MAX_PRETTY_JSON_CHARS) return null;
-  const first = trimmed[0];
-  const last = trimmed[trimmed.length - 1];
-  if (!((first === '{' && last === '}') || (first === '[' && last === ']'))) {
-    return null;
+  if (trimmed.length < 2) return false;
+  const first = trimmed.charCodeAt(0);
+  const last = trimmed.charCodeAt(trimmed.length - 1);
+  if (first === 123 && last === 125) {
+    // '{}' или содержит хотя бы ':' и '"'
+    return trimmed.length === 2 || (trimmed.includes(':') && trimmed.includes('"'));
   }
-  try {
-    const parsed = JSON.parse(trimmed);
-    if (parsed !== null && typeof parsed === 'object') {
-      return JSON.stringify(parsed, null, 2);
+  if (first === 91 && last === 93) {
+    if (trimmed.length === 2) return true;
+    // Первый непробельный символ внутри массива должен быть допустимым началом JSON-значения, а не '[admin]'
+    let idx = 1;
+    while (idx < trimmed.length - 1 && trimmed.charCodeAt(idx) <= 32) idx++;
+    const inner = trimmed[idx];
+    if (inner === '{' || inner === '[' || inner === '"' || (inner >= '0' && inner <= '9') || inner === '-') {
+      return true;
     }
-  } catch {
-    // не валидный JSON — оставляем как есть
+    const rest = trimmed.slice(idx);
+    return rest.startsWith('true') || rest.startsWith('false') || rest.startsWith('null');
   }
-  return null;
+  return false;
 }
 
 /**
- * Если в console.log выведен JSON целиком или после префикса ("Ответ API: {...}"),
- * выделяет префикс и красиво отформатированный JSON-блок.
+ * Без жадного `JSON.parse` / `JSON.stringify` при парсинге потока логов:
+ * выделяет сырой JSON-блок, который форматируется лениво при отрисовке видимых карточек через `formatLogBodyForDisplay`.
  */
 function splitConsoleTextAndJson(text: string): { lead: string; jsonBlock: string | null } {
   const trimmed = text.trim();
-  const whole = tryFormatJsonText(trimmed);
-  if (whole) {
-    return { lead: '', jsonBlock: whole };
+  if (looksLikeJsonCandidate(trimmed)) {
+    return { lead: '', jsonBlock: trimmed };
   }
-  // Проверяем однострочный префикс + JSON-объект/массив в хвосте
   if (!trimmed.includes('\n')) {
     const braceIdx = trimmed.indexOf('{');
     const bracketIdx = trimmed.indexOf('[');
@@ -257,9 +408,8 @@ function splitConsoleTextAndJson(text: string): { lead: string; jsonBlock: strin
 
     if (idx > 0) {
       const tail = trimmed.slice(idx);
-      const prettyTail = tryFormatJsonText(tail);
-      if (prettyTail) {
-        return { lead: trimmed.slice(0, idx).trim(), jsonBlock: prettyTail };
+      if (looksLikeJsonCandidate(tail)) {
+        return { lead: trimmed.slice(0, idx).trim(), jsonBlock: tail };
       }
     }
   }
@@ -293,27 +443,30 @@ function parseHttpDebugMessage(msg: string): HttpDebugInfo | null {
   }
 
   const headers: { name: string; value: string }[] = [];
+  let hasJsonContentType = false;
   for (let i = 1; i < headLines.length; i++) {
     const hl = headLines[i];
     const colon = hl.indexOf(':');
     if (colon > 0) {
-      headers.push({
-        name: hl.slice(0, colon).trim(),
-        value: hl.slice(colon + 1).trim(),
-      });
+      const name = hl.slice(0, colon).trim();
+      const value = hl.slice(colon + 1).trim();
+      if (!hasJsonContentType && name.length === 12 && name.toLowerCase() === 'content-type') {
+        hasJsonContentType = value.toLowerCase().includes('json');
+      }
+      headers.push({ name, value });
     } else {
       headers.push({ name: hl, value: '' });
     }
   }
 
-  const prettyJson = rawBody ? tryFormatJsonText(rawBody) : null;
+  const isJsonBody = Boolean(rawBody && (looksLikeJsonCandidate(rawBody) || hasJsonContentType));
   return {
     direction,
     firstLine,
     statusCode,
     headers,
-    body: prettyJson ?? rawBody,
-    isJsonBody: prettyJson !== null,
+    body: rawBody,
+    isJsonBody,
   };
 }
 
@@ -325,19 +478,18 @@ function detectSummaryStyle(line: string, alreadyInSummary: boolean): SummaryRow
   if (trimmed.startsWith('█')) {
     return 'banner';
   }
-  if (trimmed.startsWith('✓') || (alreadyInSummary && trimmed.startsWith('↳') && !trimmed.includes('✗ 1') && trimmed.includes('100%'))) {
+  if (
+    trimmed.startsWith('✓') ||
+    (alreadyInSummary && trimmed.startsWith('↳') && !trimmed.includes('✗ 1') && trimmed.includes('100%'))
+  ) {
     return 'check-pass';
   }
   if (trimmed.startsWith('✗') || (alreadyInSummary && trimmed.startsWith('↳'))) {
     return 'check-fail';
   }
-  if (
-    /^(HTTP|EXECUTION|NETWORK|CUSTOM|WEBSOCKET|GRPC|BROWSER)$/i.test(trimmed) &&
-    line.startsWith('  ')
-  ) {
+  if (/^(HTTP|EXECUTION|NETWORK|CUSTOM|WEBSOCKET|GRPC|BROWSER)$/i.test(trimmed) && line.startsWith('  ')) {
     return 'section';
   }
-  // Строки метрик k6 вида "    http_req_duration....: avg=12ms ..." или "    checks_total.......: 1 ..."
   if (/^\s{2,}[A-Za-z0-9_{}:,=-]+\.{2,}:\s/.test(line) || (alreadyInSummary && /^\s{2,}\S+.*:\s+\S+/.test(line))) {
     if (
       (trimmed.startsWith('checks_failed') || trimmed.startsWith('http_req_failed')) &&
@@ -395,7 +547,6 @@ export function appendSandboxLogLines(
     const raw = ln.text ?? '';
     const trimmed = raw.trim();
 
-    // Стартовая команда "$ k6 run ..."
     if (idx === 0 && raw.startsWith('$ k6 ')) {
       state.pendingSummaryBlank = null;
       pushEntry({
@@ -414,11 +565,11 @@ export function appendSandboxLogLines(
         scenario: null,
         http: null,
         summaryStyle: null,
+        _headerLower: buildHeaderLower(raw, null, null, null, 'command', null),
       });
       continue;
     }
 
-    // Служебные примечания самой платформы до запуска/после обрезки
     if (
       raw.startsWith('Из options скрипта для отладки ') ||
       raw.startsWith('Функция default не экспортирована ') ||
@@ -441,11 +592,11 @@ export function appendSandboxLogLines(
         scenario: null,
         http: null,
         summaryStyle: null,
+        _headerLower: buildHeaderLower(raw, null, null, null, 'system', null),
       });
       continue;
     }
 
-    // Проверяем logfmt-строки k6 (logrus)
     const fields = parseLogfmtFields(raw);
     if (fields) {
       state.inSummary = false;
@@ -478,6 +629,7 @@ export function appendSandboxLogLines(
             scenario,
             http,
             summaryStyle: null,
+            _headerLower: buildHeaderLower(http.firstLine, errField, hintField, scenario, source, vu),
           });
           continue;
         }
@@ -503,18 +655,21 @@ export function appendSandboxLogLines(
           scenario,
           http: null,
           summaryStyle: null,
+          _headerLower: buildHeaderLower(lead, errField, hintField, scenario, source, vu),
         });
         continue;
       }
 
       if (source === 'stacktrace' || level === 'ERROR' || level === 'WARN' || errField) {
+        const errTitle =
+          source === 'stacktrace' ? 'Исключение JavaScript (Stacktrace)' : rawMsg || 'Ошибка выполнения k6';
         pushEntry({
           index: idx,
           kind: 'error',
           level: level === 'INFO' && errField ? 'ERROR' : level,
           timeShort,
           rawText: raw,
-          title: source === 'stacktrace' ? 'Исключение JavaScript (Stacktrace)' : rawMsg || 'Ошибка выполнения k6',
+          title: errTitle,
           body: source === 'stacktrace' ? rawMsg : '',
           jsonBlock: null,
           errorDetail: errField,
@@ -524,18 +679,19 @@ export function appendSandboxLogLines(
           scenario,
           http: null,
           summaryStyle: null,
+          _headerLower: buildHeaderLower(errTitle, errField, hintField, scenario, source || 'error', vu),
         });
         continue;
       }
 
-      // Прочие информационные сообщения движка k6
+      const sysTitle = rawMsg || raw;
       pushEntry({
         index: idx,
         kind: 'system',
         level,
         timeShort,
         rawText: raw,
-        title: rawMsg || raw,
+        title: sysTitle,
         body: '',
         jsonBlock: null,
         errorDetail: null,
@@ -545,12 +701,11 @@ export function appendSandboxLogLines(
         scenario,
         http: null,
         summaryStyle: null,
+        _headerLower: buildHeaderLower(sysTitle, null, hintField, scenario, source || 'system', vu),
       });
       continue;
     }
 
-    // Пустые строки вне сводки k6 пропускаем, а внутри сводки схлопываем максимум до одной пустой строки
-    // и откладываем до прихода следующей непустой строки сводки (чтобы не оставлять хвостовых пустых строк)
     const sumStyle = detectSummaryStyle(raw, state.inSummary);
     if (sumStyle !== null) {
       if (sumStyle === 'blank') {
@@ -572,6 +727,7 @@ export function appendSandboxLogLines(
             scenario: null,
             http: null,
             summaryStyle: 'blank',
+            _headerLower: '',
           };
         }
         continue;
@@ -598,6 +754,7 @@ export function appendSandboxLogLines(
         scenario: null,
         http: null,
         summaryStyle: sumStyle,
+        _headerLower: buildHeaderLower(raw, null, null, null, 'summary', null),
       });
       continue;
     }
@@ -608,13 +765,15 @@ export function appendSandboxLogLines(
 
     state.pendingSummaryBlank = null;
     const plainLevel = normalizeLevel(undefined, ln.level);
+    const plainTitle = cleanSandboxPaths(raw);
+    const plainKind = plainLevel === 'ERROR' || plainLevel === 'WARN' ? 'error' : 'plain';
     pushEntry({
       index: idx,
-      kind: plainLevel === 'ERROR' || plainLevel === 'WARN' ? 'error' : 'plain',
+      kind: plainKind,
       level: plainLevel,
       timeShort: formatTimeFromIsoOrEpoch(undefined, ln.t),
       rawText: raw,
-      title: cleanSandboxPaths(raw),
+      title: plainTitle,
       body: '',
       jsonBlock: null,
       errorDetail: null,
@@ -624,6 +783,7 @@ export function appendSandboxLogLines(
       scenario: null,
       http: null,
       summaryStyle: null,
+      _headerLower: buildHeaderLower(plainTitle, null, null, null, plainKind, null),
     });
   }
 
@@ -673,10 +833,11 @@ export function formatEntriesForClipboard(entries: ParsedSandboxEntry[]): string
       parts.push(e.title);
     } else if (e.kind === 'console') {
       const prefix = `[${e.timeShort || '--:--:--'}] [${e.level === 'INFO' ? 'CONSOLE' : e.level}]`;
-      if (e.title && e.jsonBlock) {
-        parts.push(`${prefix} ${e.title}\n${e.jsonBlock}`);
-      } else if (e.jsonBlock) {
-        parts.push(`${prefix}\n${e.jsonBlock}`);
+      const prettyJson = e.jsonBlock ? formatLogBodyForDisplay(e.jsonBlock) : null;
+      if (e.title && prettyJson) {
+        parts.push(`${prefix} ${e.title}\n${prettyJson}`);
+      } else if (prettyJson) {
+        parts.push(`${prefix}\n${prettyJson}`);
       } else {
         parts.push(`${prefix} ${e.title}`);
       }
@@ -686,7 +847,10 @@ export function formatEntriesForClipboard(entries: ParsedSandboxEntry[]): string
       const hdrs = e.http.headers.map((h) => (h.value ? `  ${h.name}: ${h.value}` : `  ${h.name}`)).join('\n');
       let block = `[${e.timeShort || '--:--:--'}] ${arrow}${meta ? ` (${meta})` : ''}: ${e.http.firstLine}`;
       if (hdrs) block += `\n${hdrs}`;
-      if (e.http.body) block += `\n\n${e.http.body}`;
+      if (e.http.body) {
+        const bodyText = e.http.isJsonBody ? formatLogBodyForDisplay(e.http.body) : e.http.body;
+        block += `\n\n${bodyText}`;
+      }
       parts.push(block);
     } else if (e.kind === 'error') {
       let block = `[${e.timeShort || '--:--:--'}] [${e.level}] ${e.title}`;

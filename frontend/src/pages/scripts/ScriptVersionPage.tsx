@@ -1,4 +1,4 @@
-import { useEffect, useMemo, useRef, useState } from 'react';
+import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { Link, useNavigate, useParams } from 'react-router-dom';
 import { useMutation, useQuery, useQueryClient } from '@tanstack/react-query';
 import { apiFetch } from '@/lib/api';
@@ -15,6 +15,7 @@ import {
   Code2,
   Copy,
   Download,
+  Eye,
   FileCode2,
   FileText,
   Lock,
@@ -29,6 +30,11 @@ import { toast } from 'sonner';
 
 const EDITABLE_DATA_EXT = /\.(csv|json|txt|tsv|xml|ya?ml|proto|pem|crt|cer|key|avsc|sql|graphql|gql|md|env|properties)$/i;
 const JS_IDENT_RE = /^[A-Za-z_$][\w$]*$/;
+
+const LARGE_PREVIEW_FILE_BYTES = 256 * 1024; // 256 КБ
+const CODE_ROW_HEIGHT = 20; // leading-5 (1.25rem = 20px)
+const CODE_VIRTUAL_THRESHOLD = 300;
+const CODE_OVERSCAN_LINES = 30;
 
 function isReadableVersionFile(f: any): boolean {
   if (!f) return false;
@@ -48,13 +54,26 @@ export function ScriptVersionPage() {
   const [fileQuery, setFileQuery] = useState('');
   const [inspectOpen, setInspectOpen] = useState(false);
   const [selectedPath, setSelectedPath] = useState('');
+  const [forcedLargePaths, setForcedLargePaths] = useState<Set<string>>(new Set());
+  const [downloadingSingleFile, setDownloadingSingleFile] = useState(false);
   const [copiedTarget, setCopiedTarget] = useState<CopiedTarget>(null);
   const copyTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
   const fileFilterRef = useRef<HTMLInputElement | null>(null);
 
+  // Виртуализация просмотрщика кода
+  const codeScrollRef = useRef<HTMLDivElement | null>(null);
+  const scrollRafRef = useRef<number | null>(null);
+  const [codeScrollTop, setCodeScrollTop] = useState(0);
+  const [codeViewportHeight, setCodeViewportHeight] = useState(640);
+
+  useEffect(() => {
+    setForcedLargePaths(new Set());
+  }, [id, vid]);
+
   useEffect(() => {
     return () => {
       if (copyTimerRef.current) clearTimeout(copyTimerRef.current);
+      if (scrollRafRef.current !== null) cancelAnimationFrame(scrollRafRef.current);
     };
   }, []);
 
@@ -79,7 +98,7 @@ export function ScriptVersionPage() {
     refetch,
   } = useQuery({
     queryKey: ['script-version', id, vid],
-    queryFn: () => apiFetch(`/api/v1/scripts/${id}/versions/${vid}`),
+    queryFn: ({ signal }) => apiFetch(`/api/v1/scripts/${id}/versions/${vid}`, { signal }),
   });
 
   const version = data?.version;
@@ -104,6 +123,22 @@ export function ScriptVersionPage() {
 
   const activeFileObj = useMemo(() => files.find((f) => f.path === activePath) || null, [files, activePath]);
   const canReadActiveFile = Boolean(version?.hasFiles !== false && isReadableVersionFile(activeFileObj));
+  const isLargeFileGuarded = Boolean(
+    canReadActiveFile &&
+      activeFileObj &&
+      Number(activeFileObj.size) > LARGE_PREVIEW_FILE_BYTES &&
+      !forcedLargePaths.has(activePath)
+  );
+
+  useEffect(() => {
+    setCodeScrollTop(0);
+    if (codeScrollRef.current) {
+      codeScrollRef.current.scrollTop = 0;
+      if (codeScrollRef.current.clientHeight > 0) {
+        setCodeViewportHeight(codeScrollRef.current.clientHeight);
+      }
+    }
+  }, [activePath, vid]);
 
   const {
     data: fileContentData,
@@ -113,15 +148,90 @@ export function ScriptVersionPage() {
     refetch: refetchFileContent,
   } = useQuery({
     queryKey: ['script-version-file', id, vid, activePath],
-    queryFn: () =>
-      apiFetch(`/api/v1/scripts/${id}/versions/${vid}/file?path=${encodeURIComponent(activePath)}`),
-    enabled: Boolean(id && vid && activePath && canReadActiveFile),
+    queryFn: ({ signal }) =>
+      apiFetch(`/api/v1/scripts/${id}/versions/${vid}/file?path=${encodeURIComponent(activePath)}`, { signal }),
+    enabled: Boolean(id && vid && activePath && canReadActiveFile && !isLargeFileGuarded),
   });
 
   const codeLines = useMemo(() => {
     const raw = String(fileContentData?.content ?? '');
     return raw.split('\n');
   }, [fileContentData?.content]);
+
+  useEffect(() => {
+    if (codeScrollRef.current && codeScrollRef.current.clientHeight > 0) {
+      setCodeViewportHeight(codeScrollRef.current.clientHeight);
+    }
+  }, [codeLines.length]);
+
+  const handleCodeScroll = useCallback(() => {
+    if (scrollRafRef.current !== null) return;
+    scrollRafRef.current = requestAnimationFrame(() => {
+      scrollRafRef.current = null;
+      const el = codeScrollRef.current;
+      if (!el) return;
+      setCodeScrollTop(el.scrollTop);
+      if (el.clientHeight > 0) {
+        setCodeViewportHeight(el.clientHeight);
+      }
+    });
+  }, []);
+
+  const isVirtualized = codeLines.length > CODE_VIRTUAL_THRESHOLD;
+  const { startIdx, endIdx, topSpacerHeight, bottomSpacerHeight } = useMemo(() => {
+    if (!isVirtualized) {
+      return {
+        startIdx: 0,
+        endIdx: codeLines.length,
+        topSpacerHeight: 0,
+        bottomSpacerHeight: 0,
+      };
+    }
+    const firstIdx = Math.floor(codeScrollTop / CODE_ROW_HEIGHT);
+    const visibleCount = Math.ceil(codeViewportHeight / CODE_ROW_HEIGHT);
+    const s = Math.max(0, firstIdx - CODE_OVERSCAN_LINES);
+    const e = Math.min(codeLines.length, firstIdx + visibleCount + CODE_OVERSCAN_LINES);
+    return {
+      startIdx: s,
+      endIdx: e,
+      topSpacerHeight: s * CODE_ROW_HEIGHT,
+      bottomSpacerHeight: Math.max(0, (codeLines.length - e) * CODE_ROW_HEIGHT),
+    };
+  }, [isVirtualized, codeLines.length, codeScrollTop, codeViewportHeight]);
+
+  const handleDownloadActiveFile = useCallback(async () => {
+    if (!id || !vid || !activePath || downloadingSingleFile) return;
+    const baseName = activePath.split('/').pop() || activePath;
+    if (fileContentData?.content != null) {
+      const blob = new Blob([String(fileContentData.content)], { type: 'text/plain;charset=utf-8' });
+      const url = URL.createObjectURL(blob);
+      const a = document.createElement('a');
+      a.href = url;
+      a.download = baseName;
+      a.click();
+      URL.revokeObjectURL(url);
+      return;
+    }
+    setDownloadingSingleFile(true);
+    try {
+      const res = await apiFetch(`/api/v1/scripts/${id}/versions/${vid}/file?path=${encodeURIComponent(activePath)}`);
+      const blob = new Blob([String(res?.content ?? '')], { type: 'text/plain;charset=utf-8' });
+      const url = URL.createObjectURL(blob);
+      const a = document.createElement('a');
+      a.href = url;
+      a.download = baseName;
+      a.click();
+      URL.revokeObjectURL(url);
+    } catch {
+      toast.info('Файл превышает лимит чтения в браузере — скачивается ZIP-архив версии');
+      const a = document.createElement('a');
+      a.href = `/scripts/${id}/versions/${vid}/download`;
+      a.download = '';
+      a.click();
+    } finally {
+      setDownloadingSingleFile(false);
+    }
+  }, [id, vid, activePath, downloadingSingleFile, fileContentData?.content]);
 
   const addOpMut = useMutation({
     mutationFn: (name: string) =>
@@ -330,7 +440,7 @@ export function ScriptVersionPage() {
       {/* Разделённая IDE-инспекция: дерево файлов + k6 inspect слева, просмотр кода справа */}
       <div className="grid grid-cols-1 lg:grid-cols-12 gap-4 items-start">
         <div className="lg:col-span-4 space-y-3.5">
-          {/* Дерево файлов версии (масштабируется на 20+ файлов с мгновенным фильтром) */}
+          {/* Дерево файлов версии */}
           <Card className="overflow-hidden">
             <CardHeader className="py-2">
               <span className="font-semibold text-xs uppercase tracking-wider text-slate-600 dark:text-slate-300 tabular-nums">
@@ -474,8 +584,8 @@ export function ScriptVersionPage() {
                     v.inspectStatus === 'OK'
                       ? 'success'
                       : v.inspectStatus === 'FAILED'
-                      ? 'danger'
-                      : 'default'
+                        ? 'danger'
+                        : 'default'
                   }
                   dot
                 >
@@ -654,7 +764,7 @@ export function ScriptVersionPage() {
             </div>
 
             <div className="flex items-center gap-1.5 shrink-0">
-              {canReadActiveFile && !fileContentIsError && fileContentData?.content != null && (
+              {canReadActiveFile && !isLargeFileGuarded && !fileContentIsError && fileContentData?.content != null && (
                 <Button
                   variant="ghost"
                   size="xs"
@@ -705,6 +815,45 @@ export function ScriptVersionPage() {
                   </a>
                 }
               />
+            ) : isLargeFileGuarded ? (
+              <div className="p-8 flex flex-col items-center justify-center text-center space-y-3">
+                <div className="flex h-10 w-10 items-center justify-center rounded-xl bg-amber-50 text-amber-600 dark:bg-amber-500/15 dark:text-amber-400">
+                  <FileText className="h-5 w-5" />
+                </div>
+                <div className="space-y-1 max-w-md">
+                  <div className="text-sm font-semibold text-slate-900 dark:text-slate-100">
+                    Крупный файл ({fmtBytes(activeFileObj.size)})
+                  </div>
+                  <p className="text-xs text-slate-500 dark:text-slate-400 leading-relaxed">
+                    Автоматическая подгрузка файлов крупнее 256 КБ отключена для экономии трафика и мгновенного отклика интерфейса.
+                  </p>
+                </div>
+                <div className="flex flex-wrap items-center justify-center gap-2 pt-1">
+                  <Button
+                    variant="outline"
+                    size="xs"
+                    loading={downloadingSingleFile}
+                    onClick={() => void handleDownloadActiveFile()}
+                  >
+                    <Download className="h-3.5 w-3.5" />
+                    Скачать файл
+                  </Button>
+                  <Button
+                    variant="primary"
+                    size="xs"
+                    onClick={() =>
+                      setForcedLargePaths((prev) => {
+                        const next = new Set(prev);
+                        next.add(activePath);
+                        return next;
+                      })
+                    }
+                  >
+                    <Eye className="h-3.5 w-3.5" />
+                    Загрузить предпросмотр всё равно
+                  </Button>
+                </div>
+              </div>
             ) : fileContentLoading ? (
               <Spinner label="Чтение файла…" />
             ) : fileContentIsError ? (
@@ -731,15 +880,26 @@ export function ScriptVersionPage() {
                 }
               />
             ) : (
-              <div className="max-h-[70vh] overflow-auto bg-[#0d1117] py-2.5 font-mono text-xs leading-5 text-slate-200">
-                {codeLines.map((line, idx) => (
-                  <div key={idx} className="flex hover:bg-white/[0.03]">
-                    <span className="w-12 shrink-0 select-none pr-3 pl-2 text-right text-[11px] text-slate-600 tabular-nums">
-                      {idx + 1}
-                    </span>
-                    <span className="whitespace-pre pr-4">{line || ' '}</span>
-                  </div>
-                ))}
+              <div
+                ref={codeScrollRef}
+                onScroll={isVirtualized ? handleCodeScroll : undefined}
+                className="max-h-[70vh] overflow-auto bg-[#0d1117] py-2.5 font-mono text-xs leading-5 text-slate-200"
+              >
+                <div style={{ minWidth: 'max-content' }}>
+                  {topSpacerHeight > 0 && <div style={{ height: `${topSpacerHeight}px` }} aria-hidden="true" />}
+                  {codeLines.slice(startIdx, endIdx).map((line, offset) => {
+                    const idx = startIdx + offset;
+                    return (
+                      <div key={idx} className="flex h-5 leading-5 hover:bg-white/[0.03]">
+                        <span className="min-w-12 shrink-0 select-none pr-3 pl-2 text-right text-[11px] text-slate-600 tabular-nums">
+                          {idx + 1}
+                        </span>
+                        <span className="whitespace-pre pr-4">{line || ' '}</span>
+                      </div>
+                    );
+                  })}
+                  {bottomSpacerHeight > 0 && <div style={{ height: `${bottomSpacerHeight}px` }} aria-hidden="true" />}
+                </div>
               </div>
             )}
           </CardBody>

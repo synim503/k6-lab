@@ -1,4 +1,12 @@
-import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
+import React, {
+  startTransition,
+  useCallback,
+  useDeferredValue,
+  useEffect,
+  useMemo,
+  useRef,
+  useState,
+} from 'react';
 import { Link, useNavigate, useParams, useSearchParams } from 'react-router-dom';
 import { useQuery, useQueryClient } from '@tanstack/react-query';
 import {
@@ -112,6 +120,17 @@ import { toast } from 'sonner';
 ChartJS.register(CategoryScale, LinearScale, PointElement, LineElement, Title, Tooltip, Filler, Legend);
 
 const COLORS = UNIFIED_CHART_COLORS;
+const EMPTY_STAGES: K6Stage[] = [];
+const EMPTY_ARRAY: any[] = [];
+const EMPTY_PROFILE_SUMMARY = Object.freeze({
+  opsCnt: 0,
+  peakRate: 0,
+  peakVu: 0,
+  maxDurSec: 0,
+  warmup: '',
+  envCnt: 0,
+  gens: 1,
+});
 
 const EXECUTORS = [
   { value: 'constant-arrival-rate', short: 'Постоянная оп/с', label: 'constant-arrival-rate — постоянная интенсивность' },
@@ -321,56 +340,68 @@ interface TrajectoryPoint {
 }
 
 function sampleTrajectoryLeft(pts: TrajectoryPoint[], tSec: number): number {
-  if (!pts.length) return 0;
-  if (tSec < pts[0].t - 1e-6) return 0;
-  if (pts[0].t > 1e-6 && tSec <= pts[0].t + 1e-6) return 0;
-  if (tSec > pts[pts.length - 1].t + 1e-6) return 0;
+  const n = pts.length;
+  if (n === 0) return 0;
+  const firstT = pts[0].t;
+  if (tSec < firstT - 1e-6) return 0;
+  if (firstT > 1e-6 && tSec <= firstT + 1e-6) return 0;
+  const lastT = pts[n - 1].t;
+  if (tSec > lastT + 1e-6) return 0;
 
-  for (let i = 0; i < pts.length; i++) {
-    if (Math.abs(pts[i].t - tSec) <= 1e-6) {
-      return pts[i].v;
-    }
+  let lo = 0;
+  let hi = n;
+  const targetMin = tSec - 1e-6;
+  while (lo < hi) {
+    const mid = (lo + hi) >>> 1;
+    if (pts[mid].t < targetMin) lo = mid + 1;
+    else hi = mid;
   }
 
-  for (let i = 0; i < pts.length - 1; i++) {
-    const a = pts[i];
-    const b = pts[i + 1];
-    if (b.t - a.t > 1e-6 && tSec > a.t && tSec < b.t) {
-      const ratio = (tSec - a.t) / (b.t - a.t);
-      return a.v + (b.v - a.v) * ratio;
+  if (lo < n && Math.abs(pts[lo].t - tSec) <= 1e-6) {
+    return pts[lo].v;
+  }
+
+  if (lo > 0 && lo < n) {
+    const a = pts[lo - 1];
+    const b = pts[lo];
+    if (b.t - a.t > 1e-6) {
+      return a.v + (b.v - a.v) * ((tSec - a.t) / (b.t - a.t));
     }
   }
-  return pts[pts.length - 1].v;
+  return pts[n - 1].v;
 }
 
 function sampleTrajectoryRight(pts: TrajectoryPoint[], tSec: number, globalMaxEndSec: number): number {
-  if (!pts.length) return 0;
+  const n = pts.length;
+  if (n === 0) return 0;
   if (tSec < pts[0].t - 1e-6) return 0;
-  const seriesEnd = pts[pts.length - 1].t;
+  const seriesEnd = pts[n - 1].t;
   if (tSec > seriesEnd + 1e-6) return 0;
   if (Math.abs(tSec - seriesEnd) <= 1e-6 && seriesEnd < globalMaxEndSec - 1e-3) {
     return 0;
   }
 
-  let lastMatch = -1;
-  for (let i = 0; i < pts.length; i++) {
-    if (Math.abs(pts[i].t - tSec) <= 1e-6) {
-      lastMatch = i;
-    }
+  let lo = 0;
+  let hi = n;
+  const targetMax = tSec + 1e-6;
+  while (lo < hi) {
+    const mid = (lo + hi) >>> 1;
+    if (pts[mid].t <= targetMax) lo = mid + 1;
+    else hi = mid;
   }
-  if (lastMatch >= 0) {
-    return pts[lastMatch].v;
+  const idx = lo - 1;
+  if (idx >= 0 && Math.abs(pts[idx].t - tSec) <= 1e-6) {
+    return pts[idx].v;
   }
 
-  for (let i = 0; i < pts.length - 1; i++) {
-    const a = pts[i];
-    const b = pts[i + 1];
-    if (b.t - a.t > 1e-6 && tSec > a.t && tSec < b.t) {
-      const ratio = (tSec - a.t) / (b.t - a.t);
-      return a.v + (b.v - a.v) * ratio;
+  if (idx >= 0 && lo < n) {
+    const a = pts[idx];
+    const b = pts[lo];
+    if (b.t - a.t > 1e-6) {
+      return a.v + (b.v - a.v) * ((tSec - a.t) / (b.t - a.t));
     }
   }
-  return pts[pts.length - 1].v;
+  return pts[n - 1].v;
 }
 
 function extractLinearStepsFromOp(op: any, fallbackWarmDur: string): LinearStepSpan[] {
@@ -691,7 +722,6 @@ function buildOpsLoadFingerprint(ops: any[]): string {
       const sc = o?.scenario || {};
       return [
         !!o?.enabled,
-        o?.name || '',
         o?.execFn || '',
         o?.executor || 'ramping-arrival-rate',
         sc.startTime || '',
@@ -782,6 +812,10 @@ const LoadOperationRow = React.memo(function LoadOperationRow({
   const hasPacingFields = hasPacingDrawerFields(ex);
   const summary = useMemo(() => buildOpSummary(op, warmupDur), [op, warmupDur]);
   const unit = stepUnitShort(ex, sc.timeUnit);
+  const handleStagesChange = useCallback(
+    (nextStages: K6Stage[]) => onUpdateScenario(idx, { stages: nextStages }),
+    [onUpdateScenario, idx]
+  );
 
   const envList: { k: string; v: string }[] = Array.isArray(op._envRows)
     ? op._envRows
@@ -1163,10 +1197,10 @@ const LoadOperationRow = React.memo(function LoadOperationRow({
                     executor={ex}
                     timeUnit={sc.timeUnit || '1s'}
                     startVal={Number(isArrival ? sc.startRate : sc.startVUs) || 0}
-                    stages={sc.stages || []}
+                    stages={sc.stages || EMPTY_STAGES}
                     warmupStagesCount={Number(sc.warmup?.stages) > 0 ? 1 : 0}
                     globalWarmupDur={warmupDur}
-                    onChangeStages={(nextStages) => onUpdateScenario(idx, { stages: nextStages })}
+                    onChangeStages={handleStagesChange}
                   />
                 )}
               </fieldset>
@@ -1307,6 +1341,178 @@ const LoadOperationRow = React.memo(function LoadOperationRow({
   );
 });
 
+interface EnvRowProps {
+  row: { k: string; v: string };
+  rIdx: number;
+  canEdit: boolean;
+  onFocusRow: (idx: number) => void;
+  onChangeRow: (idx: number, field: 'k' | 'v', val: string) => void;
+  onRemoveRow: (idx: number) => void;
+}
+
+const EnvRow = React.memo(function EnvRow({
+  row,
+  rIdx,
+  canEdit,
+  onFocusRow,
+  onChangeRow,
+  onRemoveRow,
+}: EnvRowProps) {
+  return (
+    <div className="flex items-center gap-2">
+      <Input
+        value={row.k}
+        data-env-key-input="true"
+        disabled={!canEdit}
+        onFocus={() => onFocusRow(rIdx)}
+        onChange={(e) => onChangeRow(rIdx, 'k', e.target.value)}
+        placeholder="BASE_URL"
+        className="h-8 w-60 font-mono text-xs"
+      />
+      <Input
+        value={row.v}
+        disabled={!canEdit}
+        onFocus={() => onFocusRow(rIdx)}
+        onChange={(e) => onChangeRow(rIdx, 'v', e.target.value)}
+        placeholder="https://... или ${secret:NAME}"
+        className="h-8 flex-1 font-mono text-xs"
+      />
+      {canEdit && (
+        <Button variant="ghost" size="icon" onClick={() => onRemoveRow(rIdx)}>
+          <X className="h-4 w-4 text-slate-400 hover:text-rose-600 dark:hover:text-rose-400" />
+        </Button>
+      )}
+    </div>
+  );
+});
+
+interface RuntimeScenarioRowProps {
+  idx: number;
+  enabled: boolean;
+  label: string;
+  startTime: string;
+  gracefulStop: string;
+  tagsRowsProp?: { k: string; v: string }[];
+  rawTags?: Record<string, any>;
+  canEdit: boolean;
+  onUpdateScenario: (idx: number, patch: any) => void;
+  onUpdateScenarioKvRows: (
+    idx: number,
+    kvField: 'env' | 'tags',
+    nextRows: { k: string; v: string }[]
+  ) => void;
+}
+
+const RuntimeScenarioRow = React.memo(function RuntimeScenarioRow({
+  idx,
+  enabled,
+  label,
+  startTime,
+  gracefulStop,
+  tagsRowsProp,
+  rawTags,
+  canEdit,
+  onUpdateScenario,
+  onUpdateScenarioKvRows,
+}: RuntimeScenarioRowProps) {
+  const tagsRows: { k: string; v: string }[] = useMemo(
+    () =>
+      Array.isArray(tagsRowsProp)
+        ? tagsRowsProp
+        : Object.entries(rawTags || {}).map(([k, v]) => ({ k, v: String(v ?? '') })),
+    [tagsRowsProp, rawTags]
+  );
+
+  return (
+    <tr className={cn(!enabled && 'opacity-55')}>
+      <td className="px-3 py-2 font-medium text-slate-800 dark:text-slate-200">
+        <div className="flex items-center gap-2">
+          <span
+            className="h-2 w-2 rounded-full shrink-0"
+            style={{ backgroundColor: COLORS[idx % COLORS.length] }}
+          />
+          <span>{label}</span>
+        </div>
+      </td>
+      <td className="px-2 py-2">
+        <Input
+          value={startTime}
+          onChange={(e) => onUpdateScenario(idx, { startTime: e.target.value })}
+          placeholder="0s"
+          className="h-7.5 w-24 px-2 font-mono tabular-nums text-xs"
+        />
+      </td>
+      <td className="px-2 py-2">
+        <Input
+          value={gracefulStop}
+          onChange={(e) => onUpdateScenario(idx, { gracefulStop: e.target.value })}
+          placeholder="30s"
+          className="h-7.5 w-24 px-2 font-mono tabular-nums text-xs"
+        />
+      </td>
+      <td className="px-3 py-2">
+        <div className="flex flex-wrap items-center gap-1.5">
+          {tagsRows.map((tr, tIdx) => (
+            <div key={tIdx} className="inline-flex items-center gap-1">
+              <Input
+                value={tr.k}
+                onChange={(e) =>
+                  onUpdateScenarioKvRows(
+                    idx,
+                    'tags',
+                    tagsRows.map((r, ri) => (ri === tIdx ? { ...r, k: e.target.value } : r))
+                  )
+                }
+                placeholder="tag"
+                className="h-7 w-24 px-2 font-mono text-xs"
+              />
+              <Input
+                value={tr.v}
+                onChange={(e) =>
+                  onUpdateScenarioKvRows(
+                    idx,
+                    'tags',
+                    tagsRows.map((r, ri) => (ri === tIdx ? { ...r, v: e.target.value } : r))
+                  )
+                }
+                placeholder="val"
+                className="h-7 w-28 px-2 font-mono text-xs"
+              />
+              {canEdit && (
+                <button
+                  type="button"
+                  onClick={() =>
+                    onUpdateScenarioKvRows(
+                      idx,
+                      'tags',
+                      tagsRows.filter((_, ri) => ri !== tIdx)
+                    )
+                  }
+                  className="text-slate-400 hover:text-rose-600 dark:hover:text-rose-400 cursor-pointer"
+                >
+                  <X className="h-3.5 w-3.5" />
+                </button>
+              )}
+            </div>
+          ))}
+          {canEdit && (
+            <Button
+              variant="outline"
+              size="xs"
+              onClick={() =>
+                onUpdateScenarioKvRows(idx, 'tags', [...tagsRows, { k: '', v: '' }])
+              }
+            >
+              <Plus className="h-3 w-3" />
+              Тег
+            </Button>
+          )}
+        </div>
+      </td>
+    </tr>
+  );
+});
+
 function LoadStudioPageInner() {
   const { id } = useParams<{ id: string }>();
   const { canEdit } = useAuth();
@@ -1321,8 +1527,11 @@ function LoadStudioPageInner() {
 
   const { data: loadState, isLoading } = useQuery({
     queryKey: ['script-load', id, profileParam],
-    queryFn: () =>
-      apiFetch(`/api/v1/scripts/${id}/load${profileParam ? `?profile=${encodeURIComponent(profileParam)}` : ''}`),
+    queryFn: ({ signal }) =>
+      apiFetch(
+        `/api/v1/scripts/${id}/load${profileParam ? `?profile=${encodeURIComponent(profileParam)}` : ''}`,
+        { signal }
+      ),
   });
 
   // Editable form state
@@ -1331,7 +1540,7 @@ function LoadStudioPageInner() {
   const [envRows, setEnvRows] = useState<{ k: string; v: string }[]>([]);
   const [envMode, setEnvMode] = useState<'table' | 'raw'>('table');
   const [envRawText, setEnvRawText] = useState('');
-  const [focusedEnvRowIdx, setFocusedEnvRowIdx] = useState<number | null>(null);
+  const focusedEnvRowIdxRef = useRef<number | null>(null);
   const [stop, setStop] = useState<any>({});
   const [dataFiles, setDataFiles] = useState<any[]>([]);
   const [profileName, setProfileName] = useState('');
@@ -1511,6 +1720,16 @@ function LoadStudioPageInner() {
   const [editedConfig, setEditedConfig] = useState('');
   const [reqInfo, setReqInfo] = useState<{ maxVus: string; totalDuration: string } | null>(null);
   const [reqLoading, setReqLoading] = useState(false);
+  const reqAbortRef = useRef<AbortController | null>(null);
+  const reqSeqRef = useRef(0);
+
+  useEffect(() => {
+    return () => {
+      reqSeqRef.current += 1;
+      reqAbortRef.current?.abort();
+      reqAbortRef.current = null;
+    };
+  }, [id, profileParam]);
 
   const currentTargetKey = `${id ?? ''}:${loadState?.loadedProfileId ?? 'base'}`;
   const isRawConfigDirty =
@@ -1524,10 +1743,13 @@ function LoadStudioPageInner() {
   const hasUnsavedChanges = dirty || isRawConfigDirty;
   useUnsavedChangesGuard(canEdit && hasUnsavedChanges);
 
-  const expertJsonError = useMemo(() => {
-    if (!editedConfig.trim()) return null;
+  const shouldValidateExpertJson = studioMode === 'expert' || isRawConfigDirty;
+  const deferredEditedConfig = useDeferredValue(shouldValidateExpertJson ? editedConfig : '');
+
+  const validateExpertK6Json = useCallback((rawJson: string): string | null => {
+    if (!rawJson.trim()) return null;
     try {
-      const parsed = JSON.parse(editedConfig);
+      const parsed = JSON.parse(rawJson);
       if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) {
         return 'Конфиг k6 должен быть корневым JSON-объектом { ... }';
       }
@@ -1538,7 +1760,12 @@ function LoadStudioPageInner() {
     } catch (err: any) {
       return `Синтаксическая ошибка JSON конфига k6: ${err?.message || 'проверьте синтаксис'}`;
     }
-  }, [editedConfig]);
+  }, []);
+
+  const expertJsonError = useMemo(() => {
+    if (!shouldValidateExpertJson) return null;
+    return validateExpertK6Json(deferredEditedConfig);
+  }, [shouldValidateExpertJson, deferredEditedConfig, validateExpertK6Json]);
 
   useEffect(() => {
     if (!Array.isArray(loadState?.profiles)) return;
@@ -1629,6 +1856,10 @@ function LoadStudioPageInner() {
     if (!preserveEditedConfig) {
       setEditedConfig(st.plan?.configJson || '');
     }
+    reqSeqRef.current += 1;
+    reqAbortRef.current?.abort();
+    reqAbortRef.current = null;
+    setReqLoading(false);
     setReqInfo(null);
     setSaveError(null);
     dirtyRef.current = false;
@@ -1678,8 +1909,10 @@ function LoadStudioPageInner() {
 
   const toggleGlobalWarmup = (nextOn: boolean) => {
     setWarmupOn(nextOn);
-    setOps((prev) => prev.map((o) => applyWarmupTransitionToOp(o, nextOn, warmupDur)));
-    setDirty(true);
+    startTransition(() => {
+      setOps((prev) => prev.map((o) => applyWarmupTransitionToOp(o, nextOn, warmupDur)));
+      setDirty(true);
+    });
   };
 
   const changeGlobalWarmupDur = (nextDur: string) => {
@@ -1774,9 +2007,6 @@ function LoadStudioPageInner() {
       qc.invalidateQueries({ queryKey: ['script', id] });
       qc.invalidateQueries({ queryKey: ['scripts'] });
       qc.invalidateQueries({ queryKey: ['script-run-init', id] });
-      qc.invalidateQueries({ queryKey: ['run'] });
-      qc.invalidateQueries({ queryKey: ['run-results'] });
-      qc.invalidateQueries({ queryKey: ['run-metrics-history'] });
       return true;
     } catch (err: any) {
       reportSaveError(err?.message || 'Не удалось сохранить базовую нагрузку');
@@ -1871,9 +2101,6 @@ function LoadStudioPageInner() {
       qc.invalidateQueries({ queryKey: ['script', id] });
       qc.invalidateQueries({ queryKey: ['scripts'] });
       qc.invalidateQueries({ queryKey: ['script-run-init', id] });
-      qc.invalidateQueries({ queryKey: ['run'] });
-      qc.invalidateQueries({ queryKey: ['run-results'] });
-      qc.invalidateQueries({ queryKey: ['run-metrics-history'] });
       return pidStr;
     } catch (err: any) {
       reportSaveError(err?.message || 'Не удалось сохранить профиль нагрузки');
@@ -1886,8 +2113,9 @@ function LoadStudioPageInner() {
   const handleSaveRawConfig = async (): Promise<boolean> => {
     if (loadState?.loadedProfileId != null) return false;
     setSaveError(null);
-    if (expertJsonError) {
-      reportSaveError(expertJsonError);
+    const syncJsonError = validateExpertK6Json(editedConfig);
+    if (syncJsonError) {
+      reportSaveError(syncJsonError);
       return false;
     }
     setSaving(true);
@@ -2034,9 +2262,6 @@ function LoadStudioPageInner() {
       qc.invalidateQueries({ queryKey: ['script', id] });
       qc.invalidateQueries({ queryKey: ['scripts'] });
       qc.invalidateQueries({ queryKey: ['script-run-init', id] });
-      qc.invalidateQueries({ queryKey: ['run'] });
-      qc.invalidateQueries({ queryKey: ['run-results'] });
-      qc.invalidateQueries({ queryKey: ['run-metrics-history'] });
     } catch (err: any) {
       reportSaveError(err?.message || 'Не удалось отправить параметры базового профиля');
     } finally {
@@ -2044,24 +2269,41 @@ function LoadStudioPageInner() {
     }
   };
 
-  // Memoize load-only projection of ops so editing SLA / env / tags / profileName does not recompute Chart.js
+  // Memoize load-only projection of ops on deferred inputs so typing into FormulaInput / warmupDur / generatorCount commits at < 8 ms
   const opsRef = useRef(ops);
   opsRef.current = ops;
-  const opsLoadFingerprint = useMemo(() => buildOpsLoadFingerprint(ops), [ops]);
-  const stableLoadOps = useMemo(() => opsRef.current, [opsLoadFingerprint]);
 
-  // Accurate Piecewise-Linear Live Chart & KPI computation
-  const kpiAndChart = useMemo(() => {
-    const active = stableLoadOps.filter((o) => o.enabled);
+  const deferredOps = useDeferredValue(ops);
+  const deferredGeneratorCount = useDeferredValue(generatorCount);
+  const deferredWarmupOn = useDeferredValue(warmupOn);
+  const deferredWarmupDur = useDeferredValue(warmupDur);
+
+  const deferredOpsRef = useRef(deferredOps);
+  deferredOpsRef.current = deferredOps;
+  const opsLoadFingerprint = useMemo(() => buildOpsLoadFingerprint(deferredOps), [deferredOps]);
+  const stableLoadOps = useMemo(() => deferredOpsRef.current, [opsLoadFingerprint]);
+
+  // Numeric Piecewise-Linear trajectories & KPI math (decoupled from op.name, chartStacked, chartUnitMode, isDark)
+  const numericTrajectories = useMemo(() => {
+    const activeEntries: { op: any; origIdx: number }[] = [];
+    for (let i = 0; i < stableLoadOps.length; i += 1) {
+      if (stableLoadOps[i]?.enabled) {
+        activeEntries.push({ op: stableLoadOps[i], origIdx: i });
+      }
+    }
+
     let maxDurSec = 0;
-    let maxWarmupSec = warmupOn ? parseDurationToSec(warmupDur) : 0;
-    const gens = Math.max(1, generatorCount);
+    let maxWarmupSec = deferredWarmupOn ? parseDurationToSec(deferredWarmupDur) : 0;
+    const gens = Math.max(1, deferredGeneratorCount);
 
     interface BuiltSeries {
-      name: string;
+      origIdx: number;
+      uid: string;
+      fallbackLabel: string;
       color: string;
       kind: 'rate' | 'vu';
       pts: TrajectoryPoint[];
+      sampledData: { x: number; y: number }[];
     }
 
     const rateSeries: BuiltSeries[] = [];
@@ -2081,12 +2323,13 @@ function LoadStudioPageInner() {
       }
     };
 
-    active.forEach((o, idx) => {
+    activeEntries.forEach(({ op: o, origIdx }, idx) => {
       const ex = o.executor || 'ramping-arrival-rate';
       const sc = o.scenario || {};
       const startSec = parseDurationToSec(sc.startTime);
       const color = COLORS[idx % COLORS.length];
-      const label = o.name || o.execFn;
+      const uid = String(o._uid || origIdx);
+      const fallbackLabel = o.execFn || '';
       const pts: TrajectoryPoint[] = [];
 
       addBreakpoint(startSec, startSec > 0);
@@ -2103,7 +2346,7 @@ function LoadStudioPageInner() {
         const mx = Math.max(pre, (Number(sc.maxVUs || sc.preAllocatedVUs) || 0) * gens);
         pts.push({ t: startSec, v: r }, { t: endSec, v: r });
         addBreakpoint(endSec, true);
-        rateSeries.push({ name: label, color, kind: 'rate', pts });
+        rateSeries.push({ origIdx, uid, fallbackLabel, color, kind: 'rate', pts, sampledData: [] });
         rateTrajectories.push(pts);
         preVuTrajectories.push([{ t: startSec, v: pre }, { t: endSec, v: pre }]);
         maxVuTrajectories.push([{ t: startSec, v: mx }, { t: endSec, v: mx }]);
@@ -2131,7 +2374,7 @@ function LoadStudioPageInner() {
         maxDurSec = Math.max(maxDurSec, curT);
         const pre = (Number(sc.preAllocatedVUs) || 0) * gens;
         const mx = Math.max(pre, (Number(sc.maxVUs || sc.preAllocatedVUs) || 0) * gens);
-        rateSeries.push({ name: label, color, kind: 'rate', pts });
+        rateSeries.push({ origIdx, uid, fallbackLabel, color, kind: 'rate', pts, sampledData: [] });
         rateTrajectories.push(pts);
         preVuTrajectories.push([{ t: startSec, v: pre }, { t: curT, v: pre }]);
         maxVuTrajectories.push([{ t: startSec, v: mx }, { t: curT, v: mx }]);
@@ -2156,7 +2399,7 @@ function LoadStudioPageInner() {
         });
         addBreakpoint(curT, true);
         maxDurSec = Math.max(maxDurSec, curT);
-        vuSeries.push({ name: label, color, kind: 'vu', pts });
+        vuSeries.push({ origIdx, uid, fallbackLabel, color, kind: 'vu', pts, sampledData: [] });
         maxVuTrajectories.push(pts);
       } else {
         const rawV = Number(sc.vus) || 0;
@@ -2172,54 +2415,44 @@ function LoadStudioPageInner() {
         maxDurSec = Math.max(maxDurSec, endSec);
         pts.push({ t: startSec, v }, { t: endSec, v });
         addBreakpoint(endSec, true);
-        vuSeries.push({ name: label, color, kind: 'vu', pts });
+        vuSeries.push({ origIdx, uid, fallbackLabel, color, kind: 'vu', pts, sampledData: [] });
         maxVuTrajectories.push([{ t: startSec, v: opMaxV }, { t: endSec, v: opMaxV }]);
       }
     });
-
-    const hasBoth = rateSeries.length > 0 && vuSeries.length > 0;
-    const effectiveMode: 'rate' | 'vu' = hasBoth
-      ? chartUnitMode
-      : rateSeries.length > 0
-      ? 'rate'
-      : 'vu';
-    const targetSeries = effectiveMode === 'rate' ? rateSeries : vuSeries;
 
     const timelineSamples = buildTimelineSamplePoints(breakpointsSec, cliffSec, maxDurSec);
     const peakRate = computePeakSumAcrossSamples(rateTrajectories, timelineSamples, maxDurSec);
     const totalMaxVus = Math.round(computePeakSumAcrossSamples(maxVuTrajectories, timelineSamples, maxDurSec));
     const totalPreVus = Math.round(computePeakSumAcrossSamples(preVuTrajectories, timelineSamples, maxDurSec));
 
-    const fillAlpha = chartStacked ? (isDark ? 0.24 : 0.18) : isDark ? 0.14 : 0.10;
-    const datasets = targetSeries.map((sr) => ({
-      label: sr.name,
-      data: timelineSamples.map((smp) => ({
+    const sampleSeriesPoints = (pts: TrajectoryPoint[]) =>
+      timelineSamples.map((smp) => ({
         x: smp.xMin,
         y:
           Math.round(
             (smp.side === 'left'
-              ? sampleTrajectoryLeft(sr.pts, smp.sec)
-              : sampleTrajectoryRight(sr.pts, smp.sec, maxDurSec)) * 100
+              ? sampleTrajectoryLeft(pts, smp.sec)
+              : sampleTrajectoryRight(pts, smp.sec, maxDurSec)) * 100
           ) / 100,
-      })),
-      borderColor: sr.color,
-      backgroundColor: hexToRgba(sr.color, fillAlpha),
-      borderWidth: 2.2,
-      fill: chartStacked ? true : 'origin',
-      tension: 0,
-      pointRadius: timelineSamples.length > 28 ? 0 : 2.5,
-      pointHoverRadius: 4,
-    }));
+      }));
 
-    let stepSpans: LinearStepSpan[] = [];
-    for (const o of active) {
+    for (let i = 0; i < rateSeries.length; i += 1) {
+      rateSeries[i].sampledData = sampleSeriesPoints(rateSeries[i].pts);
+    }
+    for (let i = 0; i < vuSeries.length; i += 1) {
+      vuSeries[i].sampledData = sampleSeriesPoints(vuSeries[i].pts);
+    }
+
+    let rateStepSpans: LinearStepSpan[] = [];
+    let vuStepSpans: LinearStepSpan[] = [];
+    for (const { op: o } of activeEntries) {
       const ex = o.executor || 'ramping-arrival-rate';
       if (!isRampingExecutor(ex)) continue;
-      const matchesMode = effectiveMode === 'rate' ? ex.includes('arrival') : !ex.includes('arrival');
-      if (!matchesMode) continue;
-      const cand = extractLinearStepsFromOp(o, warmupDur);
-      if (cand.length > stepSpans.length) {
-        stepSpans = cand;
+      const cand = extractLinearStepsFromOp(o, deferredWarmupDur);
+      if (ex.includes('arrival')) {
+        if (cand.length > rateStepSpans.length) rateStepSpans = cand;
+      } else if (cand.length > vuStepSpans.length) {
+        vuStepSpans = cand;
       }
     }
 
@@ -2228,19 +2461,68 @@ function LoadStudioPageInner() {
       warmupMin > 0 ? [{ from: 0, to: warmupMin, kind: 'warmup', label: 'Прогрев' }] : [];
 
     return {
-      activeCount: active.length,
+      activeCount: activeEntries.length,
       peakRate: Math.round(peakRate * 10) / 10,
       maxDurSec,
       totalMaxVus,
       totalPreVus,
       warmupMin,
       zones,
+      rateStepSpans,
+      vuStepSpans,
+      rateSeries,
+      vuSeries,
+      pointRadius: timelineSamples.length > 28 ? 0 : 2.5,
+    };
+  }, [stableLoadOps, deferredWarmupOn, deferredWarmupDur, deferredGeneratorCount]);
+
+  // Lightweight dataset styling & live label projection (skips trajectory building on op rename / theme / stack toggle)
+  const kpiAndChart = useMemo(() => {
+    const { rateSeries, vuSeries, rateStepSpans, vuStepSpans, pointRadius } = numericTrajectories;
+    const hasBoth = rateSeries.length > 0 && vuSeries.length > 0;
+    const effectiveMode: 'rate' | 'vu' = hasBoth
+      ? chartUnitMode
+      : rateSeries.length > 0
+        ? 'rate'
+        : 'vu';
+    const targetSeries = effectiveMode === 'rate' ? rateSeries : vuSeries;
+    const stepSpans = effectiveMode === 'rate' ? rateStepSpans : vuStepSpans;
+
+    const fillAlpha = chartStacked ? (isDark ? 0.24 : 0.18) : isDark ? 0.14 : 0.10;
+    const datasets = targetSeries.map((sr) => {
+      const directOp = deferredOps[sr.origIdx];
+      const matchedOp =
+        directOp && String(directOp._uid || sr.origIdx) === sr.uid
+          ? directOp
+          : deferredOps.find((x, idx) => String(x?._uid || idx) === sr.uid);
+      const label = matchedOp?.name || matchedOp?.execFn || sr.fallbackLabel;
+      return {
+        label,
+        data: sr.sampledData,
+        borderColor: sr.color,
+        backgroundColor: hexToRgba(sr.color, fillAlpha),
+        borderWidth: 2.2,
+        fill: chartStacked ? true : 'origin',
+        tension: 0,
+        pointRadius,
+        pointHoverRadius: 4,
+      };
+    });
+
+    return {
+      activeCount: numericTrajectories.activeCount,
+      peakRate: numericTrajectories.peakRate,
+      maxDurSec: numericTrajectories.maxDurSec,
+      totalMaxVus: numericTrajectories.totalMaxVus,
+      totalPreVus: numericTrajectories.totalPreVus,
+      warmupMin: numericTrajectories.warmupMin,
+      zones: numericTrajectories.zones,
       stepSpans,
       hasBothUnits: hasBoth,
       effectiveMode,
       datasets,
     };
-  }, [stableLoadOps, chartStacked, chartUnitMode, warmupOn, warmupDur, generatorCount, isDark]);
+  }, [numericTrajectories, deferredOps, chartStacked, chartUnitMode, isDark]);
 
   const warmupStateRef = useRef({ warmupOn, warmupDur });
   warmupStateRef.current = { warmupOn, warmupDur };
@@ -2406,6 +2688,49 @@ function LoadStudioPageInner() {
     setDirty(true);
   }, []);
 
+  const handleFocusEnvRow = useCallback((idx: number) => {
+    focusedEnvRowIdxRef.current = idx;
+  }, []);
+
+  const handleChangeEnvRow = useCallback((rIdx: number, field: 'k' | 'v', val: string) => {
+    setEnvRows((prev) =>
+      prev.map((it, i) => (i === rIdx ? { ...it, [field]: val } : it))
+    );
+    setDirty(true);
+  }, []);
+
+  const handleRemoveEnvRow = useCallback((rIdx: number) => {
+    setEnvRows((prev) => {
+      const next = prev.filter((_, i) => i !== rIdx);
+      return next.length > 0 ? next : [{ k: '', v: '' }];
+    });
+    setDirty(true);
+  }, []);
+
+  const handleEvaluateRequirements = useCallback(async () => {
+    reqAbortRef.current?.abort();
+    const controller = new AbortController();
+    reqAbortRef.current = controller;
+    const seq = ++reqSeqRef.current;
+    const activePid = loadState?.loadedProfileId;
+    setReqLoading(true);
+    try {
+      const res = await apiFetch(
+        `/api/v1/scripts/${id}/load/requirements${activePid ? `?profile=${activePid}` : ''}`,
+        { method: 'POST', signal: controller.signal }
+      );
+      if (seq !== reqSeqRef.current || controller.signal.aborted) return;
+      setReqInfo(res);
+    } catch (err: any) {
+      if (seq !== reqSeqRef.current || controller.signal.aborted || err?.name === 'AbortError') return;
+      toast.error(err?.message || 'Не удалось оценить ресурсы');
+    } finally {
+      if (seq === reqSeqRef.current) {
+        setReqLoading(false);
+      }
+    }
+  }, [id, loadState?.loadedProfileId]);
+
   const execFnCounts = useMemo(() => {
     const counts: Record<string, number> = {};
     ops.forEach((o) => {
@@ -2415,26 +2740,26 @@ function LoadStudioPageInner() {
     return counts;
   }, [ops]);
 
-  // Stable Chart.js linear zones & steps plugin
-  const chartZonesDelegateRef = useRef(
-    createLinearZonesAndStepsPlugin(kpiAndChart.zones, kpiAndChart.stepSpans, isDark)
+  // Memoized Chart.js linear zones & steps plugin
+  const chartZonesDelegate = useMemo(
+    () => createLinearZonesAndStepsPlugin(kpiAndChart.zones, kpiAndChart.stepSpans, isDark),
+    [kpiAndChart.zones, kpiAndChart.stepSpans, isDark]
   );
-  chartZonesDelegateRef.current = createLinearZonesAndStepsPlugin(
-    kpiAndChart.zones,
-    kpiAndChart.stepSpans,
-    isDark
-  );
+  const chartZonesDelegateRef = useRef(chartZonesDelegate);
+  chartZonesDelegateRef.current = chartZonesDelegate;
 
-  const chartZonesPlugin = useMemo(
-    () => ({
-      id: 'k6UnifiedLinearZonesLive',
-      beforeDatasetsDraw(chart: any, args: any, opts: any) {
-        (chartZonesDelegateRef.current.beforeDatasetsDraw as any)?.(chart, args, opts);
+  const chartZonesPlugins = useMemo(
+    () => [
+      {
+        id: 'k6UnifiedLinearZonesLive',
+        beforeDatasetsDraw(chart: any, args: any, opts: any) {
+          (chartZonesDelegateRef.current.beforeDatasetsDraw as any)?.(chart, args, opts);
+        },
+        afterDatasetsDraw(chart: any, args: any, opts: any) {
+          (chartZonesDelegateRef.current.afterDatasetsDraw as any)?.(chart, args, opts);
+        },
       },
-      afterDatasetsDraw(chart: any, args: any, opts: any) {
-        (chartZonesDelegateRef.current.afterDatasetsDraw as any)?.(chart, args, opts);
-      },
-    }),
+    ],
     []
   );
 
@@ -2454,6 +2779,132 @@ function LoadStudioPageInner() {
     [isDark, kpiAndChart.effectiveMode, chartStacked]
   );
 
+  const profilesList: any[] = loadState?.profiles || EMPTY_ARRAY;
+  const operationNamesList: any[] = loadState?.operationNames || EMPTY_ARRAY;
+  const rawChartVariables: any[] = loadState?.chartVariables || EMPTY_ARRAY;
+
+  const activeFnSet = useMemo(
+    () => new Set<string>(operationNamesList.map((n: any) => String(n).trim()).filter(Boolean)),
+    [operationNamesList]
+  );
+
+  const opsCountFallback = activeFnSet.size;
+  const profileSummaryById = useMemo(() => {
+    const map = new Map<number, ReturnType<typeof summarizeProfileData>>();
+    for (let i = 0; i < profilesList.length; i += 1) {
+      const p = profilesList[i];
+      if (p && p.id != null) {
+        map.set(p.id, summarizeProfileData(p.data, activeFnSet));
+      }
+    }
+    return map;
+  }, [profilesList, activeFnSet, opsCountFallback]);
+
+  const { chartVarsMap, chartVarNames } = useMemo(() => {
+    const map: Record<string, string> = {};
+    rawChartVariables.forEach((cv: any) => {
+      if (cv?.name) map[cv.name] = cv.value ?? '';
+    });
+    return { chartVarsMap: map, chartVarNames: Object.keys(map) };
+  }, [rawChartVariables]);
+
+  const sortedProfiles = useMemo(() => sortProfilesSmart<any>(profilesList), [profilesList]);
+
+  const { folderNames, rootProfilesCount, folderCounts } = useMemo(() => {
+    const names = Array.from(
+      new Set([
+        ...sortedProfiles.map((p: any) => (p.folder || '').trim()).filter(Boolean),
+        ...customFolders.map((f) => f.trim()).filter(Boolean),
+      ])
+    ).sort(naturalCompare);
+    let rootCnt = 0;
+    const counts: Record<string, number> = {};
+    for (const fn of names) counts[fn] = 0;
+    for (const p of sortedProfiles) {
+      const fn = (p.folder || '').trim();
+      if (!fn) rootCnt += 1;
+      else counts[fn] = (counts[fn] || 0) + 1;
+    }
+    return { folderNames: names, rootProfilesCount: rootCnt, folderCounts: counts };
+  }, [sortedProfiles, customFolders]);
+
+  const filteredProfiles = useMemo(() => {
+    if (!profilesModalOpen) return EMPTY_ARRAY;
+    const q = profSearch.trim().toLowerCase();
+    return sortedProfiles.filter((p: any) => {
+      const fn = (p.folder || '').trim();
+      if (activeFolderFilter === '__root__' && fn !== '') return false;
+      if (activeFolderFilter !== '__all__' && activeFolderFilter !== '__root__' && fn !== activeFolderFilter) {
+        return false;
+      }
+      if (!q) return true;
+      return (p.name || '').toLowerCase().includes(q) || fn.toLowerCase().includes(q);
+    });
+  }, [profilesModalOpen, sortedProfiles, activeFolderFilter, profSearch]);
+
+  const { showBaseInPicker, pickerGroups, pickerFlatItems, pickerFlatIndexMap } = useMemo(() => {
+    if (!profilePickerOpen) {
+      return {
+        showBaseInPicker: true,
+        pickerGroups: EMPTY_ARRAY as { folder: string; items: any[] }[],
+        pickerFlatItems: EMPTY_ARRAY as { id: number | null }[],
+        pickerFlatIndexMap: new Map<string, number>(),
+      };
+    }
+    const pickerQuery = pickerSearch.trim().toLowerCase();
+    const showBase = !pickerQuery || 'базовый профиль скрипта base'.includes(pickerQuery);
+    const pickerFiltered = sortedProfiles.filter((p: any) => {
+      if (!pickerQuery) return true;
+      const fn = (p.folder || '').trim();
+      return (p.name || '').toLowerCase().includes(pickerQuery) || fn.toLowerCase().includes(pickerQuery);
+    });
+    const groups: { folder: string; items: any[] }[] = [];
+    const rootItems = pickerFiltered.filter((p: any) => !(p.folder || '').trim());
+    if (rootItems.length > 0) {
+      groups.push({ folder: '', items: rootItems });
+    }
+    for (const fn of folderNames) {
+      const inFolder = pickerFiltered.filter((p: any) => (p.folder || '').trim() === fn);
+      if (inFolder.length > 0) {
+        groups.push({ folder: fn, items: inFolder });
+      }
+    }
+    const flatItems: { id: number | null }[] = [];
+    const flatIdxMap = new Map<string, number>();
+    if (showBase) {
+      flatIdxMap.set('base', 0);
+      flatItems.push({ id: null });
+    }
+    for (const grp of groups) {
+      for (const item of grp.items) {
+        flatIdxMap.set(String(item.id), flatItems.length);
+        flatItems.push({ id: item.id });
+      }
+    }
+    return {
+      showBaseInPicker: showBase,
+      pickerGroups: groups,
+      pickerFlatItems: flatItems,
+      pickerFlatIndexMap: flatIdxMap,
+    };
+  }, [profilePickerOpen, sortedProfiles, folderNames, pickerSearch]);
+
+  const { envCount, envPreviewKeys } = useMemo(() => {
+    const entries = envMode === 'raw' ? parseEnvText(envRawText) : envRows.filter((r) => r.k.trim());
+    return {
+      envCount: entries.length,
+      envPreviewKeys: entries
+        .slice(0, 4)
+        .map((r) => r.k.trim())
+        .join(', '),
+    };
+  }, [envMode, envRawText, envRows]);
+
+  const totalScenarioAdvCount = useMemo(
+    () => ops.reduce((sum, o) => sum + countOpAdvFields(o), 0),
+    [ops]
+  );
+
   if (isLoading || !loadState) return <Spinner label="Загрузка конструктора нагрузки…" />;
 
   const {
@@ -2464,83 +2915,14 @@ function LoadStudioPageInner() {
     profiles = [],
     secretNames = [],
     scriptCharts = [],
-    chartVariables = [],
-    operationNames = [],
     plan,
   } = loadState;
 
-  const activeFnSet = new Set<string>((operationNames || []).map((n: any) => String(n).trim()).filter(Boolean));
   const hasLocalEnabledOp = ops.some((o: any) => o.enabled !== false);
   const visiblePlanErrors: string[] = (plan?.errors || []).filter(
     (e: string) => !(hasLocalEnabledOp && e.startsWith('Не описана нагрузка'))
   );
 
-  const chartVarsMap: Record<string, string> = {};
-  (chartVariables || []).forEach((cv: any) => {
-    if (cv?.name) chartVarsMap[cv.name] = cv.value ?? '';
-  });
-
-  const sortedProfiles = sortProfilesSmart<any>(profiles);
-  const folderNames = Array.from(
-    new Set(
-      [
-        ...sortedProfiles.map((p: any) => (p.folder || '').trim()).filter(Boolean),
-        ...customFolders.map((f) => f.trim()).filter(Boolean),
-      ]
-    )
-  ).sort(naturalCompare);
-
-  const rootProfilesCount = sortedProfiles.filter((p: any) => !(p.folder || '').trim()).length;
-  const folderCounts: Record<string, number> = {};
-  for (const fn of folderNames) folderCounts[fn] = 0;
-  for (const p of sortedProfiles) {
-    const fn = (p.folder || '').trim();
-    if (fn) folderCounts[fn] = (folderCounts[fn] || 0) + 1;
-  }
-
-  const filteredProfiles = sortedProfiles.filter((p: any) => {
-    const fn = (p.folder || '').trim();
-    if (activeFolderFilter === '__root__' && fn !== '') return false;
-    if (activeFolderFilter !== '__all__' && activeFolderFilter !== '__root__' && fn !== activeFolderFilter) {
-      return false;
-    }
-    const q = profSearch.trim().toLowerCase();
-    if (!q) return true;
-    return (p.name || '').toLowerCase().includes(q) || fn.toLowerCase().includes(q);
-  });
-
-  // Grouped profiles for fast top command bar dropdown
-  const pickerQuery = pickerSearch.trim().toLowerCase();
-  const showBaseInPicker =
-    !pickerQuery || 'базовый профиль скрипта base'.includes(pickerQuery);
-  const pickerFilteredProfiles = sortedProfiles.filter((p: any) => {
-    if (!pickerQuery) return true;
-    const fn = (p.folder || '').trim();
-    return (p.name || '').toLowerCase().includes(pickerQuery) || fn.toLowerCase().includes(pickerQuery);
-  });
-  const pickerGroups: { folder: string; items: any[] }[] = [];
-  const rootPickerItems = pickerFilteredProfiles.filter((p: any) => !(p.folder || '').trim());
-  if (rootPickerItems.length > 0) {
-    pickerGroups.push({ folder: '', items: rootPickerItems });
-  }
-  for (const fn of folderNames) {
-    const inFolder = pickerFilteredProfiles.filter((p: any) => (p.folder || '').trim() === fn);
-    if (inFolder.length > 0) {
-      pickerGroups.push({ folder: fn, items: inFolder });
-    }
-  }
-  const pickerFlatItems: { id: number | null }[] = [];
-  const pickerFlatIndexMap = new Map<string, number>();
-  if (showBaseInPicker) {
-    pickerFlatIndexMap.set('base', 0);
-    pickerFlatItems.push({ id: null });
-  }
-  for (const grp of pickerGroups) {
-    for (const item of grp.items) {
-      pickerFlatIndexMap.set(String(item.id), pickerFlatItems.length);
-      pickerFlatItems.push({ id: item.id });
-    }
-  }
   const safePickerIdx =
     pickerFlatItems.length === 0 ? 0 : Math.min(pickerActiveIdx, pickerFlatItems.length - 1);
 
@@ -2566,13 +2948,15 @@ function LoadStudioPageInner() {
   const handleBulkToggleOps = (enable: boolean) => {
     if (!canEdit || searchMatchedOpIndices.length === 0) return;
     const targetSet = new Set(searchMatchedOpIndices);
-    setOps((prev) =>
-      prev.map((item, idx) => (targetSet.has(idx) ? { ...item, enabled: enable } : item))
-    );
-    if (!enable && onlyEnabled) {
-      setOnlyEnabled(false);
-    }
-    setDirty(true);
+    startTransition(() => {
+      setOps((prev) =>
+        prev.map((item, idx) => (targetSet.has(idx) ? { ...item, enabled: enable } : item))
+      );
+      if (!enable && onlyEnabled) {
+        setOnlyEnabled(false);
+      }
+      setDirty(true);
+    });
   };
 
   const handleApplyBulkSla = (onlyActiveTargets: boolean) => {
@@ -2584,20 +2968,22 @@ function LoadStudioPageInner() {
       toast.warning('Нет подходящих операций для применения SLA');
       return;
     }
-    setOps((prev) =>
-      prev.map((item, idx) =>
-        targetSet.has(idx)
-          ? {
-              ...item,
-              slaPercentile: bulkSlaPercentile,
-              slaThresholdMs: bulkSlaThresholdMs,
-              maxErrorPct: bulkSlaErrorPct,
-              failureSource: bulkSlaSource,
-            }
-          : item
-      )
-    );
-    setDirty(true);
+    startTransition(() => {
+      setOps((prev) =>
+        prev.map((item, idx) =>
+          targetSet.has(idx)
+            ? {
+                ...item,
+                slaPercentile: bulkSlaPercentile,
+                slaThresholdMs: bulkSlaThresholdMs,
+                maxErrorPct: bulkSlaErrorPct,
+                failureSource: bulkSlaSource,
+              }
+            : item
+        )
+      );
+      setDirty(true);
+    });
     toast.success(`Пороги SLA обновлены для операций: ${targetSet.size}`);
   };
 
@@ -2615,16 +3001,18 @@ function LoadStudioPageInner() {
   const anyExpandedOp = ops.some((o) => !collapsedOps[o._uid] || advScenarioOpen[o._uid]);
 
   const toggleCollapseAllOps = () => {
-    if (anyExpandedOp) {
-      const next: Record<string, boolean> = {};
-      ops.forEach((o) => {
-        next[o._uid] = true;
-      });
-      setCollapsedOps(next);
-      setAdvScenarioOpen({});
-    } else {
-      setCollapsedOps({});
-    }
+    startTransition(() => {
+      if (anyExpandedOp) {
+        const next: Record<string, boolean> = {};
+        ops.forEach((o) => {
+          next[o._uid] = true;
+        });
+        setCollapsedOps(next);
+        setAdvScenarioOpen({});
+      } else {
+        setCollapsedOps({});
+      }
+    });
   };
 
   const insertSecretToken = (secName: string) => {
@@ -2636,10 +3024,11 @@ function LoadStudioPageInner() {
       toast.success(`Добавлена переменная ${secName}`);
       return;
     }
-    if (focusedEnvRowIdx !== null && envRows[focusedEnvRowIdx]) {
+    const focusedIdx = focusedEnvRowIdxRef.current;
+    if (focusedIdx !== null && envRows[focusedIdx]) {
       setEnvRows((prev) =>
         prev.map((r, i) =>
-          i === focusedEnvRowIdx ? { k: r.k.trim() ? r.k : secName, v: token } : r
+          i === focusedIdx ? { k: r.k.trim() ? r.k : secName, v: token } : r
         )
       );
     } else {
@@ -2773,20 +3162,15 @@ function LoadStudioPageInner() {
   const allSecondaryOpen = secOpen.env && secOpen.stop && secOpen.data && secOpen.runtime;
   const toggleAllSecondarySections = () => {
     const nextVal = !allSecondaryOpen;
-    setSecOpen({
-      env: nextVal,
-      stop: nextVal,
-      data: nextVal,
-      runtime: nextVal,
+    startTransition(() => {
+      setSecOpen({
+        env: nextVal,
+        stop: nextVal,
+        data: nextVal,
+        runtime: nextVal,
+      });
     });
   };
-
-  const activeEnvEntries = envMode === 'raw' ? parseEnvText(envRawText) : envRows.filter((r) => r.k.trim());
-  const envCount = activeEnvEntries.length;
-  const envPreviewKeys = activeEnvEntries
-    .slice(0, 4)
-    .map((r) => r.k.trim())
-    .join(', ');
 
   const promChecks = stop.customChecks || [];
   const promActiveCount = promChecks.filter((c: any) => c.stepSla !== false || c.autoStop).length;
@@ -2797,8 +3181,6 @@ function LoadStudioPageInner() {
     (stop.errorsEnabled ? 1 : 0);
   const totalActiveChecks = k6StopActiveCount + promActiveCount;
   const stopEtaSec = Math.max(1, Number(stop.consecutive) || 4) * 15;
-
-  const totalScenarioAdvCount = ops.reduce((sum, o) => sum + countOpAdvFields(o), 0);
 
   const displayProfileName = (profileName || loadedProfileName || '').trim();
   const displayProfileFolder = (profileFolder || loadedProfileFolder || '').trim();
@@ -3093,7 +3475,7 @@ function LoadStudioPageInner() {
                                 const isCur = loadedProfileId === p.id;
                                 const flatIdx = pickerFlatIndexMap.get(String(p.id)) ?? -1;
                                 const isHighlighted = flatIdx === safePickerIdx;
-                                const meta = summarizeProfileData(p.data, activeFnSet);
+                                const meta = profileSummaryById.get(p.id) ?? EMPTY_PROFILE_SUMMARY;
                                 return (
                                   <button
                                     key={p.id}
@@ -3102,7 +3484,9 @@ function LoadStudioPageInner() {
                                     aria-selected={isCur}
                                     data-picker-active={isHighlighted ? 'true' : undefined}
                                     onMouseEnter={() => {
-                                      if (flatIdx >= 0) setPickerActiveIdx(flatIdx);
+                                      if (flatIdx >= 0) {
+                                        setPickerActiveIdx((prev) => (prev === flatIdx ? prev : flatIdx));
+                                      }
                                     }}
                                     onClick={() => void handleSelectProfile(p.id)}
                                     className={cn(
@@ -3469,20 +3853,7 @@ function LoadStudioPageInner() {
                   variant="outline"
                   size="xs"
                   loading={reqLoading}
-                  onClick={async () => {
-                    setReqLoading(true);
-                    try {
-                      const res = await apiFetch(
-                        `/api/v1/scripts/${id}/load/requirements${loadedProfileId ? `?profile=${loadedProfileId}` : ''}`,
-                        { method: 'POST' }
-                      );
-                      setReqInfo(res);
-                    } catch (err: any) {
-                      toast.error(err.message);
-                    } finally {
-                      setReqLoading(false);
-                    }
-                  }}
+                  onClick={() => void handleEvaluateRequirements()}
                 >
                   Оценить ресурсы (k6 inspect)
                 </Button>
@@ -3736,7 +4107,7 @@ function LoadStudioPageInner() {
                   <Line
                     key={`ld-chart-${isDark}`}
                     data={loadChartData}
-                    plugins={[chartZonesPlugin]}
+                    plugins={chartZonesPlugins}
                     options={loadChartOptions}
                   />
                 )}
@@ -3988,6 +4359,12 @@ function LoadStudioPageInner() {
                     visibleOpIndices.map((idx) => {
                       const op = ops[idx];
                       const opIdentity = `${profileParam || 'base'}:${op.exec || op.execFn || idx}:${op._uid || idx}`;
+                      const isCollapsed = !!collapsedOps[op._uid];
+                      const ex = op.executor || 'ramping-arrival-rate';
+                      const effectiveRowWarmupDur =
+                        (!isCollapsed && isRampingExecutor(ex)) || op.scenario?.warmup
+                          ? deferredWarmupDur
+                          : '2m';
                       return (
                         <LoadOperationRow
                           key={opIdentity}
@@ -3995,10 +4372,10 @@ function LoadStudioPageInner() {
                           canEdit={canEdit}
                           op={op}
                           idx={idx}
-                          collapsed={!!collapsedOps[op._uid]}
+                          collapsed={isCollapsed}
                           advOpen={!!advScenarioOpen[op._uid]}
-                          warmupDur={warmupDur}
-                          generatorCount={generatorCount}
+                          warmupDur={effectiveRowWarmupDur}
+                          generatorCount={ex === 'externally-controlled' ? generatorCount : 1}
                           hasCopiedScenario={!!copiedScenario}
                           canRemove={canEdit && (execFnCounts[String(op.execFn || '')] || 0) > 1}
                           onToggleCollapse={toggleCollapseOp}
@@ -4152,50 +4529,15 @@ function LoadStudioPageInner() {
                   {envMode === 'table' ? (
                     <div ref={envSectionRef} className="space-y-1.5">
                       {envRows.map((row, rIdx) => (
-                        <div key={rIdx} className="flex items-center gap-2">
-                          <Input
-                            value={row.k}
-                            data-env-key-input="true"
-                            disabled={!canEdit}
-                            onFocus={() => setFocusedEnvRowIdx(rIdx)}
-                            onChange={(e) => {
-                              setEnvRows((prev) =>
-                                prev.map((it, i) => (i === rIdx ? { ...it, k: e.target.value } : it))
-                              );
-                              setDirty(true);
-                            }}
-                            placeholder="BASE_URL"
-                            className="h-8 w-60 font-mono text-xs"
-                          />
-                          <Input
-                            value={row.v}
-                            disabled={!canEdit}
-                            onFocus={() => setFocusedEnvRowIdx(rIdx)}
-                            onChange={(e) => {
-                              setEnvRows((prev) =>
-                                prev.map((it, i) => (i === rIdx ? { ...it, v: e.target.value } : it))
-                              );
-                              setDirty(true);
-                            }}
-                            placeholder="https://... или ${secret:NAME}"
-                            className="h-8 flex-1 font-mono text-xs"
-                          />
-                          {canEdit && (
-                            <Button
-                              variant="ghost"
-                              size="icon"
-                              onClick={() => {
-                                setEnvRows((prev) => {
-                                  const next = prev.filter((_, i) => i !== rIdx);
-                                  return next.length > 0 ? next : [{ k: '', v: '' }];
-                                });
-                                setDirty(true);
-                              }}
-                            >
-                              <X className="h-4 w-4 text-slate-400 hover:text-rose-600 dark:hover:text-rose-400" />
-                            </Button>
-                          )}
-                        </div>
+                        <EnvRow
+                          key={rIdx}
+                          row={row}
+                          rIdx={rIdx}
+                          canEdit={canEdit}
+                          onFocusRow={handleFocusEnvRow}
+                          onChangeRow={handleChangeEnvRow}
+                          onRemoveRow={handleRemoveEnvRow}
+                        />
                       ))}
                     </div>
                   ) : (
@@ -4727,7 +5069,7 @@ function LoadStudioPageInner() {
                                         }
                                       : undefined
                                   }
-                                  variables={Object.keys(chartVarsMap)}
+                                  variables={chartVarNames}
                                   varValues={chartVarsMap}
                                   allowMacros={true}
                                   showToolbar={true}
@@ -5009,96 +5351,20 @@ function LoadStudioPageInner() {
                           <tbody className="divide-y divide-slate-100 dark:divide-[#1e283c]">
                             {ops.map((op, idx) => {
                               const sc = op.scenario || {};
-                              const tagsRows: { k: string; v: string }[] = Array.isArray(op._tagsRows)
-                                ? op._tagsRows
-                                : Object.entries(sc.tags || {}).map(([k, v]) => ({ k, v: String(v ?? '') }));
                               return (
-                                <tr key={op._uid || idx} className={cn(!op.enabled && 'opacity-55')}>
-                                  <td className="px-3 py-2 font-medium text-slate-800 dark:text-slate-200">
-                                    <div className="flex items-center gap-2">
-                                      <span
-                                        className="h-2 w-2 rounded-full shrink-0"
-                                        style={{ backgroundColor: COLORS[idx % COLORS.length] }}
-                                      />
-                                      <span>{op.name || op.execFn}</span>
-                                    </div>
-                                  </td>
-                                  <td className="px-2 py-2">
-                                    <Input
-                                      value={sc.startTime ?? ''}
-                                      onChange={(e) => updateScenario(idx, { startTime: e.target.value })}
-                                      placeholder="0s"
-                                      className="h-7.5 w-24 px-2 font-mono tabular-nums text-xs"
-                                    />
-                                  </td>
-                                  <td className="px-2 py-2">
-                                    <Input
-                                      value={sc.gracefulStop ?? ''}
-                                      onChange={(e) => updateScenario(idx, { gracefulStop: e.target.value })}
-                                      placeholder="30s"
-                                      className="h-7.5 w-24 px-2 font-mono tabular-nums text-xs"
-                                    />
-                                  </td>
-                                  <td className="px-3 py-2">
-                                    <div className="flex flex-wrap items-center gap-1.5">
-                                      {tagsRows.map((tr, tIdx) => (
-                                        <div key={tIdx} className="inline-flex items-center gap-1">
-                                          <Input
-                                            value={tr.k}
-                                            onChange={(e) =>
-                                              updateScenarioKvRows(
-                                                idx,
-                                                'tags',
-                                                tagsRows.map((r, ri) => (ri === tIdx ? { ...r, k: e.target.value } : r))
-                                              )
-                                            }
-                                            placeholder="tag"
-                                            className="h-7 w-24 px-2 font-mono text-xs"
-                                          />
-                                          <Input
-                                            value={tr.v}
-                                            onChange={(e) =>
-                                              updateScenarioKvRows(
-                                                idx,
-                                                'tags',
-                                                tagsRows.map((r, ri) => (ri === tIdx ? { ...r, v: e.target.value } : r))
-                                              )
-                                            }
-                                            placeholder="val"
-                                            className="h-7 w-28 px-2 font-mono text-xs"
-                                          />
-                                          {canEdit && (
-                                            <button
-                                              type="button"
-                                              onClick={() =>
-                                                updateScenarioKvRows(
-                                                  idx,
-                                                  'tags',
-                                                  tagsRows.filter((_, ri) => ri !== tIdx)
-                                                )
-                                              }
-                                              className="text-slate-400 hover:text-rose-600 dark:hover:text-rose-400 cursor-pointer"
-                                            >
-                                              <X className="h-3.5 w-3.5" />
-                                            </button>
-                                          )}
-                                        </div>
-                                      ))}
-                                      {canEdit && (
-                                        <Button
-                                          variant="outline"
-                                          size="xs"
-                                          onClick={() =>
-                                            updateScenarioKvRows(idx, 'tags', [...tagsRows, { k: '', v: '' }])
-                                          }
-                                        >
-                                          <Plus className="h-3 w-3" />
-                                          Тег
-                                        </Button>
-                                      )}
-                                    </div>
-                                  </td>
-                                </tr>
+                                <RuntimeScenarioRow
+                                  key={op._uid || idx}
+                                  idx={idx}
+                                  enabled={!!op.enabled}
+                                  label={op.name || op.execFn}
+                                  startTime={sc.startTime ?? ''}
+                                  gracefulStop={sc.gracefulStop ?? ''}
+                                  tagsRowsProp={op._tagsRows}
+                                  rawTags={sc.tags}
+                                  canEdit={canEdit}
+                                  onUpdateScenario={updateScenario}
+                                  onUpdateScenarioKvRows={updateScenarioKvRows}
+                                />
                               );
                             })}
                           </tbody>
@@ -5114,77 +5380,79 @@ function LoadStudioPageInner() {
       )}
 
       {/* Модальное окно подтверждения перед запуском при наличии несохранённых правок */}
-      <Modal
-        open={launchDirtyModalOpen}
-        onClose={() => setLaunchDirtyModalOpen(false)}
-        maxWidth="max-w-md"
-        title={
-          <span className="flex items-center gap-2">
-            <AlertTriangle className="h-4 w-4 text-amber-500 shrink-0" />
-            <span>
-              {hasUnsavedChanges
-                ? 'Сохранить изменения перед запуском?'
-                : 'Сохранить базовую нагрузку перед запуском?'}
+      {launchDirtyModalOpen && (
+        <Modal
+          open={launchDirtyModalOpen}
+          onClose={() => setLaunchDirtyModalOpen(false)}
+          maxWidth="max-w-md"
+          title={
+            <span className="flex items-center gap-2">
+              <AlertTriangle className="h-4 w-4 text-amber-500 shrink-0" />
+              <span>
+                {hasUnsavedChanges
+                  ? 'Сохранить изменения перед запуском?'
+                  : 'Сохранить базовую нагрузку перед запуском?'}
+              </span>
             </span>
-          </span>
-        }
-        footer={
-          <div className="flex flex-wrap items-center justify-end gap-2 w-full">
-            <Button variant="outline" size="sm" onClick={() => setLaunchDirtyModalOpen(false)}>
-              Отмена
-            </Button>
-            {hasUnsavedChanges && (loadedProfileId != null || loadState.baseDefined) && (
-              <Button
-                variant="outline"
-                size="sm"
-                onClick={handleDiscardAndLaunch}
-                title="Не сохранять текущие правки и перейти к запуску ранее сохранённой версии"
-              >
-                Без сохранения
+          }
+          footer={
+            <div className="flex flex-wrap items-center justify-end gap-2 w-full">
+              <Button variant="outline" size="sm" onClick={() => setLaunchDirtyModalOpen(false)}>
+                Отмена
               </Button>
-            )}
-            <Button
-              autoFocus
-              variant="success"
-              size="sm"
-              loading={saving}
-              onClick={() => void handleConfirmSaveAndLaunch()}
-            >
-              <Save className="h-3.5 w-3.5" />
-              Сохранить и запустить
-            </Button>
+              {hasUnsavedChanges && (loadedProfileId != null || loadState.baseDefined) && (
+                <Button
+                  variant="outline"
+                  size="sm"
+                  onClick={handleDiscardAndLaunch}
+                  title="Не сохранять текущие правки и перейти к запуску ранее сохранённой версии"
+                >
+                  Без сохранения
+                </Button>
+              )}
+              <Button
+                autoFocus
+                variant="success"
+                size="sm"
+                loading={saving}
+                onClick={() => void handleConfirmSaveAndLaunch()}
+              >
+                <Save className="h-3.5 w-3.5" />
+                Сохранить и запустить
+              </Button>
+            </div>
+          }
+        >
+          <div className="space-y-2 text-xs text-slate-600 dark:text-slate-300 leading-relaxed">
+            <p>
+              {hasUnsavedChanges ? (
+                <>
+                  В профиле{' '}
+                  <b className="text-slate-900 dark:text-slate-100">
+                    {loadedProfileId == null ? '«Базовый профиль»' : `«${displayProfileName}»`}
+                  </b>{' '}
+                  есть несохранённые изменения нагрузки или SLA. Если перейти к запуску без сохранения, будет
+                  использована старая сохранённая конфигурация.
+                </>
+              ) : (
+                <>
+                  Базовая нагрузка скрипта ещё не была сохранена на сервере. Сохраните текущие параметры, чтобы
+                  сгенерировать актуальный план запуска k6.
+                </>
+              )}
+            </p>
           </div>
-        }
-      >
-        <div className="space-y-2 text-xs text-slate-600 dark:text-slate-300 leading-relaxed">
-          <p>
-            {hasUnsavedChanges ? (
-              <>
-                В профиле{' '}
-                <b className="text-slate-900 dark:text-slate-100">
-                  {loadedProfileId == null ? '«Базовый профиль»' : `«${displayProfileName}»`}
-                </b>{' '}
-                есть несохранённые изменения нагрузки или SLA. Если перейти к запуску без сохранения, будет
-                использована старая сохранённая конфигурация.
-              </>
-            ) : (
-              <>
-                Базовая нагрузка скрипта ещё не была сохранена на сервере. Сохраните текущие параметры, чтобы
-                сгенерировать актуальный план запуска k6.
-              </>
-            )}
-          </p>
-        </div>
-      </Modal>
+        </Modal>
+      )}
 
       {/* Модальное окно создания нового профиля */}
-      <Modal
-        open={!!createProfileModal}
-        onClose={() => setCreateProfileModal(null)}
-        title="Создать профиль нагрузки"
-        maxWidth="max-w-sm"
-      >
-        {createProfileModal && (
+      {createProfileModal !== null && (
+        <Modal
+          open={!!createProfileModal}
+          onClose={() => setCreateProfileModal(null)}
+          title="Создать профиль нагрузки"
+          maxWidth="max-w-sm"
+        >
           <form
             className="space-y-3"
             onSubmit={async (e) => {
@@ -5228,10 +5496,11 @@ function LoadStudioPageInner() {
               </Button>
             </div>
           </form>
-        )}
-      </Modal>
+        </Modal>
+      )}
 
       {/* Модальное окно выбора и массового управления профилями и папками */}
+      {profilesModalOpen && (
       <Modal
         open={profilesModalOpen}
         onClose={() => setProfilesModalOpen(false)}
@@ -5604,7 +5873,7 @@ function LoadStudioPageInner() {
                 {filteredProfiles.map((p: any) => {
                   const isCur = loadedProfileId === p.id;
                   const isChecked = selectedProfIds.has(p.id);
-                  const meta = summarizeProfileData(p.data, activeFnSet);
+                  const meta = profileSummaryById.get(p.id) ?? EMPTY_PROFILE_SUMMARY;
                   return (
                     <div
                       key={p.id}
@@ -5792,126 +6061,128 @@ function LoadStudioPageInner() {
           </div>
         </div>
       </Modal>
+      )}
 
       {/* Переименование / расформирование папки */}
+      {renameFolderModal !== null && (
       <Modal
         open={!!renameFolderModal}
         onClose={() => setRenameFolderModal(null)}
         title="Управление папкой профилей"
         maxWidth="max-w-sm"
       >
-        {renameFolderModal && (
-          <form
-            className="space-y-3"
-            onSubmit={async (e) => {
-              e.preventDefault();
-              try {
-                const nf = renameFolderModal.newFolder.trim();
-                await apiFetch(`/api/v1/scripts/${id}/load/profiles/rename-folder`, {
-                  method: 'POST',
-                  body: { oldFolder: renameFolderModal.oldFolder, newFolder: nf },
-                });
-                setCustomFolders((prev) =>
-                  prev.map((f) => (f === renameFolderModal.oldFolder ? nf : f)).filter(Boolean)
-                );
-                if (activeFolderFilter === renameFolderModal.oldFolder) {
-                  setActiveFolderFilter(nf || '__all__');
-                }
-                if (displayProfileFolder === renameFolderModal.oldFolder) {
-                  setProfileFolder(nf);
-                }
-                setRenameFolderModal(null);
-                qc.invalidateQueries({ queryKey: ['script-load', id] });
-                invalidateScheduleCatalogCaches();
-                toast.success(nf ? `Папка переименована в «${nf}»` : 'Папка расформирована');
-              } catch (err: any) {
-                toast.error(err.message);
+        <form
+          className="space-y-3"
+          onSubmit={async (e) => {
+            e.preventDefault();
+            try {
+              const nf = renameFolderModal.newFolder.trim();
+              await apiFetch(`/api/v1/scripts/${id}/load/profiles/rename-folder`, {
+                method: 'POST',
+                body: { oldFolder: renameFolderModal.oldFolder, newFolder: nf },
+              });
+              setCustomFolders((prev) =>
+                prev.map((f) => (f === renameFolderModal.oldFolder ? nf : f)).filter(Boolean)
+              );
+              if (activeFolderFilter === renameFolderModal.oldFolder) {
+                setActiveFolderFilter(nf || '__all__');
               }
-            }}
-          >
-            <div>
-              <label className="block text-xs font-medium text-slate-700 dark:text-slate-300 mb-1">
-                Новое имя папки (пусто — убрать папку у профилей)
-              </label>
-              <Input
-                autoFocus
-                value={renameFolderModal.newFolder}
-                onChange={(e) => setRenameFolderModal({ ...renameFolderModal, newFolder: e.target.value })}
-                placeholder="Без папки"
-              />
-            </div>
-            <div className="flex justify-end gap-2">
-              <Button variant="outline" size="sm" onClick={() => setRenameFolderModal(null)}>
-                Отмена
-              </Button>
-              <Button type="submit" size="sm">
-                Применить
-              </Button>
-            </div>
-          </form>
-        )}
+              if (displayProfileFolder === renameFolderModal.oldFolder) {
+                setProfileFolder(nf);
+              }
+              setRenameFolderModal(null);
+              qc.invalidateQueries({ queryKey: ['script-load', id] });
+              invalidateScheduleCatalogCaches();
+              toast.success(nf ? `Папка переименована в «${nf}»` : 'Папка расформирована');
+            } catch (err: any) {
+              toast.error(err.message);
+            }
+          }}
+        >
+          <div>
+            <label className="block text-xs font-medium text-slate-700 dark:text-slate-300 mb-1">
+              Новое имя папки (пусто — убрать папку у профилей)
+            </label>
+            <Input
+              autoFocus
+              value={renameFolderModal.newFolder}
+              onChange={(e) => setRenameFolderModal({ ...renameFolderModal, newFolder: e.target.value })}
+              placeholder="Без папки"
+            />
+          </div>
+          <div className="flex justify-end gap-2">
+            <Button variant="outline" size="sm" onClick={() => setRenameFolderModal(null)}>
+              Отмена
+            </Button>
+            <Button type="submit" size="sm">
+              Применить
+            </Button>
+          </div>
+        </form>
       </Modal>
+      )}
 
       {/* Переименование профиля и смена папки */}
+      {renameModal !== null && (
       <Modal open={!!renameModal} onClose={() => setRenameModal(null)} title="Профиль: имя и папка" maxWidth="max-w-sm">
-        {renameModal && (
-          <form
-            className="space-y-3"
-            onSubmit={async (e) => {
-              e.preventDefault();
-              try {
-                const nextName = renameModal.name.trim();
-                const nextFolder = renameModal.folder.trim();
-                await apiFetch(`/api/v1/scripts/${id}/load/profile/${renameModal.id}/rename`, {
-                  method: 'POST',
-                  body: { name: nextName, folder: nextFolder },
-                });
-                if (loadedProfileId === renameModal.id) {
-                  setProfileName(nextName);
-                  setProfileFolder(nextFolder);
-                }
-                setRenameModal(null);
-                qc.invalidateQueries({ queryKey: ['script-load', id] });
-                invalidateScheduleCatalogCaches();
-                toast.success('Профиль обновлён');
-              } catch (err: any) {
-                toast.error(err.message);
+        <form
+          className="space-y-3"
+          onSubmit={async (e) => {
+            e.preventDefault();
+            try {
+              const nextName = renameModal.name.trim();
+              const nextFolder = renameModal.folder.trim();
+              await apiFetch(`/api/v1/scripts/${id}/load/profile/${renameModal.id}/rename`, {
+                method: 'POST',
+                body: { name: nextName, folder: nextFolder },
+              });
+              if (loadedProfileId === renameModal.id) {
+                setProfileName(nextName);
+                setProfileFolder(nextFolder);
               }
-            }}
-          >
-            <div>
-              <label className="block text-xs font-medium text-slate-700 dark:text-slate-300 mb-1">
-                Название профиля *
-              </label>
-              <Input
-                autoFocus
-                required
-                value={renameModal.name}
-                onChange={(e) => setRenameModal({ ...renameModal, name: e.target.value })}
-              />
-            </div>
-            <div>
-              <label className="block text-xs font-medium text-slate-700 dark:text-slate-300 mb-1">Папка</label>
-              <Input
-                list="load-profile-folders-datalist"
-                value={renameModal.folder}
-                onChange={(e) => setRenameModal({ ...renameModal, folder: e.target.value })}
-                placeholder="Без папки"
-              />
-            </div>
-            <div className="flex justify-end gap-2">
-              <Button variant="outline" size="sm" onClick={() => setRenameModal(null)}>
-                Отмена
-              </Button>
-              <Button type="submit" size="sm">
-                Сохранить
-              </Button>
-            </div>
-          </form>
-        )}
+              setRenameModal(null);
+              qc.invalidateQueries({ queryKey: ['script-load', id] });
+              invalidateScheduleCatalogCaches();
+              toast.success('Профиль обновлён');
+            } catch (err: any) {
+              toast.error(err.message);
+            }
+          }}
+        >
+          <div>
+            <label className="block text-xs font-medium text-slate-700 dark:text-slate-300 mb-1">
+              Название профиля *
+            </label>
+            <Input
+              autoFocus
+              required
+              value={renameModal.name}
+              onChange={(e) => setRenameModal({ ...renameModal, name: e.target.value })}
+            />
+          </div>
+          <div>
+            <label className="block text-xs font-medium text-slate-700 dark:text-slate-300 mb-1">Папка</label>
+            <Input
+              list="load-profile-folders-datalist"
+              value={renameModal.folder}
+              onChange={(e) => setRenameModal({ ...renameModal, folder: e.target.value })}
+              placeholder="Без папки"
+            />
+          </div>
+          <div className="flex justify-end gap-2">
+            <Button variant="outline" size="sm" onClick={() => setRenameModal(null)}>
+              Отмена
+            </Button>
+            <Button type="submit" size="sm">
+              Сохранить
+            </Button>
+          </div>
+        </form>
       </Modal>
+      )}
 
       {/* Импорт и экспорт профилей JSON */}
+      {importModalOpen && (
       <Modal
         open={importModalOpen}
         onClose={() => setImportModalOpen(false)}
@@ -6111,31 +6382,36 @@ function LoadStudioPageInner() {
           </div>
         </form>
       </Modal>
+      )}
 
-      <BasePushModal
-        open={basePushModalOpen}
-        onClose={() => setBasePushModalOpen(false)}
-        profiles={profiles}
-        initialSections={basePushInitialSections}
-        baseSummary={{
-          envCount: (envMode === 'raw' ? parseEnvText(envRawText) : envRows).filter((r) => r.k.trim()).length,
-          customChecksCount: (stop.customChecks || []).filter((c: any) => c.name?.trim() || c.promql?.trim()).length,
-        }}
-        loading={saving}
-        onSubmit={handleSubmitBasePush}
-      />
+      {basePushModalOpen && (
+        <BasePushModal
+          open={basePushModalOpen}
+          onClose={() => setBasePushModalOpen(false)}
+          profiles={profiles}
+          initialSections={basePushInitialSections}
+          baseSummary={{
+            envCount,
+            customChecksCount: (stop.customChecks || []).filter((c: any) => c.name?.trim() || c.promql?.trim()).length,
+          }}
+          loading={saving}
+          onSubmit={handleSubmitBasePush}
+        />
+      )}
 
-      <BatchScheduleModal
-        open={batchSchedOpen}
-        onClose={() => setBatchSchedOpen(false)}
-        defaultScriptId={Number(id)}
-        initialItems={batchInitialItems}
-        onScheduled={() => {
-          setSelectedProfIds(new Set());
-          qc.invalidateQueries({ queryKey: ['schedule'] });
-          qc.invalidateQueries({ queryKey: ['schedule-catalog-for-batch'] });
-        }}
-      />
+      {batchSchedOpen && (
+        <BatchScheduleModal
+          open={batchSchedOpen}
+          onClose={() => setBatchSchedOpen(false)}
+          defaultScriptId={Number(id)}
+          initialItems={batchInitialItems}
+          onScheduled={() => {
+            setSelectedProfIds(new Set());
+            qc.invalidateQueries({ queryKey: ['schedule'] });
+            qc.invalidateQueries({ queryKey: ['schedule-catalog-for-batch'] });
+          }}
+        />
+      )}
     </div>
   );
 }

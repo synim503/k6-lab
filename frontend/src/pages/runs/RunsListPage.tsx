@@ -1,7 +1,7 @@
 import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { createPortal } from 'react-dom';
 import { Link, useNavigate } from 'react-router-dom';
-import { useMutation, useQuery, useQueryClient } from '@tanstack/react-query';
+import { keepPreviousData, useMutation, useQuery, useQueryClient } from '@tanstack/react-query';
 import { apiFetch } from '@/lib/api';
 import {
   Badge,
@@ -56,6 +56,329 @@ interface RequeuePopoverState {
 
 const ACTIVE_STATUSES = new Set(['RUNNING', 'PREPARING', 'QUEUED', 'STOPPING']);
 
+interface RunsSearchInputProps {
+  resetNonce: number;
+  debouncedQuery: string;
+  onDebouncedChange: (nextQuery: string) => void;
+  onHasTextChange: (hasText: boolean) => void;
+}
+
+const RunsSearchInput = React.memo(function RunsSearchInput({
+  resetNonce,
+  debouncedQuery,
+  onDebouncedChange,
+  onHasTextChange,
+}: RunsSearchInputProps) {
+  const [searchInput, setSearchInput] = useState('');
+  const inputRef = useRef<HTMLInputElement | null>(null);
+  const prevResetNonceRef = useRef<number>(resetNonce);
+  const lastEmittedRef = useRef<string>(debouncedQuery);
+  const hasTextRef = useRef<boolean>(false);
+
+  useEffect(() => {
+    if (prevResetNonceRef.current !== resetNonce) {
+      prevResetNonceRef.current = resetNonce;
+      setSearchInput('');
+      lastEmittedRef.current = '';
+      if (hasTextRef.current) {
+        hasTextRef.current = false;
+        onHasTextChange(false);
+      }
+    }
+  }, [resetNonce, onHasTextChange]);
+
+  useEffect(() => {
+    const trimmed = searchInput.trim();
+    if (trimmed === lastEmittedRef.current) return;
+    const t = window.setTimeout(() => {
+      lastEmittedRef.current = trimmed;
+      onDebouncedChange(trimmed);
+    }, 240);
+    return () => window.clearTimeout(t);
+  }, [searchInput, onDebouncedChange]);
+
+  const clearSearch = useCallback(
+    (focusAfter = false) => {
+      setSearchInput('');
+      lastEmittedRef.current = '';
+      if (hasTextRef.current) {
+        hasTextRef.current = false;
+        onHasTextChange(false);
+      }
+      onDebouncedChange('');
+      if (focusAfter) {
+        inputRef.current?.focus();
+      }
+    },
+    [onDebouncedChange, onHasTextChange]
+  );
+
+  return (
+    <div className="relative w-full sm:w-64 shrink-0">
+      <Search className="pointer-events-none absolute left-2.5 top-1/2 -translate-y-1/2 h-3.5 w-3.5 text-slate-400" />
+      <Input
+        ref={inputRef}
+        value={searchInput}
+        onChange={(e: React.ChangeEvent<HTMLInputElement>) => {
+          const val = e.target.value;
+          setSearchInput(val);
+          const nextHas = val.trim().length > 0;
+          if (nextHas !== hasTextRef.current) {
+            hasTextRef.current = nextHas;
+            onHasTextChange(nextHas);
+          }
+        }}
+        onKeyDown={(e: React.KeyboardEvent<HTMLInputElement>) => {
+          if (e.key === 'Escape') {
+            if (searchInput || debouncedQuery) {
+              e.preventDefault();
+              e.stopPropagation();
+              clearSearch(false);
+            } else {
+              e.currentTarget.blur();
+            }
+          }
+        }}
+        placeholder="Поиск: #ID, скрипт, автор, вердикт…"
+        className="h-8 pl-8 pr-7 text-xs"
+      />
+      {searchInput && (
+        <button
+          type="button"
+          onClick={() => clearSearch(true)}
+          title="Очистить поиск (Esc)"
+          className="absolute right-2 top-1/2 -translate-y-1/2 text-slate-400 hover:text-slate-700 dark:hover:text-slate-200 cursor-pointer"
+          aria-label="Очистить поиск"
+        >
+          <X className="h-3.5 w-3.5" />
+        </button>
+      )}
+    </div>
+  );
+});
+
+interface RunTableRowProps {
+  run: any;
+  isSelected: boolean;
+  isStopping: boolean;
+  isDeleting: boolean;
+  isRequeueing: boolean;
+  isRequeueMenuOpen: boolean;
+  canEdit: boolean;
+  onRowNavigate: (e: React.MouseEvent<HTMLElement>, runId: number) => void;
+  onToggleSelect: (runId: number) => void;
+  onStopRun: (run: any) => void;
+  onDeleteRun: (run: any) => void;
+  onRequeueBack: (runId: number) => void;
+  onOpenRequeuePopover: (btn: HTMLButtonElement, runId: number, scriptId: number | null | undefined) => void;
+}
+
+const RunTableRow = React.memo(function RunTableRow({
+  run: r,
+  isSelected,
+  isStopping,
+  isDeleting,
+  isRequeueing,
+  isRequeueMenuOpen,
+  canEdit,
+  onRowNavigate,
+  onToggleSelect,
+  onStopRun,
+  onDeleteRun,
+  onRequeueBack,
+  onOpenRequeuePopover,
+}: RunTableRowProps) {
+  const st = runStatusMeta(r.status, r.thresholdsFailed);
+  const isActive = ACTIVE_STATUSES.has(r.status);
+  const isRunning = r.status === 'RUNNING' || r.status === 'PREPARING';
+  const durSec =
+    r.durationSec != null && Number(r.durationSec) > 0
+      ? Number(r.durationSec)
+      : r.startedAt && r.finishedAt
+        ? Math.max(1, Math.round((Date.parse(r.finishedAt) - Date.parse(r.startedAt)) / 1000))
+        : r.elapsedSec > 0
+          ? Number(r.elapsedSec)
+          : 0;
+  const genCount = r.generatorsCount ?? r.generatorCount ?? null;
+  const noteText = r.error || r.stopReason;
+  const canStopRow = canEdit && (Boolean(r.canStop) || isActive) && r.status !== 'STOPPING';
+
+  return (
+    <tr
+      onClick={(e) => onRowNavigate(e, r.id)}
+      className={cn(
+        'cursor-pointer transition-colors hover:bg-slate-50/80 dark:hover:bg-[#151e30]',
+        isSelected && 'bg-indigo-50/55 dark:bg-indigo-500/10'
+      )}
+    >
+      <td
+        data-no-row-nav=""
+        onClick={(e) => {
+          e.stopPropagation();
+          onToggleSelect(r.id);
+        }}
+        className="px-3 py-2.5 align-middle"
+      >
+        <input
+          type="checkbox"
+          checked={isSelected}
+          onClick={(e) => e.stopPropagation()}
+          onChange={() => onToggleSelect(r.id)}
+          title="Выбрать прогон для сравнения (от 2 до 6)"
+          className="h-3.5 w-3.5 rounded border-slate-300 text-indigo-600 focus:ring-indigo-500 cursor-pointer"
+        />
+      </td>
+
+      <td className="px-3 py-2.5 align-middle whitespace-nowrap tabular-nums">
+        <Link
+          to={`/runs/${r.id}`}
+          className="font-mono text-xs font-semibold text-slate-900 hover:text-indigo-600 dark:text-slate-100 dark:hover:text-indigo-400"
+        >
+          #{r.id}
+        </Link>
+        <div className="text-[11px] text-slate-500 dark:text-slate-400">
+          {fmtClockTime(r.startedAt || r.queuedAt)}
+        </div>
+      </td>
+
+      <td className="px-3 py-2.5 align-middle min-w-[220px]">
+        <div className="flex flex-wrap items-center gap-1.5">
+          <Link
+            to={`/runs/${r.id}`}
+            className="font-semibold text-slate-900 hover:text-indigo-600 dark:text-slate-100 dark:hover:text-indigo-400 truncate max-w-[300px]"
+          >
+            {r.scriptName}
+          </Link>
+          {r.baseline && <Badge variant="warning">★ Эталон</Badge>}
+          {r.loadProfileName && <Badge variant="neutral">{r.loadProfileName}</Badge>}
+        </div>
+        {noteText && (
+          <div
+            className="mt-0.5 flex items-center gap-1 text-[11px] text-amber-700 dark:text-amber-300 truncate max-w-md"
+            title={noteText}
+          >
+            <AlertTriangle className="h-3 w-3 shrink-0" />
+            <span className="truncate">{noteText}</span>
+          </div>
+        )}
+      </td>
+
+      <td className="px-3 py-2.5 align-middle whitespace-nowrap">
+        <div className="inline-flex items-center gap-1">
+          <Badge variant={st.variant} dot pulse={isRunning}>
+            {st.label}
+          </Badge>
+          {r.degraded && <Badge variant="danger">Потеря ген.</Badge>}
+        </div>
+      </td>
+
+      <td className="px-3 py-2.5 align-middle whitespace-nowrap text-right font-mono tabular-nums text-slate-700 dark:text-slate-300">
+        {durSec > 0 ? fmtDurationSec(durSec) : '—'}
+      </td>
+
+      <td className="px-3 py-2.5 align-middle whitespace-nowrap text-right font-mono tabular-nums text-slate-600 dark:text-slate-400">
+        {genCount != null && genCount > 0 ? genCount : '—'}
+      </td>
+
+      <td className="px-3 py-2.5 align-middle whitespace-nowrap">
+        {r.conclusion ? (
+          <Badge variant={conclusionVariant(r.conclusion)}>{r.conclusion}</Badge>
+        ) : (
+          <span className="text-slate-400 dark:text-slate-500">—</span>
+        )}
+      </td>
+
+      <td className="px-3 py-2.5 align-middle whitespace-nowrap text-slate-500 dark:text-slate-400 hidden xl:table-cell">
+        {r.createdBy || '—'}
+      </td>
+
+      <td
+        data-no-row-nav=""
+        onClick={(e) => e.stopPropagation()}
+        className="px-3 py-2.5 align-middle whitespace-nowrap text-right"
+      >
+        <div className="inline-flex items-center justify-end gap-1">
+          {canStopRow && (
+            <Button
+              variant="ghost"
+              size="xs"
+              loading={isStopping}
+              title="Остановить активный прогон"
+              onClick={(e) => {
+                e.stopPropagation();
+                onStopRun(r);
+              }}
+              className="text-rose-600 hover:text-rose-700 hover:bg-rose-50 dark:text-rose-400 dark:hover:bg-rose-500/15"
+            >
+              <Square className="h-3 w-3 fill-current" />
+              Стоп
+            </Button>
+          )}
+
+          {canEdit && !isActive && (
+            <div className="inline-flex items-center rounded-md border border-slate-200 bg-white dark:border-[#2d3a54] dark:bg-[#151d2c]">
+              <button
+                type="button"
+                disabled={isRequeueing}
+                title="Повторить в конец очереди"
+                onClick={(e) => {
+                  e.stopPropagation();
+                  onRequeueBack(r.id);
+                }}
+                className="inline-flex h-7 items-center gap-1 rounded-l-md px-2 text-xs font-medium text-slate-700 hover:bg-slate-50 disabled:opacity-50 dark:text-slate-200 dark:hover:bg-[#1d273b] cursor-pointer"
+              >
+                <RotateCcw
+                  className={cn(
+                    'h-3.5 w-3.5 text-indigo-600 dark:text-indigo-400',
+                    isRequeueing && 'animate-spin'
+                  )}
+                />
+                <span className="hidden 2xl:inline">Повторить</span>
+              </button>
+              <button
+                type="button"
+                disabled={isRequeueing}
+                title="Варианты повтора прогона"
+                aria-label="Варианты повтора прогона"
+                aria-expanded={isRequeueMenuOpen}
+                onClick={(e) => {
+                  e.stopPropagation();
+                  onOpenRequeuePopover(e.currentTarget, r.id, r.scriptId);
+                }}
+                className="inline-flex h-7 items-center justify-center rounded-r-md border-l border-slate-200 px-1 text-slate-500 hover:bg-slate-50 hover:text-slate-800 disabled:opacity-50 dark:border-[#2d3a54] dark:text-slate-400 dark:hover:bg-[#1d273b] dark:hover:text-white cursor-pointer"
+              >
+                <ChevronDown className="h-3 w-3" />
+              </button>
+            </div>
+          )}
+
+          {canEdit && Boolean(r.canDelete) && !isActive && (
+            <Button
+              variant="ghost"
+              size="icon"
+              loading={isDeleting}
+              title="Удалить прогон"
+              onClick={(e) => {
+                e.stopPropagation();
+                onDeleteRun(r);
+              }}
+              className="h-7 w-7 text-slate-400 hover:text-rose-600 dark:hover:text-rose-400"
+            >
+              <Trash2 className="h-3.5 w-3.5" />
+            </Button>
+          )}
+
+          <Link to={`/runs/${r.id}`} onClick={(e) => e.stopPropagation()}>
+            <Button variant="outline" size="xs">
+              Отчёт
+            </Button>
+          </Link>
+        </div>
+      </td>
+    </tr>
+  );
+});
+
 export function RunsListPage() {
   const qc = useQueryClient();
   const navigate = useNavigate();
@@ -63,7 +386,8 @@ export function RunsListPage() {
   const { canEdit } = useAuth();
   const [scriptId, setScriptId] = useState('');
   const [group, setGroup] = useState<RunGroupKey>('');
-  const [searchInput, setSearchInput] = useState('');
+  const [hasSearchText, setHasSearchText] = useState(false);
+  const [searchResetNonce, setSearchResetNonce] = useState(0);
   const [debouncedQuery, setDebouncedQuery] = useState('');
   const [page, setPage] = useState(0);
   const [selectedIds, setSelectedIds] = useState<number[]>([]);
@@ -72,34 +396,22 @@ export function RunsListPage() {
   const [requeueingById, setRequeueingById] = useState<Record<number, 'front' | 'back' | undefined>>({});
   const [requeueMenu, setRequeueMenu] = useState<RequeuePopoverState | null>(null);
 
-  const searchInputRef = useRef<HTMLInputElement | null>(null);
   const requeueMenuRef = useRef<HTMLDivElement | null>(null);
   const requeueTriggerRef = useRef<HTMLButtonElement | null>(null);
+
+  const handleDebouncedSearchChange = useCallback((nextQuery: string) => {
+    setDebouncedQuery(nextQuery);
+    setPage(0);
+  }, []);
 
   const resetFilters = useCallback(() => {
     setScriptId('');
     setGroup('');
-    setSearchInput('');
+    setHasSearchText(false);
+    setSearchResetNonce((n) => n + 1);
     setDebouncedQuery('');
     setPage(0);
   }, []);
-
-  const clearSearch = useCallback((focusAfter = false) => {
-    setSearchInput('');
-    setDebouncedQuery('');
-    setPage(0);
-    if (focusAfter) {
-      searchInputRef.current?.focus();
-    }
-  }, []);
-
-  useEffect(() => {
-    const t = setTimeout(() => {
-      setDebouncedQuery(searchInput.trim());
-      setPage(0);
-    }, 240);
-    return () => clearTimeout(t);
-  }, [searchInput]);
 
   // Закрытие поповера повтора при клике снаружи, прокрутке или ресайзе
   useEffect(() => {
@@ -153,22 +465,23 @@ export function RunsListPage() {
     return () => window.removeEventListener('keydown', onKeyDown);
   }, [requeueMenu, selectedIds.length]);
 
-  const { data, isLoading } = useQuery({
+  const { data, isLoading } = useQuery<any>({
     queryKey: ['runs', scriptId, group, debouncedQuery, page],
-    queryFn: () => {
+    queryFn: ({ signal }) => {
       const sp = new URLSearchParams({ page: String(page), size: '30' });
       if (scriptId) sp.set('scriptId', scriptId);
       if (group) sp.set('group', group);
       if (debouncedQuery) sp.set('q', debouncedQuery);
-      return apiFetch(`/api/v1/runs?${sp.toString()}`);
+      return apiFetch(`/api/v1/runs?${sp.toString()}`, { signal });
     },
+    placeholderData: keepPreviousData,
     refetchInterval: (query) => {
       const d = query.state.data as any;
-      const hasActive =
+      const hasActiveOnPage =
         (d?.activeRuns?.length || 0) > 0 ||
         (d?.counts?.active || 0) > 0 ||
         (d?.items || []).some((r: any) => ACTIVE_STATUSES.has(r.status));
-      return hasActive ? 5000 : 30_000;
+      return hasActiveOnPage ? 5_000 : 25_000;
     },
     refetchIntervalInBackground: false,
   });
@@ -250,6 +563,12 @@ export function RunsListPage() {
     },
   });
 
+  const stopMutate = stopMut.mutate;
+  const deleteMutate = deleteMut.mutate;
+  const requeueMutate = requeueMut.mutate;
+
+  const selectedIdsSet = useMemo(() => new Set<number>(selectedIds), [selectedIds]);
+
   const toggleSelectRun = useCallback((runId: number) => {
     setSelectedIds((prev) => {
       if (prev.includes(runId)) return prev.filter((x) => x !== runId);
@@ -269,9 +588,9 @@ export function RunsListPage() {
         confirmText: 'Остановить прогон',
         variant: 'danger',
       });
-      if (ok) stopMut.mutate(ar.id);
+      if (ok) stopMutate(ar.id);
     },
-    [confirm, stopMut]
+    [confirm, stopMutate]
   );
 
   const handleDeleteRun = useCallback(
@@ -282,9 +601,17 @@ export function RunsListPage() {
         confirmText: 'Удалить',
         variant: 'danger',
       });
-      if (ok) deleteMut.mutate(r.id);
+      if (ok) deleteMutate(r.id);
     },
-    [confirm, deleteMut]
+    [confirm, deleteMutate]
+  );
+
+  const handleRequeueBack = useCallback(
+    (runId: number) => {
+      setRequeueMenu(null);
+      requeueMutate({ id: runId, position: 'back' });
+    },
+    [requeueMutate]
   );
 
   const items: any[] = data?.items || [];
@@ -353,7 +680,7 @@ export function RunsListPage() {
 
   if (isLoading && !data) return <Spinner label="Загрузка запусков…" />;
 
-  const hasFilters = Boolean(scriptId || group || searchInput.trim() || debouncedQuery);
+  const hasFilters = Boolean(scriptId || group || hasSearchText || debouncedQuery);
   const totalCount = data?.totalElements ?? counts.all ?? 0;
   const totalUnfilteredRuns = counts.all ?? 0;
   const activeCount = counts.active ?? activeRuns.length ?? 0;
@@ -489,8 +816,8 @@ export function RunsListPage() {
                 {ar.status === 'RUNNING' && ar.totalSec > 0 && (
                   <div className="w-full h-1 rounded-full bg-indigo-200/70 dark:bg-indigo-950 overflow-hidden">
                     <div
-                      className="h-full rounded-full bg-indigo-600 dark:bg-indigo-400 transition-all duration-500"
-                      style={{ width: `${pct}%` }}
+                      className="h-full w-full origin-left rounded-full bg-indigo-600 dark:bg-indigo-400 transition-transform duration-500 will-change-transform"
+                      style={{ transform: `scaleX(${pct / 100})` }}
                     />
                   </div>
                 )}
@@ -503,38 +830,12 @@ export function RunsListPage() {
       {/* Однострочная панель фильтрации */}
       <div className="flex flex-wrap items-center justify-between gap-2.5">
         <div className="flex flex-wrap items-center gap-2 flex-1 min-w-0">
-          <div className="relative w-full sm:w-64 shrink-0">
-            <Search className="pointer-events-none absolute left-2.5 top-1/2 -translate-y-1/2 h-3.5 w-3.5 text-slate-400" />
-            <Input
-              ref={searchInputRef}
-              value={searchInput}
-              onChange={(e: React.ChangeEvent<HTMLInputElement>) => setSearchInput(e.target.value)}
-              onKeyDown={(e: React.KeyboardEvent<HTMLInputElement>) => {
-                if (e.key === 'Escape') {
-                  if (searchInput || debouncedQuery) {
-                    e.preventDefault();
-                    e.stopPropagation();
-                    clearSearch(false);
-                  } else {
-                    e.currentTarget.blur();
-                  }
-                }
-              }}
-              placeholder="Поиск: #ID, скрипт, автор, вердикт…"
-              className="h-8 pl-8 pr-7 text-xs"
-            />
-            {searchInput && (
-              <button
-                type="button"
-                onClick={() => clearSearch(true)}
-                title="Очистить поиск (Esc)"
-                className="absolute right-2 top-1/2 -translate-y-1/2 text-slate-400 hover:text-slate-700 dark:hover:text-slate-200 cursor-pointer"
-                aria-label="Очистить поиск"
-              >
-                <X className="h-3.5 w-3.5" />
-              </button>
-            )}
-          </div>
+          <RunsSearchInput
+            resetNonce={searchResetNonce}
+            debouncedQuery={debouncedQuery}
+            onDebouncedChange={handleDebouncedSearchChange}
+            onHasTextChange={setHasSearchText}
+          />
 
           <SegmentedControl<RunGroupKey>
             size="xs"
@@ -692,205 +993,24 @@ export function RunsListPage() {
                       </td>
                     </tr>
 
-                    {dg.runs.map((r) => {
-                      const st = runStatusMeta(r.status, r.thresholdsFailed);
-                      const isSelected = selectedIds.includes(r.id);
-                      const isActive = ACTIVE_STATUSES.has(r.status);
-                      const isRunning = r.status === 'RUNNING' || r.status === 'PREPARING';
-                      const durSec =
-                        r.durationSec != null && Number(r.durationSec) > 0
-                          ? Number(r.durationSec)
-                          : r.startedAt && r.finishedAt
-                            ? Math.max(
-                                1,
-                                Math.round(
-                                  (new Date(r.finishedAt).getTime() - new Date(r.startedAt).getTime()) / 1000
-                                )
-                              )
-                            : r.elapsedSec > 0
-                              ? Number(r.elapsedSec)
-                              : 0;
-                      const genCount = r.generatorsCount ?? r.generatorCount ?? null;
-                      const noteText = r.error || r.stopReason;
-                      const canStopRow = canEdit && (Boolean(r.canStop) || isActive) && r.status !== 'STOPPING';
-
-                      return (
-                        <tr
-                          key={r.id}
-                          onClick={(e) => handleRowNavigate(e, r.id)}
-                          className={cn(
-                            'cursor-pointer transition-colors hover:bg-slate-50/80 dark:hover:bg-[#151e30]',
-                            isSelected && 'bg-indigo-50/55 dark:bg-indigo-500/10'
-                          )}
-                        >
-                          <td
-                            data-no-row-nav=""
-                            onClick={(e) => {
-                              e.stopPropagation();
-                              toggleSelectRun(r.id);
-                            }}
-                            className="px-3 py-2.5 align-middle"
-                          >
-                            <input
-                              type="checkbox"
-                              checked={isSelected}
-                              onClick={(e) => e.stopPropagation()}
-                              onChange={() => toggleSelectRun(r.id)}
-                              title="Выбрать прогон для сравнения (от 2 до 6)"
-                              className="h-3.5 w-3.5 rounded border-slate-300 text-indigo-600 focus:ring-indigo-500 cursor-pointer"
-                            />
-                          </td>
-
-                          <td className="px-3 py-2.5 align-middle whitespace-nowrap tabular-nums">
-                            <Link
-                              to={`/runs/${r.id}`}
-                              className="font-mono text-xs font-semibold text-slate-900 hover:text-indigo-600 dark:text-slate-100 dark:hover:text-indigo-400"
-                            >
-                              #{r.id}
-                            </Link>
-                            <div className="text-[11px] text-slate-500 dark:text-slate-400">
-                              {fmtClockTime(r.startedAt || r.queuedAt)}
-                            </div>
-                          </td>
-
-                          <td className="px-3 py-2.5 align-middle min-w-[220px]">
-                            <div className="flex flex-wrap items-center gap-1.5">
-                              <Link
-                                to={`/runs/${r.id}`}
-                                className="font-semibold text-slate-900 hover:text-indigo-600 dark:text-slate-100 dark:hover:text-indigo-400 truncate max-w-[300px]"
-                              >
-                                {r.scriptName}
-                              </Link>
-                              {r.baseline && <Badge variant="warning">★ Эталон</Badge>}
-                              {r.loadProfileName && <Badge variant="neutral">{r.loadProfileName}</Badge>}
-                            </div>
-                            {noteText && (
-                              <div
-                                className="mt-0.5 flex items-center gap-1 text-[11px] text-amber-700 dark:text-amber-300 truncate max-w-md"
-                                title={noteText}
-                              >
-                                <AlertTriangle className="h-3 w-3 shrink-0" />
-                                <span className="truncate">{noteText}</span>
-                              </div>
-                            )}
-                          </td>
-
-                          <td className="px-3 py-2.5 align-middle whitespace-nowrap">
-                            <div className="inline-flex items-center gap-1">
-                              <Badge variant={st.variant} dot pulse={isRunning}>
-                                {st.label}
-                              </Badge>
-                              {r.degraded && <Badge variant="danger">Потеря ген.</Badge>}
-                            </div>
-                          </td>
-
-                          <td className="px-3 py-2.5 align-middle whitespace-nowrap text-right font-mono tabular-nums text-slate-700 dark:text-slate-300">
-                            {durSec > 0 ? fmtDurationSec(durSec) : '—'}
-                          </td>
-
-                          <td className="px-3 py-2.5 align-middle whitespace-nowrap text-right font-mono tabular-nums text-slate-600 dark:text-slate-400">
-                            {genCount != null && genCount > 0 ? genCount : '—'}
-                          </td>
-
-                          <td className="px-3 py-2.5 align-middle whitespace-nowrap">
-                            {r.conclusion ? (
-                              <Badge variant={conclusionVariant(r.conclusion)}>{r.conclusion}</Badge>
-                            ) : (
-                              <span className="text-slate-400 dark:text-slate-500">—</span>
-                            )}
-                          </td>
-
-                          <td className="px-3 py-2.5 align-middle whitespace-nowrap text-slate-500 dark:text-slate-400 hidden xl:table-cell">
-                            {r.createdBy || '—'}
-                          </td>
-
-                          <td
-                            data-no-row-nav=""
-                            onClick={(e) => e.stopPropagation()}
-                            className="px-3 py-2.5 align-middle whitespace-nowrap text-right"
-                          >
-                            <div className="inline-flex items-center justify-end gap-1">
-                              {canStopRow && (
-                                <Button
-                                  variant="ghost"
-                                  size="xs"
-                                  loading={stoppingRunIds.has(r.id)}
-                                  title="Остановить активный прогон"
-                                  onClick={(e) => {
-                                    e.stopPropagation();
-                                    handleStopRun(r);
-                                  }}
-                                  className="text-rose-600 hover:text-rose-700 hover:bg-rose-50 dark:text-rose-400 dark:hover:bg-rose-500/15"
-                                >
-                                  <Square className="h-3 w-3 fill-current" />
-                                  Стоп
-                                </Button>
-                              )}
-
-                              {canEdit && !isActive && (
-                                <div className="inline-flex items-center rounded-md border border-slate-200 bg-white dark:border-[#2d3a54] dark:bg-[#151d2c]">
-                                  <button
-                                    type="button"
-                                    disabled={Boolean(requeueingById[r.id])}
-                                    title="Повторить в конец очереди"
-                                    onClick={(e) => {
-                                      e.stopPropagation();
-                                      setRequeueMenu(null);
-                                      requeueMut.mutate({ id: r.id, position: 'back' });
-                                    }}
-                                    className="inline-flex h-7 items-center gap-1 rounded-l-md px-2 text-xs font-medium text-slate-700 hover:bg-slate-50 disabled:opacity-50 dark:text-slate-200 dark:hover:bg-[#1d273b] cursor-pointer"
-                                  >
-                                    <RotateCcw
-                                      className={cn(
-                                        'h-3.5 w-3.5 text-indigo-600 dark:text-indigo-400',
-                                        Boolean(requeueingById[r.id]) && 'animate-spin'
-                                      )}
-                                    />
-                                    <span className="hidden 2xl:inline">Повторить</span>
-                                  </button>
-                                  <button
-                                    type="button"
-                                    disabled={Boolean(requeueingById[r.id])}
-                                    title="Варианты повтора прогона"
-                                    aria-label="Варианты повтора прогона"
-                                    aria-expanded={requeueMenu?.runId === r.id}
-                                    onClick={(e) => {
-                                      e.stopPropagation();
-                                      openRequeuePopover(e.currentTarget, r.id, r.scriptId);
-                                    }}
-                                    className="inline-flex h-7 items-center justify-center rounded-r-md border-l border-slate-200 px-1 text-slate-500 hover:bg-slate-50 hover:text-slate-800 disabled:opacity-50 dark:border-[#2d3a54] dark:text-slate-400 dark:hover:bg-[#1d273b] dark:hover:text-white cursor-pointer"
-                                  >
-                                    <ChevronDown className="h-3 w-3" />
-                                  </button>
-                                </div>
-                              )}
-
-                              {canEdit && Boolean(r.canDelete) && !isActive && (
-                                <Button
-                                  variant="ghost"
-                                  size="icon"
-                                  loading={deletingRunIds.has(r.id)}
-                                  title="Удалить прогон"
-                                  onClick={(e) => {
-                                    e.stopPropagation();
-                                    handleDeleteRun(r);
-                                  }}
-                                  className="h-7 w-7 text-slate-400 hover:text-rose-600 dark:hover:text-rose-400"
-                                >
-                                  <Trash2 className="h-3.5 w-3.5" />
-                                </Button>
-                              )}
-
-                              <Link to={`/runs/${r.id}`} onClick={(e) => e.stopPropagation()}>
-                                <Button variant="outline" size="xs">
-                                  Отчёт
-                                </Button>
-                              </Link>
-                            </div>
-                          </td>
-                        </tr>
-                      );
-                    })}
+                    {dg.runs.map((r) => (
+                      <RunTableRow
+                        key={r.id}
+                        run={r}
+                        isSelected={selectedIdsSet.has(r.id)}
+                        isStopping={stoppingRunIds.has(r.id)}
+                        isDeleting={deletingRunIds.has(r.id)}
+                        isRequeueing={Boolean(requeueingById[r.id])}
+                        isRequeueMenuOpen={requeueMenu?.runId === r.id}
+                        canEdit={canEdit}
+                        onRowNavigate={handleRowNavigate}
+                        onToggleSelect={toggleSelectRun}
+                        onStopRun={handleStopRun}
+                        onDeleteRun={handleDeleteRun}
+                        onRequeueBack={handleRequeueBack}
+                        onOpenRequeuePopover={openRequeuePopover}
+                      />
+                    ))}
                   </React.Fragment>
                 ))}
               </tbody>
@@ -947,7 +1067,7 @@ export function RunsListPage() {
               onClick={() => {
                 const targetId = requeueMenu.runId;
                 setRequeueMenu(null);
-                requeueMut.mutate({ id: targetId, position: 'front' });
+                requeueMutate({ id: targetId, position: 'front' });
               }}
               className="w-full flex items-center gap-2 px-3 py-1.5 text-left text-xs text-slate-700 hover:bg-slate-50 dark:text-slate-200 dark:hover:bg-[#1e283d] cursor-pointer"
             >
@@ -960,7 +1080,7 @@ export function RunsListPage() {
               onClick={() => {
                 const targetId = requeueMenu.runId;
                 setRequeueMenu(null);
-                requeueMut.mutate({ id: targetId, position: 'back' });
+                requeueMutate({ id: targetId, position: 'back' });
               }}
               className="w-full flex items-center gap-2 px-3 py-1.5 text-left text-xs text-slate-700 hover:bg-slate-50 dark:text-slate-200 dark:hover:bg-[#1e283d] cursor-pointer"
             >

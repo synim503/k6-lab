@@ -15,15 +15,29 @@ export default defineConfig({
     outDir: '../admin-server/src/main/resources/static/app',
     emptyOutDir: true,
     sourcemap: false,
+    target: ['es2022', 'chrome111', 'edge111', 'firefox113', 'safari16.4'],
+    cssTarget: ['chrome111', 'edge111', 'firefox113', 'safari16.4'],
+    modulePreload: { polyfill: false },
     rollupOptions: {
       output: {
+        experimentalMinChunkSize: 10_240,
         manualChunks(id) {
           const norm = id.replace(/\\/g, '/');
-          if (norm.includes('node_modules')) {
-            if (norm.includes('chart.js') || norm.includes('react-chartjs-2')) return 'charts';
-            if (norm.includes('lucide-react')) return 'icons';
-            if (norm.includes('@tanstack/react-query') || norm.includes('sonner')) return 'query-ui';
-            if (norm.includes('react-router') || norm.includes('react-dom') || norm.includes('/react/')) return 'vendor';
+          if (!norm.includes('/node_modules/')) return undefined;
+          if (norm.includes('/chart.js/') || norm.includes('/react-chartjs-2/') || norm.includes('/@kurkle/')) {
+            return 'charts';
+          }
+          if (norm.includes('/@tanstack/')) return 'query';
+          if (norm.includes('/tailwind-merge/') || norm.includes('/clsx/') || norm.includes('/sonner/')) {
+            return 'ui-vendor';
+          }
+          if (
+            norm.includes('/react-router') ||
+            norm.includes('/react-dom/') ||
+            norm.includes('/react/') ||
+            norm.includes('/scheduler/')
+          ) {
+            return 'vendor';
           }
           return undefined;
         },

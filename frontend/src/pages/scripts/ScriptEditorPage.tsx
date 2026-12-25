@@ -19,6 +19,7 @@ import {
   ChevronDown,
   Copy,
   Download,
+  Eye,
   FileCode2,
   FileText,
   Loader2,
@@ -31,6 +32,7 @@ import {
 import { toast } from 'sonner';
 
 const EDITABLE_DATA_EXT = /\.(csv|json|txt|tsv|xml|ya?ml|proto|pem|crt|cer|key|avsc|sql|graphql|gql|md|env|properties)$/i;
+const LARGE_DATA_EDITOR_GUARD_BYTES = 1024 * 1024; // 1 МБ
 
 function isEditableFile(f: any): boolean {
   if (!f) return false;
@@ -47,6 +49,29 @@ function langForPath(p: string) {
   return 'plaintext';
 }
 
+interface FileFingerprint {
+  length: number;
+  hash: number;
+}
+
+/** Быстрый 53-битный детерминированный хэш (cyrb53) для O(1) хранения исходного состояния файла в сессии без утечки десятков МБ строк */
+function fastHash(str: string): number {
+  let h1 = 0xdeadbeef ^ str.length;
+  let h2 = 0x41c6ce57 ^ str.length;
+  for (let i = 0; i < str.length; i++) {
+    const ch = str.charCodeAt(i);
+    h1 = Math.imul(h1 ^ ch, 2654435761);
+    h2 = Math.imul(h2 ^ ch, 1597334677);
+  }
+  h1 = Math.imul(h1 ^ (h1 >>> 16), 2246822507) ^ Math.imul(h2 ^ (h2 >>> 13), 3266489909);
+  h2 = Math.imul(h2 ^ (h2 >>> 16), 2246822507) ^ Math.imul(h1 ^ (h1 >>> 13), 3266489909);
+  return 4294967296 * (2097151 & h2) + (h1 >>> 0);
+}
+
+function makeFingerprint(text: string): FileFingerprint {
+  return { length: text.length, hash: fastHash(text) };
+}
+
 interface PendingEdit {
   scriptId: string;
   vid: string;
@@ -55,6 +80,7 @@ interface PendingEdit {
 }
 
 type CopiedKind = 'code' | 'import' | null;
+type EditorSaveStatus = 'saved' | 'pending' | 'saving' | 'error';
 
 export function ScriptEditorPage() {
   const { id, vid } = useParams<{ id: string; vid: string }>();
@@ -75,6 +101,8 @@ export function ScriptEditorPage() {
   curVidRef.current = curVid;
 
   const effectiveVid = curVid || vid || '';
+  const effectiveVidRef = useRef(effectiveVid);
+  effectiveVidRef.current = effectiveVid;
 
   const {
     data: verData,
@@ -82,9 +110,9 @@ export function ScriptEditorPage() {
     isError: verIsError,
     error: verError,
     refetch: refetchVer,
-  } = useQuery({
+  } = useQuery<any>({
     queryKey: ['script-version', id, effectiveVid],
-    queryFn: () => apiFetch(`/api/v1/scripts/${id}/versions/${effectiveVid}`),
+    queryFn: ({ signal }) => apiFetch(`/api/v1/scripts/${id}/versions/${effectiveVid}`, { signal }),
     enabled: !!id && !!effectiveVid,
     placeholderData: keepPreviousData,
   });
@@ -97,13 +125,26 @@ export function ScriptEditorPage() {
   );
 
   const activeFile = searchParams.get('file') || verData?.version?.entrypoint || editableFiles[0]?.path || '';
+  const activeFileObj = useMemo(
+    () => allFiles.find((f) => f.path === activeFile) || null,
+    [allFiles, activeFile]
+  );
 
   const [fileQuery, setFileQuery] = useState('');
   const [fileReloadNonce, setFileReloadNonce] = useState(0);
   const [fileReadError, setFileReadError] = useState<string | null>(null);
+  const [forcedLargePaths, setForcedLargePaths] = useState<Set<string>>(new Set());
+  const [downloadingLargeFile, setDownloadingLargeFile] = useState(false);
   const [modifiedPaths, setModifiedPaths] = useState<Set<string>>(new Set());
-  const initialSessionTextsRef = useRef<Map<string, string>>(new Map());
+  const initialSessionTextsRef = useRef<Map<string, FileFingerprint>>(new Map());
   const fileFilterRef = useRef<HTMLInputElement | null>(null);
+
+  const isLargeDataFileBlocked = Boolean(
+    activeFileObj &&
+      activeFileObj.kind !== 'SCRIPT' &&
+      Number(activeFileObj.size) > LARGE_DATA_EDITOR_GUARD_BYTES &&
+      !forcedLargePaths.has(activeFile)
+  );
 
   const filteredTreeFiles = useMemo(() => {
     const term = fileQuery.trim().toLowerCase();
@@ -111,10 +152,14 @@ export function ScriptEditorPage() {
     return treeFiles.filter((f) => String(f.path || '').toLowerCase().includes(term));
   }, [treeFiles, fileQuery]);
 
+  // `code` синхронизируется только при внешних загрузках/переключениях/автосохранении, а живой буфер живёт в `codeRef`
   const [code, setCode] = useState('');
+  const [editorSyncVersion, setEditorSyncVersion] = useState(0);
   const [fileLoading, setFileLoading] = useState(true);
   const [verNumber, setVerNumber] = useState<number | null>(null);
-  const [status, setStatus] = useState<'saved' | 'pending' | 'saving' | 'error'>('saved');
+  const [status, setStatus] = useState<EditorSaveStatus>('saved');
+  const statusRef = useRef<EditorSaveStatus>('saved');
+  statusRef.current = status;
   const [savedTime, setSavedTime] = useState<string>('');
   const [warnMsg, setWarnMsg] = useState<string | null>(null);
   const [errMsg, setErrMsg] = useState<string | null>(null);
@@ -130,9 +175,14 @@ export function ScriptEditorPage() {
   const lastShortcutAtRef = useRef<number>(0);
 
   const savedTextRef = useRef('');
-  const latestTextRef = useRef('');
+  const codeRef = useRef('');
   const pendingEditRef = useRef<PendingEdit | null>(null);
   const activeFileRef = useRef(activeFile);
+  activeFileRef.current = activeFile;
+  const fileReadErrorRef = useRef(fileReadError);
+  fileReadErrorRef.current = fileReadError;
+  const isLargeBlockedRef = useRef(isLargeDataFileBlocked);
+  isLargeBlockedRef.current = isLargeDataFileBlocked;
   const idRef = useRef(id);
   idRef.current = id;
   const savingRef = useRef(false);
@@ -141,13 +191,21 @@ export function ScriptEditorPage() {
   const unmountedRef = useRef(false);
   const timerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
 
-  activeFileRef.current = activeFile;
+  const updateStatus = useCallback((next: EditorSaveStatus) => {
+    if (statusRef.current !== next) {
+      statusRef.current = next;
+      setStatus(next);
+    }
+  }, []);
 
   useEffect(() => {
     return () => {
       if (copyTimerRef.current) clearTimeout(copyTimerRef.current);
+      if (idRef.current) {
+        qc.invalidateQueries({ queryKey: ['script-version', idRef.current], refetchType: 'none' });
+      }
     };
-  }, []);
+  }, [qc]);
 
   const markCopied = (kind: Exclude<CopiedKind, null>, text: string, toastMsg: string) => {
     void copyToClipboard(text).then((ok) => {
@@ -164,9 +222,12 @@ export function ScriptEditorPage() {
 
   const syncModifiedPath = useCallback((filePath: string, currentText: string) => {
     if (!filePath) return;
-    const baseText = initialSessionTextsRef.current.get(filePath);
+    const baseFp = initialSessionTextsRef.current.get(filePath);
     setModifiedPaths((prev) => {
-      const differs = baseText !== undefined ? currentText !== baseText : true;
+      const differs =
+        baseFp !== undefined
+          ? currentText.length !== baseFp.length || fastHash(currentText) !== baseFp.hash
+          : true;
       if (differs && prev.has(filePath)) return prev;
       if (!differs && !prev.has(filePath)) return prev;
       const next = new Set(prev);
@@ -241,7 +302,7 @@ export function ScriptEditorPage() {
       savingRef.current = true;
       queuedRef.current = false;
       if (!unmountedRef.current) {
-        setStatus('saving');
+        updateStatus('saving');
         setErrMsg(null);
       }
 
@@ -255,8 +316,46 @@ export function ScriptEditorPage() {
           body: { file: targetPath, content: targetText, inPlace },
         });
         const nextVid = String(res.versionId);
+        const forkedVersion = nextVid !== targetVid;
+        const approxByteSize = new Blob([targetText]).size;
+
+        const patchVersionCache = (old: any) => {
+          if (!old?.version) return old;
+          const nextFiles = Array.isArray(old.version.files)
+            ? old.version.files.map((f: any) =>
+                f?.path === targetPath ? { ...f, size: approxByteSize } : f
+              )
+            : old.version.files;
+          return {
+            ...old,
+            version: {
+              ...old.version,
+              ...(res.version && typeof res.version === 'object' ? res.version : {}),
+              id: Number(nextVid) || nextVid,
+              number: res.versionNumber ?? old.version.number,
+              validForModel: res.valid !== undefined ? Boolean(res.valid) : old.version.validForModel,
+              invalidReason:
+                res.valid === false
+                  ? res.invalidReason ?? old.version.invalidReason
+                  : res.valid === true
+                    ? null
+                    : old.version.invalidReason,
+              files: nextFiles,
+            },
+          };
+        };
+
+        if (forkedVersion) {
+          const prevCached = qc.getQueryData<any>(['script-version', targetScriptId, targetVid]);
+          if (prevCached) {
+            qc.setQueryData(['script-version', targetScriptId, nextVid], patchVersionCache(prevCached));
+          }
+        } else {
+          qc.setQueryData(['script-version', targetScriptId, nextVid], patchVersionCache);
+        }
+
         if (targetScriptId === idRef.current) {
-          if (nextVid !== targetVid) {
+          if (forkedVersion) {
             forkedFromVidRef.current = targetVid;
             sessionVidRef.current = nextVid;
             curVidRef.current = nextVid;
@@ -303,26 +402,38 @@ export function ScriptEditorPage() {
 
         if (targetScriptId === idRef.current && activeFileRef.current === targetPath) {
           savedTextRef.current = targetText;
+          if (!unmountedRef.current) {
+            setCode(codeRef.current);
+          }
         }
         if (!unmountedRef.current && pendingEditRef.current === null) {
           setSavedTime(
             new Date().toLocaleTimeString('ru-RU', { hour: '2-digit', minute: '2-digit', second: '2-digit' })
           );
-          setStatus('saved');
+          updateStatus('saved');
+        }
+
+        // Избегаем шторма рефетчей на каждом автосохранении: при in-place правке обновляем кэш версии локально,
+        // а каталог `['scripts']` инвалидируем только при создании новой версии или смене валидности/структуры.
+        if (forkedVersion) {
+          qc.invalidateQueries({ queryKey: ['script-load', targetScriptId] });
+          qc.invalidateQueries({ queryKey: ['script', targetScriptId] });
+          qc.invalidateQueries({ queryKey: ['scripts'] });
+          qc.invalidateQueries({ queryKey: ['script-run-init', targetScriptId] });
+        } else {
+          qc.invalidateQueries({ queryKey: ['script-load', targetScriptId], refetchType: 'none' });
+          qc.invalidateQueries({ queryKey: ['script', targetScriptId], refetchType: 'none' });
+          qc.invalidateQueries({ queryKey: ['script-run-init', targetScriptId], refetchType: 'none' });
+          qc.invalidateQueries({ queryKey: ['script-version-file', targetScriptId, nextVid, targetPath], refetchType: 'none' });
         }
       } catch (err: any) {
         if (!unmountedRef.current) {
-          setStatus('error');
+          updateStatus('error');
           setErrMsg(err?.message || 'Ошибка автосохранения');
         }
         throw err;
       } finally {
         savingRef.current = false;
-        qc.invalidateQueries({ queryKey: ['script-load', targetScriptId] });
-        qc.invalidateQueries({ queryKey: ['script', targetScriptId] });
-        qc.invalidateQueries({ queryKey: ['script-version', targetScriptId] });
-        qc.invalidateQueries({ queryKey: ['scripts'] });
-        qc.invalidateQueries({ queryKey: ['script-run-init', targetScriptId] });
       }
     };
 
@@ -341,7 +452,7 @@ export function ScriptEditorPage() {
       return flushSave();
     }
     return pendingEditRef.current === null;
-  }, [navigate, qc, syncModifiedPath]);
+  }, [navigate, qc, syncModifiedPath, updateStatus]);
 
   const flushSaveRef = useRef(flushSave);
   flushSaveRef.current = flushSave;
@@ -354,11 +465,11 @@ export function ScriptEditorPage() {
     if (discard) {
       pendingEditRef.current = null;
       setErrMsg(null);
-      setStatus('saved');
+      updateStatus('saved');
       return true;
     }
     return false;
-  }, []);
+  }, [updateStatus]);
 
   const isDirty = status === 'pending' || status === 'saving' || status === 'error';
   useUnsavedChangesGuard(isDirty, {
@@ -391,6 +502,7 @@ export function ScriptEditorPage() {
       forkedFromVidRef.current = null;
       initialSessionTextsRef.current.clear();
       setModifiedPaths(new Set());
+      setForcedLargePaths(new Set());
       setFileQuery('');
       curVidRef.current = nextVid;
       setCurVid(nextVid);
@@ -413,6 +525,7 @@ export function ScriptEditorPage() {
         forkedFromVidRef.current = null;
         initialSessionTextsRef.current.clear();
         setModifiedPaths(new Set());
+        setForcedLargePaths(new Set());
         setVerNumber(null);
         setFileSourceVid(nextVid);
       }
@@ -425,13 +538,46 @@ export function ScriptEditorPage() {
     }
   }, [verData, effectiveVid]);
 
-  // Загрузка содержимого выбранного файла
+  const hasVerMeta = Boolean(verData);
+
+  // Загрузка содержимого выбранного файла (с защитой от автооткрытия >1 МБ файлов данных в Monaco)
   useEffect(() => {
     const requestedVid = curVidRef.current || fileSourceVid;
-    if (!id || !requestedVid || !activeFile) return;
+    if (!id || !requestedVid || !activeFile || !hasVerMeta) return;
     let cancelled = false;
+
+    if (isLargeDataFileBlocked) {
+      void (async () => {
+        if (timerRef.current) {
+          clearTimeout(timerRef.current);
+          timerRef.current = null;
+        }
+        if (pendingEditRef.current) {
+          try {
+            await flushSaveRef.current();
+          } catch {
+            // ошибка отражена в статусе
+          }
+        }
+        if (cancelled) return;
+        savedTextRef.current = '';
+        codeRef.current = '';
+        setCode('');
+        setEditorSyncVersion((v) => v + 1);
+        setFileReadError(null);
+        setFileLoading(false);
+        if (!pendingEditRef.current) {
+          updateStatus('saved');
+        }
+      })();
+      return () => {
+        cancelled = true;
+      };
+    }
+
     setFileLoading(true);
     setFileReadError(null);
+    const ac = new AbortController();
 
     void (async () => {
       if (timerRef.current) {
@@ -455,42 +601,47 @@ export function ScriptEditorPage() {
       const targetVid = curVidRef.current || requestedVid;
       try {
         const res = await apiFetch(
-          `/api/v1/scripts/${id}/versions/${targetVid}/file?path=${encodeURIComponent(activeFile)}`
+          `/api/v1/scripts/${id}/versions/${targetVid}/file?path=${encodeURIComponent(activeFile)}`,
+          { signal: ac.signal }
         );
-        if (cancelled) return;
+        if (cancelled || ac.signal.aborted) return;
         const txt = res.content ?? '';
         if (!initialSessionTextsRef.current.has(activeFile)) {
-          initialSessionTextsRef.current.set(activeFile, txt);
+          initialSessionTextsRef.current.set(activeFile, makeFingerprint(txt));
         }
         savedTextRef.current = txt;
-        latestTextRef.current = txt;
+        codeRef.current = txt;
         setCode(txt);
+        setEditorSyncVersion((v) => v + 1);
         setFileReadError(null);
         if (!pendingEditRef.current) {
-          setStatus('saved');
+          updateStatus('saved');
         }
       } catch (err: any) {
-        if (!cancelled) {
+        if (!cancelled && !ac.signal.aborted && err?.name !== 'AbortError') {
           const msg = err?.message || `Не удалось открыть файл ${activeFile}`;
           setFileReadError(msg);
           toast.error(msg);
         }
       } finally {
-        if (!cancelled) setFileLoading(false);
+        if (!cancelled && !ac.signal.aborted) setFileLoading(false);
       }
     })();
 
     return () => {
       cancelled = true;
+      ac.abort();
     };
-  }, [id, fileSourceVid, activeFile, fileReloadNonce]);
+  }, [id, fileSourceVid, activeFile, fileReloadNonce, hasVerMeta, isLargeDataFileBlocked, updateStatus]);
 
   // Flush при скрытии вкладки и keepalive при pagehide
   useEffect(() => {
     unmountedRef.current = false;
-    const sendKeepalive = () => {
+    const flushKeepaliveOnUnload = () => {
       const pending = pendingEditRef.current;
       if (!pending || !pending.scriptId || !pending.vid || !pending.path) return;
+      // Быстрая проверка до JSON.stringify, чтобы закрытие вкладки с крупным файлом не зависало перед лимитом 64 КБ keepalive
+      if (pending.text.length > 60 * 1024) return;
       const targetVid =
         pending.scriptId === idRef.current &&
         pending.vid === forkedFromVidRef.current &&
@@ -524,11 +675,11 @@ export function ScriptEditorPage() {
       }
     };
     document.addEventListener('visibilitychange', onVis);
-    window.addEventListener('pagehide', sendKeepalive);
+    window.addEventListener('pagehide', flushKeepaliveOnUnload);
     return () => {
       unmountedRef.current = true;
       document.removeEventListener('visibilitychange', onVis);
-      window.removeEventListener('pagehide', sendKeepalive);
+      window.removeEventListener('pagehide', flushKeepaliveOnUnload);
       if (timerRef.current) {
         clearTimeout(timerRef.current);
         timerRef.current = null;
@@ -539,37 +690,45 @@ export function ScriptEditorPage() {
     };
   }, []);
 
-  const handleCodeChange = (next: string) => {
-    if (fileReadError) return;
-    setCode(next);
-    latestTextRef.current = next;
-    syncModifiedPath(activeFile, next);
-    if (timerRef.current) {
-      clearTimeout(timerRef.current);
-      timerRef.current = null;
-    }
-    if (next === savedTextRef.current) {
-      if (
-        pendingEditRef.current &&
-        pendingEditRef.current.scriptId === (id || '') &&
-        pendingEditRef.current.path === activeFile
-      ) {
-        pendingEditRef.current = null;
+  const handleCodeChange = useCallback(
+    (next: string) => {
+      if (fileReadErrorRef.current || isLargeBlockedRef.current) return;
+      const curPath = activeFileRef.current;
+      const curScriptId = idRef.current || '';
+      codeRef.current = next;
+      syncModifiedPath(curPath, next);
+      if (timerRef.current) {
+        clearTimeout(timerRef.current);
+        timerRef.current = null;
       }
-      if (!savingRef.current && !pendingEditRef.current) setStatus('saved');
-      return;
-    }
-    pendingEditRef.current = {
-      scriptId: id || '',
-      vid: curVidRef.current || effectiveVid,
-      path: activeFile,
-      text: next,
-    };
-    if (!savingRef.current) setStatus('pending');
-    timerRef.current = setTimeout(() => {
-      void flushSave();
-    }, 700);
-  };
+      if (next.length === savedTextRef.current.length && next === savedTextRef.current) {
+        if (
+          pendingEditRef.current &&
+          pendingEditRef.current.scriptId === curScriptId &&
+          pendingEditRef.current.path === curPath
+        ) {
+          pendingEditRef.current = null;
+        }
+        if (!savingRef.current && !pendingEditRef.current) {
+          updateStatus('saved');
+        }
+        return;
+      }
+      pendingEditRef.current = {
+        scriptId: curScriptId,
+        vid: curVidRef.current || effectiveVidRef.current,
+        path: curPath,
+        text: next,
+      };
+      if (!savingRef.current) {
+        updateStatus('pending');
+      }
+      timerRef.current = setTimeout(() => {
+        void flushSaveRef.current();
+      }, 700);
+    },
+    [syncModifiedPath, updateStatus]
+  );
 
   const handleSwitchFile = async (nextPath: string) => {
     if (nextPath === activeFile) return;
@@ -584,6 +743,32 @@ export function ScriptEditorPage() {
     setSearchParams({ file: nextPath }, { replace: true });
   };
 
+  const handleDownloadActiveFile = useCallback(async () => {
+    if (!id || !effectiveVid || !activeFile || downloadingLargeFile) return;
+    setDownloadingLargeFile(true);
+    const baseName = activeFile.split('/').pop() || activeFile;
+    try {
+      const res = await apiFetch(
+        `/api/v1/scripts/${id}/versions/${effectiveVid}/file?path=${encodeURIComponent(activeFile)}`
+      );
+      const blob = new Blob([String(res?.content ?? '')], { type: 'text/plain;charset=utf-8' });
+      const url = URL.createObjectURL(blob);
+      const a = document.createElement('a');
+      a.href = url;
+      a.download = baseName;
+      a.click();
+      URL.revokeObjectURL(url);
+    } catch {
+      toast.info('Файл превышает лимит чтения в браузере — скачивается ZIP-архив версии');
+      const a = document.createElement('a');
+      a.href = `/scripts/${id}/versions/${effectiveVid}/download`;
+      a.download = '';
+      a.click();
+    } finally {
+      setDownloadingLargeFile(false);
+    }
+  }, [id, effectiveVid, activeFile, downloadingLargeFile]);
+
   const handleBackToVersion = async () => {
     if (timerRef.current) {
       clearTimeout(timerRef.current);
@@ -592,6 +777,9 @@ export function ScriptEditorPage() {
     if (!(await flushSave())) {
       const discard = await confirmDiscardFailedAutosave();
       if (!discard) return;
+    }
+    if (id) {
+      qc.invalidateQueries({ queryKey: ['script-version', id, curVidRef.current], refetchType: 'none' });
     }
     navigate(`/scripts/${id}/versions/${curVidRef.current}`);
   };
@@ -609,7 +797,7 @@ export function ScriptEditorPage() {
   };
 
   const handleSaveNewVersion = useCallback(async () => {
-    if (!id || !activeFile || !canEdit || fileLoading || fileReadError) return;
+    if (!id || !activeFile || !canEdit || fileLoading || fileReadError || isLargeDataFileBlocked) return;
     if (timerRef.current) {
       clearTimeout(timerRef.current);
       timerRef.current = null;
@@ -623,7 +811,7 @@ export function ScriptEditorPage() {
     }
 
     const currentVid = curVidRef.current || effectiveVid;
-    const currentText = latestTextRef.current;
+    const currentText = codeRef.current;
     const trimmedComment = versionComment.trim();
     const canUploadSingleFileWithComment =
       trimmedComment.length > 0 && allFiles.length <= 1 && !activeFile.includes('/');
@@ -643,7 +831,8 @@ export function ScriptEditorPage() {
         sessionVidRef.current = nextVid;
         curVidRef.current = nextVid;
         savedTextRef.current = currentText;
-        initialSessionTextsRef.current.set(activeFile, currentText);
+        setCode(currentText);
+        initialSessionTextsRef.current.set(activeFile, makeFingerprint(currentText));
         setModifiedPaths(new Set());
         setCurVid(nextVid);
         if (res.version.number != null) setVerNumber(res.version.number);
@@ -651,7 +840,7 @@ export function ScriptEditorPage() {
         setSavedTime(
           new Date().toLocaleTimeString('ru-RU', { hour: '2-digit', minute: '2-digit', second: '2-digit' })
         );
-        setStatus('saved');
+        updateStatus('saved');
         navigate(`/scripts/${id}/versions/${nextVid}/edit?file=${encodeURIComponent(activeFile)}`, {
           replace: true,
         });
@@ -666,7 +855,8 @@ export function ScriptEditorPage() {
         sessionVidRef.current = nextVid;
         curVidRef.current = nextVid;
         savedTextRef.current = currentText;
-        initialSessionTextsRef.current.set(activeFile, currentText);
+        setCode(currentText);
+        initialSessionTextsRef.current.set(activeFile, makeFingerprint(currentText));
         setModifiedPaths(new Set());
         setCurVid(nextVid);
         if (res.versionNumber != null) setVerNumber(res.versionNumber);
@@ -675,7 +865,7 @@ export function ScriptEditorPage() {
         setSavedTime(
           new Date().toLocaleTimeString('ru-RU', { hour: '2-digit', minute: '2-digit', second: '2-digit' })
         );
-        setStatus('saved');
+        updateStatus('saved');
         navigate(`/scripts/${id}/versions/${nextVid}/edit?file=${encodeURIComponent(activeFile)}`, {
           replace: true,
         });
@@ -687,7 +877,7 @@ export function ScriptEditorPage() {
       qc.invalidateQueries({ queryKey: ['scripts'] });
       qc.invalidateQueries({ queryKey: ['script-run-init', id] });
     } catch (err: any) {
-      setStatus('error');
+      updateStatus('error');
       setErrMsg(err?.message || 'Не удалось сохранить новую версию');
       toast.error(err?.message || 'Не удалось сохранить новую версию');
     } finally {
@@ -699,12 +889,14 @@ export function ScriptEditorPage() {
     canEdit,
     fileLoading,
     fileReadError,
+    isLargeDataFileBlocked,
     effectiveVid,
     versionComment,
     allFiles.length,
     verData?.version?.entrypoint,
     navigate,
     qc,
+    updateStatus,
   ]);
 
   // Единый обработчик Ctrl+S / Cmd+S на всей странице редактора (никогда не открывает "Сохранить веб-страницу как…")
@@ -714,7 +906,7 @@ export function ScriptEditorPage() {
       if (now - lastShortcutAtRef.current < 150) return;
       lastShortcutAtRef.current = now;
 
-      if (!canEdit || fileLoading || manualSaving || fileReadError) return;
+      if (!canEdit || fileLoading || manualSaving || fileReadError || isLargeDataFileBlocked) return;
 
       if (forceNewVersion || versionComment.trim().length > 0) {
         await handleSaveNewVersion();
@@ -723,17 +915,17 @@ export function ScriptEditorPage() {
 
       const hasUnsavedChanges =
         pendingEditRef.current !== null ||
-        latestTextRef.current !== savedTextRef.current ||
+        codeRef.current !== savedTextRef.current ||
         status === 'pending' ||
         status === 'error';
 
       if (hasUnsavedChanges) {
-        if (!pendingEditRef.current && id && activeFile && latestTextRef.current !== savedTextRef.current) {
+        if (!pendingEditRef.current && id && activeFile && codeRef.current !== savedTextRef.current) {
           pendingEditRef.current = {
             scriptId: id,
             vid: curVidRef.current || effectiveVid,
             path: activeFile,
-            text: latestTextRef.current,
+            text: codeRef.current,
           };
         }
         const ok = await flushSave();
@@ -758,6 +950,7 @@ export function ScriptEditorPage() {
       fileLoading,
       manualSaving,
       fileReadError,
+      isLargeDataFileBlocked,
       versionComment,
       handleSaveNewVersion,
       status,
@@ -772,6 +965,10 @@ export function ScriptEditorPage() {
 
   const triggerKeyboardSaveRef = useRef(triggerKeyboardSave);
   triggerKeyboardSaveRef.current = triggerKeyboardSave;
+
+  const handleSaveShortcut = useCallback(() => {
+    void triggerKeyboardSaveRef.current(false);
+  }, []);
 
   useEffect(() => {
     const onGlobalKeyDown = (e: KeyboardEvent) => {
@@ -792,10 +989,11 @@ export function ScriptEditorPage() {
 
   const handleApplyExample = async (exId: string) => {
     setExamplesOpen(false);
+    if (isLargeDataFileBlocked) return;
     const ex = SCRIPT_EXAMPLES.find((item) => item.id === exId);
     if (!ex) return;
     const templateCode = ex.files[ex.entrypoint] || Object.values(ex.files)[0] || '';
-    if (latestTextRef.current.trim().length > 0) {
+    if (codeRef.current.trim().length > 0) {
       const ok = await confirm({
         title: `Заменить содержимое ${activeFile}?`,
         message: `Текущий код файла «${activeFile}» будет заменён шаблоном «${ex.title}».`,
@@ -804,6 +1002,8 @@ export function ScriptEditorPage() {
       });
       if (!ok) return;
     }
+    setCode(templateCode);
+    setEditorSyncVersion((v) => v + 1);
     handleCodeChange(templateCode);
   };
 
@@ -867,7 +1067,7 @@ export function ScriptEditorPage() {
             </Badge>
           )}
           {status === 'pending' && <Badge variant="warning">Изменено</Badge>}
-          {status === 'saved' && !fileReadError && (
+          {status === 'saved' && !fileReadError && !isLargeDataFileBlocked && (
             <Badge variant="success">
               <Check className="h-3 w-3" />
               {savedTime ? savedTime : 'Сохранено'}
@@ -880,12 +1080,12 @@ export function ScriptEditorPage() {
             </Badge>
           )}
 
-          {!fileReadError && (
+          {!fileReadError && !isLargeDataFileBlocked && (
             <Button
               variant="ghost"
               size="xs"
               title="Скопировать код текущего файла"
-              onClick={() => markCopied('code', latestTextRef.current, `Код ${activeFile} скопирован`)}
+              onClick={() => markCopied('code', codeRef.current, `Код ${activeFile} скопирован`)}
             >
               {copiedKind === 'code' ? (
                 <>
@@ -910,6 +1110,7 @@ export function ScriptEditorPage() {
               size="xs"
               aria-haspopup="menu"
               aria-expanded={examplesOpen}
+              disabled={isLargeDataFileBlocked}
               onClick={() => {
                 setExamplesOpen((v) => !v);
                 setHelperOpen(false);
@@ -1029,7 +1230,7 @@ export function ScriptEditorPage() {
             variant="primary"
             size="xs"
             loading={manualSaving}
-            disabled={fileLoading || Boolean(fileReadError) || !canEdit}
+            disabled={fileLoading || Boolean(fileReadError) || isLargeDataFileBlocked || !canEdit}
             onClick={() => void handleSaveNewVersion()}
             title="Зафиксировать новую версию скрипта (Ctrl+Shift+S)"
           >
@@ -1058,7 +1259,7 @@ export function ScriptEditorPage() {
         </div>
       )}
 
-      {/* IDE Workspace: дерево файлов (масштабируется на 20+ файлов) + Monaco Editor */}
+      {/* IDE Workspace: дерево файлов + непрерывно смонтированный Monaco Editor */}
       <div className="rounded-xl border border-slate-200/95 dark:border-[#232e44] bg-white dark:bg-[#111723] overflow-hidden flex flex-col md:flex-row">
         <aside className="w-full md:w-60 lg:w-64 shrink-0 border-b md:border-b-0 md:border-r border-slate-200 dark:border-[#232e44] bg-slate-50/70 dark:bg-[#0d1320] flex flex-col">
           <div className="flex items-center justify-between px-3 py-2 border-b border-slate-200/80 dark:border-[#1e283c]">
@@ -1190,8 +1391,8 @@ export function ScriptEditorPage() {
                             status === 'error'
                               ? 'Ошибка сохранения изменений'
                               : status === 'saving'
-                              ? 'Сохранение…'
-                              : 'Несохранённые изменения'
+                                ? 'Сохранение…'
+                                : 'Несохранённые изменения'
                           }
                           className="inline-flex items-center"
                         >
@@ -1227,13 +1428,70 @@ export function ScriptEditorPage() {
           </div>
         </aside>
 
-        <div className="flex-1 min-w-0">
-          {fileLoading ? (
-            <div className="flex items-center justify-center h-[calc(100vh-195px)] min-h-[420px]">
+        {/* Monaco остаётся смонтированным при переключении файлов (без ed.dispose() и пересоздания воркеров) */}
+        <div className="relative flex-1 min-w-0 min-h-[420px]">
+          <MonacoEditor
+            value={code}
+            syncVersion={editorSyncVersion}
+            onChange={handleCodeChange}
+            language={langForPath(activeFile)}
+            readOnly={fileLoading || Boolean(fileReadError) || isLargeDataFileBlocked}
+            height="calc(100vh - 195px)"
+            onSaveShortcut={handleSaveShortcut}
+          />
+
+          {fileLoading && (
+            <div className="absolute inset-0 z-20 flex items-center justify-center bg-white/75 dark:bg-[#111723]/75 backdrop-blur-[1px]">
               <Spinner label="Чтение файла…" />
             </div>
-          ) : fileReadError ? (
-            <div className="flex items-center justify-center h-[calc(100vh-195px)] min-h-[420px]">
+          )}
+
+          {!fileLoading && isLargeDataFileBlocked && activeFileObj && (
+            <div className="absolute inset-0 z-20 flex items-center justify-center bg-white dark:bg-[#111723] p-6">
+              <div className="max-w-md text-center space-y-3">
+                <div className="mx-auto flex h-10 w-10 items-center justify-center rounded-xl bg-amber-50 text-amber-600 dark:bg-amber-500/15 dark:text-amber-400">
+                  <FileText className="h-5 w-5" />
+                </div>
+                <div className="space-y-1">
+                  <div className="text-sm font-semibold text-slate-900 dark:text-slate-100">
+                    Крупный файл данных ({fmtBytes(activeFileObj.size)})
+                  </div>
+                  <p className="text-xs text-slate-500 dark:text-slate-400 leading-relaxed">
+                    Файл <code className="font-mono text-slate-700 dark:text-slate-200">{activeFile}</code> превышает 1 МБ.
+                    Автоматическое открытие в редакторе приостановлено, чтобы не блокировать вкладку браузера.
+                  </p>
+                </div>
+                <div className="flex flex-wrap items-center justify-center gap-2 pt-1">
+                  <Button
+                    variant="outline"
+                    size="xs"
+                    loading={downloadingLargeFile}
+                    onClick={() => void handleDownloadActiveFile()}
+                  >
+                    <Download className="h-3.5 w-3.5" />
+                    Скачать файл
+                  </Button>
+                  <Button
+                    variant="primary"
+                    size="xs"
+                    onClick={() =>
+                      setForcedLargePaths((prev) => {
+                        const next = new Set(prev);
+                        next.add(activeFile);
+                        return next;
+                      })
+                    }
+                  >
+                    <Eye className="h-3.5 w-3.5" />
+                    Открыть в редакторе всё равно
+                  </Button>
+                </div>
+              </div>
+            </div>
+          )}
+
+          {!fileLoading && !isLargeDataFileBlocked && fileReadError && (
+            <div className="absolute inset-0 z-20 flex items-center justify-center bg-white dark:bg-[#111723] p-4">
               <EmptyState
                 icon={<AlertTriangle className="h-5 w-5 text-amber-500" />}
                 title={`Не удалось открыть файл ${activeFile}`}
@@ -1256,14 +1514,6 @@ export function ScriptEditorPage() {
                 }
               />
             </div>
-          ) : (
-            <MonacoEditor
-              value={code}
-              onChange={handleCodeChange}
-              language={langForPath(activeFile)}
-              height="calc(100vh - 195px)"
-              onSaveShortcut={() => void triggerKeyboardSave(false)}
-            />
           )}
         </div>
       </div>

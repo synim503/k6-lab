@@ -1,4 +1,4 @@
-import React, { useEffect, useMemo, useRef, useState } from 'react';
+import React, { useCallback, useDeferredValue, useEffect, useMemo, useRef, useState } from 'react';
 import { Link, useParams } from 'react-router-dom';
 import { useMutation, useQuery, useQueryClient } from '@tanstack/react-query';
 import { toast } from 'sonner';
@@ -53,12 +53,17 @@ interface DeploymentDetail {
   finishedAt?: string | null;
   steps?: DeploymentStep[] | null;
   log?: string | null;
+  logDelta?: string | null;
+  logOffset?: number | null;
+  logAppend?: boolean | null;
   final: boolean;
   hostKeyType?: string | null;
   hostKeyFingerprint?: string | null;
   hostKeyHost?: string | null;
   hostKeyPort?: number | null;
 }
+
+const MAX_RENDERED_LOG_LINES = 1_500;
 
 function fmtDeployDuration(startedAt?: string | null, finishedAt?: string | null): string {
   if (!startedAt) return '—';
@@ -80,23 +85,64 @@ export function DeploymentDetailPage(): React.ReactElement {
   const [autoScroll, setAutoScroll] = useState(true);
   const [wrapLines, setWrapLines] = useState(true);
   const [logFilter, setLogFilter] = useState('');
+  const deferredLogFilter = useDeferredValue(logFilter);
+  const [showFullLog, setShowFullLog] = useState(false);
   const [logCopied, setLogCopied] = useState(false);
   const [fpCopied, setFpCopied] = useState(false);
   const [isAtBottom, setIsAtBottom] = useState(true);
+
   const terminalRef = useRef<HTMLPreElement | null>(null);
   const logCopyTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
   const fpCopyTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
+  const scrollRafRef = useRef<number | null>(null);
+  const logAccRef = useRef<{ id: string; text: string; offset: number }>({
+    id: '',
+    text: '',
+    offset: 0,
+  });
+
+  useEffect(() => {
+    setShowFullLog(false);
+    const curId = id || '';
+    if (logAccRef.current.id !== curId) {
+      logAccRef.current = { id: curId, text: '', offset: 0 };
+    }
+  }, [id]);
 
   useEffect(() => {
     return () => {
       if (logCopyTimerRef.current) clearTimeout(logCopyTimerRef.current);
       if (fpCopyTimerRef.current) clearTimeout(fpCopyTimerRef.current);
+      if (scrollRafRef.current !== null) cancelAnimationFrame(scrollRafRef.current);
     };
   }, []);
 
   const { data, isLoading, error, refetch, isFetching } = useQuery<DeploymentDetail>({
     queryKey: ['deployment', id],
-    queryFn: () => apiFetch(`/api/v1/deployments/${id}`),
+    queryFn: async ({ signal }) => {
+      const curId = id || '';
+      if (logAccRef.current.id !== curId) {
+        logAccRef.current = { id: curId, text: '', offset: 0 };
+      }
+      const res = await apiFetch<DeploymentDetail>(
+        `/api/v1/deployments/${curId}?logOffset=${logAccRef.current.offset}`,
+        { signal }
+      );
+      if (logAccRef.current.id !== curId) {
+        logAccRef.current = { id: curId, text: '', offset: 0 };
+      }
+      if (res.logAppend && typeof res.logDelta === 'string') {
+        logAccRef.current.text += res.logDelta;
+        logAccRef.current.offset = res.logOffset ?? logAccRef.current.text.length;
+      } else if (typeof res.log === 'string') {
+        logAccRef.current.text = res.log;
+        logAccRef.current.offset = res.logOffset ?? res.log.length;
+      }
+      return {
+        ...res,
+        log: logAccRef.current.text,
+      };
+    },
     refetchInterval: (q) => (q.state.status === 'error' || q.state.data?.final ? false : 2000),
     enabled: !!id,
   });
@@ -123,9 +169,9 @@ export function DeploymentDetailPage(): React.ReactElement {
   const lineCount = allLogLines.length;
 
   const filteredLogResult = useMemo(() => {
-    const q = logFilter.trim().toLowerCase();
+    const q = deferredLogFilter.trim().toLowerCase();
     if (!q) {
-      return { isFiltered: false, matchCount: lineCount, text: data?.log || '' };
+      return { isFiltered: false, matchCount: lineCount, lines: allLogLines };
     }
     const matches: string[] = [];
     for (let i = 0; i < allLogLines.length; i++) {
@@ -137,9 +183,35 @@ export function DeploymentDetailPage(): React.ReactElement {
     return {
       isFiltered: true,
       matchCount: matches.length,
-      text: matches.join('\n'),
+      lines: matches,
     };
-  }, [allLogLines, lineCount, logFilter, data?.log]);
+  }, [allLogLines, lineCount, deferredLogFilter]);
+
+  const totalDisplayLines = filteredLogResult.lines.length;
+  const isTruncated = !showFullLog && totalDisplayLines > MAX_RENDERED_LOG_LINES;
+  const hiddenLineCount = isTruncated ? totalDisplayLines - MAX_RENDERED_LOG_LINES : 0;
+
+  const visibleLines = useMemo(
+    () =>
+      isTruncated
+        ? filteredLogResult.lines.slice(totalDisplayLines - MAX_RENDERED_LOG_LINES)
+        : filteredLogResult.lines,
+    [filteredLogResult.lines, isTruncated, totalDisplayLines]
+  );
+
+  const handleTerminalScroll = useCallback(() => {
+    if (scrollRafRef.current !== null) return;
+    scrollRafRef.current = requestAnimationFrame(() => {
+      scrollRafRef.current = null;
+      const el = terminalRef.current;
+      if (!el) return;
+      const atBottom = el.scrollHeight - el.scrollTop - el.clientHeight <= 32;
+      setIsAtBottom((prev) => (prev === atBottom ? prev : atBottom));
+      if (!atBottom && !data?.final) {
+        setAutoScroll((prev) => (prev ? false : prev));
+      }
+    });
+  }, [data?.final]);
 
   if (error) {
     return (
@@ -173,7 +245,9 @@ export function DeploymentDetailPage(): React.ReactElement {
   const st = deployStatusMeta(data.status);
 
   const handleCopyLog = () => {
-    const textToCopy = filteredLogResult.isFiltered ? filteredLogResult.text : data.log || '';
+    const textToCopy = filteredLogResult.isFiltered
+      ? filteredLogResult.lines.join('\n')
+      : data.log || '';
     void copyToClipboard(textToCopy).then((ok) => {
       if (!ok) {
         toast.error('Не удалось скопировать журнал в буфер обмена');
@@ -531,6 +605,25 @@ export function DeploymentDetailPage(): React.ReactElement {
             </div>
           </div>
 
+          {totalDisplayLines > MAX_RENDERED_LOG_LINES && (
+            <div className="flex flex-wrap items-center justify-between gap-2 border-b border-[#1e283c] bg-[#0d1320] px-3.5 py-1.5 text-[11px] text-slate-400 tabular-nums">
+              <span>
+                {isTruncated
+                  ? `Показаны последние ${MAX_RENDERED_LOG_LINES} из ${totalDisplayLines} строк (скрыто ${hiddenLineCount})`
+                  : `Отображаются все ${totalDisplayLines} строк`}
+              </span>
+              <button
+                type="button"
+                onClick={() => setShowFullLog((v) => !v)}
+                className="rounded border border-indigo-500/40 bg-indigo-500/15 px-2.5 py-0.5 font-sans font-medium text-indigo-200 hover:bg-indigo-500/25 cursor-pointer"
+              >
+                {isTruncated
+                  ? `Показать весь лог (${totalDisplayLines} строк)`
+                  : `Свернуть до последних ${MAX_RENDERED_LOG_LINES} строк`}
+              </button>
+            </div>
+          )}
+
           {filteredLogResult.isFiltered && filteredLogResult.matchCount === 0 && data.log ? (
             <div className="flex min-h-[220px] flex-col items-center justify-center gap-2.5 p-6 text-center text-xs text-slate-400">
               <span>По запросу «{logFilter}» совпадений в журнале SSH не найдено.</span>
@@ -545,21 +638,19 @@ export function DeploymentDetailPage(): React.ReactElement {
           ) : (
             <pre
               ref={terminalRef}
-              onScroll={() => {
-                const el = terminalRef.current;
-                if (!el) return;
-                const atBottom = el.scrollHeight - el.scrollTop - el.clientHeight <= 32;
-                setIsAtBottom(atBottom);
-                if (!atBottom && autoScroll && !data.final) {
-                  setAutoScroll(false);
-                }
-              }}
+              onScroll={handleTerminalScroll}
               className={cn(
                 'm-0 min-h-[340px] max-h-[68vh] overflow-auto p-4 font-mono text-xs leading-relaxed text-slate-200 tabular-nums',
                 wrapLines ? 'whitespace-pre-wrap break-words' : 'whitespace-pre'
               )}
             >
-              {(filteredLogResult.isFiltered ? filteredLogResult.text : data.log) || 'Подключение к удалённому хосту…'}
+              {!data.log
+                ? 'Подключение к удалённому хосту…'
+                : visibleLines.map((ln, idx) => (
+                    <div key={hiddenLineCount + idx} className="cv-log-line">
+                      {ln || <br />}
+                    </div>
+                  ))}
             </pre>
           )}
 

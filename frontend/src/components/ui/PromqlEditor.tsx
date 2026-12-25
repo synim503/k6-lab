@@ -1,4 +1,4 @@
-import React, { useEffect, useMemo, useRef, useState } from 'react';
+import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { useQuery } from '@tanstack/react-query';
 import { apiFetch } from '@/lib/api';
 import { cn } from '@/lib/utils';
@@ -139,6 +139,42 @@ const BUILTIN_LABELS: { name: string; detail: string }[] = [
   { name: 'phase', detail: 'Фаза нагрузки (warmup)' },
 ];
 
+const EMPTY_STRINGS: string[] = [];
+
+const PROMQL_FUNCTIONS_INDEXED = PROMQL_FUNCTIONS.map((item) => ({
+  item,
+  lower: item.value.toLowerCase(),
+}));
+
+const RANGE_SUGGESTIONS_WITH_MACROS: { item: SuggestionItem; lower: string }[] = [
+  { value: '{range}', insertText: '{range}', kind: 'range' as const, detail: 'Авто-окно расчёта (напр. 60s)' },
+  { value: '{step_range}', insertText: '{step_range}', kind: 'range' as const, detail: 'Длина всей полки ступени (напр. 300s)' },
+  { value: '{run_id}', insertText: '{run_id}', kind: 'range' as const, detail: 'ID текущего запуска' },
+  { value: '15s', insertText: '15s', kind: 'range' as const, detail: 'Окно 15 секунд' },
+  { value: '30s', insertText: '30s', kind: 'range' as const, detail: 'Окно 30 секунд' },
+  { value: '1m', insertText: '1m', kind: 'range' as const, detail: 'Окно 1 минута' },
+  { value: '5m', insertText: '5m', kind: 'range' as const, detail: 'Окно 5 минут' },
+].map((item) => ({ item, lower: item.value.toLowerCase() }));
+
+const RANGE_SUGGESTIONS_PLAIN: { item: SuggestionItem; lower: string }[] = [
+  { value: '30s', insertText: '30s', kind: 'range' as const, detail: 'Окно 30 секунд' },
+  { value: '1m', insertText: '1m', kind: 'range' as const, detail: 'Окно 1 минута' },
+  { value: '2m', insertText: '2m', kind: 'range' as const, detail: 'Окно 2 минуты' },
+  { value: '5m', insertText: '5m', kind: 'range' as const, detail: 'Окно 5 минут' },
+  { value: '15m', insertText: '15m', kind: 'range' as const, detail: 'Окно 15 минут' },
+].map((item) => ({ item, lower: item.value.toLowerCase() }));
+
+const CURSOR_MOVEMENT_KEYS = new Set([
+  'ArrowLeft',
+  'ArrowRight',
+  'ArrowUp',
+  'ArrowDown',
+  'Home',
+  'End',
+  'PageUp',
+  'PageDown',
+]);
+
 function isEscapedAt(str: string, idx: number): boolean {
   let backslashes = 0;
   for (let k = idx - 1; k >= 0 && str[k] === '\\'; k--) {
@@ -187,6 +223,18 @@ interface CursorContext {
   start: number;
   end: number;
   metricForLabel?: string;
+}
+
+function isSameCursorContext(prev: CursorContext | null, next: CursorContext | null): boolean {
+  if (prev === next) return true;
+  if (!prev || !next) return false;
+  return (
+    prev.mode === next.mode &&
+    prev.word === next.word &&
+    prev.metricForLabel === next.metricForLabel &&
+    prev.start === next.start &&
+    prev.end === next.end
+  );
 }
 
 function scanPromqlPrefix(left: string): {
@@ -338,16 +386,16 @@ export interface PromqlEditorProps {
   onSourceChange?: (id: number | null) => void;
 }
 
-export function PromqlEditor({
+export const PromqlEditor = React.memo(function PromqlEditor({
   value,
   onChange,
   placeholder = 'sum by (scenario) (rate(k6_http_reqs_total[{range}]))',
   rows = 2,
   scriptId,
-  variables = [],
+  variables = EMPTY_STRINGS,
   varValues,
   allowMacros = true,
-  extraMetrics = [],
+  extraMetrics = EMPTY_STRINGS,
   showToolbar = true,
   showTestButton = true,
   disabled = false,
@@ -425,14 +473,18 @@ export function PromqlEditor({
     for (const bm of BUILTIN_METRICS) {
       map.set(bm.name, bm.detail);
     }
-    const serverList: string[] = promMetricsData?.metrics || [];
+    const serverList: string[] = promMetricsData?.metrics || EMPTY_STRINGS;
     for (const m of serverList) {
       if (!map.has(m)) map.set(m, 'Prometheus метрика');
     }
     for (const m of extraMetrics) {
       if (m && !map.has(m)) map.set(m, 'Prometheus метрика');
     }
-    return Array.from(map.entries()).map(([name, detail]) => ({ name, detail }));
+    return Array.from(map.entries(), ([name, detail]) => ({
+      name,
+      lower: name.toLowerCase(),
+      detail,
+    }));
   }, [promMetricsData?.metrics, extraMetrics]);
 
   const allLabels = useMemo(() => {
@@ -440,55 +492,60 @@ export function PromqlEditor({
     for (const bl of BUILTIN_LABELS) {
       map.set(bl.name, bl.detail);
     }
-    const serverLabels: string[] = promLabelsData?.labels || [];
+    const serverLabels: string[] = promLabelsData?.labels || EMPTY_STRINGS;
+    const defaultDetail = activeMetricForLabels ? `Метка ${activeMetricForLabels}` : 'Метка Prometheus';
     for (const l of serverLabels) {
-      if (!map.has(l)) map.set(l, activeMetricForLabels ? `Метка ${activeMetricForLabels}` : 'Метка Prometheus');
+      if (!map.has(l)) map.set(l, defaultDetail);
     }
-    return Array.from(map.entries()).map(([name, detail]) => ({ name, detail }));
+    return Array.from(map.entries(), ([name, detail]) => ({
+      name,
+      lower: name.toLowerCase(),
+      detail,
+    }));
   }, [promLabelsData?.labels, activeMetricForLabels]);
+
+  const indexedVariables = useMemo(
+    () => variables.map((name) => ({ name, lower: name.toLowerCase() })),
+    [variables]
+  );
 
   const suggestions = useMemo<SuggestionItem[]>(() => {
     if (!focused || dismissed || !ctx) return [];
     const q = ctx.word.toLowerCase();
 
     if (ctx.mode === 'var') {
-      return variables
-        .filter((v) => !q || v.toLowerCase().includes(q))
-        .slice(0, 16)
-        .map((v) => ({
-          value: `$${v}`,
-          insertText: `$${v}`,
-          kind: 'var',
-          detail: varValues?.[v] ? `= ${varValues[v]}` : 'Переменная',
-        }));
+      const out: SuggestionItem[] = [];
+      for (let i = 0; i < indexedVariables.length && out.length < 16; i++) {
+        const v = indexedVariables[i];
+        if (!q || v.lower.includes(q)) {
+          out.push({
+            value: `$${v.name}`,
+            insertText: `$${v.name}`,
+            kind: 'var',
+            detail: varValues?.[v.name] ? `= ${varValues[v.name]}` : 'Переменная',
+          });
+        }
+      }
+      return out;
     }
 
     if (ctx.mode === 'range') {
-      const baseRanges: SuggestionItem[] = allowMacros
-        ? [
-            { value: '{range}', insertText: '{range}', kind: 'range', detail: 'Авто-окно расчёта (напр. 60s)' },
-            { value: '{step_range}', insertText: '{step_range}', kind: 'range', detail: 'Длина всей полки ступени (напр. 300s)' },
-            { value: '{run_id}', insertText: '{run_id}', kind: 'range', detail: 'ID текущего запуска' },
-            { value: '15s', insertText: '15s', kind: 'range', detail: 'Окно 15 секунд' },
-            { value: '30s', insertText: '30s', kind: 'range', detail: 'Окно 30 секунд' },
-            { value: '1m', insertText: '1m', kind: 'range', detail: 'Окно 1 минута' },
-            { value: '5m', insertText: '5m', kind: 'range', detail: 'Окно 5 минут' },
-          ]
-        : [
-            { value: '30s', insertText: '30s', kind: 'range', detail: 'Окно 30 секунд' },
-            { value: '1m', insertText: '1m', kind: 'range', detail: 'Окно 1 минута' },
-            { value: '2m', insertText: '2m', kind: 'range', detail: 'Окно 2 минуты' },
-            { value: '5m', insertText: '5m', kind: 'range', detail: 'Окно 5 минут' },
-            { value: '15m', insertText: '15m', kind: 'range', detail: 'Окно 15 минут' },
-          ];
-      return baseRanges.filter((r) => !q || r.value.toLowerCase().includes(q.replace(/^\{/, '')));
+      const baseRanges = allowMacros ? RANGE_SUGGESTIONS_WITH_MACROS : RANGE_SUGGESTIONS_PLAIN;
+      const cleanQ = q.startsWith('{') ? q.slice(1) : q;
+      const out: SuggestionItem[] = [];
+      for (let i = 0; i < baseRanges.length; i++) {
+        if (!cleanQ || baseRanges[i].lower.includes(cleanQ)) {
+          out.push(baseRanges[i].item);
+        }
+      }
+      return out;
     }
 
     if (ctx.mode === 'label') {
-      const matched = allLabels.filter((l) => !q || l.name.toLowerCase().includes(q));
+      const matched = q ? allLabels.filter((l) => l.lower.includes(q)) : allLabels.slice();
       matched.sort((a, b) => {
-        const ap = q && a.name.toLowerCase().startsWith(q) ? 0 : 1;
-        const bp = q && b.name.toLowerCase().startsWith(q) ? 0 : 1;
+        const ap = q && a.lower.startsWith(q) ? 0 : 1;
+        const bp = q && b.lower.startsWith(q) ? 0 : 1;
         return ap !== bp ? ap - bp : a.name.localeCompare(b.name);
       });
       return matched.slice(0, 18).map((l) => ({
@@ -502,33 +559,48 @@ export function PromqlEditor({
 
     // mode === 'expr': показываем подсказки при вводе >= 1 символа
     if (q.length < 1) return [];
-    const fnMatches = PROMQL_FUNCTIONS.filter((f) => f.value.toLowerCase().includes(q));
-    const prefixMetrics: SuggestionItem[] = [];
-    const subMetrics: SuggestionItem[] = [];
-    for (const m of allMetrics) {
-      const ml = m.name.toLowerCase();
-      if (ml === q) continue;
-      if (ml.startsWith(q)) {
-        prefixMetrics.push({ value: m.name, insertText: m.name, kind: 'metric', detail: m.detail });
-      } else if (ml.includes(q)) {
-        subMetrics.push({ value: m.name, insertText: m.name, kind: 'metric', detail: m.detail });
+
+    const fnPrefix: SuggestionItem[] = [];
+    const fnSub: SuggestionItem[] = [];
+    for (let i = 0; i < PROMQL_FUNCTIONS_INDEXED.length; i++) {
+      const fn = PROMQL_FUNCTIONS_INDEXED[i];
+      if (fn.lower.startsWith(q)) {
+        fnPrefix.push(fn.item);
+      } else if (fn.lower.includes(q)) {
+        fnSub.push(fn.item);
       }
     }
 
-    const varItems: SuggestionItem[] = variables
-      .filter((v) => v.toLowerCase().includes(q))
-      .map((v) => ({
-        value: `$${v}`,
-        insertText: `$${v}`,
-        kind: 'var',
-        detail: varValues?.[v] ? `= ${varValues[v]}` : 'Переменная',
-      }));
+    const starts: SuggestionItem[] = [];
+    const contains: SuggestionItem[] = [];
+    for (let i = 0; i < allMetrics.length; i++) {
+      const m = allMetrics[i];
+      const ml = m.lower;
+      if (ml === q) continue;
+      if (ml.startsWith(q)) {
+        starts.push({ value: m.name, insertText: m.name, kind: 'metric', detail: m.detail });
+        if (starts.length >= 12) break;
+      } else if (starts.length + contains.length < 12 && ml.includes(q)) {
+        contains.push({ value: m.name, insertText: m.name, kind: 'metric', detail: m.detail });
+      }
+    }
+
+    const varItems: SuggestionItem[] = [];
+    for (let i = 0; i < indexedVariables.length; i++) {
+      const v = indexedVariables[i];
+      if (v.lower.includes(q)) {
+        varItems.push({
+          value: `$${v.name}`,
+          insertText: `$${v.name}`,
+          kind: 'var',
+          detail: varValues?.[v.name] ? `= ${varValues[v.name]}` : 'Переменная',
+        });
+      }
+    }
 
     // Сначала префиксные функции/агрегации, затем метрики по префиксу, затем остальные
-    const fnPrefix = fnMatches.filter((f) => f.value.toLowerCase().startsWith(q));
-    const fnSub = fnMatches.filter((f) => !f.value.toLowerCase().startsWith(q));
-    return [...fnPrefix, ...prefixMetrics.slice(0, 12), ...varItems, ...fnSub, ...subMetrics.slice(0, 12)].slice(0, 20);
-  }, [focused, dismissed, ctx, variables, varValues, allowMacros, allLabels, allMetrics]);
+    return [...fnPrefix, ...starts, ...varItems, ...fnSub, ...contains].slice(0, 20);
+  }, [focused, dismissed, ctx, indexedVariables, varValues, allowMacros, allLabels, allMetrics]);
 
   useEffect(() => {
     setActiveIdx(0);
@@ -545,7 +617,10 @@ export function PromqlEditor({
   useEffect(() => {
     if (!hasSuggestions) return;
 
+    let rafId: number | null = null;
+
     const updatePlacement = () => {
+      rafId = null;
       const el = wrapperRef.current;
       if (!el) return;
       const rect = el.getBoundingClientRect();
@@ -555,7 +630,20 @@ export function PromqlEditor({
       const topEdge = boundaryRect ? Math.max(0, boundaryRect.top) : 0;
       const spaceBelow = bottomEdge - rect.bottom;
       const spaceAbove = rect.top - topEdge;
-      setDropUp(spaceBelow < 240 && spaceAbove > spaceBelow);
+      const nextDropUp = spaceBelow < 240 && spaceAbove > spaceBelow;
+      setDropUp((prev) => (prev === nextDropUp ? prev : nextDropUp));
+    };
+
+    const schedulePlacement = () => {
+      if (rafId !== null) return;
+      rafId = window.requestAnimationFrame(updatePlacement);
+    };
+
+    const onWindowScroll = (e: Event) => {
+      if (listRef.current && e.target instanceof Node && listRef.current.contains(e.target)) {
+        return;
+      }
+      schedulePlacement();
     };
 
     updatePlacement();
@@ -574,21 +662,28 @@ export function PromqlEditor({
       }
     };
 
-    window.addEventListener('resize', updatePlacement);
-    window.addEventListener('scroll', updatePlacement, true);
+    window.addEventListener('resize', schedulePlacement);
+    window.addEventListener('scroll', onWindowScroll, true);
     document.addEventListener('pointerdown', onOutsidePointerDown);
     window.addEventListener('pointerup', onWindowPointerUp);
     return () => {
-      window.removeEventListener('resize', updatePlacement);
-      window.removeEventListener('scroll', updatePlacement, true);
+      if (rafId !== null) {
+        window.cancelAnimationFrame(rafId);
+      }
+      window.removeEventListener('resize', schedulePlacement);
+      window.removeEventListener('scroll', onWindowScroll, true);
       document.removeEventListener('pointerdown', onOutsidePointerDown);
       window.removeEventListener('pointerup', onWindowPointerUp);
     };
   }, [hasSuggestions]);
 
+  const updateCtx = useCallback((next: CursorContext | null) => {
+    setCtx((prev) => (isSameCursorContext(prev, next) ? prev : next));
+  }, []);
+
   const refreshCursor = (el: HTMLTextAreaElement) => {
     const pos = el.selectionStart ?? el.value.length;
-    setCtx(analyzeCursor(el.value, pos, allowMacros));
+    updateCtx(analyzeCursor(el.value, pos, allowMacros));
   };
 
   const applySuggestion = (item: SuggestionItem) => {
@@ -605,7 +700,7 @@ export function PromqlEditor({
         el.focus();
         el.setSelectionRange(nextCursor, nextCursor);
         setDismissed(false);
-        setCtx(analyzeCursor(next, nextCursor, allowMacros));
+        updateCtx(analyzeCursor(next, nextCursor, allowMacros));
       }
     });
   };
@@ -623,7 +718,7 @@ export function PromqlEditor({
       if (target) {
         target.focus();
         target.setSelectionRange(nextPos, nextPos);
-        setCtx(analyzeCursor(next, nextPos, allowMacros));
+        updateCtx(analyzeCursor(next, nextPos, allowMacros));
       }
     });
   };
@@ -636,7 +731,7 @@ export function PromqlEditor({
       const el = e.currentTarget;
       const pos = el.selectionStart ?? el.value.length;
       const c = analyzeCursor(el.value, pos, allowMacros);
-      setCtx(c.word ? c : { ...c, word: 'k6_' });
+      updateCtx(c.word ? c : { ...c, word: 'k6_' });
       return;
     }
 
@@ -817,9 +912,9 @@ export function PromqlEditor({
               refreshCursor(e.currentTarget);
             }}
             onKeyUp={(e) => {
-              if (!['ArrowDown', 'ArrowUp', 'Enter', 'Tab', 'Escape'].includes(e.key)) {
-                refreshCursor(e.currentTarget);
-              }
+              if (!CURSOR_MOVEMENT_KEYS.has(e.key)) return;
+              if (suggestions.length > 0 && (e.key === 'ArrowDown' || e.key === 'ArrowUp')) return;
+              refreshCursor(e.currentTarget);
             }}
             onKeyDown={handleKeyDown}
             onChange={(e) => {
@@ -827,7 +922,7 @@ export function PromqlEditor({
               onChange(next);
               setDismissed(false);
               const pos = e.target.selectionStart ?? next.length;
-              setCtx(analyzeCursor(next, pos, allowMacros));
+              updateCtx(analyzeCursor(next, pos, allowMacros));
             }}
             className={cn(
               'block w-full rounded-lg bg-transparent px-3 py-2 font-mono text-[12.5px] leading-[1.55] tracking-[-0.01em] text-slate-900 dark:text-slate-100 placeholder:text-slate-400 dark:placeholder:text-slate-500 focus:outline-none resize-y',
@@ -1055,4 +1150,4 @@ export function PromqlEditor({
       )}
     </div>
   );
-}
+});

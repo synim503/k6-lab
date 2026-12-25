@@ -64,6 +64,21 @@ public class RunApiController {
             "Результат недостоверен"
     );
 
+    private static final int MAX_IMMUTABLE_RUN_META_CACHE = 512;
+    private static final java.util.regex.Pattern CHART_VAR_PATTERN = java.util.regex.Pattern.compile(
+            "\\$\\{([A-Za-z_][A-Za-z0-9_-]*)(?::[^}]*)?}|\\$([A-Za-z_][A-Za-z0-9_]*)|\\[\\[([A-Za-z_][A-Za-z0-9_-]*)(?::[^\\]]*)?]]");
+
+    private record ImmutableRunMeta(long totalSec, double cpuHotThreshold, boolean hasWarmup) {
+    }
+
+    private final Map<Long, ImmutableRunMeta> immutableRunMetaCache = java.util.Collections.synchronizedMap(
+            new LinkedHashMap<>(128, 0.75f, true) {
+                @Override
+                protected boolean removeEldestEntry(Map.Entry<Long, ImmutableRunMeta> eldest) {
+                    return size() > MAX_IMMUTABLE_RUN_META_CACHE;
+                }
+            });
+
     private final RunService runs;
     private final RunViewService runViews;
     private final RunOrchestrator orchestrator;
@@ -82,6 +97,27 @@ public class RunApiController {
     private final CustomChartService customCharts;
     private final ru.k6lab.server.result.ReportService reports;
     private final ru.k6lab.server.settings.SettingsService settings;
+    private org.springframework.jdbc.core.JdbcTemplate jdbc;
+    private com.fasterxml.jackson.databind.ObjectMapper objectMapper;
+    private ru.k6lab.server.generator.GeneratorMetricsService generatorMetrics;
+    private ru.k6lab.server.result.ChartTemplateStore chartTemplateStore;
+    private ru.k6lab.server.result.ChartVariableStore chartVariableStore;
+    private ru.k6lab.server.schedule.ScheduledRunStore scheduledRunStore;
+
+    @org.springframework.beans.factory.annotation.Autowired(required = false)
+    void setExtraDeps(org.springframework.jdbc.core.JdbcTemplate jdbc,
+                      com.fasterxml.jackson.databind.ObjectMapper objectMapper,
+                      ru.k6lab.server.generator.GeneratorMetricsService generatorMetrics,
+                      ru.k6lab.server.result.ChartTemplateStore chartTemplateStore,
+                      ru.k6lab.server.result.ChartVariableStore chartVariableStore,
+                      ru.k6lab.server.schedule.ScheduledRunStore scheduledRunStore) {
+        this.jdbc = jdbc;
+        this.objectMapper = objectMapper;
+        this.generatorMetrics = generatorMetrics;
+        this.chartTemplateStore = chartTemplateStore;
+        this.chartVariableStore = chartVariableStore;
+        this.scheduledRunStore = scheduledRunStore;
+    }
 
     public RunApiController(RunService runs, RunViewService runViews, RunOrchestrator orchestrator,
                             RunEventBroadcaster broadcaster, RunHistoryService history,
@@ -134,15 +170,31 @@ public class RunApiController {
     public record ConclusionPayload(String conclusion, String comment, Map<String, Object> reportConfig) {
     }
 
+    public Map<String, Object> runInit(Long id, Long profile) {
+        return runInit(id, profile, null);
+    }
+
     @GetMapping("/scripts/{id}/run-init")
-    public Map<String, Object> runInit(@PathVariable Long id, @RequestParam(required = false) Long profile) {
+    public Map<String, Object> runInit(@PathVariable Long id,
+                                       @RequestParam(required = false) Long profile,
+                                       @RequestParam(required = false) Long fromRun) {
         Script s = scripts.get(id);
+        ru.k6lab.server.script.ScriptVersion latest = scripts.latest(id).orElse(null);
+        boolean latestHasFiles = latest != null && scripts.hasFiles(latest);
+        List<ru.k6lab.server.load.LoadOperation> baseActiveOps = load.activeOf(latest, load.operations(id)).stream()
+                .filter(ru.k6lab.server.load.LoadOperation::isEnabled)
+                .toList();
         List<Generator> allGens = generators.findAll().stream().sorted(Comparator.comparing(Generator::getName)).toList();
-        RunPlan basePlan = planner.plan(id, s.getGeneratorCount());
+        RunPlan basePlan = planner.plan(s, latest, baseActiveOps, s.getGeneratorCount(), null);
         var profList = profileStore.list(id);
 
         Map<String, Object> detailsByProfile = new LinkedHashMap<>();
-        detailsByProfile.put("", summaryOf("Базовая нагрузка скрипта", basePlan, s.getEnv(), load.profileOperationNames(id).getOrDefault(0L, basePlan.operations().stream().map(o -> o.getName()).toList())));
+        detailsByProfile.put("", summaryOf(
+                "Базовая нагрузка скрипта",
+                basePlan,
+                s.getEnv(),
+                basePlan.operations().stream().map(o -> o.getName()).toList()
+        ));
 
         Long firstValidProfileId = null;
         Map<Long, Integer> genCountByProfile = new LinkedHashMap<>();
@@ -151,8 +203,8 @@ public class RunApiController {
             int effGens = pgc != null && pgc >= 1 ? pgc : Math.max(1, s.getGeneratorCount());
             genCountByProfile.put(p.id(), effGens);
             try {
-                var built = load.fromProfile(id, p);
-                RunPlan pp = planner.plan(id, effGens, built);
+                var built = load.fromProfile(s, latest, p);
+                RunPlan pp = planner.plan(s, latest, baseActiveOps, effGens, built);
                 Map<String, Object> sum = summaryOf(p.name(), pp, built.env(), pp.operations().stream().map(o -> o.getName()).toList());
                 sum.put("generatorCount", effGens);
                 detailsByProfile.put(String.valueOf(p.id()), sum);
@@ -178,9 +230,17 @@ public class RunApiController {
             autoSelected = true;
         }
 
+        List<Run> activeAndQueued = runs.activeAndQueuedRuns();
+        boolean hasActiveRun = activeAndQueued.stream().anyMatch(r -> id.equals(r.getScriptId()));
         Map<Long, Integer> usedSlots = runs.activeAndQueuedSlotsByGenerator();
         Map<String, Object> out = new LinkedHashMap<>();
-        out.put("script", ScriptApiController.toScriptDto(s, s.getGitRepoId() != null ? safeRepo(s.getGitRepoId()) : null));
+        out.put("script", ScriptApiController.toScriptDto(
+                s,
+                s.getGitRepoId() != null ? safeRepo(s.getGitRepoId()) : null,
+                latest,
+                latestHasFiles,
+                hasActiveRun
+        ));
         out.put("defaultCount", s.getGeneratorCount());
         out.put("freeCount", allGens.stream().filter(g -> runs.isGeneratorFreeNow(g, usedSlots)).count());
         out.put("baseOk", basePlan.ok());
@@ -216,7 +276,149 @@ public class RunApiController {
                 "description", f.getDescription(),
                 "changesLoad", f.isChangesLoad()
         )).toList());
+        if (fromRun != null) {
+            Map<String, Object> fromRunDto = buildFromRunDto(fromRun, s);
+            if (fromRunDto != null) {
+                out.put("fromRun", fromRunDto);
+            }
+        }
         return out;
+    }
+
+    private Map<String, Object> buildFromRunDto(Long fromRunId, Script fallbackScript) {
+        Run srcRun;
+        try {
+            srcRun = runs.get(fromRunId);
+        } catch (RuntimeException e) {
+            return null;
+        }
+        if (srcRun == null) {
+            return null;
+        }
+        Map<String, Object> req = srcRun.getRequest() != null ? srcRun.getRequest() : Map.of();
+        RunSnapshot snap = runs.snapshot(srcRun);
+        Long srcScheduleId = parseOptionalLong(req.get("scheduleId"));
+        ru.k6lab.server.schedule.ScheduledRunStore.Item schedItem =
+                (srcScheduleId != null && scheduledRunStore != null)
+                        ? scheduledRunStore.find(srcScheduleId).orElse(null)
+                        : null;
+
+        Long srcProfileId = schedItem != null && schedItem.profileId() != null
+                ? schedItem.profileId()
+                : parseOptionalLong(req.get("loadProfileId"));
+        String srcProfileName = schedItem != null && schedItem.profileName() != null
+                ? schedItem.profileName()
+                : (req.get("loadProfileName") != null ? String.valueOf(req.get("loadProfileName")) : null);
+
+        List<Long> genIds = new ArrayList<>(runs.generatorsOf(srcRun.getId()).stream()
+                .map(ru.k6lab.server.run.RunGenerator::getGeneratorId)
+                .filter(java.util.Objects::nonNull)
+                .distinct()
+                .sorted()
+                .toList());
+        if (genIds.isEmpty() && req.get("generators") instanceof List<?> sel) {
+            for (Object item : sel) {
+                if (item instanceof Map<?, ?> m && m.get("id") instanceof Number num) {
+                    long gid = num.longValue();
+                    if (!genIds.contains(gid)) {
+                        genIds.add(gid);
+                    }
+                }
+            }
+            genIds.sort(Comparator.naturalOrder());
+        }
+        if (genIds.isEmpty() && schedItem != null && schedItem.generatorIds() != null) {
+            genIds.addAll(schedItem.generatorIds());
+        }
+
+        boolean poolMode = schedItem != null ? schedItem.isPool() : Boolean.TRUE.equals(req.get("poolMode"));
+        int genCount = (schedItem != null && schedItem.generatorCount() != null && schedItem.generatorCount() >= 1)
+                ? schedItem.generatorCount()
+                : (req.get("generatorCount") instanceof Number gn && gn.intValue() >= 1
+                        ? gn.intValue()
+                        : (!genIds.isEmpty() ? genIds.size() : Math.max(1, fallbackScript.getGeneratorCount())));
+
+        Map<String, String> srcEnv = (schedItem != null && schedItem.env() != null)
+                ? schedItem.env()
+                : (snap != null && snap.env() != null ? snap.env() : Map.of());
+
+        Map<String, Double> intensityMap = new LinkedHashMap<>();
+        if (schedItem != null && schedItem.intensity() != null && !schedItem.intensity().isEmpty()) {
+            intensityMap.putAll(schedItem.intensity());
+        } else if (req.get("intensityPct") instanceof Map<?, ?> rawInt) {
+            rawInt.forEach((k, v) -> {
+                if (k != null && v instanceof Number num) {
+                    intensityMap.put(String.valueOf(k), num.doubleValue());
+                }
+            });
+        }
+
+        List<String> flagsList = new ArrayList<>();
+        if (schedItem != null && schedItem.k6Flags() != null && !schedItem.k6Flags().isEmpty()) {
+            flagsList.addAll(schedItem.k6Flags());
+        } else if (req.get("k6Flags") instanceof List<?> rawFlags) {
+            for (Object f : rawFlags) {
+                if (f != null) {
+                    flagsList.add(String.valueOf(f));
+                }
+            }
+        }
+        String httpDebug = "none";
+        if (flagsList.contains(K6Flag.HTTP_DEBUG_FULL.name())) {
+            httpDebug = "full";
+        } else if (flagsList.contains(K6Flag.HTTP_DEBUG.name())) {
+            httpDebug = "headers";
+        }
+
+        Map<String, Object> liveMap = null;
+        if (schedItem != null && schedItem.liveControl() != null && !schedItem.liveControl().isEmpty()) {
+            liveMap = new LinkedHashMap<>(schedItem.liveControl());
+            liveMap.putIfAbsent("enabled", true);
+        } else if (req.get(RunService.LIVE_KEY) instanceof Map<?, ?> rawLive && !rawLive.isEmpty()) {
+            liveMap = new LinkedHashMap<>();
+            liveMap.put("enabled", true);
+            if (rawLive.get("startPct") instanceof Number n) liveMap.put("startPct", n.doubleValue());
+            if (rawLive.get("maxPct") instanceof Number n) liveMap.put("maxPct", n.doubleValue());
+        }
+
+        Map<String, Object> m = new LinkedHashMap<>();
+        m.put("id", srcRun.getId());
+        m.put("scriptId", srcRun.getScriptId());
+        m.put("versionId", srcRun.getScriptVersionId());
+        m.put("scriptVersionId", srcRun.getScriptVersionId());
+        m.put("profileId", srcProfileId);
+        m.put("loadProfileId", srcProfileId);
+        m.put("profileName", srcProfileName);
+        m.put("loadProfileName", srcProfileName);
+        m.put("poolMode", poolMode);
+        m.put("generatorCount", genCount);
+        m.put("generatorIds", poolMode ? List.of() : genIds);
+        m.put("assignedGeneratorIds", genIds);
+        m.put("scheduleId", srcScheduleId);
+        m.put("shiftForward", schedItem == null || schedItem.shiftForward());
+        m.put("env", srcEnv);
+        m.put("envText", LoadForm.formatKv(srcEnv));
+        m.put("hasScheduleEnv", schedItem != null && schedItem.env() != null);
+        m.put("intensityPct", intensityMap);
+        m.put("k6Flags", flagsList);
+        m.put("httpDebug", httpDebug);
+        m.put("liveControl", liveMap);
+        m.put("reportConfig", srcRun.getReportConfig());
+        return m;
+    }
+
+    private static Long parseOptionalLong(Object val) {
+        if (val instanceof Number n) {
+            return n.longValue();
+        }
+        if (val instanceof String s && !s.isBlank()) {
+            try {
+                return Long.parseLong(s.strip());
+            } catch (NumberFormatException ignored) {
+                return null;
+            }
+        }
+        return null;
     }
 
     @PostMapping("/scripts/{id}/run")
@@ -400,53 +602,97 @@ public class RunApiController {
         return Map.of("runs", comparison.compare(parsedIds));
     }
 
+    public Map<String, Object> runDetail(Long id) {
+        return runDetail(id, false);
+    }
+
     @GetMapping("/runs/{id:\\d+}")
-    public Map<String, Object> runDetail(@PathVariable Long id) {
+    public Map<String, Object> runDetail(@PathVariable Long id,
+                                         @RequestParam(defaultValue = "false") boolean lite) {
+        if (lite) {
+            ImmutableRunMeta cachedMeta = immutableRunMetaCache.get(id);
+            if (cachedMeta != null && jdbc != null && generatorMetrics != null) {
+                return buildLiteRunDetailFromJdbc(id, cachedMeta);
+            }
+        }
         RunViewService.RunView rv = runViews.view(id);
         Run r = rv.run();
+        cacheImmutableRunMeta(r, rv);
+
         Map<String, Object> runDto = DashboardApiController.toRunViewDto(rv);
         Map<String, Object> reportCfg = r.getReportConfig();
         runDto.put("initSec", r.getInitSec());
         runDto.put("k6Flags", r.getRequest() != null ? r.getRequest().get("k6Flags") : null);
-        runDto.put("baselineRunId", runs.findBaselineRunId(r));
+        if (!lite) {
+            runDto.put("baselineRunId", runs.findBaselineRunId(r));
+        }
         runDto.put("isExternallyControlled", rv.canControl());
         runDto.put("liveControl", liveControlDto(r, rv.steps(), orchestrator.liveOpRates(r.getId())));
         runDto.put("reportConfig", reportCfg);
 
-        String grafanaUrl = null;
-        String tpl = settings.get(ru.k6lab.server.settings.SettingsService.GRAFANA_URL_TPL, "");
-        if (!tpl.isBlank() && r.getStartedAt() != null) {
-            Instant end = r.getFinishedAt() != null ? r.getFinishedAt() : Instant.now().plusSeconds(60);
-            grafanaUrl = ru.k6lab.core.util.PromQlTemplate.renderUrl(tpl, r.getStartedAt(), end, r.getId());
-        }
+        String grafanaUrl = buildGrafanaUrl(r);
 
         Map<String, Object> out = new LinkedHashMap<>();
         out.put("run", runDto);
         out.put("reportConfig", reportCfg);
-        out.put("snapshot", rv.snapshot());
+        if (!lite) {
+            out.put("snapshot", rv.snapshot());
+        }
         out.put("steps", rv.steps());
-        out.put("k6Config", r.getK6Config());
+        if (!lite) {
+            out.put("k6Config", r.getK6Config());
+        }
         out.put("conclusion", r.getConclusion());
         out.put("conclusionComment", r.getConclusionComment());
         out.put("failurePolicyTitle", r.getFailurePolicy().getTitle());
         out.put("grafanaUrl", grafanaUrl);
-        out.put("envRows", ru.k6lab.server.result.ReportFormat.envRows(rv.snapshot().env(), r.getK6Config()));
-        out.put("customChecksConfig", results.getEffectiveCustomChecks(r, rv.snapshot()).stream().map(cc -> {
-            Map<String, Object> cm = new LinkedHashMap<>();
-            cm.put("name", cc.name());
-            cm.put("promql", cc.promql());
-            cm.put("thresholdText", cc.observationOnly() ? "—" : cc.formatThreshold());
-            cm.put("stepSla", cc.stepSla());
-            cm.put("autoStop", cc.autoStop());
-            cm.put("agg", cc.normalizedAgg());
-            cm.put("aggTitle", cc.aggTitle());
-            cm.put("aggShort", cc.aggShortTitle());
-            if (cc.sourceId() != null) {
-                cm.put("sourceId", cc.sourceId());
-            }
-            return cm;
-        }).toList());
-        out.put("generators", rv.generators().stream().map(gv -> {
+        if (!lite) {
+            out.put("envRows", ru.k6lab.server.result.ReportFormat.envRows(rv.snapshot().env(), r.getK6Config()));
+            out.put("customChecksConfig", results.getEffectiveCustomChecks(r, rv.snapshot()).stream().map(cc -> {
+                Map<String, Object> cm = new LinkedHashMap<>();
+                cm.put("name", cc.name());
+                cm.put("promql", cc.promql());
+                cm.put("thresholdText", cc.observationOnly() ? "—" : cc.formatThreshold());
+                cm.put("stepSla", cc.stepSla());
+                cm.put("autoStop", cc.autoStop());
+                cm.put("agg", cc.normalizedAgg());
+                cm.put("aggTitle", cc.aggTitle());
+                cm.put("aggShort", cc.aggShortTitle());
+                if (cc.sourceId() != null) {
+                    cm.put("sourceId", cc.sourceId());
+                }
+                return cm;
+            }).toList());
+        }
+        out.put("generators", mapRunGenerators(rv.generators()));
+        return out;
+    }
+
+    private void cacheImmutableRunMeta(Run r, RunViewService.RunView rv) {
+        if (r == null || r.getId() == null) {
+            return;
+        }
+        double hotThreshold = 80.0;
+        RunSnapshot snap = rv.snapshot();
+        Object rawMaxCpu = (snap != null && snap.stopCriteria() != null) ? snap.stopCriteria().get("maxCpuPct") : null;
+        if (rawMaxCpu instanceof Number n && n.doubleValue() > 0) {
+            hotThreshold = n.doubleValue();
+        }
+        boolean hasWarmup = snap != null && snap.warmup() != null;
+        immutableRunMetaCache.put(r.getId(), new ImmutableRunMeta(rv.totalSec(), hotThreshold, hasWarmup));
+    }
+
+    private String buildGrafanaUrl(Run r) {
+        String tpl = settings.get(ru.k6lab.server.settings.SettingsService.GRAFANA_URL_TPL, "");
+        if (!tpl.isBlank() && r.getStartedAt() != null) {
+            Instant end = r.getFinishedAt() != null ? r.getFinishedAt() : Instant.now().plusSeconds(60);
+            return ru.k6lab.core.util.PromQlTemplate.renderUrl(tpl, r.getStartedAt(), end, r.getId());
+        }
+        return null;
+    }
+
+    private static List<Map<String, Object>> mapRunGenerators(List<RunViewService.GenView> generators) {
+        return generators.stream().map(gv -> {
             Map<String, Object> m = new LinkedHashMap<>();
             m.put("id", gv.rg().getId());
             m.put("generatorId", gv.rg().getGeneratorId());
@@ -467,7 +713,146 @@ public class RunApiController {
             m.put("dropped", gv.live() != null ? gv.live().dropped() : gv.rg().getLastDropped());
             m.put("prepareError", gv.rg().getPrepareError());
             return m;
-        }).toList());
+        }).toList();
+    }
+
+    @SuppressWarnings("unchecked")
+    private Map<String, Object> buildLiteRunDetailFromJdbc(Long id, ImmutableRunMeta meta) {
+        List<Run> rows = jdbc.query("""
+                select id, script_id, script_name, script_version_id, status, baseline, degraded, thresholds_failed,
+                       failure_policy, stop_reason, error, request::text as req_json,
+                       queued_at, planned_start_at, started_at, init_sec, finished_at,
+                       conclusion, conclusion_comment, created_by
+                from run
+                where id = ?
+                """, (rs, rn) -> {
+            Run r = new Run();
+            r.setId(rs.getLong("id"));
+            long sid = rs.getLong("script_id");
+            r.setScriptId(rs.wasNull() ? null : sid);
+            r.setScriptName(rs.getString("script_name"));
+            long svid = rs.getLong("script_version_id");
+            r.setScriptVersionId(rs.wasNull() ? null : svid);
+            r.setStatus(RunStatus.valueOf(rs.getString("status")));
+            r.setBaseline(rs.getBoolean("baseline"));
+            r.setDegraded(rs.getBoolean("degraded"));
+            r.setThresholdsFailed(rs.getBoolean("thresholds_failed"));
+            String fp = rs.getString("failure_policy");
+            if (fp != null && !fp.isBlank()) {
+                r.setFailurePolicy(Run.FailurePolicy.valueOf(fp));
+            }
+            r.setStopReason(rs.getString("stop_reason"));
+            r.setError(rs.getString("error"));
+            String reqJson = rs.getString("req_json");
+            if (reqJson != null && !reqJson.isBlank() && objectMapper != null) {
+                try {
+                    Map<String, Object> parsed = objectMapper.readValue(reqJson, Map.class);
+                    if (parsed != null) {
+                        r.setRequest(parsed);
+                    }
+                } catch (Exception ignored) {
+                }
+            }
+            java.sql.Timestamp qa = rs.getTimestamp("queued_at");
+            java.sql.Timestamp pa = rs.getTimestamp("planned_start_at");
+            java.sql.Timestamp sa = rs.getTimestamp("started_at");
+            java.sql.Timestamp fa = rs.getTimestamp("finished_at");
+            if (qa != null) r.setQueuedAt(qa.toInstant());
+            if (pa != null) r.setPlannedStartAt(pa.toInstant());
+            if (sa != null) r.setStartedAt(sa.toInstant());
+            int initVal = rs.getInt("init_sec");
+            r.setInitSec(rs.wasNull() ? null : initVal);
+            if (fa != null) r.setFinishedAt(fa.toInstant());
+            r.setConclusion(rs.getString("conclusion"));
+            r.setConclusionComment(rs.getString("conclusion_comment"));
+            r.setCreatedBy(rs.getString("created_by"));
+            return r;
+        }, id);
+        if (rows.isEmpty()) {
+            throw new IllegalArgumentException("Запуск не найден");
+        }
+        Run r = rows.get(0);
+        List<ru.k6lab.server.run.RunStep> steps = runs.stepsOf(id);
+        List<ru.k6lab.server.run.RunGenerator> assignedGens = runs.generatorsOf(id);
+        var live = orchestrator.liveGenerators(id);
+        Instant viewNow = Instant.now();
+        boolean showLiveTelemetry = !r.getStatus().isTerminal() && r.getStatus() != RunStatus.QUEUED;
+        double hotThreshold = meta.cpuHotThreshold();
+        List<RunViewService.GenView> genViews = assignedGens.stream().map(rg -> {
+            var lg = live.stream()
+                    .filter(l -> l.generatorId() == (rg.getGeneratorId() == null ? -1 : rg.getGeneratorId()))
+                    .findFirst()
+                    .orElse(null);
+            boolean genOffline = lg != null && lg.offline();
+            var m = (showLiveTelemetry && !genOffline && rg.getGeneratorId() != null)
+                    ? generatorMetrics.latest(rg.getGeneratorId())
+                    : null;
+            boolean fresh = m != null && m.ts() != null && Math.abs(java.time.Duration.between(m.ts(), viewNow).getSeconds()) <= 45;
+            Double cpu = fresh ? m.hb().cpuPct() : null;
+            Double mem = (!fresh || m.hb().ramTotalBytes() == 0) ? null : 100.0 * m.hb().ramUsedBytes() / m.hb().ramTotalBytes();
+            return new RunViewService.GenView(rg, lg, cpu, mem, cpu != null && cpu > hotThreshold, genOffline);
+        }).toList();
+
+        long total = meta.totalSec();
+        long elapsed = 0;
+        Integer current = null;
+        String phase = null;
+        boolean initializing = false;
+        long initElapsed = 0;
+        boolean promConfigured = settings.prometheus().configured();
+        if (r.getPlannedStartAt() != null && !r.getStatus().isTerminal() && r.getStatus() != RunStatus.QUEUED) {
+            Instant now = Instant.now();
+            elapsed = Math.max(0, java.time.Duration.between(r.getPlannedStartAt(), now).getSeconds());
+            boolean loadSeen = live.stream().anyMatch(l -> l.vus() > 0 || l.iterations() > 0);
+            if (r.getStatus() == RunStatus.RUNNING && r.getInitSec() == null && elapsed >= 15 && promConfigured && !loadSeen) {
+                initializing = true;
+                initElapsed = elapsed;
+                elapsed = 0;
+            }
+            for (ru.k6lab.server.run.RunStep s : steps) {
+                if (!now.isBefore(s.getRampStartAt()) && now.isBefore(s.getHoldEndAt())) {
+                    current = s.getStepNo();
+                    phase = initializing
+                            ? "инициализация скрипта"
+                            : now.isBefore(s.getHoldStartAt())
+                                    ? (meta.hasWarmup() && s.getStepNo() == 1 ? "прогрев" : "разгон")
+                                    : "удержание";
+                }
+            }
+        } else if (r.getStartedAt() != null && r.getFinishedAt() != null) {
+            elapsed = java.time.Duration.between(
+                    r.getPlannedStartAt() != null ? r.getPlannedStartAt() : r.getStartedAt(),
+                    r.getFinishedAt()
+            ).getSeconds();
+        }
+        int pct = total <= 0 ? 0 : (int) Math.min(100, Math.round(100.0 * elapsed / total));
+        if (r.getStatus() == RunStatus.FINISHED) {
+            pct = 100;
+        }
+        boolean active = r.getStatus().isActive() || r.getStatus() == RunStatus.QUEUED;
+        boolean canControl = r.getStatus() == RunStatus.RUNNING && orchestrator.supportsControl(id);
+        RunViewService.RunView rv = new RunViewService.RunView(
+                r, RunSnapshot.EMPTY, genViews, steps, current, phase, elapsed, total, pct,
+                active, canControl, orchestrator.isActive(id), initializing, initElapsed
+        );
+
+        Map<String, Object> runDto = DashboardApiController.toRunViewDto(rv);
+        Map<String, Object> reportCfg = r.getReportConfig();
+        runDto.put("initSec", r.getInitSec());
+        runDto.put("k6Flags", r.getRequest() != null ? r.getRequest().get("k6Flags") : null);
+        runDto.put("isExternallyControlled", rv.canControl());
+        runDto.put("liveControl", liveControlDto(r, steps, orchestrator.liveOpRates(id)));
+        runDto.put("reportConfig", reportCfg);
+
+        Map<String, Object> out = new LinkedHashMap<>();
+        out.put("run", runDto);
+        out.put("reportConfig", reportCfg);
+        out.put("steps", steps);
+        out.put("conclusion", r.getConclusion());
+        out.put("conclusionComment", r.getConclusionComment());
+        out.put("failurePolicyTitle", r.getFailurePolicy().getTitle());
+        out.put("grafanaUrl", buildGrafanaUrl(r));
+        out.put("generators", mapRunGenerators(genViews));
         return out;
     }
 
@@ -712,7 +1097,9 @@ public class RunApiController {
         ru.k6lab.server.result.ChartStyle.SortBy effSort = parseSortByParam(sort);
         ru.k6lab.server.result.ChartStyle.SortDir effDir = parseSortDirParam(dir);
 
+        ru.k6lab.server.result.ReportConfig reportCfg = ru.k6lab.server.result.ReportConfig.fromRun(run);
         List<Map<String, Object>> charts = List.of();
+        List<Map<String, Object>> chartsMeta;
         if (includeCharts && data != null && data.prometheusOk()) {
             try {
                 var imgs = reports.allChartsForEditor(run, snap, data, effAbs, effSort, effDir, effSkip, fromOffset, toOffset);
@@ -728,6 +1115,17 @@ public class RunApiController {
                 // графики не должны ронять экран итогов (например, на сервере без шрифтов для headless AWT)
                 org.slf4j.LoggerFactory.getLogger(RunApiController.class).warn("Run {}: графики отчёта не построены: {}", id, e.toString());
             }
+            chartsMeta = !charts.isEmpty()
+                    ? charts.stream().map(cm -> {
+                        Map<String, Object> mm = new LinkedHashMap<>();
+                        mm.put("category", cm.get("category"));
+                        mm.put("title", cm.get("title"));
+                        mm.put("included", cm.get("included"));
+                        return mm;
+                    }).toList()
+                    : buildChartsMeta(run, snap, data, reportCfg);
+        } else {
+            chartsMeta = buildChartsMeta(run, snap, data, reportCfg);
         }
 
         Map<String, Object> maxMeta = null;
@@ -761,7 +1159,7 @@ public class RunApiController {
         out.put("terminal", terminal);
         out.put("livePreview", livePreview);
         out.put("defaultTitle", ru.k6lab.server.result.ReportService.defaultTitle(run));
-        out.put("reportConfig", ru.k6lab.server.result.ReportConfig.fromRun(run).toMap());
+        out.put("reportConfig", reportCfg.toMap());
         out.put("reportWindow", winDto);
         out.put("warmupSec", warmSec);
         out.put("conclusions", CONCLUSIONS);
@@ -770,7 +1168,148 @@ public class RunApiController {
         out.put("data", data);
         out.put("maxSummary", maxMeta);
         out.put("charts", charts);
+        out.put("chartsMeta", chartsMeta);
         return out;
+    }
+
+    /**
+     * Формирует легковесный список заголовков и категорий графиков прогона без выполнения PromQL и Java2D рендера PNG
+     * (для конструктора экспорта отчёта при {@code includeCharts=false}).
+     */
+    private List<Map<String, Object>> buildChartsMeta(Run run, RunSnapshot snap, ResultData data,
+                                                      ru.k6lab.server.result.ReportConfig cfg) {
+        List<Map<String, Object>> out = new ArrayList<>();
+        List<String> k6Ops = new ArrayList<>();
+        if (snap != null && snap.operations() != null) {
+            for (RunSnapshot.OpInfo op : snap.operations()) {
+                if (op != null && op.enabled() && op.name() != null && !op.name().isBlank()) {
+                    k6Ops.add(op.name());
+                }
+            }
+        }
+        if (k6Ops.isEmpty() && data != null && data.steps() != null) {
+            for (ResultData.StepRow s : data.steps()) {
+                if (s != null && s.ops() != null && !s.ops().isEmpty()) {
+                    for (ResultData.OpRow op : s.ops()) {
+                        if (op != null && op.operation() != null && !op.operation().isBlank()) {
+                            k6Ops.add(op.operation());
+                        }
+                    }
+                    break;
+                }
+            }
+        }
+        if (!k6Ops.isEmpty()) {
+            out.add(chartMetaEntry("k6", "Интенсивность: факт и план", cfg));
+            for (String op : k6Ops) {
+                out.add(chartMetaEntry("k6", "Время ответа: " + op, cfg));
+            }
+            out.add(chartMetaEntry("k6", "Ошибки", cfg));
+        }
+
+        if (data != null && data.isStepTest() && data.steps() != null) {
+            List<ResultData.StepRow> executedSteps = data.steps().stream()
+                    .filter(s -> !"NOT_RUN".equals(s.status()) && s.ops() != null && !s.ops().isEmpty())
+                    .toList();
+            if (executedSteps.size() >= 2) {
+                List<String> stepOps = executedSteps.get(0).ops().stream()
+                        .map(ResultData.OpRow::operation)
+                        .filter(n -> n != null && !n.isBlank())
+                        .toList();
+                for (String op : stepOps) {
+                    out.add(chartMetaEntry("steps", "Время ответа: " + op, cfg));
+                }
+                out.add(chartMetaEntry("steps", "Выполнение плана по интенсивности", cfg));
+                out.add(chartMetaEntry("steps", "Ошибки", cfg));
+            }
+        }
+
+        java.util.Set<String> existingCustomLower = new java.util.HashSet<>();
+        if (run != null && run.getScriptId() != null && chartTemplateStore != null) {
+            Map<String, String> scriptVars = chartVariableStore != null
+                    ? chartVariableStore.map(run.getScriptId())
+                    : Map.of();
+            for (ru.k6lab.server.result.ChartTemplateStore.Template t : chartTemplateStore.enabled(run.getScriptId())) {
+                Map<String, String> mergedVars = new LinkedHashMap<>(scriptVars);
+                if (t.variables() != null) {
+                    mergedVars.putAll(t.variables());
+                }
+                String renderedTitle = renderChartTitle(t.name(), mergedVars);
+                existingCustomLower.add(t.name().strip().toLowerCase(java.util.Locale.ROOT));
+                existingCustomLower.add(renderedTitle.strip().toLowerCase(java.util.Locale.ROOT));
+                out.add(chartMetaEntry("custom", renderedTitle, cfg));
+            }
+        }
+
+        List<ru.k6lab.core.analysis.StepAnalysis.CustomCheck> effectiveChecks = results.getEffectiveCustomChecks(run, snap);
+        if (!effectiveChecks.isEmpty()) {
+            Map<String, String> runVars = results.varsForRun(run, snap);
+            for (ru.k6lab.core.analysis.StepAnalysis.CustomCheck cc : effectiveChecks) {
+                if (cc == null || cc.promql() == null || cc.promql().isBlank()) {
+                    continue;
+                }
+                String renderedTitle = renderChartTitle(cc.name(), runVars);
+                if (existingCustomLower.contains(renderedTitle.strip().toLowerCase(java.util.Locale.ROOT))) {
+                    continue;
+                }
+                String chartTitle = cc.observationOnly()
+                        ? renderedTitle
+                        : renderedTitle + " (SLA " + cc.formatThreshold() + ")";
+                out.add(chartMetaEntry("sla", chartTitle, cfg));
+            }
+        }
+        return out;
+    }
+
+    private static Map<String, Object> chartMetaEntry(String category, String title,
+                                                      ru.k6lab.server.result.ReportConfig cfg) {
+        Map<String, Object> cm = new LinkedHashMap<>();
+        cm.put("category", category);
+        cm.put("title", title);
+        cm.put("included", cfg == null || cfg.isChartIncluded(title));
+        return cm;
+    }
+
+    private static String renderChartTitle(String rawName, Map<String, String> vars) {
+        if (rawName == null || rawName.isEmpty()) {
+            return "";
+        }
+        if (vars == null || vars.isEmpty() || (rawName.indexOf('$') < 0 && !rawName.contains("[["))) {
+            return rawName;
+        }
+        Map<String, String> shown = new LinkedHashMap<>();
+        vars.forEach((k, v) -> {
+            if (k != null && v != null && !v.contains("{")) {
+                shown.put(k, (".*".equals(v) || "$__all".equals(v)) ? "все" : v);
+            }
+        });
+        String cur = rawName;
+        for (int pass = 0; pass < 2; pass++) {
+            java.util.regex.Matcher m = CHART_VAR_PATTERN.matcher(cur);
+            StringBuilder sb = new StringBuilder();
+            boolean changed = false;
+            while (m.find()) {
+                String name = m.group(1) != null ? m.group(1) : (m.group(2) != null ? m.group(2) : m.group(3));
+                String rep = null;
+                if ("__all".equals(name)) {
+                    rep = "все";
+                } else if (name != null && shown.containsKey(name)) {
+                    rep = shown.get(name);
+                }
+                if (rep != null) {
+                    m.appendReplacement(sb, java.util.regex.Matcher.quoteReplacement(rep));
+                    changed = true;
+                } else {
+                    m.appendReplacement(sb, java.util.regex.Matcher.quoteReplacement(m.group()));
+                }
+            }
+            m.appendTail(sb);
+            cur = sb.toString();
+            if (!changed || (cur.indexOf('$') < 0 && !cur.contains("[["))) {
+                break;
+            }
+        }
+        return cur;
     }
 
     @PostMapping("/runs/{id}/conclusion")

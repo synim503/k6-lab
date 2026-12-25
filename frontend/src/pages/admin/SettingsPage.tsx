@@ -36,6 +36,7 @@ import {
 } from '@/components/ui/primitives';
 import { PromSourcesCard } from '@/components/admin/PromSourcesCard';
 import { HttpsTlsCard } from '@/components/admin/HttpsTlsCard';
+import { PROM_SOURCES_QUERY_KEY } from '@/components/ui/PromSourceSelect';
 import { useUnsavedChangesGuard } from '@/hooks/useUnsavedChangesGuard';
 
 interface DiagStep {
@@ -96,6 +97,7 @@ interface SettingsResponse {
 }
 
 type SettingsTab = 'prom' | 'https' | 'reports' | 'storage';
+type SettingsSectionKey = 'prom' | 'charts' | 'names' | 'limits';
 
 function normalizeSettingsTab(raw: string | null): SettingsTab {
   if (raw === 'https') return 'https';
@@ -108,12 +110,18 @@ export function SettingsPage() {
   const qc = useQueryClient();
   const [searchParams, setSearchParams] = useSearchParams();
   const [tab, setTab] = useState<SettingsTab>(() => normalizeSettingsTab(searchParams.get('tab')));
+  const [httpsVisited, setHttpsVisited] = useState<boolean>(
+    () => normalizeSettingsTab(searchParams.get('tab')) === 'https'
+  );
   const hydratedRef = useRef(false);
   const [hydrated, setHydrated] = useState(false);
 
   useEffect(() => {
     const nextTab = normalizeSettingsTab(searchParams.get('tab'));
     setTab((prev) => (prev === nextTab ? prev : nextTab));
+    if (nextTab === 'https') {
+      setHttpsVisited(true);
+    }
   }, [searchParams]);
 
   // Prometheus state
@@ -157,7 +165,7 @@ export function SettingsPage() {
 
   const { data, isLoading } = useQuery<SettingsResponse>({
     queryKey: ['settings'],
-    queryFn: () => apiFetch('/api/v1/settings'),
+    queryFn: ({ signal }) => apiFetch('/api/v1/settings', { signal }),
     refetchInterval: (query) => (query.state.data?.diagnostics?.running ? 1500 : false),
     refetchIntervalInBackground: false,
   });
@@ -362,7 +370,21 @@ export function SettingsPage() {
     applyNamesFromServer,
   ]);
 
+  const invalidateDependentsSelectively = useCallback(
+    (changedSections: ReadonlySet<SettingsSectionKey>) => {
+      if (changedSections.has('prom')) {
+        qc.invalidateQueries({ queryKey: PROM_SOURCES_QUERY_KEY });
+      }
+      if (changedSections.has('charts') || changedSections.has('names')) {
+        qc.invalidateQueries({ queryKey: ['script-charts'] });
+        qc.invalidateQueries({ queryKey: ['script-load'] });
+      }
+    },
+    [qc]
+  );
+
   const syncSectionAfterSave = async (
+    sectionKey: SettingsSectionKey,
     applySection: (d: SettingsResponse) => void,
     dirtyRefToClear: MutableRefObject<boolean>,
     res?: any
@@ -381,30 +403,68 @@ export function SettingsPage() {
         qc.invalidateQueries({ queryKey: ['settings'] });
       }
     }
-    qc.invalidateQueries({ queryKey: ['script-charts'] });
-    qc.invalidateQueries({ queryKey: ['script-load'] });
+    invalidateDependentsSelectively(new Set([sectionKey]));
   };
 
+  const postPromSettings = () =>
+    apiFetch('/api/v1/settings/prometheus', {
+      method: 'POST',
+      body: {
+        rwUrl: rwUrl.trim(),
+        queryUrl: queryUrl.trim(),
+        authType,
+        user: promUser.trim(),
+        secret: promSecret || null,
+        grafanaUrlTpl: grafanaUrlTpl.trim(),
+        histogramMode,
+        pushIntervalSec: Number(pushIntervalSec) || 10,
+      },
+    });
+
+  const postChartSettings = () =>
+    apiFetch('/api/v1/settings/report-charts', {
+      method: 'POST',
+      body: {
+        theme,
+        width: Number(width) || 1100,
+        height: Number(height) || 360,
+        legend,
+        stats,
+        maxLegend: Number(maxLegend) || 12,
+        absoluteTime,
+        autoWidth,
+        sortBy,
+        sortDir,
+        skipWarmup,
+      },
+    });
+
+  const postLimitsSettings = () =>
+    apiFetch('/api/v1/settings/limits', {
+      method: 'POST',
+      body: {
+        logLinesPerSec: Number(logLinesPerSec) || 200,
+        retentionLogDays: Number(retentionLogDays) || 30,
+        retentionMetricsDays: Number(retentionMetricsDays) || 7,
+        allowMetrics,
+        onlyNeededHistograms,
+        urlNameTag,
+      },
+    });
+
+  const postNamesSettings = () =>
+    apiFetch('/api/v1/settings/metric-names', {
+      method: 'POST',
+      body: { json: metricNamesJson },
+    });
+
   const promMut = useMutation({
-    mutationFn: () =>
-      apiFetch('/api/v1/settings/prometheus', {
-        method: 'POST',
-        body: {
-          rwUrl: rwUrl.trim(),
-          queryUrl: queryUrl.trim(),
-          authType,
-          user: promUser.trim(),
-          secret: promSecret || null,
-          grafanaUrlTpl: grafanaUrlTpl.trim(),
-          histogramMode,
-          pushIntervalSec: Number(pushIntervalSec) || 10,
-        },
-      }),
+    mutationFn: postPromSettings,
     onSuccess: async (res) => {
       toast.success('Параметры Prometheus сохранены');
       setPromSecret('');
       setShowPromSecret(false);
-      await syncSectionAfterSave(applyPromFromServer, isPromDirtyRef, res);
+      await syncSectionAfterSave('prom', applyPromFromServer, isPromDirtyRef, res);
     },
     onError: (e: Error) => toast.error(e.message),
   });
@@ -451,26 +511,10 @@ export function SettingsPage() {
   });
 
   const chartMut = useMutation({
-    mutationFn: () =>
-      apiFetch('/api/v1/settings/report-charts', {
-        method: 'POST',
-        body: {
-          theme,
-          width: Number(width) || 1100,
-          height: Number(height) || 360,
-          legend,
-          stats,
-          maxLegend: Number(maxLegend) || 12,
-          absoluteTime,
-          autoWidth,
-          sortBy,
-          sortDir,
-          skipWarmup,
-        },
-      }),
+    mutationFn: postChartSettings,
     onSuccess: async (res) => {
       toast.success('Параметры рендеринга отчётов сохранены');
-      await syncSectionAfterSave(applyChartsFromServer, isChartsDirtyRef, res);
+      await syncSectionAfterSave('charts', applyChartsFromServer, isChartsDirtyRef, res);
     },
     onError: (e: Error) => toast.error(e.message),
   });
@@ -479,40 +523,25 @@ export function SettingsPage() {
     mutationFn: () => apiFetch('/api/v1/settings/report-charts/reset', { method: 'POST' }),
     onSuccess: async (res) => {
       toast.success('Стиль графиков сброшен к значениям по умолчанию');
-      await syncSectionAfterSave(applyChartsFromServer, isChartsDirtyRef, res);
+      await syncSectionAfterSave('charts', applyChartsFromServer, isChartsDirtyRef, res);
     },
     onError: (e: Error) => toast.error(e.message),
   });
 
   const limitsMut = useMutation({
-    mutationFn: () =>
-      apiFetch('/api/v1/settings/limits', {
-        method: 'POST',
-        body: {
-          logLinesPerSec: Number(logLinesPerSec) || 200,
-          retentionLogDays: Number(retentionLogDays) || 30,
-          retentionMetricsDays: Number(retentionMetricsDays) || 7,
-          allowMetrics,
-          onlyNeededHistograms,
-          urlNameTag,
-        },
-      }),
+    mutationFn: postLimitsSettings,
     onSuccess: async (res) => {
       toast.success('Параметры хранения и фильтрации сохранены');
-      await syncSectionAfterSave(applyLimitsFromServer, isLimitsDirtyRef, res);
+      await syncSectionAfterSave('limits', applyLimitsFromServer, isLimitsDirtyRef, res);
     },
     onError: (e: Error) => toast.error(e.message),
   });
 
   const namesMut = useMutation({
-    mutationFn: () =>
-      apiFetch('/api/v1/settings/metric-names', {
-        method: 'POST',
-        body: { json: metricNamesJson },
-      }),
+    mutationFn: postNamesSettings,
     onSuccess: async (res) => {
       toast.success('Словарь названий метрик сохранён');
-      await syncSectionAfterSave(applyNamesFromServer, isNamesDirtyRef, res);
+      await syncSectionAfterSave('names', applyNamesFromServer, isNamesDirtyRef, res);
     },
     onError: (e: Error) => toast.error(e.message),
   });
@@ -520,6 +549,9 @@ export function SettingsPage() {
   const handleSelectTab = useCallback(
     (next: SettingsTab) => {
       setTab(next);
+      if (next === 'https') {
+        setHttpsVisited(true);
+      }
       setSearchParams(
         (prev) => {
           const sp = new URLSearchParams(prev);
@@ -542,14 +574,77 @@ export function SettingsPage() {
       toast.error(`Словарь метрик: ${metricNamesError}`);
       return;
     }
+
+    const dirtyProm = isPromDirty;
+    const dirtyCharts = isChartsDirty;
+    const dirtyNames = isNamesDirty;
+    const dirtyLimits = isLimitsDirty;
+
+    const tasks: Promise<{ key: SettingsSectionKey; res: any }>[] = [];
+    if (dirtyProm) tasks.push(postPromSettings().then((res) => ({ key: 'prom', res })));
+    if (dirtyCharts) tasks.push(postChartSettings().then((res) => ({ key: 'charts', res })));
+    if (dirtyNames) tasks.push(postNamesSettings().then((res) => ({ key: 'names', res })));
+    if (dirtyLimits) tasks.push(postLimitsSettings().then((res) => ({ key: 'limits', res })));
+
+    if (tasks.length === 0) return;
+
     setSavingAll(true);
     try {
-      if (isPromDirty) await promMut.mutateAsync();
-      if (isChartsDirty) await chartMut.mutateAsync();
-      if (isNamesDirty) await namesMut.mutateAsync();
-      if (isLimitsDirty) await limitsMut.mutateAsync();
-    } catch {
-      // ошибки отображаются соответствующими мутациями
+      const completed = await Promise.all(tasks);
+      const savedKeys = new Set<SettingsSectionKey>(completed.map((c) => c.key));
+
+      if (savedKeys.has('prom')) {
+        isPromDirtyRef.current = false;
+        setPromSecret('');
+        setShowPromSecret(false);
+      }
+      if (savedKeys.has('charts')) isChartsDirtyRef.current = false;
+      if (savedKeys.has('names')) isNamesDirtyRef.current = false;
+      if (savedKeys.has('limits')) isLimitsDirtyRef.current = false;
+
+      // Одиночное обновление снимка настроек после параллельного сохранения
+      let fresh: SettingsResponse | null = null;
+      if (
+        completed.length === 1 &&
+        completed[0].res &&
+        completed[0].res.prometheus &&
+        completed[0].res.chartStyle &&
+        completed[0].res.limits
+      ) {
+        fresh = completed[0].res as SettingsResponse;
+      } else {
+        try {
+          fresh = await apiFetch<SettingsResponse>('/api/v1/settings');
+        } catch {
+          qc.invalidateQueries({ queryKey: ['settings'] });
+        }
+      }
+
+      if (fresh) {
+        if (savedKeys.has('prom')) {
+          isPromDirtyRef.current = false;
+          applyPromFromServer(fresh);
+        }
+        if (savedKeys.has('charts')) {
+          isChartsDirtyRef.current = false;
+          applyChartsFromServer(fresh);
+        }
+        if (savedKeys.has('names')) {
+          isNamesDirtyRef.current = false;
+          applyNamesFromServer(fresh);
+        }
+        if (savedKeys.has('limits')) {
+          isLimitsDirtyRef.current = false;
+          applyLimitsFromServer(fresh);
+        }
+        qc.setQueryData(['settings'], fresh);
+      }
+
+      invalidateDependentsSelectively(savedKeys);
+      toast.success('Настройки сохранены');
+    } catch (e: any) {
+      toast.error(e?.message || 'Ошибка при сохранении настроек');
+      qc.invalidateQueries({ queryKey: ['settings'] });
     } finally {
       setSavingAll(false);
     }
@@ -1022,8 +1117,10 @@ export function SettingsPage() {
         </div>
       )}
 
-      {/* Вкладка 2: HTTPS и сертификаты */}
-      {tab === 'https' && <HttpsTlsCard />}
+      {/* Вкладка 2: HTTPS и сертификаты — остаётся смонтированной после первого открытия */}
+      {(httpsVisited || tab === 'https') && (
+        <HttpsTlsCard className={tab === 'https' ? '' : 'hidden'} />
+      )}
 
       {/* Вкладка 3: Отчёты и выполнение */}
       {tab === 'reports' && (
@@ -1454,18 +1551,20 @@ export function SettingsPage() {
         </div>
       )}
 
-      <Modal
-        open={zoomPreviewOpen}
-        onClose={() => setZoomPreviewOpen(false)}
-        title={`Предпросмотр рендерера${naturalDim ? ` (${naturalDim.w} × ${naturalDim.h} px)` : ''}`}
-        maxWidth="max-w-6xl"
-      >
-        <img
-          src={previewUrl}
-          alt="Предпросмотр графика отчёта"
-          className="w-full h-auto rounded-lg border border-slate-200 dark:border-[#243047]"
-        />
-      </Modal>
+      {zoomPreviewOpen && (
+        <Modal
+          open={true}
+          onClose={() => setZoomPreviewOpen(false)}
+          title={`Предпросмотр рендерера${naturalDim ? ` (${naturalDim.w} × ${naturalDim.h} px)` : ''}`}
+          maxWidth="max-w-6xl"
+        >
+          <img
+            src={previewUrl}
+            alt="Предпросмотр графика отчёта"
+            className="w-full h-auto rounded-lg border border-slate-200 dark:border-[#243047]"
+          />
+        </Modal>
+      )}
     </div>
   );
 }

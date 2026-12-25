@@ -1,9 +1,9 @@
-import { useEffect, useMemo, useState } from 'react';
-import { useQuery } from '@tanstack/react-query';
+import { memo, useCallback, useEffect, useMemo, useRef, useState } from 'react';
+import { keepPreviousData, useQuery } from '@tanstack/react-query';
 import { Check, ChevronLeft, ChevronRight, Copy, FileSearch, RotateCcw, Search, X } from 'lucide-react';
 import { toast } from 'sonner';
 import { apiFetch } from '@/lib/api';
-import { fmtDateTime } from '@/lib/utils';
+import { copyToClipboard, fmtDateTime } from '@/lib/utils';
 import {
   Badge,
   Button,
@@ -32,6 +32,9 @@ interface AuditResponse {
   page: number;
   totalPages: number;
   totalElements: number;
+  users?: string[];
+  actions?: string[];
+  entityTypes?: string[];
 }
 
 function auditActionVariant(action: string) {
@@ -51,6 +54,73 @@ function auditActionVariant(action: string) {
   return 'neutral' as const;
 }
 
+interface DecoratedAuditRow {
+  item: AuditLogItem;
+  userLabel: string;
+  entityLabel: string;
+  formattedTs: string;
+  actionVariant: ReturnType<typeof auditActionVariant>;
+  detailsPreview: string | null;
+}
+
+interface AuditTableRowProps {
+  row: DecoratedAuditRow;
+  onQuickSearch: (val: string) => void;
+  onInspect: (item: AuditLogItem) => void;
+}
+
+const AuditTableRow = memo(function AuditTableRow({ row, onQuickSearch, onInspect }: AuditTableRowProps) {
+  const { item: a, userLabel, entityLabel, formattedTs, actionVariant, detailsPreview } = row;
+  return (
+    <tr className="cv-row hover:bg-slate-50/70 dark:hover:bg-[#161f33]/70 transition-colors">
+      <td className="px-4 py-2.5 font-mono text-slate-500 dark:text-slate-400 tabular-nums whitespace-nowrap">
+        {formattedTs}
+      </td>
+      <td className="px-3 py-2.5 whitespace-nowrap">
+        <button
+          type="button"
+          onClick={() => onQuickSearch(userLabel)}
+          className="font-mono font-medium text-slate-900 hover:text-indigo-600 dark:text-slate-100 dark:hover:text-indigo-400 cursor-pointer"
+          title={`Искать действия ${userLabel}`}
+        >
+          {userLabel}
+        </button>
+      </td>
+      <td className="px-3 py-2.5 whitespace-nowrap">
+        <button
+          type="button"
+          onClick={() => onQuickSearch(a.action)}
+          className="cursor-pointer"
+          title={`Искать ${a.action}`}
+        >
+          <Badge variant={actionVariant} className="font-mono">
+            {a.action}
+          </Badge>
+        </button>
+      </td>
+      <td className="px-3 py-2.5 font-mono text-slate-600 dark:text-slate-300 whitespace-nowrap">
+        {entityLabel}
+      </td>
+      <td className="px-3 py-2.5 font-mono text-slate-500 dark:text-slate-400 tabular-nums whitespace-nowrap">
+        {a.ip || '—'}
+      </td>
+      <td className="px-4 py-2.5">
+        {detailsPreview !== null ? (
+          <button
+            type="button"
+            onClick={() => onInspect(a)}
+            className="max-w-xs truncate rounded border border-slate-200/80 bg-slate-50 px-2 py-0.5 font-mono text-[11px] text-indigo-700 hover:border-indigo-300 dark:border-[#243047] dark:bg-[#0b0f18] dark:text-indigo-300 dark:hover:border-indigo-500/50 block text-left cursor-pointer"
+          >
+            {detailsPreview}
+          </button>
+        ) : (
+          <span className="text-slate-400 dark:text-slate-500">—</span>
+        )}
+      </td>
+    </tr>
+  );
+});
+
 export function AuditPage() {
   const [inputQ, setInputQ] = useState('');
   const [q, setQ] = useState('');
@@ -61,51 +131,85 @@ export function AuditPage() {
   const [selected, setSelected] = useState<AuditLogItem | null>(null);
   const [copiedJson, setCopiedJson] = useState(false);
 
+  const seenUsersRef = useRef<Set<string>>(new Set());
+  const seenActionsRef = useRef<Set<string>>(new Set());
+  const seenEntitiesRef = useRef<Set<string>>(new Set());
+
   useEffect(() => {
     const t = setTimeout(() => {
-      setQ(inputQ);
-      setPage(0);
+      setQ((prev) => {
+        if (prev === inputQ) return prev;
+        setPage(0);
+        return inputQ;
+      });
     }, 300);
     return () => clearTimeout(t);
   }, [inputQ]);
 
   const { data, isLoading } = useQuery<AuditResponse>({
-    queryKey: ['audit', page, q],
-    queryFn: () => {
+    queryKey: ['audit', page, q, userFilter, actionFilter, entityFilter],
+    placeholderData: keepPreviousData,
+    queryFn: ({ signal }) => {
       const sp = new URLSearchParams({ page: String(page) });
       if (q.trim()) sp.set('q', q.trim());
-      return apiFetch(`/api/v1/audit?${sp.toString()}`);
+      if (userFilter !== 'ALL') sp.set('username', userFilter);
+      if (actionFilter !== 'ALL') sp.set('action', actionFilter);
+      if (entityFilter !== 'ALL') sp.set('entityType', entityFilter);
+      return apiFetch(`/api/v1/audit?${sp.toString()}`, { signal });
     },
   });
 
   const items = data?.items || [];
 
   const userOptions = useMemo(() => {
-    const set = new Set(items.map((a) => a.username || 'system'));
+    const set = seenUsersRef.current;
+    for (const a of items) set.add(a.username || 'system');
+    if (Array.isArray(data?.users)) {
+      for (const u of data.users) if (u) set.add(u);
+    }
     if (userFilter !== 'ALL') set.add(userFilter);
     return Array.from(set).sort();
-  }, [items, userFilter]);
+  }, [items, data?.users, userFilter]);
+
   const actionOptions = useMemo(() => {
-    const set = new Set(items.map((a) => a.action));
+    const set = seenActionsRef.current;
+    for (const a of items) if (a.action) set.add(a.action);
+    if (Array.isArray(data?.actions)) {
+      for (const act of data.actions) if (act) set.add(act);
+    }
     if (actionFilter !== 'ALL') set.add(actionFilter);
     return Array.from(set).sort();
-  }, [items, actionFilter]);
+  }, [items, data?.actions, actionFilter]);
+
   const entityOptions = useMemo(() => {
-    const set = new Set(items.map((a) => a.entityType).filter(Boolean) as string[]);
+    const set = seenEntitiesRef.current;
+    for (const a of items) if (a.entityType) set.add(a.entityType);
+    if (Array.isArray(data?.entityTypes)) {
+      for (const ent of data.entityTypes) if (ent) set.add(ent);
+    }
     if (entityFilter !== 'ALL') set.add(entityFilter);
     return Array.from(set).sort();
-  }, [items, entityFilter]);
+  }, [items, data?.entityTypes, entityFilter]);
 
-  const filteredItems = useMemo(
+  const decoratedItems = useMemo<DecoratedAuditRow[]>(
     () =>
-      items.filter((a) => {
-        const u = a.username || 'system';
-        if (userFilter !== 'ALL' && u !== userFilter) return false;
-        if (actionFilter !== 'ALL' && a.action !== actionFilter) return false;
-        if (entityFilter !== 'ALL' && (a.entityType || '') !== entityFilter) return false;
-        return true;
+      items.map((a) => {
+        const hasDetails = Boolean(a.details && Object.keys(a.details).length > 0);
+        let detailsPreview: string | null = null;
+        if (hasDetails) {
+          const raw = JSON.stringify(a.details);
+          detailsPreview = raw.length > 200 ? `${raw.slice(0, 200)}…` : raw;
+        }
+        return {
+          item: a,
+          userLabel: a.username || 'system',
+          entityLabel: a.entityType ? `${a.entityType}${a.entityId ? ` #${a.entityId}` : ''}` : '—',
+          formattedTs: fmtDateTime(a.ts),
+          actionVariant: auditActionVariant(a.action),
+          detailsPreview,
+        };
       }),
-    [items, userFilter, actionFilter, entityFilter]
+    [items]
   );
 
   const hasFilters =
@@ -120,27 +224,24 @@ export function AuditPage() {
     setPage(0);
   };
 
+  const handleQuickSearch = useCallback((val: string) => {
+    setInputQ(val);
+  }, []);
+
+  const handleInspectRow = useCallback((item: AuditLogItem) => {
+    setCopiedJson(false);
+    setSelected(item);
+  }, []);
+
   const handleCopyJson = async () => {
     if (!selected?.details) return;
     const json = JSON.stringify(selected.details, null, 2);
-    try {
-      if (navigator.clipboard && window.isSecureContext) {
-        await navigator.clipboard.writeText(json);
-      } else {
-        const ta = document.createElement('textarea');
-        ta.value = json;
-        ta.style.position = 'fixed';
-        ta.style.left = '-9999px';
-        document.body.appendChild(ta);
-        ta.focus();
-        ta.select();
-        document.execCommand('copy');
-        document.body.removeChild(ta);
-      }
+    const ok = await copyToClipboard(json);
+    if (ok) {
       setCopiedJson(true);
       toast.success('JSON деталей скопирован');
       setTimeout(() => setCopiedJson(false), 1800);
-    } catch {
+    } else {
       toast.error('Не удалось скопировать JSON');
     }
   };
@@ -192,7 +293,10 @@ export function AuditPage() {
         <div className="lg:col-span-2">
           <Select
             value={userFilter}
-            onChange={(e) => setUserFilter(e.target.value)}
+            onChange={(e) => {
+              setUserFilter(e.target.value);
+              setPage(0);
+            }}
             className="h-8 text-xs py-1"
           >
             <option value="ALL">Все пользователи</option>
@@ -206,7 +310,10 @@ export function AuditPage() {
         <div className="lg:col-span-2">
           <Select
             value={actionFilter}
-            onChange={(e) => setActionFilter(e.target.value)}
+            onChange={(e) => {
+              setActionFilter(e.target.value);
+              setPage(0);
+            }}
             className="h-8 text-xs py-1"
           >
             <option value="ALL">Все действия</option>
@@ -220,7 +327,10 @@ export function AuditPage() {
         <div className="lg:col-span-2">
           <Select
             value={entityFilter}
-            onChange={(e) => setEntityFilter(e.target.value)}
+            onChange={(e) => {
+              setEntityFilter(e.target.value);
+              setPage(0);
+            }}
             className="h-8 text-xs py-1"
           >
             <option value="ALL">Все объекты</option>
@@ -247,7 +357,7 @@ export function AuditPage() {
       </div>
 
       <Card className="overflow-hidden">
-        {filteredItems.length === 0 ? (
+        {decoratedItems.length === 0 ? (
           <EmptyState
             icon={<FileSearch className="h-5 w-5" />}
             title={hasFilters ? 'Ничего не найдено по фильтру' : 'Записей аудита пока нет'}
@@ -274,63 +384,14 @@ export function AuditPage() {
                 </tr>
               </thead>
               <tbody className="divide-y divide-slate-100 dark:divide-[#1e283c]">
-                {filteredItems.map((a) => {
-                  const userLabel = a.username || 'system';
-                  return (
-                    <tr
-                      key={a.id}
-                      className="hover:bg-slate-50/70 dark:hover:bg-[#161f33]/70 transition-colors"
-                    >
-                      <td className="px-4 py-2.5 font-mono text-slate-500 dark:text-slate-400 tabular-nums whitespace-nowrap">
-                        {fmtDateTime(a.ts)}
-                      </td>
-                      <td className="px-3 py-2.5 whitespace-nowrap">
-                        <button
-                          type="button"
-                          onClick={() => setInputQ(userLabel)}
-                          className="font-mono font-medium text-slate-900 hover:text-indigo-600 dark:text-slate-100 dark:hover:text-indigo-400 cursor-pointer"
-                          title={`Искать действия ${userLabel}`}
-                        >
-                          {userLabel}
-                        </button>
-                      </td>
-                      <td className="px-3 py-2.5 whitespace-nowrap">
-                        <button
-                          type="button"
-                          onClick={() => setInputQ(a.action)}
-                          className="cursor-pointer"
-                          title={`Искать ${a.action}`}
-                        >
-                          <Badge variant={auditActionVariant(a.action)} className="font-mono">
-                            {a.action}
-                          </Badge>
-                        </button>
-                      </td>
-                      <td className="px-3 py-2.5 font-mono text-slate-600 dark:text-slate-300 whitespace-nowrap">
-                        {a.entityType ? `${a.entityType}${a.entityId ? ` #${a.entityId}` : ''}` : '—'}
-                      </td>
-                      <td className="px-3 py-2.5 font-mono text-slate-500 dark:text-slate-400 tabular-nums whitespace-nowrap">
-                        {a.ip || '—'}
-                      </td>
-                      <td className="px-4 py-2.5">
-                        {a.details && Object.keys(a.details).length > 0 ? (
-                          <button
-                            type="button"
-                            onClick={() => {
-                              setCopiedJson(false);
-                              setSelected(a);
-                            }}
-                            className="max-w-xs truncate rounded border border-slate-200/80 bg-slate-50 px-2 py-0.5 font-mono text-[11px] text-indigo-700 hover:border-indigo-300 dark:border-[#243047] dark:bg-[#0b0f18] dark:text-indigo-300 dark:hover:border-indigo-500/50 block text-left cursor-pointer"
-                          >
-                            {JSON.stringify(a.details)}
-                          </button>
-                        ) : (
-                          <span className="text-slate-400 dark:text-slate-500">—</span>
-                        )}
-                      </td>
-                    </tr>
-                  );
-                })}
+                {decoratedItems.map((row) => (
+                  <AuditTableRow
+                    key={row.item.id}
+                    row={row}
+                    onQuickSearch={handleQuickSearch}
+                    onInspect={handleInspectRow}
+                  />
+                ))}
               </tbody>
             </table>
           </div>
@@ -365,25 +426,25 @@ export function AuditPage() {
         </div>
       )}
 
-      <Modal
-        open={!!selected}
-        onClose={() => setSelected(null)}
-        title={`Запись аудита #${selected?.id || ''}`}
-        footer={
-          selected?.details ? (
-            <>
-              <Button variant="outline" size="sm" onClick={() => void handleCopyJson()}>
-                {copiedJson ? <Check className="h-3.5 w-3.5 text-emerald-500" /> : <Copy className="h-3.5 w-3.5" />}
-                {copiedJson ? 'Скопировано' : 'Копировать JSON'}
-              </Button>
-              <Button size="sm" onClick={() => setSelected(null)}>
-                Закрыть
-              </Button>
-            </>
-          ) : undefined
-        }
-      >
-        {selected && (
+      {selected && (
+        <Modal
+          open={true}
+          onClose={() => setSelected(null)}
+          title={`Запись аудита #${selected.id || ''}`}
+          footer={
+            selected.details ? (
+              <>
+                <Button variant="outline" size="sm" onClick={() => void handleCopyJson()}>
+                  {copiedJson ? <Check className="h-3.5 w-3.5 text-emerald-500" /> : <Copy className="h-3.5 w-3.5" />}
+                  {copiedJson ? 'Скопировано' : 'Копировать JSON'}
+                </Button>
+                <Button size="sm" onClick={() => setSelected(null)}>
+                  Закрыть
+                </Button>
+              </>
+            ) : undefined
+          }
+        >
           <div className="space-y-3 text-xs">
             <div className="flex flex-wrap items-center justify-between gap-2 rounded-lg border border-slate-200/90 bg-slate-50 px-3 py-2 dark:border-[#243047] dark:bg-[#0b0f18]">
               <div className="flex flex-wrap items-center gap-2">
@@ -433,8 +494,8 @@ export function AuditPage() {
               </pre>
             </div>
           </div>
-        )}
-      </Modal>
+        </Modal>
+      )}
     </div>
   );
 }

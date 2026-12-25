@@ -78,7 +78,6 @@ function isLikelyCsrfForbidden(data: unknown, hadSentCsrf: boolean): boolean {
     if (/csrf/i.test(code)) return true;
     const msg = `${typeof obj.error === 'string' ? obj.error : ''} ${typeof obj.message === 'string' ? obj.message : ''}`;
     if (/csrf/i.test(msg)) return true;
-    // Обычный RBAC 403 ("Недостаточно прав") не должен вызывать сброс CSRF и повтор мутации
     return false;
   }
   if (typeof data === 'string') {
@@ -134,7 +133,14 @@ export async function apiFetch<T = any>(url: string, options: ApiFetchOptions = 
   const parseBody = async (response: Response) => {
     const ct = response.headers.get('content-type') || '';
     const isJson = ct.includes('application/json');
-    return isJson ? await response.json().catch(() => null) : await response.text().catch(() => '');
+    try {
+      return isJson ? await response.json() : await response.text();
+    } catch (err: any) {
+      if (options.signal?.aborted || err?.name === 'AbortError') {
+        throw err;
+      }
+      return isJson ? null : '';
+    }
   };
 
   const isHtmlLoginRedirect = (response: Response, bodyData: unknown) => {
@@ -233,5 +239,104 @@ export async function apiUpload<T = any>(url: string, formData: FormData, option
     method: 'POST',
     rawBody: formData,
     headers,
+  });
+}
+
+export interface ApiUploadProgressOptions {
+  onProgress?: (loaded: number, total: number) => void;
+  signal?: AbortSignal;
+}
+
+/**
+ * Потоковая загрузка крупных multipart/form-data файлов (50–500 МБ) с прогрессом передачи
+ * и поддержкой отмены через AbortSignal (и предварительным обновлением CSRF-токена, чтобы избежать двойной отправки).
+ */
+export async function apiUploadWithProgress<T = any>(
+  url: string,
+  formData: FormData,
+  opts: ApiUploadProgressOptions = {}
+): Promise<T> {
+  await ensureCsrf(!resolveCurrentCsrfToken());
+  if (opts.signal?.aborted) {
+    throw new DOMException('Загрузка отменена', 'AbortError');
+  }
+
+  return new Promise<T>((resolve, reject) => {
+    const xhr = new XMLHttpRequest();
+    xhr.open('POST', url, true);
+    xhr.withCredentials = true;
+    xhr.setRequestHeader('Accept', 'application/json');
+    xhr.setRequestHeader('X-Requested-With', 'XMLHttpRequest');
+    const tok = resolveCurrentCsrfToken();
+    if (tok) {
+      xhr.setRequestHeader(csrfHeader, tok);
+    }
+
+    const onAbort = () => {
+      xhr.abort();
+    };
+    opts.signal?.addEventListener('abort', onAbort, { once: true });
+
+    if (opts.onProgress && xhr.upload) {
+      xhr.upload.onprogress = (ev) => {
+        if (ev.lengthComputable) {
+          opts.onProgress?.(ev.loaded, ev.total);
+        }
+      };
+    }
+
+    const cleanup = () => {
+      opts.signal?.removeEventListener('abort', onAbort);
+    };
+
+    xhr.onabort = () => {
+      cleanup();
+      reject(new DOMException('Загрузка отменена', 'AbortError'));
+    };
+
+    xhr.onerror = () => {
+      cleanup();
+      reject(new ApiError('Сетевая ошибка при загрузке файла', 0));
+    };
+
+    xhr.onload = () => {
+      cleanup();
+      const status = xhr.status;
+      const ct = (xhr.getResponseHeader('Content-Type') || '').toLowerCase();
+      let data: any = null;
+      if (ct.includes('application/json')) {
+        try {
+          data = JSON.parse(xhr.responseText || 'null');
+        } catch {
+          data = null;
+        }
+      } else {
+        data = xhr.responseText || '';
+      }
+
+      if (status === 401 || (ct.includes('text/html') && typeof data === 'string' && /<form[^>]*login|name=["']username["']/i.test(data))) {
+        window.dispatchEvent(new CustomEvent('k6:unauthorized'));
+        reject(new ApiError('Сессия истекла, выполните вход повторно', 401));
+        return;
+      }
+
+      if (status < 200 || status >= 300) {
+        const errMsg =
+          (data && typeof data === 'object' && (data.error || data.message)) ||
+          `Ошибка загрузки (HTTP ${status})`;
+        reject(new ApiError(String(errMsg), status, data));
+        return;
+      }
+
+      if (data && typeof data === 'object' && 'ok' in data && data.ok === false) {
+        const errMsg = data.error || data.message || 'Ошибка выполнения операции';
+        reject(new ApiError(String(errMsg), status, data));
+        return;
+      }
+
+      resolve(data as T);
+    };
+
+    xhr.send(formData);
   });
 }

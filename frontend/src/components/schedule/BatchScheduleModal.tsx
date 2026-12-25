@@ -1,4 +1,4 @@
-import { useEffect, useMemo, useRef, useState } from 'react';
+import React, { useCallback, useDeferredValue, useEffect, useMemo, useRef, useState } from 'react';
 import { useQuery } from '@tanstack/react-query';
 import {
   AlertTriangle,
@@ -127,7 +127,271 @@ function nextUid(): string {
   return `bq-${Date.now()}-${uidCounter}`;
 }
 
-export function BatchScheduleModal({
+function makeEntryFromProfile(sc: BatchCatalogScript, p: BatchCatalogProfile): QueuedBatchEntry {
+  return {
+    uid: nextUid(),
+    scriptId: sc.id,
+    scriptName: sc.name,
+    profileId: p.id,
+    profileName: p.name,
+    folder: p.folder || '',
+    durationSec: p.durationSec && p.durationSec > 0 ? p.durationSec : 1800,
+    generatorCount: Math.max(1, p.generatorCount || sc.generatorCount || 1),
+    repeatCount: 1,
+    valid: p.valid !== false,
+  };
+}
+
+interface CatalogProfileRowProps {
+  profile: BatchCatalogProfile;
+  index: number;
+  firstOrder: number | null;
+  totalRuns: number;
+  showFolder: boolean;
+  onToggle: (profile: BatchCatalogProfile, index: number, shiftKey: boolean) => void;
+}
+
+const CatalogProfileRow = React.memo(function CatalogProfileRow({
+  profile: p,
+  index: idx,
+  firstOrder,
+  totalRuns,
+  showFolder,
+  onToggle,
+}: CatalogProfileRowProps) {
+  const isAdded = firstOrder !== null;
+  const broken = p.valid === false;
+
+  return (
+    <div
+      onClick={(e) => onToggle(p, idx, e.shiftKey)}
+      className={cn(
+        'px-3 py-1.5 flex items-center justify-between gap-2 transition-colors select-none',
+        broken
+          ? 'opacity-50 cursor-not-allowed bg-rose-50/30 dark:bg-rose-950/15'
+          : 'cursor-pointer',
+        !broken && isAdded
+          ? 'bg-indigo-50/80 hover:bg-indigo-100/60 dark:bg-indigo-500/15 dark:hover:bg-indigo-500/25'
+          : !broken && 'hover:bg-slate-50 dark:hover:bg-[#161f30]'
+      )}
+    >
+      <div className="flex items-center gap-2 min-w-0">
+        <div
+          className={cn(
+            'h-4.5 min-w-4.5 px-1 rounded flex items-center justify-center border text-[10px] font-mono font-bold shrink-0 tabular-nums',
+            isAdded
+              ? 'bg-indigo-600 border-indigo-600 text-white dark:bg-indigo-500 dark:border-indigo-400'
+              : 'border-slate-300 bg-white dark:border-[#344466] dark:bg-[#0b0f18]'
+          )}
+        >
+          {isAdded
+            ? totalRuns > 1
+              ? `#${firstOrder}·×${totalRuns}`
+              : `#${firstOrder}`
+            : ''}
+        </div>
+        <div className="min-w-0 flex items-center gap-1.5">
+          <span className="font-medium text-slate-900 dark:text-slate-100 truncate">{p.name}</span>
+          {showFolder && p.folder && (
+            <span className="inline-flex items-center gap-0.5 rounded bg-slate-100 dark:bg-[#1e283d] px-1.5 py-0.2 text-[10px] text-slate-500 dark:text-slate-400 shrink-0">
+              {p.folder}
+            </span>
+          )}
+          {broken && <Badge variant="danger">Ошибка</Badge>}
+        </div>
+      </div>
+
+      <div className="flex items-center gap-1.5 shrink-0 text-[11px] text-slate-500 dark:text-slate-400 tabular-nums">
+        {p.generatorCount && p.generatorCount > 1 ? (
+          <span className="text-[10px] px-1.5 py-0.2 rounded bg-slate-100 dark:bg-[#1c263a]">
+            ×{p.generatorCount}
+          </span>
+        ) : null}
+        <span className="font-mono w-13 text-right">
+          {p.durationSec && p.durationSec > 0 ? fmtDurationSec(p.durationSec) : '—'}
+        </span>
+      </div>
+    </div>
+  );
+});
+
+interface QueueStepRowProps {
+  item: QueuedBatchEntry;
+  index: number;
+  isFirst: boolean;
+  isLast: boolean;
+  startMs: number | null;
+  endMs: number | null;
+  orderStart: number;
+  orderEnd: number;
+  multiScriptInQueue: boolean;
+  isDragHighlight: boolean;
+  onDragStartIdx: (idx: number) => void;
+  onDragOverIdx: (idx: number) => void;
+  onDropIdx: (idx: number) => void;
+  onDragEndRow: () => void;
+  onUpdateRepeat: (uid: string, nextRepeat: number) => void;
+  onDuplicate: (idx: number) => void;
+  onMove: (idx: number, delta: number) => void;
+  onRemove: (uid: string) => void;
+}
+
+const QueueStepRow = React.memo(function QueueStepRow({
+  item,
+  index: idx,
+  isFirst,
+  isLast,
+  startMs,
+  endMs,
+  orderStart,
+  orderEnd,
+  multiScriptInQueue,
+  isDragHighlight,
+  onDragStartIdx,
+  onDragOverIdx,
+  onDropIdx,
+  onDragEndRow,
+  onUpdateRepeat,
+  onDuplicate,
+  onMove,
+  onRemove,
+}: QueueStepRowProps) {
+  const orderLabel = orderStart !== orderEnd ? `${orderStart}–${orderEnd}` : String(orderStart);
+
+  return (
+    <tr
+      draggable
+      onDragStart={() => onDragStartIdx(idx)}
+      onDragOver={(e) => {
+        e.preventDefault();
+        onDragOverIdx(idx);
+      }}
+      onDrop={(e) => {
+        e.preventDefault();
+        onDropIdx(idx);
+      }}
+      onDragEnd={onDragEndRow}
+      className={cn(
+        'transition-colors hover:bg-slate-50/80 dark:hover:bg-[#161f30]',
+        isDragHighlight && 'bg-indigo-50/60 dark:bg-indigo-500/15 ring-1 ring-inset ring-indigo-500',
+        !item.valid && 'bg-rose-50/60 dark:bg-rose-950/25'
+      )}
+    >
+      <td className="py-2 pl-2.5 pr-2 whitespace-nowrap">
+        <div className="flex items-center gap-1.5">
+          <span
+            className="text-slate-300 hover:text-slate-500 dark:text-slate-600 dark:hover:text-slate-300 cursor-grab active:cursor-grabbing"
+            title="Перетащить шаг"
+          >
+            <GripVertical className="h-3.5 w-3.5" />
+          </span>
+          <span className="inline-flex items-center justify-center min-w-5 h-4.5 px-1 rounded bg-slate-100 dark:bg-[#1e283d] font-mono text-[10px] font-semibold text-slate-700 dark:text-slate-200 tabular-nums">
+            {orderLabel}
+          </span>
+        </div>
+      </td>
+
+      <td className="py-2 px-2 max-w-[210px]">
+        <div className="flex items-center gap-1.5 min-w-0">
+          {multiScriptInQueue && (
+            <span className="px-1.5 py-0.2 rounded bg-indigo-50 text-indigo-700 dark:bg-indigo-500/20 dark:text-indigo-200 text-[10px] font-medium shrink-0">
+              {item.scriptName}
+            </span>
+          )}
+          <span className="font-medium text-slate-900 dark:text-slate-100 truncate">
+            {item.profileName}
+          </span>
+          {!item.valid && <Badge variant="danger">Ошибка</Badge>}
+        </div>
+        {item.folder && (
+          <div className="text-[10px] text-slate-400 dark:text-slate-500 truncate">
+            {item.folder}
+          </div>
+        )}
+      </td>
+
+      <td className="py-2 px-2 whitespace-nowrap font-mono text-[11px] text-indigo-700 dark:text-indigo-300 tabular-nums">
+        {startMs != null && endMs != null ? `${fmtClockTime(startMs)}–${fmtClockTime(endMs)}` : '—'}
+      </td>
+
+      <td className="py-2 px-2 text-right whitespace-nowrap font-mono text-[11px] text-slate-500 dark:text-slate-400 tabular-nums">
+        {fmtDurationSec(item.durationSec)}
+      </td>
+
+      <td className="py-2 px-2 text-center whitespace-nowrap">
+        <div className="inline-flex items-center rounded-md border border-slate-200 dark:border-[#2d3a54] bg-slate-50 dark:bg-[#0b0f18] tabular-nums">
+          <button
+            type="button"
+            onClick={() => onUpdateRepeat(item.uid, item.repeatCount - 1)}
+            disabled={item.repeatCount <= 1}
+            className="px-1.5 py-0.5 text-slate-500 hover:text-slate-900 dark:hover:text-white disabled:opacity-30 cursor-pointer"
+          >
+            −
+          </button>
+          <span
+            className={cn(
+              'px-1 text-[11px] font-mono font-semibold',
+              item.repeatCount > 1
+                ? 'text-indigo-600 dark:text-indigo-400'
+                : 'text-slate-600 dark:text-slate-300'
+            )}
+          >
+            {item.repeatCount}×
+          </span>
+          <button
+            type="button"
+            onClick={() => onUpdateRepeat(item.uid, item.repeatCount + 1)}
+            className="px-1.5 py-0.5 text-slate-500 hover:text-slate-900 dark:hover:text-white cursor-pointer"
+          >
+            +
+          </button>
+        </div>
+      </td>
+
+      <td className="py-2 pl-2 pr-2.5 text-right whitespace-nowrap">
+        <div className="inline-flex items-center gap-1">
+          <button
+            type="button"
+            onClick={() => onDuplicate(idx)}
+            title="Дублировать шаг в цепочке"
+            className="inline-flex items-center gap-1 px-1.5 py-0.5 rounded-md border border-slate-200 bg-slate-50 text-[11px] font-medium text-slate-700 hover:border-indigo-300 hover:bg-indigo-50 hover:text-indigo-700 dark:border-[#2d3a54] dark:bg-[#151d2c] dark:text-slate-200 dark:hover:border-indigo-400/50 dark:hover:bg-indigo-500/20 dark:hover:text-indigo-200 transition-colors cursor-pointer"
+          >
+            <Copy className="h-3 w-3" />
+            <span>Дублировать шаг</span>
+          </button>
+          <button
+            type="button"
+            onClick={() => onMove(idx, -1)}
+            disabled={isFirst}
+            title="Переместить шаг выше"
+            className="p-1 rounded text-slate-400 hover:text-slate-700 hover:bg-slate-100 dark:hover:bg-[#1e283d] dark:hover:text-slate-100 disabled:opacity-25 cursor-pointer"
+          >
+            <ArrowUp className="h-3 w-3" />
+          </button>
+          <button
+            type="button"
+            onClick={() => onMove(idx, 1)}
+            disabled={isLast}
+            title="Переместить шаг ниже"
+            className="p-1 rounded text-slate-400 hover:text-slate-700 hover:bg-slate-100 dark:hover:bg-[#1e283d] dark:hover:text-slate-100 disabled:opacity-25 cursor-pointer"
+          >
+            <ArrowDown className="h-3 w-3" />
+          </button>
+          <button
+            type="button"
+            onClick={() => onRemove(item.uid)}
+            title="Удалить шаг"
+            className="p-1 rounded text-slate-400 hover:text-rose-600 hover:bg-rose-50 dark:hover:bg-rose-500/20 dark:hover:text-rose-300 cursor-pointer"
+          >
+            <X className="h-3.5 w-3.5" />
+          </button>
+        </div>
+      </td>
+    </tr>
+  );
+});
+
+function BatchScheduleModalInner({
   open,
   onClose,
   onScheduled,
@@ -138,10 +402,16 @@ export function BatchScheduleModal({
   preloadedQueueItems,
   preloadedActiveRuns,
 }: BatchScheduleModalProps) {
+  const hasPreloadedSchedule =
+    Array.isArray(preloadedScripts) &&
+    preloadedScripts.length > 0 &&
+    preloadedQueueItems !== undefined &&
+    preloadedActiveRuns !== undefined;
+
   const catalogQuery = useQuery({
-    queryKey: ['schedule-catalog-for-batch'],
-    queryFn: () => apiFetch<any>('/api/v1/schedule'),
-    enabled: open,
+    queryKey: ['schedule'],
+    queryFn: ({ signal }) => apiFetch<any>('/api/v1/schedule', { signal }),
+    enabled: open && !hasPreloadedSchedule,
     staleTime: 10_000,
   });
   const fetchedSchedule = catalogQuery.data;
@@ -170,6 +440,7 @@ export function BatchScheduleModal({
   const [activeScriptId, setActiveScriptId] = useState<string>('');
   const [folderFilter, setFolderFilter] = useState<string>('__ALL__');
   const [search, setSearch] = useState<string>('');
+  const deferredSearch = useDeferredValue(search);
   const [queue, setQueue] = useState<QueuedBatchEntry[]>([]);
 
   const [placement, setPlacement] = useState<PlacementMode>('BACK');
@@ -188,6 +459,7 @@ export function BatchScheduleModal({
 
   const [dragIdx, setDragIdx] = useState<number | null>(null);
   const [dragOverIdx, setDragOverIdx] = useState<number | null>(null);
+  const dragIdxRef = useRef<number | null>(null);
   const lastClickedProfileIdxRef = useRef<number | null>(null);
   const initializedOpenRef = useRef<boolean>(false);
   const uiResetOpenRef = useRef<boolean>(false);
@@ -285,29 +557,47 @@ export function BatchScheduleModal({
 
   useEffect(() => {
     if (!open || scripts.length === 0) return;
-    setQueue((prev) =>
-      prev.map((entry) => {
+    setQueue((prev) => {
+      if (prev.length === 0) return prev;
+      let changed = false;
+      const next = prev.map((entry) => {
         const sc = scripts.find((s) => Number(s.id) === Number(entry.scriptId));
         if (!sc) return entry;
         if (entry.profileId == null) {
-          return {
-            ...entry,
-            durationSec: sc.baseDurationSec && sc.baseDurationSec > 0 ? sc.baseDurationSec : entry.durationSec,
-            valid: sc.baseOk !== false,
-          };
+          const nextDur = sc.baseDurationSec && sc.baseDurationSec > 0 ? sc.baseDurationSec : entry.durationSec;
+          const nextValid = sc.baseOk !== false;
+          if (nextDur === entry.durationSec && nextValid === entry.valid) return entry;
+          changed = true;
+          return { ...entry, durationSec: nextDur, valid: nextValid };
         }
         const pr = (sc.profiles || []).find((p) => Number(p.id) === Number(entry.profileId));
         if (!pr) return entry;
+        const nextName = pr.name;
+        const nextFolder = pr.folder || '';
+        const nextDur = pr.durationSec && pr.durationSec > 0 ? pr.durationSec : entry.durationSec;
+        const nextGen = Math.max(1, pr.generatorCount || sc.generatorCount || 1);
+        const nextValid = pr.valid !== false;
+        if (
+          nextName === entry.profileName &&
+          nextFolder === entry.folder &&
+          nextDur === entry.durationSec &&
+          nextGen === entry.generatorCount &&
+          nextValid === entry.valid
+        ) {
+          return entry;
+        }
+        changed = true;
         return {
           ...entry,
-          profileName: pr.name,
-          folder: pr.folder || '',
-          durationSec: pr.durationSec && pr.durationSec > 0 ? pr.durationSec : entry.durationSec,
-          generatorCount: Math.max(1, pr.generatorCount || sc.generatorCount || 1),
-          valid: pr.valid !== false,
+          profileName: nextName,
+          folder: nextFolder,
+          durationSec: nextDur,
+          generatorCount: nextGen,
+          valid: nextValid,
         };
-      })
-    );
+      });
+      return changed ? next : prev;
+    });
   }, [open, scripts]);
 
   const currentScript = useMemo(
@@ -335,7 +625,7 @@ export function BatchScheduleModal({
   }, [sortedScriptProfiles]);
 
   const visibleProfiles = useMemo(() => {
-    const q = search.trim().toLowerCase();
+    const q = deferredSearch.trim().toLowerCase();
     return sortedScriptProfiles.filter((p) => {
       const f = (p.folder || '').trim();
       if (folderFilter === '__ROOT__' && f !== '') return false;
@@ -343,7 +633,12 @@ export function BatchScheduleModal({
       if (!q) return true;
       return p.name.toLowerCase().includes(q) || f.toLowerCase().includes(q);
     });
-  }, [sortedScriptProfiles, folderFilter, search]);
+  }, [sortedScriptProfiles, folderFilter, deferredSearch]);
+
+  const currentScriptRef = useRef<BatchCatalogScript | null>(currentScript);
+  currentScriptRef.current = currentScript;
+  const visibleProfilesRef = useRef<BatchCatalogProfile[]>(visibleProfiles);
+  visibleProfilesRef.current = visibleProfiles;
 
   const queuedLookup = useMemo(() => {
     const map = new Map<string, { firstOrder: number; totalRuns: number }>();
@@ -364,21 +659,9 @@ export function BatchScheduleModal({
     return map;
   }, [queue]);
 
-  const makeEntryFromProfile = (sc: BatchCatalogScript, p: BatchCatalogProfile): QueuedBatchEntry => ({
-    uid: nextUid(),
-    scriptId: sc.id,
-    scriptName: sc.name,
-    profileId: p.id,
-    profileName: p.name,
-    folder: p.folder || '',
-    durationSec: p.durationSec && p.durationSec > 0 ? p.durationSec : 1800,
-    generatorCount: Math.max(1, p.generatorCount || sc.generatorCount || 1),
-    repeatCount: 1,
-    valid: p.valid !== false,
-  });
-
-  const addProfilesBulk = (profilesToAdd: BatchCatalogProfile[]) => {
-    if (!currentScript) return;
+  const addProfilesBulk = useCallback((profilesToAdd: BatchCatalogProfile[]) => {
+    const sc = currentScriptRef.current;
+    if (!sc) return;
     const validOnes = profilesToAdd.filter((p) => p.valid !== false);
     if (validOnes.length === 0) {
       toast.error('Нет готовых к запуску профилей');
@@ -386,67 +669,71 @@ export function BatchScheduleModal({
     }
     setQueue((prev) => {
       const existingKeys = new Set(prev.map((e) => `${e.scriptId}:${e.profileId ?? 'base'}`));
-      const fresh = validOnes.filter((p) => !existingKeys.has(`${currentScript.id}:${p.id}`));
+      const fresh = validOnes.filter((p) => !existingKeys.has(`${sc.id}:${p.id}`));
       if (fresh.length === 0) return prev;
-      return [...prev, ...fresh.map((p) => makeEntryFromProfile(currentScript, p))];
+      return [...prev, ...fresh.map((p) => makeEntryFromProfile(sc, p))];
     });
-  };
+  }, []);
 
-  const handleToggleProfile = (p: BatchCatalogProfile, idx: number, shiftKey: boolean) => {
-    if (!currentScript) return;
-    if (p.valid === false) {
-      toast.error(`Профиль «${p.name}» содержит ошибки конфигурации`);
-      return;
-    }
+  const handleToggleProfile = useCallback(
+    (p: BatchCatalogProfile, idx: number, shiftKey: boolean) => {
+      const sc = currentScriptRef.current;
+      if (!sc) return;
+      if (p.valid === false) {
+        toast.error(`Профиль «${p.name}» содержит ошибки конфигурации`);
+        return;
+      }
 
-    if (shiftKey && lastClickedProfileIdxRef.current != null && lastClickedProfileIdxRef.current !== idx) {
-      const lo = Math.min(lastClickedProfileIdxRef.current, idx);
-      const hi = Math.max(lastClickedProfileIdxRef.current, idx);
-      const slice = visibleProfiles.slice(lo, hi + 1).filter((item) => item.valid !== false);
+      if (shiftKey && lastClickedProfileIdxRef.current != null && lastClickedProfileIdxRef.current !== idx) {
+        const lo = Math.min(lastClickedProfileIdxRef.current, idx);
+        const hi = Math.max(lastClickedProfileIdxRef.current, idx);
+        const slice = visibleProfilesRef.current.slice(lo, hi + 1).filter((item) => item.valid !== false);
+        lastClickedProfileIdxRef.current = idx;
+        addProfilesBulk(slice);
+        return;
+      }
+
       lastClickedProfileIdxRef.current = idx;
-      addProfilesBulk(slice);
-      return;
-    }
+      const key = `${sc.id}:${p.id}`;
+      setQueue((prev) => {
+        const exists = prev.some((e) => `${e.scriptId}:${e.profileId ?? 'base'}` === key);
+        if (exists) {
+          return prev.filter((e) => `${e.scriptId}:${e.profileId ?? 'base'}` !== key);
+        }
+        return [...prev, makeEntryFromProfile(sc, p)];
+      });
+    },
+    [addProfilesBulk]
+  );
 
-    lastClickedProfileIdxRef.current = idx;
-    const key = `${currentScript.id}:${p.id}`;
-    const exists = queue.some((e) => `${e.scriptId}:${e.profileId ?? 'base'}` === key);
-    if (exists) {
-      setQueue((prev) => prev.filter((e) => `${e.scriptId}:${e.profileId ?? 'base'}` !== key));
-    } else {
-      setQueue((prev) => [...prev, makeEntryFromProfile(currentScript, p)]);
-    }
-  };
-
-  const handleToggleBaseLoad = () => {
-    if (!currentScript) return;
-    const key = `${currentScript.id}:base`;
-    const exists = queue.some((e) => `${e.scriptId}:${e.profileId ?? 'base'}` === key);
-    if (exists) {
-      setQueue((prev) => prev.filter((e) => `${e.scriptId}:${e.profileId ?? 'base'}` !== key));
-    } else {
-      setQueue((prev) => [
+  const handleToggleBaseLoad = useCallback(() => {
+    const sc = currentScriptRef.current;
+    if (!sc) return;
+    const key = `${sc.id}:base`;
+    setQueue((prev) => {
+      const exists = prev.some((e) => `${e.scriptId}:${e.profileId ?? 'base'}` === key);
+      if (exists) {
+        return prev.filter((e) => `${e.scriptId}:${e.profileId ?? 'base'}` !== key);
+      }
+      return [
         ...prev,
         {
           uid: nextUid(),
-          scriptId: currentScript.id,
-          scriptName: currentScript.name,
+          scriptId: sc.id,
+          scriptName: sc.name,
           profileId: null,
           profileName: 'Базовая нагрузка скрипта',
           folder: '',
-          durationSec:
-            currentScript.baseDurationSec && currentScript.baseDurationSec > 0
-              ? currentScript.baseDurationSec
-              : 1800,
-          generatorCount: Math.max(1, currentScript.generatorCount || 1),
+          durationSec: sc.baseDurationSec && sc.baseDurationSec > 0 ? sc.baseDurationSec : 1800,
+          generatorCount: Math.max(1, sc.generatorCount || 1),
           repeatCount: 1,
-          valid: currentScript.baseOk !== false,
+          valid: sc.baseOk !== false,
         },
-      ]);
-    }
-  };
+      ];
+    });
+  }, []);
 
-  const moveItem = (idx: number, delta: number) => {
+  const moveItem = useCallback((idx: number, delta: number) => {
     setQueue((prev) => {
       const target = idx + delta;
       if (target < 0 || target >= prev.length) return prev;
@@ -455,9 +742,9 @@ export function BatchScheduleModal({
       copy.splice(target, 0, moved);
       return copy;
     });
-  };
+  }, []);
 
-  const sortQueueNatural = () => {
+  const sortQueueNatural = useCallback(() => {
     setQueue((prev) =>
       [...prev].sort((a, b) => {
         if (a.scriptId !== b.scriptId) return naturalCompare(a.scriptName, b.scriptName);
@@ -469,18 +756,18 @@ export function BatchScheduleModal({
         return naturalCompare(a.profileName, b.profileName);
       })
     );
-  };
+  }, []);
 
-  const reverseQueue = () => {
+  const reverseQueue = useCallback(() => {
     setQueue((prev) => [...prev].reverse());
-  };
+  }, []);
 
-  const updateRepeat = (uid: string, nextRepeat: number) => {
+  const updateRepeat = useCallback((uid: string, nextRepeat: number) => {
     const clamped = Math.max(1, Math.min(20, nextRepeat));
     setQueue((prev) => prev.map((it) => (it.uid === uid ? { ...it, repeatCount: clamped } : it)));
-  };
+  }, []);
 
-  const duplicateEntry = (idx: number) => {
+  const duplicateEntry = useCallback((idx: number) => {
     setSubmitError(null);
     setQueue((prev) => {
       const src = prev[idx];
@@ -489,9 +776,45 @@ export function BatchScheduleModal({
       copy.splice(idx + 1, 0, { ...src, uid: nextUid(), repeatCount: 1 });
       return copy;
     });
-  };
+  }, []);
 
-  const applyBatchQuickPreset = (chip: QuickBatchTimeChip) => {
+  const removeEntry = useCallback((uid: string) => {
+    setSubmitError(null);
+    setQueue((prev) => prev.filter((x) => x.uid !== uid));
+  }, []);
+
+  const handleRowDragStart = useCallback((idx: number) => {
+    dragIdxRef.current = idx;
+    setDragIdx(idx);
+  }, []);
+
+  const handleRowDragOver = useCallback((idx: number) => {
+    setDragOverIdx((prev) => (prev === idx ? prev : idx));
+  }, []);
+
+  const handleRowDrop = useCallback((targetIdx: number) => {
+    const fromIdx = dragIdxRef.current;
+    if (fromIdx != null && fromIdx !== targetIdx) {
+      setQueue((prev) => {
+        if (fromIdx < 0 || fromIdx >= prev.length || targetIdx < 0 || targetIdx >= prev.length) return prev;
+        const copy = [...prev];
+        const [moved] = copy.splice(fromIdx, 1);
+        copy.splice(targetIdx, 0, moved);
+        return copy;
+      });
+    }
+    dragIdxRef.current = null;
+    setDragIdx(null);
+    setDragOverIdx(null);
+  }, []);
+
+  const handleRowDragEnd = useCallback(() => {
+    dragIdxRef.current = null;
+    setDragIdx(null);
+    setDragOverIdx(null);
+  }, []);
+
+  const applyBatchQuickPreset = useCallback((chip: QuickBatchTimeChip) => {
     setSubmitError(null);
     setActiveTimeChip(chip);
     if (chip === 'after_queue') {
@@ -510,14 +833,14 @@ export function BatchScheduleModal({
     } else if (chip === '09:00') {
       setCustomRunAt(buildPresetLocalTime(9, 0, true));
     }
-  };
+  }, []);
 
-  const timelinePreview = useMemo(() => {
+  // Статический расчёт занятости активными и стоящими в очереди прогонами (не зависит от редактирования шагов цепочки)
+  const activeOccupancy = useMemo(() => {
     const nowMs = Date.now();
     const minLeadMs = nowMs + 60_000;
-    const pauseMs = Math.max(5, gapMinutes || 5) * 60_000;
-
     let activeEndMs = minLeadMs;
+
     const inFlightRuns: any[] = [];
     const queuedRuns: any[] = [];
     for (const r of activeRuns) {
@@ -531,7 +854,7 @@ export function BatchScheduleModal({
 
     for (const r of inFlightRuns) {
       const rawStart = r.startedAt || r.plannedStartAt;
-      const parsedStart = rawStart ? new Date(rawStart).getTime() : NaN;
+      const parsedStart = rawStart ? Date.parse(rawStart) : NaN;
       const started = Number.isFinite(parsedStart) ? parsedStart : nowMs;
       const rawDur = Number(r.totalSec ?? r.totalDurationSec ?? r.durationSec ?? 600);
       const totalSec = Number.isFinite(rawDur) && rawDur > 0 ? rawDur : 600;
@@ -541,13 +864,13 @@ export function BatchScheduleModal({
 
     if (queuedRuns.length > 0) {
       queuedRuns.sort((a, b) => {
-        const ta = a?.queuedAt ? new Date(a.queuedAt).getTime() : NaN;
-        const tb = b?.queuedAt ? new Date(b.queuedAt).getTime() : NaN;
+        const ta = a?.queuedAt ? Date.parse(a.queuedAt) : NaN;
+        const tb = b?.queuedAt ? Date.parse(b.queuedAt) : NaN;
         if (Number.isFinite(ta) && Number.isFinite(tb) && ta !== tb) return ta - tb;
         return (Number(a?.id) || 0) - (Number(b?.id) || 0);
       });
       for (const r of queuedRuns) {
-        const plannedMs = r.plannedStartAt ? new Date(r.plannedStartAt).getTime() : NaN;
+        const plannedMs = r.plannedStartAt ? Date.parse(r.plannedStartAt) : NaN;
         const qStart = Number.isFinite(plannedMs) && plannedMs > activeEndMs ? plannedMs : activeEndMs;
         const rawDur = Number(r.totalSec ?? r.totalDurationSec ?? r.durationSec ?? 600);
         const totalSec = Number.isFinite(rawDur) && rawDur > 0 ? rawDur : 600;
@@ -555,11 +878,26 @@ export function BatchScheduleModal({
       }
     }
 
+    return { nowMs, minLeadMs, activeEndMs };
+  }, [activeRuns]);
+
+  const parsedPendingQueue = useMemo(() => {
+    return pendingQueueItems.map((it) => ({
+      runAtMs: it.runAt ? Date.parse(it.runAt) : NaN,
+      durMs: Number(it.durationSec || 1800) * 1000,
+    }));
+  }, [pendingQueueItems]);
+
+  const chainStartInfo = useMemo(() => {
+    const nowMs = Date.now();
+    const minLeadMs = Math.max(activeOccupancy.minLeadMs, nowMs + 60_000);
+    const activeEndMs = Math.max(minLeadMs, activeOccupancy.activeEndMs);
+    const pauseMs = Math.max(5, gapMinutes || 5) * 60_000;
+
     let queueTailMs = activeEndMs;
-    for (const it of pendingQueueItems) {
-      const runAtMs = it.runAt ? new Date(it.runAt).getTime() : minLeadMs;
-      const durSec = Number(it.durationSec || 1800);
-      const endWithPause = runAtMs + durSec * 1000 + pauseMs;
+    for (const it of parsedPendingQueue) {
+      const runAtMs = Number.isFinite(it.runAtMs) ? it.runAtMs : minLeadMs;
+      const endWithPause = runAtMs + it.durMs + pauseMs;
       if (endWithPause > queueTailMs) queueTailMs = endWithPause;
     }
 
@@ -568,16 +906,16 @@ export function BatchScheduleModal({
     if (placement === 'BACK') {
       startMs = queueTailMs;
       contextHint =
-        pendingQueueItems.length > 0
-          ? `После ${pendingQueueItems.length} зап. в очереди`
+        parsedPendingQueue.length > 0
+          ? `После ${parsedPendingQueue.length} зап. в очереди`
           : activeRuns.length > 0
             ? 'После активного прогона'
             : 'Очередь свободна';
     } else if (placement === 'FRONT') {
       startMs = activeEndMs;
       contextHint =
-        pendingQueueItems.length > 0
-          ? `Первым (сдвинет ${pendingQueueItems.length})`
+        parsedPendingQueue.length > 0
+          ? `Первым (сдвинет ${parsedPendingQueue.length})`
           : 'Первым в очередь';
     } else if (placement === 'AUTO') {
       startMs = activeRuns.length > 0 ? activeEndMs : minLeadMs;
@@ -588,6 +926,11 @@ export function BatchScheduleModal({
       contextHint = 'Фиксированный старт';
     }
 
+    return { startMs, pauseMs, contextHint };
+  }, [activeOccupancy, parsedPendingQueue, activeRuns.length, gapMinutes, placement, customRunAt]);
+
+  const timelinePreview = useMemo(() => {
+    const { startMs, pauseMs, contextHint } = chainStartInfo;
     let cursorMs = startMs;
     let totalPureSec = 0;
     let totalRunsCount = 0;
@@ -628,7 +971,7 @@ export function BatchScheduleModal({
       contextHint,
       byUid: new Map(rows.map((r) => [r.uid, r])),
     };
-  }, [queue, gapMinutes, placement, customRunAt, pendingQueueItems, activeRuns]);
+  }, [queue, chainStartInfo]);
 
   const multiScriptInQueue = useMemo(() => {
     const ids = new Set(queue.map((q) => q.scriptId));
@@ -700,6 +1043,8 @@ export function BatchScheduleModal({
       setSubmitting(false);
     }
   };
+
+  const showFolderInCatalog = folderFilter === '__ALL__';
 
   return (
     <Modal
@@ -934,7 +1279,7 @@ export function BatchScheduleModal({
 
             {/* Список профилей */}
             <div className="flex-1 overflow-y-auto max-h-[340px] min-h-[240px] divide-y divide-slate-100 dark:divide-[#1e283c]">
-              {currentScript?.baseOk && folderFilter === '__ALL__' && !search.trim() && (
+              {currentScript?.baseOk && folderFilter === '__ALL__' && !deferredSearch.trim() && (
                 <div
                   onClick={handleToggleBaseLoad}
                   className={cn(
@@ -990,62 +1335,17 @@ export function BatchScheduleModal({
                 </div>
               ) : (
                 visibleProfiles.map((p, idx) => {
-                  const key = `${currentScript?.id}:${p.id}`;
-                  const info = queuedLookup.get(key);
-                  const isAdded = Boolean(info);
-                  const broken = p.valid === false;
-
+                  const info = queuedLookup.get(`${currentScript?.id}:${p.id}`);
                   return (
-                    <div
+                    <CatalogProfileRow
                       key={p.id}
-                      onClick={(e) => handleToggleProfile(p, idx, e.shiftKey)}
-                      className={cn(
-                        'px-3 py-1.5 flex items-center justify-between gap-2 transition-colors select-none',
-                        broken
-                          ? 'opacity-50 cursor-not-allowed bg-rose-50/30 dark:bg-rose-950/15'
-                          : 'cursor-pointer',
-                        !broken && isAdded
-                          ? 'bg-indigo-50/80 hover:bg-indigo-100/60 dark:bg-indigo-500/15 dark:hover:bg-indigo-500/25'
-                          : !broken && 'hover:bg-slate-50 dark:hover:bg-[#161f30]'
-                      )}
-                    >
-                      <div className="flex items-center gap-2 min-w-0">
-                        <div
-                          className={cn(
-                            'h-4.5 min-w-4.5 px-1 rounded flex items-center justify-center border text-[10px] font-mono font-bold shrink-0 tabular-nums',
-                            isAdded
-                              ? 'bg-indigo-600 border-indigo-600 text-white dark:bg-indigo-500 dark:border-indigo-400'
-                              : 'border-slate-300 bg-white dark:border-[#344466] dark:bg-[#0b0f18]'
-                          )}
-                        >
-                          {isAdded
-                            ? info!.totalRuns > 1
-                              ? `#${info!.firstOrder}·×${info!.totalRuns}`
-                              : `#${info!.firstOrder}`
-                            : ''}
-                        </div>
-                        <div className="min-w-0 flex items-center gap-1.5">
-                          <span className="font-medium text-slate-900 dark:text-slate-100 truncate">{p.name}</span>
-                          {folderFilter === '__ALL__' && p.folder && (
-                            <span className="inline-flex items-center gap-0.5 rounded bg-slate-100 dark:bg-[#1e283d] px-1.5 py-0.2 text-[10px] text-slate-500 dark:text-slate-400 shrink-0">
-                              {p.folder}
-                            </span>
-                          )}
-                          {broken && <Badge variant="danger">Ошибка</Badge>}
-                        </div>
-                      </div>
-
-                      <div className="flex items-center gap-1.5 shrink-0 text-[11px] text-slate-500 dark:text-slate-400 tabular-nums">
-                        {p.generatorCount && p.generatorCount > 1 ? (
-                          <span className="text-[10px] px-1.5 py-0.2 rounded bg-slate-100 dark:bg-[#1c263a]">
-                            ×{p.generatorCount}
-                          </span>
-                        ) : null}
-                        <span className="font-mono w-13 text-right">
-                          {p.durationSec && p.durationSec > 0 ? fmtDurationSec(p.durationSec) : '—'}
-                        </span>
-                      </div>
-                    </div>
+                      profile={p}
+                      index={idx}
+                      firstOrder={info ? info.firstOrder : null}
+                      totalRuns={info ? info.totalRuns : 0}
+                      showFolder={showFolderInCatalog}
+                      onToggle={handleToggleProfile}
+                    />
                   );
                 })
               )}
@@ -1106,159 +1406,28 @@ export function BatchScheduleModal({
                   <tbody className="divide-y divide-slate-100 dark:divide-[#1e283c]">
                     {queue.map((item, idx) => {
                       const slot = timelinePreview.byUid.get(item.uid);
-                      const orderLabel =
-                        slot && slot.orderStart !== slot.orderEnd
-                          ? `${slot.orderStart}–${slot.orderEnd}`
-                          : String(slot?.orderStart ?? idx + 1);
-
                       return (
-                        <tr
+                        <QueueStepRow
                           key={item.uid}
-                          draggable
-                          onDragStart={() => setDragIdx(idx)}
-                          onDragOver={(e) => {
-                            e.preventDefault();
-                            if (dragOverIdx !== idx) setDragOverIdx(idx);
-                          }}
-                          onDrop={(e) => {
-                            e.preventDefault();
-                            if (dragIdx != null && dragIdx !== idx) {
-                              setQueue((prev) => {
-                                const copy = [...prev];
-                                const [moved] = copy.splice(dragIdx, 1);
-                                copy.splice(idx, 0, moved);
-                                return copy;
-                              });
-                            }
-                            setDragIdx(null);
-                            setDragOverIdx(null);
-                          }}
-                          onDragEnd={() => {
-                            setDragIdx(null);
-                            setDragOverIdx(null);
-                          }}
-                          className={cn(
-                            'transition-colors hover:bg-slate-50/80 dark:hover:bg-[#161f30]',
-                            dragOverIdx === idx &&
-                              dragIdx !== idx &&
-                              'bg-indigo-50/60 dark:bg-indigo-500/15 ring-1 ring-inset ring-indigo-500',
-                            !item.valid && 'bg-rose-50/60 dark:bg-rose-950/25'
-                          )}
-                        >
-                          <td className="py-2 pl-2.5 pr-2 whitespace-nowrap">
-                            <div className="flex items-center gap-1.5">
-                              <span
-                                className="text-slate-300 hover:text-slate-500 dark:text-slate-600 dark:hover:text-slate-300 cursor-grab active:cursor-grabbing"
-                                title="Перетащить шаг"
-                              >
-                                <GripVertical className="h-3.5 w-3.5" />
-                              </span>
-                              <span className="inline-flex items-center justify-center min-w-5 h-4.5 px-1 rounded bg-slate-100 dark:bg-[#1e283d] font-mono text-[10px] font-semibold text-slate-700 dark:text-slate-200 tabular-nums">
-                                {orderLabel}
-                              </span>
-                            </div>
-                          </td>
-
-                          <td className="py-2 px-2 max-w-[210px]">
-                            <div className="flex items-center gap-1.5 min-w-0">
-                              {multiScriptInQueue && (
-                                <span className="px-1.5 py-0.2 rounded bg-indigo-50 text-indigo-700 dark:bg-indigo-500/20 dark:text-indigo-200 text-[10px] font-medium shrink-0">
-                                  {item.scriptName}
-                                </span>
-                              )}
-                              <span className="font-medium text-slate-900 dark:text-slate-100 truncate">
-                                {item.profileName}
-                              </span>
-                              {!item.valid && <Badge variant="danger">Ошибка</Badge>}
-                            </div>
-                            {item.folder && (
-                              <div className="text-[10px] text-slate-400 dark:text-slate-500 truncate">
-                                {item.folder}
-                              </div>
-                            )}
-                          </td>
-
-                          <td className="py-2 px-2 whitespace-nowrap font-mono text-[11px] text-indigo-700 dark:text-indigo-300 tabular-nums">
-                            {slot ? `${fmtClockTime(slot.startMs)}–${fmtClockTime(slot.endMs)}` : '—'}
-                          </td>
-
-                          <td className="py-2 px-2 text-right whitespace-nowrap font-mono text-[11px] text-slate-500 dark:text-slate-400 tabular-nums">
-                            {fmtDurationSec(item.durationSec)}
-                          </td>
-
-                          <td className="py-2 px-2 text-center whitespace-nowrap">
-                            <div className="inline-flex items-center rounded-md border border-slate-200 dark:border-[#2d3a54] bg-slate-50 dark:bg-[#0b0f18] tabular-nums">
-                              <button
-                                type="button"
-                                onClick={() => updateRepeat(item.uid, item.repeatCount - 1)}
-                                disabled={item.repeatCount <= 1}
-                                className="px-1.5 py-0.5 text-slate-500 hover:text-slate-900 dark:hover:text-white disabled:opacity-30 cursor-pointer"
-                              >
-                                −
-                              </button>
-                              <span
-                                className={cn(
-                                  'px-1 text-[11px] font-mono font-semibold',
-                                  item.repeatCount > 1
-                                    ? 'text-indigo-600 dark:text-indigo-400'
-                                    : 'text-slate-600 dark:text-slate-300'
-                                )}
-                              >
-                                {item.repeatCount}×
-                              </span>
-                              <button
-                                type="button"
-                                onClick={() => updateRepeat(item.uid, item.repeatCount + 1)}
-                                className="px-1.5 py-0.5 text-slate-500 hover:text-slate-900 dark:hover:text-white cursor-pointer"
-                              >
-                                +
-                              </button>
-                            </div>
-                          </td>
-
-                          <td className="py-2 pl-2 pr-2.5 text-right whitespace-nowrap">
-                            <div className="inline-flex items-center gap-1">
-                              <button
-                                type="button"
-                                onClick={() => duplicateEntry(idx)}
-                                title="Дублировать шаг в цепочке"
-                                className="inline-flex items-center gap-1 px-1.5 py-0.5 rounded-md border border-slate-200 bg-slate-50 text-[11px] font-medium text-slate-700 hover:border-indigo-300 hover:bg-indigo-50 hover:text-indigo-700 dark:border-[#2d3a54] dark:bg-[#151d2c] dark:text-slate-200 dark:hover:border-indigo-400/50 dark:hover:bg-indigo-500/20 dark:hover:text-indigo-200 transition-colors cursor-pointer"
-                              >
-                                <Copy className="h-3 w-3" />
-                                <span>Дублировать шаг</span>
-                              </button>
-                              <button
-                                type="button"
-                                onClick={() => moveItem(idx, -1)}
-                                disabled={idx === 0}
-                                title="Переместить шаг выше"
-                                className="p-1 rounded text-slate-400 hover:text-slate-700 hover:bg-slate-100 dark:hover:bg-[#1e283d] dark:hover:text-slate-100 disabled:opacity-25 cursor-pointer"
-                              >
-                                <ArrowUp className="h-3 w-3" />
-                              </button>
-                              <button
-                                type="button"
-                                onClick={() => moveItem(idx, 1)}
-                                disabled={idx === queue.length - 1}
-                                title="Переместить шаг ниже"
-                                className="p-1 rounded text-slate-400 hover:text-slate-700 hover:bg-slate-100 dark:hover:bg-[#1e283d] dark:hover:text-slate-100 disabled:opacity-25 cursor-pointer"
-                              >
-                                <ArrowDown className="h-3 w-3" />
-                              </button>
-                              <button
-                                type="button"
-                                onClick={() => {
-                                  setSubmitError(null);
-                                  setQueue((prev) => prev.filter((x) => x.uid !== item.uid));
-                                }}
-                                title="Удалить шаг"
-                                className="p-1 rounded text-slate-400 hover:text-rose-600 hover:bg-rose-50 dark:hover:bg-rose-500/20 dark:hover:text-rose-300 cursor-pointer"
-                              >
-                                <X className="h-3.5 w-3.5" />
-                              </button>
-                            </div>
-                          </td>
-                        </tr>
+                          item={item}
+                          index={idx}
+                          isFirst={idx === 0}
+                          isLast={idx === queue.length - 1}
+                          startMs={slot ? slot.startMs : null}
+                          endMs={slot ? slot.endMs : null}
+                          orderStart={slot?.orderStart ?? idx + 1}
+                          orderEnd={slot?.orderEnd ?? idx + 1}
+                          multiScriptInQueue={multiScriptInQueue}
+                          isDragHighlight={dragOverIdx === idx && dragIdx !== idx}
+                          onDragStartIdx={handleRowDragStart}
+                          onDragOverIdx={handleRowDragOver}
+                          onDropIdx={handleRowDrop}
+                          onDragEndRow={handleRowDragEnd}
+                          onUpdateRepeat={updateRepeat}
+                          onDuplicate={duplicateEntry}
+                          onMove={moveItem}
+                          onRemove={removeEntry}
+                        />
                       );
                     })}
                   </tbody>
@@ -1528,3 +1697,8 @@ export function BatchScheduleModal({
     </Modal>
   );
 }
+
+export const BatchScheduleModal = React.memo(function BatchScheduleModal(props: BatchScheduleModalProps) {
+  if (!props.open) return null;
+  return <BatchScheduleModalInner {...props} />;
+});

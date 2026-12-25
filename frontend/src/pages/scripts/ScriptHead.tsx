@@ -35,10 +35,7 @@ interface HeadNotice {
   versionNumber?: number;
 }
 
-export function ScriptHead({
-  script,
-  rightActions,
-}: {
+export interface ScriptHeadProps {
   script: {
     id: number;
     name: string;
@@ -47,9 +44,16 @@ export function ScriptHead({
     gitBranch?: string | null;
     gitRepoName?: string | null;
     gitEntrypoint?: string | null;
+    latestVersion?: any;
+    versions?: any[];
+    hasActiveRun?: boolean;
+    activeRun?: any;
+    activeRuns?: any[];
   };
   rightActions?: React.ReactNode;
-}) {
+}
+
+export const ScriptHead = React.memo(function ScriptHead({ script, rightActions }: ScriptHeadProps) {
   const { isAdmin, canEdit } = useAuth();
   const qc = useQueryClient();
   const location = useLocation();
@@ -70,35 +74,90 @@ export function ScriptHead({
   const [extraRefs, setExtraRefs] = useState<any[] | null>(null);
   const [hostKeyPrompt, setHostKeyPrompt] = useState<HostKeyPromptState | null>(null);
   const [headNotice, setHeadNotice] = useState<HeadNotice | null>(null);
+  const [pulledLatestOverride, setPulledLatestOverride] = useState<any | null>(null);
 
   useEffect(() => {
     setHeadNotice(null);
+    setPulledLatestOverride(null);
   }, [script.id]);
 
-  const { data: scriptsCatalog } = useQuery({
+  const scriptIdStr = String(script.id);
+  const scriptIdNum = Number(script.id);
+
+  const propLatestVersion =
+    script.latestVersion !== undefined
+      ? script.latestVersion
+      : Array.isArray(script.versions) && script.versions.length > 0
+        ? script.versions[0]
+        : undefined;
+  const propHasActiveRun =
+    script.hasActiveRun !== undefined
+      ? Boolean(script.hasActiveRun)
+      : script.activeRun !== undefined
+        ? Boolean(script.activeRun)
+        : Array.isArray(script.activeRuns)
+          ? script.activeRuns.length > 0
+          : undefined;
+
+  const cachedScriptDetail =
+    qc
+      .getQueriesData<any>({ queryKey: ['script', scriptIdStr] })
+      .map(([, d]) => d)
+      .find((d) => d?.latestVersion !== undefined || d?.activeRuns !== undefined) ||
+    qc
+      .getQueriesData<any>({ queryKey: ['script', scriptIdNum] })
+      .map(([, d]) => d)
+      .find((d) => d?.latestVersion !== undefined || d?.activeRuns !== undefined) ||
+    null;
+
+  const cachedCatalog = qc.getQueryData<any>(['scripts']);
+  const cachedCatalogItem = (cachedCatalog?.items || []).find((s: any) => Number(s.id) === scriptIdNum) || null;
+
+  const hasKnownVersion =
+    propLatestVersion !== undefined ||
+    cachedScriptDetail?.latestVersion !== undefined ||
+    cachedCatalogItem !== null;
+  const hasKnownActiveRun =
+    propHasActiveRun !== undefined ||
+    cachedScriptDetail?.activeRuns !== undefined ||
+    cachedCatalogItem !== null;
+
+  const needCatalogFallback = !hasKnownVersion || !hasKnownActiveRun;
+
+  const { data: fetchedCatalog } = useQuery({
     queryKey: ['scripts'],
-    queryFn: () => apiFetch('/api/v1/scripts'),
+    queryFn: ({ signal }) => apiFetch('/api/v1/scripts', { signal }),
     staleTime: 30_000,
+    enabled: needCatalogFallback,
   });
 
-  const cachedScriptDetail = qc
-    .getQueriesData<any>({ queryKey: ['script', String(script.id)] })
-    .map(([, d]) => d)
-    .find((d) => d?.latestVersion || d?.activeRuns);
-  const catalogItem = (scriptsCatalog?.items || []).find((s: any) => Number(s.id) === Number(script.id));
-  const latestVersion = cachedScriptDetail?.latestVersion || catalogItem?.latestVersion || null;
-  const hasActiveRun = Boolean(
-    catalogItem?.activeRun || (cachedScriptDetail?.activeRuns && cachedScriptDetail.activeRuns.length > 0)
-  );
+  const catalogItem =
+    cachedCatalogItem || (fetchedCatalog?.items || []).find((s: any) => Number(s.id) === scriptIdNum) || null;
+
+  const latestVersion =
+    pulledLatestOverride ||
+    (propLatestVersion !== undefined ? propLatestVersion : null) ||
+    cachedScriptDetail?.latestVersion ||
+    catalogItem?.latestVersion ||
+    null;
+
+  const hasActiveRun =
+    propHasActiveRun !== undefined
+      ? propHasActiveRun
+      : Boolean(
+          catalogItem?.activeRun ||
+            (cachedScriptDetail?.activeRuns && cachedScriptDetail.activeRuns.length > 0)
+        );
 
   const cachedRouteVer = routeVid
-    ? qc.getQueryData<any>(['script-version', String(script.id), String(routeVid)])?.version
+    ? qc.getQueryData<any>(['script-version', scriptIdStr, String(routeVid)])?.version
     : null;
 
   const { data: gitMeta, isLoading: loadingBackupMeta } = useQuery({
     queryKey: ['git-backup'],
-    queryFn: () => apiFetch('/api/v1/git-backup'),
+    queryFn: ({ signal }) => apiFetch('/api/v1/git-backup', { signal }),
     enabled: pushOpen && isAdmin,
+    staleTime: 60_000,
   });
 
   const gitPullMut = useMutation({
@@ -111,10 +170,23 @@ export function ScriptHead({
       const shortCommit = pulledVer?.commitHash ? String(pulledVer.commitHash).slice(0, 8) : '';
       const isAlreadyUpToDate = prevVid !== null && nextVid !== null && prevVid === nextVid;
 
-      qc.invalidateQueries({ queryKey: ['script', String(script.id)] });
-      qc.invalidateQueries({ queryKey: ['script-version', String(script.id)] });
-      qc.invalidateQueries({ queryKey: ['script-load', String(script.id)] });
-      qc.invalidateQueries({ queryKey: ['script-run-init', String(script.id)] });
+      if (pulledVer) {
+        setPulledLatestOverride(pulledVer);
+        qc.setQueryData(['scripts'], (old: any) => {
+          if (!old?.items) return old;
+          return {
+            ...old,
+            items: old.items.map((item: any) =>
+              Number(item.id) === scriptIdNum ? { ...item, latestVersion: pulledVer } : item
+            ),
+          };
+        });
+      }
+
+      qc.invalidateQueries({ queryKey: ['script', scriptIdStr] });
+      qc.invalidateQueries({ queryKey: ['script-version', scriptIdStr] });
+      qc.invalidateQueries({ queryKey: ['script-load', scriptIdStr] });
+      qc.invalidateQueries({ queryKey: ['script-run-init', scriptIdStr] });
       qc.invalidateQueries({ queryKey: ['scripts'] });
 
       if (isAlreadyUpToDate) {
@@ -253,7 +325,7 @@ export function ScriptHead({
       toast.success(msg);
       setPushOpen(false);
       setCommitMessage('');
-      qc.invalidateQueries({ queryKey: ['script', String(script.id)] });
+      qc.invalidateQueries({ queryKey: ['script', scriptIdStr] });
       qc.invalidateQueries({ queryKey: ['scripts'] });
       if (isAdmin) {
         qc.invalidateQueries({ queryKey: ['git-backup'] });
@@ -488,8 +560,8 @@ export function ScriptHead({
             headNotice.tone === 'danger'
               ? 'border-rose-200 bg-rose-50/90 text-rose-800 dark:border-rose-500/35 dark:bg-rose-950/30 dark:text-rose-200'
               : headNotice.tone === 'success'
-              ? 'border-emerald-200 bg-emerald-50/90 text-emerald-900 dark:border-emerald-500/35 dark:bg-emerald-950/30 dark:text-emerald-200'
-              : 'border-indigo-200 bg-indigo-50/90 text-indigo-900 dark:border-indigo-500/35 dark:bg-indigo-950/30 dark:text-indigo-200'
+                ? 'border-emerald-200 bg-emerald-50/90 text-emerald-900 dark:border-emerald-500/35 dark:bg-emerald-950/30 dark:text-emerald-200'
+                : 'border-indigo-200 bg-indigo-50/90 text-indigo-900 dark:border-indigo-500/35 dark:bg-indigo-950/30 dark:text-indigo-200'
           )}
         >
           <div className="flex flex-wrap items-center gap-2 min-w-0">
@@ -735,4 +807,4 @@ export function ScriptHead({
       />
     </div>
   );
-}
+});

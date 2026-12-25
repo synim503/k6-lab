@@ -1,8 +1,9 @@
-import { useEffect, useMemo, useState } from 'react';
+import { memo, useCallback, useDeferredValue, useEffect, useMemo, useState } from 'react';
 import { Link } from 'react-router-dom';
-import { useMutation, useQuery, useQueryClient } from '@tanstack/react-query';
+import { keepPreviousData, useMutation, useQuery, useQueryClient } from '@tanstack/react-query';
 import { toast } from 'sonner';
 import { apiFetch } from '@/lib/api';
+import { copyToClipboard, fmtBytes } from '@/lib/utils';
 import { useAuth } from '@/context/AuthContext';
 import { useConfirm } from '@/components/ui/ConfirmContext';
 import {
@@ -98,6 +99,8 @@ interface McpInfoResponse {
 
 type ClientSnippetTab = 'cursor' | 'claude' | 'vscode' | 'antigravity' | 'curl';
 
+const MAX_PLAYGROUND_PREVIEW_CHARS = 64 * 1024; // 64 КБ
+
 const ROLE_LABELS: Record<string, string> = {
   VIEWER: 'VIEWER · Только чтение и аналитика',
   USER: 'USER · Запуски, скрипты, отчёты',
@@ -131,6 +134,434 @@ function fmtDateTime(iso?: string | null): string {
   });
 }
 
+function triggerBlobDownload(blob: Blob, filename: string) {
+  const url = URL.createObjectURL(blob);
+  const a = document.createElement('a');
+  a.href = url;
+  a.download = filename;
+  document.body.appendChild(a);
+  a.click();
+  a.remove();
+  setTimeout(() => URL.revokeObjectURL(url), 1000);
+}
+
+const McpToolRow = memo(function McpToolRow({
+  tool,
+  isSelected,
+  onSelect,
+}: {
+  tool: McpToolDto;
+  isSelected: boolean;
+  onSelect: (name: string) => void;
+}) {
+  return (
+    <tr
+      onClick={() => onSelect(tool.name)}
+      className={`cv-row cursor-pointer transition-colors ${
+        isSelected
+          ? 'bg-indigo-50/80 dark:bg-indigo-500/15'
+          : 'hover:bg-slate-50/70 dark:hover:bg-[#161f33]/70'
+      }`}
+    >
+      <td className="px-3.5 py-2.5 whitespace-nowrap align-top">
+        <code className="font-mono text-xs font-semibold text-indigo-700 dark:text-indigo-300">
+          {tool.name}
+        </code>
+      </td>
+      <td className="px-3 py-2.5 align-top max-w-md">
+        <div
+          className="truncate text-slate-800 dark:text-slate-200 font-medium"
+          title={`${tool.title} — ${tool.description}`}
+        >
+          {tool.title}
+        </div>
+        <div
+          className="truncate text-[11px] text-slate-500 dark:text-slate-400"
+          title={tool.description}
+        >
+          {tool.description}
+        </div>
+      </td>
+      <td className="px-3 py-2.5 whitespace-nowrap align-top">
+        {tool.readOnly ? (
+          <Badge variant="neutral">чтение</Badge>
+        ) : tool.destructive ? (
+          <Badge variant="warning">управление</Badge>
+        ) : (
+          <Badge variant="info">запись</Badge>
+        )}
+      </td>
+      <td className="px-3.5 py-2.5 text-right whitespace-nowrap align-top">
+        <span className="inline-flex items-center gap-1">
+          {!tool.available && (
+            <span title="Недоступно для вашей текущей роли">
+              <Lock className="h-3 w-3 text-slate-400" />
+            </span>
+          )}
+          <Badge variant={roleBadgeVariant(tool.minRole)}>{tool.minRole}+</Badge>
+        </span>
+      </td>
+    </tr>
+  );
+});
+
+const McpPlaygroundCard = memo(function McpPlaygroundCard({
+  selectedTool,
+}: {
+  selectedTool: McpToolDto | null;
+}) {
+  const [playgroundArgsText, setPlaygroundArgsText] = useState<string>('{}');
+  const [playgroundResult, setPlaygroundResult] = useState<{
+    tool: string;
+    elapsedMs: number;
+    text: string;
+    error?: boolean;
+    structured?: Record<string, unknown> | null;
+  } | null>(null);
+  const [showFullOutput, setShowFullOutput] = useState(false);
+  const [copiedOut, setCopiedOut] = useState(false);
+  const [downloadingFile, setDownloadingFile] = useState(false);
+
+  useEffect(() => {
+    if (selectedTool) {
+      setPlaygroundArgsText(JSON.stringify(selectedTool.exampleArgs || {}, null, 2));
+      setPlaygroundResult(null);
+      setShowFullOutput(false);
+    }
+  }, [selectedTool?.name]);
+
+  const playgroundJsonError = useMemo(() => {
+    const trimmed = playgroundArgsText.trim();
+    if (!trimmed) return null;
+    try {
+      const parsed = JSON.parse(trimmed);
+      if (parsed !== null && (typeof parsed !== 'object' || Array.isArray(parsed))) {
+        return 'Аргументы MCP должны быть JSON-объектом {...}';
+      }
+      return null;
+    } catch {
+      return 'Некорректный JSON аргументов — проверьте синтаксис';
+    }
+  }, [playgroundArgsText]);
+
+  const playgroundMut = useMutation({
+    mutationFn: async ({ toolName, argsText }: { toolName: string; argsText: string }) => {
+      if (!toolName) throw new Error('Выберите инструмент');
+      let parsed: unknown = {};
+      const trimmed = argsText.trim();
+      if (trimmed) {
+        try {
+          parsed = JSON.parse(trimmed);
+        } catch (e: any) {
+          throw new Error('Некорректный JSON аргументов: ' + (e?.message || 'ошибка синтаксиса'));
+        }
+      }
+      return apiFetch<{
+        ok: boolean;
+        isError?: boolean;
+        tool: string;
+        elapsedMs: number;
+        text: string;
+        structured?: Record<string, unknown> | null;
+      }>('/api/v1/mcp/playground', {
+        method: 'POST',
+        body: {
+          tool: toolName,
+          arguments: parsed,
+        },
+      });
+    },
+    onSuccess: (res, vars) => {
+      if (selectedTool?.name && selectedTool.name !== vars.toolName) return;
+      const toolReportedFailure =
+        Boolean(res.isError) ||
+        Boolean(
+          res.structured &&
+            typeof res.structured === 'object' &&
+            'ok' in res.structured &&
+            res.structured.ok === false
+        );
+      setShowFullOutput(false);
+      setPlaygroundResult({
+        tool: res.tool || vars.toolName,
+        elapsedMs: res.elapsedMs,
+        text: res.text,
+        error: toolReportedFailure,
+        structured: res.structured || null,
+      });
+    },
+    onError: (err: any, vars) => {
+      if (!selectedTool?.name || selectedTool.name === vars.toolName) {
+        setShowFullOutput(false);
+        setPlaygroundResult({
+          tool: vars.toolName,
+          elapsedMs: 0,
+          text: err?.message || 'Ошибка вызова инструмента',
+          error: true,
+        });
+      }
+      toast.error(`${vars.toolName}: ${err?.message || 'Ошибка вызова инструмента'}`);
+    },
+  });
+
+  const handleCopyOutput = async () => {
+    if (!playgroundResult?.text) return;
+    const ok = await copyToClipboard(playgroundResult.text);
+    if (ok) {
+      setCopiedOut(true);
+      toast.success('Ответ скопирован');
+      setTimeout(() => setCopiedOut(false), 2000);
+    } else {
+      toast.error('Не удалось скопировать ответ');
+    }
+  };
+
+  const handleDownloadStructuredFile = async () => {
+    const st = playgroundResult?.structured;
+    if (!st || downloadingFile) return;
+    const fname = String(st.fileName || 'report');
+    const mime = String(st.mimeType || 'application/octet-stream');
+    setDownloadingFile(true);
+    try {
+      if (typeof st.contentBase64 === 'string') {
+        const cleanB64 = st.contentBase64.replace(/\s+/g, '');
+        const blob = await (await fetch(`data:${mime};base64,${cleanB64}`)).blob();
+        triggerBlobDownload(blob, fname);
+      } else if (typeof st.content === 'string') {
+        const blob = new Blob([st.content], { type: mime });
+        triggerBlobDownload(blob, fname);
+      } else if (typeof st.downloadPath === 'string') {
+        window.open(st.downloadPath, '_blank', 'noopener,noreferrer');
+      }
+    } catch {
+      toast.error('Не удалось подготовить файл для скачивания');
+    } finally {
+      setDownloadingFile(false);
+    }
+  };
+
+  const handleDownloadFullJson = () => {
+    if (!playgroundResult?.text) return;
+    const blob = new Blob([playgroundResult.text], { type: 'application/json;charset=utf-8' });
+    triggerBlobDownload(blob, `${playgroundResult.tool || 'mcp-output'}-${Date.now()}.json`);
+  };
+
+  const fullResultText = playgroundResult?.text || '';
+  const isLargeOutput = fullResultText.length > MAX_PLAYGROUND_PREVIEW_CHARS;
+  const displayedResultText = useMemo(() => {
+    if (!isLargeOutput || showFullOutput) return fullResultText;
+    return `${fullResultText.slice(0, MAX_PLAYGROUND_PREVIEW_CHARS)}\n\n… [Предпросмотр ограничен 64 КБ из ${fmtBytes(fullResultText.length)}]`;
+  }, [fullResultText, isLargeOutput, showFullOutput]);
+
+  return (
+    <Card className="xl:col-span-5 sticky top-18">
+      <CardHeader>
+        <div className="min-w-0">
+          <div className="flex items-center gap-1.5 text-xs font-semibold text-slate-900 dark:text-slate-100">
+            <span className="truncate font-mono">{selectedTool?.name || 'Песочница MCP'}</span>
+          </div>
+          <div className="text-[11px] text-slate-500 dark:text-slate-400 truncate mt-0.5">
+            {selectedTool?.title}
+          </div>
+        </div>
+        {selectedTool && (
+          <Button
+            variant="primary"
+            size="sm"
+            disabled={!selectedTool.available || !!playgroundJsonError}
+            loading={playgroundMut.isPending}
+            title="Выполнить вызов инструмента (Ctrl+Enter)"
+            onClick={() => playgroundMut.mutate({ toolName: selectedTool.name, argsText: playgroundArgsText })}
+          >
+            <Play className="h-3.5 w-3.5 fill-current" />
+            Выполнить
+          </Button>
+        )}
+      </CardHeader>
+
+      {selectedTool && (
+        <CardBody className="space-y-3">
+          <p className="text-xs text-slate-600 dark:text-slate-400 leading-relaxed">
+            {selectedTool.description}
+          </p>
+
+          {!selectedTool.available && (
+            <div className="flex items-center gap-2 rounded-lg bg-amber-50/80 px-3 py-2 text-xs text-amber-900 ring-1 ring-inset ring-amber-200/80 dark:bg-amber-500/10 dark:text-amber-200 dark:ring-amber-400/25">
+              <ShieldAlert className="h-4 w-4 shrink-0 text-amber-600 dark:text-amber-400" />
+              <span>Требуется роль {selectedTool.minRole}.</span>
+            </div>
+          )}
+
+          {selectedTool.inputSchema?.properties &&
+            Object.keys(selectedTool.inputSchema.properties).length > 0 && (
+              <div className="space-y-1">
+                <div className="text-[11px] font-semibold text-slate-600 dark:text-slate-300">
+                  Схема аргументов
+                </div>
+                <div className="max-h-36 overflow-y-auto rounded-lg border border-slate-200/90 bg-slate-50 p-2.5 space-y-1 text-[11px] dark:border-[#243047] dark:bg-[#0b0f18]">
+                  {Object.entries(selectedTool.inputSchema.properties).map(([pName, pMeta]) => {
+                    const isReq = selectedTool.inputSchema.required?.includes(pName);
+                    return (
+                      <div key={pName} className="leading-snug">
+                        <code className="font-mono font-semibold text-indigo-700 dark:text-indigo-300">
+                          {pName}
+                        </code>
+                        <span className="text-slate-400 font-mono"> ({pMeta.type || 'object'})</span>
+                        {isReq && <span className="text-rose-500 font-semibold ml-1">*</span>}
+                        {pMeta.description && (
+                          <span className="text-slate-600 dark:text-slate-400"> — {pMeta.description}</span>
+                        )}
+                      </div>
+                    );
+                  })}
+                </div>
+              </div>
+            )}
+
+          <div>
+            <div className="flex flex-wrap items-center justify-between gap-2 mb-1">
+              <label className="text-[11px] font-semibold text-slate-600 dark:text-slate-300">
+                JSON аргументов{' '}
+                <span className="font-normal text-slate-400 dark:text-slate-500">(Ctrl+Enter — выполнить)</span>
+              </label>
+              <div className="flex items-center gap-2.5">
+                <button
+                  type="button"
+                  disabled={!!playgroundJsonError}
+                  onClick={() => {
+                    try {
+                      const parsed = JSON.parse(playgroundArgsText.trim() || '{}');
+                      setPlaygroundArgsText(JSON.stringify(parsed, null, 2));
+                    } catch {
+                      // ignore if invalid
+                    }
+                  }}
+                  className="inline-flex items-center gap-1 text-[11px] font-medium text-slate-500 hover:text-indigo-600 disabled:opacity-40 dark:text-slate-400 dark:hover:text-indigo-400 cursor-pointer"
+                >
+                  <Braces className="h-3 w-3" />
+                  Формат
+                </button>
+                <button
+                  type="button"
+                  onClick={() =>
+                    setPlaygroundArgsText(JSON.stringify(selectedTool.exampleArgs || {}, null, 2))
+                  }
+                  className="text-[11px] font-medium text-indigo-600 dark:text-indigo-400 hover:underline cursor-pointer"
+                >
+                  Сбросить пример
+                </button>
+              </div>
+            </div>
+            <Textarea
+              rows={5}
+              value={playgroundArgsText}
+              onChange={(e) => setPlaygroundArgsText(e.target.value)}
+              onKeyDown={(e) => {
+                if ((e.ctrlKey || e.metaKey) && e.key === 'Enter') {
+                  e.preventDefault();
+                  if (selectedTool.available && !playgroundMut.isPending && !playgroundJsonError) {
+                    playgroundMut.mutate({ toolName: selectedTool.name, argsText: playgroundArgsText });
+                  }
+                }
+              }}
+              spellCheck={false}
+              className={`font-mono text-xs ${playgroundJsonError ? 'border-rose-400 focus:border-rose-500 dark:border-rose-500/70' : ''}`}
+            />
+            {playgroundJsonError && (
+              <div className="mt-1 flex items-center gap-1.5 text-[11px] text-rose-600 dark:text-rose-400">
+                <AlertCircle className="h-3.5 w-3.5 shrink-0" />
+                <span>{playgroundJsonError}</span>
+              </div>
+            )}
+          </div>
+
+          {playgroundResult && (
+            <div className="space-y-1.5">
+              <div className="flex flex-wrap items-center justify-between gap-2 text-[11px]">
+                <span className="font-semibold text-slate-600 dark:text-slate-300 tabular-nums">
+                  Ответ <code className="font-mono">{playgroundResult.tool}</code>
+                  {playgroundResult.elapsedMs > 0 ? ` · ${playgroundResult.elapsedMs} мс` : ''}
+                </span>
+                <div className="flex items-center gap-2.5">
+                  {!playgroundResult.error &&
+                    playgroundResult.structured &&
+                    typeof playgroundResult.structured.fileName === 'string' &&
+                    (typeof playgroundResult.structured.contentBase64 === 'string' ||
+                      typeof playgroundResult.structured.content === 'string' ||
+                      typeof playgroundResult.structured.downloadPath === 'string') && (
+                      <button
+                        type="button"
+                        disabled={downloadingFile}
+                        onClick={() => void handleDownloadStructuredFile()}
+                        className="inline-flex items-center gap-1 font-semibold text-emerald-600 disabled:opacity-50 dark:text-emerald-400 hover:underline cursor-pointer"
+                      >
+                        <Download className="h-3.5 w-3.5" />
+                        {downloadingFile ? 'Подготовка…' : 'Скачать файл'}
+                      </button>
+                    )}
+                  <button
+                    type="button"
+                    onClick={() => void handleCopyOutput()}
+                    className="inline-flex items-center gap-1 font-medium text-indigo-600 dark:text-indigo-400 hover:underline cursor-pointer"
+                  >
+                    {copiedOut ? (
+                      <>
+                        <Check className="h-3 w-3 text-emerald-500" />
+                        <span className="text-emerald-600 dark:text-emerald-400">Скопировано</span>
+                      </>
+                    ) : (
+                      <>
+                        <Copy className="h-3 w-3" />
+                        <span>Копировать</span>
+                      </>
+                    )}
+                  </button>
+                </div>
+              </div>
+
+              {isLargeOutput && (
+                <div className="flex flex-wrap items-center justify-between gap-2 rounded-lg border border-amber-500/35 bg-amber-50/80 px-2.5 py-1.5 text-[11px] text-amber-900 dark:bg-amber-500/10 dark:text-amber-200">
+                  <span className="tabular-nums">
+                    Объём ответа: <strong>{fmtBytes(fullResultText.length)}</strong>
+                    {!showFullOutput ? ' (предпросмотр 64 КБ)' : ''}
+                  </span>
+                  <div className="flex flex-wrap items-center gap-2.5">
+                    <button
+                      type="button"
+                      onClick={handleDownloadFullJson}
+                      className="inline-flex items-center gap-1 font-semibold text-indigo-700 hover:underline dark:text-indigo-300 cursor-pointer"
+                    >
+                      <Download className="h-3 w-3" />
+                      Скачать полный JSON
+                    </button>
+                    <button
+                      type="button"
+                      onClick={() => setShowFullOutput((v) => !v)}
+                      className="font-semibold text-amber-950 hover:underline dark:text-amber-100 cursor-pointer"
+                    >
+                      {showFullOutput ? 'Свернуть до 64 КБ' : 'Показать полностью'}
+                    </button>
+                  </div>
+                </div>
+              )}
+
+              <pre
+                className={`rounded-lg p-3 text-xs font-mono overflow-auto max-h-80 leading-relaxed border ${
+                  playgroundResult.error
+                    ? 'bg-rose-950/90 text-rose-200 border-rose-700/70'
+                    : 'bg-slate-950 text-emerald-200 border-slate-800'
+                }`}
+              >
+                {displayedResultText}
+              </pre>
+            </div>
+          )}
+        </CardBody>
+      )}
+    </Card>
+  );
+});
+
 export function McpPage() {
   const { isAdmin } = useAuth();
   const confirm = useConfirm();
@@ -148,19 +579,14 @@ export function McpPage() {
   const [clientTab, setClientTab] = useState<ClientSnippetTab>('cursor');
   const [toolCategory, setToolCategory] = useState<string>('all');
   const [toolSearch, setToolSearch] = useState('');
+  const deferredToolSearch = useDeferredValue(toolSearch);
   const [selectedToolName, setSelectedToolName] = useState<string>('k6lab_overview');
-  const [playgroundArgsText, setPlaygroundArgsText] = useState<string>('{}');
-  const [playgroundResult, setPlaygroundResult] = useState<{
-    tool: string;
-    elapsedMs: number;
-    text: string;
-    error?: boolean;
-    structured?: Record<string, unknown> | null;
-  } | null>(null);
 
   const { data, isLoading, error, refetch, isFetching } = useQuery<McpInfoResponse>({
     queryKey: ['mcp-info', showAllUsersTokens],
-    queryFn: () => apiFetch<McpInfoResponse>(`/api/v1/mcp/info?allTokens=${showAllUsersTokens}`),
+    placeholderData: keepPreviousData,
+    queryFn: ({ signal }) =>
+      apiFetch<McpInfoResponse>(`/api/v1/mcp/info?allTokens=${showAllUsersTokens}`, { signal }),
   });
 
   useEffect(() => {
@@ -177,46 +603,20 @@ export function McpPage() {
     [data?.tools, selectedToolName]
   );
 
-  useEffect(() => {
-    if (selectedTool) {
-      setPlaygroundArgsText(JSON.stringify(selectedTool.exampleArgs || {}, null, 2));
-      setPlaygroundResult(null);
-    }
-  }, [selectedTool?.name]);
+  const handleSelectTool = useCallback((name: string) => {
+    setSelectedToolName(name);
+  }, []);
 
-  const copyText = async (key: string, text: string, msg = 'Скопировано в буфер обмена') => {
-    let copied = false;
-    if (navigator.clipboard && window.isSecureContext) {
-      try {
-        await navigator.clipboard.writeText(text);
-        copied = true;
-      } catch {
-        copied = false;
-      }
-    }
-    if (!copied) {
-      try {
-        const ta = document.createElement('textarea');
-        ta.value = text;
-        ta.style.position = 'fixed';
-        ta.style.left = '-9999px';
-        document.body.appendChild(ta);
-        ta.focus();
-        ta.select();
-        copied = document.execCommand('copy');
-        document.body.removeChild(ta);
-      } catch {
-        copied = false;
-      }
-    }
-    if (copied) {
+  const copyText = useCallback(async (key: string, text: string, msg = 'Скопировано в буфер обмена') => {
+    const ok = await copyToClipboard(text);
+    if (ok) {
       setCopiedKey(key);
       toast.success(msg);
       setTimeout(() => setCopiedKey((prev) => (prev === key ? null : prev)), 2000);
     } else {
       toast.error('Не удалось скопировать текст');
     }
-  };
+  }, []);
 
   const createTokenMut = useMutation({
     mutationFn: () =>
@@ -254,76 +654,9 @@ export function McpPage() {
     onError: (err: any) => toast.error(err?.message || 'Не удалось отозвать токен'),
   });
 
-  const playgroundMut = useMutation({
-    mutationFn: async ({ toolName, argsText }: { toolName: string; argsText: string }) => {
-      if (!toolName) throw new Error('Выберите инструмент');
-      let parsed: unknown = {};
-      const trimmed = argsText.trim();
-      if (trimmed) {
-        try {
-          parsed = JSON.parse(trimmed);
-        } catch (e: any) {
-          throw new Error('Некорректный JSON аргументов: ' + (e?.message || 'ошибка синтаксиса'));
-        }
-      }
-      return apiFetch<{
-        ok: boolean;
-        isError?: boolean;
-        tool: string;
-        elapsedMs: number;
-        text: string;
-        structured?: Record<string, unknown> | null;
-      }>('/api/v1/mcp/playground', {
-        method: 'POST',
-        body: {
-          tool: toolName,
-          arguments: parsed,
-        },
-      });
-    },
-    onSuccess: (res, vars) => {
-      if (selectedTool?.name && selectedTool.name !== vars.toolName) return;
-      const toolReportedFailure =
-        Boolean(res.isError) ||
-        Boolean(res.structured && typeof res.structured === 'object' && 'ok' in res.structured && res.structured.ok === false);
-      setPlaygroundResult({
-        tool: res.tool || vars.toolName,
-        elapsedMs: res.elapsedMs,
-        text: res.text,
-        error: toolReportedFailure,
-        structured: res.structured || null,
-      });
-    },
-    onError: (err: any, vars) => {
-      if (!selectedTool?.name || selectedTool.name === vars.toolName) {
-        setPlaygroundResult({
-          tool: vars.toolName,
-          elapsedMs: 0,
-          text: err?.message || 'Ошибка вызова инструмента',
-          error: true,
-        });
-      }
-      toast.error(`${vars.toolName}: ${err?.message || 'Ошибка вызова инструмента'}`);
-    },
-  });
-
-  const playgroundJsonError = useMemo(() => {
-    const trimmed = playgroundArgsText.trim();
-    if (!trimmed) return null;
-    try {
-      const parsed = JSON.parse(trimmed);
-      if (parsed !== null && (typeof parsed !== 'object' || Array.isArray(parsed))) {
-        return 'Аргументы MCP должны быть JSON-объектом {...}';
-      }
-      return null;
-    } catch {
-      return 'Некорректный JSON аргументов — проверьте синтаксис';
-    }
-  }, [playgroundArgsText]);
-
   const filteredTools = useMemo(() => {
     const all = data?.tools || [];
-    const q = toolSearch.trim().toLowerCase();
+    const q = deferredToolSearch.trim().toLowerCase();
     return all.filter((t) => {
       if (toolCategory !== 'all' && t.category !== toolCategory) return false;
       if (!q) return true;
@@ -333,7 +666,7 @@ export function McpPage() {
         t.description.toLowerCase().includes(q)
       );
     });
-  }, [data?.tools, toolCategory, toolSearch]);
+  }, [data?.tools, toolCategory, deferredToolSearch]);
 
   const categoryCounts = useMemo(() => {
     const counts: Record<string, number> = { all: data?.tools?.length || 0 };
@@ -343,7 +676,100 @@ export function McpPage() {
     return counts;
   }, [data?.tools]);
 
-  if (error) {
+  const hasHttpsEndpoint = !!data?.httpsActive && !!data?.httpsStreamableUrl;
+  const useHttps = hasHttpsEndpoint && preferHttps;
+  const httpUrl = useHttps
+    ? data!.httpsStreamableUrl!
+    : data?.streamableHttpUrl || `${window.location.origin}/mcp`;
+  const sseUrl = useHttps
+    ? data!.httpsSseUrl || data!.httpsStreamableUrl!.replace(/\/mcp$/, '/mcp/sse')
+    : data?.sseUrl || `${window.location.origin}/mcp/sse`;
+  const curlTlsFlag = useHttps ? '--cacert k6-lab-root-ca.crt ' : '';
+  const tokenPlaceholder = freshRawToken || 'k6lab_<ВАШ_API_ТОКЕН>';
+
+  const clientSnippets = useMemo<Record<ClientSnippetTab, { file: string; hint: string; code: string }>>(
+    () => ({
+      cursor: {
+        file: '.cursor/mcp.json · ~/.codeium/windsurf/mcp_config.json',
+        hint: 'Streamable HTTP транспорт с заголовком Authorization.',
+        code: JSON.stringify(
+          {
+            mcpServers: {
+              'k6-lab': {
+                url: httpUrl,
+                headers: {
+                  Authorization: `Bearer ${tokenPlaceholder}`,
+                },
+              },
+            },
+          },
+          null,
+          2
+        ),
+      },
+      claude: {
+        file: 'Claude Code CLI · Claude Desktop',
+        hint: 'Регистрация удалённого HTTP MCP-сервера в глобальном профиле пользователя (-s user).',
+        code: `claude mcp add -s user --transport http k6-lab "${httpUrl}" --header "Authorization: Bearer ${tokenPlaceholder}"`,
+      },
+      vscode: {
+        file: 'GigaCode · VS Code (.vscode/mcp.json) · Continue (SSE)',
+        hint: `Streamable HTTP (${httpUrl}) или классический SSE (${sseUrl}).`,
+        code: JSON.stringify(
+          {
+            servers: {
+              'k6-lab': {
+                type: 'http',
+                url: httpUrl,
+                headers: {
+                  Authorization: `Bearer ${tokenPlaceholder}`,
+                },
+              },
+            },
+          },
+          null,
+          2
+        ),
+      },
+      antigravity: {
+        file: '~/.gemini/config/mcp_config.json',
+        hint: 'Прямое подключение агента Antigravity по Streamable HTTP (поле serverUrl).',
+        code: JSON.stringify(
+          {
+            mcpServers: {
+              'k6-lab': {
+                serverUrl: httpUrl,
+                headers: {
+                  Authorization: `Bearer ${tokenPlaceholder}`,
+                },
+              },
+            },
+          },
+          null,
+          2
+        ),
+      },
+      curl: {
+        file: 'JSON-RPC 2.0 over HTTP · cURL',
+        hint: useHttps
+          ? 'Используйте скачанный k6-lab-root-ca.crt (или флаг -k для самоподписанного сертификата).'
+          : 'Прямой вызов MCP-инструмента k6lab_overview; этот же Bearer-токен подходит к /api/v1/**.',
+        code: `curl -sS ${curlTlsFlag}-X POST "${httpUrl}" \\\n  -H "Authorization: Bearer ${tokenPlaceholder}" \\\n  -H "Content-Type: application/json" \\\n  -d '{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"k6lab_overview","arguments":{}}}'`,
+      },
+    }),
+    [httpUrl, sseUrl, tokenPlaceholder, useHttps, curlTlsFlag]
+  );
+
+  const availableCount = useMemo(
+    () => (data?.tools ? data.tools.filter((t) => t.available).length : 0),
+    [data?.tools]
+  );
+  const activeTokensCount = useMemo(
+    () => (data?.tokens ? data.tokens.filter((t) => t.active).length : 0),
+    [data?.tokens]
+  );
+
+  if (error && !data) {
     return (
       <Card className="p-6 max-w-xl mx-auto mt-6 space-y-4">
         <div className="space-y-1">
@@ -368,92 +794,10 @@ export function McpPage() {
     );
   }
 
-  if (isLoading || !data) {
+  if (isLoading && !data) {
     return <Spinner label="Загрузка параметров MCP-сервера…" />;
   }
-
-  const hasHttpsEndpoint = !!data.httpsActive && !!data.httpsStreamableUrl;
-  const useHttps = hasHttpsEndpoint && preferHttps;
-  const httpUrl = useHttps
-    ? data.httpsStreamableUrl!
-    : data.streamableHttpUrl || `${window.location.origin}/mcp`;
-  const sseUrl = useHttps
-    ? data.httpsSseUrl || data.httpsStreamableUrl!.replace(/\/mcp$/, '/mcp/sse')
-    : data.sseUrl || `${window.location.origin}/mcp/sse`;
-  const curlTlsFlag = useHttps ? '--cacert k6-lab-root-ca.crt ' : '';
-  const tokenPlaceholder = freshRawToken || 'k6lab_<ВАШ_API_ТОКЕН>';
-  const availableCount = data.tools.filter((t) => t.available).length;
-  const activeTokensCount = data.tokens.filter((t) => t.active).length;
-
-  const clientSnippets: Record<ClientSnippetTab, { file: string; hint: string; code: string }> = {
-    cursor: {
-      file: '.cursor/mcp.json · ~/.codeium/windsurf/mcp_config.json',
-      hint: 'Streamable HTTP транспорт с заголовком Authorization.',
-      code: JSON.stringify(
-        {
-          mcpServers: {
-            'k6-lab': {
-              url: httpUrl,
-              headers: {
-                Authorization: `Bearer ${tokenPlaceholder}`,
-              },
-            },
-          },
-        },
-        null,
-        2
-      ),
-    },
-    claude: {
-      file: 'Claude Code CLI · Claude Desktop',
-      hint: 'Регистрация удалённого HTTP MCP-сервера в глобальном профиле пользователя (-s user).',
-      code: `claude mcp add -s user --transport http k6-lab "${httpUrl}" --header "Authorization: Bearer ${tokenPlaceholder}"`,
-    },
-    vscode: {
-      file: 'GigaCode · VS Code (.vscode/mcp.json) · Continue (SSE)',
-      hint: `Streamable HTTP (${httpUrl}) или классический SSE (${sseUrl}).`,
-      code: JSON.stringify(
-        {
-          servers: {
-            'k6-lab': {
-              type: 'http',
-              url: httpUrl,
-              headers: {
-                Authorization: `Bearer ${tokenPlaceholder}`,
-              },
-            },
-          },
-        },
-        null,
-        2
-      ),
-    },
-    antigravity: {
-      file: '~/.gemini/config/mcp_config.json',
-      hint: 'Прямое подключение агента Antigravity по Streamable HTTP (поле serverUrl).',
-      code: JSON.stringify(
-        {
-          mcpServers: {
-            'k6-lab': {
-              serverUrl: httpUrl,
-              headers: {
-                Authorization: `Bearer ${tokenPlaceholder}`,
-              },
-            },
-          },
-        },
-        null,
-        2
-      ),
-    },
-    curl: {
-      file: 'JSON-RPC 2.0 over HTTP · cURL',
-      hint: useHttps
-        ? 'Используйте скачанный k6-lab-root-ca.crt (или флаг -k для самоподписанного сертификата).'
-        : 'Прямой вызов MCP-инструмента k6lab_overview; этот же Bearer-токен подходит к /api/v1/**.',
-      code: `curl -sS ${curlTlsFlag}-X POST "${httpUrl}" \\\n  -H "Authorization: Bearer ${tokenPlaceholder}" \\\n  -H "Content-Type: application/json" \\\n  -d '{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"k6lab_overview","arguments":{}}}'`,
-    },
-  };
+  if (!data) return null;
 
   const activeSnippet = clientSnippets[clientTab];
 
@@ -767,8 +1111,8 @@ export function McpPage() {
                       key={t.id}
                       className={
                         !t.active
-                          ? 'opacity-55'
-                          : 'hover:bg-slate-50/70 dark:hover:bg-[#161f33]/70 transition-colors'
+                          ? 'cv-row opacity-55'
+                          : 'cv-row hover:bg-slate-50/70 dark:hover:bg-[#161f33]/70 transition-colors'
                       }
                     >
                       <td className="px-3.5 py-2.5 font-semibold text-slate-900 dark:text-slate-100">{t.name}</td>
@@ -839,7 +1183,7 @@ export function McpPage() {
         </CardBody>
       </Card>
 
-      {/* Каталог инструментов k6lab_* + интерактивная песочница */}
+      {/* Каталог инструментов k6lab_* + изолированная интерактивная песочница */}
       <div className="grid grid-cols-1 xl:grid-cols-12 gap-4 items-start">
         <Card className="xl:col-span-7 overflow-hidden">
           <CardHeader className="flex-wrap gap-2">
@@ -914,273 +1258,21 @@ export function McpPage() {
                   </tr>
                 </thead>
                 <tbody className="divide-y divide-slate-100 dark:divide-[#1e283c]">
-                  {filteredTools.map((tool) => {
-                    const isSelected = selectedTool?.name === tool.name;
-                    return (
-                      <tr
-                        key={tool.name}
-                        onClick={() => setSelectedToolName(tool.name)}
-                        className={`cursor-pointer transition-colors ${
-                          isSelected
-                            ? 'bg-indigo-50/80 dark:bg-indigo-500/15'
-                            : 'hover:bg-slate-50/70 dark:hover:bg-[#161f33]/70'
-                        }`}
-                      >
-                        <td className="px-3.5 py-2.5 whitespace-nowrap align-top">
-                          <code className="font-mono text-xs font-semibold text-indigo-700 dark:text-indigo-300">
-                            {tool.name}
-                          </code>
-                        </td>
-                        <td className="px-3 py-2.5 align-top max-w-md">
-                          <div
-                            className="truncate text-slate-800 dark:text-slate-200 font-medium"
-                            title={`${tool.title} — ${tool.description}`}
-                          >
-                            {tool.title}
-                          </div>
-                          <div
-                            className="truncate text-[11px] text-slate-500 dark:text-slate-400"
-                            title={tool.description}
-                          >
-                            {tool.description}
-                          </div>
-                        </td>
-                        <td className="px-3 py-2.5 whitespace-nowrap align-top">
-                          {tool.readOnly ? (
-                            <Badge variant="neutral">чтение</Badge>
-                          ) : tool.destructive ? (
-                            <Badge variant="warning">управление</Badge>
-                          ) : (
-                            <Badge variant="info">запись</Badge>
-                          )}
-                        </td>
-                        <td className="px-3.5 py-2.5 text-right whitespace-nowrap align-top">
-                          <span className="inline-flex items-center gap-1">
-                            {!tool.available && (
-                              <span title="Недоступно для вашей текущей роли">
-                                <Lock className="h-3 w-3 text-slate-400" />
-                              </span>
-                            )}
-                            <Badge variant={roleBadgeVariant(tool.minRole)}>{tool.minRole}+</Badge>
-                          </span>
-                        </td>
-                      </tr>
-                    );
-                  })}
+                  {filteredTools.map((tool) => (
+                    <McpToolRow
+                      key={tool.name}
+                      tool={tool}
+                      isSelected={selectedTool?.name === tool.name}
+                      onSelect={handleSelectTool}
+                    />
+                  ))}
                 </tbody>
               </table>
             </div>
           )}
         </Card>
 
-        {/* Интерактивная проверка выбранного MCP-инструмента */}
-        <Card className="xl:col-span-5 sticky top-18">
-          <CardHeader>
-            <div className="min-w-0">
-              <div className="flex items-center gap-1.5 text-xs font-semibold text-slate-900 dark:text-slate-100">
-                <span className="truncate font-mono">{selectedTool?.name || 'Песочница MCP'}</span>
-              </div>
-              <div className="text-[11px] text-slate-500 dark:text-slate-400 truncate mt-0.5">
-                {selectedTool?.title}
-              </div>
-            </div>
-            {selectedTool && (
-              <Button
-                variant="primary"
-                size="sm"
-                disabled={!selectedTool.available || !!playgroundJsonError}
-                loading={playgroundMut.isPending}
-                title="Выполнить вызов инструмента (Ctrl+Enter)"
-                onClick={() => playgroundMut.mutate({ toolName: selectedTool.name, argsText: playgroundArgsText })}
-              >
-                <Play className="h-3.5 w-3.5 fill-current" />
-                Выполнить
-              </Button>
-            )}
-          </CardHeader>
-
-          {selectedTool && (
-            <CardBody className="space-y-3">
-              <p className="text-xs text-slate-600 dark:text-slate-400 leading-relaxed">
-                {selectedTool.description}
-              </p>
-
-              {!selectedTool.available && (
-                <div className="flex items-center gap-2 rounded-lg bg-amber-50/80 px-3 py-2 text-xs text-amber-900 ring-1 ring-inset ring-amber-200/80 dark:bg-amber-500/10 dark:text-amber-200 dark:ring-amber-400/25">
-                  <ShieldAlert className="h-4 w-4 shrink-0 text-amber-600 dark:text-amber-400" />
-                  <span>Требуется роль {selectedTool.minRole}.</span>
-                </div>
-              )}
-
-              {selectedTool.inputSchema?.properties &&
-                Object.keys(selectedTool.inputSchema.properties).length > 0 && (
-                  <div className="space-y-1">
-                    <div className="text-[11px] font-semibold text-slate-600 dark:text-slate-300">
-                      Схема аргументов
-                    </div>
-                    <div className="max-h-36 overflow-y-auto rounded-lg border border-slate-200/90 bg-slate-50 p-2.5 space-y-1 text-[11px] dark:border-[#243047] dark:bg-[#0b0f18]">
-                      {Object.entries(selectedTool.inputSchema.properties).map(([pName, pMeta]) => {
-                        const isReq = selectedTool.inputSchema.required?.includes(pName);
-                        return (
-                          <div key={pName} className="leading-snug">
-                            <code className="font-mono font-semibold text-indigo-700 dark:text-indigo-300">
-                              {pName}
-                            </code>
-                            <span className="text-slate-400 font-mono"> ({pMeta.type || 'object'})</span>
-                            {isReq && <span className="text-rose-500 font-semibold ml-1">*</span>}
-                            {pMeta.description && (
-                              <span className="text-slate-600 dark:text-slate-400"> — {pMeta.description}</span>
-                            )}
-                          </div>
-                        );
-                      })}
-                    </div>
-                  </div>
-                )}
-
-              <div>
-                <div className="flex flex-wrap items-center justify-between gap-2 mb-1">
-                  <label className="text-[11px] font-semibold text-slate-600 dark:text-slate-300">
-                    JSON аргументов{' '}
-                    <span className="font-normal text-slate-400 dark:text-slate-500">(Ctrl+Enter — выполнить)</span>
-                  </label>
-                  <div className="flex items-center gap-2.5">
-                    <button
-                      type="button"
-                      disabled={!!playgroundJsonError}
-                      onClick={() => {
-                        try {
-                          const parsed = JSON.parse(playgroundArgsText.trim() || '{}');
-                          setPlaygroundArgsText(JSON.stringify(parsed, null, 2));
-                        } catch {
-                          // ignore if invalid
-                        }
-                      }}
-                      className="inline-flex items-center gap-1 text-[11px] font-medium text-slate-500 hover:text-indigo-600 disabled:opacity-40 dark:text-slate-400 dark:hover:text-indigo-400 cursor-pointer"
-                    >
-                      <Braces className="h-3 w-3" />
-                      Формат
-                    </button>
-                    <button
-                      type="button"
-                      onClick={() =>
-                        setPlaygroundArgsText(JSON.stringify(selectedTool.exampleArgs || {}, null, 2))
-                      }
-                      className="text-[11px] font-medium text-indigo-600 dark:text-indigo-400 hover:underline cursor-pointer"
-                    >
-                      Сбросить пример
-                    </button>
-                  </div>
-                </div>
-                <Textarea
-                  rows={5}
-                  value={playgroundArgsText}
-                  onChange={(e) => setPlaygroundArgsText(e.target.value)}
-                  onKeyDown={(e) => {
-                    if ((e.ctrlKey || e.metaKey) && e.key === 'Enter') {
-                      e.preventDefault();
-                      if (selectedTool.available && !playgroundMut.isPending && !playgroundJsonError) {
-                        playgroundMut.mutate({ toolName: selectedTool.name, argsText: playgroundArgsText });
-                      }
-                    }
-                  }}
-                  spellCheck={false}
-                  className={`font-mono text-xs ${playgroundJsonError ? 'border-rose-400 focus:border-rose-500 dark:border-rose-500/70' : ''}`}
-                />
-                {playgroundJsonError && (
-                  <div className="mt-1 flex items-center gap-1.5 text-[11px] text-rose-600 dark:text-rose-400">
-                    <AlertCircle className="h-3.5 w-3.5 shrink-0" />
-                    <span>{playgroundJsonError}</span>
-                  </div>
-                )}
-              </div>
-
-              {playgroundResult && (
-                <div className="space-y-1.5">
-                  <div className="flex flex-wrap items-center justify-between gap-2 text-[11px]">
-                    <span className="font-semibold text-slate-600 dark:text-slate-300 tabular-nums">
-                      Ответ <code className="font-mono">{playgroundResult.tool}</code>
-                      {playgroundResult.elapsedMs > 0 ? ` · ${playgroundResult.elapsedMs} мс` : ''}
-                    </span>
-                    <div className="flex items-center gap-2.5">
-                      {!playgroundResult.error &&
-                        playgroundResult.structured &&
-                        typeof playgroundResult.structured.fileName === 'string' &&
-                        (typeof playgroundResult.structured.contentBase64 === 'string' ||
-                          typeof playgroundResult.structured.content === 'string' ||
-                          typeof playgroundResult.structured.downloadPath === 'string') && (
-                          <button
-                            type="button"
-                            onClick={() => {
-                              const st = playgroundResult.structured!;
-                              const fname = String(st.fileName || 'report');
-                              const mime = String(st.mimeType || 'application/octet-stream');
-                              if (typeof st.contentBase64 === 'string') {
-                                const bin = atob(st.contentBase64);
-                                const bytes = new Uint8Array(bin.length);
-                                for (let i = 0; i < bin.length; i++) bytes[i] = bin.charCodeAt(i);
-                                const blob = new Blob([bytes], { type: mime });
-                                const url = URL.createObjectURL(blob);
-                                const a = document.createElement('a');
-                                a.href = url;
-                                a.download = fname;
-                                document.body.appendChild(a);
-                                a.click();
-                                a.remove();
-                                URL.revokeObjectURL(url);
-                              } else if (typeof st.content === 'string') {
-                                const blob = new Blob([st.content], { type: mime });
-                                const url = URL.createObjectURL(blob);
-                                const a = document.createElement('a');
-                                a.href = url;
-                                a.download = fname;
-                                document.body.appendChild(a);
-                                a.click();
-                                a.remove();
-                                URL.revokeObjectURL(url);
-                              } else if (typeof st.downloadPath === 'string') {
-                                window.open(st.downloadPath, '_blank', 'noopener,noreferrer');
-                              }
-                            }}
-                            className="inline-flex items-center gap-1 font-semibold text-emerald-600 dark:text-emerald-400 hover:underline cursor-pointer"
-                          >
-                            <Download className="h-3.5 w-3.5" />
-                            Скачать файл
-                          </button>
-                        )}
-                      <button
-                        type="button"
-                        onClick={() => void copyText('pg-out', playgroundResult.text, 'Ответ скопирован')}
-                        className="inline-flex items-center gap-1 font-medium text-indigo-600 dark:text-indigo-400 hover:underline cursor-pointer"
-                      >
-                        {copiedKey === 'pg-out' ? (
-                          <>
-                            <Check className="h-3 w-3 text-emerald-500" />
-                            <span className="text-emerald-600 dark:text-emerald-400">Скопировано</span>
-                          </>
-                        ) : (
-                          <>
-                            <Copy className="h-3 w-3" />
-                            <span>Копировать</span>
-                          </>
-                        )}
-                      </button>
-                    </div>
-                  </div>
-                  <pre
-                    className={`rounded-lg p-3 text-xs font-mono overflow-auto max-h-80 leading-relaxed border ${
-                      playgroundResult.error
-                        ? 'bg-rose-950/90 text-rose-200 border-rose-700/70'
-                        : 'bg-slate-950 text-emerald-200 border-slate-800'
-                    }`}
-                  >
-                    {playgroundResult.text}
-                  </pre>
-                </div>
-              )}
-            </CardBody>
-          )}
-        </Card>
+        <McpPlaygroundCard selectedTool={selectedTool} />
       </div>
     </div>
   );

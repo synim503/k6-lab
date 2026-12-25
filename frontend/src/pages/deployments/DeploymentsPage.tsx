@@ -1,4 +1,4 @@
-import React, { useMemo } from 'react';
+import React, { memo, useCallback, useDeferredValue, useMemo } from 'react';
 import { Link, useNavigate } from 'react-router-dom';
 import { useQuery } from '@tanstack/react-query';
 import { Activity, ArrowLeft, ChevronRight, Search, ShieldAlert, X } from 'lucide-react';
@@ -48,18 +48,105 @@ function fmtDeployDuration(startedAt?: string | null, finishedAt?: string | null
   return rem > 0 ? `${min} м ${rem} с` : `${min} м`;
 }
 
+interface DeploymentTableRowProps {
+  d: DeploymentItem;
+  onOpen: (id: number) => void;
+}
+
+const DeploymentTableRow = memo(function DeploymentTableRow({ d, onOpen }: DeploymentTableRowProps) {
+  const st = deployStatusMeta(d.status);
+  const isActive = classifyStatus(d.status) === 'ACTIVE';
+  const waitingKey = d.status === 'WAITING_HOST_KEY';
+
+  return (
+    <tr
+      tabIndex={0}
+      role="link"
+      onClick={() => onOpen(d.id)}
+      onKeyDown={(e) => {
+        if (e.key === 'Enter' || e.key === ' ') {
+          e.preventDefault();
+          onOpen(d.id);
+        }
+      }}
+      className="cv-row group cursor-pointer hover:bg-slate-50/80 focus-visible:bg-indigo-50/50 focus-visible:outline-none dark:hover:bg-[#151d2c]/80 dark:focus-visible:bg-indigo-500/10 transition-colors"
+    >
+      <td className="px-4 py-2.5 font-mono text-xs tabular-nums">
+        <Link
+          to={`/deployments/${d.id}`}
+          onClick={(e) => e.stopPropagation()}
+          className="font-semibold text-indigo-600 hover:underline dark:text-indigo-400"
+        >
+          #{d.id}
+        </Link>
+      </td>
+      <td className="px-3 py-2.5 font-mono text-xs text-slate-800 dark:text-slate-200">
+        {d.generatorId ? (
+          <Link
+            to={`/generators/${d.generatorId}`}
+            onClick={(e) => e.stopPropagation()}
+            className="hover:text-indigo-600 hover:underline dark:hover:text-indigo-400"
+          >
+            {d.targetHost}
+          </Link>
+        ) : (
+          d.targetHost
+        )}
+      </td>
+      <td className="px-3 py-2.5 text-xs font-medium text-slate-800 dark:text-slate-200">
+        {deployOpLabel(d.operation)}
+      </td>
+      <td className="px-3 py-2.5">
+        <Badge variant={st.variant} dot pulse={isActive}>
+          {st.label}
+        </Badge>
+      </td>
+      <td className="px-3 py-2.5 text-xs text-slate-600 dark:text-slate-400">
+        {d.startedBy || '—'}
+      </td>
+      <td className="px-3 py-2.5 text-xs text-slate-500 dark:text-slate-400 tabular-nums whitespace-nowrap">
+        {fmtDateTime(d.startedAt)}
+      </td>
+      <td className="px-3 py-2.5 font-mono text-xs text-slate-500 dark:text-slate-400 tabular-nums whitespace-nowrap">
+        {fmtDeployDuration(d.startedAt, d.finishedAt)}
+      </td>
+      <td className="px-4 py-2.5 text-xs max-w-sm" title={d.error || undefined}>
+        {waitingKey ? (
+          <Link
+            to={`/deployments/${d.id}`}
+            onClick={(e) => e.stopPropagation()}
+            className="inline-flex items-center gap-1 font-medium text-amber-700 hover:underline dark:text-amber-300"
+          >
+            <ShieldAlert className="h-3.5 w-3.5 shrink-0" />
+            Подтвердите SSH-ключ хоста →
+          </Link>
+        ) : (
+          <span className="text-rose-600 dark:text-rose-400 truncate block">
+            {d.error || ''}
+          </span>
+        )}
+      </td>
+      <td className="px-3 py-2.5 text-right text-slate-300 group-hover:text-indigo-500 dark:text-slate-600 dark:group-hover:text-indigo-400 transition-colors">
+        <ChevronRight className="h-3.5 w-3.5 inline-block" />
+      </td>
+    </tr>
+  );
+});
+
 export function DeploymentsPage(): React.ReactElement {
   const navigate = useNavigate();
   const [search, setSearch] = React.useState('');
+  const deferredSearch = useDeferredValue(search);
   const [statusFilter, setStatusFilter] = React.useState<StatusBucket>('ALL');
 
   const { data, isLoading } = useQuery<{ items: DeploymentItem[] }>({
     queryKey: ['deployments'],
-    queryFn: () => apiFetch('/api/v1/deployments'),
+    queryFn: ({ signal }) => apiFetch('/api/v1/deployments', { signal }),
     refetchInterval: (q) => {
+      if (q.state.status === 'error') return false;
       const list = q.state.data?.items || [];
       const hasActive = list.some((d) => classifyStatus(d.status) === 'ACTIVE');
-      return hasActive ? 3000 : false;
+      return hasActive ? 3_000 : 20_000;
     },
     refetchIntervalInBackground: false,
   });
@@ -80,7 +167,7 @@ export function DeploymentsPage(): React.ReactElement {
   }, [allItems]);
 
   const items = useMemo(() => {
-    const q = search.trim().toLowerCase();
+    const q = deferredSearch.trim().toLowerCase();
     return allItems.filter((d) => {
       if (statusFilter !== 'ALL' && classifyStatus(d.status) !== statusFilter) return false;
       if (!q) return true;
@@ -88,7 +175,14 @@ export function DeploymentsPage(): React.ReactElement {
         .toLowerCase()
         .includes(q);
     });
-  }, [allItems, statusFilter, search]);
+  }, [allItems, statusFilter, deferredSearch]);
+
+  const handleOpenDeployment = useCallback(
+    (id: number) => {
+      navigate(`/deployments/${id}`);
+    },
+    [navigate]
+  );
 
   const hasActiveFilters = statusFilter !== 'ALL' || Boolean(search.trim());
   const resetFilters = () => {
@@ -214,85 +308,9 @@ export function DeploymentsPage(): React.ReactElement {
                 </tr>
               </thead>
               <tbody className="divide-y divide-slate-100 dark:divide-[#1e283c]">
-                {items.map((d) => {
-                  const st = deployStatusMeta(d.status);
-                  const isActive = classifyStatus(d.status) === 'ACTIVE';
-                  const waitingKey = d.status === 'WAITING_HOST_KEY';
-                  return (
-                    <tr
-                      key={d.id}
-                      tabIndex={0}
-                      role="link"
-                      onClick={() => navigate(`/deployments/${d.id}`)}
-                      onKeyDown={(e) => {
-                        if (e.key === 'Enter' || e.key === ' ') {
-                          e.preventDefault();
-                          navigate(`/deployments/${d.id}`);
-                        }
-                      }}
-                      className="group cursor-pointer hover:bg-slate-50/80 focus-visible:bg-indigo-50/50 focus-visible:outline-none dark:hover:bg-[#151d2c]/80 dark:focus-visible:bg-indigo-500/10 transition-colors"
-                    >
-                      <td className="px-4 py-2.5 font-mono text-xs tabular-nums">
-                        <Link
-                          to={`/deployments/${d.id}`}
-                          onClick={(e) => e.stopPropagation()}
-                          className="font-semibold text-indigo-600 hover:underline dark:text-indigo-400"
-                        >
-                          #{d.id}
-                        </Link>
-                      </td>
-                      <td className="px-3 py-2.5 font-mono text-xs text-slate-800 dark:text-slate-200">
-                        {d.generatorId ? (
-                          <Link
-                            to={`/generators/${d.generatorId}`}
-                            onClick={(e) => e.stopPropagation()}
-                            className="hover:text-indigo-600 hover:underline dark:hover:text-indigo-400"
-                          >
-                            {d.targetHost}
-                          </Link>
-                        ) : (
-                          d.targetHost
-                        )}
-                      </td>
-                      <td className="px-3 py-2.5 text-xs font-medium text-slate-800 dark:text-slate-200">
-                        {deployOpLabel(d.operation)}
-                      </td>
-                      <td className="px-3 py-2.5">
-                        <Badge variant={st.variant} dot pulse={isActive}>
-                          {st.label}
-                        </Badge>
-                      </td>
-                      <td className="px-3 py-2.5 text-xs text-slate-600 dark:text-slate-400">
-                        {d.startedBy || '—'}
-                      </td>
-                      <td className="px-3 py-2.5 text-xs text-slate-500 dark:text-slate-400 tabular-nums whitespace-nowrap">
-                        {fmtDateTime(d.startedAt)}
-                      </td>
-                      <td className="px-3 py-2.5 font-mono text-xs text-slate-500 dark:text-slate-400 tabular-nums whitespace-nowrap">
-                        {fmtDeployDuration(d.startedAt, d.finishedAt)}
-                      </td>
-                      <td className="px-4 py-2.5 text-xs max-w-sm" title={d.error || undefined}>
-                        {waitingKey ? (
-                          <Link
-                            to={`/deployments/${d.id}`}
-                            onClick={(e) => e.stopPropagation()}
-                            className="inline-flex items-center gap-1 font-medium text-amber-700 hover:underline dark:text-amber-300"
-                          >
-                            <ShieldAlert className="h-3.5 w-3.5 shrink-0" />
-                            Подтвердите SSH-ключ хоста →
-                          </Link>
-                        ) : (
-                          <span className="text-rose-600 dark:text-rose-400 truncate block">
-                            {d.error || ''}
-                          </span>
-                        )}
-                      </td>
-                      <td className="px-3 py-2.5 text-right text-slate-300 group-hover:text-indigo-500 dark:text-slate-600 dark:group-hover:text-indigo-400 transition-colors">
-                        <ChevronRight className="h-3.5 w-3.5 inline-block" />
-                      </td>
-                    </tr>
-                  );
-                })}
+                {items.map((d) => (
+                  <DeploymentTableRow key={d.id} d={d} onOpen={handleOpenDeployment} />
+                ))}
               </tbody>
             </table>
           </div>

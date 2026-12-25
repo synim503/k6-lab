@@ -33,6 +33,12 @@ interface AuthContextValue extends AuthState {
 
 const AuthContext = createContext<AuthContextValue | null>(null);
 
+// Стартуем первичную проверку сессии сразу при загрузке JS-модуля параллельно с рендером React-дерева
+let initialAuthFetchPromise: Promise<any> | null =
+  typeof window !== 'undefined'
+    ? apiFetch('/api/v1/auth/me', { skipAuthRedirect: true, cache: 'no-store' })
+    : null;
+
 function resolveUserRole(data: any): UserRole | null {
   if (!data?.authenticated) return null;
   const directRole = String(data.role || data.user?.role || '').toUpperCase();
@@ -59,9 +65,13 @@ function readCachedHttpPort(): number | null {
   return null;
 }
 
+const VISIBILITY_REFRESH_COOLDOWN_MS = 30_000;
+
 export function AuthProvider({ children }: { children: React.ReactNode }) {
   const queryClient = useQueryClient();
   const initialBuildLabelRef = useRef<string | null>(null);
+  const refreshInFlightRef = useRef<Promise<void> | null>(null);
+  const lastAuthCheckAtRef = useRef<number>(0);
 
   const [state, setState] = useState<Omit<AuthState, 'user' | 'isViewer' | 'canEdit'>>({
     loading: true,
@@ -78,17 +88,13 @@ export function AuthProvider({ children }: { children: React.ReactNode }) {
   });
 
   const applyMe = useCallback((data: any) => {
+    lastAuthCheckAtRef.current = Date.now();
     setCsrf(data.csrfToken, data.csrfHeader);
     const authenticated = !!data.authenticated;
     const username = authenticated ? data.username || null : null;
     const role = resolveUserRole(data);
     const httpPort =
       typeof data.httpPort === 'number' && data.httpPort > 0 ? data.httpPort : readCachedHttpPort() || 8080;
-    try {
-      localStorage.setItem('k6lab.httpPort', String(httpPort));
-    } catch {
-      // ignore storage errors
-    }
     const nextBuildLabel: string | null = data.buildLabel || null;
     if (nextBuildLabel) {
       if (initialBuildLabelRef.current === null) {
@@ -99,68 +105,131 @@ export function AuthProvider({ children }: { children: React.ReactNode }) {
         return;
       }
     }
-    setState({
-      loading: false,
-      authenticated,
-      username,
-      role,
-      isAdmin: role === 'ADMIN',
-      roles: data.roles || [],
-      buildLabel: nextBuildLabel,
-      httpsActive: !!data.httpsActive,
-      httpsPort: typeof data.httpsPort === 'number' && data.httpsPort > 0 ? data.httpsPort : null,
-      httpPort,
-      connectionError: null,
+    const nextIsAdmin = role === 'ADMIN';
+    const nextHttpsActive = !!data.httpsActive;
+    const nextHttpsPort = typeof data.httpsPort === 'number' && data.httpsPort > 0 ? data.httpsPort : null;
+    const nextRoles: string[] = Array.isArray(data.roles) ? data.roles : [];
+
+    setState((prev) => {
+      if (prev.httpPort !== httpPort) {
+        try {
+          localStorage.setItem('k6lab.httpPort', String(httpPort));
+        } catch {
+          // ignore storage errors
+        }
+      }
+      const sameRoles =
+        prev.roles.length === nextRoles.length && prev.roles.every((r, idx) => r === nextRoles[idx]);
+      if (
+        !prev.loading &&
+        prev.authenticated === authenticated &&
+        prev.username === username &&
+        prev.role === role &&
+        prev.isAdmin === nextIsAdmin &&
+        sameRoles &&
+        prev.buildLabel === nextBuildLabel &&
+        prev.httpsActive === nextHttpsActive &&
+        prev.httpsPort === nextHttpsPort &&
+        prev.httpPort === httpPort &&
+        prev.connectionError === null
+      ) {
+        return prev;
+      }
+      return {
+        loading: false,
+        authenticated,
+        username,
+        role,
+        isAdmin: nextIsAdmin,
+        roles: sameRoles ? prev.roles : nextRoles,
+        buildLabel: nextBuildLabel,
+        httpsActive: nextHttpsActive,
+        httpsPort: nextHttpsPort,
+        httpPort,
+        connectionError: null,
+      };
     });
   }, []);
 
   const refreshAuth = useCallback(async () => {
-    try {
-      const data = await apiFetch('/api/v1/auth/me', { skipAuthRedirect: true, cache: 'no-store' });
-      applyMe(data);
-    } catch (err: any) {
-      const isNetworkTlsOrGatewayFailure =
-        !(err instanceof ApiError) ||
-        err.status === 0 ||
-        err.status === 502 ||
-        err.status === 503 ||
-        err.status === 504;
-      setState((prev) =>
-        isNetworkTlsOrGatewayFailure
-          ? {
+    if (refreshInFlightRef.current) {
+      return refreshInFlightRef.current;
+    }
+    const run = (async () => {
+      try {
+        const pendingBoot = initialAuthFetchPromise;
+        initialAuthFetchPromise = null;
+        const data = pendingBoot
+          ? await pendingBoot
+          : await apiFetch('/api/v1/auth/me', { skipAuthRedirect: true, cache: 'no-store' });
+        applyMe(data);
+      } catch (err: any) {
+        const isNetworkTlsOrGatewayFailure =
+          !(err instanceof ApiError) ||
+          err.status === 0 ||
+          err.status === 502 ||
+          err.status === 503 ||
+          err.status === 504;
+        setState((prev) => {
+          if (isNetworkTlsOrGatewayFailure) {
+            if (prev.authenticated && !prev.loading) {
+              return prev;
+            }
+            const nextErr = err?.message || 'Не удалось установить соединение с сервером k6-lab';
+            if (!prev.loading && prev.connectionError === nextErr) {
+              return prev;
+            }
+            return {
               ...prev,
               loading: false,
-              connectionError: err?.message || 'Не удалось установить соединение с сервером k6-lab',
-            }
+              connectionError: nextErr,
+            };
+          }
+          if (!prev.loading && !prev.authenticated && prev.connectionError === null) {
+            return prev;
+          }
+          return {
+            ...prev,
+            loading: false,
+            authenticated: false,
+            username: null,
+            role: null,
+            isAdmin: false,
+            connectionError: null,
+          };
+        });
+      } finally {
+        refreshInFlightRef.current = null;
+      }
+    })();
+    refreshInFlightRef.current = run;
+    return run;
+  }, [applyMe]);
+
+  useEffect(() => {
+    void refreshAuth();
+    const onUnauth = () => {
+      if (refreshInFlightRef.current) return;
+      setCsrf(null);
+      queryClient.clear();
+      setState((prev) =>
+        !prev.authenticated && prev.username === null && prev.role === null
+          ? prev
           : {
               ...prev,
-              loading: false,
               authenticated: false,
               username: null,
               role: null,
               isAdmin: false,
-              connectionError: null,
             }
       );
-    }
-  }, [applyMe]);
-
-  useEffect(() => {
-    refreshAuth();
-    const onUnauth = () => {
-      setCsrf(null);
-      queryClient.clear();
-      setState((prev) => ({
-        ...prev,
-        authenticated: false,
-        username: null,
-        role: null,
-        isAdmin: false,
-      }));
       void refreshAuth();
     };
     const onVisibility = () => {
-      if (document.visibilityState === 'visible') {
+      if (
+        document.visibilityState === 'visible' &&
+        Date.now() - lastAuthCheckAtRef.current >= VISIBILITY_REFRESH_COOLDOWN_MS
+      ) {
         void refreshAuth();
       }
     };

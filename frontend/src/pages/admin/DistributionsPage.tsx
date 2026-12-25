@@ -1,9 +1,9 @@
-import { type DragEvent, useMemo, useState } from 'react';
+import { type DragEvent, memo, useCallback, useDeferredValue, useEffect, useMemo, useRef, useState } from 'react';
 import { useMutation, useQuery, useQueryClient } from '@tanstack/react-query';
 import { toast } from 'sonner';
 import { AlertCircle, Check, Copy, FolderOpen, Package, Search, Star, Trash2, Upload, X } from 'lucide-react';
-import { apiFetch, apiUpload } from '@/lib/api';
-import { fmtBytes, fmtDateTime } from '@/lib/utils';
+import { apiFetch, apiUploadWithProgress } from '@/lib/api';
+import { copyToClipboard, fmtBytes, fmtDateTime } from '@/lib/utils';
 import { useConfirm } from '@/components/ui/ConfirmContext';
 import {
   Badge,
@@ -76,6 +76,112 @@ const MATRIX_SLOTS: {
   },
 ];
 
+function fmtMegabytes(bytes: number): string {
+  return (bytes / (1024 * 1024)).toFixed(1);
+}
+
+interface DistributionRowProps {
+  d: DistributionDto;
+  isCopied: boolean;
+  isSettingDefault: boolean;
+  isDeleting: boolean;
+  onCopySha: (d: DistributionDto) => void;
+  onMakeDefault: (id: number) => void;
+  onDelete: (d: DistributionDto) => void;
+}
+
+const DistributionTableRow = memo(function DistributionTableRow({
+  d,
+  isCopied,
+  isSettingDefault,
+  isDeleting,
+  onCopySha,
+  onMakeDefault,
+  onDelete,
+}: DistributionRowProps) {
+  return (
+    <tr className="cv-row hover:bg-slate-50/70 dark:hover:bg-[#161f33]/70 transition-colors">
+      <td className="px-4 py-2.5 whitespace-nowrap">
+        <Badge
+          variant={
+            d.kind === 'AGENT'
+              ? 'info'
+              : d.kind === 'XK6'
+                ? 'purple'
+                : d.kind === 'JRE'
+                  ? 'warning'
+                  : 'neutral'
+          }
+        >
+          {d.kindTitle}
+        </Badge>
+      </td>
+      <td className="px-3 py-2.5">
+        <div className="flex flex-wrap items-center gap-1.5">
+          <span className="font-mono font-semibold text-slate-900 dark:text-slate-100 tabular-nums">
+            {d.version}
+          </span>
+          {d.isDefault && (
+            <Badge variant="success" dot>
+              По умолчанию
+            </Badge>
+          )}
+        </div>
+        {d.label && <div className="text-[11px] text-slate-500 dark:text-slate-400 mt-0.5">{d.label}</div>}
+      </td>
+      <td className="px-3 py-2.5 whitespace-nowrap">
+        <Badge variant="neutral" className="font-mono">
+          {d.archTitle}
+        </Badge>
+      </td>
+      <td className="px-3 py-2.5">
+        <div className="font-mono text-slate-800 dark:text-slate-200">{d.filename}</div>
+        <button
+          type="button"
+          onClick={() => onCopySha(d)}
+          title={`Скопировать SHA-256: ${d.sha256}`}
+          className="mt-0.5 inline-flex items-center gap-1 font-mono text-[11px] text-slate-400 hover:text-indigo-600 dark:hover:text-indigo-300 cursor-pointer"
+        >
+          <span>{d.sha256.slice(0, 16)}…</span>
+          {isCopied ? (
+            <>
+              <Check className="h-3 w-3 text-emerald-500" />
+              <span className="font-sans font-medium text-emerald-600 dark:text-emerald-400">Скопировано</span>
+            </>
+          ) : (
+            <Copy className="h-3 w-3" />
+          )}
+        </button>
+      </td>
+      <td className="px-3 py-2.5 font-mono text-slate-600 dark:text-slate-300 tabular-nums whitespace-nowrap">
+        {fmtBytes(d.sizeBytes)}
+      </td>
+      <td className="px-3 py-2.5 text-slate-500 dark:text-slate-400 tabular-nums whitespace-nowrap">
+        <div>{fmtDateTime(d.createdAt)}</div>
+        {d.uploadedBy && <div className="text-[11px]">{d.uploadedBy}</div>}
+      </td>
+      <td className="px-4 py-2.5 text-right whitespace-nowrap">
+        <div className="inline-flex items-center gap-1">
+          {!d.isDefault && (
+            <Button
+              variant="ghost"
+              size="xs"
+              loading={isSettingDefault}
+              onClick={() => onMakeDefault(d.id)}
+            >
+              <Star className="h-3.5 w-3.5 text-amber-500" />
+              По умолч.
+            </Button>
+          )}
+          <Button variant="ghost" size="xs" loading={isDeleting} onClick={() => onDelete(d)}>
+            <Trash2 className="h-3.5 w-3.5 text-rose-500" />
+          </Button>
+        </div>
+      </td>
+    </tr>
+  );
+});
+
 export function DistributionsPage() {
   const qc = useQueryClient();
   const confirm = useConfirm();
@@ -83,6 +189,7 @@ export function DistributionsPage() {
   const [kindFilter, setKindFilter] = useState<KindFilter>('ALL');
   const [archFilter, setArchFilter] = useState<ArchFilter>('ALL');
   const [search, setSearch] = useState('');
+  const deferredSearch = useDeferredValue(search);
   const [copiedId, setCopiedId] = useState<number | null>(null);
 
   const [uploadOpen, setUploadOpen] = useState(false);
@@ -94,15 +201,28 @@ export function DistributionsPage() {
   const [file, setFile] = useState<File | null>(null);
   const [draggingFile, setDraggingFile] = useState(false);
   const [modalError, setModalError] = useState<string | null>(null);
+  const [uploadProgress, setUploadProgress] = useState<{ loaded: number; total: number } | null>(null);
+  const uploadAbortRef = useRef<AbortController | null>(null);
+
+  useEffect(() => {
+    return () => {
+      uploadAbortRef.current?.abort();
+    };
+  }, []);
 
   const { data, isLoading } = useQuery<{ items: DistributionDto[] }>({
     queryKey: ['distributions'],
-    queryFn: () => apiFetch('/api/v1/distributions'),
+    queryFn: ({ signal }) => apiFetch('/api/v1/distributions', { signal }),
   });
 
   const uploadMut = useMutation({
-    mutationFn: () => {
+    mutationFn: async () => {
       if (!file) throw new Error('Выберите бинарный файл или архив');
+      uploadAbortRef.current?.abort();
+      const ac = new AbortController();
+      uploadAbortRef.current = ac;
+      setUploadProgress({ loaded: 0, total: file.size || 0 });
+
       const fd = new FormData();
       fd.append('kind', kind);
       fd.append('arch', arch);
@@ -110,10 +230,23 @@ export function DistributionsPage() {
       fd.append('label', label.trim());
       fd.append('makeDefault', String(makeDefault));
       fd.append('file', file);
-      return apiUpload('/api/v1/distributions', fd);
+
+      try {
+        return await apiUploadWithProgress('/api/v1/distributions', fd, {
+          signal: ac.signal,
+          onProgress: (loaded, total) => {
+            setUploadProgress({ loaded, total: total || file.size || 0 });
+          },
+        });
+      } finally {
+        if (uploadAbortRef.current === ac) {
+          uploadAbortRef.current = null;
+        }
+      }
     },
     onSuccess: () => {
       toast.success('Дистрибутив загружен');
+      setUploadProgress(null);
       setModalError(null);
       setUploadOpen(false);
       setVersion('');
@@ -124,6 +257,11 @@ export function DistributionsPage() {
       qc.invalidateQueries({ queryKey: ['generator'] });
     },
     onError: (e: Error) => {
+      setUploadProgress(null);
+      if (e?.name === 'AbortError') {
+        toast.info('Загрузка дистрибутива отменена');
+        return;
+      }
       setModalError(e.message || 'Не удалось загрузить дистрибутив');
       toast.error(e.message);
     },
@@ -151,31 +289,52 @@ export function DistributionsPage() {
     onError: (e: Error) => toast.error(e.message),
   });
 
-  const handleCopySha = async (d: DistributionDto) => {
-    try {
-      if (navigator.clipboard && window.isSecureContext) {
-        await navigator.clipboard.writeText(d.sha256);
-      } else {
-        const ta = document.createElement('textarea');
-        ta.value = d.sha256;
-        ta.style.position = 'fixed';
-        ta.style.left = '-9999px';
-        document.body.appendChild(ta);
-        ta.focus();
-        ta.select();
-        document.execCommand('copy');
-        document.body.removeChild(ta);
+  const handleCloseUploadModal = useCallback(() => {
+    if (uploadAbortRef.current) {
+      uploadAbortRef.current.abort();
+      uploadAbortRef.current = null;
+    }
+    setUploadProgress(null);
+    setModalError(null);
+    setDraggingFile(false);
+    setUploadOpen(false);
+  }, []);
+
+  const handleCopySha = useCallback((d: DistributionDto) => {
+    void copyToClipboard(d.sha256).then((ok) => {
+      if (!ok) {
+        toast.error('Не удалось скопировать SHA-256');
+        return;
       }
       setCopiedId(d.id);
       toast.success('SHA-256 скопирован');
       setTimeout(() => setCopiedId((prev) => (prev === d.id ? null : prev)), 1800);
-    } catch {
-      toast.error('Не удалось скопировать SHA-256');
-    }
-  };
+    });
+  }, []);
+
+  const handleMakeDefault = useCallback(
+    (id: number) => {
+      defaultMut.mutate(id);
+    },
+    [defaultMut]
+  );
+
+  const handleDeleteDist = useCallback(
+    async (d: DistributionDto) => {
+      const ok = await confirm({
+        title: 'Удалить дистрибутив',
+        message: `Удалить сборку ${d.kindTitle} ${d.version} (${d.archTitle})?`,
+        confirmText: 'Удалить',
+        variant: 'danger',
+      });
+      if (ok) deleteMut.mutate(d.id);
+    },
+    [confirm, deleteMut]
+  );
 
   const openUploadModal = (preset?: { kind?: 'AGENT' | 'K6' | 'XK6'; arch?: 'LINUX_AMD64' | 'LINUX_ARM64' }) => {
     setModalError(null);
+    setUploadProgress(null);
     setDraggingFile(false);
     if (preset?.kind) setKind(preset.kind);
     if (preset?.arch) setArch(preset.arch);
@@ -211,14 +370,25 @@ export function DistributionsPage() {
   const handleFileDrop = (e: DragEvent<HTMLDivElement>) => {
     e.preventDefault();
     setDraggingFile(false);
+    if (uploadMut.isPending) return;
     const dropped = e.dataTransfer.files?.[0] || null;
     if (dropped) applyPickedFile(dropped);
   };
 
   const allItems = data?.items || [];
 
+  const kindCounts = useMemo(() => {
+    let agent = 0;
+    let k6 = 0;
+    for (const d of allItems) {
+      if (d.kind === 'AGENT') agent++;
+      else if (d.kind === 'K6' || d.kind === 'XK6') k6++;
+    }
+    return { total: allItems.length, agent, k6 };
+  }, [allItems]);
+
   const filteredItems = useMemo(() => {
-    const q = search.trim().toLowerCase();
+    const q = deferredSearch.trim().toLowerCase();
     return allItems.filter((d) => {
       if (kindFilter === 'AGENT' && d.kind !== 'AGENT') return false;
       if (kindFilter === 'K6' && d.kind !== 'K6' && d.kind !== 'XK6') return false;
@@ -231,9 +401,19 @@ export function DistributionsPage() {
         d.sha256.toLowerCase().includes(q)
       );
     });
-  }, [allItems, kindFilter, archFilter, search]);
+  }, [allItems, kindFilter, archFilter, deferredSearch]);
 
   if (isLoading && !data) return <Spinner label="Загрузка дистрибутивов…" />;
+
+  const uploadTotalBytes = uploadProgress
+    ? uploadProgress.total > 0
+      ? uploadProgress.total
+      : file?.size || 0
+    : 0;
+  const uploadPct =
+    uploadProgress && uploadTotalBytes > 0
+      ? Math.min(100, Math.round((uploadProgress.loaded / uploadTotalBytes) * 100))
+      : 0;
 
   return (
     <div className="space-y-4">
@@ -309,17 +489,9 @@ export function DistributionsPage() {
               value={kindFilter}
               onChange={setKindFilter}
               options={[
-                { value: 'ALL', label: 'Все сборки', count: allItems.length },
-                {
-                  value: 'AGENT',
-                  label: 'Агент k6-lab',
-                  count: allItems.filter((d) => d.kind === 'AGENT').length,
-                },
-                {
-                  value: 'K6',
-                  label: 'k6 / xk6',
-                  count: allItems.filter((d) => d.kind === 'K6' || d.kind === 'XK6').length,
-                },
+                { value: 'ALL', label: 'Все сборки', count: kindCounts.total },
+                { value: 'AGENT', label: 'Агент k6-lab', count: kindCounts.agent },
+                { value: 'K6', label: 'k6 / xk6', count: kindCounts.k6 },
               ]}
             />
             <SegmentedControl<ArchFilter>
@@ -411,105 +583,16 @@ export function DistributionsPage() {
               </thead>
               <tbody className="divide-y divide-slate-100 dark:divide-[#1e283c]">
                 {filteredItems.map((d) => (
-                  <tr
+                  <DistributionTableRow
                     key={d.id}
-                    className="hover:bg-slate-50/70 dark:hover:bg-[#161f33]/70 transition-colors"
-                  >
-                    <td className="px-4 py-2.5 whitespace-nowrap">
-                      <Badge
-                        variant={
-                          d.kind === 'AGENT'
-                            ? 'info'
-                            : d.kind === 'XK6'
-                              ? 'purple'
-                              : d.kind === 'JRE'
-                                ? 'warning'
-                                : 'neutral'
-                        }
-                      >
-                        {d.kindTitle}
-                      </Badge>
-                    </td>
-                    <td className="px-3 py-2.5">
-                      <div className="flex flex-wrap items-center gap-1.5">
-                        <span className="font-mono font-semibold text-slate-900 dark:text-slate-100 tabular-nums">
-                          {d.version}
-                        </span>
-                        {d.isDefault && (
-                          <Badge variant="success" dot>
-                            По умолчанию
-                          </Badge>
-                        )}
-                      </div>
-                      {d.label && (
-                        <div className="text-[11px] text-slate-500 dark:text-slate-400 mt-0.5">{d.label}</div>
-                      )}
-                    </td>
-                    <td className="px-3 py-2.5 whitespace-nowrap">
-                      <Badge variant="neutral" className="font-mono">
-                        {d.archTitle}
-                      </Badge>
-                    </td>
-                    <td className="px-3 py-2.5">
-                      <div className="font-mono text-slate-800 dark:text-slate-200">{d.filename}</div>
-                      <button
-                        type="button"
-                        onClick={() => void handleCopySha(d)}
-                        title={`Скопировать SHA-256: ${d.sha256}`}
-                        className="mt-0.5 inline-flex items-center gap-1 font-mono text-[11px] text-slate-400 hover:text-indigo-600 dark:hover:text-indigo-300 cursor-pointer"
-                      >
-                        <span>{d.sha256.slice(0, 16)}…</span>
-                        {copiedId === d.id ? (
-                          <>
-                            <Check className="h-3 w-3 text-emerald-500" />
-                            <span className="font-sans font-medium text-emerald-600 dark:text-emerald-400">
-                              Скопировано
-                            </span>
-                          </>
-                        ) : (
-                          <Copy className="h-3 w-3" />
-                        )}
-                      </button>
-                    </td>
-                    <td className="px-3 py-2.5 font-mono text-slate-600 dark:text-slate-300 tabular-nums whitespace-nowrap">
-                      {fmtBytes(d.sizeBytes)}
-                    </td>
-                    <td className="px-3 py-2.5 text-slate-500 dark:text-slate-400 tabular-nums whitespace-nowrap">
-                      <div>{fmtDateTime(d.createdAt)}</div>
-                      {d.uploadedBy && <div className="text-[11px]">{d.uploadedBy}</div>}
-                    </td>
-                    <td className="px-4 py-2.5 text-right whitespace-nowrap">
-                      <div className="inline-flex items-center gap-1">
-                        {!d.isDefault && (
-                          <Button
-                            variant="ghost"
-                            size="xs"
-                            loading={defaultMut.isPending && defaultMut.variables === d.id}
-                            onClick={() => defaultMut.mutate(d.id)}
-                          >
-                            <Star className="h-3.5 w-3.5 text-amber-500" />
-                            По умолч.
-                          </Button>
-                        )}
-                        <Button
-                          variant="ghost"
-                          size="xs"
-                          loading={deleteMut.isPending && deleteMut.variables === d.id}
-                          onClick={async () => {
-                            const ok = await confirm({
-                              title: 'Удалить дистрибутив',
-                              message: `Удалить сборку ${d.kindTitle} ${d.version} (${d.archTitle})?`,
-                              confirmText: 'Удалить',
-                              variant: 'danger',
-                            });
-                            if (ok) deleteMut.mutate(d.id);
-                          }}
-                        >
-                          <Trash2 className="h-3.5 w-3.5 text-rose-500" />
-                        </Button>
-                      </div>
-                    </td>
-                  </tr>
+                    d={d}
+                    isCopied={copiedId === d.id}
+                    isSettingDefault={defaultMut.isPending && defaultMut.variables === d.id}
+                    isDeleting={deleteMut.isPending && deleteMut.variables === d.id}
+                    onCopySha={handleCopySha}
+                    onMakeDefault={handleMakeDefault}
+                    onDelete={handleDeleteDist}
+                  />
                 ))}
               </tbody>
             </table>
@@ -517,156 +600,186 @@ export function DistributionsPage() {
         )}
       </Card>
 
-      <Modal
-        open={uploadOpen}
-        onClose={() => setUploadOpen(false)}
-        title="Загрузить дистрибутив"
-        footer={
-          <>
-            <Button variant="outline" size="sm" onClick={() => setUploadOpen(false)}>
-              Отмена
-            </Button>
-            <Button
-              type="submit"
-              form="dist-upload-form"
-              size="sm"
-              disabled={!version.trim() || !file || (kind === 'XK6' && !label.trim())}
-              loading={uploadMut.isPending}
-            >
-              Загрузить
-            </Button>
-          </>
-        }
-      >
-        <form
-          id="dist-upload-form"
-          className="space-y-3"
-          onSubmit={(e) => {
-            e.preventDefault();
-            if (!version.trim() || !file || (kind === 'XK6' && !label.trim()) || uploadMut.isPending) return;
-            uploadMut.mutate();
-          }}
+      {uploadOpen && (
+        <Modal
+          open={true}
+          onClose={handleCloseUploadModal}
+          title="Загрузить дистрибутив"
+          footer={
+            <>
+              <Button variant="outline" size="sm" onClick={handleCloseUploadModal}>
+                Отмена
+              </Button>
+              <Button
+                type="submit"
+                form="dist-upload-form"
+                size="sm"
+                disabled={!version.trim() || !file || (kind === 'XK6' && !label.trim())}
+                loading={uploadMut.isPending}
+              >
+                Загрузить
+              </Button>
+            </>
+          }
         >
-          <button type="submit" className="sr-only" tabIndex={-1} aria-hidden="true" />
-          {modalError && (
-            <div className="flex items-start gap-2 rounded-lg bg-rose-50/80 px-3 py-2 text-xs text-rose-800 ring-1 ring-inset ring-rose-200/80 dark:bg-rose-500/10 dark:text-rose-200 dark:ring-rose-400/25">
-              <AlertCircle className="h-4 w-4 shrink-0 text-rose-600 dark:text-rose-400 mt-0.5" />
-              <span>{modalError}</span>
-            </div>
-          )}
-          <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
-            <div>
-              <label className="block text-xs font-medium text-slate-700 dark:text-slate-300 mb-1">Тип *</label>
-              <Select
-                value={kind}
-                onChange={(e) => {
-                  setModalError(null);
-                  setKind(e.target.value as 'AGENT' | 'K6' | 'XK6');
-                }}
-              >
-                <option value="XK6">k6 с расширениями (xk6)</option>
-                <option value="K6">Базовый k6 (без расширений)</option>
-                <option value="AGENT">Агент k6-lab</option>
-              </Select>
-            </div>
-            <div>
-              <label className="block text-xs font-medium text-slate-700 dark:text-slate-300 mb-1">
-                Архитектура *
-              </label>
-              <Select
-                value={arch}
-                onChange={(e) => {
-                  setModalError(null);
-                  setArch(e.target.value as 'LINUX_AMD64' | 'LINUX_ARM64');
-                }}
-              >
-                <option value="LINUX_AMD64">linux/amd64</option>
-                <option value="LINUX_ARM64">linux/arm64</option>
-              </Select>
-            </div>
-          </div>
-          <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
-            <div>
-              <label className="block text-xs font-medium text-slate-700 dark:text-slate-300 mb-1">Версия *</label>
-              <Input
-                autoFocus
-                value={version}
-                onChange={(e) => {
-                  setModalError(null);
-                  setVersion(e.target.value);
-                }}
-                placeholder="1.7.1-ext"
-                className="font-mono text-xs"
-              />
-            </div>
-            <div>
-              <label className="block text-xs font-medium text-slate-700 dark:text-slate-300 mb-1">
-                Метка сборки {kind === 'XK6' ? '*' : '(опц.)'}
-              </label>
-              <Input
-                value={label}
-                onChange={(e) => {
-                  setModalError(null);
-                  setLabel(e.target.value);
-                }}
-                placeholder="Kafka + SQL + MQTT"
-              />
-            </div>
-          </div>
-          <div
-            onDragOver={(e) => {
+          <form
+            id="dist-upload-form"
+            className="space-y-3"
+            onSubmit={(e) => {
               e.preventDefault();
-              if (!draggingFile) setDraggingFile(true);
+              if (!version.trim() || !file || (kind === 'XK6' && !label.trim()) || uploadMut.isPending) return;
+              uploadMut.mutate();
             }}
-            onDragLeave={() => setDraggingFile(false)}
-            onDrop={handleFileDrop}
           >
-            <div className="flex items-center justify-between gap-2 mb-1">
-              <label className="block text-xs font-medium text-slate-700 dark:text-slate-300">
-                Исполняемый бинарный файл или <code className="font-mono">.tar.gz</code> *
-              </label>
-              {file && (
-                <button
-                  type="button"
-                  onClick={() => setFile(null)}
-                  className="inline-flex items-center gap-0.5 text-[11px] text-slate-400 hover:text-rose-600 dark:hover:text-rose-400 cursor-pointer"
+            <button type="submit" className="sr-only" tabIndex={-1} aria-hidden="true" />
+            {modalError && (
+              <div className="flex items-start gap-2 rounded-lg bg-rose-50/80 px-3 py-2 text-xs text-rose-800 ring-1 ring-inset ring-rose-200/80 dark:bg-rose-500/10 dark:text-rose-200 dark:ring-rose-400/25">
+                <AlertCircle className="h-4 w-4 shrink-0 text-rose-600 dark:text-rose-400 mt-0.5" />
+                <span>{modalError}</span>
+              </div>
+            )}
+            <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
+              <div>
+                <label className="block text-xs font-medium text-slate-700 dark:text-slate-300 mb-1">Тип *</label>
+                <Select
+                  value={kind}
+                  disabled={uploadMut.isPending}
+                  onChange={(e) => {
+                    setModalError(null);
+                    setKind(e.target.value as 'AGENT' | 'K6' | 'XK6');
+                  }}
                 >
-                  <X className="h-3 w-3" />
-                  Сбросить файл
-                </button>
-              )}
+                  <option value="XK6">k6 с расширениями (xk6)</option>
+                  <option value="K6">Базовый k6 (без расширений)</option>
+                  <option value="AGENT">Агент k6-lab</option>
+                </Select>
+              </div>
+              <div>
+                <label className="block text-xs font-medium text-slate-700 dark:text-slate-300 mb-1">
+                  Архитектура *
+                </label>
+                <Select
+                  value={arch}
+                  disabled={uploadMut.isPending}
+                  onChange={(e) => {
+                    setModalError(null);
+                    setArch(e.target.value as 'LINUX_AMD64' | 'LINUX_ARM64');
+                  }}
+                >
+                  <option value="LINUX_AMD64">linux/amd64</option>
+                  <option value="LINUX_ARM64">linux/arm64</option>
+                </Select>
+              </div>
             </div>
-            <label
-              className={`flex items-center justify-between gap-2 rounded-lg border border-dashed px-3 py-2.5 text-xs cursor-pointer transition-colors ${
-                draggingFile
-                  ? 'border-indigo-500 bg-indigo-50/60 dark:border-indigo-400 dark:bg-indigo-500/15'
-                  : 'border-slate-300 bg-slate-50 hover:border-indigo-400 dark:border-[#2d3a54] dark:bg-[#0b0f18]'
-              }`}
+            <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
+              <div>
+                <label className="block text-xs font-medium text-slate-700 dark:text-slate-300 mb-1">Версия *</label>
+                <Input
+                  autoFocus
+                  disabled={uploadMut.isPending}
+                  value={version}
+                  onChange={(e) => {
+                    setModalError(null);
+                    setVersion(e.target.value);
+                  }}
+                  placeholder="1.7.1-ext"
+                  className="font-mono text-xs"
+                />
+              </div>
+              <div>
+                <label className="block text-xs font-medium text-slate-700 dark:text-slate-300 mb-1">
+                  Метка сборки {kind === 'XK6' ? '*' : '(опц.)'}
+                </label>
+                <Input
+                  disabled={uploadMut.isPending}
+                  value={label}
+                  onChange={(e) => {
+                    setModalError(null);
+                    setLabel(e.target.value);
+                  }}
+                  placeholder="Kafka + SQL + MQTT"
+                />
+              </div>
+            </div>
+            <div
+              onDragOver={(e) => {
+                e.preventDefault();
+                if (!draggingFile && !uploadMut.isPending) setDraggingFile(true);
+              }}
+              onDragLeave={() => setDraggingFile(false)}
+              onDrop={handleFileDrop}
             >
-              <span className="truncate text-slate-700 dark:text-slate-200">
-                {file ? `${file.name} (${fmtBytes(file.size)})` : 'Выберите или перетащите бинарный файл / .tar.gz…'}
-              </span>
-              <span className="inline-flex items-center gap-1 font-medium text-indigo-600 dark:text-indigo-400 shrink-0">
-                <FolderOpen className="h-3.5 w-3.5" />
-                Обзор
-              </span>
-              <input
-                type="file"
-                className="hidden"
-                onChange={(e) => {
-                  applyPickedFile(e.target.files?.[0] || null);
-                  e.target.value = '';
-                }}
-              />
-            </label>
-          </div>
-          <Switch
-            checked={makeDefault}
-            onChange={setMakeDefault}
-            label={<span className="text-xs">Назначить версией по умолчанию для выбранной архитектуры</span>}
-          />
-        </form>
-      </Modal>
+              <div className="flex items-center justify-between gap-2 mb-1">
+                <label className="block text-xs font-medium text-slate-700 dark:text-slate-300">
+                  Исполняемый бинарный файл или <code className="font-mono">.tar.gz</code> *
+                </label>
+                {file && !uploadMut.isPending && (
+                  <button
+                    type="button"
+                    onClick={() => setFile(null)}
+                    className="inline-flex items-center gap-0.5 text-[11px] text-slate-400 hover:text-rose-600 dark:hover:text-rose-400 cursor-pointer"
+                  >
+                    <X className="h-3 w-3" />
+                    Сбросить файл
+                  </button>
+                )}
+              </div>
+              <label
+                className={`flex items-center justify-between gap-2 rounded-lg border border-dashed px-3 py-2.5 text-xs transition-colors ${
+                  uploadMut.isPending
+                    ? 'cursor-not-allowed opacity-70 border-slate-300 bg-slate-50 dark:border-[#2d3a54] dark:bg-[#0b0f18]'
+                    : draggingFile
+                      ? 'cursor-pointer border-indigo-500 bg-indigo-50/60 dark:border-indigo-400 dark:bg-indigo-500/15'
+                      : 'cursor-pointer border-slate-300 bg-slate-50 hover:border-indigo-400 dark:border-[#2d3a54] dark:bg-[#0b0f18]'
+                }`}
+              >
+                <span className="truncate text-slate-700 dark:text-slate-200">
+                  {file ? `${file.name} (${fmtBytes(file.size)})` : 'Выберите или перетащите бинарный файл / .tar.gz…'}
+                </span>
+                <span className="inline-flex items-center gap-1 font-medium text-indigo-600 dark:text-indigo-400 shrink-0">
+                  <FolderOpen className="h-3.5 w-3.5" />
+                  Обзор
+                </span>
+                <input
+                  type="file"
+                  disabled={uploadMut.isPending}
+                  className="hidden"
+                  onChange={(e) => {
+                    applyPickedFile(e.target.files?.[0] || null);
+                    e.target.value = '';
+                  }}
+                />
+              </label>
+            </div>
+
+            {uploadMut.isPending && uploadProgress && (
+              <div className="space-y-1.5 rounded-lg border border-indigo-200/80 bg-indigo-50/60 px-3 py-2.5 text-xs dark:border-indigo-500/30 dark:bg-indigo-500/10">
+                <div className="flex items-center justify-between gap-2 font-mono tabular-nums">
+                  <span className="font-sans font-medium text-indigo-900 dark:text-indigo-200">
+                    {uploadPct >= 100 ? 'Проверка SHA-256 и сохранение…' : `Загрузка файла: ${uploadPct}%`}
+                  </span>
+                  <span className="text-indigo-700 dark:text-indigo-300">
+                    {fmtMegabytes(uploadProgress.loaded)} МБ / {fmtMegabytes(uploadTotalBytes)} МБ ({uploadPct}%)
+                  </span>
+                </div>
+                <div className="h-2 w-full overflow-hidden rounded-full bg-indigo-100 dark:bg-[#1a2438]">
+                  <div
+                    className="h-full w-full origin-left rounded-full bg-indigo-600 transition-transform duration-150 dark:bg-indigo-400"
+                    style={{ transform: `scaleX(${Math.min(1, Math.max(0, uploadPct / 100))})` }}
+                  />
+                </div>
+              </div>
+            )}
+
+            <Switch
+              checked={makeDefault}
+              disabled={uploadMut.isPending}
+              onChange={setMakeDefault}
+              label={<span className="text-xs">Назначить версией по умолчанию для выбранной архитектуры</span>}
+            />
+          </form>
+        </Modal>
+      )}
     </div>
   );
 }

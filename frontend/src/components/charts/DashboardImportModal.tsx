@@ -1,4 +1,4 @@
-import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
+import React, { useCallback, useDeferredValue, useEffect, useMemo, useRef, useState } from 'react';
 import {
   AlertCircle,
   CheckSquare,
@@ -71,6 +71,19 @@ interface DashboardInspection {
   variables: DetectedVarItem[];
   canFilterClassicJson: boolean;
   parseError?: string;
+  parsedJson?: any;
+}
+
+const LARGE_RAW_TEXT_BYTES = 128 * 1024;
+const EMPTY_PANELS: DetectedPanelItem[] = [];
+
+function countLines(text: string): number {
+  if (!text) return 0;
+  let lines = 1;
+  for (let i = 0; i < text.length; i++) {
+    if (text.charCodeAt(i) === 10) lines++;
+  }
+  return lines;
 }
 
 function collectRawPanelsForMeta(nodes: any[], acc: K6LabPanelMeta[]) {
@@ -108,47 +121,50 @@ function collectRawPanelsForMeta(nodes: any[], acc: K6LabPanelMeta[]) {
   }
 }
 
+function extractK6LabMetaFromParsed(parsed: any): K6LabDashboardMeta | null {
+  if (!parsed || typeof parsed !== 'object') return null;
+
+  const scriptVariables: Record<string, string> = {};
+  const mergeVars = (cand: any) => {
+    if (cand && typeof cand === 'object') {
+      for (const [k, v] of Object.entries(cand)) {
+        if (k) scriptVariables[k] = String(v ?? '');
+      }
+    }
+  };
+
+  const panels: K6LabPanelMeta[] = [];
+  if (Array.isArray(parsed)) {
+    collectRawPanelsForMeta(parsed, panels);
+  } else {
+    const rootMeta = parsed.x_k6lab;
+    const dash = parsed.dashboard && typeof parsed.dashboard === 'object' ? parsed.dashboard : parsed;
+    const dashMeta = dash.x_k6lab;
+    mergeVars(rootMeta?.variables || rootMeta?.scriptVariables);
+    mergeVars(dashMeta?.variables || dashMeta?.scriptVariables);
+    if (Array.isArray(dash.panels)) {
+      collectRawPanelsForMeta(dash.panels, panels);
+    } else if (!Array.isArray(dash.rows) && (dash.x_k6lab || Array.isArray(dash.targets))) {
+      collectRawPanelsForMeta([dash], panels);
+    }
+    if (Array.isArray(dash.rows)) {
+      for (const r of dash.rows) {
+        if (Array.isArray(r?.panels)) collectRawPanelsForMeta(r.panels, panels);
+      }
+    }
+  }
+
+  if (panels.length === 0 && Object.keys(scriptVariables).length === 0) {
+    return null;
+  }
+  return { scriptVariables, panels };
+}
+
 function extractK6LabMeta(rawInput: string): K6LabDashboardMeta | null {
   const trimmed = rawInput.replace(/^\uFEFF/, '').trim();
   if (!trimmed || (trimmed[0] !== '{' && trimmed[0] !== '[')) return null;
   try {
-    const parsed = JSON.parse(trimmed);
-    if (!parsed || typeof parsed !== 'object') return null;
-
-    const scriptVariables: Record<string, string> = {};
-    const mergeVars = (cand: any) => {
-      if (cand && typeof cand === 'object') {
-        for (const [k, v] of Object.entries(cand)) {
-          if (k) scriptVariables[k] = String(v ?? '');
-        }
-      }
-    };
-
-    const panels: K6LabPanelMeta[] = [];
-    if (Array.isArray(parsed)) {
-      collectRawPanelsForMeta(parsed, panels);
-    } else {
-      const rootMeta = parsed.x_k6lab;
-      const dash = parsed.dashboard && typeof parsed.dashboard === 'object' ? parsed.dashboard : parsed;
-      const dashMeta = dash.x_k6lab;
-      mergeVars(rootMeta?.variables || rootMeta?.scriptVariables);
-      mergeVars(dashMeta?.variables || dashMeta?.scriptVariables);
-      if (Array.isArray(dash.panels)) {
-        collectRawPanelsForMeta(dash.panels, panels);
-      } else if (!Array.isArray(dash.rows) && (dash.x_k6lab || Array.isArray(dash.targets))) {
-        collectRawPanelsForMeta([dash], panels);
-      }
-      if (Array.isArray(dash.rows)) {
-        for (const r of dash.rows) {
-          if (Array.isArray(r?.panels)) collectRawPanelsForMeta(r.panels, panels);
-        }
-      }
-    }
-
-    if (panels.length === 0 && Object.keys(scriptVariables).length === 0) {
-      return null;
-    }
-    return { scriptVariables, panels };
+    return extractK6LabMetaFromParsed(JSON.parse(trimmed));
   } catch {
     return null;
   }
@@ -195,12 +211,14 @@ function extractClassicVarDefault(v: any, k6Vars: Record<string, string>): strin
 
 /**
  * Единый детерминированный обход Classic Grafana / VictoriaMetrics / k6-lab JSON:
- * используется как для извлечения списка панелей, так и для фильтрации отмеченных панелей перед отправкой.
+ * используется как для извлечения списка панелей (без клонирования дерева при keepKeys === undefined),
+ * так и для фильтрации отмеченных панелей перед отправкой.
  */
 function walkClassicJsonStructure(parsedRoot: any, keepKeys?: Set<string>): {
   filteredRoot: any;
   panels: DetectedPanelItem[];
 } {
+  const buildFiltered = keepKeys !== undefined;
   let seq = 0;
   const panels: DetectedPanelItem[] = [];
 
@@ -210,7 +228,7 @@ function walkClassicJsonStructure(parsedRoot: any, keepKeys?: Set<string>): {
 
     for (const item of list) {
       if (!item || typeof item !== 'object') {
-        if (!keepKeys) out.push(item);
+        if (buildFiltered && !keepKeys) out.push(item);
         continue;
       }
       const isRow =
@@ -222,11 +240,9 @@ function walkClassicJsonStructure(parsedRoot: any, keepKeys?: Set<string>): {
         activeSection = rowTitle;
         if (Array.isArray(item.panels) && item.panels.length > 0) {
           const nextNested = walkPanelList(item.panels, rowTitle);
-          if (!keepKeys || nextNested.length > 0) {
+          if (buildFiltered && nextNested.length > 0) {
             out.push({ ...item, panels: nextNested });
           }
-        } else if (!keepKeys) {
-          out.push(item);
         }
         continue;
       }
@@ -244,7 +260,7 @@ function walkClassicJsonStructure(parsedRoot: any, keepKeys?: Set<string>): {
         queryCount,
       });
 
-      if (!keepKeys || keepKeys.has(key)) {
+      if (buildFiltered && keepKeys.has(key)) {
         out.push(item);
       }
     }
@@ -253,14 +269,36 @@ function walkClassicJsonStructure(parsedRoot: any, keepKeys?: Set<string>): {
   };
 
   if (Array.isArray(parsedRoot)) {
+    const filteredList = walkPanelList(parsedRoot, '');
     return {
-      filteredRoot: walkPanelList(parsedRoot, ''),
+      filteredRoot: buildFiltered ? filteredList : parsedRoot,
       panels,
     };
   }
 
   const hasDashboardWrapper = Boolean(parsedRoot.dashboard && typeof parsedRoot.dashboard === 'object');
-  const dash = hasDashboardWrapper ? { ...parsedRoot.dashboard } : { ...parsedRoot };
+  const sourceDash = hasDashboardWrapper ? parsedRoot.dashboard : parsedRoot;
+
+  if (!buildFiltered) {
+    if (Array.isArray(sourceDash.panels)) {
+      walkPanelList(sourceDash.panels, '');
+    } else if (!Array.isArray(sourceDash.rows) && Array.isArray(sourceDash.targets)) {
+      walkPanelList([sourceDash], '');
+    }
+    if (Array.isArray(sourceDash.rows)) {
+      for (const r of sourceDash.rows) {
+        if (r && Array.isArray(r.panels)) {
+          walkPanelList(r.panels, String(r.title || '').trim());
+        }
+      }
+    }
+    return {
+      filteredRoot: parsedRoot,
+      panels,
+    };
+  }
+
+  const dash = { ...sourceDash };
 
   if (Array.isArray(dash.panels)) {
     dash.panels = walkPanelList(dash.panels, '');
@@ -278,11 +316,9 @@ function walkClassicJsonStructure(parsedRoot: any, keepKeys?: Set<string>): {
       if (r && Array.isArray(r.panels)) {
         const sec = String(r.title || '').trim();
         const nextRowPanels = walkPanelList(r.panels, sec);
-        if (!keepKeys || nextRowPanels.length > 0) {
+        if (nextRowPanels.length > 0) {
           nextRows.push({ ...r, panels: nextRowPanels });
         }
-      } else if (!keepKeys) {
-        nextRows.push(r);
       }
     }
     dash.rows = nextRows;
@@ -349,10 +385,15 @@ function formatJsonSyntaxError(text: string, err: unknown): string {
     locLabel = ` (строка ${lineColMatch[1]}, столбец ${lineColMatch[2]})`;
   } else if (posMatch) {
     const pos = Math.max(0, Math.min(text.length, Number(posMatch[1]) || 0));
-    const before = text.slice(0, pos);
-    const lines = before.split('\n');
-    const line = lines.length;
-    const col = (lines[lines.length - 1]?.length ?? 0) + 1;
+    let line = 1;
+    let lastNewline = -1;
+    for (let i = 0; i < pos; i++) {
+      if (text.charCodeAt(i) === 10) {
+        line++;
+        lastNewline = i;
+      }
+    }
+    const col = pos - lastNewline;
     locLabel = ` (строка ${line}, столбец ${col})`;
   }
 
@@ -502,6 +543,7 @@ function inspectDashboardInput(text: string, fileName?: string): DashboardInspec
           panels,
           variables,
           canFilterClassicJson: false,
+          parsedJson: parsed,
         };
       }
 
@@ -514,6 +556,7 @@ function inspectDashboardInput(text: string, fileName?: string): DashboardInspec
           panels: [],
           variables: [],
           canFilterClassicJson: false,
+          parsedJson: parsed,
         };
       }
 
@@ -540,6 +583,7 @@ function inspectDashboardInput(text: string, fileName?: string): DashboardInspec
           panels,
           variables: [],
           canFilterClassicJson: false,
+          parsedJson: parsed,
         };
       }
 
@@ -553,6 +597,7 @@ function inspectDashboardInput(text: string, fileName?: string): DashboardInspec
               formatLabel: `${parsed.kind} CRD`,
               formatVariant: 'info',
               canFilterClassicJson: false,
+              parsedJson: parsed,
             };
           }
         }
@@ -565,6 +610,7 @@ function inspectDashboardInput(text: string, fileName?: string): DashboardInspec
             panels,
             variables: extractClassicVariables(parsed.spec, parsed),
             canFilterClassicJson: false,
+            parsedJson: parsed,
           };
         }
       }
@@ -622,6 +668,7 @@ function inspectDashboardInput(text: string, fileName?: string): DashboardInspec
         panels,
         variables,
         canFilterClassicJson: panels.length > 1,
+        parsedJson: parsed,
       };
     } catch (err: any) {
       return {
@@ -668,7 +715,56 @@ function inspectDashboardInput(text: string, fileName?: string): DashboardInspec
   };
 }
 
-export function DashboardImportModal({ open, onClose, scriptId, onImported }: DashboardImportModalProps) {
+interface DashboardPanelRowProps {
+  panel: DetectedPanelItem;
+  checked: boolean;
+  selectable: boolean;
+  onToggle: (panelKey: string, checked: boolean) => void;
+}
+
+const DashboardPanelRow = React.memo(function DashboardPanelRow({
+  panel,
+  checked,
+  selectable,
+  onToggle,
+}: DashboardPanelRowProps) {
+  const noQueries = panel.queryCount === 0;
+  return (
+    <label
+      className={`flex items-center justify-between gap-2 px-3 py-1.5 transition-colors ${
+        selectable ? 'cursor-pointer hover:bg-slate-50 dark:hover:bg-[#161f31]' : ''
+      } ${noQueries ? 'opacity-55' : ''}`}
+    >
+      <div className="flex items-center gap-2 min-w-0 flex-1">
+        {selectable && (
+          <input
+            type="checkbox"
+            checked={checked}
+            onChange={(e) => onToggle(panel.key, e.target.checked)}
+            className="rounded border-slate-300 text-indigo-600 focus:ring-indigo-500/30"
+          />
+        )}
+        {panel.section && (
+          <span className="shrink-0 rounded bg-slate-100 px-1.5 py-0.2 text-[10px] font-medium text-slate-500 dark:bg-[#1c263a] dark:text-slate-400 max-w-[9rem] truncate">
+            {panel.section}
+          </span>
+        )}
+        <span className="font-medium text-slate-800 dark:text-slate-100 truncate">
+          {panel.title}
+        </span>
+      </div>
+
+      <div className="flex items-center gap-1.5 shrink-0">
+        {panel.unit && <Badge variant="neutral">{panel.unit}</Badge>}
+        <Badge variant={noQueries ? 'warning' : 'default'}>
+          {panel.queryCount} запр.
+        </Badge>
+      </div>
+    </label>
+  );
+});
+
+function DashboardImportModalInner({ open, onClose, scriptId, onImported }: DashboardImportModalProps) {
   const [rawText, setRawText] = useState('');
   const [file, setFile] = useState<File | null>(null);
   const [fileContent, setFileContent] = useState('');
@@ -717,8 +813,12 @@ export function DashboardImportModal({ open, onClose, scriptId, onImported }: Da
     setFile(nextFile);
     if (!nextFile) {
       setFileContent('');
+      if (fileInputRef.current) {
+        fileInputRef.current.value = '';
+      }
       return;
     }
+    setRawText('');
     try {
       const txt = await nextFile.text();
       setFileContent(txt);
@@ -757,9 +857,11 @@ export function DashboardImportModal({ open, onClose, scriptId, onImported }: Da
     setPanelSearch('');
   }, [inspection]);
 
+  const deferredPanelSearch = useDeferredValue(panelSearch);
+
   const filteredPanels = useMemo(() => {
-    if (!inspection) return [];
-    const q = panelSearch.trim().toLowerCase();
+    if (!inspection) return EMPTY_PANELS;
+    const q = deferredPanelSearch.trim().toLowerCase();
     if (!q) return inspection.panels;
     return inspection.panels.filter(
       (p) =>
@@ -767,7 +869,17 @@ export function DashboardImportModal({ open, onClose, scriptId, onImported }: Da
         (p.section && p.section.toLowerCase().includes(q)) ||
         p.type.toLowerCase().includes(q)
     );
-  }, [inspection, panelSearch]);
+  }, [inspection, deferredPanelSearch]);
+
+  const handleTogglePanel = useCallback((panelKey: string, nextChecked: boolean) => {
+    setSelectedPanelKeys((prev) => {
+      if (prev.has(panelKey) === nextChecked) return prev;
+      const next = new Set(prev);
+      if (nextChecked) next.add(panelKey);
+      else next.delete(panelKey);
+      return next;
+    });
+  }, []);
 
   const handleSubmit = async (e: React.FormEvent) => {
     e.preventDefault();
@@ -797,13 +909,22 @@ export function DashboardImportModal({ open, onClose, scriptId, onImported }: Da
         selectedPanelKeys.size < (inspection?.panels.length ?? 0);
 
       let effectivePayloadForImport = sourcePayloadText.replace(/^\uFEFF/, '');
-      if (isPartialPanelSelection) {
-        const parsedObj = JSON.parse(effectivePayloadForImport);
-        const { filteredRoot } = walkClassicJsonStructure(parsedObj, selectedPanelKeys);
-        effectivePayloadForImport = JSON.stringify(filteredRoot);
-      }
+      const cachedParsedObj =
+        inspection?.parsedJson !== undefined && sourcePayloadText === activeText.trim()
+          ? inspection.parsedJson
+          : undefined;
 
-      const k6Meta = effectivePayloadForImport ? extractK6LabMeta(effectivePayloadForImport) : null;
+      let k6Meta: K6LabDashboardMeta | null = null;
+      if (isPartialPanelSelection) {
+        const parsedObj = cachedParsedObj ?? JSON.parse(effectivePayloadForImport);
+        const { filteredRoot } = walkClassicJsonStructure(parsedObj, selectedPanelKeys);
+        k6Meta = extractK6LabMetaFromParsed(filteredRoot);
+        effectivePayloadForImport = JSON.stringify(filteredRoot);
+      } else if (cachedParsedObj !== undefined) {
+        k6Meta = extractK6LabMetaFromParsed(cachedParsedObj);
+      } else if (effectivePayloadForImport) {
+        k6Meta = extractK6LabMeta(effectivePayloadForImport);
+      }
 
       const fd = new FormData();
       if (isPartialPanelSelection) {
@@ -937,7 +1058,8 @@ export function DashboardImportModal({ open, onClose, scriptId, onImported }: Da
 
   const totalPanels = inspection?.panels.length ?? 0;
   const selectedCount = selectedPanelKeys.size;
-  const rawLineCount = useMemo(() => (rawText ? rawText.split(/\r?\n/).length : 0), [rawText]);
+  const rawLineCount = useMemo(() => countLines(rawText), [rawText]);
+  const isLargeRawText = rawText.length > LARGE_RAW_TEXT_BYTES;
 
   return (
     <Modal
@@ -1013,33 +1135,84 @@ export function DashboardImportModal({ open, onClose, scriptId, onImported }: Da
 
           {!file && (
             <div className="space-y-1.5">
-              {rawText.length > 0 && (
-                <div className="flex items-center justify-between gap-2 text-[11px] text-slate-500 dark:text-slate-400">
-                  <span className="tabular-nums">
-                    Вставлено: {rawLineCount} стр. · {Math.max(1, Math.round(rawText.length / 1024))} КБ
-                  </span>
-                  <button
-                    type="button"
-                    onClick={() => {
-                      setRawText('');
-                      setPanelSearch('');
-                      requestAnimationFrame(() => rawTextareaRef.current?.focus());
-                    }}
-                    className="inline-flex items-center gap-1 rounded-md border border-slate-200 bg-white px-2 py-0.5 text-[11px] font-medium text-slate-600 hover:border-rose-300 hover:bg-rose-50 hover:text-rose-700 dark:border-[#2d3a54] dark:bg-[#151d2c] dark:text-slate-300 dark:hover:border-rose-500/50 dark:hover:bg-rose-500/15 dark:hover:text-rose-300 cursor-pointer transition-colors"
-                  >
-                    <X className="h-3 w-3" />
-                    Очистить
-                  </button>
+              {isLargeRawText ? (
+                <div className="flex flex-wrap items-center justify-between gap-3 rounded-lg border border-indigo-200/90 bg-indigo-50/50 px-3 py-2.5 dark:border-indigo-500/35 dark:bg-indigo-500/10">
+                  <div className="flex items-center gap-2 min-w-0">
+                    <FileCode2 className="h-4 w-4 shrink-0 text-indigo-500 dark:text-indigo-400" />
+                    <span className="font-medium text-slate-900 dark:text-slate-100 tabular-nums">
+                      Загружен JSON-дашборд ({Math.max(1, Math.round(rawText.length / 1024))} КБ, {rawLineCount} строк)
+                    </span>
+                  </div>
+                  <div className="flex items-center gap-1.5 shrink-0">
+                    <button
+                      type="button"
+                      onClick={() => fileInputRef.current?.click()}
+                      className="inline-flex items-center gap-1 rounded-md border border-slate-200 bg-white px-2 py-1 text-[11px] font-medium text-slate-700 hover:border-indigo-300 hover:text-indigo-700 dark:border-[#2d3a54] dark:bg-[#151d2c] dark:text-slate-200 dark:hover:border-indigo-400/50 dark:hover:text-indigo-300 cursor-pointer transition-colors"
+                    >
+                      <Upload className="h-3 w-3" />
+                      Заменить
+                    </button>
+                    <button
+                      type="button"
+                      onClick={() => {
+                        setRawText('');
+                        setPanelSearch('');
+                        requestAnimationFrame(() => rawTextareaRef.current?.focus());
+                      }}
+                      className="inline-flex items-center gap-1 rounded-md border border-slate-200 bg-white px-2 py-1 text-[11px] font-medium text-slate-600 hover:border-rose-300 hover:bg-rose-50 hover:text-rose-700 dark:border-[#2d3a54] dark:bg-[#151d2c] dark:text-slate-300 dark:hover:border-rose-500/50 dark:hover:bg-rose-500/15 dark:hover:text-rose-300 cursor-pointer transition-colors"
+                    >
+                      <X className="h-3 w-3" />
+                      Очистить
+                    </button>
+                  </div>
                 </div>
+              ) : (
+                <>
+                  {rawText.length > 0 && (
+                    <div className="flex items-center justify-between gap-2 text-[11px] text-slate-500 dark:text-slate-400">
+                      <span className="tabular-nums">
+                        Вставлено: {rawLineCount} стр. · {Math.max(1, Math.round(rawText.length / 1024))} КБ
+                      </span>
+                      <button
+                        type="button"
+                        onClick={() => {
+                          setRawText('');
+                          setPanelSearch('');
+                          requestAnimationFrame(() => rawTextareaRef.current?.focus());
+                        }}
+                        className="inline-flex items-center gap-1 rounded-md border border-slate-200 bg-white px-2 py-0.5 text-[11px] font-medium text-slate-600 hover:border-rose-300 hover:bg-rose-50 hover:text-rose-700 dark:border-[#2d3a54] dark:bg-[#151d2c] dark:text-slate-300 dark:hover:border-rose-500/50 dark:hover:bg-rose-500/15 dark:hover:text-rose-300 cursor-pointer transition-colors"
+                      >
+                        <X className="h-3 w-3" />
+                        Очистить
+                      </button>
+                    </div>
+                  )}
+                  <Textarea
+                    ref={rawTextareaRef}
+                    rows={inspection && totalPanels > 0 ? 4 : 6}
+                    value={rawText}
+                    onPaste={(e) => {
+                      const pasted = e.clipboardData?.getData('text');
+                      if (!pasted) return;
+                      const el = e.currentTarget;
+                      const selStart = el.selectionStart ?? rawText.length;
+                      const selEnd = el.selectionEnd ?? selStart;
+                      const nextLen = rawText.length - (selEnd - selStart) + pasted.length;
+                      if (nextLen > LARGE_RAW_TEXT_BYTES) {
+                        e.preventDefault();
+                        const combined =
+                          rawText.length === 0
+                            ? pasted
+                            : rawText.slice(0, selStart) + pasted + rawText.slice(selEnd);
+                        setRawText(combined);
+                      }
+                    }}
+                    onChange={(e) => setRawText(e.target.value)}
+                    placeholder="Или вставьте JSON / YAML экспортированного дашборда либо отдельной панели (Inspect → Panel JSON)…"
+                    className="font-mono text-xs leading-relaxed"
+                  />
+                </>
               )}
-              <Textarea
-                ref={rawTextareaRef}
-                rows={inspection && totalPanels > 0 ? 4 : 6}
-                value={rawText}
-                onChange={(e) => setRawText(e.target.value)}
-                placeholder="Или вставьте JSON / YAML экспортированного дашборда либо отдельной панели (Inspect → Panel JSON)…"
-                className="font-mono text-xs leading-relaxed"
-              />
             </div>
           )}
 
@@ -1153,7 +1326,7 @@ export function DashboardImportModal({ open, onClose, scriptId, onImported }: Da
                     ? `Выбрано ${selectedCount} из ${totalPanels} панелей`
                     : `Всего панелей: ${totalPanels}`}
                 </span>
-                {panelSearch.trim() && (
+                {deferredPanelSearch.trim() && (
                   <span className="text-[11px] text-slate-400 dark:text-slate-500 tabular-nums">
                     показано {filteredPanels.length}
                   </span>
@@ -1225,53 +1398,19 @@ export function DashboardImportModal({ open, onClose, scriptId, onImported }: Da
             </div>
 
             <div className="max-h-52 overflow-y-auto rounded-lg border border-slate-200/90 divide-y divide-slate-100 bg-white dark:border-[#232e44] dark:divide-[#1e283c] dark:bg-[#0f1522]">
-              {filteredPanels.map((p) => {
-                const checked = selectedPanelKeys.has(p.key);
-                const noQueries = p.queryCount === 0;
-                return (
-                  <label
-                    key={p.key}
-                    className={`flex items-center justify-between gap-2 px-3 py-1.5 transition-colors ${
-                      inspection.canFilterClassicJson ? 'cursor-pointer hover:bg-slate-50 dark:hover:bg-[#161f31]' : ''
-                    } ${noQueries ? 'opacity-55' : ''}`}
-                  >
-                    <div className="flex items-center gap-2 min-w-0 flex-1">
-                      {inspection.canFilterClassicJson && (
-                        <input
-                          type="checkbox"
-                          checked={checked}
-                          onChange={(e) => {
-                            const next = new Set(selectedPanelKeys);
-                            if (e.target.checked) next.add(p.key);
-                            else next.delete(p.key);
-                            setSelectedPanelKeys(next);
-                          }}
-                          className="rounded border-slate-300 text-indigo-600 focus:ring-indigo-500/30"
-                        />
-                      )}
-                      {p.section && (
-                        <span className="shrink-0 rounded bg-slate-100 px-1.5 py-0.2 text-[10px] font-medium text-slate-500 dark:bg-[#1c263a] dark:text-slate-400 max-w-[9rem] truncate">
-                          {p.section}
-                        </span>
-                      )}
-                      <span className="font-medium text-slate-800 dark:text-slate-100 truncate">
-                        {p.title}
-                      </span>
-                    </div>
-
-                    <div className="flex items-center gap-1.5 shrink-0">
-                      {p.unit && <Badge variant="neutral">{p.unit}</Badge>}
-                      <Badge variant={noQueries ? 'warning' : 'default'}>
-                        {p.queryCount} запр.
-                      </Badge>
-                    </div>
-                  </label>
-                );
-              })}
+              {filteredPanels.map((p) => (
+                <DashboardPanelRow
+                  key={p.key}
+                  panel={p}
+                  checked={selectedPanelKeys.has(p.key)}
+                  selectable={inspection.canFilterClassicJson}
+                  onToggle={handleTogglePanel}
+                />
+              ))}
 
               {filteredPanels.length === 0 && (
                 <div className="flex flex-col items-center justify-center gap-2 py-5 text-center text-[11px] text-slate-500 dark:text-slate-400">
-                  <span>Нет панелей по запросу «{panelSearch}»</span>
+                  <span>Нет панелей по запросу «{deferredPanelSearch}»</span>
                   {panelSearch && (
                     <button
                       type="button"
@@ -1314,3 +1453,10 @@ export function DashboardImportModal({ open, onClose, scriptId, onImported }: Da
     </Modal>
   );
 }
+
+export const DashboardImportModal = React.memo(function DashboardImportModal(
+  props: DashboardImportModalProps
+) {
+  if (!props.open) return null;
+  return <DashboardImportModalInner {...props} />;
+});

@@ -41,6 +41,14 @@ import java.util.Optional;
 public class ScriptApiController {
 
     private static final com.fasterxml.jackson.databind.ObjectMapper PRETTY_MAPPER = new com.fasterxml.jackson.databind.ObjectMapper();
+    private static final int MAX_INSPECT_JSON_CACHE = 256;
+    private static final Map<String, String> INSPECT_JSON_CACHE = java.util.Collections.synchronizedMap(
+            new LinkedHashMap<>(64, 0.75f, true) {
+                @Override
+                protected boolean removeEldestEntry(Map.Entry<String, String> eldest) {
+                    return size() > MAX_INSPECT_JSON_CACHE;
+                }
+            });
 
     private final ScriptService scripts;
     private final ru.k6lab.server.script.AdminHelper helper;
@@ -91,9 +99,13 @@ public class ScriptApiController {
         List<Long> scriptIds = all.stream().map(Script::getId).toList();
         Map<Long, Integer> profCounts = profiles.countsByScript();
         Map<Long, Run> activeByScript = new HashMap<>();
-        for (Run r : runs.activeRuns()) {
+        java.util.Set<Long> activeOrQueuedScriptIds = new java.util.HashSet<>();
+        for (Run r : runs.activeAndQueuedRuns()) {
             if (r.getScriptId() != null) {
-                activeByScript.putIfAbsent(r.getScriptId(), r);
+                activeOrQueuedScriptIds.add(r.getScriptId());
+                if (r.getStatus() != RunStatus.QUEUED) {
+                    activeByScript.putIfAbsent(r.getScriptId(), r);
+                }
             }
         }
         List<GitRepo> repos = gitRepos.list();
@@ -108,8 +120,9 @@ public class ScriptApiController {
         List<Map<String, Object>> items = new ArrayList<>(all.size());
         for (Script s : all) {
             ScriptVersion latest = latestByScript.get(s.getId());
-            Map<String, Object> dto = toScriptDto(s, repoMap.get(s.getGitRepoId()));
-            dto.put("latestVersion", latest != null ? toVersionSummaryDto(latest, scripts.hasFiles(latest)) : null);
+            boolean latestHasFiles = latest != null && scripts.hasFiles(latest);
+            boolean hasActiveRun = activeOrQueuedScriptIds.contains(s.getId());
+            Map<String, Object> dto = toScriptDto(s, repoMap.get(s.getGitRepoId()), latest, latestHasFiles, hasActiveRun);
             dto.put("loadDefined", definedScripts.contains(s.getId()));
             dto.put("profilesCount", profCounts.getOrDefault(s.getId(), 0));
             Run active = activeByScript.get(s.getId());
@@ -168,9 +181,28 @@ public class ScriptApiController {
         ScriptVersion latest = vers.isEmpty() ? null : vers.get(0);
 
         Page<Run> runPage = runs.searchPage(id, status, Math.max(0, page), Math.min(100, Math.max(1, size)));
-        List<Run> activeForScript = runs.activeRuns().stream()
+        List<Run> activeOrQueuedForScript = runs.activeAndQueuedRuns().stream()
                 .filter(r -> id.equals(r.getScriptId()))
                 .toList();
+        List<Run> activeForScript = activeOrQueuedForScript.stream()
+                .filter(r -> r.getStatus() != RunStatus.QUEUED)
+                .toList();
+        boolean hasActiveRun = !activeOrQueuedForScript.isEmpty();
+
+        List<Map<String, Object>> versionSummaries = new ArrayList<>(vers.size());
+        List<Long> missingFiles = new ArrayList<>();
+        boolean latestHasFiles = false;
+        for (int i = 0; i < vers.size(); i++) {
+            ScriptVersion v = vers.get(i);
+            boolean hf = scripts.hasFiles(v);
+            if (i == 0) {
+                latestHasFiles = hf;
+            }
+            versionSummaries.add(toVersionSummaryDto(v, hf));
+            if (!hf) {
+                missingFiles.add(v.getId());
+            }
+        }
 
         var profList = profiles.list(id);
         var profStats = profiles.runStatsByProfile(id);
@@ -206,10 +238,10 @@ public class ScriptApiController {
                 .toList();
 
         Map<String, Object> out = new LinkedHashMap<>();
-        out.put("script", toScriptDto(s, repo));
-        out.put("latestVersion", latest != null ? toVersionDto(latest, scripts.hasFiles(latest)) : null);
-        out.put("versions", vers.stream().map(v -> toVersionSummaryDto(v, scripts.hasFiles(v))).toList());
-        out.put("missingFiles", vers.stream().filter(v -> !scripts.hasFiles(v)).map(ScriptVersion::getId).toList());
+        out.put("script", toScriptDto(s, repo, latest, latestHasFiles, hasActiveRun));
+        out.put("latestVersion", latest != null ? toVersionDto(latest, latestHasFiles) : null);
+        out.put("versions", versionSummaries);
+        out.put("missingFiles", missingFiles);
         out.put("loadDefined", load.isDefined(id));
         out.put("profilesCount", profList.size());
         out.put("profiles", profDtos);
@@ -335,10 +367,13 @@ public class ScriptApiController {
             );
             Script updated = scripts.get(id);
             GitRepo repo = updated.getGitRepoId() != null ? safeRepo(updated.getGitRepoId()) : null;
+            ScriptVersion latest = scripts.latest(id).orElse(null);
+            boolean latestHf = latest != null && scripts.hasFiles(latest);
+            boolean hasActive = runs.activeAndQueuedRuns().stream().anyMatch(r -> id.equals(r.getScriptId()));
             return ResponseEntity.ok(Map.of(
                     "ok", true,
                     "outcome", outcome,
-                    "script", toScriptDto(updated, repo)
+                    "script", toScriptDto(updated, repo, latest, latestHf, hasActive)
             ));
         } catch (GitClient.GitHostKeyException e) {
             return GitRepoApiController.hostKeyResponse(e, req.repoId());
@@ -350,8 +385,14 @@ public class ScriptApiController {
         Script s = scripts.get(id);
         ScriptVersion v = scripts.version(id, vid);
         boolean hasFiles = scripts.hasFiles(v);
+        ScriptVersion latest = scripts.latest(id).orElse(v);
+        boolean latestHasFiles = (latest != null && latest.getId().equals(v.getId()))
+                ? hasFiles
+                : (latest != null && scripts.hasFiles(latest));
+        boolean hasActiveRun = runs.activeAndQueuedRuns().stream().anyMatch(r -> id.equals(r.getScriptId()));
         Map<String, Object> out = new LinkedHashMap<>();
-        out.put("script", toScriptDto(s, s.getGitRepoId() != null ? safeRepo(s.getGitRepoId()) : null));
+        out.put("script", toScriptDto(s, s.getGitRepoId() != null ? safeRepo(s.getGitRepoId()) : null,
+                latest, latestHasFiles, hasActiveRun));
         out.put("version", toVersionDto(v, hasFiles));
         return out;
     }
@@ -425,11 +466,21 @@ public class ScriptApiController {
         return m;
     }
 
+    public static Map<String, Object> toScriptDto(Script s, GitRepo repo,
+                                                  ScriptVersion latest, boolean latestHasFiles,
+                                                  boolean hasActiveRun) {
+        Map<String, Object> m = toScriptDto(s, repo);
+        m.put("latestVersion", latest != null ? toVersionSummaryDto(latest, latestHasFiles) : null);
+        m.put("hasActiveRun", hasActiveRun);
+        return m;
+    }
+
     public static Map<String, Object> toVersionSummaryDto(ScriptVersion v, boolean hasFiles) {
         Map<String, Object> m = new LinkedHashMap<>();
         m.put("id", v.getId());
         m.put("scriptId", v.getScriptId());
         m.put("number", v.getNumber());
+        m.put("versionNumber", v.getNumber());
         m.put("source", v.getSource().name());
         m.put("sourceLabel", v.sourceLabel());
         m.put("comment", v.getComment());
@@ -455,9 +506,20 @@ public class ScriptApiController {
         m.put("inspectError", v.getInspectError());
         String inspectJson = null;
         if (v.getInspectResult() != null) {
-            try {
-                inspectJson = PRETTY_MAPPER.writerWithDefaultPrettyPrinter().writeValueAsString(v.getInspectResult());
-            } catch (IOException ignored) {
+            String cacheKey = (v.getId() != null && v.getSha256() != null)
+                    ? (v.getId() + ":" + v.getSha256())
+                    : null;
+            if (cacheKey != null) {
+                inspectJson = INSPECT_JSON_CACHE.get(cacheKey);
+            }
+            if (inspectJson == null) {
+                try {
+                    inspectJson = PRETTY_MAPPER.writerWithDefaultPrettyPrinter().writeValueAsString(v.getInspectResult());
+                    if (cacheKey != null && inspectJson != null) {
+                        INSPECT_JSON_CACHE.put(cacheKey, inspectJson);
+                    }
+                } catch (IOException ignored) {
+                }
             }
         }
         m.put("inspectJson", inspectJson);

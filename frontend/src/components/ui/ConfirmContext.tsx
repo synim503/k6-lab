@@ -115,68 +115,75 @@ export function ConfirmProvider({ children }: { children: React.ReactNode }) {
   return (
     <ConfirmContext.Provider value={confirm}>
       {children}
-      <Modal
-        open={!!state}
-        onClose={() => close(false)}
-        maxWidth="max-w-md"
-        title={
-          <span className="flex items-center gap-2 text-slate-900 dark:text-slate-100">
-            {variant === 'primary' ? (
-              <StatusDot tone="info" className="shrink-0" />
-            ) : (
-              <AlertTriangle
-                className={
-                  variant === 'warning'
-                    ? 'h-4 w-4 text-amber-500 dark:text-amber-400 shrink-0'
-                    : 'h-4 w-4 text-rose-500 dark:text-rose-400 shrink-0'
-                }
-              />
-            )}
-            <span className="truncate">{state?.title || 'Подтвердите действие'}</span>
-          </span>
-        }
-        footer={
-          <>
-            <Button ref={cancelBtnRef} variant="outline" size="sm" onClick={() => close(false)}>
-              {state?.cancelText || 'Отмена'}
-            </Button>
-            <Button
-              ref={confirmBtnRef}
-              variant={variant === 'warning' ? 'warning' : variant === 'primary' ? 'primary' : 'danger'}
-              size="sm"
-              onClick={() => close(true)}
-            >
-              {state?.confirmText || (variant === 'danger' ? 'Удалить' : 'Подтвердить')}
-            </Button>
-          </>
-        }
-      >
-        <p className="text-[13px] text-slate-600 dark:text-slate-300 leading-relaxed whitespace-pre-line">
-          {state?.message}
-        </p>
-        {state?.items && state.items.length > 0 && (
-          <div className="mt-3">
-            {state.items.length > 4 && (
-              <div className="mb-1 text-[11px] font-medium text-slate-500 dark:text-slate-400">
-                Выбрано элементов: {state.items.length}
-              </div>
-            )}
-            <ul
-              tabIndex={state.items.length > 5 ? 0 : undefined}
-              className="max-h-44 overflow-y-auto rounded-lg border border-slate-200/90 bg-slate-50/90 dark:border-[#232e44] dark:bg-[#111723] divide-y divide-slate-200/60 dark:divide-[#1e283c] px-3 py-1 text-xs text-slate-700 dark:text-slate-200 focus:outline-none focus:ring-2 focus:ring-indigo-500/30"
-            >
-              {state.items.map((item, i) => (
-                <li key={i} className="flex items-center gap-2 py-1 font-mono text-[11.5px] min-w-0">
-                  <span className="h-1 w-1 rounded-full bg-slate-400 dark:bg-slate-500 shrink-0" aria-hidden="true" />
-                  <span className="truncate" title={item}>
-                    {item}
-                  </span>
-                </li>
-              ))}
-            </ul>
-          </div>
-        )}
-      </Modal>
+      {state && (
+        <Modal
+          open={true}
+          onClose={() => close(false)}
+          maxWidth="max-w-md"
+          title={
+            <span className="flex items-center gap-2 text-slate-900 dark:text-slate-100">
+              {variant === 'primary' ? (
+                <StatusDot tone="info" className="shrink-0" />
+              ) : (
+                <AlertTriangle
+                  className={
+                    variant === 'warning'
+                      ? 'h-4 w-4 text-amber-500 dark:text-amber-400 shrink-0'
+                      : 'h-4 w-4 text-rose-500 dark:text-rose-400 shrink-0'
+                  }
+                />
+              )}
+              <span className="truncate">{state.title || 'Подтвердите действие'}</span>
+            </span>
+          }
+          footer={
+            <>
+              <Button ref={cancelBtnRef} variant="outline" size="sm" onClick={() => close(false)}>
+                {state.cancelText || 'Отмена'}
+              </Button>
+              <Button
+                ref={confirmBtnRef}
+                variant={variant === 'warning' ? 'warning' : variant === 'primary' ? 'primary' : 'danger'}
+                size="sm"
+                onClick={() => close(true)}
+              >
+                {state.confirmText || (variant === 'danger' ? 'Удалить' : 'Подтвердить')}
+              </Button>
+            </>
+          }
+        >
+          <p className="text-[13px] text-slate-600 dark:text-slate-300 leading-relaxed whitespace-pre-line">
+            {state.message}
+          </p>
+          {state.items && state.items.length > 0 && (
+            <div className="mt-3">
+              {state.items.length > 4 && (
+                <div className="mb-1 text-[11px] font-medium text-slate-500 dark:text-slate-400">
+                  Выбрано элементов: {state.items.length}
+                </div>
+              )}
+              <ul
+                tabIndex={state.items.length > 5 ? 0 : undefined}
+                className="max-h-44 overflow-y-auto rounded-lg border border-slate-200/90 bg-slate-50/90 dark:border-[#232e44] dark:bg-[#111723] divide-y divide-slate-200/60 dark:divide-[#1e283c] px-3 py-1 text-xs text-slate-700 dark:text-slate-200 focus:outline-none focus:ring-2 focus:ring-indigo-500/30"
+              >
+                {state.items.slice(0, 60).map((item, i) => (
+                  <li key={i} className="flex items-center gap-2 py-1 font-mono text-[11.5px] min-w-0">
+                    <span className="h-1 w-1 rounded-full bg-slate-400 dark:bg-slate-500 shrink-0" aria-hidden="true" />
+                    <span className="truncate" title={item}>
+                      {item}
+                    </span>
+                  </li>
+                ))}
+                {state.items.length > 60 && (
+                  <li className="py-1 text-[11px] text-slate-500 dark:text-slate-400">
+                    …и ещё {state.items.length - 60}
+                  </li>
+                )}
+              </ul>
+            </div>
+          )}
+        </Modal>
+      )}
     </ConfirmContext.Provider>
   );
 }

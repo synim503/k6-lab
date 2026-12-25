@@ -12,11 +12,18 @@ import ru.k6lab.server.generator.GeneratorViewService;
 import ru.k6lab.server.run.Run;
 import ru.k6lab.server.run.RunService;
 import ru.k6lab.server.run.RunViewService;
+import ru.k6lab.server.schedule.ScheduleGuardService;
+import ru.k6lab.server.schedule.ScheduleGuardStore;
+import ru.k6lab.server.schedule.ScheduleTimelineService;
+import ru.k6lab.server.schedule.ScheduledRunService;
+import ru.k6lab.server.schedule.ScheduledRunStore;
 import ru.k6lab.server.script.ScriptService;
 import ru.k6lab.server.script.StorageHealth;
 
+import java.time.Instant;
 import java.util.ArrayList;
 import java.util.Comparator;
+import java.util.HashMap;
 import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
@@ -33,6 +40,18 @@ public class DashboardApiController {
     private final ScriptService scripts;
     private final StorageHealth storageHealth;
     private final org.springframework.jdbc.core.JdbcTemplate jdbc;
+    private ScheduledRunService schedule;
+    private ScheduleTimelineService timeline;
+    private ScheduleGuardService guards;
+
+    @org.springframework.beans.factory.annotation.Autowired(required = false)
+    void setScheduleDeps(ScheduledRunService schedule,
+                         ScheduleTimelineService timeline,
+                         ScheduleGuardService guards) {
+        this.schedule = schedule;
+        this.timeline = timeline;
+        this.guards = guards;
+    }
 
     public DashboardApiController(GeneratorViewService generatorViews,
                                   DeploymentRepository deployments,
@@ -87,9 +106,22 @@ public class DashboardApiController {
                 .toList();
 
         List<Run> active = runs.activeAndQueuedRuns();
-        List<Map<String, Object>> runningDtos = new ArrayList<>(active.size());
-        for (RunViewService.RunView rv : runViews.views(active)) {
+        List<RunViewService.RunView> activeViews = runViews.views(active);
+        List<Map<String, Object>> runningDtos = new ArrayList<>(activeViews.size());
+        Map<Long, List<Long>> activeRunIdsByGen = new HashMap<>();
+        for (RunViewService.RunView rv : activeViews) {
             runningDtos.add(toRunViewDto(rv));
+            if (rv.run().getStatus() != RunStatus.QUEUED) {
+                for (RunViewService.GenView gv : rv.generators()) {
+                    Long gid = gv.rg().getGeneratorId();
+                    if (gid != null && !gv.rg().getStatus().isDone()) {
+                        List<Long> rids = activeRunIdsByGen.computeIfAbsent(gid, k -> new ArrayList<>());
+                        if (!rids.contains(rv.run().getId())) {
+                            rids.add(rv.run().getId());
+                        }
+                    }
+                }
+            }
         }
         runningDtos.sort((a, b) -> Long.compare(((Number) b.get("id")).longValue(), ((Number) a.get("id")).longValue()));
 
@@ -103,13 +135,19 @@ public class DashboardApiController {
         java.util.Set<String> missingNames = new java.util.HashSet<>(storageHealth.scriptsWithoutFiles());
         summary.put("runsCount", runs.count());
         if (jdbc != null) {
-            List<Map<String, Object>> scriptNames = jdbc.query(
-                    "select id, name from script order by name asc",
-                    (rs, rowNum) -> Map.of("id", rs.getLong(1), "name", rs.getString(2)));
-            summary.put("scriptsCount", scriptNames.size());
-            summary.put("scriptsWithoutFiles", scriptNames.stream()
-                    .filter(s -> missingNames.contains(String.valueOf(s.get("name"))))
-                    .toList());
+            if (missingNames.isEmpty()) {
+                Long scCnt = jdbc.queryForObject("select count(*) from script", Long.class);
+                summary.put("scriptsCount", scCnt != null ? scCnt.intValue() : 0);
+                summary.put("scriptsWithoutFiles", List.of());
+            } else {
+                List<Map<String, Object>> scriptNames = jdbc.query(
+                        "select id, name from script order by name asc",
+                        (rs, rowNum) -> Map.of("id", rs.getLong(1), "name", rs.getString(2)));
+                summary.put("scriptsCount", scriptNames.size());
+                summary.put("scriptsWithoutFiles", scriptNames.stream()
+                        .filter(s -> missingNames.contains(String.valueOf(s.get("name"))))
+                        .toList());
+            }
         } else {
             List<ru.k6lab.server.script.Script> allScripts = scripts.list();
             summary.put("scriptsCount", allScripts.size());
@@ -123,17 +161,147 @@ public class DashboardApiController {
         Map<String, Object> out = new LinkedHashMap<>();
         out.put("summary", summary);
         out.put("running", runningDtos);
-        out.put("generators", shown.stream().map(DashboardApiController::toGenDto).toList());
+        out.put("generators", shown.stream().map(v -> {
+            Map<String, Object> gm = toGenDto(v);
+            List<Long> rids = activeRunIdsByGen.get(v.g().getId());
+            if (rids != null && !rids.isEmpty()) {
+                gm.put("activeRunIds", rids);
+                gm.put("activeRunId", rids.get(0));
+            }
+            return gm;
+        }).toList());
         out.put("problems", problems);
         out.put("hot", hot);
         out.put("drift", drift);
         out.put("recentDeployments", deployments.findRecentSummaries(8).stream()
                 .map(DashboardApiController::toDeploymentDto)
                 .toList());
-        out.put("lastRuns", jdbc != null
+        List<Map<String, Object>> lastRunSummaries = jdbc != null
                 ? queryLastRunSummaries(8)
-                : runs.search(null, null, 8).stream().map(DashboardApiController::toRunSummaryDto).toList());
+                : runs.search(null, null, 8).stream().map(DashboardApiController::toRunSummaryDto).toList();
+        out.put("lastRuns", lastRunSummaries);
+        out.put("scheduleSummary", buildScheduleSummary(all, active, lastRunSummaries));
         return out;
+    }
+
+    private Map<String, Object> buildScheduleSummary(List<GeneratorView> allGens,
+                                                     List<Run> activeRuns,
+                                                     List<Map<String, Object>> lastRunSummaries) {
+        Map<String, Object> m = new LinkedHashMap<>();
+        boolean isPaused = schedule != null && schedule.paused();
+        String pauseReason = schedule != null ? schedule.pauseReason() : null;
+        String pausedBy = null;
+        Instant pausedAt = null;
+        if (isPaused && jdbc != null) {
+            List<Instant> pausedTs = jdbc.query(
+                    "select updated_at from setting where key = ?",
+                    (rs, rn) -> {
+                        java.sql.Timestamp ts = rs.getTimestamp(1);
+                        return ts != null ? ts.toInstant() : null;
+                    },
+                    ScheduledRunService.PAUSED_KEY);
+            if (!pausedTs.isEmpty()) {
+                pausedAt = pausedTs.get(0);
+            }
+            List<String> byRows = jdbc.query(
+                    "select username from audit_log where action = 'schedule.pause' order by id desc limit 1",
+                    (rs, rn) -> rs.getString(1));
+            if (!byRows.isEmpty()) {
+                pausedBy = byRows.get(0);
+            }
+        }
+
+        long runs24hCount = 0L;
+        Instant cutoff24h = Instant.now().minusSeconds(24L * 3600L);
+        if (jdbc != null) {
+            Long cnt = jdbc.queryForObject(
+                    "select count(*) from run where status in ('QUEUED', 'PREPARING', 'RUNNING', 'STOPPING') "
+                            + "or (finished_at is not null and finished_at >= ?)",
+                    Long.class,
+                    java.sql.Timestamp.from(cutoff24h));
+            runs24hCount = cnt != null ? cnt : 0L;
+        } else {
+            java.util.Set<Long> seen = new java.util.HashSet<>();
+            for (Run r : activeRuns) {
+                if (r.getId() != null) {
+                    seen.add(r.getId());
+                }
+            }
+            for (Map<String, Object> lr : lastRunSummaries) {
+                Object idObj = lr.get("id");
+                Object tsObj = lr.get("finishedAt") != null ? lr.get("finishedAt")
+                        : (lr.get("startedAt") != null ? lr.get("startedAt") : lr.get("queuedAt"));
+                if (idObj instanceof Number n && tsObj instanceof Instant inst && !inst.isBefore(cutoff24h)) {
+                    seen.add(n.longValue());
+                }
+            }
+            runs24hCount = seen.size();
+        }
+
+        List<ScheduledRunStore.Item> activeSched = schedule != null ? schedule.active() : List.of();
+        List<ScheduledRunStore.Item> sortedUpcoming = activeSched.stream()
+                .sorted(Comparator.comparing(ScheduledRunStore.Item::runAt))
+                .limit(8)
+                .toList();
+        Map<Long, String> genNames = new HashMap<>(allGens.size());
+        for (GeneratorView gv : allGens) {
+            genNames.put(gv.g().getId(), gv.g().getName());
+        }
+        Map<Long, Integer> durByItem = (timeline != null && !sortedUpcoming.isEmpty())
+                ? timeline.durationsForItems(sortedUpcoming)
+                : Map.of();
+        List<Map<String, Object>> nextSlots = new ArrayList<>(sortedUpcoming.size());
+        for (ScheduledRunStore.Item it : sortedUpcoming) {
+            Map<String, Object> sm = new LinkedHashMap<>();
+            sm.put("id", it.id());
+            sm.put("scriptId", it.scriptId());
+            sm.put("scriptName", it.scriptName());
+            sm.put("profileId", it.profileId());
+            sm.put("profileName", it.profileName());
+            sm.put("runAt", it.runAt());
+            sm.put("createdBy", it.createdBy());
+            sm.put("status", it.status().name());
+            sm.put("pending", it.pending());
+            Integer dur = durByItem != null ? durByItem.get(it.id()) : null;
+            sm.put("durationSec", dur != null ? dur : (schedule != null ? schedule.durationSecOf(it) : null));
+            sm.put("generatorIds", it.generatorIds());
+            sm.put("generatorNames", it.generatorIds().stream()
+                    .map(gid -> genNames.getOrDefault(gid, "#" + gid))
+                    .toList());
+            sm.put("generatorCount", it.generatorCount() != null
+                    ? it.generatorCount()
+                    : (!it.generatorIds().isEmpty() ? it.generatorIds().size() : 1));
+            sm.put("shiftForward", it.shiftForward());
+            nextSlots.add(sm);
+        }
+
+        List<Map<String, Object>> guardErrorDtos = new ArrayList<>();
+        if (guards != null) {
+            for (ScheduleGuardStore.Guard g : guards.list()) {
+                if (g.enabled() && (g.lastStatus() == ScheduleGuardStore.LastStatus.PROM_ERROR
+                        || g.lastStatus() == ScheduleGuardStore.LastStatus.SSH_ERROR)) {
+                    Map<String, Object> gm = new LinkedHashMap<>();
+                    gm.put("id", g.id());
+                    gm.put("name", g.name());
+                    gm.put("enabled", g.enabled());
+                    gm.put("lastStatus", g.lastStatus().name());
+                    gm.put("lastStatusTitle", g.lastStatus().title());
+                    gm.put("lastGuardError", g.lastStatus().title());
+                    gm.put("lastCheckedAt", g.lastCheckedAt());
+                    guardErrorDtos.add(gm);
+                }
+            }
+        }
+
+        m.put("paused", isPaused);
+        m.put("pauseReason", pauseReason);
+        m.put("pausedBy", pausedBy);
+        m.put("pausedAt", pausedAt);
+        m.put("pendingCount", activeSched.size());
+        m.put("runs24hCount", runs24hCount);
+        m.put("nextSlots", nextSlots);
+        m.put("guardErrors", guardErrorDtos);
+        return m;
     }
 
     private List<Map<String, Object>> queryLastRunSummaries(int limit) {
@@ -249,6 +417,13 @@ public class DashboardApiController {
         m.put("offlineCount", rv.offlineCount());
         m.put("hotCount", rv.hotCount());
         m.put("generatorsCount", rv.generators().size());
+        List<String> genNamesList = rv.generators().stream()
+                .map(gv -> gv.rg().getGeneratorName())
+                .filter(n -> n != null && !n.isBlank())
+                .distinct()
+                .toList();
+        m.put("generatorNames", genNamesList);
+        m.put("genNames", String.join(", ", genNamesList));
         return m;
     }
 

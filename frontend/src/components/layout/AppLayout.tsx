@@ -4,7 +4,7 @@ import { toast } from 'sonner';
 import { useAuth } from '@/context/AuthContext';
 import { useTheme } from '@/context/ThemeContext';
 import { RouteErrorBoundary } from '@/components/ui/RouteErrorBoundary';
-import { Badge, Button, Input, Modal, openModalStack, useOverlayStack } from '@/components/ui/primitives';
+import { Badge, Button, Input, Modal, Spinner, openModalStack, useOverlayStack } from '@/components/ui/primitives';
 import { apiFetch } from '@/lib/api';
 import { requestGuardedNavigate } from '@/hooks/useUnsavedChangesGuard';
 import { cn, formatUrlHost } from '@/lib/utils';
@@ -255,6 +255,8 @@ export function AppLayout() {
   const newPwdRef = useRef<HTMLInputElement>(null);
   const confirmPwdRef = useRef<HTMLInputElement>(null);
 
+  const cmdkNavSourceRef = useRef<'keyboard' | 'pointer'>('keyboard');
+
   const closeCmdk = useCallback(() => setCmdkOpen(false), []);
   const isTopCmdkOverlay = useOverlayStack(cmdkOpen, closeCmdk);
   const isTopCmdkOverlayRef = useRef(isTopCmdkOverlay);
@@ -280,8 +282,12 @@ export function AppLayout() {
     [visiblePrimary, visibleCmdkExtra, visibleMore]
   );
 
-  const isMoreRouteActive = visibleMore.some(
-    (item) => location.pathname === item.to || location.pathname.startsWith(`${item.to}/`)
+  const isMoreRouteActive = useMemo(
+    () =>
+      visibleMore.some(
+        (item) => location.pathname === item.to || location.pathname.startsWith(`${item.to}/`)
+      ),
+    [visibleMore, location.pathname]
   );
 
   useEffect(() => {
@@ -289,19 +295,25 @@ export function AppLayout() {
     setUserOpen(false);
     setMobileOpen(false);
     setCmdkOpen(false);
-  }, [location.pathname, location.search, location.hash]);
+  }, [location.pathname]);
 
   useEffect(() => {
     const onDocPointerDown = (e: PointerEvent) => {
+      const {
+        moreOpen: isMore,
+        userOpen: isUser,
+        mobileOpen: isMobile,
+      } = popoversStateRef.current;
+      if (!isMore && !isUser && !isMobile) return;
       const target = e.target as Node | null;
       if (!target) return;
-      if (moreRef.current && !moreRef.current.contains(target)) {
+      if (isMore && moreRef.current && !moreRef.current.contains(target)) {
         setMoreOpen(false);
       }
-      if (userRef.current && !userRef.current.contains(target)) {
+      if (isUser && userRef.current && !userRef.current.contains(target)) {
         setUserOpen(false);
       }
-      if (headerRef.current && !headerRef.current.contains(target)) {
+      if (isMobile && headerRef.current && !headerRef.current.contains(target)) {
         setMobileOpen(false);
       }
     };
@@ -395,7 +407,7 @@ export function AppLayout() {
   const safeCmdkIndex = filteredCmd.length === 0 ? 0 : Math.min(cmdkIndex, filteredCmd.length - 1);
 
   useEffect(() => {
-    if (!cmdkOpen || !cmdkListRef.current) return;
+    if (!cmdkOpen || !cmdkListRef.current || cmdkNavSourceRef.current !== 'keyboard') return;
     const activeEl = cmdkListRef.current.querySelector<HTMLElement>(`[data-cmdk-idx="${safeCmdkIndex}"]`);
     activeEl?.scrollIntoView({ block: 'nearest' });
   }, [safeCmdkIndex, cmdkOpen]);
@@ -498,11 +510,13 @@ export function AppLayout() {
   const handleCmdkDialogKeyDown = (e: React.KeyboardEvent<HTMLDivElement>) => {
     if (e.key === 'ArrowDown') {
       e.preventDefault();
+      cmdkNavSourceRef.current = 'keyboard';
       if (filteredCmd.length > 0) {
         setCmdkIndex((prev) => (prev + 1) % filteredCmd.length);
       }
     } else if (e.key === 'ArrowUp') {
       e.preventDefault();
+      cmdkNavSourceRef.current = 'keyboard';
       if (filteredCmd.length > 0) {
         setCmdkIndex((prev) => (prev - 1 + filteredCmd.length) % filteredCmd.length);
       }
@@ -520,16 +534,20 @@ export function AppLayout() {
 
   const roleBadgeVariant = isAdmin ? 'info' : isViewer ? 'warning' : 'success';
 
-  const visibleMoreGroups = MORE_GROUPS.map((group) => ({
-    group,
-    items: visibleMore.filter((item) => item.group === group),
-  })).filter((g) => g.items.length > 0);
+  const visibleMoreGroups = useMemo(
+    () =>
+      MORE_GROUPS.map((group) => ({
+        group,
+        items: visibleMore.filter((item) => item.group === group),
+      })).filter((g) => g.items.length > 0),
+    [visibleMore]
+  );
 
   return (
-    <div className="min-h-screen flex flex-col bg-[#f8fafc] dark:bg-[#090d16] text-slate-900 dark:text-slate-100 transition-colors">
+    <div className="min-h-screen flex flex-col bg-[#f8fafc] dark:bg-[#090d16] text-slate-900 dark:text-slate-100">
       <header
         ref={headerRef}
-        className="sticky top-0 z-40 bg-white/95 dark:bg-[#0d121d]/95 border-b border-slate-200/90 dark:border-[#1e283c] backdrop-blur-md"
+        className="sticky top-0 z-40 bg-white dark:bg-[#0d121d] border-b border-slate-200/90 dark:border-[#1e283c]"
       >
         <div className="mx-auto flex h-13 max-w-[1600px] items-center justify-between px-3 sm:px-4 gap-2 xl:gap-3">
           <div className="flex h-full items-center gap-2 xl:gap-3 min-w-0">
@@ -914,7 +932,9 @@ export function AppLayout() {
 
       <main className="mx-auto w-full max-w-[1600px] flex-1 px-4 py-5">
         <RouteErrorBoundary resetKey={`${location.pathname}${location.search}`}>
-          <Outlet />
+          <React.Suspense fallback={<Spinner label="Загрузка страницы…" />}>
+            <Outlet />
+          </React.Suspense>
         </RouteErrorBoundary>
       </main>
 
@@ -945,6 +965,7 @@ export function AppLayout() {
         </div>
       </footer>
 
+      {pwdOpen && (
       <Modal
         open={pwdOpen}
         onClose={closePasswordModal}
@@ -1119,10 +1140,11 @@ export function AppLayout() {
           )}
         </form>
       </Modal>
+      )}
 
       {cmdkOpen && (
         <div
-          className="fixed inset-0 z-50 flex items-start justify-center pt-[12vh] px-4 bg-slate-950/45 dark:bg-black/70 backdrop-blur-[2px]"
+          className="fixed inset-0 z-50 flex items-start justify-center pt-[12vh] px-4 bg-slate-950/50 dark:bg-black/70"
           onMouseDown={() => setCmdkOpen(false)}
         >
           <div
@@ -1141,6 +1163,7 @@ export function AppLayout() {
                 type="text"
                 value={cmdkQuery}
                 onChange={(e) => {
+                  cmdkNavSourceRef.current = 'keyboard';
                   setCmdkQuery(e.target.value);
                   setCmdkIndex(0);
                 }}
@@ -1199,7 +1222,10 @@ export function AppLayout() {
                       to={item.to}
                       data-cmdk-idx={idx}
                       data-guarded-manual="true"
-                      onMouseEnter={() => setCmdkIndex(idx)}
+                      onMouseEnter={() => {
+                        cmdkNavSourceRef.current = 'pointer';
+                        if (idx !== safeCmdkIndex) setCmdkIndex(idx);
+                      }}
                       onClick={(e) => {
                         if (e.button !== 0 || e.metaKey || e.ctrlKey || e.shiftKey || e.altKey) {
                           setCmdkOpen(false);

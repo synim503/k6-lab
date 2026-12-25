@@ -1,3 +1,4 @@
+import React from 'react';
 import { useQuery } from '@tanstack/react-query';
 import { AlertTriangle, Database } from 'lucide-react';
 import { apiFetch } from '@/lib/api';
@@ -14,15 +15,19 @@ export interface PromSourceOption {
 
 export const PROM_SOURCES_QUERY_KEY = ['prometheus-sources'];
 
+const EMPTY_SOURCES: PromSourceOption[] = [];
+
 /** Список источников (основной + добавленные в «Настройки → Prometheus»). */
-export function usePromSources() {
-  const q = useQuery<{ items: PromSourceOption[] }>({
+export function usePromSources(enabled = true) {
+  const q = useQuery<{ items?: PromSourceOption[] } | PromSourceOption[]>({
     queryKey: PROM_SOURCES_QUERY_KEY,
-    queryFn: () => apiFetch('/api/v1/prometheus/sources'),
+    queryFn: ({ signal }) => apiFetch('/api/v1/prometheus/sources', { signal }),
+    enabled,
     staleTime: 60_000,
     retry: false,
   });
-  return { sources: q.data?.items ?? [], isLoading: q.isLoading };
+  const sources = Array.isArray(q.data) ? q.data : q.data?.items ?? EMPTY_SOURCES;
+  return { sources, isLoading: q.isLoading };
 }
 
 /** null/0/undefined - основной источник. */
@@ -53,7 +58,7 @@ export interface PromSourceSelectProps {
  * Выбор источника Prometheus. Если дополнительных источников нет и правило ссылается на основной,
  * селектор скрыт, чтобы не перегружать формы.
  */
-export function PromSourceSelect({
+export const PromSourceSelect = React.memo(function PromSourceSelect({
   value,
   onChange,
   disabled,
@@ -66,7 +71,7 @@ export function PromSourceSelect({
   const selectedSource = sources.find((s) => normalizeSourceId(s.id) === sid);
   const missing = sid != null && sources.length > 0 && !selectedSource;
   const unconfigured = !missing && Boolean(selectedSource && !selectedSource.queryable);
-  if (!alwaysVisible && !missing && !unconfigured && sid == null && sources.filter((s) => !s.main).length === 0) {
+  if (!alwaysVisible && !missing && !unconfigured && sid == null && !sources.some((s) => !s.main)) {
     return null;
   }
 
@@ -146,4 +151,4 @@ export function PromSourceSelect({
       )}
     </label>
   );
-}
+});

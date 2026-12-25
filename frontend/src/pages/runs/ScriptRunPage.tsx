@@ -1,4 +1,4 @@
-import React, { useEffect, useMemo, useRef, useState } from 'react';
+import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { Link, useLocation, useNavigate, useParams, useSearchParams } from 'react-router-dom';
 import { useQuery, useQueryClient } from '@tanstack/react-query';
 import { toast } from 'sonner';
@@ -87,6 +87,18 @@ function areEnvMapsEqual(
   return true;
 }
 
+const EMPTY_LIST: any[] = [];
+const EMPTY_PROFILE_DETAILS: Record<string, any> = {};
+
+interface RunInitBundle {
+  initData: any;
+  fromRunBundle: {
+    detail: any;
+    schedItem: any;
+    loadError: string | null;
+  } | null;
+}
+
 function ScriptRunPageInner() {
   const { id } = useParams<{ id: string }>();
   const [searchParams] = useSearchParams();
@@ -116,6 +128,8 @@ function ScriptRunPageInner() {
   const [liveMaxInput, setLiveMaxInput] = useState<string>('200');
   const [advancedOpen, setAdvancedOpen] = useState(false);
   const [showJsonPreview, setShowJsonPreview] = useState(false);
+  const [hydratedKey, setHydratedKey] = useState<string | null>(null);
+  const [debouncedTimelineGenCount, setDebouncedTimelineGenCount] = useState<number>(1);
   const [restoredFromRunInfo, setRestoredFromRunInfo] = useState<{
     runId: number;
     hasScheduleOverrides: boolean;
@@ -141,50 +155,79 @@ function ScriptRunPageInner() {
     return `/api/v1/scripts/${id}/run-init${qs ? `?${qs}` : ''}`;
   }, [id, initialProf, fromRunParam]);
 
-  const { data, isLoading } = useQuery({
+  // Параллельная загрузка run-init и /api/v1/runs/{fromRun} через Promise.all с подгрузкой /schedule только при реальной необходимости
+  const { data: initBundle, isLoading } = useQuery<RunInitBundle>({
     queryKey: ['script-run-init', id, initialProf, fromRunParam],
-    queryFn: () => apiFetch(runInitUrl),
-  });
+    retry: hasValidFromRunId ? false : undefined,
+    queryFn: async ({ signal }) => {
+      if (!hasValidFromRunId) {
+        const initData = await apiFetch(runInitUrl, { signal });
+        return { initData, fromRunBundle: null };
+      }
 
-  const { data: fromRunBundle, isLoading: isFromRunLoading } = useQuery({
-    queryKey: ['script-run-from-run', fromRunParam],
-    enabled: hasValidFromRunId,
-    retry: false,
-    queryFn: async () => {
-      try {
-        const detail = await apiFetch(`/api/v1/runs/${fromRunParam}`);
-        let schedItem: any = null;
+      const [initData, runRes] = await Promise.all([
+        apiFetch(runInitUrl, { signal }),
+        apiFetch(`/api/v1/runs/${fromRunParam}`, { signal }).then(
+          (detail) => ({ detail, loadError: null as string | null }),
+          (err: any) => {
+            if (signal?.aborted || err?.name === 'AbortError') throw err;
+            return {
+              detail: null,
+              loadError: (err?.message as string) || `Не удалось загрузить прогон #${fromRunParam}`,
+            };
+          }
+        ),
+      ]);
+
+      let schedItem: any = null;
+      const detail = runRes.detail;
+      const schedId = detail?.run?.scheduleId;
+      if (!initData?.fromRun && detail && schedId != null) {
         try {
-          const schedRes = await apiFetch('/api/v1/schedule');
+          const cachedSched = qc.getQueryData<any>(['schedule']);
+          const schedRes =
+            cachedSched ??
+            (await qc.fetchQuery({
+              queryKey: ['schedule'],
+              queryFn: ({ signal: s }) => apiFetch('/api/v1/schedule', { signal: s }),
+              staleTime: 10_000,
+            }));
           const items: any[] = schedRes?.items || [];
-          const schedId = detail?.run?.scheduleId;
           schedItem =
-            (schedId != null ? items.find((it) => Number(it.id) === Number(schedId)) : null) ||
+            items.find((it) => Number(it.id) === Number(schedId)) ||
             items.find((it) => Number(it.runId) === Number(fromRunParam)) ||
             null;
-        } catch {
+        } catch (schedErr: any) {
+          if (signal?.aborted || schedErr?.name === 'AbortError') throw schedErr;
           schedItem = null;
         }
-        return { detail, schedItem, loadError: null as string | null };
-      } catch (err: any) {
-        return {
-          detail: null,
-          schedItem: null,
-          loadError: err?.message || `Не удалось загрузить прогон #${fromRunParam}`,
-        };
       }
+
+      return {
+        initData,
+        fromRunBundle: {
+          detail,
+          schedItem,
+          loadError: runRes.loadError,
+        },
+      };
     },
   });
+
+  const data = initBundle?.initData;
+  const fromRunBundle = initBundle?.fromRunBundle ?? null;
+
+  const currentInitKey = data
+    ? `${data.script?.id ?? id ?? ''}:${initialProf}:${fromRunParam}:${fromRunBundle ? 'loaded' : 'none'}`
+    : null;
+  const isHydrated = Boolean(currentInitKey && hydratedKey === currentInitKey);
 
   const hydratedScriptKeyRef = useRef<string | null>(null);
 
   useEffect(() => {
-    if (!data) return;
-    if (hasValidFromRunId && isFromRunLoading) return;
-
-    const initKey = `${data.script?.id ?? id ?? ''}:${initialProf}:${fromRunParam}:${fromRunBundle ? 'loaded' : 'none'}`;
-    if (hydratedScriptKeyRef.current === initKey) return;
-    hydratedScriptKeyRef.current = initKey;
+    if (!data || !currentInitKey) return;
+    if (hydratedScriptKeyRef.current === currentInitKey) return;
+    hydratedScriptKeyRef.current = currentInitKey;
 
     const profilesList: any[] = data.profiles || [];
     const gensList: any[] = data.generators || [];
@@ -267,7 +310,11 @@ function ScriptRunPageInner() {
       }
     }
 
+    const initialEffectiveGenCount =
+      restoredExplicitHosts.length > 0 ? restoredExplicitHosts.length : Math.max(1, restoredCount);
+
     setCount(restoredCount);
+    setDebouncedTimelineGenCount(initialEffectiveGenCount);
     setCountOverridden(restoredCountOverridden);
     setNowHosts(restoredExplicitHosts);
     setSchHosts(restoredExplicitHosts);
@@ -409,6 +456,8 @@ function ScriptRunPageInner() {
       pctVals.length > 0 && pctVals.every((v) => v === pctVals[0]) ? pctVals[0] : null;
     setPctAllChip(uniformPct != null && [50, 80, 100, 120, 150, 200].includes(uniformPct) ? uniformPct : null);
 
+    setHydratedKey(currentInitKey);
+
     if (hasSourceRun) {
       const hasScheduleOverrides = hasCustomEnv || hasScaledOps;
       if (hasScheduleOverrides) {
@@ -433,11 +482,9 @@ function ScriptRunPageInner() {
     }
   }, [
     data,
-    id,
+    currentInitKey,
     initialProf,
     fromRunParam,
-    hasValidFromRunId,
-    isFromRunLoading,
     fromRunBundle,
     location.hash,
     location.pathname,
@@ -449,20 +496,45 @@ function ScriptRunPageInner() {
     setMode(location.hash === '#schedule' ? 'schedule' : 'now');
   }, [location.hash]);
 
-  const switchMode = (nextMode: 'now' | 'schedule') => {
-    setSubmitError(null);
-    setMode(nextMode);
-    const hash = nextMode === 'schedule' ? '#schedule' : '';
-    navigate({ pathname: location.pathname, search: location.search, hash }, { replace: true });
-  };
+  const activeHosts = mode === 'schedule' ? schHosts : nowHosts;
+  const setActiveHosts = mode === 'schedule' ? setSchHosts : setNowHosts;
+  const effectiveGenCount = activeHosts.length > 0 ? activeHosts.length : Math.max(1, count);
+
+  const activeHostsSet = useMemo(() => new Set<number>(activeHosts), [activeHosts]);
+
+  // Дебаунс effectiveGenCount на 200мс для ключа запроса таймлайна
+  useEffect(() => {
+    if (!isHydrated) return;
+    if (debouncedTimelineGenCount === effectiveGenCount) return;
+    const t = window.setTimeout(() => {
+      setDebouncedTimelineGenCount(effectiveGenCount);
+    }, 200);
+    return () => window.clearTimeout(t);
+  }, [isHydrated, effectiveGenCount, debouncedTimelineGenCount]);
+
+  const switchMode = useCallback(
+    (nextMode: 'now' | 'schedule') => {
+      setSubmitError(null);
+      setMode(nextMode);
+      const hash = nextMode === 'schedule' ? '#schedule' : '';
+      navigate({ pathname: location.pathname, search: location.search, hash }, { replace: true });
+    },
+    [location.pathname, location.search, navigate]
+  );
 
   const handleProfileChange = (nextPid: string) => {
     setSubmitError(null);
     setProfileId(nextPid);
     if (!countOverridden) {
       const selProf = (data?.profiles || []).find((p: any) => String(p.id) === String(nextPid));
-      const nextGenCount = selProf?.generatorCount ?? data?.script?.generatorCount ?? data?.defaultCount ?? 1;
-      setCount(Math.max(1, Number(nextGenCount) || 1));
+      const nextGenCount = Math.max(
+        1,
+        Number(selProf?.generatorCount ?? data?.script?.generatorCount ?? data?.defaultCount ?? 1) || 1
+      );
+      setCount(nextGenCount);
+      if (activeHosts.length === 0) {
+        setDebouncedTimelineGenCount(nextGenCount);
+      }
     }
     const det = data?.profileDetails?.[nextPid] || data?.profileDetails?.[''] || {};
     if (envMode === 'script') {
@@ -476,7 +548,7 @@ function ScriptRunPageInner() {
     setPctAllChip(100);
   };
 
-  const applyTimePreset = (p: TimePreset) => {
+  const applyTimePreset = useCallback((p: TimePreset) => {
     setTimePreset(p);
     if (p === 'front' || p === 'back') {
       setLocalRunAt('');
@@ -498,23 +570,27 @@ function ScriptRunPageInner() {
       if (d <= new Date()) d.setDate(d.getDate() + 1);
     }
     setLocalRunAt(toLocalDatetimeValue(d.getTime()));
-  };
+  }, []);
 
-  const activeHosts = mode === 'schedule' ? schHosts : nowHosts;
-  const setActiveHosts = mode === 'schedule' ? setSchHosts : setNowHosts;
-  const effectiveGenCount = activeHosts.length > 0 ? activeHosts.length : Math.max(1, count);
+  const handleSelectTimelineAt = useCallback((val: string) => {
+    setLocalRunAt(val);
+    setQueuePos('');
+    setTimePreset('custom');
+  }, []);
 
   const timelineUrl = useMemo(() => {
-    if (!id || mode !== 'schedule') return undefined;
+    if (!id || mode !== 'schedule' || !isHydrated) return undefined;
     const sp = new URLSearchParams();
     if (profileId) sp.set('profile', profileId);
-    sp.set('count', String(effectiveGenCount));
+    sp.set('count', String(debouncedTimelineGenCount));
     return `/api/v1/schedule/scripts/${id}/timeline?${sp.toString()}`;
-  }, [id, mode, profileId, effectiveGenCount]);
+  }, [id, mode, isHydrated, profileId, debouncedTimelineGenCount]);
 
-  const generators: any[] = data?.generators || [];
-  const profiles: any[] = data?.profiles || [];
-  const profileDetails: Record<string, any> = data?.profileDetails || {};
+  const generators: any[] = data?.generators || EMPTY_LIST;
+  const profiles: any[] = data?.profiles || EMPTY_LIST;
+  const profileDetails: Record<string, any> = data?.profileDetails || EMPTY_PROFILE_DETAILS;
+
+  const groupedProfiles = useMemo(() => groupProfilesByFolder<any>(profiles), [profiles]);
 
   const selectedProfile = useMemo(
     () => profiles.find((p: any) => String(p.id) === String(profileId)),
@@ -534,15 +610,35 @@ function ScriptRunPageInner() {
     );
   }, [profileDetails, profileId]);
 
+  const tagsByGenId = useMemo(() => {
+    const map = new Map<number, string[]>();
+    for (const g of generators) {
+      map.set(Number(g.id), extractGeneratorTags(g));
+    }
+    return map;
+  }, [generators]);
+
   const allGeneratorTags = useMemo(() => {
     const set = new Set<string>();
-    for (const g of generators) {
-      for (const t of extractGeneratorTags(g)) {
+    for (const tags of tagsByGenId.values()) {
+      for (const t of tags) {
         set.add(t);
       }
     }
     return Array.from(set).sort((a, b) => a.localeCompare(b, 'ru'));
-  }, [generators]);
+  }, [tagsByGenId]);
+
+  const parsedCustomEnv = useMemo<Record<string, string>>(() => {
+    if (envMode !== 'custom') return {};
+    const out: Record<string, string> = {};
+    envText.split(/\r?\n/).forEach((l) => {
+      const t = l.trim();
+      if (!t || t.startsWith('#')) return;
+      const eq = t.indexOf('=');
+      if (eq > 0) out[t.slice(0, eq).trim()] = t.slice(eq + 1);
+    });
+    return out;
+  }, [envMode, envText]);
 
   // Smart detection of raw `externally-controlled` scenarios in active profile/plan
   const hasExternallyControlled = useMemo(() => {
@@ -659,7 +755,62 @@ function ScriptRunPageInner() {
     };
   }, [activeDetail, data, mode, pctByOp, effectiveLiveEnabled, effectiveLiveStartPct, effectiveLiveMaxPct, effectiveGenCount]);
 
-  if (isLoading || !data || (hasValidFromRunId && isFromRunLoading)) {
+  // Сериализация JSON-превью выполняется исключительно при раскрытом блоке тонкой настройки и включённом превью
+  const planPreviewJson = useMemo(() => {
+    if (!advancedOpen || !showJsonPreview || !data?.script) return '';
+    return JSON.stringify(
+      {
+        scriptId: Number(data.script.id),
+        profile: activeDetail.title || 'Нагрузка скрипта',
+        generators: activeHosts.length > 0 ? { ids: activeHosts } : { autoCount: effectiveGenCount },
+        controlMode: liveControl
+          ? {
+              type: 'live-per-method',
+              startPct: effectiveLiveStartPct,
+              maxCeilingPct: effectiveLiveMaxPct,
+              estimatedVuPool: planMetrics.estimatedCeilingVus || undefined,
+            }
+          : { type: 'profile-plan' },
+        durationSec: activeDetail.durationSec || null,
+        operations: (activeDetail.ops || []).map((o: any) => {
+          const opScale =
+            mode === 'schedule' && pctByOp[o.name] != null && Number.isFinite(Number(pctByOp[o.name]))
+              ? Number(pctByOp[o.name])
+              : 100;
+          const liveScale = liveControl ? effectiveLiveStartPct : 100;
+          const baseRate = Number(o.ratePerSec) || 0;
+          return {
+            name: o.name,
+            exec: o.execFn,
+            executor: liveControl ? 'live-arrival-rate' : o.executor || 'default',
+            targetRps: baseRate > 0 ? Math.round(baseRate * ((opScale * liveScale) / 10000) * 100) / 100 : null,
+            sla: o.slaThresholdMs ? `p${o.slaPercentile} <= ${Math.round(o.slaThresholdMs)}ms` : null,
+          };
+        }),
+        flags: selectedFlags.length > 0 ? selectedFlags : undefined,
+        httpDebug: httpDebug || undefined,
+      },
+      null,
+      2
+    );
+  }, [
+    advancedOpen,
+    showJsonPreview,
+    data?.script,
+    activeDetail,
+    activeHosts,
+    effectiveGenCount,
+    liveControl,
+    effectiveLiveStartPct,
+    effectiveLiveMaxPct,
+    planMetrics.estimatedCeilingVus,
+    mode,
+    pctByOp,
+    selectedFlags,
+    httpDebug,
+  ]);
+
+  if (isLoading || !data) {
     return <Spinner label="Подготовка параметров запуска…" />;
   }
 
@@ -672,21 +823,9 @@ function ScriptRunPageInner() {
     pendingScheduleCount = 0,
   } = data;
 
-  const parseCustomEnv = () => {
-    if (envMode !== 'custom') return {};
-    const out: Record<string, string> = {};
-    envText.split(/\r?\n/).forEach((l) => {
-      const t = l.trim();
-      if (!t || t.startsWith('#')) return;
-      const eq = t.indexOf('=');
-      if (eq > 0) out[t.slice(0, eq).trim()] = t.slice(eq + 1);
-    });
-    return out;
-  };
-
   const envCount =
     mode === 'schedule' && envMode === 'custom'
-      ? Object.keys(parseCustomEnv()).length
+      ? Object.keys(parsedCustomEnv).length
       : Object.keys(activeDetail.env || {}).length;
   const changedOpsCount = mode === 'schedule' ? Object.values(pctByOp).filter((v) => Number(v) !== 100).length : 0;
   const activeFlagsCount = selectedFlags.length + (httpDebug ? 1 : 0);
@@ -705,14 +844,15 @@ function ScriptRunPageInner() {
   const freeGeneratorIds = generators
     .filter((g: any) => Boolean(g.availableForRuns))
     .map((g: any) => Number(g.id));
+  const freeGeneratorIdsSet = new Set<number>(freeGeneratorIds);
   const onlineGeneratorIds = generators
     .filter((g: any) => g.status === 'ONLINE')
     .map((g: any) => Number(g.id));
 
   const unavailableSelectedNow =
-    mode === 'now' ? generators.filter((g: any) => nowHosts.includes(g.id) && !g.availableForRuns) : [];
+    mode === 'now' ? generators.filter((g: any) => activeHostsSet.has(g.id) && !g.availableForRuns) : [];
   const offlineSelectedSchedule =
-    mode === 'schedule' ? generators.filter((g: any) => schHosts.includes(g.id) && g.status !== 'ONLINE') : [];
+    mode === 'schedule' ? generators.filter((g: any) => activeHostsSet.has(g.id) && g.status !== 'ONLINE') : [];
 
   const revealSummaryError = (msg: string) => {
     setSubmitError(msg);
@@ -787,7 +927,7 @@ function ScriptRunPageInner() {
           shift,
           intensityPct: pctByOp,
           envMode,
-          env: parseCustomEnv(),
+          env: parsedCustomEnv,
           httpDebug,
           flags: selectedFlags,
           liveControl: effectiveLiveEnabled,
@@ -798,7 +938,6 @@ function ScriptRunPageInner() {
       qc.invalidateQueries({ queryKey: ['script-run-init', id] });
       qc.invalidateQueries({ queryKey: ['schedule-timeline'] });
       qc.invalidateQueries({ queryKey: ['schedule'] });
-      qc.invalidateQueries({ queryKey: ['schedule-catalog-for-batch'] });
       toast.success(res.message || 'Запуск запланирован', {
         action: {
           label: 'Открыть расписание',
@@ -816,13 +955,19 @@ function ScriptRunPageInner() {
 
   const toggleTagGenerators = (tag: string) => {
     const matchingIds = generators
-      .filter((g: any) => (mode === 'schedule' || g.availableForRuns) && extractGeneratorTags(g).includes(tag))
+      .filter(
+        (g: any) =>
+          (mode === 'schedule' || g.availableForRuns) &&
+          (tagsByGenId.get(Number(g.id)) || []).includes(tag)
+      )
       .map((g: any) => g.id as number);
     if (matchingIds.length === 0) return;
     setActiveHosts((prev) => {
-      const allSelected = matchingIds.every((gid) => prev.includes(gid));
+      const prevSet = new Set(prev);
+      const allSelected = matchingIds.every((gid) => prevSet.has(gid));
       if (allSelected) {
-        return prev.filter((gid) => !matchingIds.includes(gid));
+        const matchSet = new Set(matchingIds);
+        return prev.filter((gid) => !matchSet.has(gid));
       }
       return Array.from(new Set([...prev, ...matchingIds]));
     });
@@ -851,42 +996,6 @@ function ScriptRunPageInner() {
       : script?.currentVersion != null
         ? `v${script.currentVersion}`
         : null;
-
-  const planPreviewJson = JSON.stringify(
-    {
-      scriptId: Number(script.id),
-      profile: activeDetail.title || 'Нагрузка скрипта',
-      generators: activeHosts.length > 0 ? { ids: activeHosts } : { autoCount: effectiveGenCount },
-      controlMode: liveControl
-        ? {
-            type: 'live-per-method',
-            startPct: effectiveLiveStartPct,
-            maxCeilingPct: effectiveLiveMaxPct,
-            estimatedVuPool: planMetrics.estimatedCeilingVus || undefined,
-          }
-        : { type: 'profile-plan' },
-      durationSec: activeDetail.durationSec || null,
-      operations: (activeDetail.ops || []).map((o: any) => {
-        const opScale =
-          mode === 'schedule' && pctByOp[o.name] != null && Number.isFinite(Number(pctByOp[o.name]))
-            ? Number(pctByOp[o.name])
-            : 100;
-        const liveScale = liveControl ? effectiveLiveStartPct : 100;
-        const baseRate = Number(o.ratePerSec) || 0;
-        return {
-          name: o.name,
-          exec: o.execFn,
-          executor: liveControl ? 'live-arrival-rate' : o.executor || 'default',
-          targetRps: baseRate > 0 ? Math.round(baseRate * ((opScale * liveScale) / 10000) * 100) / 100 : null,
-          sla: o.slaThresholdMs ? `p${o.slaPercentile} <= ${Math.round(o.slaThresholdMs)}ms` : null,
-        };
-      }),
-      flags: selectedFlags.length > 0 ? selectedFlags : undefined,
-      httpDebug: httpDebug || undefined,
-    },
-    null,
-    2
-  );
 
   return (
     <div className="space-y-3.5">
@@ -1038,11 +1147,7 @@ function ScriptRunPageInner() {
                   queuePosition={queuePos}
                   neededCount={count}
                   pickedGeneratorIds={schHosts}
-                  onSelectLocalAt={(val) => {
-                    setLocalRunAt(val);
-                    setQueuePos('');
-                    setTimePreset('custom');
-                  }}
+                  onSelectLocalAt={handleSelectTimelineAt}
                 />
 
                 <div className="grid grid-cols-1 md:grid-cols-12 gap-3.5 items-start">
@@ -1152,7 +1257,7 @@ function ScriptRunPageInner() {
                     <option value="">
                       {data.baseOk ? 'Нагрузка скрипта (базовая конфигурация)' : 'Нагрузка скрипта (не описана)'}
                     </option>
-                    {groupProfilesByFolder<any>(profiles).map((grp) =>
+                    {groupedProfiles.map((grp) =>
                       grp.folder ? (
                         <optgroup key={grp.folder} label={`📁 ${grp.folder}`}>
                           {grp.items.map((p: any) => (
@@ -1264,7 +1369,7 @@ function ScriptRunPageInner() {
                         disabled={
                           freeGeneratorIds.length === 0 ||
                           (activeHosts.length === freeGeneratorIds.length &&
-                            freeGeneratorIds.every((gid) => activeHosts.includes(gid)))
+                            freeGeneratorIds.every((gid) => activeHostsSet.has(gid)))
                         }
                         onClick={() => {
                           setSubmitError(null);
@@ -1319,6 +1424,7 @@ function ScriptRunPageInner() {
                         onClick={() => {
                           setActiveHosts([]);
                           setCount(expectedProfileGens!);
+                          setDebouncedTimelineGenCount(expectedProfileGens!);
                           setCountOverridden(false);
                         }}
                       >
@@ -1342,11 +1448,12 @@ function ScriptRunPageInner() {
                             const tagGenIds = generators
                               .filter(
                                 (g: any) =>
-                                  (mode === 'schedule' || g.availableForRuns) && extractGeneratorTags(g).includes(tag)
+                                  (mode === 'schedule' || g.availableForRuns) &&
+                                  (tagsByGenId.get(Number(g.id)) || []).includes(tag)
                               )
                               .map((g: any) => g.id as number);
                             const allTagChecked =
-                              tagGenIds.length > 0 && tagGenIds.every((gid) => activeHosts.includes(gid));
+                              tagGenIds.length > 0 && tagGenIds.every((gid) => activeHostsSet.has(gid));
                             return (
                               <button
                                 key={tag}
@@ -1373,7 +1480,7 @@ function ScriptRunPageInner() {
 
                     <div className="grid grid-cols-1 sm:grid-cols-2 gap-2">
                       {generators.map((g: any) => {
-                        const checked = activeHosts.includes(g.id);
+                        const checked = activeHostsSet.has(g.id);
                         const unavailableInNow = mode === 'now' && !g.availableForRuns;
                         const lockCheckbox = unavailableInNow && !checked;
                         const isOnline = mode === 'now' ? Boolean(g.availableForRuns) : g.status === 'ONLINE';
@@ -1392,7 +1499,7 @@ function ScriptRunPageInner() {
 
                         const cpuVal = g.cpuPct ?? g.cpuLoadPct ?? g.cpuUsagePct;
                         const ramVal = g.ramPct ?? g.memPct ?? g.memoryUsagePct;
-                        const tags = extractGeneratorTags(g);
+                        const tags = tagsByGenId.get(Number(g.id)) || EMPTY_LIST;
 
                         return (
                           <label
@@ -1423,7 +1530,7 @@ function ScriptRunPageInner() {
                               />
                               <StatusDot tone={dotTone} pulse={Boolean(g.busy)} />
                               <span className="font-medium truncate">{g.name}</span>
-                              {tags.slice(0, 2).map((t) => (
+                              {tags.slice(0, 2).map((t: string) => (
                                 <span
                                   key={t}
                                   className="hidden xl:inline-block rounded bg-slate-100 px-1.5 py-0.5 text-[10px] text-slate-500 dark:bg-[#1e283d] dark:text-slate-400"
@@ -2215,7 +2322,7 @@ function ScriptRunPageInner() {
                           <button
                             type="button"
                             onClick={() =>
-                              setNowHosts((prev) => prev.filter((gid) => freeGeneratorIds.includes(gid)))
+                              setNowHosts((prev) => prev.filter((gid) => freeGeneratorIdsSet.has(gid)))
                             }
                             className="font-semibold text-indigo-700 dark:text-indigo-300 hover:underline cursor-pointer"
                           >
@@ -2380,18 +2487,19 @@ function ScriptRunPageInner() {
         </div>
       </form>
 
-      <BatchScheduleModal
-        open={batchOpen}
-        onClose={() => setBatchOpen(false)}
-        defaultScriptId={Number(script.id)}
-        preloadedGenerators={generators}
-        onScheduled={() => {
-          qc.invalidateQueries({ queryKey: ['script-run-init', id] });
-          qc.invalidateQueries({ queryKey: ['schedule-timeline'] });
-          qc.invalidateQueries({ queryKey: ['schedule'] });
-          qc.invalidateQueries({ queryKey: ['schedule-catalog-for-batch'] });
-        }}
-      />
+      {batchOpen && (
+        <BatchScheduleModal
+          open={batchOpen}
+          onClose={() => setBatchOpen(false)}
+          defaultScriptId={Number(script.id)}
+          preloadedGenerators={generators}
+          onScheduled={() => {
+            qc.invalidateQueries({ queryKey: ['script-run-init', id] });
+            qc.invalidateQueries({ queryKey: ['schedule-timeline'] });
+            qc.invalidateQueries({ queryKey: ['schedule'] });
+          }}
+        />
+      )}
     </div>
   );
 }

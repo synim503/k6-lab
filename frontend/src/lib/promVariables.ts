@@ -13,9 +13,10 @@ export const CHART_VAR_TOKEN_RE =
 
 export function extractVarRefs(texts: string[]): string[] {
   const found = new Set<string>();
+  const re = new RegExp(CHART_VAR_TOKEN_RE.source, 'g');
   for (const txt of texts) {
-    if (!txt) continue;
-    const re = new RegExp(CHART_VAR_TOKEN_RE.source, 'g');
+    if (!txt || (!txt.includes('$') && !txt.includes('[['))) continue;
+    re.lastIndex = 0;
     let m: RegExpExecArray | null;
     while ((m = re.exec(txt)) !== null) {
       const name = m[1] || m[2] || m[3];

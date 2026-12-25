@@ -492,19 +492,31 @@ public class AdminApiController {
 
     // ==================== Audit ====================
 
+    public Map<String, Object> listAudit(int page, String q) {
+        return listAudit(page, q, null, null, null);
+    }
+
     @GetMapping("/audit")
     @PreAuthorize("hasRole('ADMIN')")
     public Map<String, Object> listAudit(@RequestParam(defaultValue = "0") int page,
-                                         @RequestParam(required = false) String q) {
-        var pr = PageRequest.of(Math.max(0, page), 100, Sort.by(Sort.Direction.DESC, "ts", "id"));
-        Page<AuditLog> p = (q == null || q.isBlank())
-                ? auditRepo.findAll(pr)
-                : auditRepo.search(q.trim(), pr);
-        return Map.of(
-                "items", p.getContent(),
-                "page", p.getNumber(),
-                "totalPages", p.getTotalPages(),
-                "totalElements", p.getTotalElements()
-        );
+                                         @RequestParam(required = false) String q,
+                                         @RequestParam(required = false) String username,
+                                         @RequestParam(required = false) String action,
+                                         @RequestParam(required = false) String entityType) {
+        int safePage = Math.max(0, page);
+        var sort = Sort.by(Sort.Direction.DESC, "ts", "id");
+        Page<AuditLog> p = auditRepo.search(q, username, action, entityType, PageRequest.of(safePage, 100, sort));
+        if (p.getTotalPages() > 0 && safePage >= p.getTotalPages()) {
+            p = auditRepo.search(q, username, action, entityType, PageRequest.of(p.getTotalPages() - 1, 100, sort));
+        }
+        Map<String, Object> out = new LinkedHashMap<>();
+        out.put("items", p.getContent());
+        out.put("page", p.getNumber());
+        out.put("totalPages", p.getTotalPages());
+        out.put("totalElements", p.getTotalElements());
+        out.put("usernames", auditRepo.findDistinctUsernames());
+        out.put("actions", auditRepo.findDistinctActions());
+        out.put("entityTypes", auditRepo.findDistinctEntityTypes());
+        return out;
     }
 }

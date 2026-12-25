@@ -37,6 +37,18 @@ export function hexToRgba(hex: string, alpha: number): string {
   return `rgba(${r}, ${g}, ${b}, ${alpha})`;
 }
 
+const LABEL_WIDTH_CACHE = new Map<string, number>();
+
+function measureLabelWidth(ctx: CanvasRenderingContext2D, text: string): number {
+  const key = `${ctx.font}|${text}`;
+  const hit = LABEL_WIDTH_CACHE.get(key);
+  if (hit !== undefined) return hit;
+  const w = ctx.measureText(text).width;
+  if (LABEL_WIDTH_CACHE.size > 1000) LABEL_WIDTH_CACHE.clear();
+  LABEL_WIDTH_CACHE.set(key, w);
+  return w;
+}
+
 export interface LinearZoneBand {
   from: number;
   to: number;
@@ -136,7 +148,7 @@ export function createLinearZonesAndStepsPlugin(
         const x0 = Math.max(chartArea.left, xs.getPixelForValue(z.from));
         const x1 = Math.min(chartArea.right, xs.getPixelForValue(z.to));
         const w = x1 - x0;
-        const textW = ctx.measureText(z.label).width;
+        const textW = measureLabelWidth(ctx, z.label);
         if (w >= textW + 12) {
           const pillW = textW + 10;
           const pillH = 16;
@@ -176,8 +188,8 @@ export function createLinearZonesAndStepsPlugin(
 
           const fullText = st.label || `С${st.stepNo}`;
           const shortText = `С${st.stepNo}`;
-          const chosen = w >= ctx.measureText(fullText).width + 14 ? fullText : shortText;
-          const tw = ctx.measureText(chosen).width;
+          const chosen = w >= measureLabelWidth(ctx, fullText) + 14 ? fullText : shortText;
+          const tw = measureLabelWidth(ctx, chosen);
           if (w < tw + 8) continue;
 
           const pillW = tw + 8;
@@ -221,6 +233,22 @@ export function createCategoryPhasesAndStepsPlugin(
   isDark: boolean,
   showStepPillsAlways = false
 ): Plugin<'line'> {
+  // Предвычисляем непрерывные сегменты init / warmup один раз, а не на каждый кадр hover (60-120 FPS)
+  const phaseSegments: { kind: 'init' | 'warmup'; startIdx: number; endIdx: number }[] = [];
+  let idx = 0;
+  const maxPhaseIdx = Math.max(0, phases.length - 1);
+  while (idx < phases.length) {
+    const pKey = phases[idx];
+    if (pKey !== 'init' && pKey !== 'warmup') {
+      idx++;
+      continue;
+    }
+    let j = idx;
+    while (j + 1 < phases.length && phases[j + 1] === pKey) j++;
+    phaseSegments.push({ kind: pKey, startIdx: idx, endIdx: Math.min(j + 1, maxPhaseIdx) });
+    idx = j + 1;
+  }
+
   return {
     id: 'k6UnifiedCategoryZones',
     beforeDatasetsDraw(chart) {
@@ -231,20 +259,12 @@ export function createCategoryPhasesAndStepsPlugin(
       ctx.save();
 
       // 1. Полосы init / warmup
-      let i = 0;
-      while (i < phases.length) {
-        const pKey = phases[i];
-        if (pKey !== 'init' && pKey !== 'warmup') {
-          i++;
-          continue;
-        }
-        let j = i;
-        while (j + 1 < phases.length && phases[j + 1] === pKey) j++;
-        const x0 = Math.max(area.left, xs.getPixelForValue(i));
-        const x1 = Math.min(area.right, xs.getPixelForValue(Math.min(j + 1, Math.max(0, phases.length - 1))));
+      for (const seg of phaseSegments) {
+        const x0 = Math.max(area.left, xs.getPixelForValue(seg.startIdx));
+        const x1 = Math.min(area.right, xs.getPixelForValue(seg.endIdx));
         if (x1 > x0 + 1) {
           ctx.fillStyle =
-            pKey === 'warmup'
+            seg.kind === 'warmup'
               ? isDark
                 ? 'rgba(245, 158, 11, 0.14)'
                 : 'rgba(245, 158, 11, 0.10)'
@@ -254,7 +274,7 @@ export function createCategoryPhasesAndStepsPlugin(
           ctx.fillRect(x0, area.top, x1 - x0, area.bottom - area.top);
 
           ctx.strokeStyle =
-            pKey === 'warmup'
+            seg.kind === 'warmup'
               ? isDark
                 ? 'rgba(251, 191, 36, 0.6)'
                 : 'rgba(217, 119, 6, 0.55)'
@@ -269,7 +289,6 @@ export function createCategoryPhasesAndStepsPlugin(
           ctx.stroke();
           ctx.setLineDash([]);
         }
-        i = j + 1;
       }
 
       // 2. Зебра и вертикальные границы ступеней
@@ -304,26 +323,18 @@ export function createCategoryPhasesAndStepsPlugin(
       ctx.font = '600 10px Inter, -apple-system, BlinkMacSystemFont, "Segoe UI", sans-serif';
       ctx.textBaseline = 'middle';
 
-      let i = 0;
-      while (i < phases.length) {
-        const pKey = phases[i];
-        if (pKey !== 'init' && pKey !== 'warmup') {
-          i++;
-          continue;
-        }
-        let j = i;
-        while (j + 1 < phases.length && phases[j + 1] === pKey) j++;
-        const x0 = Math.max(area.left, xs.getPixelForValue(i));
-        const x1 = Math.min(area.right, xs.getPixelForValue(Math.min(j + 1, Math.max(0, phases.length - 1))));
-        const title = pKey === 'warmup' ? 'Прогрев' : 'Инициализация';
-        const tw = ctx.measureText(title).width;
+      for (const seg of phaseSegments) {
+        const x0 = Math.max(area.left, xs.getPixelForValue(seg.startIdx));
+        const x1 = Math.min(area.right, xs.getPixelForValue(seg.endIdx));
+        const title = seg.kind === 'warmup' ? 'Прогрев' : 'Инициализация';
+        const tw = measureLabelWidth(ctx, title);
         if (x1 - x0 >= tw + 12) {
           const pillW = tw + 10;
           const pillH = 16;
           const px = x0 + 5;
           const py = area.top + 5;
           ctx.fillStyle =
-            pKey === 'warmup'
+            seg.kind === 'warmup'
               ? isDark
                 ? 'rgba(120, 53, 15, 0.85)'
                 : 'rgba(254, 243, 199, 0.92)'
@@ -334,7 +345,7 @@ export function createCategoryPhasesAndStepsPlugin(
           ctx.roundRect(px, py, pillW, pillH, 4);
           ctx.fill();
           ctx.fillStyle =
-            pKey === 'warmup'
+            seg.kind === 'warmup'
               ? isDark
                 ? '#fcd34d'
                 : '#b45309'
@@ -343,7 +354,6 @@ export function createCategoryPhasesAndStepsPlugin(
                 : '#475569';
           ctx.fillText(title, px + 5, py + pillH / 2 + 0.5);
         }
-        i = j + 1;
       }
 
       if (steps.length >= 2 || (showStepPillsAlways && steps.length >= 1)) {
@@ -353,7 +363,7 @@ export function createCategoryPhasesAndStepsPlugin(
           const x1 = Math.min(area.right, xs.getPixelForValue(Math.max(st.toIdx, st.fromIdx + 1)));
           const w = x1 - x0;
           const txt = st.label || `С${st.stepNo}`;
-          const tw = ctx.measureText(txt).width;
+          const tw = measureLabelWidth(ctx, txt);
           if (w < tw + 8) continue;
 
           const pillW = tw + 8;
@@ -408,6 +418,7 @@ export function buildUnifiedLineOptions({
     animation: animate ? { duration: 180 } : false,
     responsive: true,
     maintainAspectRatio: false,
+    normalized: true,
     spanGaps: true,
     ...(xType === 'linear' ? { parsing: false as const } : {}),
     interaction: { mode: 'index', intersect: false },

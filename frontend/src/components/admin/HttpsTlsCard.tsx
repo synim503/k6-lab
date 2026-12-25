@@ -1,4 +1,4 @@
-import { type ChangeEvent, type DragEvent, useEffect, useState } from 'react';
+import { type ChangeEvent, type DragEvent, memo, useEffect, useState } from 'react';
 import { useMutation, useQuery, useQueryClient } from '@tanstack/react-query';
 import { toast } from 'sonner';
 import {
@@ -32,7 +32,7 @@ import {
   Switch,
   Textarea,
 } from '@/components/ui/primitives';
-import { formatUrlHost } from '@/lib/utils';
+import { cn, copyToClipboard, formatUrlHost } from '@/lib/utils';
 
 export type TlsMode = 'AUTO_CA' | 'CUSTOM_CA' | 'CUSTOM_SERVER_CERT';
 
@@ -72,6 +72,9 @@ export interface TlsStatusResponse {
   warnings?: string[];
 }
 
+const MAX_PEM_FILE_BYTES = 256 * 1024; // 256 КБ
+const MAX_P12_FILE_BYTES = 5 * 1024 * 1024; // 5 МБ
+
 const MODE_LABELS: Record<TlsMode, { label: string; variant: 'info' | 'success' | 'warning' }> = {
   AUTO_CA: { label: 'Авто-CA k6-lab', variant: 'info' },
   CUSTOM_CA: { label: 'Свой CA (автовыпуск SAN)', variant: 'success' },
@@ -89,31 +92,6 @@ function fmtDate(iso?: string | null): string {
     hour: '2-digit',
     minute: '2-digit',
   });
-}
-
-async function copyWithFallback(text: string): Promise<boolean> {
-  if (navigator.clipboard && window.isSecureContext) {
-    try {
-      await navigator.clipboard.writeText(text);
-      return true;
-    } catch {
-      // fallback below
-    }
-  }
-  try {
-    const ta = document.createElement('textarea');
-    ta.value = text;
-    ta.style.position = 'fixed';
-    ta.style.left = '-9999px';
-    document.body.appendChild(ta);
-    ta.focus();
-    ta.select();
-    const ok = document.execCommand('copy');
-    document.body.removeChild(ta);
-    return ok;
-  } catch {
-    return false;
-  }
 }
 
 function readFileAsText(file: File): Promise<string> {
@@ -138,7 +116,7 @@ function readFileAsBase64(file: File): Promise<string> {
   });
 }
 
-export function HttpsTlsCard() {
+export const HttpsTlsCard = memo(function HttpsTlsCard({ className }: { className?: string }) {
   const qc = useQueryClient();
   const confirm = useConfirm();
   const { httpPort } = useAuth();
@@ -172,7 +150,7 @@ export function HttpsTlsCard() {
 
   const { data, isLoading } = useQuery<TlsStatusResponse>({
     queryKey: ['tls-status'],
-    queryFn: () => apiFetch<TlsStatusResponse>('/api/v1/tls/status'),
+    queryFn: ({ signal }) => apiFetch<TlsStatusResponse>('/api/v1/tls/status', { signal }),
   });
 
   useEffect(() => {
@@ -193,7 +171,7 @@ export function HttpsTlsCard() {
   };
 
   const copyItem = async (key: string, val: string, label: string) => {
-    const ok = await copyWithFallback(val);
+    const ok = await copyToClipboard(val);
     if (ok) {
       setCopiedKey(key);
       toast.success(label);
@@ -350,6 +328,12 @@ export function HttpsTlsCard() {
     setter: (v: string) => void,
     nameSetter: (v: string) => void
   ) => {
+    if (file.size > MAX_PEM_FILE_BYTES) {
+      const msg = `Файл «${file.name}» слишком большой (${(file.size / 1024).toFixed(0)} КБ). Максимальный размер PEM/ключа — 256 КБ.`;
+      setImportError(msg);
+      toast.error(msg);
+      return;
+    }
     try {
       const txt = await readFileAsText(file);
       setter(txt);
@@ -373,6 +357,12 @@ export function HttpsTlsCard() {
   };
 
   const applyP12File = async (file: File) => {
+    if (file.size > MAX_P12_FILE_BYTES) {
+      const msg = `Файл «${file.name}» слишком большой (${(file.size / (1024 * 1024)).toFixed(1)} МБ). Максимальный размер PKCS#12 (.p12 / .pfx) — 5 МБ.`;
+      setImportError(msg);
+      toast.error(msg);
+      return;
+    }
     try {
       const b64 = await readFileAsBase64(file);
       setP12Base64(b64);
@@ -410,7 +400,11 @@ export function HttpsTlsCard() {
   };
 
   if (isLoading && !data) {
-    return <Spinner label="Загрузка параметров HTTPS и TLS-сертификатов…" />;
+    return (
+      <div className={className}>
+        <Spinner label="Загрузка параметров HTTPS и TLS-сертификатов…" />
+      </div>
+    );
   }
   if (!data) return null;
 
@@ -422,7 +416,7 @@ sudo cp k6-lab-root-ca.crt /usr/local/share/ca-certificates/ && sudo update-ca-c
   const httpsSwitchUrl = `${data.httpsOrigin}${window.location.pathname}${window.location.search}`;
 
   return (
-    <div className="space-y-4">
+    <div className={cn('space-y-4', className)}>
       {/* Шаг 1: Статус TLS-контура, скачивание Root CA и точки входа */}
       <Card>
         <CardHeader className="flex-wrap">
@@ -1224,4 +1218,4 @@ sudo cp k6-lab-root-ca.crt /usr/local/share/ca-certificates/ && sudo update-ca-c
       </Card>
     </div>
   );
-}
+});

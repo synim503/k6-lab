@@ -1,4 +1,4 @@
-import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
+import React, { useCallback, useDeferredValue, useEffect, useMemo, useRef, useState } from 'react';
 import { Link, useLocation, useNavigate, useParams } from 'react-router-dom';
 import { useMutation, useQuery, useQueryClient } from '@tanstack/react-query';
 import {
@@ -101,7 +101,7 @@ import {
   hexToRgba,
   UNIFIED_CHART_COLORS,
 } from '@/lib/chartTheme';
-import { conclusionVariant, copyToClipboard, runStatusMeta } from '@/lib/utils';
+import { conclusionVariant, copyToClipboard, fmtClockTimeSec, runStatusMeta } from '@/lib/utils';
 
 ChartJS.register(CategoryScale, LinearScale, PointElement, LineElement, Title, Tooltip, Legend, Filler);
 
@@ -139,9 +139,12 @@ function fmtHumanWindowRange(startMs: number, endMs: number): string {
   const s = new Date(startMs);
   const e = new Date(endMs);
   const pad = (n: number) => (n < 10 ? `0${n}` : String(n));
-  const sameDay = s.toDateString() === e.toDateString();
-  const sTime = s.toLocaleTimeString('ru-RU', { hour: '2-digit', minute: '2-digit', second: '2-digit' });
-  const eTime = e.toLocaleTimeString('ru-RU', { hour: '2-digit', minute: '2-digit', second: '2-digit' });
+  const sameDay =
+    s.getFullYear() === e.getFullYear() &&
+    s.getMonth() === e.getMonth() &&
+    s.getDate() === e.getDate();
+  const sTime = fmtClockTimeSec(startMs);
+  const eTime = fmtClockTimeSec(endMs);
   const sDate = `${pad(s.getDate())}.${pad(s.getMonth() + 1)}`;
   const eDate = `${pad(e.getDate())}.${pad(e.getMonth() + 1)}`;
   return sameDay ? `${sDate} ${sTime} — ${eTime}` : `${sDate} ${sTime} — ${eDate} ${eTime}`;
@@ -174,16 +177,14 @@ function fmtNum(v: number | null | undefined, decimals = 1): string {
 
 function fmtTimeOnly(iso?: string | number | null): string {
   if (!iso) return '—';
-  const d = new Date(iso);
-  if (Number.isNaN(d.getTime())) return '—';
-  return d.toLocaleTimeString('ru-RU', { hour: '2-digit', minute: '2-digit', second: '2-digit' });
+  return fmtClockTimeSec(iso);
 }
 
 function stampMs(ms?: number | null): string {
   if (!ms) return '';
   const d = new Date(ms);
   const p = (n: number) => (n < 10 ? `0${n}` : `${n}`);
-  return `${p(d.getDate())}.${p(d.getMonth() + 1)} ${d.toTimeString().slice(0, 8)}`;
+  return `${p(d.getDate())}.${p(d.getMonth() + 1)} ${fmtClockTimeSec(ms)}`;
 }
 
 function genRunStatusLabel(st?: string) {
@@ -256,6 +257,88 @@ function normalizeLogLevel(l: any): 'ERROR' | 'WARN' | 'INFO' | 'DEBUG' {
   if (line.includes('WARN[') || /\blevel=warn(?:ing)?\b/i.test(line)) return 'WARN';
   if (line.includes('DEBU[') || /\blevel=debug\b/i.test(line)) return 'DEBUG';
   return 'INFO';
+}
+
+function enrichLogLine(item: any): any {
+  if (!item || (item._normLevel && typeof item._lower === 'string')) return item;
+  const text = String(item.line || '');
+  return {
+    ...item,
+    _normLevel: normalizeLogLevel(item),
+    _lower: text.toLowerCase(),
+  };
+}
+
+function lowerBoundMs(pts: number[], target: number, lo = 0, hi = pts.length - 1): number {
+  let l = lo;
+  let r = hi;
+  let ans = hi + 1;
+  while (l <= r) {
+    const mid = (l + r) >>> 1;
+    if (pts[mid] >= target) {
+      ans = mid;
+      r = mid - 1;
+    } else {
+      l = mid + 1;
+    }
+  }
+  return ans;
+}
+
+function upperBoundMs(pts: number[], target: number, lo = 0, hi = pts.length - 1): number {
+  let l = lo;
+  let r = hi;
+  let ans = lo - 1;
+  while (l <= r) {
+    const mid = (l + r) >>> 1;
+    if (pts[mid] <= target) {
+      ans = mid;
+      l = mid + 1;
+    } else {
+      r = mid - 1;
+    }
+  }
+  return ans;
+}
+
+function shallowEqualObj(a: any, b: any): boolean {
+  if (a === b) return true;
+  if (!a || !b || typeof a !== 'object' || typeof b !== 'object') return false;
+  const keysA = Object.keys(a);
+  const keysB = Object.keys(b);
+  if (keysA.length !== keysB.length) return false;
+  for (let i = 0; i < keysA.length; i++) {
+    const k = keysA[i];
+    if (!Object.prototype.hasOwnProperty.call(b, k) || !Object.is(a[k], b[k])) return false;
+  }
+  return true;
+}
+
+function areShallowArraysEqual(prev: any[] | undefined, next: any[] | undefined): boolean {
+  if (prev === next) return true;
+  if (!Array.isArray(prev) || !Array.isArray(next) || prev.length !== next.length) return false;
+  for (let i = 0; i < prev.length; i++) {
+    if (!shallowEqualObj(prev[i], next[i])) return false;
+  }
+  return true;
+}
+
+function areLiveControlsEqual(prev: any, next: any): boolean {
+  if (prev === next) return true;
+  if (!prev || !next || typeof prev !== 'object' || typeof next !== 'object') return false;
+  const keysA = Object.keys(prev);
+  const keysB = Object.keys(next);
+  if (keysA.length !== keysB.length) return false;
+  for (let i = 0; i < keysA.length; i++) {
+    const k = keysA[i];
+    if (!Object.prototype.hasOwnProperty.call(next, k)) return false;
+    if (k === 'ops') {
+      if (!areShallowArraysEqual(prev.ops, next.ops)) return false;
+    } else if (!Object.is(prev[k], next[k])) {
+      return false;
+    }
+  }
+  return true;
 }
 
 const EMPTY_STEPS: any[] = [];
@@ -799,6 +882,10 @@ const GrafanaMetricCard = React.memo(function GrafanaMetricCard({
   const fullLabelsRef = useRef<string[]>(fullLabels || labels);
   fullLabelsRef.current = fullLabels || labels;
 
+  const canvasRectRef = useRef<DOMRect | null>(null);
+  const dragRafRef = useRef<number | null>(null);
+  const escListenerRef = useRef<((e: KeyboardEvent) => void) | null>(null);
+
   const dragRef = useRef<{
     active: boolean;
     pointerId: number;
@@ -813,7 +900,20 @@ const GrafanaMetricCard = React.memo(function GrafanaMetricCard({
     dragging: false,
   });
 
+  const detachEscListener = () => {
+    if (escListenerRef.current) {
+      window.removeEventListener('keydown', escListenerRef.current, true);
+      escListenerRef.current = null;
+    }
+  };
+
   const hideSelectionOverlay = () => {
+    if (dragRafRef.current != null) {
+      window.cancelAnimationFrame(dragRafRef.current);
+      dragRafRef.current = null;
+    }
+    canvasRectRef.current = null;
+    detachEscListener();
     if (selectionBoxRef.current) {
       selectionBoxRef.current.style.display = 'none';
     }
@@ -823,39 +923,35 @@ const GrafanaMetricCard = React.memo(function GrafanaMetricCard({
   };
 
   useEffect(() => {
-    const onKeyDown = (e: KeyboardEvent) => {
-      if (e.key === 'Escape' && dragRef.current.active) {
-        e.preventDefault();
-        e.stopPropagation();
-        dragRef.current.active = false;
-        dragRef.current.dragging = false;
-        hideSelectionOverlay();
+    return () => {
+      if (dragRafRef.current != null) {
+        window.cancelAnimationFrame(dragRafRef.current);
+        dragRafRef.current = null;
       }
+      detachEscListener();
     };
-    window.addEventListener('keydown', onKeyDown, true);
-    return () => window.removeEventListener('keydown', onKeyDown, true);
   }, []);
 
-  const pluginDelegateRef = useRef(
-    createCategoryPhasesAndStepsPlugin(phases, stepSpans, isDark, totalRunStepsCount >= 1)
+  const showStepPillsAlways = totalRunStepsCount >= 1;
+  const categoryPlugin = useMemo(
+    () => createCategoryPhasesAndStepsPlugin(phases, stepSpans, isDark, showStepPillsAlways),
+     [phases, stepSpans, isDark, showStepPillsAlways]
   );
-  pluginDelegateRef.current = createCategoryPhasesAndStepsPlugin(
-    phases,
-    stepSpans,
-    isDark,
-    totalRunStepsCount >= 1
-  );
+  const pluginDelegateRef = useRef(categoryPlugin);
+  pluginDelegateRef.current = categoryPlugin;
 
-  const stablePlugin = useMemo(
-    () => ({
-      id: 'k6UnifiedCategoryZonesLive',
-      beforeDatasetsDraw(chart: any, args: any, opts: any) {
-        (pluginDelegateRef.current.beforeDatasetsDraw as any)?.(chart, args, opts);
+  const stablePlugins = useMemo(
+    () => [
+      {
+        id: 'k6UnifiedCategoryZonesLive',
+        beforeDatasetsDraw(chart: any, args: any, opts: any) {
+          (pluginDelegateRef.current.beforeDatasetsDraw as any)?.(chart, args, opts);
+        },
+        afterDatasetsDraw(chart: any, args: any, opts: any) {
+          (pluginDelegateRef.current.afterDatasetsDraw as any)?.(chart, args, opts);
+        },
       },
-      afterDatasetsDraw(chart: any, args: any, opts: any) {
-        (pluginDelegateRef.current.afterDatasetsDraw as any)?.(chart, args, opts);
-      },
-    }),
+    ],
     []
   );
 
@@ -886,6 +982,7 @@ const GrafanaMetricCard = React.memo(function GrafanaMetricCard({
     const x = e.clientX - rect.left;
     const y = e.clientY - rect.top;
     if (x < area.left - 4 || x > area.right + 4 || y < area.top - 4 || y > area.bottom + 4) return;
+    canvasRectRef.current = rect;
     const clampedX = Math.max(area.left, Math.min(area.right, x));
     dragRef.current = {
       active: true,
@@ -894,15 +991,26 @@ const GrafanaMetricCard = React.memo(function GrafanaMetricCard({
       curX: clampedX,
       dragging: false,
     };
+    detachEscListener();
+    const onKeyDown = (ev: KeyboardEvent) => {
+      if (ev.key === 'Escape' && dragRef.current.active) {
+        ev.preventDefault();
+        ev.stopPropagation();
+        dragRef.current.active = false;
+        dragRef.current.dragging = false;
+        hideSelectionOverlay();
+      }
+    };
+    escListenerRef.current = onKeyDown;
+    window.addEventListener('keydown', onKeyDown, true);
   };
 
   const handlePointerMove = (e: React.PointerEvent<HTMLDivElement>) => {
     if (!dragRef.current.active) return;
     const chart = chartRef.current;
-    const canvas = chart?.canvas;
     const area = chart?.chartArea;
-    if (!chart || !canvas || !area) return;
-    const rect = canvas.getBoundingClientRect();
+    const rect = canvasRectRef.current;
+    if (!chart || !area || !rect) return;
     const x = Math.max(area.left, Math.min(area.right, e.clientX - rect.left));
     dragRef.current.curX = x;
 
@@ -923,36 +1031,45 @@ const GrafanaMetricCard = React.memo(function GrafanaMetricCard({
     }
 
     if (!dragRef.current.dragging) return;
-    const leftPx = Math.min(dragRef.current.startX, x);
-    const rightPx = Math.max(dragRef.current.startX, x);
-    const widthPx = Math.max(2, rightPx - leftPx);
+    if (dragRafRef.current == null) {
+      dragRafRef.current = window.requestAnimationFrame(() => {
+        dragRafRef.current = null;
+        if (!dragRef.current.active || !dragRef.current.dragging) return;
+        const curChart = chartRef.current;
+        const curArea = curChart?.chartArea;
+        if (!curChart || !curArea) return;
+        const leftPx = Math.min(dragRef.current.startX, dragRef.current.curX);
+        const rightPx = Math.max(dragRef.current.startX, dragRef.current.curX);
+        const widthPx = Math.max(2, rightPx - leftPx);
 
-    if (selectionBoxRef.current) {
-      const box = selectionBoxRef.current;
-      box.style.display = 'block';
-      box.style.left = `${leftPx}px`;
-      box.style.top = `${area.top}px`;
-      box.style.width = `${widthPx}px`;
-      box.style.height = `${Math.max(0, area.bottom - area.top)}px`;
-    }
+        if (selectionBoxRef.current) {
+          const box = selectionBoxRef.current;
+          box.style.display = 'block';
+          box.style.left = `${leftPx}px`;
+          box.style.top = `${curArea.top}px`;
+          box.style.width = `${widthPx}px`;
+          box.style.height = `${Math.max(0, curArea.bottom - curArea.top)}px`;
+        }
 
-    const pts = pointTimesRef.current;
-    if (selectionBadgeRef.current && pts.length >= 2) {
-      const i0 = pixelToCategoryIndex(chart, leftPx, pts.length);
-      const i1 = pixelToCategoryIndex(chart, rightPx, pts.length);
-      const t0 = pts[Math.min(i0, i1)] || 0;
-      const t1 = pts[Math.max(i0, i1)] || 0;
-      const spanSec = Math.max(0, Math.round((t1 - t0) / 1000));
-      const badge = selectionBadgeRef.current;
-      badge.textContent =
-        t0 > 0 && t1 > 0
-          ? `${fmtTimeOnly(t0)} — ${fmtTimeOnly(t1)} (${fmtCompactDuration(spanSec)})`
-          : '';
-      badge.style.display = badge.textContent ? 'block' : 'none';
-      const centerPx = (leftPx + rightPx) / 2;
-      const clampedCenter = Math.max(area.left + 68, Math.min(area.right - 68, centerPx));
-      badge.style.left = `${clampedCenter}px`;
-      badge.style.top = `${area.top + 8}px`;
+        const pts = pointTimesRef.current;
+        if (selectionBadgeRef.current && pts.length >= 2) {
+          const i0 = pixelToCategoryIndex(curChart, leftPx, pts.length);
+          const i1 = pixelToCategoryIndex(curChart, rightPx, pts.length);
+          const t0 = pts[Math.min(i0, i1)] || 0;
+          const t1 = pts[Math.max(i0, i1)] || 0;
+          const spanSec = Math.max(0, Math.round((t1 - t0) / 1000));
+          const badge = selectionBadgeRef.current;
+          badge.textContent =
+            t0 > 0 && t1 > 0
+              ? `${fmtClockTimeSec(t0)} — ${fmtClockTimeSec(t1)} (${fmtCompactDuration(spanSec)})`
+              : '';
+          badge.style.display = badge.textContent ? 'block' : 'none';
+          const centerPx = (leftPx + rightPx) / 2;
+          const clampedCenter = Math.max(curArea.left + 68, Math.min(curArea.right - 68, centerPx));
+          badge.style.left = `${clampedCenter}px`;
+          badge.style.top = `${curArea.top + 8}px`;
+        }
+      });
     }
   };
 
@@ -1002,21 +1119,31 @@ const GrafanaMetricCard = React.memo(function GrafanaMetricCard({
   };
 
   const fillAlpha = isDark ? 0.14 : 0.10;
-  const datasets = useMemo(
-    () =>
-      series.map((s) => ({
+  const datasets = useMemo(() => {
+    let visibleNonDashedCount = 0;
+    for (const s of series) {
+      const isHidden = selectable && !!selectedOps && !selectedOps.has(s.group);
+      if (!isHidden && !s.dashed) {
+        visibleNonDashedCount++;
+      }
+    }
+    const useAreaFill = visibleNonDashedCount <= 3;
+    return series.map((s) => {
+      const hidden = selectable && !!selectedOps && !selectedOps.has(s.group);
+      const fill = !s.dashed && useAreaFill ? ('origin' as const) : false;
+      return {
         label: s.label,
         data: s.data,
         borderColor: s.color,
-        backgroundColor: s.dashed ? 'transparent' : hexToRgba(s.color, fillAlpha),
-        fill: s.dashed ? false : ('origin' as const),
+        backgroundColor: fill ? hexToRgba(s.color, fillAlpha) : 'transparent',
+        fill,
         borderDash: s.dashed ? [5, 4] : [],
         borderWidth: s.dashed ? 1.5 : 2.2,
         tension: 0,
-        hidden: selectable && !!selectedOps && !selectedOps.has(s.group),
-      })),
-    [series, fillAlpha, selectable, selectedOps]
-  );
+        hidden,
+      };
+    });
+  }, [series, fillAlpha, selectable, selectedOps]);
 
   const chartData = useMemo(() => ({ labels, datasets }), [labels, datasets]);
 
@@ -1077,8 +1204,8 @@ const GrafanaMetricCard = React.memo(function GrafanaMetricCard({
       >
         <Line
           ref={chartRef}
-          key={`${title}-${isDark}`}
-          plugins={[stablePlugin]}
+          key={title}
+          plugins={stablePlugins}
           data={chartData}
           options={chartOptions}
         />
@@ -1095,7 +1222,7 @@ const GrafanaMetricCard = React.memo(function GrafanaMetricCard({
       </div>
 
       {legendSeries.length > 0 && (
-        <div className="mt-3 pt-2.5 border-t border-slate-100 dark:border-[#1e283c] flex flex-wrap items-center gap-1.5">
+        <div className="mt-3 pt-2.5 border-t border-slate-100 dark:border-[#1e283c] flex flex-wrap items-center gap-1.5 max-h-28 overflow-y-auto">
           {legendSeries.map((s) => {
             const st = statsByLabel.get(s.label) || { last: null, mean: null, max: null };
             const off = selectable && !!selectedOps && !selectedOps.has(s.group);
@@ -1135,6 +1262,113 @@ const GrafanaMetricCard = React.memo(function GrafanaMetricCard({
   );
 });
 
+const LiveOpRateRow = React.memo(function LiveOpRateRow({
+  opName,
+  baseRate,
+  currentRate,
+  rawVal,
+  val,
+  maxPctNum,
+  maxRate,
+  shareText,
+  sharePctTenths,
+  onToggleSwitch,
+  onSliderChange,
+  onInputChange,
+  onInputBlur,
+  onSubmitEnter,
+}: {
+  opName: string;
+  baseRate: number;
+  currentRate: number;
+  rawVal: number | string | undefined;
+  val: number;
+  maxPctNum: number;
+  maxRate: number;
+  shareText: string;
+  sharePctTenths: string;
+  onToggleSwitch: (opName: string, next: boolean, curVal: number, baseRate: number) => void;
+  onSliderChange: (opName: string, nextVal: number) => void;
+  onInputChange: (opName: string, raw: string) => void;
+  onInputBlur: (opName: string) => void;
+  onSubmitEnter: () => void;
+}) {
+  const displayVal = rawVal === '' ? '' : rawVal ?? currentRate;
+  const pctOfBase = baseRate > 0 ? Math.round((val / baseRate) * 100) : 0;
+  const enabled = val > 0;
+  const rowDirty = Math.abs(val - currentRate) > 1e-4;
+  const sliderMax =
+    baseRate > 0
+      ? Math.max(baseRate * (maxPctNum / 100), Math.min(maxRate, Math.max(val, baseRate * 2)))
+      : Math.max(1, maxRate, val);
+  const stepVal = sliderMax >= 100 ? 1 : sliderMax >= 10 ? 0.5 : 0.1;
+
+  return (
+    <div
+      className={`flex flex-wrap sm:flex-nowrap items-center gap-2.5 px-2.5 py-1.5 transition-colors ${
+        enabled
+          ? 'bg-white/80 dark:bg-[#111723]/80 hover:bg-slate-50/90 dark:hover:bg-[#151d2c]'
+          : 'bg-slate-100/60 dark:bg-[#0b0f18]/60 opacity-65'
+      }`}
+    >
+      <Switch
+        checked={enabled}
+        onChange={(next) => onToggleSwitch(opName, next, val, baseRate)}
+      />
+      <div className="min-w-[150px] sm:w-52 shrink-0">
+        <div className="flex items-center gap-1.5 min-w-0">
+          {rowDirty && <StatusDot tone="info" className="h-1.5 w-1.5" />}
+          <span
+            className="text-xs font-mono font-semibold text-slate-900 dark:text-slate-100 truncate"
+            title={opName}
+          >
+            {opName}
+          </span>
+        </div>
+        <div className="text-[10px] font-mono tabular-nums text-slate-400 dark:text-slate-500">
+          база {baseRate} оп/с{baseRate > 0 ? ` · ${pctOfBase}% ур.` : ''}
+        </div>
+      </div>
+      <input
+        type="range"
+        min={0}
+        max={Number(sliderMax.toFixed(2))}
+        step={stepVal}
+        value={val}
+        onChange={(e) => onSliderChange(opName, Number(e.target.value) || 0)}
+        className="flex-1 min-w-[110px] h-1.5 accent-indigo-600 cursor-pointer"
+      />
+      <div className="flex items-center gap-1.5 shrink-0 ml-auto">
+        <Input
+          type="number"
+          min={0}
+          max={Number(maxRate.toFixed(2))}
+          step={stepVal}
+          value={displayVal}
+          onChange={(e) => onInputChange(opName, e.target.value)}
+          onBlur={() => onInputBlur(opName)}
+          onKeyDown={(e) => {
+            if (e.key === 'Enter') {
+              e.preventDefault();
+              onSubmitEnter();
+            }
+          }}
+          aria-label={`Интенсивность метода ${opName}, оп/с`}
+          className="h-7 w-19 font-mono tabular-nums text-xs text-right px-2 bg-white dark:bg-[#0b0f18]"
+        />
+        <span className="text-[11px] text-slate-500 dark:text-slate-400">оп/с</span>
+        <Badge
+          variant={enabled ? 'default' : 'neutral'}
+          className="w-13 justify-center font-mono tabular-nums"
+          title={`Доля в общей интенсивности: ${sharePctTenths}% · ${pctOfBase}% от базы (${baseRate} оп/с)`}
+        >
+          {shareText}
+        </Badge>
+      </div>
+    </div>
+  );
+});
+
 const LiveIntensityControlCard = React.memo(function LiveIntensityControlCard({
   runId,
   liveCtl,
@@ -1162,6 +1396,58 @@ const LiveIntensityControlCard = React.memo(function LiveIntensityControlCard({
   const [applyError, setApplyError] = useState<string | null>(null);
   const liveHydratedRef = useRef<string | null>(null);
   const appliedTimerRef = useRef<number | null>(null);
+  const liveOpLastNonZeroRef = useRef<Record<string, number>>(liveOpLastNonZero);
+  liveOpLastNonZeroRef.current = liveOpLastNonZero;
+  const liveCtlRef = useRef<any>(liveCtl);
+  liveCtlRef.current = liveCtl;
+  const applyOpsRef = useRef<(() => Promise<void>) | null>(null);
+
+  const handleRowToggleSwitch = useCallback(
+    (opName: string, next: boolean, curVal: number, baseRate: number) => {
+      setApplyError(null);
+      if (next) {
+        const ctl = liveCtlRef.current;
+        const mPct = Math.max(Number(ctl?.maxPct) || 200, Math.ceil(Number(ctl?.levelPct) || 0));
+        const mRate = Number(ctl?.maxRatePerSec) || (Number(ctl?.totalRatePerSec) * mPct) / 100;
+        const defaultNonZero = Math.min(
+          mRate || 1,
+          Math.max(0.1, Math.round(((Number(ctl?.totalRatePerSec) || 1) * 0.25) * 10) / 10)
+        );
+        const restore = liveOpLastNonZeroRef.current[opName] || baseRate || defaultNonZero;
+        setLiveOpInputs((p) => ({ ...p, [opName]: restore }));
+      } else {
+        if (curVal > 0) setLiveOpLastNonZero((p) => ({ ...p, [opName]: curVal }));
+        setLiveOpInputs((p) => ({ ...p, [opName]: 0 }));
+      }
+    },
+    []
+  );
+
+  const handleRowSliderChange = useCallback((opName: string, nv: number) => {
+    setApplyError(null);
+    if (nv > 0) setLiveOpLastNonZero((p) => ({ ...p, [opName]: nv }));
+    setLiveOpInputs((p) => ({ ...p, [opName]: nv }));
+  }, []);
+
+  const handleRowInputChange = useCallback((opName: string, raw: string) => {
+    setApplyError(null);
+    if (raw === '') {
+      setLiveOpInputs((p) => ({ ...p, [opName]: '' }));
+      return;
+    }
+    const parsed = Number(raw);
+    const nv = Number.isFinite(parsed) ? Math.max(0, parsed) : 0;
+    if (nv > 0) setLiveOpLastNonZero((p) => ({ ...p, [opName]: nv }));
+    setLiveOpInputs((p) => ({ ...p, [opName]: nv }));
+  }, []);
+
+  const handleRowInputBlur = useCallback((opName: string) => {
+    setLiveOpInputs((p) => (p[opName] === '' ? { ...p, [opName]: 0 } : p));
+  }, []);
+
+  const handleRowSubmitEnter = useCallback(() => {
+    void applyOpsRef.current?.();
+  }, []);
 
   useEffect(() => {
     return () => {
@@ -1426,6 +1712,7 @@ const LiveIntensityControlCard = React.memo(function LiveIntensityControlCard({
             setApplyError(err?.message || 'Не удалось применить пометодные значения оп/с.');
           }
         };
+        applyOpsRef.current = applyOps;
 
         const resetDraft = () => {
           const m: Record<string, number | string> = {};
@@ -1661,8 +1948,6 @@ const LiveIntensityControlCard = React.memo(function LiveIntensityControlCard({
                     const cur = Number(o.currentRatePerSec ?? base) || 0;
                     const rawVal = liveOpInputs[o.name];
                     const val = readNumericOpVal(o);
-                    const displayVal = rawVal === '' ? '' : rawVal ?? cur;
-                    const pctOfBase = base > 0 ? Math.round((val / base) * 100) : 0;
                     const sharePct = sumDraft > 0 ? (val / sumDraft) * 100 : 0;
                     const shareText =
                       sharePct <= 0
@@ -1670,110 +1955,24 @@ const LiveIntensityControlCard = React.memo(function LiveIntensityControlCard({
                         : sharePct >= 10
                           ? `${Math.round(sharePct)}%`
                           : `${sharePct.toFixed(1)}%`;
-                    const enabled = val > 0;
-                    const rowDirty = Math.abs(val - cur) > 1e-4;
-                    const sliderMax =
-                      base > 0
-                        ? Math.max(base * (maxPctNum / 100), Math.min(maxRate, Math.max(val, base * 2)))
-                        : Math.max(1, maxRate, val);
-                    const stepVal = sliderMax >= 100 ? 1 : sliderMax >= 10 ? 0.5 : 0.1;
                     return (
-                      <div
+                      <LiveOpRateRow
                         key={o.name}
-                        className={`flex flex-wrap sm:flex-nowrap items-center gap-2.5 px-2.5 py-1.5 transition-colors ${
-                          enabled
-                            ? 'bg-white/80 dark:bg-[#111723]/80 hover:bg-slate-50/90 dark:hover:bg-[#151d2c]'
-                            : 'bg-slate-100/60 dark:bg-[#0b0f18]/60 opacity-65'
-                        }`}
-                      >
-                        <Switch
-                          checked={enabled}
-                          onChange={(next) => {
-                            if (applyError) setApplyError(null);
-                            if (next) {
-                              const defaultNonZero = Math.min(
-                                maxRate || 1,
-                                Math.max(0.1, Math.round(((Number(liveCtl.totalRatePerSec) || 1) * 0.25) * 10) / 10)
-                              );
-                              const restore = liveOpLastNonZero[o.name] || base || defaultNonZero;
-                              setLiveOpInputs((p) => ({ ...p, [o.name]: restore }));
-                            } else {
-                              if (val > 0) setLiveOpLastNonZero((p) => ({ ...p, [o.name]: val }));
-                              setLiveOpInputs((p) => ({ ...p, [o.name]: 0 }));
-                            }
-                          }}
-                        />
-                        <div className="min-w-[150px] sm:w-52 shrink-0">
-                          <div className="flex items-center gap-1.5 min-w-0">
-                            {rowDirty && <StatusDot tone="info" className="h-1.5 w-1.5" />}
-                            <span
-                              className="text-xs font-mono font-semibold text-slate-900 dark:text-slate-100 truncate"
-                              title={o.name}
-                            >
-                              {o.name}
-                            </span>
-                          </div>
-                          <div className="text-[10px] font-mono tabular-nums text-slate-400 dark:text-slate-500">
-                            база {base} оп/с{base > 0 ? ` · ${pctOfBase}% ур.` : ''}
-                          </div>
-                        </div>
-                        <input
-                          type="range"
-                          min={0}
-                          max={Number(sliderMax.toFixed(2))}
-                          step={stepVal}
-                          value={val}
-                          onChange={(e) => {
-                            if (applyError) setApplyError(null);
-                            const nv = Number(e.target.value) || 0;
-                            if (nv > 0) setLiveOpLastNonZero((p) => ({ ...p, [o.name]: nv }));
-                            setLiveOpInputs((p) => ({ ...p, [o.name]: nv }));
-                          }}
-                          className="flex-1 min-w-[110px] h-1.5 accent-indigo-600 cursor-pointer"
-                        />
-                        <div className="flex items-center gap-1.5 shrink-0 ml-auto">
-                          <Input
-                            type="number"
-                            min={0}
-                            max={Number(maxRate.toFixed(2))}
-                            step={stepVal}
-                            value={displayVal}
-                            onChange={(e) => {
-                              if (applyError) setApplyError(null);
-                              const raw = e.target.value;
-                              if (raw === '') {
-                                setLiveOpInputs((p) => ({ ...p, [o.name]: '' }));
-                                return;
-                              }
-                              const parsed = Number(raw);
-                              const nv = Number.isFinite(parsed) ? Math.max(0, parsed) : 0;
-                              if (nv > 0) setLiveOpLastNonZero((p) => ({ ...p, [o.name]: nv }));
-                              setLiveOpInputs((p) => ({ ...p, [o.name]: nv }));
-                            }}
-                            onBlur={() => {
-                              if (liveOpInputs[o.name] === '') {
-                                setLiveOpInputs((p) => ({ ...p, [o.name]: 0 }));
-                              }
-                            }}
-                            onKeyDown={(e) => {
-                              if (e.key === 'Enter' && !isLevelPending && !overCap && hasChanges) {
-                                e.preventDefault();
-                                void applyOps();
-                              }
-                            }}
-                            aria-label={`Интенсивность метода ${o.name}, оп/с`}
-                            className="h-7 w-19 font-mono tabular-nums text-xs text-right px-2 bg-white dark:bg-[#0b0f18]"
-                          />
-                          <span className="text-[11px] text-slate-500 dark:text-slate-400">оп/с</span>
-                          <Badge
-                            variant={enabled ? 'default' : 'neutral'}
-                            className="w-13 justify-center font-mono tabular-nums"
-                            title={`Доля в общей интенсивности: ${sharePct.toFixed(1)}% · ${pctOfBase}% от базы (${base} оп/с)`}
-                          >
-                            {shareText}
-                          </Badge>
-                        </div>
-                      </div>
+                        opName={o.name}
+                        baseRate={base}
+                        currentRate={cur}
+                        rawVal={rawVal}
+                        val={val}
+                        maxPctNum={maxPctNum}
+                        maxRate={maxRate}
+                        shareText={shareText}
+                        sharePctTenths={sharePct.toFixed(1)}
+                        onToggleSwitch={handleRowToggleSwitch}
+                        onSliderChange={handleRowSliderChange}
+                        onInputChange={handleRowInputChange}
+                        onInputBlur={handleRowInputBlur}
+                        onSubmitEnter={handleRowSubmitEnter}
+                      />
                     );
                   })
                 )}
@@ -1826,10 +2025,870 @@ const LiveIntensityControlCard = React.memo(function LiveIntensityControlCard({
   );
 });
 
+const LazyReportChartImg = React.memo(function LazyReportChartImg({
+  src,
+  alt,
+  onClick,
+}: {
+  src: string;
+  alt: string;
+  onClick: () => void;
+}) {
+  const hostRef = useRef<HTMLDivElement | null>(null);
+  const [visible, setVisible] = useState(() => typeof IntersectionObserver === 'undefined');
+
+  useEffect(() => {
+    if (visible) return;
+    const el = hostRef.current;
+    if (!el || typeof IntersectionObserver === 'undefined') {
+      setVisible(true);
+      return;
+    }
+    const io = new IntersectionObserver(
+      (entries) => {
+        if (entries.some((entry) => entry.isIntersecting)) {
+          setVisible(true);
+          io.disconnect();
+        }
+      },
+      { rootMargin: '400px' }
+    );
+    io.observe(el);
+    return () => io.disconnect();
+  }, [visible]);
+
+  return (
+    <div ref={hostRef} className="min-h-[180px]">
+      {visible ? (
+        <img
+          src={src}
+          alt={alt}
+          decoding="async"
+          loading="lazy"
+          onClick={onClick}
+          className="w-full h-auto rounded-lg cursor-zoom-in hover:ring-2 hover:ring-indigo-400/60 transition-shadow"
+        />
+      ) : (
+        <div
+          onClick={onClick}
+          className="w-full aspect-[16/7] rounded-lg bg-slate-100/80 dark:bg-[#151d2c] flex items-center justify-center text-xs text-slate-400 dark:text-slate-500 cursor-zoom-in"
+        >
+          Загрузка графика…
+        </div>
+      )}
+    </div>
+  );
+});
+
+const CONCLUSION_PRESET_OPTIONS = [
+  { val: 'Нагрузка выдерживается', dot: 'bg-emerald-500' },
+  { val: 'Есть нарушения SLA', dot: 'bg-amber-500' },
+  { val: 'Деградация', dot: 'bg-rose-500' },
+  { val: 'Результат недостоверен', dot: 'bg-slate-400' },
+] as const;
+
+const CONCLUSION_PRESET_VALUES: readonly string[] = CONCLUSION_PRESET_OPTIONS.map((o) => o.val);
+
+const EngineerConclusionCard = React.memo(function EngineerConclusionCard({
+  canEdit,
+  summaryIncludedInExport,
+  savedConclusion,
+  savedComment,
+  syncSeq,
+  autoOpenEditorSeq,
+  savedConclusionRefVal,
+  savedCommentRefVal,
+  externalSettingsDirty,
+  isSaving,
+  draftRef,
+  onDirtyChange,
+  onConclusionPreviewChange,
+  onGenerateDraft,
+  onSave,
+}: {
+  canEdit: boolean;
+  summaryIncludedInExport: boolean;
+  savedConclusion: string;
+  savedComment: string;
+  syncSeq: number;
+  autoOpenEditorSeq: number;
+  savedConclusionRefVal: string;
+  savedCommentRefVal: string;
+  externalSettingsDirty: boolean;
+  isSaving: boolean;
+  draftRef: React.MutableRefObject<{ conclusion: string; comment: string }>;
+  onDirtyChange: (dirty: boolean) => void;
+  onConclusionPreviewChange: (nextConc: string) => void;
+  onGenerateDraft: () => void;
+  onSave: (nextConclusion: string, nextComment: string) => void;
+}) {
+  const [editing, setEditing] = useState(false);
+  const [localConclusion, setLocalConclusion] = useState(savedConclusion);
+  const [localComment, setLocalComment] = useState(savedComment);
+  const prevDirtyRef = useRef(false);
+  const lastAutoOpenRef = useRef(autoOpenEditorSeq);
+  const lastSaveSeqRef = useRef(0);
+
+  const computeLocalDirty = useCallback(
+    (concVal: string, commVal: string) => {
+      const normDraftConc = concVal.trim();
+      const normDraftComm = commVal.replace(/\r\n/g, '\n').trim();
+      const normSavedConc = savedConclusionRefVal.trim();
+      const normSavedComm = savedCommentRefVal.replace(/\r\n/g, '\n').trim();
+      return normDraftConc !== normSavedConc || normDraftComm !== normSavedComm;
+    },
+    [savedConclusionRefVal, savedCommentRefVal]
+  );
+
+  const notifyDirtyIfChanged = useCallback(
+    (concVal: string, commVal: string) => {
+      const nextDirty = computeLocalDirty(concVal, commVal);
+      if (prevDirtyRef.current !== nextDirty) {
+        prevDirtyRef.current = nextDirty;
+        onDirtyChange(nextDirty);
+      }
+    },
+    [computeLocalDirty, onDirtyChange]
+  );
+
+  useEffect(() => {
+    setLocalConclusion(savedConclusion);
+    setLocalComment(savedComment);
+    draftRef.current = { conclusion: savedConclusion, comment: savedComment };
+    const nextDirty = computeLocalDirty(savedConclusion, savedComment);
+    prevDirtyRef.current = nextDirty;
+    onDirtyChange(nextDirty);
+    if (autoOpenEditorSeq !== lastAutoOpenRef.current) {
+      lastAutoOpenRef.current = autoOpenEditorSeq;
+      setEditing(true);
+    } else if (lastSaveSeqRef.current !== syncSeq) {
+      lastSaveSeqRef.current = syncSeq;
+      setEditing(false);
+    }
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [syncSeq, autoOpenEditorSeq]);
+
+  useEffect(() => {
+    notifyDirtyIfChanged(localConclusion, localComment);
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [savedConclusionRefVal, savedCommentRefVal]);
+
+  const localDirty = computeLocalDirty(localConclusion, localComment);
+  const showDirtyBadge = canEdit && (localDirty || externalSettingsDirty);
+
+  const updateLocalConclusion = (nextConc: string) => {
+    setLocalConclusion(nextConc);
+    draftRef.current.conclusion = nextConc;
+    onConclusionPreviewChange(nextConc);
+    notifyDirtyIfChanged(nextConc, localComment);
+  };
+
+  const updateLocalComment = (nextComm: string) => {
+    setLocalComment(nextComm);
+    draftRef.current.comment = nextComm;
+    notifyDirtyIfChanged(localConclusion, nextComm);
+  };
+
+  return (
+    <Card className={!summaryIncludedInExport ? 'opacity-65 border-dashed' : ''}>
+      <CardHeader className="py-2.5">
+        <div className="flex flex-wrap items-center gap-2">
+          <span className="text-sm font-semibold text-slate-900 dark:text-slate-100">Вывод инженера</span>
+          {localConclusion && <Badge variant={conclusionVariant(localConclusion)}>{localConclusion}</Badge>}
+          {!summaryIncludedInExport && <Badge variant="default">скрыто из экспорта</Badge>}
+          {showDirtyBadge && (
+            <Badge variant="warning" dot>
+              не сохранено
+            </Badge>
+          )}
+        </div>
+        {canEdit && (
+          <div className="flex flex-wrap items-center gap-1.5">
+            <Button
+              variant="outline"
+              size="xs"
+              onClick={onGenerateDraft}
+              title="Автоматически собрать структурированный вывод по ступеням, SLA и генераторам"
+            >
+              <Sparkles className="h-3.5 w-3.5 text-indigo-600 dark:text-indigo-400" />
+              Автовывод
+            </Button>
+            <Button
+              variant={editing ? 'secondary' : 'outline'}
+              size="xs"
+              onClick={() => setEditing((v) => !v)}
+            >
+              <Pencil className="h-3.5 w-3.5" />
+              {editing ? 'Свернуть редактор' : 'Редактировать'}
+            </Button>
+          </div>
+        )}
+      </CardHeader>
+
+      <CardBody className="space-y-3">
+        {!editing ? (
+          localComment.trim() ? (
+            <div className="text-xs text-slate-800 dark:text-slate-200 whitespace-pre-line leading-relaxed">
+              {localComment}
+            </div>
+          ) : (
+            <div className="text-xs text-slate-400 dark:text-slate-500">
+              Комментарий инженера пока не заполнен — нажмите «Автовывод» для генерации резюме по метрикам или «Редактировать».
+            </div>
+          )
+        ) : (
+          <div className="space-y-3">
+            <div className="flex flex-wrap items-center gap-1.5">
+              {CONCLUSION_PRESET_OPTIONS.map((opt) => {
+                const selected = localConclusion === opt.val;
+                return (
+                  <button
+                    key={opt.val}
+                    type="button"
+                    onClick={() => updateLocalConclusion(selected ? '' : opt.val)}
+                    className={`inline-flex items-center gap-1.5 rounded-lg border px-2.5 py-1 text-xs font-medium transition-colors cursor-pointer ${
+                      selected
+                        ? 'border-indigo-500 bg-indigo-50/80 text-indigo-900 dark:bg-indigo-500/20 dark:text-indigo-100 font-semibold ring-1 ring-indigo-500/40'
+                        : 'border-slate-200 dark:border-[#2d3a54] bg-white dark:bg-[#151d2c] text-slate-600 dark:text-slate-300 hover:bg-slate-50 dark:hover:bg-[#1d273b]'
+                    }`}
+                  >
+                    <span className={`h-2 w-2 rounded-full ${opt.dot}`} />
+                    {opt.val}
+                  </button>
+                );
+              })}
+              <Input
+                value={CONCLUSION_PRESET_VALUES.includes(localConclusion) ? '' : localConclusion}
+                onChange={(e) => updateLocalConclusion(e.target.value)}
+                placeholder="Или свой вердикт…"
+                className="h-7 w-44 text-xs"
+              />
+            </div>
+
+            <Textarea
+              rows={5}
+              value={localComment}
+              onChange={(e) => updateLocalComment(e.target.value)}
+              onKeyDown={(e) => {
+                if ((e.ctrlKey || e.metaKey) && e.key === 'Enter') {
+                  e.preventDefault();
+                  onSave(localConclusion, localComment);
+                }
+              }}
+              placeholder="Инженерное резюме: подтверждённый предел RPS, узкие места и рекомендации…"
+              className="text-xs leading-relaxed"
+            />
+
+            <div className="flex items-center justify-between gap-2">
+              <span className="text-[11px] text-slate-400">Ctrl+Enter — сохранить</span>
+              <div className="flex items-center gap-2">
+                {localComment.trim() && (
+                  <Button variant="ghost" size="xs" onClick={() => updateLocalComment('')}>
+                    <Eraser className="h-3.5 w-3.5" />
+                    Очистить
+                  </Button>
+                )}
+                <Button
+                  size="sm"
+                  loading={isSaving}
+                  onClick={() => onSave(localConclusion, localComment)}
+                >
+                  <Check className="h-3.5 w-3.5" />
+                  Сохранить вывод
+                </Button>
+              </div>
+            </div>
+          </div>
+        )}
+      </CardBody>
+    </Card>
+  );
+});
+
+interface ReportStepWindowPreset {
+  stepNo: number;
+  label: string;
+  sOff: number;
+  eOff: number;
+  holdStartSec: number;
+  holdEndSec: number;
+}
+
+const ReportTimeWindowCard = React.memo(function ReportTimeWindowCard({
+  isTerminal,
+  fetchingResults,
+  baseStartMs,
+  baseEndMs,
+  baseSpanSec,
+  warmSecNum,
+  appliedStartOffsetSec,
+  appliedEndOffsetSec,
+  initialDraftStartSec,
+  initialDraftEndSec,
+  stepPresets,
+  activeZoomedRangeMs,
+  onDraftSync,
+  onCommitOffsets,
+  onCollapse,
+}: {
+  isTerminal: boolean;
+  fetchingResults: boolean;
+  baseStartMs: number;
+  baseEndMs: number;
+  baseSpanSec: number;
+  warmSecNum: number;
+  appliedStartOffsetSec: number;
+  appliedEndOffsetSec: number;
+  initialDraftStartSec: number;
+  initialDraftEndSec: number;
+  stepPresets: ReportStepWindowPreset[];
+  activeZoomedRangeMs: { fromMs: number; toMs: number } | null;
+  onDraftSync: (sOff: number, eOff: number, hasPending: boolean) => void;
+  onCommitOffsets: (sOff: number, eOff: number) => void;
+  onCollapse: () => void;
+}) {
+  const [draftStartSec, setDraftStartSec] = useState<number>(initialDraftStartSec);
+  const [draftEndSec, setDraftEndSec] = useState<number>(initialDraftEndSec);
+  const [frozenTrack, setFrozenTrack] = useState<{ minSec: number; maxSec: number } | null>(null);
+
+  useEffect(() => {
+    setDraftStartSec(appliedStartOffsetSec);
+    setDraftEndSec(appliedEndOffsetSec);
+  }, [appliedStartOffsetSec, appliedEndOffsetSec]);
+
+  const clampOffsets = useCallback(
+    (rawStartOff: number, rawEndOff: number): [number, number] => {
+      const clamp = (v: number) => Math.max(-604800, Math.min(604800, Math.round(v || 0)));
+      let sOff = clamp(rawStartOff);
+      let eOff = clamp(rawEndOff);
+      if (baseSpanSec + eOff - sOff < 15) {
+        eOff = clamp(sOff - baseSpanSec + 15);
+        if (baseSpanSec + eOff - sOff < 15) {
+          sOff = clamp(baseSpanSec + eOff - 15);
+        }
+      }
+      return [sOff, eOff];
+    },
+    [baseSpanSec]
+  );
+
+  const syncDraft = useCallback(
+    (nextS: number, nextE: number) => {
+      setDraftStartSec((prev) => (prev === nextS ? prev : nextS));
+      setDraftEndSec((prev) => (prev === nextE ? prev : nextE));
+      onDraftSync(nextS, nextE, nextS !== appliedStartOffsetSec || nextE !== appliedEndOffsetSec);
+    },
+    [appliedStartOffsetSec, appliedEndOffsetSec, onDraftSync]
+  );
+
+  const updateDraftWindowOffsets = useCallback(
+    (rawStartOff: number, rawEndOff: number) => {
+      const [sOff, eOff] = clampOffsets(rawStartOff, rawEndOff);
+      syncDraft(sOff, eOff);
+    },
+    [clampOffsets, syncDraft]
+  );
+
+  const hasPendingWindowChanges =
+    draftStartSec !== appliedStartOffsetSec || draftEndSec !== appliedEndOffsetSec;
+
+  const effDraftStartMs = baseStartMs > 0 ? baseStartMs + draftStartSec * 1000 : 0;
+  const effDraftEndMs = baseStartMs > 0 ? baseEndMs + draftEndSec * 1000 : 0;
+  const effDraftDurationSec = Math.max(15, baseSpanSec + draftEndSec - draftStartSec);
+
+  const marginSec = Math.max(60, Math.round(baseSpanSec * 0.15));
+  const computedTrackMinSec = Math.min(-marginSec, draftStartSec - 60);
+  const computedTrackMaxSec = Math.max(baseSpanSec + marginSec, baseSpanSec + draftEndSec + 60);
+  const trackMinSec = frozenTrack ? frozenTrack.minSec : computedTrackMinSec;
+  const trackMaxSec = frozenTrack ? frozenTrack.maxSec : computedTrackMaxSec;
+  const trackSpanSec = Math.max(30, trackMaxSec - trackMinSec);
+  const sliderStepSec = baseSpanSec <= 300 ? 5 : baseSpanSec <= 1800 ? 15 : baseSpanSec <= 7200 ? 30 : 60;
+
+  const toTrackPct = (posFromStartSec: number) =>
+    Math.max(0, Math.min(100, ((posFromStartSec - trackMinSec) / trackSpanSec) * 100));
+
+  const startPosSec = draftStartSec;
+  const endPosSec = baseSpanSec + draftEndSec;
+  const startPct = toTrackPct(startPosSec);
+  const endPct = toTrackPct(endPosSec);
+  const runZeroPct = toTrackPct(0);
+  const runEndPct = toTrackPct(baseSpanSec);
+  const warmEndPct = toTrackPct(Math.min(baseSpanSec, warmSecNum));
+
+  return (
+    <Card className="p-3.5 space-y-3 border-l-3 border-l-indigo-500">
+      <div className="flex flex-wrap items-center justify-between gap-2">
+        <div className="flex flex-wrap items-center gap-2">
+          <span className="text-xs font-semibold text-slate-900 dark:text-slate-100 flex items-center gap-1.5">
+            <Clock className="h-3.5 w-3.5 text-indigo-600 dark:text-indigo-400" />
+            Временной диапазон расчёта таблиц и графиков
+          </span>
+          <Badge variant={draftStartSec !== 0 || draftEndSec !== 0 ? 'info' : 'default'}>
+            {fmtHumanWindowRange(effDraftStartMs, effDraftEndMs)} · {fmtSpan(effDraftDurationSec)}
+          </Badge>
+          {hasPendingWindowChanges && (
+            <Badge variant="warning">Нажмите «Применить границы» для пересчёта</Badge>
+          )}
+        </div>
+        <div className="flex items-center gap-1.5">
+          {(draftStartSec !== 0 || draftEndSec !== 0) && (
+            <Button variant="ghost" size="xs" onClick={() => updateDraftWindowOffsets(0, 0)}>
+              <RotateCcw className="h-3.5 w-3.5" />
+              Весь прогон
+            </Button>
+          )}
+          <Button variant="ghost" size="xs" onClick={onCollapse}>
+            Свернуть
+          </Button>
+        </div>
+      </div>
+
+      {!isTerminal && (
+        <div className="rounded-lg border border-amber-200 dark:border-amber-500/40 bg-amber-50/80 dark:bg-amber-950/30 px-3 py-2 text-[11px] text-amber-900 dark:text-amber-200 flex items-center gap-2">
+          <AlertTriangle className="h-3.5 w-3.5 text-amber-600 dark:text-amber-400 shrink-0" />
+          <span>
+            Пока тест выполняется, окно с отрицательным сдвигом конца (или пресет ступени) действует как{' '}
+            <strong>временный предпросмотр</strong> и не сохраняется в постоянный конфиг отчёта до завершения прогона.
+          </span>
+        </div>
+      )}
+
+      {/* Визуальная шкала прогона с двумя независимыми ползунками */}
+      <div className="px-2 pt-2 pb-1">
+        <div
+          className="relative h-7 select-none touch-none flex items-center"
+          onPointerDown={(e) => {
+            if ((e.target as HTMLElement).dataset.handle) return;
+            const rect = e.currentTarget.getBoundingClientRect();
+            if (rect.width <= 0) return;
+            const frac = Math.max(0, Math.min(1, (e.clientX - rect.left) / rect.width));
+            const rawSec = Math.round((trackMinSec + frac * trackSpanSec) / sliderStepSec) * sliderStepSec;
+            const distStart = Math.abs(rawSec - startPosSec);
+            const distEnd = Math.abs(rawSec - endPosSec);
+            if (distStart <= distEnd) {
+              const nextS = Math.min(rawSec, endPosSec - 15);
+              updateDraftWindowOffsets(nextS, draftEndSec);
+            } else {
+              const nextE = Math.max(rawSec, startPosSec + 15) - baseSpanSec;
+              updateDraftWindowOffsets(draftStartSec, nextE);
+            }
+          }}
+        >
+          <div className="relative w-full h-2.5 rounded-full bg-slate-200/80 dark:bg-slate-800 overflow-hidden">
+            <div
+              className="absolute top-0 bottom-0 bg-slate-300/70 dark:bg-slate-700/80"
+              style={{ left: `${runZeroPct}%`, width: `${Math.max(0, runEndPct - runZeroPct)}%` }}
+            />
+            {warmSecNum > 0 && (
+              <div
+                className="absolute top-0 bottom-0 bg-amber-300/60 dark:bg-amber-600/40"
+                style={{ left: `${runZeroPct}%`, width: `${Math.max(0, warmEndPct - runZeroPct)}%` }}
+                title={`Прогрев (${fmtSpan(warmSecNum)})`}
+              />
+            )}
+            {stepPresets.map((sp) => (
+              <div
+                key={sp.stepNo}
+                className="absolute top-0 bottom-0 border-l border-slate-500/40 dark:border-slate-400/40"
+                style={{ left: `${toTrackPct(sp.holdStartSec)}%` }}
+              />
+            ))}
+            <div
+              className={`absolute top-0 bottom-0 ${
+                hasPendingWindowChanges
+                  ? 'bg-amber-500/80 dark:bg-amber-400/75'
+                  : 'bg-indigo-500/80 dark:bg-indigo-500/75'
+              }`}
+              style={{ left: `${startPct}%`, width: `${Math.max(0.5, endPct - startPct)}%` }}
+            />
+          </div>
+
+          {/* Левый ползунок: Начало */}
+          <button
+            type="button"
+            data-handle="start"
+            aria-label="Сдвиг начала отчёта"
+            style={{ left: `${startPct}%` }}
+            onPointerDown={(e) => {
+              e.stopPropagation();
+              const btn = e.currentTarget;
+              const parent = btn.parentElement;
+              if (!parent) return;
+              const cachedRect = parent.getBoundingClientRect();
+              if (cachedRect.width <= 0) return;
+              btn.setPointerCapture(e.pointerId);
+              const fixedMin = trackMinSec;
+              const fixedMax = trackMaxSec;
+              const fixedSpan = trackSpanSec;
+              const curEndSec = draftEndSec;
+              setFrozenTrack({ minSec: fixedMin, maxSec: fixedMax });
+              let latestS = draftStartSec;
+              const onMove = (ev: PointerEvent) => {
+                const frac = Math.max(0, Math.min(1, (ev.clientX - cachedRect.left) / cachedRect.width));
+                const snapped = Math.round((fixedMin + frac * fixedSpan) / sliderStepSec) * sliderStepSec;
+                const nextS = Math.round(Math.min(snapped, baseSpanSec + curEndSec - 15));
+                if (nextS !== latestS) {
+                  latestS = nextS;
+                  setDraftStartSec(nextS);
+                }
+              };
+              const onUp = (ev: PointerEvent) => {
+                setFrozenTrack(null);
+                try {
+                  btn.releasePointerCapture(ev.pointerId);
+                } catch {
+                  // ignore
+                }
+                btn.removeEventListener('pointermove', onMove);
+                btn.removeEventListener('pointerup', onUp);
+                btn.removeEventListener('pointercancel', onUp);
+                updateDraftWindowOffsets(latestS, curEndSec);
+              };
+              btn.addEventListener('pointermove', onMove);
+              btn.addEventListener('pointerup', onUp);
+              btn.addEventListener('pointercancel', onUp);
+            }}
+            onKeyDown={(e) => {
+              if (e.key === 'ArrowLeft' || e.key === 'ArrowRight') {
+                e.preventDefault();
+                const delta = (e.key === 'ArrowRight' ? 1 : -1) * (e.shiftKey ? 60 : 15);
+                updateDraftWindowOffsets(draftStartSec + delta, draftEndSec);
+              }
+            }}
+            className="absolute -translate-x-1/2 h-5 w-3.5 rounded-md border-2 border-indigo-600 bg-white dark:bg-slate-900 shadow-sm cursor-ew-resize hover:scale-110 transition-transform focus:outline-none focus:ring-2 focus:ring-indigo-400"
+            title={`Начало отчёта: ${fmtTimeOnly(effDraftStartMs)} (${fmtSignedOffset(draftStartSec)})`}
+          />
+
+          {/* Правый ползунок: Конец */}
+          <button
+            type="button"
+            data-handle="end"
+            aria-label="Сдвиг конца отчёта"
+            style={{ left: `${endPct}%` }}
+            onPointerDown={(e) => {
+              e.stopPropagation();
+              const btn = e.currentTarget;
+              const parent = btn.parentElement;
+              if (!parent) return;
+              const cachedRect = parent.getBoundingClientRect();
+              if (cachedRect.width <= 0) return;
+              btn.setPointerCapture(e.pointerId);
+              const fixedMin = trackMinSec;
+              const fixedMax = trackMaxSec;
+              const fixedSpan = trackSpanSec;
+              const curStartSec = draftStartSec;
+              setFrozenTrack({ minSec: fixedMin, maxSec: fixedMax });
+              let latestE = draftEndSec;
+              const onMove = (ev: PointerEvent) => {
+                const frac = Math.max(0, Math.min(1, (ev.clientX - cachedRect.left) / cachedRect.width));
+                const snapped = Math.round((fixedMin + frac * fixedSpan) / sliderStepSec) * sliderStepSec;
+                const clampedPos = Math.max(snapped, curStartSec + 15);
+                const nextE = Math.round(clampedPos - baseSpanSec);
+                if (nextE !== latestE) {
+                  latestE = nextE;
+                  setDraftEndSec(nextE);
+                }
+              };
+              const onUp = (ev: PointerEvent) => {
+                setFrozenTrack(null);
+                try {
+                  btn.releasePointerCapture(ev.pointerId);
+                } catch {
+                  // ignore
+                }
+                btn.removeEventListener('pointermove', onMove);
+                btn.removeEventListener('pointerup', onUp);
+                btn.removeEventListener('pointercancel', onUp);
+                updateDraftWindowOffsets(curStartSec, latestE);
+              };
+              btn.addEventListener('pointermove', onMove);
+              btn.addEventListener('pointerup', onUp);
+              btn.addEventListener('pointercancel', onUp);
+            }}
+            onKeyDown={(e) => {
+              if (e.key === 'ArrowLeft' || e.key === 'ArrowRight') {
+                e.preventDefault();
+                const delta = (e.key === 'ArrowRight' ? 1 : -1) * (e.shiftKey ? 60 : 15);
+                updateDraftWindowOffsets(draftStartSec, draftEndSec + delta);
+              }
+            }}
+            className="absolute -translate-x-1/2 h-5 w-3.5 rounded-md border-2 border-indigo-600 bg-white dark:bg-slate-900 shadow-sm cursor-ew-resize hover:scale-110 transition-transform focus:outline-none focus:ring-2 focus:ring-indigo-400"
+            title={`Конец отчёта: ${fmtTimeOnly(effDraftEndMs)} (${fmtSignedOffset(draftEndSec)})`}
+          />
+        </div>
+
+        <div className="flex flex-wrap items-center justify-between gap-2 text-[11px] text-slate-500 dark:text-slate-400 mt-1 tabular-nums">
+          <span>Старт теста: {fmtTimeOnly(baseStartMs)}</span>
+          <span className="font-medium text-indigo-700 dark:text-indigo-300">
+            {hasPendingWindowChanges ? (
+              <>
+                Текущий отчёт:{' '}
+                {fmtTimeOnly(baseStartMs + appliedStartOffsetSec * 1000)} –{' '}
+                {fmtTimeOnly(baseEndMs + appliedEndOffsetSec * 1000)}
+                {' → '}
+                <strong className="text-amber-700 dark:text-amber-300">
+                  Новое окно: {fmtTimeOnly(effDraftStartMs)} – {fmtTimeOnly(effDraftEndMs)} (
+                  {fmtSpan(effDraftDurationSec)})
+                </strong>
+              </>
+            ) : (
+              <>
+                Выбрано: {fmtTimeOnly(effDraftStartMs)} – {fmtTimeOnly(effDraftEndMs)} (
+                {fmtSpan(effDraftDurationSec)})
+              </>
+            )}
+          </span>
+          <span>Финиш теста: {fmtTimeOnly(baseEndMs)}</span>
+        </div>
+      </div>
+
+      {/* Понятный выбор даты и времени От / До */}
+      <div className="grid grid-cols-1 lg:grid-cols-2 gap-3 pt-2 border-t border-slate-100 dark:border-[#1e283c]">
+        <div className="space-y-1.5">
+          <div className="flex items-center justify-between text-xs">
+            <span className="text-[11px] font-semibold uppercase tracking-wider text-slate-600 dark:text-slate-300">
+              От (начало окна)
+            </span>
+            {draftStartSec !== 0 ? (
+              <button
+                type="button"
+                onClick={() => updateDraftWindowOffsets(0, draftEndSec)}
+                className="text-[11px] tabular-nums text-indigo-600 dark:text-indigo-400 hover:underline cursor-pointer"
+              >
+                К старту теста ({fmtSignedOffset(draftStartSec)})
+              </button>
+            ) : (
+              <span className="text-[11px] text-slate-400">от старта теста</span>
+            )}
+          </div>
+          <input
+            type="datetime-local"
+            step={1}
+            value={toLocalDatetimeValue(effDraftStartMs)}
+            onChange={(e) => {
+              const ms = fromLocalDatetimeValue(e.target.value);
+              if (ms != null && baseStartMs > 0) {
+                const nextS = Math.round((ms - baseStartMs) / 1000);
+                updateDraftWindowOffsets(nextS, draftEndSec);
+              }
+            }}
+            className="h-8 w-full rounded-lg border border-slate-200 dark:border-[#2d3a54] bg-white dark:bg-[#0b0f18] px-2.5 text-xs font-mono tabular-nums text-slate-900 dark:text-slate-100 focus:border-indigo-500 focus:outline-none"
+          />
+          <div className="flex flex-wrap items-center gap-1">
+            {[
+              [-900, '−15м'],
+              [-300, '−5м'],
+              [-60, '−1м'],
+              [60, '+1м'],
+              [300, '+5м'],
+              [900, '+15м'],
+            ].map(([delta, lbl]) => (
+              <button
+                key={String(lbl)}
+                type="button"
+                onClick={() => updateDraftWindowOffsets(draftStartSec + Number(delta), draftEndSec)}
+                className="px-2 py-0.5 rounded border border-slate-200 dark:border-[#243047] bg-slate-50 dark:bg-[#151d2c] hover:border-indigo-400 text-[11px] font-mono tabular-nums text-slate-700 dark:text-slate-200 cursor-pointer"
+              >
+                {lbl}
+              </button>
+            ))}
+          </div>
+        </div>
+
+        <div className="space-y-1.5">
+          <div className="flex items-center justify-between text-xs">
+            <span className="text-[11px] font-semibold uppercase tracking-wider text-slate-600 dark:text-slate-300">
+              До ({isTerminal ? 'конец окна' : 'верхняя граница среза'})
+            </span>
+            {draftEndSec !== 0 ? (
+              <button
+                type="button"
+                onClick={() => updateDraftWindowOffsets(draftStartSec, 0)}
+                className="text-[11px] tabular-nums text-indigo-600 dark:text-indigo-400 hover:underline cursor-pointer"
+              >
+                {isTerminal ? 'К финишу теста' : 'К текущему моменту'}
+              </button>
+            ) : (
+              <span className="text-[11px] text-slate-400">
+                {isTerminal ? 'до финиша теста' : 'по текущий момент'}
+              </span>
+            )}
+          </div>
+          <input
+            type="datetime-local"
+            step={1}
+            value={toLocalDatetimeValue(effDraftEndMs)}
+            onChange={(e) => {
+              const ms = fromLocalDatetimeValue(e.target.value);
+              if (ms != null && baseEndMs > 0) {
+                const nextE = Math.round((ms - baseEndMs) / 1000);
+                updateDraftWindowOffsets(draftStartSec, nextE);
+              }
+            }}
+            className="h-8 w-full rounded-lg border border-slate-200 dark:border-[#2d3a54] bg-white dark:bg-[#0b0f18] px-2.5 text-xs font-mono tabular-nums text-slate-900 dark:text-slate-100 focus:border-indigo-500 focus:outline-none"
+          />
+          <div className="flex flex-wrap items-center gap-1">
+            {[
+              [-900, '−15м'],
+              [-300, '−5м'],
+              [-60, '−1м'],
+              [60, '+1м'],
+              [300, '+5м'],
+              [900, '+15м'],
+            ].map(([delta, lbl]) => (
+              <button
+                key={String(lbl)}
+                type="button"
+                onClick={() => updateDraftWindowOffsets(draftStartSec, draftEndSec + Number(delta))}
+                className="px-2 py-0.5 rounded border border-slate-200 dark:border-[#243047] bg-slate-50 dark:bg-[#151d2c] hover:border-indigo-400 text-[11px] font-mono tabular-nums text-slate-700 dark:text-slate-200 cursor-pointer"
+              >
+                {lbl}
+              </button>
+            ))}
+          </div>
+        </div>
+      </div>
+
+      {/* Быстрые пресеты + кнопка «Применить границы» */}
+      <div className="flex flex-wrap items-center justify-between gap-2 pt-2 border-t border-slate-100 dark:border-[#1e283c] text-[11px]">
+        <div className="flex flex-wrap items-center gap-1.5 tabular-nums">
+          <span className="text-slate-500 dark:text-slate-400 mr-1">Быстрый выбор:</span>
+          <button
+            type="button"
+            onClick={() => updateDraftWindowOffsets(0, 0)}
+            className={`px-2.5 py-1 rounded-md border font-medium cursor-pointer ${
+              draftStartSec === 0 && draftEndSec === 0
+                ? 'border-indigo-500 bg-indigo-600 text-white'
+                : 'border-slate-200 bg-white text-slate-700 hover:bg-slate-50 dark:border-[#243047] dark:bg-[#151d2c] dark:text-slate-200'
+            }`}
+          >
+            Весь прогон
+          </button>
+
+          {warmSecNum > 0 && (
+            <button
+              type="button"
+              onClick={() => updateDraftWindowOffsets(warmSecNum, 0)}
+              className={`px-2.5 py-1 rounded-md border font-medium cursor-pointer ${
+                draftStartSec === warmSecNum && draftEndSec === 0
+                  ? 'border-indigo-500 bg-indigo-600 text-white'
+                  : 'border-slate-200 bg-white text-slate-700 hover:bg-slate-50 dark:border-[#243047] dark:bg-[#151d2c] dark:text-slate-200'
+              }`}
+            >
+              Без прогрева
+            </button>
+          )}
+
+          {activeZoomedRangeMs && (
+            <button
+              type="button"
+              onClick={() => {
+                const sOff = Math.round((activeZoomedRangeMs.fromMs - baseStartMs) / 1000);
+                const eOff = Math.round((activeZoomedRangeMs.toMs - baseEndMs) / 1000);
+                updateDraftWindowOffsets(sOff, eOff);
+              }}
+              className="inline-flex items-center gap-1 px-2.5 py-1 rounded-md border border-indigo-400/60 dark:border-indigo-500/50 bg-white dark:bg-[#151d2c] text-indigo-700 dark:text-indigo-300 font-medium hover:border-indigo-500 cursor-pointer"
+            >
+              <Sparkles className="h-3 w-3" />
+              Участок с графиков
+            </button>
+          )}
+
+          {(
+            [
+              [900, 'Последние 15 мин'],
+              [1800, '30 мин'],
+              [3600, '1 ч'],
+              [10800, '3 ч'],
+            ] as const
+          )
+            .filter(([sec]) => sec < baseSpanSec - 30)
+            .map(([sec, lbl]) => {
+              const targetS = baseSpanSec - sec;
+              const active = Math.abs(draftStartSec - targetS) <= 2 && draftEndSec === 0;
+              return (
+                <button
+                  key={sec}
+                  type="button"
+                  onClick={() => updateDraftWindowOffsets(targetS, 0)}
+                  className={`px-2 py-1 rounded-md border font-medium cursor-pointer ${
+                    active
+                      ? 'border-indigo-500 bg-indigo-600 text-white'
+                      : 'border-slate-200 bg-white text-slate-700 hover:bg-slate-50 dark:border-[#243047] dark:bg-[#151d2c] dark:text-slate-200'
+                  }`}
+                >
+                  {lbl}
+                </button>
+              );
+            })}
+
+          <button
+            type="button"
+            onClick={() => updateDraftWindowOffsets(-300, 300)}
+            className={`px-2.5 py-1 rounded-md border font-medium cursor-pointer ${
+              draftStartSec === -300 && draftEndSec === 300
+                ? 'border-indigo-500 bg-indigo-600 text-white'
+                : 'border-slate-200 bg-white text-slate-700 hover:bg-slate-50 dark:border-[#243047] dark:bg-[#151d2c] dark:text-slate-200'
+            }`}
+            title="Добавить по 5 минут до старта и после финиша теста для отображения фона на графиках"
+          >
+            Фон ±5 мин
+          </button>
+          {stepPresets.length >= 2 &&
+            stepPresets.map((sp) => {
+              const active = draftStartSec === sp.sOff && draftEndSec === sp.eOff;
+              return (
+                <button
+                  key={sp.stepNo}
+                  type="button"
+                  onClick={() => updateDraftWindowOffsets(sp.sOff, sp.eOff)}
+                  className={`px-2.5 py-1 rounded-md border font-medium cursor-pointer ${
+                    active
+                      ? 'border-indigo-500 bg-indigo-600 text-white'
+                      : 'border-slate-200 bg-white text-slate-700 hover:bg-slate-50 dark:border-[#243047] dark:bg-[#151d2c] dark:text-slate-200'
+                  }`}
+                  title={`Выбрать окно ступени #${sp.stepNo}`}
+                >
+                  Ступень {sp.stepNo}
+                </button>
+              );
+            })}
+        </div>
+
+        <div className="flex items-center gap-2 ml-auto">
+          {hasPendingWindowChanges && (
+            <Button
+              variant="outline"
+              size="sm"
+              onClick={() => syncDraft(appliedStartOffsetSec, appliedEndOffsetSec)}
+            >
+              Отменить
+            </Button>
+          )}
+          <Button
+            variant="primary"
+            size="sm"
+            disabled={!hasPendingWindowChanges || fetchingResults}
+            loading={fetchingResults}
+            onClick={() => onCommitOffsets(draftStartSec, draftEndSec)}
+          >
+            <Check className="h-3.5 w-3.5" />
+            {hasPendingWindowChanges ? 'Применить границы' : 'Границы применены'}
+          </Button>
+        </div>
+      </div>
+    </Card>
+  );
+});
+
+const SERIES_MAX_POINTS = 3000;
+const SERIES_KEEP_FULL = 1000;
+let globalSeriesVersionSeq = 1;
+let lastRunSeriesAccCache: ParsedSeriesAccumulator | null = null;
+
 interface ParsedSeriesAccumulator {
   runId: string;
-  processedCount: number;
-  firstPointRef: any;
+  version: number;
   lastTs: number;
   hasData: boolean;
   lastPoint: any;
@@ -1856,8 +2915,7 @@ interface ParsedSeriesAccumulator {
 function createEmptySeriesAccumulator(runId: string): ParsedSeriesAccumulator {
   return {
     runId,
-    processedCount: 0,
-    firstPointRef: null,
+    version: 0,
     lastTs: 0,
     hasData: false,
     lastPoint: null,
@@ -1882,73 +2940,51 @@ function createEmptySeriesAccumulator(runId: string): ParsedSeriesAccumulator {
   };
 }
 
-const EMPTY_STRING_ARR: string[] = [];
-const EMPTY_NUM_ARR: number[] = [];
-const EMPTY_STEP_SPANS: CategoryStepSpan[] = [];
-const EMPTY_SERIES_ARR: GrafanaChartSeries[] = [];
-
-interface ParsedSeriesSnapshot {
-  hasData: boolean;
-  lastPoint: any;
-  firstDataMs: number;
-  lastDataMs: number;
-  labels: string[];
-  pointTimesMs: number[];
-  phases: string[];
-  pointCount: number;
-  rateSeries: GrafanaChartSeries[];
-  pctSeries: GrafanaChartSeries[];
-  iterSeries: GrafanaChartSeries[];
-  errSeries: GrafanaChartSeries[];
-  vusSeries: GrafanaChartSeries[];
-  dropSeries: GrafanaChartSeries[];
+function thinArrayInPlace<T>(arr: T[], keepFull: number): void {
+  const len = arr.length;
+  const prefixEnd = len - keepFull;
+  if (prefixEnd <= 1) return;
+  let writeIdx = 0;
+  for (let readIdx = 0; readIdx < prefixEnd; readIdx += 2) {
+    arr[writeIdx++] = arr[readIdx];
+  }
+  for (let readIdx = prefixEnd; readIdx < len; readIdx++) {
+    arr[writeIdx++] = arr[readIdx];
+  }
+  arr.length = writeIdx;
 }
 
-const EMPTY_PARSED_SERIES: ParsedSeriesSnapshot = {
-  hasData: false,
-  lastPoint: null,
-  firstDataMs: 0,
-  lastDataMs: 0,
-  labels: EMPTY_STRING_ARR,
-  pointTimesMs: EMPTY_NUM_ARR,
-  phases: EMPTY_STRING_ARR,
-  pointCount: 0,
-  rateSeries: EMPTY_SERIES_ARR,
-  pctSeries: EMPTY_SERIES_ARR,
-  iterSeries: EMPTY_SERIES_ARR,
-  errSeries: EMPTY_SERIES_ARR,
-  vusSeries: EMPTY_SERIES_ARR,
-  dropSeries: EMPTY_SERIES_ARR,
-};
+function thinSeriesAccumulatorInPlace(acc: ParsedSeriesAccumulator): void {
+  if (acc.pointTimesMs.length <= SERIES_MAX_POINTS) return;
+  thinArrayInPlace(acc.labels, SERIES_KEEP_FULL);
+  thinArrayInPlace(acc.pointTimesMs, SERIES_KEEP_FULL);
+  thinArrayInPlace(acc.phases, SERIES_KEEP_FULL);
+  thinArrayInPlace(acc.vusActual, SERIES_KEEP_FULL);
+  thinArrayInPlace(acc.vusMax, SERIES_KEEP_FULL);
+  for (const op of acc.opOrder) {
+    thinArrayInPlace(acc.rateActual.get(op)!, SERIES_KEEP_FULL);
+    thinArrayInPlace(acc.rateTarget.get(op)!, SERIES_KEEP_FULL);
+    thinArrayInPlace(acc.pctVal.get(op)!, SERIES_KEEP_FULL);
+    thinArrayInPlace(acc.pctSla.get(op)!, SERIES_KEEP_FULL);
+    thinArrayInPlace(acc.iterVal.get(op)!, SERIES_KEEP_FULL);
+    thinArrayInPlace(acc.errVal.get(op)!, SERIES_KEEP_FULL);
+    thinArrayInPlace(acc.errMax.get(op)!, SERIES_KEEP_FULL);
+    thinArrayInPlace(acc.dropRate.get(op)!, SERIES_KEEP_FULL);
+  }
+}
 
-function advanceAndSnapshotSeriesAccumulator(
-  currentAcc: ParsedSeriesAccumulator,
-  metricsPoints: any[],
-  runKey: string
-): { acc: ParsedSeriesAccumulator; snapshot: ParsedSeriesSnapshot | null } {
-  let acc = currentAcc;
-  let wasReset = false;
-  if (
-    acc.runId !== runKey ||
-    metricsPoints.length < acc.processedCount ||
-    (acc.processedCount > 0 && metricsPoints.length > 0 && metricsPoints[0] !== acc.firstPointRef)
-  ) {
-    acc = createEmptySeriesAccumulator(runKey);
-    wasReset = true;
-  }
-  if (!wasReset && acc.processedCount === metricsPoints.length) {
-    return { acc, snapshot: null };
-  }
-  if (acc.processedCount === 0 && metricsPoints.length > 0) {
-    acc.firstPointRef = metricsPoints[0];
-  }
-
-  for (let i = acc.processedCount; i < metricsPoints.length; i++) {
-    const m = metricsPoints[i];
+function appendPointsToSeriesAccumulator(acc: ParsedSeriesAccumulator, incoming: any[]): boolean {
+  let added = false;
+  for (let i = 0; i < incoming.length; i++) {
+    const rawItem = incoming[i];
+    if (!rawItem) continue;
+    const m = typeof rawItem === 'string' ? JSON.parse(rawItem) : rawItem;
     if (!m) continue;
-    if (m.ts && m.ts <= acc.lastTs) continue;
-    if (m.ts) acc.lastTs = m.ts;
+    const ptWallTs = Number(m.ts) || 0;
+    if (ptWallTs > 0 && ptWallTs <= acc.lastTs) continue;
+    if (ptWallTs > 0) acc.lastTs = ptWallTs;
     acc.lastPoint = m;
+    added = true;
 
     const curLen = acc.labels.length;
     if (Array.isArray(m.rows)) {
@@ -1969,14 +3005,13 @@ function advanceAndSnapshotSeriesAccumulator(
     }
 
     if (m.phase === 'init') {
-      const ptMs = Number(m.ts) || 0;
-      if (ptMs > 0) {
-        if (acc.firstDataMs === 0) acc.firstDataMs = ptMs;
-        acc.lastDataMs = ptMs;
+      if (ptWallTs > 0) {
+        if (acc.firstDataMs === 0) acc.firstDataMs = ptWallTs;
+        acc.lastDataMs = ptWallTs;
       }
       acc.labels.push(stampMs(m.ts));
       acc.phases.push('init');
-      acc.pointTimesMs.push(ptMs);
+      acc.pointTimesMs.push(ptWallTs);
       acc.vusActual.push(null);
       acc.vusMax.push(null);
       for (const op of acc.opOrder) {
@@ -1988,6 +3023,9 @@ function advanceAndSnapshotSeriesAccumulator(
         acc.errVal.get(op)!.push(null);
         acc.errMax.get(op)!.push(null);
         acc.dropRate.get(op)!.push(null);
+      }
+      if (acc.pointTimesMs.length > SERIES_MAX_POINTS) {
+        thinSeriesAccumulatorInPlace(acc);
       }
       continue;
     }
@@ -2033,94 +3071,55 @@ function advanceAndSnapshotSeriesAccumulator(
               : null
         );
     }
+
+    if (acc.pointTimesMs.length > SERIES_MAX_POINTS) {
+      thinSeriesAccumulatorInPlace(acc);
+    }
   }
-  acc.processedCount = metricsPoints.length;
 
-  if (acc.pointTimesMs.length === 0 && !acc.hasData) {
-    return { acc, snapshot: EMPTY_PARSED_SERIES };
+  if (added) {
+    acc.version = ++globalSeriesVersionSeq;
   }
+  return added;
+}
 
-  const rateSeries: GrafanaChartSeries[] = [];
-  const pctSeries: GrafanaChartSeries[] = [];
-  const iterSeries: GrafanaChartSeries[] = [];
-  const errSeries: GrafanaChartSeries[] = [];
-  const dropSeries: GrafanaChartSeries[] = [];
+const EMPTY_STRING_ARR: string[] = [];
+const EMPTY_NUM_ARR: number[] = [];
+const EMPTY_STEP_SPANS: CategoryStepSpan[] = [];
+const EMPTY_SERIES_ARR: GrafanaChartSeries[] = [];
 
-  acc.opOrder.forEach((op, i) => {
-    const col = PALETTE[i % PALETTE.length];
-    const pN = acc.pctNByOp.get(op) || 95;
-    rateSeries.push({ group: op, label: `${op} факт`, color: col, data: acc.rateActual.get(op)!.slice() });
-    rateSeries.push({
-      group: op,
-      label: `${op} план`,
-      color: col,
-      dashed: true,
-      data: acc.rateTarget.get(op)!.slice(),
-    });
+interface MetricsHistoryTick {
+  runId: string;
+  version: number;
+  lastTs: number;
+  lastPoint: any;
+  hasData: boolean;
+  firstDataMs: number;
+  lastDataMs: number;
+  pointCount: number;
+}
 
-    pctSeries.push({ group: op, label: `${op} p${pN}`, color: col, data: acc.pctVal.get(op)!.slice() });
-    pctSeries.push({
-      group: op,
-      label: `${op} SLA`,
-      color: col,
-      dashed: true,
-      data: acc.pctSla.get(op)!.slice(),
-    });
+const EMPTY_METRICS_TICK: MetricsHistoryTick = {
+  runId: '',
+  version: 0,
+  lastTs: 0,
+  lastPoint: null,
+  hasData: false,
+  firstDataMs: 0,
+  lastDataMs: 0,
+  pointCount: 0,
+};
 
-    iterSeries.push({ group: op, label: `${op} p${pN}`, color: col, data: acc.iterVal.get(op)!.slice() });
-
-    errSeries.push({ group: op, label: op, color: col, data: acc.errVal.get(op)!.slice() });
-    errSeries.push({
-      group: op,
-      label: `${op} порог`,
-      color: col,
-      dashed: true,
-      data: acc.errMax.get(op)!.slice(),
-    });
-
-    dropSeries.push({ group: op, label: op, color: col, data: acc.dropRate.get(op)!.slice() });
-  });
-
-  const vusSeries: GrafanaChartSeries[] = [
-    {
-      group: 'Задействовано',
-      label: 'Задействовано',
-      color: '#6366f1',
-      inLegend: true,
-      data: acc.vusActual.slice(),
-    },
-    {
-      group: 'Максимум',
-      label: 'Максимум',
-      color: '#10b981',
-      dashed: true,
-      inLegend: true,
-      data: acc.vusMax.slice(),
-    },
-  ];
-
-  const labelsCopy = acc.labels.slice();
-  const timesCopy = acc.pointTimesMs.slice();
-  const phasesCopy = acc.phases.slice();
-
+function buildTickFromAccumulator(acc: ParsedSeriesAccumulator): MetricsHistoryTick {
   return {
-    acc,
-    snapshot: {
-      hasData: acc.hasData,
-      lastPoint: acc.lastPoint,
-      firstDataMs: acc.firstDataMs,
-      lastDataMs: acc.lastDataMs,
-      labels: labelsCopy,
-      pointTimesMs: timesCopy,
-      phases: phasesCopy,
-      pointCount: timesCopy.length,
-      rateSeries,
-      pctSeries,
-      iterSeries,
-      errSeries,
-      vusSeries,
-      dropSeries,
-    },
+    runId: acc.runId,
+    version: acc.version,
+    lastTs: acc.lastTs,
+    lastPoint: acc.lastPoint,
+    hasData: acc.hasData,
+    firstDataMs: acc.firstDataMs,
+    lastDataMs: acc.lastDataMs,
+    pointCount: acc.pointTimesMs.length,
   };
 }
 
@@ -2195,11 +3194,17 @@ function RunDetailPageInner() {
   const [repSortDir, setRepSortDir] = useState<'' | 'DESC' | 'ASC'>('');
   const [repStartOffsetSec, setRepStartOffsetSec] = useState<number>(0);
   const [repEndOffsetSec, setRepEndOffsetSec] = useState<number>(0);
-  const [draftStartOffsetSec, setDraftStartOffsetSec] = useState<number>(0);
-  const [draftEndOffsetSec, setDraftEndOffsetSec] = useState<number>(0);
+  const [hasPendingWindowChanges, setHasPendingWindowChanges] = useState<boolean>(false);
+  const reportWindowDraftRef = useRef<{ startSec: number; endSec: number }>({ startSec: 0, endSec: 0 });
   const [reportWindowOpen, setReportWindowOpen] = useState<boolean>(false);
   const [conclusion, setConclusion] = useState('');
   const [comment, setComment] = useState('');
+  const [savedConcVal, setSavedConcVal] = useState('');
+  const [savedCommVal, setSavedCommVal] = useState('');
+  const [conclusionDraftDirty, setConclusionDraftDirty] = useState(false);
+  const [conclusionSyncSeq, setConclusionSyncSeq] = useState(0);
+  const [conclusionAutoOpenSeq, setConclusionAutoOpenSeq] = useState(0);
+  const conclusionDraftRef = useRef<{ conclusion: string; comment: string }>({ conclusion: '', comment: '' });
   const [savedReportSnap, setSavedReportSnap] = useState('');
   const [savingReportSettings, setSavingReportSettings] = useState(false);
   const [exportStudioOpen, setExportStudioOpen] = useState(false);
@@ -2212,28 +3217,34 @@ function RunDetailPageInner() {
   const [logFullscreen, setLogFullscreen] = useState(false);
   const [dashboardImportOpen, setDashboardImportOpen] = useState(false);
   const [resultsSubTab, setResultsSubTab] = useState<'summary' | 'charts' | 'generators'>('summary');
-  const [editingConclusion, setEditingConclusion] = useState(false);
   const [expandedStepNos, setExpandedStepNos] = useState<number[] | null>(null);
   const [chartCatFilter, setChartCatFilter] = useState<'all' | 'k6' | 'steps' | 'custom' | 'sla'>('all');
   const [lightboxIdx, setLightboxIdx] = useState<number | null>(null);
   const [refreshingResults, setRefreshingResults] = useState(false);
   const reportInitRunRef = useRef<string | undefined>(undefined);
-  const commentTaRef = useRef<HTMLTextAreaElement>(null);
 
   // Logs state
   const [logLevel, setLogLevel] = useState<'' | 'ERROR' | 'WARN' | 'INFO' | 'DEBUG'>('');
   const [logGenFilter, setLogGenFilter] = useState<string>('');
   const [logSearch, setLogSearch] = useState('');
+  const deferredLogSearch = useDeferredValue(logSearch);
   const [logPaused, setLogPaused] = useState(false);
   const [logWrap, setLogWrap] = useState(true);
   const [clearedAtKey, setClearedAtKey] = useState<{ key: string; occ: number; afterId: number } | null>(null);
   const [visibleLogLimit, setVisibleLogLimit] = useState<number>(400);
-  const logsAccRef = useRef<{ scopeKey: string; lastId: number; lines: any[] }>({
+  const logsAccRef = useRef<{
+    scopeKey: string;
+    lastId: number;
+    lines: any[];
+    snapshot: { lines: any[] } | null;
+  }>({
     scopeKey: `${id ?? ''}:`,
     lastId: 0,
     lines: [],
+    snapshot: null,
   });
   const logBoxRef = useRef<HTMLPreElement>(null);
+  const programmaticLogScrollRef = useRef<boolean>(false);
 
   // Markdown / Copy feedback state
   const [copyingMd, setCopyingMd] = useState(false);
@@ -2259,39 +3270,67 @@ function RunDetailPageInner() {
       setter(false);
     }, durationMs);
   }, []);
-  const metricsAccRef = useRef<{ runId: string; lastTs: number; points: any[] }>({
+
+  const staticDetailRef = useRef<{
+    runId: string;
+    data: Record<string, any>;
+    runStatic: { baselineRunId?: any; snapshot?: any };
+  } | null>(null);
+  const stabilizedDetailPartsRef = useRef<{
+    runId: string;
+    steps?: any[];
+    liveControl?: any;
+  } | null>(null);
+
+  const seriesAccRef = useRef<ParsedSeriesAccumulator>(
+    lastRunSeriesAccCache && lastRunSeriesAccCache.runId === (id || '')
+      ? lastRunSeriesAccCache
+      : createEmptySeriesAccumulator(id || '')
+  );
+  const metricsAccRef = useRef<{ runId: string; lastTs: number; lastPoint: any }>({
     runId: id || '',
-    lastTs: 0,
-    points: [],
+    lastTs: seriesAccRef.current.lastTs,
+    lastPoint: seriesAccRef.current.lastPoint,
   });
-  const seriesAccRef = useRef<ParsedSeriesAccumulator>(createEmptySeriesAccumulator(id || ''));
-  const [parsedSeries, setParsedSeries] = useState<ParsedSeriesSnapshot>(EMPTY_PARSED_SERIES);
+  const metricsTickRef = useRef<MetricsHistoryTick>(
+    seriesAccRef.current.version > 0 ? buildTickFromAccumulator(seriesAccRef.current) : EMPTY_METRICS_TICK
+  );
+
   const liveTempNegEndRef = useRef<boolean>(false);
   const prevRunTerminalRef = useRef<boolean>(false);
-  const frozenReportTrackRef = useRef<{ minSec: number; maxSec: number } | null>(null);
   const chartTimeRangeRef = useRef<ChartTimeRange>(chartTimeRange);
   chartTimeRangeRef.current = chartTimeRange;
 
   useEffect(() => {
-    logsAccRef.current = { scopeKey: `${id ?? ''}:${logGenFilter}`, lastId: 0, lines: [] };
+    logsAccRef.current = { scopeKey: `${id ?? ''}:${logGenFilter}`, lastId: 0, lines: [], snapshot: null };
     setClearedAtKey(null);
     setVisibleLogLimit(400);
   }, [id, logGenFilter]);
 
   useEffect(() => {
     setVisibleLogLimit(400);
-  }, [logLevel, logSearch]);
+  }, [logLevel, deferredLogSearch]);
 
   useEffect(() => {
     setLightboxIdx(null);
   }, [chartCatFilter, id]);
 
   useEffect(() => {
-    if (metricsAccRef.current.runId !== (id || '')) {
-      metricsAccRef.current = { runId: id || '', lastTs: 0, points: [] };
+    const runKey = id || '';
+    if (staticDetailRef.current?.runId !== runKey) {
+      staticDetailRef.current = null;
+      stabilizedDetailPartsRef.current = null;
     }
-    seriesAccRef.current = createEmptySeriesAccumulator(id || '');
-    frozenReportTrackRef.current = null;
+    if (seriesAccRef.current.runId !== runKey) {
+      const nextAcc =
+        lastRunSeriesAccCache && lastRunSeriesAccCache.runId === runKey
+          ? lastRunSeriesAccCache
+          : createEmptySeriesAccumulator(runKey);
+      seriesAccRef.current = nextAcc;
+      lastRunSeriesAccCache = nextAcc;
+      metricsAccRef.current = { runId: runKey, lastTs: nextAcc.lastTs, lastPoint: nextAcc.lastPoint };
+      metricsTickRef.current = nextAcc.version > 0 ? buildTickFromAccumulator(nextAcc) : EMPTY_METRICS_TICK;
+    }
     reportInitRunRef.current = undefined;
     setChartTimeRange({ kind: 'preset', preset: 'all' });
     setChartZoomHistory([]);
@@ -2360,7 +3399,84 @@ function RunDetailPageInner() {
 
   const { data: detail, isLoading } = useQuery({
     queryKey: ['run', id],
-    queryFn: () => apiFetch(`/api/v1/runs/${id}`),
+    queryFn: async ({ signal }) => {
+      const runKey = String(id ?? '');
+      const hasStaticCache = staticDetailRef.current?.runId === runKey;
+      const url = hasStaticCache ? `/api/v1/runs/${id}?lite=true` : `/api/v1/runs/${id}`;
+      const freshRes = await apiFetch<any>(url, { signal });
+      if (!freshRes || typeof freshRes !== 'object') return freshRes;
+
+      let merged: any;
+      if (!hasStaticCache || !staticDetailRef.current) {
+        staticDetailRef.current = {
+          runId: runKey,
+          data: {
+            k6Config: freshRes.k6Config,
+            snapshot: freshRes.snapshot,
+            envRows: freshRes.envRows,
+            customChecksConfig: freshRes.customChecksConfig,
+            baselineRunId: freshRes.baselineRunId,
+            failurePolicyTitle: freshRes.failurePolicyTitle,
+            grafanaUrl: freshRes.grafanaUrl,
+          },
+          runStatic: {
+            baselineRunId: freshRes.run?.baselineRunId,
+            snapshot: freshRes.run?.snapshot,
+          },
+        };
+        merged = freshRes;
+      } else {
+        const cached = staticDetailRef.current;
+        const mergedRun = freshRes.run
+          ? {
+              ...freshRes.run,
+              ...(freshRes.run.baselineRunId == null && cached.runStatic.baselineRunId != null
+                ? { baselineRunId: cached.runStatic.baselineRunId }
+                : {}),
+              ...(freshRes.run.snapshot == null && cached.runStatic.snapshot != null
+                ? { snapshot: cached.runStatic.snapshot }
+                : {}),
+            }
+          : freshRes.run;
+        merged = {
+          ...cached.data,
+          ...freshRes,
+          k6Config: freshRes.k6Config ?? cached.data.k6Config,
+          snapshot: freshRes.snapshot ?? cached.data.snapshot,
+          envRows: freshRes.envRows ?? cached.data.envRows,
+          customChecksConfig: freshRes.customChecksConfig ?? cached.data.customChecksConfig,
+          baselineRunId: freshRes.baselineRunId ?? cached.data.baselineRunId,
+          failurePolicyTitle: freshRes.failurePolicyTitle ?? cached.data.failurePolicyTitle,
+          grafanaUrl: freshRes.grafanaUrl ?? cached.data.grafanaUrl,
+          run: mergedRun,
+        };
+      }
+
+      // Stabilize detail.steps and detail.run.liveControl across 3s polls when unchanged
+      const prevStab =
+        stabilizedDetailPartsRef.current?.runId === runKey ? stabilizedDetailPartsRef.current : null;
+      let nextSteps = merged.steps;
+      if (prevStab && areShallowArraysEqual(prevStab.steps, nextSteps)) {
+        nextSteps = prevStab.steps;
+      }
+      let nextRun = merged.run;
+      let nextLiveCtl = nextRun?.liveControl;
+      if (prevStab && nextRun && areLiveControlsEqual(prevStab.liveControl, nextLiveCtl)) {
+        nextLiveCtl = prevStab.liveControl;
+        if (nextRun.liveControl !== nextLiveCtl) {
+          nextRun = { ...nextRun, liveControl: nextLiveCtl };
+        }
+      }
+      stabilizedDetailPartsRef.current = {
+        runId: runKey,
+        steps: nextSteps,
+        liveControl: nextLiveCtl,
+      };
+      if (nextSteps !== merged.steps || nextRun !== merged.run) {
+        merged = { ...merged, steps: nextSteps, run: nextRun };
+      }
+      return merged;
+    },
     refetchInterval: (q) => {
       const st = q.state.data?.run?.status;
       return st && ['QUEUED', 'PREPARING', 'RUNNING', 'STOPPING'].includes(st) ? 3000 : false;
@@ -2368,7 +3484,7 @@ function RunDetailPageInner() {
     refetchIntervalInBackground: false,
   });
 
-  const includeResultCharts = resultsSubTab === 'charts' || exportStudioOpen;
+  const includeResultCharts = tab === 'results' && resultsSubTab === 'charts';
 
   const buildResultsApiUrl = (refresh = false, withCharts = includeResultCharts) => {
     const qs = new URLSearchParams();
@@ -2391,11 +3507,12 @@ function RunDetailPageInner() {
 
   const detailHasReportConfig = Boolean(detail?.run?.reportConfig || detail?.reportConfig);
   const resultsEnabled =
-    !!id &&
+    Boolean(id) &&
+    Boolean(detail) &&
     (tab === 'results' || exportStudioOpen) &&
     (!detailHasReportConfig || reportInitRunRef.current === id);
 
-  // Вкладка «Результаты и отчёт» загружается лениво без таймера (и без рендера PNG на вкладке «Сводка»)
+  // Вкладка «Результаты и отчёт» загружается лениво без таймера (и без рендера PNG на вкладке «Сводка» или в Мастере выгрузки)
   const {
     data: resData,
     error: resError,
@@ -2413,7 +3530,8 @@ function RunDetailPageInner() {
       repEndOffsetSec,
       includeResultCharts,
     ],
-    queryFn: () => {
+    gcTime: 60_000,
+    queryFn: ({ signal }) => {
       if (!includeResultCharts) {
         const cachedWithCharts = qc.getQueryData([
           'run-results',
@@ -2428,7 +3546,7 @@ function RunDetailPageInner() {
         ]);
         if (cachedWithCharts) return cachedWithCharts;
       }
-      return apiFetch(buildResultsApiUrl(false, includeResultCharts));
+      return apiFetch(buildResultsApiUrl(false, includeResultCharts), { signal });
     },
     enabled: resultsEnabled,
   });
@@ -2528,6 +3646,11 @@ function RunDetailPageInner() {
 
     setConclusion(conc);
     setComment(comm);
+    setSavedConcVal(conc);
+    setSavedCommVal(comm);
+    conclusionDraftRef.current = { conclusion: conc, comment: comm };
+    setConclusionDraftDirty(false);
+    setConclusionSyncSeq((v) => v + 1);
     setRepCustomTitle(cTitle);
     setRepSections(secs);
     setRepExcludedCharts(excl);
@@ -2537,10 +3660,9 @@ function RunDetailPageInner() {
     setRepSortDir(sDir);
     setRepStartOffsetSec(sOff);
     setRepEndOffsetSec(eOff);
-    setDraftStartOffsetSec(sOff);
-    setDraftEndOffsetSec(eOff);
+    reportWindowDraftRef.current = { startSec: sOff, endSec: eOff };
+    setHasPendingWindowChanges(false);
     setReportWindowOpen(false);
-    setEditingConclusion(false);
     setExpandedStepNos(null);
     setSavedReportSnap(makeReportSnap(conc, comm, cTitle, secs, excl, tAxis, wMode, sBy, sDir, sOff, eOff));
   }, []);
@@ -2577,10 +3699,11 @@ function RunDetailPageInner() {
     if (!prevRunTerminalRef.current && isRunTerminal && liveTempNegEndRef.current) {
       liveTempNegEndRef.current = false;
       setRepEndOffsetSec(0);
-      setDraftEndOffsetSec(0);
+      reportWindowDraftRef.current = { startSec: reportWindowDraftRef.current.startSec, endSec: 0 };
+      setHasPendingWindowChanges(reportWindowDraftRef.current.startSec !== repStartOffsetSec);
     }
     prevRunTerminalRef.current = isRunTerminal;
-  }, [isRunTerminal]);
+  }, [isRunTerminal, repStartOffsetSec]);
 
   const persistedEndOffsetSec = !isRunTerminal && repEndOffsetSec < 0 ? 0 : repEndOffsetSec;
 
@@ -2639,152 +3762,150 @@ function RunDetailPageInner() {
     ]
   );
 
+  const isExternalReportSettingsDirty = Boolean(savedReportSnap && currentReportSnap !== savedReportSnap);
   const isReportDirty = Boolean(
-    (isRunTerminal || Boolean(resData?.livePreview)) && savedReportSnap && currentReportSnap !== savedReportSnap
+    (isRunTerminal || Boolean(resData?.livePreview)) &&
+      (conclusionDraftDirty || isExternalReportSettingsDirty)
   );
   useUnsavedChangesGuard(canEdit && isReportDirty);
 
-  // Инкрементальная история и живые точки метрик Prometheus (/api/v1/runs/${id}/metrics/history?afterTs=...)
-  const { data: metricsPoints = EMPTY_STEPS } = useQuery<any[]>({
+  // Инкрементальная история и живые точки метрик Prometheus — накопление прямо в queryFn без удержания raw points[]
+  const { data: metricsTick = EMPTY_METRICS_TICK } = useQuery<MetricsHistoryTick>({
     queryKey: ['run-metrics-history', id],
     structuralSharing: false,
-    queryFn: async () => {
-      if (!id) return EMPTY_STEPS;
-      if (
-        metricsAccRef.current.runId !== id ||
-        (metricsAccRef.current.lastTs === 0 && metricsAccRef.current.points.length === 0)
-      ) {
-        const cached = qc.getQueryData<any[]>(['run-metrics-history', id]);
-        const cachedPoints = Array.isArray(cached) ? cached : [];
-        let cachedMaxTs = 0;
-        for (const pt of cachedPoints) {
-          const ts = Number(pt?.ts) || 0;
-          if (ts > cachedMaxTs) cachedMaxTs = ts;
-        }
-        metricsAccRef.current = { runId: id, lastTs: cachedMaxTs, points: cachedPoints };
+    queryFn: async ({ signal }) => {
+      if (!id) return EMPTY_METRICS_TICK;
+      const runKey = String(id);
+      if (seriesAccRef.current.runId !== runKey) {
+        const nextAcc =
+          lastRunSeriesAccCache && lastRunSeriesAccCache.runId === runKey
+            ? lastRunSeriesAccCache
+            : createEmptySeriesAccumulator(runKey);
+        seriesAccRef.current = nextAcc;
+        lastRunSeriesAccCache = nextAcc;
+      } else {
+        lastRunSeriesAccCache = seriesAccRef.current;
       }
-      const afterTs = metricsAccRef.current.lastTs;
+      const acc = seriesAccRef.current;
+      const afterTs = acc.lastTs;
       const url = `/api/v1/runs/${id}/metrics/history${afterTs > 0 ? `?afterTs=${afterTs}` : ''}`;
-      const raw = await apiFetch<any[]>(url);
+      const raw = await apiFetch<any[]>(url, { signal });
       if (!Array.isArray(raw) || raw.length === 0) {
-        return metricsAccRef.current.points;
-      }
-      const arr = raw.map((item: any) => (typeof item === 'string' ? JSON.parse(item) : item));
-      if (arr.length === 0) {
-        return metricsAccRef.current.points;
-      }
-      let maxTs = metricsAccRef.current.lastTs;
-      const prevLen = metricsAccRef.current.points.length;
-      let nextPoints: any[] | null = null;
-      for (const item of arr) {
-        if (!item) continue;
-        const ptTs = Number(item.ts) || 0;
-        if (ptTs > maxTs) {
-          if (!nextPoints) nextPoints = metricsAccRef.current.points.slice();
-          nextPoints.push(item);
-          maxTs = ptTs;
-        } else if (maxTs === 0) {
-          if (!nextPoints) nextPoints = metricsAccRef.current.points.slice();
-          nextPoints.push(item);
+        if (metricsTickRef.current.runId === runKey && metricsTickRef.current.version === acc.version) {
+          return metricsTickRef.current;
         }
+        const snap = buildTickFromAccumulator(acc);
+        metricsTickRef.current = snap;
+        return snap;
       }
-      if (!nextPoints) {
-        return metricsAccRef.current.points;
+      const added = appendPointsToSeriesAccumulator(acc, raw);
+      metricsAccRef.current = { runId: runKey, lastTs: acc.lastTs, lastPoint: acc.lastPoint };
+      if (!added && metricsTickRef.current.runId === runKey && metricsTickRef.current.version === acc.version) {
+        return metricsTickRef.current;
       }
-      // Очищаем тяжёлое поле rowsAll у всех точек кроме последней, чтобы не копить сотни МБ в RAM на 12–24ч прогонах
-      const clearFrom = Math.max(0, prevLen - 1);
-      const clearEnd = nextPoints.length - 1;
-      for (let i = clearFrom; i < clearEnd; i++) {
-        const pt = nextPoints[i];
-        if (pt && 'rowsAll' in pt) {
-          delete pt.rowsAll;
-        }
-      }
-      metricsAccRef.current = { runId: id, lastTs: maxTs, points: nextPoints };
-      return nextPoints;
+      const nextTick = buildTickFromAccumulator(acc);
+      metricsTickRef.current = nextTick;
+      return nextTick;
     },
     enabled: !!id && (tab === 'metrics' || tab === 'system' || !!detail?.run?.live),
     refetchInterval: detail?.run?.live ? 5000 : false,
     refetchIntervalInBackground: false,
   });
 
-  useEffect(() => {
-    if (!id || metricsPoints.length === 0) return;
-    if (metricsAccRef.current.runId !== id || metricsAccRef.current.points.length === 0) {
-      let maxTs = 0;
-      for (const pt of metricsPoints) {
-        const ts = Number(pt?.ts) || 0;
-        if (ts > maxTs) maxTs = ts;
-      }
-      metricsAccRef.current = { runId: id, lastTs: maxTs, points: metricsPoints };
-    }
-  }, [id, metricsPoints]);
-
-  // Логи запуска: инкрементальный tail через afterId на открытой вкладке «Логи» (с лимитом удержания в памяти)
+  // Логи запуска: инкрементальный tail через afterId с нулевым churn в тихие интервалы и предвычислением _normLevel/_lower
   const { data: logsData } = useQuery<{ lines: any[] }>({
     queryKey: ['run-logs', id, logGenFilter],
     structuralSharing: false,
-    queryFn: async () => {
+    queryFn: async ({ signal }) => {
       if (!id) return { lines: [] };
       const scopeKey = `${id}:${logGenFilter}`;
       if (
         logsAccRef.current.scopeKey !== scopeKey ||
-        (logsAccRef.current.lastId === 0 && logsAccRef.current.lines.length === 0)
+        (logsAccRef.current.lastId === 0 &&
+          logsAccRef.current.lines.length === 0 &&
+          logsAccRef.current.snapshot === null)
       ) {
         const cached = qc.getQueryData<{ lines?: any[] }>(['run-logs', id, logGenFilter]);
-        const cachedLines = Array.isArray(cached?.lines) ? cached.lines : [];
-        let cachedMaxId = 0;
-        for (const item of cachedLines) {
-          const lid = Number(item?.id) || 0;
-          if (lid > cachedMaxId) cachedMaxId = lid;
+        if (cached && Array.isArray(cached.lines) && cached.lines.length > 0) {
+          const enrichedCached = cached.lines.map(enrichLogLine);
+          let cachedMaxId = 0;
+          for (const item of enrichedCached) {
+            const lid = Number(item?.id) || 0;
+            if (lid > cachedMaxId) cachedMaxId = lid;
+          }
+          const snap = { lines: enrichedCached };
+          logsAccRef.current = { scopeKey, lastId: cachedMaxId, lines: enrichedCached, snapshot: snap };
+        } else {
+          logsAccRef.current = { scopeKey, lastId: 0, lines: [], snapshot: null };
         }
-        logsAccRef.current = { scopeKey, lastId: cachedMaxId, lines: cachedLines };
       }
+      const isInitialFetch = logsAccRef.current.snapshot === null;
       const afterId = logsAccRef.current.lastId;
       const qs = new URLSearchParams();
       qs.set('limit', '800');
       if (logGenFilter) qs.set('generatorId', logGenFilter);
       if (afterId > 0) qs.set('afterId', String(afterId));
-      const res = await apiFetch<{ lines?: any[] }>(`/api/v1/runs/${id}/logs?${qs.toString()}`);
+      const res = await apiFetch<{ lines?: any[] }>(`/api/v1/runs/${id}/logs?${qs.toString()}`, { signal });
       const incoming = Array.isArray(res?.lines) ? res.lines : [];
       if (incoming.length === 0) {
-        return { lines: logsAccRef.current.lines };
+        if (!isInitialFetch && logsAccRef.current.snapshot) {
+          return logsAccRef.current.snapshot;
+        }
+        const emptySnap = { lines: logsAccRef.current.lines };
+        logsAccRef.current.snapshot = emptySnap;
+        return emptySnap;
       }
       let maxId = afterId;
       let merged: any[];
       if (afterId > 0) {
-        const appended: any[] = [];
+        const newLines: any[] = [];
         for (const item of incoming) {
           if (!item) continue;
           const lid = Number(item.id) || 0;
           if (lid > maxId) {
-            appended.push(item);
+            newLines.push(enrichLogLine(item));
             maxId = lid;
           } else if (lid === 0) {
-            appended.push(item);
+            newLines.push(enrichLogLine(item));
           }
         }
-        if (appended.length === 0) {
-          return { lines: logsAccRef.current.lines };
+        if (newLines.length === 0) {
+          if (!isInitialFetch && logsAccRef.current.snapshot) {
+            return logsAccRef.current.snapshot;
+          }
+          const sameSnap = { lines: logsAccRef.current.lines };
+          logsAccRef.current.snapshot = sameSnap;
+          return sameSnap;
         }
-        merged = logsAccRef.current.lines.concat(appended);
+        merged = logsAccRef.current.lines.concat(newLines);
       } else {
-        merged = incoming.slice();
-        for (const item of merged) {
-          const lid = Number(item?.id) || 0;
+        merged = [];
+        for (const item of incoming) {
+          if (!item) continue;
+          const lid = Number(item.id) || 0;
           if (lid > maxId) maxId = lid;
+          merged.push(enrichLogLine(item));
         }
       }
       if (merged.length > 5000) {
         merged = merged.slice(merged.length - 5000);
       }
-      logsAccRef.current = { scopeKey, lastId: maxId, lines: merged };
-      return { lines: merged };
+      const nextSnapshot = { lines: merged };
+      logsAccRef.current = { scopeKey, lastId: maxId, lines: merged, snapshot: nextSnapshot };
+      return nextSnapshot;
     },
     enabled: Boolean(id) && tab === 'logs',
     refetchInterval: detail?.run?.live && !logPaused && tab === 'logs' ? 3000 : false,
     refetchIntervalInBackground: false,
   });
+
+  const handleLogBoxScroll = useCallback((e: React.UIEvent<HTMLPreElement>) => {
+    if (programmaticLogScrollRef.current) return;
+    const el = e.currentTarget;
+    if (el.scrollHeight - el.scrollTop - el.clientHeight > 48) {
+      setLogPaused((prev) => (prev ? prev : true));
+    }
+  }, []);
 
   const rawLinesForScroll = logsData?.lines;
   const lastLogScrollKey =
@@ -2794,7 +3915,11 @@ function RunDetailPageInner() {
 
   useEffect(() => {
     if (tab === 'logs' && !logPaused && logBoxRef.current) {
+      programmaticLogScrollRef.current = true;
       logBoxRef.current.scrollTop = logBoxRef.current.scrollHeight;
+      requestAnimationFrame(() => {
+        programmaticLogScrollRef.current = false;
+      });
     }
   }, [lastLogScrollKey, tab, logPaused]);
 
@@ -2905,63 +4030,79 @@ function RunDetailPageInner() {
   );
 
   const isExternallyControlled = useMemo(() => {
-    if (!detail) return false;
-    if (detail.run?.isExternallyControlled) return true;
-    const candidates = [detail.run?.snapshot, detail.snapshot, detail.k6Config];
-    for (const c of candidates) {
-      if (!c) continue;
-      try {
-        const serialized = typeof c === 'string' ? c : JSON.stringify(c);
-        if (serialized.includes('externally-controlled')) return true;
-      } catch {
-        // ignore
-      }
-    }
-    return false;
-  }, [detail]);
+    if (detail?.run?.isExternallyControlled) return true;
+    const cfg = detail?.k6Config as any;
+    if (!cfg) return false;
+    if (typeof cfg === 'string') return cfg.includes('externally-controlled');
+    return Object.values(cfg?.scenarios || {}).some(
+      (s: any) => s?.executor === 'externally-controlled'
+    );
+  }, [detail?.run?.isExternallyControlled, detail?.k6Config]);
 
   const saveConclusionMut = useMutation({
-    mutationFn: (silent?: boolean) => {
+    mutationFn: (vars?: { silent?: boolean; conc?: string; comm?: string }) => {
+      const silent = Boolean(vars?.silent);
+      const nextConc = vars?.conc ?? conclusionDraftRef.current.conclusion;
+      const nextComm = vars?.comm ?? conclusionDraftRef.current.comment;
       return apiFetch(`/api/v1/runs/${id}/conclusion`, {
         method: 'POST',
         body: {
-          conclusion,
-          comment,
+          conclusion: nextConc,
+          comment: nextComm,
           reportConfig: currentReportConfigPayload,
         },
-      }).then((res) => ({ res, silent }));
+      }).then((res) => ({ res, silent, nextConc, nextComm }));
     },
-    onSuccess: ({ silent }) => {
-      setSavedReportSnap(currentReportSnap);
+    onSuccess: ({ silent, nextConc, nextComm }) => {
+      setConclusion(nextConc);
+      setComment(nextComm);
+      setSavedConcVal(nextConc);
+      setSavedCommVal(nextComm);
+      conclusionDraftRef.current = { conclusion: nextConc, comment: nextComm };
+      setConclusionDraftDirty(false);
+      setSavedReportSnap(
+        makeReportSnap(
+          nextConc,
+          nextComm,
+          repCustomTitle,
+          repSections,
+          repExcludedCharts,
+          repTimeAxis,
+          repWarmup,
+          repSortBy,
+          repSortDir,
+          repStartOffsetSec,
+          persistedEndOffsetSec
+        )
+      );
       qc.invalidateQueries({ queryKey: ['run', id] });
       qc.invalidateQueries({ queryKey: ['runs'] });
       qc.invalidateQueries({ queryKey: ['script'] });
       qc.invalidateQueries({ queryKey: ['script-trends'] });
       qc.invalidateQueries({ queryKey: ['dashboard'] });
       if (!silent) {
-        setEditingConclusion(false);
+        setConclusionSyncSeq((v) => v + 1);
         toast.success('Вывод инженера и настройки отчёта сохранены');
       }
     },
     onError: (err: any) => toast.error(err.message),
   });
 
-  const readSavedConcAndComm = (): { conc: string; comm: string } => {
-    if (savedReportSnap) {
-      try {
-        const parsed = JSON.parse(savedReportSnap);
-        if (parsed && typeof parsed === 'object') {
-          return {
-            conc: typeof parsed.conc === 'string' ? parsed.conc : conclusion,
-            comm: typeof parsed.comm === 'string' ? parsed.comm : comment,
-          };
-        }
-      } catch {
-        // ignore parse errors
-      }
-    }
-    return { conc: conclusion, comm: comment };
-  };
+  const handleSaveEngineerConclusion = useCallback(
+    (nextConclusion: string, nextComment: string) => {
+      saveConclusionMut.mutate({ silent: false, conc: nextConclusion, comm: nextComment });
+    },
+    [saveConclusionMut]
+  );
+
+  const handleConclusionPreviewChange = useCallback((nextConc: string) => {
+    setConclusion(nextConc);
+  }, []);
+
+  const readSavedConcAndComm = (): { conc: string; comm: string } => ({
+    conc: savedConcVal,
+    comm: savedCommVal,
+  });
 
   const saveReportConfigQuick = async (
     nextSecs: Record<string, boolean>,
@@ -3028,23 +4169,17 @@ function RunDetailPageInner() {
     return [sOff, eOff];
   };
 
-  const updateDraftWindowOffsets = (rawStartOff: number, rawEndOff: number) => {
-    const [sOff, eOff] = clampReportWindowOffsets(rawStartOff, rawEndOff);
-    setDraftStartOffsetSec(sOff);
-    setDraftEndOffsetSec(eOff);
-  };
-
-  const resetDraftWindowToApplied = () => {
-    setDraftStartOffsetSec(repStartOffsetSec);
-    setDraftEndOffsetSec(repEndOffsetSec);
-  };
+  const handleReportWindowDraftSync = useCallback((sOff: number, eOff: number, hasPending: boolean) => {
+    reportWindowDraftRef.current = { startSec: sOff, endSec: eOff };
+    setHasPendingWindowChanges((prev) => (prev === hasPending ? prev : hasPending));
+  }, []);
 
   const commitReportWindowOffsets = (rawStartOff: number, rawEndOff: number) => {
     const [sOff, eOff] = clampReportWindowOffsets(rawStartOff, rawEndOff);
     setRepStartOffsetSec(sOff);
     setRepEndOffsetSec(eOff);
-    setDraftStartOffsetSec(sOff);
-    setDraftEndOffsetSec(eOff);
+    reportWindowDraftRef.current = { startSec: sOff, endSec: eOff };
+    setHasPendingWindowChanges(false);
     if (!resData?.terminal && !isRunTerminal) {
       liveTempNegEndRef.current = eOff < 0;
       if (eOff < 0) {
@@ -3058,9 +4193,9 @@ function RunDetailPageInner() {
     }
   };
 
-  const applyDraftReportWindow = () => {
-    commitReportWindowOffsets(draftStartOffsetSec, draftEndOffsetSec);
-  };
+  const handleCollapseReportWindow = useCallback(() => {
+    setReportWindowOpen(false);
+  }, []);
 
   const handleSaveStudioDefaults = async (
     snap: {
@@ -3112,8 +4247,8 @@ function RunDetailPageInner() {
       setRepSortDir(snap.sortDir);
       setRepStartOffsetSec(sOff);
       setRepEndOffsetSec(eOff);
-      setDraftStartOffsetSec(sOff);
-      setDraftEndOffsetSec(eOff);
+      reportWindowDraftRef.current = { startSec: sOff, endSec: eOff };
+      setHasPendingWindowChanges(false);
       const { conc: savedConc, comm: savedComm } = readSavedConcAndComm();
       setSavedReportSnap(
         makeReportSnap(
@@ -3152,15 +4287,22 @@ function RunDetailPageInner() {
     }
   };
 
-  const openExportStudio = (
-    fmt: ExportFormat = 'docx',
-    customRange: { fromMs: number; toMs: number } | null = null
-  ) => {
-    setHeaderExportMenuOpen(false);
-    setExportStudioFormat(fmt);
-    setExportStudioCustomRange(customRange);
-    setExportStudioOpen(true);
-  };
+  const openExportStudio = useCallback(
+    (fmt: ExportFormat = 'docx', customRange: { fromMs: number; toMs: number } | null = null) => {
+      setHeaderExportMenuOpen(false);
+      setExportStudioFormat(fmt);
+      setExportStudioCustomRange(customRange);
+      setExportStudioOpen(true);
+    },
+    []
+  );
+
+  const handleExportChartRange = useCallback(
+    (fromMs: number, toMs: number) => {
+      openExportStudio('docx', { fromMs, toMs });
+    },
+    [openExportStudio]
+  );
 
   const inferFormatLabel = (url: string, explicitLabel?: string): string => {
     if (explicitLabel) return explicitLabel;
@@ -3180,7 +4322,7 @@ function RunDetailPageInner() {
   ) => {
     if (canEdit && isReportDirty && (resData?.terminal || resData?.livePreview)) {
       try {
-        await saveConclusionMut.mutateAsync(true);
+        await saveConclusionMut.mutateAsync({ silent: true });
       } catch (err: any) {
         if (rethrowOnError) {
           throw new Error(err?.message || 'Не удалось сохранить вывод инженера перед экспортом.');
@@ -3299,7 +4441,7 @@ function RunDetailPageInner() {
     if (!id) return;
     if (isReportDirty && (resData?.terminal || resData?.livePreview) && canEdit) {
       try {
-        await saveConclusionMut.mutateAsync(true);
+        await saveConclusionMut.mutateAsync({ silent: true });
       } catch (err: any) {
         if (rethrowOnError) {
           throw new Error(err?.message || 'Не удалось сохранить вывод инженера перед копированием.');
@@ -3340,9 +4482,9 @@ function RunDetailPageInner() {
     await handleExportAction(buildReportHref(`/api/v1/runs/${id}/report.md`), 'download');
   };
 
-  const handleGenerateDraft = async () => {
+  const handleGenerateDraft = useCallback(async () => {
     if (!resData?.data) return;
-    if (comment.trim()) {
+    if (conclusionDraftRef.current.comment.trim()) {
       const ok = await confirm({
         title: 'Заменить текущий комментарий черновиком?',
         message: 'Существующий текст вывода инженера будет заменён автоматически собранной сводкой по результатам прогона.',
@@ -3358,15 +4500,15 @@ function RunDetailPageInner() {
     const failedSteps = steps.filter((s) => s.status !== 'SUCCESS' && s.status !== 'NOT_RUN');
     const passedSteps = steps.filter((s) => s.status === 'SUCCESS');
 
-    // Автоподбор итогового вердикта
+    let nextConc = conclusionDraftRef.current.conclusion;
     if (r?.degraded || !resData.data.prometheusOk) {
-      setConclusion('Результат недостоверен');
+      nextConc = 'Результат недостоверен';
     } else if (failedSteps.length === 0 && passedSteps.length > 0) {
-      setConclusion('Нагрузка выдерживается');
+      nextConc = 'Нагрузка выдерживается';
     } else if (r?.stopReason || (ms && ms.confirmedStepNo == null && failedSteps.length > 0)) {
-      setConclusion('Деградация');
+      nextConc = 'Деградация';
     } else if (failedSteps.length > 0) {
-      setConclusion('Есть нарушения SLA');
+      nextConc = 'Есть нарушения SLA';
     }
 
     const lines: string[] = [];
@@ -3425,10 +4567,13 @@ function RunDetailPageInner() {
       lines.push('Рекомендации:\n• Проанализировать узкие места СУБД / сервисов на ступени деградации.\n• Повторить контрольный прогон после оптимизации.');
     }
 
-    setEditingConclusion(true);
-    setComment(lines.join('\n\n'));
+    const nextComm = lines.join('\n\n');
+    conclusionDraftRef.current = { conclusion: nextConc, comment: nextComm };
+    setConclusion(nextConc);
+    setComment(nextComm);
+    setConclusionAutoOpenSeq((v) => v + 1);
     toast.success('Черновик вывода сформирован по метрикам прогона');
-  };
+  }, [resData, detail, confirm]);
 
   const handleManualRefreshResults = async () => {
     setRefreshingResults(true);
@@ -3477,21 +4622,23 @@ function RunDetailPageInner() {
     setSelectedOps(null);
   }, []);
 
-  // Инкрементальное построение временных рядов из истории метрик в useEffect (без мутации ref внутри render / useMemo)
-  useEffect(() => {
-    const runKey = id || '';
-    const { acc, snapshot } = advanceAndSnapshotSeriesAccumulator(seriesAccRef.current, metricsPoints, runKey);
-    seriesAccRef.current = acc;
-    if (snapshot !== null) {
-      setParsedSeries(snapshot);
-    }
-  }, [metricsPoints, id]);
+  const isChartsTab = tab === 'metrics' || tab === 'system';
 
-  // Пересчёт только stepSpans при обновлении detail?.steps (без повторного разбора всех точек метрик)
+  // Пересчёт stepSpans бинарным поиском по монотонной шкале pointTimesMs (только на вкладках с графиками)
   const computedStepSpans = useMemo<CategoryStepSpan[]>(() => {
+    if (!isChartsTab) return EMPTY_STEP_SPANS;
     const rawRunSteps: any[] = detail?.steps || EMPTY_STEPS;
-    const { pointTimesMs, phases, lastDataMs } = parsedSeries;
-    if (rawRunSteps.length === 0 || pointTimesMs.length === 0) return EMPTY_STEP_SPANS;
+    const acc = seriesAccRef.current;
+    const { pointTimesMs, phases, lastDataMs } = acc;
+    const n = pointTimesMs.length;
+    if (rawRunSteps.length === 0 || n === 0) return EMPTY_STEP_SPANS;
+
+    let firstMeasureIdx = 0;
+    while (firstMeasureIdx < n && phases[firstMeasureIdx] !== '') {
+      firstMeasureIdx++;
+    }
+    if (firstMeasureIdx >= n) return EMPTY_STEP_SPANS;
+
     const isLive = Boolean(detail?.run?.live);
     const spans: CategoryStepSpan[] = [];
     for (const st of rawRunSteps) {
@@ -3505,17 +4652,13 @@ function RunDetailPageInner() {
         endMs = new Date(st.holdEndAt || 0).getTime();
       }
       if (!Number.isFinite(endMs) || endMs <= startMs) continue;
-      let fromIdx = -1;
-      let toIdx = -1;
-      for (let k = 0; k < pointTimesMs.length; k++) {
-        if (phases[k] !== '') continue;
-        const tMs = pointTimesMs[k];
-        if (tMs >= startMs - 1500 && tMs <= endMs + 1500) {
-          if (fromIdx < 0) fromIdx = k;
-          toIdx = k;
-        }
-      }
-      if (fromIdx >= 0 && toIdx >= fromIdx) {
+
+      let fromIdx = lowerBoundMs(pointTimesMs, startMs - 1500, firstMeasureIdx, n - 1);
+      let toIdx = upperBoundMs(pointTimesMs, endMs + 1500, firstMeasureIdx, n - 1);
+      while (fromIdx <= toIdx && phases[fromIdx] !== '') fromIdx++;
+      while (toIdx >= fromIdx && phases[toIdx] !== '') toIdx--;
+
+      if (fromIdx <= toIdx && fromIdx < n && toIdx >= 0) {
         spans.push({
           stepNo: st.stepNo,
           fromIdx,
@@ -3525,24 +4668,16 @@ function RunDetailPageInner() {
       }
     }
     return spans;
-  }, [parsedSeries, detail?.steps, detail?.run?.live]);
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [isChartsTab, metricsTick.version, detail?.steps, detail?.run?.live]);
 
-  const parsedMetrics = useMemo(
-    () => ({
-      ...parsedSeries,
-      stepSpans: computedStepSpans,
-      totalStepsCount: (detail?.steps || EMPTY_STEPS).length,
-    }),
-    [parsedSeries, computedStepSpans, detail?.steps]
-  );
-
-  const isChartsTab = tab === 'metrics' || tab === 'system';
+  const totalRunStepsCount = (detail?.steps || EMPTY_STEPS).length;
 
   // Выбранный пользователем зум на живых графиках (сохраняется при переходе между всеми 5 вкладками)
   const activeZoomedRangeMs = useMemo<{ fromMs: number; toMs: number } | null>(() => {
     if (chartTimeRange.kind === 'preset' && chartTimeRange.preset === 'all') return null;
-    const firstMs = parsedMetrics.firstDataMs;
-    const lastMs = parsedMetrics.lastDataMs;
+    const firstMs = metricsTick.firstDataMs;
+    const lastMs = metricsTick.lastDataMs;
     if (chartTimeRange.kind === 'custom') {
       const lo = Math.min(chartTimeRange.fromMs, chartTimeRange.toMs);
       const hi = Math.max(chartTimeRange.fromMs, chartTimeRange.toMs);
@@ -3568,23 +4703,24 @@ function RunDetailPageInner() {
       return lastMs > fromMs ? { fromMs, toMs: lastMs } : null;
     }
     return null;
-  }, [chartTimeRange, parsedMetrics.firstDataMs, parsedMetrics.lastDataMs, detail?.steps, detail?.run?.live]);
+  }, [chartTimeRange, metricsTick.firstDataMs, metricsTick.lastDataMs, detail?.steps, detail?.run?.live]);
 
   const viewMetrics = useMemo(() => {
     if (!isChartsTab) {
       return EMPTY_VIEW_METRICS;
     }
-    const pts = parsedMetrics.pointTimesMs;
+    const acc = seriesAccRef.current;
+    const pts = acc.pointTimesMs;
     const n = pts.length;
-    if (!parsedMetrics.hasData || n === 0) {
+    if (!acc.hasData || n === 0) {
       return {
         ...EMPTY_VIEW_METRICS,
         totalPointsCount: n,
       };
     }
 
-    const firstDataMs = parsedMetrics.firstDataMs;
-    const lastDataMs = parsedMetrics.lastDataMs;
+    const firstDataMs = acc.firstDataMs;
+    const lastDataMs = acc.lastDataMs;
 
     let startIdx = 0;
     let endIdx = n - 1;
@@ -3617,25 +4753,19 @@ function RunDetailPageInner() {
         targetToMs = Math.max(chartTimeRange.fromMs, chartTimeRange.toMs);
       }
 
-      let sIdx = -1;
-      let eIdx = -1;
-      for (let k = 0; k < n; k++) {
-        const t = pts[k];
-        if (!t) continue;
-        if (t >= targetFromMs - 500 && sIdx < 0) sIdx = k;
-        if (t <= targetToMs + 500) eIdx = k;
-      }
+      let sIdx = lowerBoundMs(pts, targetFromMs - 500, 0, n - 1);
+      let eIdx = upperBoundMs(pts, targetToMs + 500, 0, n - 1);
 
-      if (sIdx < 0 || eIdx < sIdx) {
+      if (sIdx >= n || eIdx < 0 || eIdx < sIdx) {
         const mid = (targetFromMs + targetToMs) / 2;
-        let nearest = 0;
-        let bestDist = Infinity;
-        for (let k = 0; k < n; k++) {
-          const d = Math.abs((pts[k] || 0) - mid);
-          if (d < bestDist) {
-            bestDist = d;
-            nearest = k;
-          }
+        const pos = lowerBoundMs(pts, mid, 0, n - 1);
+        let nearest: number;
+        if (pos >= n) {
+          nearest = n - 1;
+        } else if (pos <= 0) {
+          nearest = 0;
+        } else {
+          nearest = Math.abs(pts[pos] - mid) < Math.abs(pts[pos - 1] - mid) ? pos : pos - 1;
         }
         sIdx = Math.max(0, nearest - 1);
         eIdx = Math.min(n - 1, nearest + 1);
@@ -3659,14 +4789,21 @@ function RunDetailPageInner() {
     let visFullLabels: string[];
     let visPhases: string[];
     let visStepSpans: CategoryStepSpan[];
-    let mapSeries: (arr: GrafanaChartSeries[]) => GrafanaChartSeries[];
+    let buildOneSeries: (
+      group: string,
+      label: string,
+      color: string,
+      src: (number | null)[],
+      dashed?: boolean,
+      inLegend?: boolean
+    ) => GrafanaChartSeries;
 
     if (rawVisibleLen <= MAX_WINDOW_POINTS) {
       visPointTimesMs = pts.slice(startIdx, sliceEnd);
-      visFullLabels = parsedMetrics.labels.slice(startIdx, sliceEnd);
-      visPhases = parsedMetrics.phases.slice(startIdx, sliceEnd);
+      visFullLabels = acc.labels.slice(startIdx, sliceEnd);
+      visPhases = acc.phases.slice(startIdx, sliceEnd);
       visStepSpans = [];
-      for (const sp of parsedMetrics.stepSpans) {
+      for (const sp of computedStepSpans) {
         if (sp.toIdx < startIdx || sp.fromIdx > endIdx) continue;
         visStepSpans.push({
           stepNo: sp.stepNo,
@@ -3676,12 +4813,18 @@ function RunDetailPageInner() {
           clippedStart: sp.fromIdx < startIdx,
         });
       }
-      mapSeries = (arr: GrafanaChartSeries[]): GrafanaChartSeries[] =>
-        arr.map((s) => ({
-          ...s,
-          data: s.data.slice(startIdx, sliceEnd),
-          stats: calcSeriesStats(s.data, startIdx, sliceEnd),
-        }));
+      buildOneSeries = (group, label, color, src, dashed, inLegend) => {
+        const skipStats = Boolean(dashed && !inLegend);
+        return {
+          group,
+          label,
+          color,
+          dashed,
+          inLegend,
+          data: src.slice(startIdx, sliceEnd),
+          stats: skipStats ? undefined : calcSeriesStats(src, startIdx, sliceEnd),
+        };
+      };
     } else {
       // Min-max даунсэмплинг до ~902 точек с сохранением экстремумов min/max внутри каждого бакета
       const innerLen = rawVisibleLen - 2;
@@ -3694,8 +4837,8 @@ function RunDetailPageInner() {
       visPhases = new Array<string>(outLen);
 
       visPointTimesMs[0] = pts[startIdx];
-      visFullLabels[0] = parsedMetrics.labels[startIdx];
-      visPhases[0] = parsedMetrics.phases[startIdx];
+      visFullLabels[0] = acc.labels[startIdx];
+      visPhases[0] = acc.phases[startIdx];
 
       for (let b = 0; b < numBuckets; b++) {
         const bStart = startIdx + 1 + Math.floor((b * innerLen) / numBuckets);
@@ -3705,16 +4848,16 @@ function RunDetailPageInner() {
         const slot0 = 1 + 2 * b;
         const slot1 = slot0 + 1;
         visPointTimesMs[slot0] = pts[bStart];
-        visFullLabels[slot0] = parsedMetrics.labels[bStart];
-        visPhases[slot0] = parsedMetrics.phases[bStart];
+        visFullLabels[slot0] = acc.labels[bStart];
+        visPhases[slot0] = acc.phases[bStart];
         visPointTimesMs[slot1] = pts[lastInBucket];
-        visFullLabels[slot1] = parsedMetrics.labels[lastInBucket];
-        visPhases[slot1] = parsedMetrics.phases[lastInBucket];
+        visFullLabels[slot1] = acc.labels[lastInBucket];
+        visPhases[slot1] = acc.phases[lastInBucket];
       }
 
       visPointTimesMs[outLen - 1] = pts[endIdx];
-      visFullLabels[outLen - 1] = parsedMetrics.labels[endIdx];
-      visPhases[outLen - 1] = parsedMetrics.phases[endIdx];
+      visFullLabels[outLen - 1] = acc.labels[endIdx];
+      visPhases[outLen - 1] = acc.phases[endIdx];
 
       const mapOrigToOut = (origIdx: number, isEnd: boolean): number => {
         if (origIdx <= startIdx) return 0;
@@ -3725,7 +4868,7 @@ function RunDetailPageInner() {
       };
 
       visStepSpans = [];
-      for (const sp of parsedMetrics.stepSpans) {
+      for (const sp of computedStepSpans) {
         if (sp.toIdx < startIdx || sp.fromIdx > endIdx) continue;
         visStepSpans.push({
           stepNo: sp.stepNo,
@@ -3736,48 +4879,86 @@ function RunDetailPageInner() {
         });
       }
 
-      mapSeries = (arr: GrafanaChartSeries[]): GrafanaChartSeries[] =>
-        arr.map((s) => {
-          const src = s.data;
-          const out = new Array<number | null>(outLen);
-          out[0] = src[startIdx] ?? null;
-          for (let b = 0; b < numBuckets; b++) {
-            const [bStart, bEnd] = bucketRanges[b];
-            let minVal = 0;
-            let minIdx = -1;
-            let maxVal = 0;
-            let maxIdx = -1;
-            for (let k = bStart; k < bEnd; k++) {
-              const v = src[k];
-              if (v === null || v === undefined || !Number.isFinite(v)) continue;
-              if (minIdx < 0 || v < minVal) {
-                minVal = v;
-                minIdx = k;
-              }
-              if (maxIdx < 0 || v > maxVal) {
-                maxVal = v;
-                maxIdx = k;
-              }
+      buildOneSeries = (group, label, color, src, dashed, inLegend) => {
+        const out = new Array<number | null>(outLen);
+        out[0] = src[startIdx] ?? null;
+        for (let b = 0; b < numBuckets; b++) {
+          const [bStart, bEnd] = bucketRanges[b];
+          let minVal = 0;
+          let minIdx = -1;
+          let maxVal = 0;
+          let maxIdx = -1;
+          for (let k = bStart; k < bEnd; k++) {
+            const v = src[k];
+            if (v === null || v === undefined || !Number.isFinite(v)) continue;
+            if (minIdx < 0 || v < minVal) {
+              minVal = v;
+              minIdx = k;
             }
-            const slot0 = 1 + 2 * b;
-            if (minIdx < 0) {
-              out[slot0] = null;
-              out[slot0 + 1] = null;
-            } else if (minIdx <= maxIdx) {
-              out[slot0] = minVal;
-              out[slot0 + 1] = maxVal;
-            } else {
-              out[slot0] = maxVal;
-              out[slot0 + 1] = minVal;
+            if (maxIdx < 0 || v > maxVal) {
+              maxVal = v;
+              maxIdx = k;
             }
           }
-          out[outLen - 1] = src[endIdx] ?? null;
-          return {
-            ...s,
-            data: out,
-            stats: calcSeriesStats(src, startIdx, sliceEnd),
-          };
-        });
+          const slot0 = 1 + 2 * b;
+          if (minIdx < 0) {
+            out[slot0] = null;
+            out[slot0 + 1] = null;
+          } else if (minIdx <= maxIdx) {
+            out[slot0] = minVal;
+            out[slot0 + 1] = maxVal;
+          } else {
+            out[slot0] = maxVal;
+            out[slot0 + 1] = minVal;
+          }
+        }
+        out[outLen - 1] = src[endIdx] ?? null;
+        const skipStats = Boolean(dashed && !inLegend);
+        return {
+          group,
+          label,
+          color,
+          dashed,
+          inLegend,
+          data: out,
+          stats: skipStats ? undefined : calcSeriesStats(src, startIdx, sliceEnd),
+        };
+      };
+    }
+
+    let rateSeries: GrafanaChartSeries[] = EMPTY_SERIES_ARR;
+    let pctSeries: GrafanaChartSeries[] = EMPTY_SERIES_ARR;
+    let iterSeries: GrafanaChartSeries[] = EMPTY_SERIES_ARR;
+    let errSeries: GrafanaChartSeries[] = EMPTY_SERIES_ARR;
+    let vusSeries: GrafanaChartSeries[] = EMPTY_SERIES_ARR;
+    let dropSeries: GrafanaChartSeries[] = EMPTY_SERIES_ARR;
+
+    if (tab === 'metrics') {
+      rateSeries = [];
+      pctSeries = [];
+      iterSeries = [];
+      errSeries = [];
+      acc.opOrder.forEach((op, i) => {
+        const col = PALETTE[i % PALETTE.length];
+        const pN = acc.pctNByOp.get(op) || 95;
+        rateSeries.push(buildOneSeries(op, `${op} факт`, col, acc.rateActual.get(op)!));
+        rateSeries.push(buildOneSeries(op, `${op} план`, col, acc.rateTarget.get(op)!, true));
+        pctSeries.push(buildOneSeries(op, `${op} p${pN}`, col, acc.pctVal.get(op)!));
+        pctSeries.push(buildOneSeries(op, `${op} SLA`, col, acc.pctSla.get(op)!, true));
+        iterSeries.push(buildOneSeries(op, `${op} p${pN}`, col, acc.iterVal.get(op)!));
+        errSeries.push(buildOneSeries(op, op, col, acc.errVal.get(op)!));
+        errSeries.push(buildOneSeries(op, `${op} порог`, col, acc.errMax.get(op)!, true));
+      });
+    } else if (tab === 'system') {
+      vusSeries = [
+        buildOneSeries('Задействовано', 'Задействовано', '#6366f1', acc.vusActual, false, true),
+        buildOneSeries('Максимум', 'Максимум', '#10b981', acc.vusMax, true, true),
+      ];
+      dropSeries = [];
+      acc.opOrder.forEach((op, i) => {
+        const col = PALETTE[i % PALETTE.length];
+        dropSeries.push(buildOneSeries(op, op, col, acc.dropRate.get(op)!));
+      });
     }
 
     const visFromMs = visPointTimesMs[0] || firstDataMs;
@@ -3786,9 +4967,20 @@ function RunDetailPageInner() {
     const sameDay =
       visFromMs > 0 &&
       visToMs > 0 &&
-      new Date(visFromMs).toDateString() === new Date(visToMs).toDateString();
+      (() => {
+        const d0 = new Date(visFromMs);
+        const d1 = new Date(visToMs);
+        return (
+          d0.getFullYear() === d1.getFullYear() &&
+          d0.getMonth() === d1.getMonth() &&
+          d0.getDate() === d1.getDate()
+        );
+      })();
     const axisLabels = sameDay
-      ? visPointTimesMs.map((t, i) => (t > 0 ? new Date(t).toTimeString().slice(0, 8) : visFullLabels[i] || ''))
+      ? visPointTimesMs.map((t, i) => {
+          const full = visFullLabels[i] || '';
+          return full.length >= 14 ? full.slice(6) : t > 0 ? fmtClockTimeSec(t) : full;
+        })
       : visFullLabels;
 
     return {
@@ -3797,12 +4989,12 @@ function RunDetailPageInner() {
       pointTimesMs: visPointTimesMs,
       phases: visPhases,
       stepSpans: visStepSpans,
-      rateSeries: mapSeries(parsedMetrics.rateSeries),
-      pctSeries: mapSeries(parsedMetrics.pctSeries),
-      iterSeries: mapSeries(parsedMetrics.iterSeries),
-      errSeries: mapSeries(parsedMetrics.errSeries),
-      vusSeries: mapSeries(parsedMetrics.vusSeries),
-      dropSeries: mapSeries(parsedMetrics.dropSeries),
+      rateSeries,
+      pctSeries,
+      iterSeries,
+      errSeries,
+      vusSeries,
+      dropSeries,
       firstDataMs,
       lastDataMs,
       visibleFromMs: visFromMs,
@@ -3811,7 +5003,8 @@ function RunDetailPageInner() {
       totalPointsCount: n,
       isZoomed,
     };
-  }, [isChartsTab, parsedMetrics, chartTimeRange, detail?.steps, detail?.run?.live]);
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [tab, isChartsTab, metricsTick.version, computedStepSpans, chartTimeRange, detail?.steps, detail?.run?.live]);
 
   const viewMetricsRef = useRef(viewMetrics);
   viewMetricsRef.current = viewMetrics;
@@ -3946,7 +5139,7 @@ function RunDetailPageInner() {
     [applyNextChartTimeRange]
   );
 
-  const rawLogLines: any[] = logsData?.lines || [];
+  const rawLogLines: any[] = logsData?.lines || EMPTY_STEPS;
   const allLogLines = useMemo<any[]>(() => {
     if (!clearedAtKey) return rawLogLines;
     if (clearedAtKey.afterId > 0) {
@@ -3968,29 +5161,87 @@ function RunDetailPageInner() {
     }
     return rawLogLines;
   }, [rawLogLines, clearedAtKey]);
+
   const logCounts = useMemo(() => {
     const c = { all: allLogLines.length, ERROR: 0, WARN: 0, INFO: 0, DEBUG: 0 };
     for (const l of allLogLines) {
-      const lv = normalizeLogLevel(l);
+      const lv: 'ERROR' | 'WARN' | 'INFO' | 'DEBUG' = l._normLevel || normalizeLogLevel(l);
       c[lv]++;
     }
     return c;
   }, [allLogLines]);
 
   const filteredLogs = useMemo(() => {
-    const q = logSearch.trim().toLowerCase();
+    const q = deferredLogSearch.trim().toLowerCase();
+    if (!logLevel && !q) return allLogLines;
     return allLogLines.filter((l) => {
-      if (logLevel && normalizeLogLevel(l) !== logLevel) return false;
-      if (q && !String(l.line || '').toLowerCase().includes(q)) return false;
+      if (logLevel && (l._normLevel || normalizeLogLevel(l)) !== logLevel) return false;
+      if (q) {
+        const lower = typeof l._lower === 'string' ? l._lower : String(l.line || '').toLowerCase();
+        if (!lower.includes(q)) return false;
+      }
       return true;
     });
-  }, [allLogLines, logLevel, logSearch]);
+  }, [allLogLines, logLevel, deferredLogSearch]);
 
   const hiddenEarlierLogsCount = Math.max(0, filteredLogs.length - visibleLogLimit);
   const visibleLogs = useMemo(
     () => (hiddenEarlierLogsCount > 0 ? filteredLogs.slice(hiddenEarlierLogsCount) : filteredLogs),
     [filteredLogs, hiddenEarlierLogsCount]
   );
+
+  const studioBaseStartIso = resData?.reportWindow?.baseStart || detail?.run?.plannedStartAt || detail?.run?.startedAt;
+  const studioBaseEndIso = resData?.reportWindow?.baseEnd || detail?.run?.finishedAt;
+  const studioBaseStartMs = studioBaseStartIso
+    ? new Date(studioBaseStartIso).getTime()
+    : metricsTick.firstDataMs || Date.now() - 600_000;
+  const studioBaseEndMs = studioBaseEndIso
+    ? new Date(studioBaseEndIso).getTime()
+    : metricsTick.lastDataMs > studioBaseStartMs
+      ? metricsTick.lastDataMs
+      : Date.now();
+  const studioWarmupSec = Math.max(0, Number(resData?.warmupSec ?? detail?.snapshot?.warmup?.sec ?? 0));
+
+  const studioSteps = useMemo<ExportStudioStepInfo[]>(() => {
+    const raw = Array.isArray(detail?.steps) ? detail.steps : EMPTY_STEPS;
+    if (raw.length === 0) return [];
+    const isLive = Boolean(detail?.run?.live);
+    return raw
+      .map((s: any) => {
+        const rampStartMs = s.rampStartAt ? new Date(s.rampStartAt).getTime() : 0;
+        const holdStartMs = s.holdStartAt ? new Date(s.holdStartAt).getTime() : rampStartMs;
+        const holdEndMs =
+          !s.holdEndAt && isLive ? studioBaseEndMs : s.holdEndAt ? new Date(s.holdEndAt).getTime() : 0;
+        if (!holdStartMs || !holdEndMs || holdEndMs <= (rampStartMs || holdStartMs)) return null;
+        return {
+          stepNo: s.stepNo,
+          label: s.label || `Ступень ${s.stepNo}`,
+          levelPct: s.levelPct,
+          rampStartMs: rampStartMs || holdStartMs,
+          holdStartMs,
+          holdEndMs,
+        };
+      })
+      .filter(Boolean) as ExportStudioStepInfo[];
+  }, [detail?.steps, detail?.run?.live, studioBaseEndMs]);
+
+  const rawStudioChartsSource: any[] = resData?.charts?.length
+    ? resData.charts
+    : (resData as any)?.chartsMeta || EMPTY_STEPS;
+  const studioCharts = useMemo<ExportStudioChartInfo[]>(
+    () =>
+      rawStudioChartsSource.map((c: any) => ({
+        title: String(c.title || ''),
+        category: String(c.category || 'custom'),
+      })),
+    [rawStudioChartsSource]
+  );
+
+  const formattedK6Config = useMemo(() => {
+    if (tab !== 'params') return '';
+    const cfg = detail?.k6Config;
+    return typeof cfg === 'string' ? cfg : JSON.stringify(cfg || {}, null, 2);
+  }, [tab, detail?.k6Config]);
 
   if (isLoading || !detail) return <Spinner label="Загрузка запуска…" />;
 
@@ -4002,7 +5253,6 @@ function RunDetailPageInner() {
     grafanaUrl,
     envRows = [],
     customChecksConfig = [],
-    k6Config,
   } = detail;
 
   const st = runStatusMeta(run.status, run.thresholdsFailed);
@@ -4068,7 +5318,7 @@ function RunDetailPageInner() {
   };
 
   // Текст фазы на вкладке «Метрики»
-  const lastM = parsedMetrics.lastPoint;
+  const lastM = metricsTick.lastPoint;
   const useAllRange = metricRange === 'all' && lastM?.rowsAll;
   const currentTableRows: any[] = lastM ? (useAllRange ? lastM.rowsAll : lastM.rows || []) : [];
   const currentCustomChecks: any[] = Array.isArray(lastM?.customChecks) ? lastM.customChecks : [];
@@ -4114,39 +5364,6 @@ function RunDetailPageInner() {
     : lastM?.vus != null && Number.isFinite(Number(lastM.vus))
       ? Math.round(Number(lastM.vus))
       : null;
-
-  const studioBaseStartIso = resData?.reportWindow?.baseStart || run.plannedStartAt || run.startedAt;
-  const studioBaseEndIso = resData?.reportWindow?.baseEnd || run.finishedAt;
-  const studioBaseStartMs = studioBaseStartIso
-    ? new Date(studioBaseStartIso).getTime()
-    : parsedMetrics.firstDataMs || Date.now() - 600_000;
-  const studioBaseEndMs = studioBaseEndIso
-    ? new Date(studioBaseEndIso).getTime()
-    : parsedMetrics.lastDataMs > studioBaseStartMs
-      ? parsedMetrics.lastDataMs
-      : Date.now();
-  const studioWarmupSec = Math.max(0, Number(resData?.warmupSec ?? snapshot?.warmup?.sec ?? 0));
-  const studioSteps: ExportStudioStepInfo[] = (Array.isArray(detail?.steps) ? detail.steps : [])
-    .map((s: any) => {
-      const rampStartMs = s.rampStartAt ? new Date(s.rampStartAt).getTime() : 0;
-      const holdStartMs = s.holdStartAt ? new Date(s.holdStartAt).getTime() : rampStartMs;
-      const holdEndMs =
-        !s.holdEndAt && run.live ? studioBaseEndMs : s.holdEndAt ? new Date(s.holdEndAt).getTime() : 0;
-      if (!holdStartMs || !holdEndMs || holdEndMs <= (rampStartMs || holdStartMs)) return null;
-      return {
-        stepNo: s.stepNo,
-        label: s.label || `Ступень ${s.stepNo}`,
-        levelPct: s.levelPct,
-        rampStartMs: rampStartMs || holdStartMs,
-        holdStartMs,
-        holdEndMs,
-      };
-    })
-    .filter(Boolean) as ExportStudioStepInfo[];
-  const studioCharts: ExportStudioChartInfo[] = allReportCharts.map((c: any) => ({
-    title: String(c.title || ''),
-    category: String(c.category || 'custom'),
-  }));
 
   const resStepsList: any[] = resData?.data?.steps || [];
   const resExecutedCount = resStepsList.filter((s) => s.status !== 'NOT_RUN').length;
@@ -5156,7 +6373,7 @@ function RunDetailPageInner() {
           )}
 
           {/* Панель диапазона времени (как в Grafana) + 4 живых графика */}
-          {parsedMetrics.hasData && (
+          {metricsTick.hasData && (
             <div className="space-y-3">
               <ChartTimeRangeToolbar
                 chartTimeRange={chartTimeRange}
@@ -5176,7 +6393,7 @@ function RunDetailPageInner() {
                 onZoomBack={handleChartZoomBack}
                 onZoomOut2x={handleChartZoomOut2x}
                 onPan={handleChartPan}
-                onExportRange={(fromMs, toMs) => openExportStudio('docx', { fromMs, toMs })}
+                onExportRange={handleExportChartRange}
               />
 
               <div className="grid grid-cols-1 xl:grid-cols-2 gap-4">
@@ -5189,7 +6406,7 @@ function RunDetailPageInner() {
                   pointTimesMs={viewMetrics.pointTimesMs}
                   phases={viewMetrics.phases}
                   stepSpans={viewMetrics.stepSpans}
-                  totalRunStepsCount={parsedMetrics.totalStepsCount}
+                  totalRunStepsCount={totalRunStepsCount}
                   series={viewMetrics.rateSeries}
                   selectedOps={selectedOps}
                   onToggleOp={handleToggleOp}
@@ -5207,7 +6424,7 @@ function RunDetailPageInner() {
                   pointTimesMs={viewMetrics.pointTimesMs}
                   phases={viewMetrics.phases}
                   stepSpans={viewMetrics.stepSpans}
-                  totalRunStepsCount={parsedMetrics.totalStepsCount}
+                  totalRunStepsCount={totalRunStepsCount}
                   series={viewMetrics.pctSeries}
                   selectedOps={selectedOps}
                   onToggleOp={handleToggleOp}
@@ -5225,7 +6442,7 @@ function RunDetailPageInner() {
                   pointTimesMs={viewMetrics.pointTimesMs}
                   phases={viewMetrics.phases}
                   stepSpans={viewMetrics.stepSpans}
-                  totalRunStepsCount={parsedMetrics.totalStepsCount}
+                  totalRunStepsCount={totalRunStepsCount}
                   series={viewMetrics.iterSeries}
                   selectedOps={selectedOps}
                   onToggleOp={handleToggleOp}
@@ -5243,7 +6460,7 @@ function RunDetailPageInner() {
                   pointTimesMs={viewMetrics.pointTimesMs}
                   phases={viewMetrics.phases}
                   stepSpans={viewMetrics.stepSpans}
-                  totalRunStepsCount={parsedMetrics.totalStepsCount}
+                  totalRunStepsCount={totalRunStepsCount}
                   series={viewMetrics.errSeries}
                   selectedOps={selectedOps}
                   onToggleOp={handleToggleOp}
@@ -5261,7 +6478,7 @@ function RunDetailPageInner() {
       {/* ==================== Вкладка 2: Системные метрики ==================== */}
       {tab === 'system' && (
         <div className="space-y-3">
-          {!parsedMetrics.hasData ? (
+          {!metricsTick.hasData ? (
             <Card className="p-8 text-center text-xs text-slate-400">Ожидание данных из Prometheus…</Card>
           ) : (
             <div className="space-y-3">
@@ -5283,7 +6500,7 @@ function RunDetailPageInner() {
                 onZoomBack={handleChartZoomBack}
                 onZoomOut2x={handleChartZoomOut2x}
                 onPan={handleChartPan}
-                onExportRange={(fromMs, toMs) => openExportStudio('docx', { fromMs, toMs })}
+                onExportRange={handleExportChartRange}
               />
 
               <div className="grid grid-cols-1 xl:grid-cols-2 gap-4">
@@ -5296,7 +6513,7 @@ function RunDetailPageInner() {
                   pointTimesMs={viewMetrics.pointTimesMs}
                   phases={viewMetrics.phases}
                   stepSpans={viewMetrics.stepSpans}
-                  totalRunStepsCount={parsedMetrics.totalStepsCount}
+                  totalRunStepsCount={totalRunStepsCount}
                   series={viewMetrics.vusSeries}
                   selectable={false}
                   selectedOps={null}
@@ -5313,7 +6530,7 @@ function RunDetailPageInner() {
                   pointTimesMs={viewMetrics.pointTimesMs}
                   phases={viewMetrics.phases}
                   stepSpans={viewMetrics.stepSpans}
-                  totalRunStepsCount={parsedMetrics.totalStepsCount}
+                  totalRunStepsCount={totalRunStepsCount}
                   series={viewMetrics.dropSeries}
                   selectedOps={selectedOps}
                   onToggleOp={handleToggleOp}
@@ -5423,8 +6640,6 @@ function RunDetailPageInner() {
               }, 0);
 
               const isWindowShifted = repStartOffsetSec !== 0 || repEndOffsetSec !== 0;
-              const hasPendingWindowChanges =
-                draftStartOffsetSec !== repStartOffsetSec || draftEndOffsetSec !== repEndOffsetSec;
               const isCustomReportSetup = Boolean(
                 repCustomTitle.trim() ||
                   Object.values(repSections).some((v) => v === false) ||
@@ -5438,29 +6653,6 @@ function RunDetailPageInner() {
               const baseEndMs = baseEndIso ? new Date(baseEndIso).getTime() : Date.now();
               const baseSpanSec = baseStartMs > 0 ? Math.max(15, Math.round((baseEndMs - baseStartMs) / 1000)) : 600;
               const warmSecNum = Math.max(0, Number(resData?.warmupSec || 0));
-
-              const effDraftStartMs = baseStartMs > 0 ? baseStartMs + draftStartOffsetSec * 1000 : 0;
-              const effDraftEndMs = baseStartMs > 0 ? baseEndMs + draftEndOffsetSec * 1000 : 0;
-              const effDraftDurationSec = Math.max(15, baseSpanSec + draftEndOffsetSec - draftStartOffsetSec);
-
-              const marginSec = Math.max(60, Math.round(baseSpanSec * 0.15));
-              const computedTrackMinSec = Math.min(-marginSec, draftStartOffsetSec - 60);
-              const computedTrackMaxSec = Math.max(baseSpanSec + marginSec, baseSpanSec + draftEndOffsetSec + 60);
-              const trackMinSec = frozenReportTrackRef.current ? frozenReportTrackRef.current.minSec : computedTrackMinSec;
-              const trackMaxSec = frozenReportTrackRef.current ? frozenReportTrackRef.current.maxSec : computedTrackMaxSec;
-              const trackSpanSec = Math.max(30, trackMaxSec - trackMinSec);
-              const sliderStepSec = baseSpanSec <= 300 ? 5 : baseSpanSec <= 1800 ? 15 : baseSpanSec <= 7200 ? 30 : 60;
-
-              const toTrackPct = (posFromStartSec: number) =>
-                Math.max(0, Math.min(100, ((posFromStartSec - trackMinSec) / trackSpanSec) * 100));
-
-              const startPosSec = draftStartOffsetSec;
-              const endPosSec = baseSpanSec + draftEndOffsetSec;
-              const startPct = toTrackPct(startPosSec);
-              const endPct = toTrackPct(endPosSec);
-              const runZeroPct = toTrackPct(0);
-              const runEndPct = toTrackPct(baseSpanSec);
-              const warmEndPct = toTrackPct(Math.min(baseSpanSec, warmSecNum));
 
               const rawRunSteps: any[] = Array.isArray(detail?.steps) ? detail.steps : [];
               const stepPresets = rawRunSteps
@@ -5477,14 +6669,7 @@ function RunDetailPageInner() {
                     holdEndSec: Math.round((he - baseStartMs) / 1000),
                   };
                 })
-                .filter(Boolean) as {
-                stepNo: number;
-                label: string;
-                sOff: number;
-                eOff: number;
-                holdStartSec: number;
-                holdEndSec: number;
-              }[];
+                .filter(Boolean) as ReportStepWindowPreset[];
 
               return (
                 <>
@@ -5736,459 +6921,23 @@ function RunDetailPageInner() {
 
                   {/* Интерактивная панель сдвига начала и конца для формирования отчёта */}
                   {reportWindowOpen && baseStartMs > 0 && (
-                    <Card className="p-3.5 space-y-3 border-l-3 border-l-indigo-500">
-                      <div className="flex flex-wrap items-center justify-between gap-2">
-                        <div className="flex flex-wrap items-center gap-2">
-                          <span className="text-xs font-semibold text-slate-900 dark:text-slate-100 flex items-center gap-1.5">
-                            <Clock className="h-3.5 w-3.5 text-indigo-600 dark:text-indigo-400" />
-                            Временной диапазон расчёта таблиц и графиков
-                          </span>
-                          <Badge variant={draftStartOffsetSec !== 0 || draftEndOffsetSec !== 0 ? 'info' : 'default'}>
-                            {fmtHumanWindowRange(effDraftStartMs, effDraftEndMs)} · {fmtSpan(effDraftDurationSec)}
-                          </Badge>
-                          {hasPendingWindowChanges && (
-                            <Badge variant="warning">Нажмите «Применить границы» для пересчёта</Badge>
-                          )}
-                        </div>
-                        <div className="flex items-center gap-1.5">
-                          {(draftStartOffsetSec !== 0 || draftEndOffsetSec !== 0) && (
-                            <Button variant="ghost" size="xs" onClick={() => updateDraftWindowOffsets(0, 0)}>
-                              <RotateCcw className="h-3.5 w-3.5" />
-                              Весь прогон
-                            </Button>
-                          )}
-                          <Button variant="ghost" size="xs" onClick={() => setReportWindowOpen(false)}>
-                            Свернуть
-                          </Button>
-                        </div>
-                      </div>
-
-                      {!resData.terminal && (
-                        <div className="rounded-lg border border-amber-200 dark:border-amber-500/40 bg-amber-50/80 dark:bg-amber-950/30 px-3 py-2 text-[11px] text-amber-900 dark:text-amber-200 flex items-center gap-2">
-                          <AlertTriangle className="h-3.5 w-3.5 text-amber-600 dark:text-amber-400 shrink-0" />
-                          <span>
-                            Пока тест выполняется, окно с отрицательным сдвигом конца (или пресет ступени) действует как{' '}
-                            <strong>временный предпросмотр</strong> и не сохраняется в постоянный конфиг отчёта до завершения прогона.
-                          </span>
-                        </div>
-                      )}
-
-                      {/* Визуальная шкала прогона с двумя независимыми ползунками */}
-                      <div className="px-2 pt-2 pb-1">
-                        <div
-                          className="relative h-7 select-none touch-none flex items-center"
-                          onPointerDown={(e) => {
-                            if ((e.target as HTMLElement).dataset.handle) return;
-                            const rect = e.currentTarget.getBoundingClientRect();
-                            if (rect.width <= 0) return;
-                            const frac = Math.max(0, Math.min(1, (e.clientX - rect.left) / rect.width));
-                            const rawSec = Math.round((trackMinSec + frac * trackSpanSec) / sliderStepSec) * sliderStepSec;
-                            const distStart = Math.abs(rawSec - startPosSec);
-                            const distEnd = Math.abs(rawSec - endPosSec);
-                            if (distStart <= distEnd) {
-                              const nextS = Math.min(rawSec, endPosSec - 15);
-                              updateDraftWindowOffsets(nextS, draftEndOffsetSec);
-                            } else {
-                              const nextE = Math.max(rawSec, startPosSec + 15) - baseSpanSec;
-                              updateDraftWindowOffsets(draftStartOffsetSec, nextE);
-                            }
-                          }}
-                        >
-                          {/* Базовая дорожка (включая поля до старта и после финиша) */}
-                          <div className="relative w-full h-2.5 rounded-full bg-slate-200/80 dark:bg-slate-800 overflow-hidden">
-                            {/* Естественный интервал самого прогона [0 .. baseSpanSec] */}
-                            <div
-                              className="absolute top-0 bottom-0 bg-slate-300/70 dark:bg-slate-700/80"
-                              style={{ left: `${runZeroPct}%`, width: `${Math.max(0, runEndPct - runZeroPct)}%` }}
-                            />
-                            {/* Зона прогрева */}
-                            {warmSecNum > 0 && (
-                              <div
-                                className="absolute top-0 bottom-0 bg-amber-300/60 dark:bg-amber-600/40"
-                                style={{ left: `${runZeroPct}%`, width: `${Math.max(0, warmEndPct - runZeroPct)}%` }}
-                                title={`Прогрев (${fmtSpan(warmSecNum)})`}
-                              />
-                            )}
-                            {/* Границы ступеней */}
-                            {stepPresets.map((sp) => (
-                              <div
-                                key={sp.stepNo}
-                                className="absolute top-0 bottom-0 border-l border-slate-500/40 dark:border-slate-400/40"
-                                style={{ left: `${toTrackPct(sp.holdStartSec)}%` }}
-                              />
-                            ))}
-                            {/* Выбранное (черновое) окно отчёта */}
-                            <div
-                              className={`absolute top-0 bottom-0 ${
-                                hasPendingWindowChanges
-                                  ? 'bg-amber-500/80 dark:bg-amber-400/75'
-                                  : 'bg-indigo-500/80 dark:bg-indigo-500/75'
-                              }`}
-                              style={{ left: `${startPct}%`, width: `${Math.max(0.5, endPct - startPct)}%` }}
-                            />
-                          </div>
-
-                          {/* Левый ползунок: Начало */}
-                          <button
-                            type="button"
-                            data-handle="start"
-                            aria-label="Сдвиг начала отчёта"
-                            style={{ left: `${startPct}%` }}
-                            onPointerDown={(e) => {
-                              e.stopPropagation();
-                              const btn = e.currentTarget;
-                              const parent = btn.parentElement;
-                              if (!parent) return;
-                              btn.setPointerCapture(e.pointerId);
-                              const fixedMin = trackMinSec;
-                              const fixedMax = trackMaxSec;
-                              const fixedSpan = trackSpanSec;
-                              frozenReportTrackRef.current = { minSec: fixedMin, maxSec: fixedMax };
-                              let latestS = draftStartOffsetSec;
-                              const onMove = (ev: PointerEvent) => {
-                                const rect = parent.getBoundingClientRect();
-                                if (rect.width <= 0) return;
-                                const frac = Math.max(0, Math.min(1, (ev.clientX - rect.left) / rect.width));
-                                const snapped =
-                                  Math.round((fixedMin + frac * fixedSpan) / sliderStepSec) * sliderStepSec;
-                                latestS = Math.min(snapped, baseSpanSec + draftEndOffsetSec - 15);
-                                setDraftStartOffsetSec(latestS);
-                              };
-                              const onUp = (ev: PointerEvent) => {
-                                frozenReportTrackRef.current = null;
-                                btn.releasePointerCapture(ev.pointerId);
-                                btn.removeEventListener('pointermove', onMove);
-                                btn.removeEventListener('pointerup', onUp);
-                                btn.removeEventListener('pointercancel', onUp);
-                                updateDraftWindowOffsets(latestS, draftEndOffsetSec);
-                              };
-                              btn.addEventListener('pointermove', onMove);
-                              btn.addEventListener('pointerup', onUp);
-                              btn.addEventListener('pointercancel', onUp);
-                            }}
-                            onKeyDown={(e) => {
-                              if (e.key === 'ArrowLeft' || e.key === 'ArrowRight') {
-                                e.preventDefault();
-                                const delta = (e.key === 'ArrowRight' ? 1 : -1) * (e.shiftKey ? 60 : 15);
-                                updateDraftWindowOffsets(draftStartOffsetSec + delta, draftEndOffsetSec);
-                              }
-                            }}
-                            className="absolute -translate-x-1/2 h-5 w-3.5 rounded-md border-2 border-indigo-600 bg-white dark:bg-slate-900 shadow-sm cursor-ew-resize hover:scale-110 transition-transform focus:outline-none focus:ring-2 focus:ring-indigo-400"
-                            title={`Начало отчёта: ${fmtTimeOnly(new Date(effDraftStartMs).toISOString())} (${fmtSignedOffset(draftStartOffsetSec)})`}
-                          />
-
-                          {/* Правый ползунок: Конец */}
-                          <button
-                            type="button"
-                            data-handle="end"
-                            aria-label="Сдвиг конца отчёта"
-                            style={{ left: `${endPct}%` }}
-                            onPointerDown={(e) => {
-                              e.stopPropagation();
-                              const btn = e.currentTarget;
-                              const parent = btn.parentElement;
-                              if (!parent) return;
-                              btn.setPointerCapture(e.pointerId);
-                              const fixedMin = trackMinSec;
-                              const fixedMax = trackMaxSec;
-                              const fixedSpan = trackSpanSec;
-                              frozenReportTrackRef.current = { minSec: fixedMin, maxSec: fixedMax };
-                              let latestE = draftEndOffsetSec;
-                              const onMove = (ev: PointerEvent) => {
-                                const rect = parent.getBoundingClientRect();
-                                if (rect.width <= 0) return;
-                                const frac = Math.max(0, Math.min(1, (ev.clientX - rect.left) / rect.width));
-                                const snapped =
-                                  Math.round((fixedMin + frac * fixedSpan) / sliderStepSec) * sliderStepSec;
-                                const clampedPos = Math.max(snapped, draftStartOffsetSec + 15);
-                                latestE = clampedPos - baseSpanSec;
-                                setDraftEndOffsetSec(latestE);
-                              };
-                              const onUp = (ev: PointerEvent) => {
-                                frozenReportTrackRef.current = null;
-                                btn.releasePointerCapture(ev.pointerId);
-                                btn.removeEventListener('pointermove', onMove);
-                                btn.removeEventListener('pointerup', onUp);
-                                btn.removeEventListener('pointercancel', onUp);
-                                updateDraftWindowOffsets(draftStartOffsetSec, latestE);
-                              };
-                              btn.addEventListener('pointermove', onMove);
-                              btn.addEventListener('pointerup', onUp);
-                              btn.addEventListener('pointercancel', onUp);
-                            }}
-                            onKeyDown={(e) => {
-                              if (e.key === 'ArrowLeft' || e.key === 'ArrowRight') {
-                                e.preventDefault();
-                                const delta = (e.key === 'ArrowRight' ? 1 : -1) * (e.shiftKey ? 60 : 15);
-                                updateDraftWindowOffsets(draftStartOffsetSec, draftEndOffsetSec + delta);
-                              }
-                            }}
-                            className="absolute -translate-x-1/2 h-5 w-3.5 rounded-md border-2 border-indigo-600 bg-white dark:bg-slate-900 shadow-sm cursor-ew-resize hover:scale-110 transition-transform focus:outline-none focus:ring-2 focus:ring-indigo-400"
-                            title={`Конец отчёта: ${fmtTimeOnly(new Date(effDraftEndMs).toISOString())} (${fmtSignedOffset(draftEndOffsetSec)})`}
-                          />
-                        </div>
-
-                        <div className="flex flex-wrap items-center justify-between gap-2 text-[11px] text-slate-500 dark:text-slate-400 mt-1 tabular-nums">
-                          <span>Старт теста: {fmtTimeOnly(new Date(baseStartMs).toISOString())}</span>
-                          <span className="font-medium text-indigo-700 dark:text-indigo-300">
-                            {hasPendingWindowChanges ? (
-                              <>
-                                Текущий отчёт:{' '}
-                                {fmtTimeOnly(new Date(baseStartMs + repStartOffsetSec * 1000).toISOString())} –{' '}
-                                {fmtTimeOnly(new Date(baseEndMs + repEndOffsetSec * 1000).toISOString())}
-                                {' → '}
-                                <strong className="text-amber-700 dark:text-amber-300">
-                                  Новое окно: {fmtTimeOnly(new Date(effDraftStartMs).toISOString())} –{' '}
-                                  {fmtTimeOnly(new Date(effDraftEndMs).toISOString())} ({fmtSpan(effDraftDurationSec)})
-                                </strong>
-                              </>
-                            ) : (
-                              <>
-                                Выбрано: {fmtTimeOnly(new Date(effDraftStartMs).toISOString())} –{' '}
-                                {fmtTimeOnly(new Date(effDraftEndMs).toISOString())} ({fmtSpan(effDraftDurationSec)})
-                              </>
-                            )}
-                          </span>
-                          <span>Финиш теста: {fmtTimeOnly(new Date(baseEndMs).toISOString())}</span>
-                        </div>
-                      </div>
-
-                      {/* Понятный выбор даты и времени От / До (без технических отрицательных смещений) */}
-                      <div className="grid grid-cols-1 lg:grid-cols-2 gap-3 pt-2 border-t border-slate-100 dark:border-[#1e283c]">
-                        <div className="space-y-1.5">
-                          <div className="flex items-center justify-between text-xs">
-                            <span className="text-[11px] font-semibold uppercase tracking-wider text-slate-600 dark:text-slate-300">
-                              От (начало окна)
-                            </span>
-                            {draftStartOffsetSec !== 0 ? (
-                              <button
-                                type="button"
-                                onClick={() => updateDraftWindowOffsets(0, draftEndOffsetSec)}
-                                className="text-[11px] tabular-nums text-indigo-600 dark:text-indigo-400 hover:underline cursor-pointer"
-                              >
-                                К старту теста ({fmtSignedOffset(draftStartOffsetSec)})
-                              </button>
-                            ) : (
-                              <span className="text-[11px] text-slate-400">от старта теста</span>
-                            )}
-                          </div>
-                          <input
-                            type="datetime-local"
-                            step={1}
-                            value={toLocalDatetimeValue(effDraftStartMs)}
-                            onChange={(e) => {
-                              const ms = fromLocalDatetimeValue(e.target.value);
-                              if (ms != null && baseStartMs > 0) {
-                                const nextS = Math.round((ms - baseStartMs) / 1000);
-                                updateDraftWindowOffsets(nextS, draftEndOffsetSec);
-                              }
-                            }}
-                            className="h-8 w-full rounded-lg border border-slate-200 dark:border-[#2d3a54] bg-white dark:bg-[#0b0f18] px-2.5 text-xs font-mono tabular-nums text-slate-900 dark:text-slate-100 focus:border-indigo-500 focus:outline-none"
-                          />
-                          <div className="flex flex-wrap items-center gap-1">
-                            {[
-                              [-900, '−15м'],
-                              [-300, '−5м'],
-                              [-60, '−1м'],
-                              [60, '+1м'],
-                              [300, '+5м'],
-                              [900, '+15м'],
-                            ].map(([delta, lbl]) => (
-                              <button
-                                key={String(lbl)}
-                                type="button"
-                                onClick={() =>
-                                  updateDraftWindowOffsets(draftStartOffsetSec + Number(delta), draftEndOffsetSec)
-                                }
-                                className="px-2 py-0.5 rounded border border-slate-200 dark:border-[#243047] bg-slate-50 dark:bg-[#151d2c] hover:border-indigo-400 text-[11px] font-mono tabular-nums text-slate-700 dark:text-slate-200 cursor-pointer"
-                              >
-                                {lbl}
-                              </button>
-                            ))}
-                          </div>
-                        </div>
-
-                        <div className="space-y-1.5">
-                          <div className="flex items-center justify-between text-xs">
-                            <span className="text-[11px] font-semibold uppercase tracking-wider text-slate-600 dark:text-slate-300">
-                              До ({resData.terminal ? 'конец окна' : 'верхняя граница среза'})
-                            </span>
-                            {draftEndOffsetSec !== 0 ? (
-                              <button
-                                type="button"
-                                onClick={() => updateDraftWindowOffsets(draftStartOffsetSec, 0)}
-                                className="text-[11px] tabular-nums text-indigo-600 dark:text-indigo-400 hover:underline cursor-pointer"
-                              >
-                                {resData.terminal ? 'К финишу теста' : 'К текущему моменту'}
-                              </button>
-                            ) : (
-                              <span className="text-[11px] text-slate-400">
-                                {resData.terminal ? 'до финиша теста' : 'по текущий момент'}
-                              </span>
-                            )}
-                          </div>
-                          <input
-                            type="datetime-local"
-                            step={1}
-                            value={toLocalDatetimeValue(effDraftEndMs)}
-                            onChange={(e) => {
-                              const ms = fromLocalDatetimeValue(e.target.value);
-                              if (ms != null && baseEndMs > 0) {
-                                const nextE = Math.round((ms - baseEndMs) / 1000);
-                                updateDraftWindowOffsets(draftStartOffsetSec, nextE);
-                              }
-                            }}
-                            className="h-8 w-full rounded-lg border border-slate-200 dark:border-[#2d3a54] bg-white dark:bg-[#0b0f18] px-2.5 text-xs font-mono tabular-nums text-slate-900 dark:text-slate-100 focus:border-indigo-500 focus:outline-none"
-                          />
-                          <div className="flex flex-wrap items-center gap-1">
-                            {[
-                              [-900, '−15м'],
-                              [-300, '−5м'],
-                              [-60, '−1м'],
-                              [60, '+1м'],
-                              [300, '+5м'],
-                              [900, '+15м'],
-                            ].map(([delta, lbl]) => (
-                              <button
-                                key={String(lbl)}
-                                type="button"
-                                onClick={() =>
-                                  updateDraftWindowOffsets(draftStartOffsetSec, draftEndOffsetSec + Number(delta))
-                                }
-                                className="px-2 py-0.5 rounded border border-slate-200 dark:border-[#243047] bg-slate-50 dark:bg-[#151d2c] hover:border-indigo-400 text-[11px] font-mono tabular-nums text-slate-700 dark:text-slate-200 cursor-pointer"
-                              >
-                                {lbl}
-                              </button>
-                            ))}
-                          </div>
-                        </div>
-                      </div>
-
-                      {/* Быстрые человеческие пресеты + кнопка «Применить границы» */}
-                      <div className="flex flex-wrap items-center justify-between gap-2 pt-2 border-t border-slate-100 dark:border-[#1e283c] text-[11px]">
-                        <div className="flex flex-wrap items-center gap-1.5 tabular-nums">
-                          <span className="text-slate-500 dark:text-slate-400 mr-1">Быстрый выбор:</span>
-                          <button
-                            type="button"
-                            onClick={() => updateDraftWindowOffsets(0, 0)}
-                            className={`px-2.5 py-1 rounded-md border font-medium cursor-pointer ${
-                              draftStartOffsetSec === 0 && draftEndOffsetSec === 0
-                                ? 'border-indigo-500 bg-indigo-600 text-white'
-                                : 'border-slate-200 bg-white text-slate-700 hover:bg-slate-50 dark:border-[#243047] dark:bg-[#151d2c] dark:text-slate-200'
-                            }`}
-                          >
-                            Весь прогон
-                          </button>
-
-                          {warmSecNum > 0 && (
-                            <button
-                              type="button"
-                              onClick={() => updateDraftWindowOffsets(warmSecNum, 0)}
-                              className={`px-2.5 py-1 rounded-md border font-medium cursor-pointer ${
-                                draftStartOffsetSec === warmSecNum && draftEndOffsetSec === 0
-                                  ? 'border-indigo-500 bg-indigo-600 text-white'
-                                  : 'border-slate-200 bg-white text-slate-700 hover:bg-slate-50 dark:border-[#243047] dark:bg-[#151d2c] dark:text-slate-200'
-                              }`}
-                            >
-                              Без прогрева
-                            </button>
-                          )}
-
-                          {activeZoomedRangeMs && (
-                            <button
-                              type="button"
-                              onClick={() => {
-                                const sOff = Math.round((activeZoomedRangeMs.fromMs - baseStartMs) / 1000);
-                                const eOff = Math.round((activeZoomedRangeMs.toMs - baseEndMs) / 1000);
-                                updateDraftWindowOffsets(sOff, eOff);
-                              }}
-                              className="inline-flex items-center gap-1 px-2.5 py-1 rounded-md border border-indigo-400/60 dark:border-indigo-500/50 bg-white dark:bg-[#151d2c] text-indigo-700 dark:text-indigo-300 font-medium hover:border-indigo-500 cursor-pointer"
-                            >
-                              <Sparkles className="h-3 w-3" />
-                              Участок с графиков
-                            </button>
-                          )}
-
-                          {(
-                            [
-                              [900, 'Последние 15 мин'],
-                              [1800, '30 мин'],
-                              [3600, '1 ч'],
-                              [10800, '3 ч'],
-                            ] as const
-                          )
-                            .filter(([sec]) => sec < baseSpanSec - 30)
-                            .map(([sec, lbl]) => {
-                              const targetS = baseSpanSec - sec;
-                              const active = Math.abs(draftStartOffsetSec - targetS) <= 2 && draftEndOffsetSec === 0;
-                              return (
-                                <button
-                                  key={sec}
-                                  type="button"
-                                  onClick={() => updateDraftWindowOffsets(targetS, 0)}
-                                  className={`px-2 py-1 rounded-md border font-medium cursor-pointer ${
-                                    active
-                                      ? 'border-indigo-500 bg-indigo-600 text-white'
-                                      : 'border-slate-200 bg-white text-slate-700 hover:bg-slate-50 dark:border-[#243047] dark:bg-[#151d2c] dark:text-slate-200'
-                                  }`}
-                                >
-                                  {lbl}
-                                </button>
-                              );
-                            })}
-
-                          <button
-                            type="button"
-                            onClick={() => updateDraftWindowOffsets(-300, 300)}
-                            className={`px-2.5 py-1 rounded-md border font-medium cursor-pointer ${
-                              draftStartOffsetSec === -300 && draftEndOffsetSec === 300
-                                ? 'border-indigo-500 bg-indigo-600 text-white'
-                                : 'border-slate-200 bg-white text-slate-700 hover:bg-slate-50 dark:border-[#243047] dark:bg-[#151d2c] dark:text-slate-200'
-                            }`}
-                            title="Добавить по 5 минут до старта и после финиша теста для отображения фона на графиках"
-                          >
-                            Фон ±5 мин
-                          </button>
-                          {stepPresets.length >= 2 &&
-                            stepPresets.map((sp) => {
-                              const active = draftStartOffsetSec === sp.sOff && draftEndOffsetSec === sp.eOff;
-                              return (
-                                <button
-                                  key={sp.stepNo}
-                                  type="button"
-                                  onClick={() => updateDraftWindowOffsets(sp.sOff, sp.eOff)}
-                                  className={`px-2.5 py-1 rounded-md border font-medium cursor-pointer ${
-                                    active
-                                      ? 'border-indigo-500 bg-indigo-600 text-white'
-                                      : 'border-slate-200 bg-white text-slate-700 hover:bg-slate-50 dark:border-[#243047] dark:bg-[#151d2c] dark:text-slate-200'
-                                  }`}
-                                  title={`Выбрать окно ступени #${sp.stepNo}`}
-                                >
-                                  Ступень {sp.stepNo}
-                                </button>
-                              );
-                            })}
-                        </div>
-
-                        <div className="flex items-center gap-2 ml-auto">
-                          {hasPendingWindowChanges && (
-                            <Button variant="outline" size="sm" onClick={resetDraftWindowToApplied}>
-                              Отменить
-                            </Button>
-                          )}
-                          <Button
-                            variant="primary"
-                            size="sm"
-                            disabled={!hasPendingWindowChanges || fetchingResults}
-                            loading={fetchingResults}
-                            onClick={applyDraftReportWindow}
-                          >
-                            <Check className="h-3.5 w-3.5" />
-                            {hasPendingWindowChanges ? 'Применить границы' : 'Границы применены'}
-                          </Button>
-                        </div>
-                      </div>
-                    </Card>
+                    <ReportTimeWindowCard
+                      isTerminal={Boolean(resData.terminal)}
+                      fetchingResults={fetchingResults}
+                      baseStartMs={baseStartMs}
+                      baseEndMs={baseEndMs}
+                      baseSpanSec={baseSpanSec}
+                      warmSecNum={warmSecNum}
+                      appliedStartOffsetSec={repStartOffsetSec}
+                      appliedEndOffsetSec={repEndOffsetSec}
+                      initialDraftStartSec={reportWindowDraftRef.current.startSec}
+                      initialDraftEndSec={reportWindowDraftRef.current.endSec}
+                      stepPresets={stepPresets}
+                      activeZoomedRangeMs={activeZoomedRangeMs}
+                      onDraftSync={handleReportWindowDraftSync}
+                      onCommitOffsets={commitReportWindowOffsets}
+                      onCollapse={handleCollapseReportWindow}
+                    />
                   )}
 
                   {!resData.data ? (
@@ -6320,143 +7069,25 @@ function RunDetailPageInner() {
                             </Card>
                           </div>
 
-                          {/* Лаконичная карточка «Вывод инженера» (чтение по умолчанию, форма раскрывается по кнопке) */}
+                          {/* Лаконичная карточка «Вывод инженера» (изолирована от перерендера всей страницы при вводе текста) */}
                           {(resData.terminal || resData.livePreview) && (
-                            <Card className={repSections.summary === false ? 'opacity-65 border-dashed' : ''}>
-                              <CardHeader className="py-2.5">
-                                <div className="flex flex-wrap items-center gap-2">
-                                  <span className="text-sm font-semibold text-slate-900 dark:text-slate-100">Вывод инженера</span>
-                                  {conclusion && <Badge variant={conclusionVariant(conclusion)}>{conclusion}</Badge>}
-                                  {repSections.summary === false && (
-                                    <Badge variant="default">скрыто из экспорта</Badge>
-                                  )}
-                                  {canEdit && isReportDirty && (
-                                    <Badge variant="warning" dot>
-                                      не сохранено
-                                    </Badge>
-                                  )}
-                                </div>
-                                {canEdit && (
-                                  <div className="flex flex-wrap items-center gap-1.5">
-                                    <Button
-                                      variant="outline"
-                                      size="xs"
-                                      onClick={handleGenerateDraft}
-                                      title="Автоматически собрать структурированный вывод по ступеням, SLA и генераторам"
-                                    >
-                                      <Sparkles className="h-3.5 w-3.5 text-indigo-600 dark:text-indigo-400" />
-                                      Автовывод
-                                    </Button>
-                                    <Button
-                                      variant={editingConclusion ? 'secondary' : 'outline'}
-                                      size="xs"
-                                      onClick={() => setEditingConclusion((v) => !v)}
-                                    >
-                                      <Pencil className="h-3.5 w-3.5" />
-                                      {editingConclusion ? 'Свернуть редактор' : 'Редактировать'}
-                                    </Button>
-                                  </div>
-                                )}
-                              </CardHeader>
-
-                              <CardBody className="space-y-3">
-                                {!editingConclusion ? (
-                                  comment.trim() ? (
-                                    <div className="text-xs text-slate-800 dark:text-slate-200 whitespace-pre-line leading-relaxed">
-                                      {comment}
-                                    </div>
-                                  ) : (
-                                    <div className="text-xs text-slate-400 dark:text-slate-500">
-                                      Комментарий инженера пока не заполнен — нажмите «Автовывод» для генерации резюме по метрикам или «Редактировать».
-                                    </div>
-                                  )
-                                ) : (
-                                  <div className="space-y-3">
-                                    <div className="flex flex-wrap items-center gap-1.5">
-                                      {(
-                                        [
-                                          { val: 'Нагрузка выдерживается', dot: 'bg-emerald-500' },
-                                          { val: 'Есть нарушения SLA', dot: 'bg-amber-500' },
-                                          { val: 'Деградация', dot: 'bg-rose-500' },
-                                          { val: 'Результат недостоверен', dot: 'bg-slate-400' },
-                                        ] as const
-                                      ).map((opt) => {
-                                        const selected = conclusion === opt.val;
-                                        return (
-                                          <button
-                                            key={opt.val}
-                                            type="button"
-                                            onClick={() => setConclusion(selected ? '' : opt.val)}
-                                            className={`inline-flex items-center gap-1.5 rounded-lg border px-2.5 py-1 text-xs font-medium transition-colors cursor-pointer ${
-                                              selected
-                                                ? 'border-indigo-500 bg-indigo-50/80 text-indigo-900 dark:bg-indigo-500/20 dark:text-indigo-100 font-semibold ring-1 ring-indigo-500/40'
-                                                : 'border-slate-200 dark:border-[#2d3a54] bg-white dark:bg-[#151d2c] text-slate-600 dark:text-slate-300 hover:bg-slate-50 dark:hover:bg-[#1d273b]'
-                                            }`}
-                                          >
-                                            <span className={`h-2 w-2 rounded-full ${opt.dot}`} />
-                                            {opt.val}
-                                          </button>
-                                        );
-                                      })}
-                                      <Input
-                                        value={
-                                          [
-                                            'Нагрузка выдерживается',
-                                            'Есть нарушения SLA',
-                                            'Деградация',
-                                            'Результат недостоверен',
-                                          ].includes(conclusion)
-                                            ? ''
-                                            : conclusion
-                                        }
-                                        onChange={(e) => setConclusion(e.target.value)}
-                                        placeholder="Или свой вердикт…"
-                                        className="h-7 w-44 text-xs"
-                                      />
-                                    </div>
-
-                                    <Textarea
-                                      ref={commentTaRef}
-                                      rows={5}
-                                      value={comment}
-                                      onChange={(e) => setComment(e.target.value)}
-                                      onKeyDown={(e) => {
-                                        if ((e.ctrlKey || e.metaKey) && e.key === 'Enter') {
-                                          e.preventDefault();
-                                          saveConclusionMut.mutate(false);
-                                        }
-                                      }}
-                                      placeholder="Инженерное резюме: подтверждённый предел RPS, узкие места и рекомендации…"
-                                      className="text-xs leading-relaxed"
-                                    />
-
-                                    <div className="flex items-center justify-between gap-2">
-                                      <span className="text-[11px] text-slate-400">Ctrl+Enter — сохранить</span>
-                                      <div className="flex items-center gap-2">
-                                        {comment.trim() && (
-                                          <Button
-                                            variant="ghost"
-                                            size="xs"
-                                            onClick={() => setComment('')}
-                                          >
-                                            <Eraser className="h-3.5 w-3.5" />
-                                            Очистить
-                                          </Button>
-                                        )}
-                                        <Button
-                                          size="sm"
-                                          loading={saveConclusionMut.isPending}
-                                          onClick={() => saveConclusionMut.mutate(false)}
-                                        >
-                                          <Check className="h-3.5 w-3.5" />
-                                          Сохранить вывод
-                                        </Button>
-                                      </div>
-                                    </div>
-                                  </div>
-                                )}
-                              </CardBody>
-                            </Card>
+                            <EngineerConclusionCard
+                              canEdit={canEdit}
+                              summaryIncludedInExport={repSections.summary !== false}
+                              savedConclusion={conclusion}
+                              savedComment={comment}
+                              syncSeq={conclusionSyncSeq}
+                              autoOpenEditorSeq={conclusionAutoOpenSeq}
+                              savedConclusionRefVal={savedConcVal}
+                              savedCommentRefVal={savedCommVal}
+                              externalSettingsDirty={isExternalReportSettingsDirty}
+                              isSaving={saveConclusionMut.isPending}
+                              draftRef={conclusionDraftRef}
+                              onDirtyChange={setConclusionDraftDirty}
+                              onConclusionPreviewChange={handleConclusionPreviewChange}
+                              onGenerateDraft={handleGenerateDraft}
+                              onSave={handleSaveEngineerConclusion}
+                            />
                           )}
 
                           {/* Сводная таблица и аккордеоны ступеней */}
@@ -7038,7 +7669,7 @@ function RunDetailPageInner() {
                                 return (
                                   <Card
                                     key={`${ch.category || 'c'}-${ch.title}-${idx}`}
-                                    className={`overflow-hidden transition-opacity ${
+                                    className={`cv-section overflow-hidden transition-opacity ${
                                       !isIncluded ? 'opacity-55 border-dashed' : ''
                                     }`}
                                   >
@@ -7091,11 +7722,10 @@ function RunDetailPageInner() {
                                       </div>
                                     </CardHeader>
                                     <CardBody className="p-2">
-                                      <img
+                                      <LazyReportChartImg
                                         src={ch.dataUri}
                                         alt={ch.title}
                                         onClick={() => setLightboxIdx(idx)}
-                                        className="w-full h-auto rounded-lg cursor-zoom-in hover:ring-2 hover:ring-indigo-400/60 transition-shadow"
                                       />
                                     </CardBody>
                                   </Card>
@@ -7274,7 +7904,13 @@ function RunDetailPageInner() {
                 variant="outline"
                 size="xs"
                 onClick={() => {
-                  if (logBoxRef.current) logBoxRef.current.scrollTop = logBoxRef.current.scrollHeight;
+                  if (logBoxRef.current) {
+                    programmaticLogScrollRef.current = true;
+                    logBoxRef.current.scrollTop = logBoxRef.current.scrollHeight;
+                    requestAnimationFrame(() => {
+                      programmaticLogScrollRef.current = false;
+                    });
+                  }
                 }}
                 title="Прокрутить в конец"
               >
@@ -7321,19 +7957,28 @@ function RunDetailPageInner() {
                 variant="outline"
                 size="xs"
                 onClick={() => {
-                  const list = logsData?.lines || [];
-                  if (list.length === 0) {
-                    setClearedAtKey(null);
-                    return;
-                  }
-                  const lastItem = list[list.length - 1];
-                  const lastId = Number(lastItem?.id) || 0;
-                  const lastSig = logLineSignature(lastItem);
-                  let occ = 0;
+                  const list = logsAccRef.current.lines.length > 0 ? logsAccRef.current.lines : logsData?.lines || [];
+                  let maxId = logsAccRef.current.lastId;
                   for (const item of list) {
-                    if (logLineSignature(item) === lastSig) occ++;
+                    const lid = Number(item?.id) || 0;
+                    if (lid > maxId) maxId = lid;
                   }
-                  setClearedAtKey({ key: lastSig, occ, afterId: lastId });
+                  if (maxId === 0 && list.length > 0) {
+                    const lastItem = list[list.length - 1];
+                    const lastSig = logLineSignature(lastItem);
+                    let occ = 0;
+                    for (const item of list) {
+                      if (logLineSignature(item) === lastSig) occ++;
+                    }
+                    setClearedAtKey({ key: lastSig, occ, afterId: 0 });
+                  } else {
+                    setClearedAtKey(null);
+                  }
+                  const emptySnap = { lines: [] as any[] };
+                  logsAccRef.current.lastId = maxId;
+                  logsAccRef.current.lines = [];
+                  logsAccRef.current.snapshot = emptySnap;
+                  qc.setQueryData(['run-logs', id, logGenFilter], emptySnap);
                   setVisibleLogLimit(400);
                 }}
                 title="Очистить буфер на экране (новые строки продолжат поступать)"
@@ -7359,6 +8004,7 @@ function RunDetailPageInner() {
 
           <pre
             ref={logBoxRef}
+            onScroll={handleLogBoxScroll}
             className={`bg-slate-950 text-slate-200 font-mono text-xs p-3 overflow-auto m-0 ${
               logFullscreen ? 'flex-1 h-auto' : 'h-[62vh]'
             } ${
@@ -7366,7 +8012,7 @@ function RunDetailPageInner() {
             }`}
           >
             {filteredLogs.length === 0 ? (
-              allLogLines.length > 0 && (logSearch.trim() !== '' || logLevel !== '') ? (
+              allLogLines.length > 0 && (deferredLogSearch.trim() !== '' || logLevel !== '') ? (
                 <div className="font-sans text-slate-400 space-y-1.5 py-2">
                   <div>По текущему фильтру совпадений не найдено (всего строк в буфере: {allLogLines.length}).</div>
                   <button
@@ -7403,7 +8049,11 @@ function RunDetailPageInner() {
                         setVisibleLogLimit((prev) => prev + 400);
                         requestAnimationFrame(() => {
                           if (el) {
+                            programmaticLogScrollRef.current = true;
                             el.scrollTop = prevTop + Math.max(0, el.scrollHeight - prevHeight);
+                            requestAnimationFrame(() => {
+                              programmaticLogScrollRef.current = false;
+                            });
                           }
                         });
                       }}
@@ -7414,12 +8064,11 @@ function RunDetailPageInner() {
                   </div>
                 )}
                 {visibleLogs.map((l: any, idx: number) => {
-                  const lv = normalizeLogLevel(l);
+                  const lv = l._normLevel || normalizeLogLevel(l);
                   return (
                     <div
                       key={l.id != null ? `id-${l.id}` : `idx-${hiddenEarlierLogsCount + idx}`}
-                      style={{ contentVisibility: 'auto' }}
-                      className={
+                      className={`cv-log-line ${
                         lv === 'ERROR'
                           ? 'text-rose-400'
                           : lv === 'WARN'
@@ -7427,7 +8076,7 @@ function RunDetailPageInner() {
                             : lv === 'DEBUG'
                               ? 'text-slate-400'
                               : 'text-slate-200'
-                      }
+                      }`}
                     >
                       {l.line}
                     </div>
@@ -7661,8 +8310,7 @@ function RunDetailPageInner() {
                 variant="outline"
                 size="xs"
                 onClick={async () => {
-                  const text = typeof k6Config === 'string' ? k6Config : JSON.stringify(k6Config || {}, null, 2);
-                  const ok = await copyToClipboard(text);
+                  const ok = await copyToClipboard(formattedK6Config);
                   if (ok) {
                     flashTransientFlag('k6cfg', setK6CfgCopied, 2000);
                     toast.success('Конфиг k6 скопирован');
@@ -7686,7 +8334,7 @@ function RunDetailPageInner() {
               </Button>
             </CardHeader>
             <pre className="m-0 p-3 text-xs font-mono tabular-nums bg-slate-950 text-slate-200 max-h-96 overflow-auto">
-              {typeof k6Config === 'string' ? k6Config : JSON.stringify(k6Config || {}, null, 2)}
+              {formattedK6Config}
             </pre>
           </Card>
         </div>
@@ -7765,47 +8413,49 @@ function RunDetailPageInner() {
         </div>
       )}
 
-      {/* Единый Мастер выгрузки отчёта (формат + диапазон времени + разделы + живой предпросмотр) */}
-      <ReportExportStudioModal
-        open={exportStudioOpen}
-        onClose={() => setExportStudioOpen(false)}
-        runId={run.id}
-        isLive={Boolean(!isRunTerminal)}
-        canEdit={canEdit}
-        defaultTitle={resData?.defaultTitle || `${snapshot?.script?.name || run.scriptName} — Запуск #${run.id}`}
-        baseStartMs={studioBaseStartMs}
-        baseEndMs={studioBaseEndMs}
-        warmupSec={studioWarmupSec}
-        initialStartOffsetSec={repStartOffsetSec}
-        initialEndOffsetSec={repEndOffsetSec}
-        initialFormat={exportStudioFormat}
-        initialCustomRangeMs={exportStudioCustomRange}
-        zoomedChartRangeMs={activeZoomedRangeMs}
-        steps={studioSteps}
-        charts={studioCharts}
-        initialCustomTitle={repCustomTitle}
-        initialSections={repSections}
-        initialExcludedCharts={repExcludedCharts}
-        initialTimeAxis={repTimeAxis}
-        initialWarmup={repWarmup}
-        initialSortBy={repSortBy}
-        initialSortDir={repSortDir}
-        exportingFormat={exportingFormat}
-        copyingMd={copyingMd}
-        savingDefaults={savingReportSettings}
-        onDownloadUrl={(url, fmtLabel) => handleExportAction(url, 'download', fmtLabel, true)}
-        onCopyMarkdownUrl={(url) => handleCopyMarkdownByUrl(url, true)}
-        onApplyWindowToScreen={(sOff, eOff) => {
-          commitReportWindowOffsets(sOff, eOff);
-          if (tab !== 'results') {
-            switchTab('results');
-          }
-          toast.success('Диапазон применён к экрану результатов');
-        }}
-        onSaveAsRunDefaults={(snap) => handleSaveStudioDefaults(snap, true)}
-      />
+      {/* Единый Мастер выгрузки отчёта (монтируется только при открытии) */}
+      {exportStudioOpen && (
+        <ReportExportStudioModal
+          open={exportStudioOpen}
+          onClose={() => setExportStudioOpen(false)}
+          runId={run.id}
+          isLive={Boolean(!isRunTerminal)}
+          canEdit={canEdit}
+          defaultTitle={resData?.defaultTitle || `${snapshot?.script?.name || run.scriptName} — Запуск #${run.id}`}
+          baseStartMs={studioBaseStartMs}
+          baseEndMs={studioBaseEndMs}
+          warmupSec={studioWarmupSec}
+          initialStartOffsetSec={repStartOffsetSec}
+          initialEndOffsetSec={repEndOffsetSec}
+          initialFormat={exportStudioFormat}
+          initialCustomRangeMs={exportStudioCustomRange}
+          zoomedChartRangeMs={activeZoomedRangeMs}
+          steps={studioSteps}
+          charts={studioCharts}
+          initialCustomTitle={repCustomTitle}
+          initialSections={repSections}
+          initialExcludedCharts={repExcludedCharts}
+          initialTimeAxis={repTimeAxis}
+          initialWarmup={repWarmup}
+          initialSortBy={repSortBy}
+          initialSortDir={repSortDir}
+          exportingFormat={exportingFormat}
+          copyingMd={copyingMd}
+          savingDefaults={savingReportSettings}
+          onDownloadUrl={(url, fmtLabel) => handleExportAction(url, 'download', fmtLabel, true)}
+          onCopyMarkdownUrl={(url) => handleCopyMarkdownByUrl(url, true)}
+          onApplyWindowToScreen={(sOff, eOff) => {
+            commitReportWindowOffsets(sOff, eOff);
+            if (tab !== 'results') {
+              switchTab('results');
+            }
+            toast.success('Диапазон применён к экрану результатов');
+          }}
+          onSaveAsRunDefaults={(snap) => handleSaveStudioDefaults(snap, true)}
+        />
+      )}
 
-      {run.scriptId != null && (
+      {dashboardImportOpen && run.scriptId != null && (
         <DashboardImportModal
           open={dashboardImportOpen}
           onClose={() => setDashboardImportOpen(false)}

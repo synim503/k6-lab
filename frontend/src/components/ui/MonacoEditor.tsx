@@ -30,53 +30,7 @@ const K6_TYPE_FILES = [
   'global.d.ts',
 ];
 
-let k6TypesLoaded = false;
-
-function loadMonacoOffline(): Promise<any> {
-  if (window.monaco && window.monaco.editor) {
-    return Promise.resolve(window.monaco);
-  }
-  if (window._k6MonacoPromise) {
-    return window._k6MonacoPromise;
-  }
-  window._k6MonacoPromise = new Promise((resolve, reject) => {
-    const initRequire = () => {
-      const base = `${window.location.origin}/webjars/monaco-editor/min/vs`;
-      window.require.config({ paths: { vs: base } });
-      window.MonacoEnvironment = {
-        getWorkerUrl() {
-          return (
-            'data:text/javascript;charset=utf-8,' +
-            encodeURIComponent(
-              `self.MonacoEnvironment={baseUrl:'${base}/../'};importScripts('${base}/base/worker/workerMain.js');`
-            )
-          );
-        },
-      };
-      window.require(
-        ['vs/editor/editor.main'],
-        () => {
-          if (!k6TypesLoaded && window.monaco?.languages?.typescript) {
-            k6TypesLoaded = true;
-            const ts = window.monaco.languages.typescript;
-            ts.javascriptDefaults.setCompilerOptions({
-              allowJs: true,
-              checkJs: false,
-              allowNonTsExtensions: true,
-              target: ts.ScriptTarget.ES2020,
-              moduleResolution: ts.ModuleResolutionKind.NodeJs,
-              module: ts.ModuleKind.ESNext,
-            });
-            K6_TYPE_FILES.forEach((f) => {
-              fetch(`/vendor/k6-types/${f}`)
-                .then((r) => (r.ok ? r.text() : ''))
-                .then((txt) => {
-                  if (txt) ts.javascriptDefaults.addExtraLib(txt, `file:///node_modules/@types/k6/${f}`);
-                })
-                .catch(() => {});
-            });
-            ts.javascriptDefaults.addExtraLib(
-              `
+const XK6_LAB_EXTENSIONS_DTS = `
 declare module './__admin/admin.js' {
   import { Trend, Rate, Counter } from 'k6/metrics';
   export const opDuration: Trend;
@@ -208,10 +162,84 @@ declare module 'k6/x/mqtt' {
     close(): void;
   }
 }
-`,
-              'file:///node_modules/@types/k6/xk6-lab-extensions.d.ts'
-            );
-          }
+`;
+
+let k6TypesPromise: Promise<void> | null = null;
+
+function isK6ScriptLanguage(language?: string): boolean {
+  return !language || language === 'javascript' || language === 'typescript';
+}
+
+function loadK6TypeDefs(monaco: any): Promise<void> {
+  if (k6TypesPromise) return k6TypesPromise;
+  const ts = monaco?.languages?.typescript;
+  if (!ts) return Promise.resolve();
+
+  k6TypesPromise = (async () => {
+    const compilerOptions = {
+      allowJs: true,
+      checkJs: false,
+      allowNonTsExtensions: true,
+      target: ts.ScriptTarget.ES2020,
+      moduleResolution: ts.ModuleResolutionKind.NodeJs,
+      module: ts.ModuleKind.ESNext,
+    };
+    ts.javascriptDefaults?.setCompilerOptions?.(compilerOptions);
+    ts.typescriptDefaults?.setCompilerOptions?.(compilerOptions);
+
+    const fetched = await Promise.all(
+      K6_TYPE_FILES.map((f) =>
+        fetch(`/vendor/k6-types/${f}`)
+          .then((r) => (r.ok ? r.text() : ''))
+          .then((content) =>
+            content ? { content, filePath: `file:///node_modules/@types/k6/${f}` } : null
+          )
+          .catch(() => null)
+      )
+    );
+
+    const extraLibs: Array<{ content: string; filePath: string }> = [];
+    for (const item of fetched) {
+      if (item) extraLibs.push(item);
+    }
+    extraLibs.push({
+      content: XK6_LAB_EXTENSIONS_DTS,
+      filePath: 'file:///node_modules/@types/k6/xk6-lab-extensions.d.ts',
+    });
+
+    ts.javascriptDefaults?.setExtraLibs?.(extraLibs);
+    ts.typescriptDefaults?.setExtraLibs?.(extraLibs);
+  })().catch(() => {
+    k6TypesPromise = null;
+  });
+
+  return k6TypesPromise;
+}
+
+function loadMonacoOffline(): Promise<any> {
+  if (window.monaco && window.monaco.editor) {
+    return Promise.resolve(window.monaco);
+  }
+  if (window._k6MonacoPromise) {
+    return window._k6MonacoPromise;
+  }
+  window._k6MonacoPromise = new Promise((resolve, reject) => {
+    const initRequire = () => {
+      const base = `${window.location.origin}/webjars/monaco-editor/min/vs`;
+      window.require.config({ paths: { vs: base } });
+      window.MonacoEnvironment = {
+        getWorkerUrl() {
+          return (
+            'data:text/javascript;charset=utf-8,' +
+            encodeURIComponent(
+              `self.MonacoEnvironment={baseUrl:'${base}/../'};importScripts('${base}/base/worker/workerMain.js');`
+            )
+          );
+        },
+      };
+      window.require(
+        ['vs/editor/editor.main'],
+        () => {
           resolve(window.monaco);
         },
         (err: unknown) => reject(err)
@@ -250,9 +278,11 @@ export interface MonacoEditorProps {
   height?: string;
   onSaveShortcut?: () => void;
   onRunShortcut?: () => void;
+  /** Опциональный счётчик внешних перезагрузок буфера (шаблон / смена файла), когда родитель хранит live-буфер в ref */
+  syncVersion?: number;
 }
 
-export function MonacoEditor({
+export const MonacoEditor = React.memo(function MonacoEditor({
   value,
   onChange,
   language = 'javascript',
@@ -260,13 +290,17 @@ export function MonacoEditor({
   height = '65vh',
   onSaveShortcut,
   onRunShortcut,
+  syncVersion,
 }: MonacoEditorProps) {
   const { resolvedTheme } = useTheme();
   const isDark = resolvedTheme === 'dark';
   const monacoTheme = isDark ? 'vs-dark' : 'vs';
 
   const containerRef = useRef<HTMLDivElement | null>(null);
+  const textareaRef = useRef<HTMLTextAreaElement | null>(null);
   const editorRef = useRef<any>(null);
+  const contentListenerRef = useRef<{ dispose?: () => void } | null>(null);
+  const lastEmittedValueRef = useRef<string | null>(null);
   const suppressRef = useRef(false);
   const onChangeRef = useRef(onChange);
   const onSaveRef = useRef(onSaveShortcut);
@@ -291,9 +325,14 @@ export function MonacoEditor({
     loadMonacoOffline()
       .then((monaco) => {
         if (cancelled || !containerRef.current) return;
+        const initLang = latestLanguageRef.current;
+        if (isK6ScriptLanguage(initLang)) {
+          void loadK6TypeDefs(monaco);
+        }
+        const initialValue = latestValueRef.current;
         const ed = monaco.editor.create(containerRef.current, {
-          value: latestValueRef.current,
-          language: latestLanguageRef.current,
+          value: initialValue,
+          language: initLang,
           readOnly: latestReadOnlyRef.current,
           automaticLayout: true,
           minimap: { enabled: false },
@@ -302,10 +341,13 @@ export function MonacoEditor({
           fontSize: 13,
           scrollBeyondLastLine: false,
         });
+        lastEmittedValueRef.current = initialValue;
         editorRef.current = ed;
-        ed.onDidChangeModelContent(() => {
+        contentListenerRef.current = ed.onDidChangeModelContent(() => {
           if (suppressRef.current) return;
-          onChangeRef.current?.(ed.getValue());
+          const val = ed.getValue();
+          lastEmittedValueRef.current = val;
+          onChangeRef.current?.(val);
         });
         ed.addCommand(monaco.KeyMod.CtrlCmd | monaco.KeyCode.KeyS, () => {
           onSaveRef.current?.();
@@ -321,6 +363,12 @@ export function MonacoEditor({
 
     return () => {
       cancelled = true;
+      if (contentListenerRef.current) {
+        try {
+          contentListenerRef.current.dispose?.();
+        } catch {}
+        contentListenerRef.current = null;
+      }
       if (editorRef.current) {
         const model = editorRef.current.getModel?.();
         try {
@@ -341,28 +389,45 @@ export function MonacoEditor({
   }, [monacoTheme]);
 
   useEffect(() => {
+    if (fallback) {
+      const ta = textareaRef.current;
+      if (!ta || value === lastEmittedValueRef.current) return;
+      if (ta.value !== value) {
+        ta.value = value;
+      }
+      lastEmittedValueRef.current = value;
+      return;
+    }
+
     const ed = editorRef.current;
     if (!ed) return;
+    if (value === lastEmittedValueRef.current) return;
     if (ed.getValue() !== value) {
       suppressRef.current = true;
       try {
         const pos = ed.getPosition();
         ed.setValue(value);
+        lastEmittedValueRef.current = value;
         if (pos) ed.setPosition(pos);
       } finally {
         suppressRef.current = false;
       }
+    } else {
+      lastEmittedValueRef.current = value;
     }
-  }, [value]);
+  }, [value, syncVersion, fallback]);
 
   useEffect(() => {
+    if (ready && window.monaco && isK6ScriptLanguage(language)) {
+      void loadK6TypeDefs(window.monaco);
+    }
     const ed = editorRef.current;
     if (!ed || !window.monaco) return;
     const model = ed.getModel();
     if (model) {
       window.monaco.editor.setModelLanguage(model, language);
     }
-  }, [language]);
+  }, [language, ready]);
 
   useEffect(() => {
     const ed = editorRef.current;
@@ -372,9 +437,14 @@ export function MonacoEditor({
   if (fallback) {
     return (
       <textarea
-        value={value}
+        ref={textareaRef}
+        defaultValue={value}
         readOnly={readOnly}
-        onChange={(e) => onChange?.(e.target.value)}
+        onChange={(e) => {
+          const next = e.target.value;
+          lastEmittedValueRef.current = next;
+          onChangeRef.current?.(next);
+        }}
         style={{ height }}
         className={`w-full rounded-xl border p-3 font-mono text-xs focus:outline-none ${
           isDark
@@ -405,4 +475,4 @@ export function MonacoEditor({
       <div ref={containerRef} className="h-full w-full" />
     </div>
   );
-}
+});

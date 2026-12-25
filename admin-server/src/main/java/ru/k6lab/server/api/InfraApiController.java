@@ -329,13 +329,27 @@ public class InfraApiController {
                 .toList());
     }
 
+    public Map<String, Object> deploymentDetail(Long id) {
+        return deploymentDetail(id, 0);
+    }
+
     @GetMapping("/deployments/{id}")
     @PreAuthorize("hasAnyRole('ADMIN', 'USER')")
-    public Map<String, Object> deploymentDetail(@PathVariable Long id) {
+    public Map<String, Object> deploymentDetail(@PathVariable Long id,
+                                                @RequestParam(defaultValue = "0") int logOffset) {
         Deployment d = deployments.findById(id).orElseThrow(() -> new NoSuchElementException("Операция не найдена"));
         Map<String, Object> m = DashboardApiController.toDeploymentDto(d);
         m.put("steps", d.getSteps());
-        m.put("log", d.getLog());
+        String fullLog = d.getLog() != null ? d.getLog() : "";
+        int len = fullLog.length();
+        m.put("logOffset", len);
+        if (logOffset > 0 && logOffset <= len) {
+            m.put("logAppend", true);
+            m.put("logDelta", fullLog.substring(logOffset));
+        } else {
+            m.put("logAppend", false);
+            m.put("log", fullLog);
+        }
         m.put("final", d.getStatus().isFinal());
         m.put("hostKeyType", d.getHostKeyType());
         m.put("hostKeyFingerprint", d.getHostKeyFingerprint());

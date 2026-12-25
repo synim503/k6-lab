@@ -94,6 +94,10 @@ export const STAGE_PRESETS: { label: string; short: string; fn: (base: number) =
   },
 ];
 
+const RAMP_QUICK_CHIPS = ['0s', '15s', '30s', '1m'] as const;
+const HOLD_QUICK_CHIPS = ['3m', '5m', '10m'] as const;
+const K6_DURATION_RE = /^(?:(?:\d+(?:\.\d+)?\s*(?:ms|s|m|h)\s*)+|\d+)$/i;
+
 export function stepUnitShort(executor: string, timeUnit?: string): string {
   if (!executor.includes('arrival')) return 'VU';
   const tu = String(timeUnit || '1s').trim();
@@ -103,7 +107,7 @@ export function stepUnitShort(executor: string, timeUnit?: string): string {
 function isMalformedK6Duration(val?: string | null): boolean {
   const s = String(val ?? '').trim();
   if (!s) return false;
-  return !/^(?:(?:\d+(?:\.\d+)?\s*(?:ms|s|m|h)\s*)+|\d+)$/i.test(s);
+  return !K6_DURATION_RE.test(s);
 }
 
 export function parseStepsFromStages(
@@ -172,6 +176,291 @@ export function stepsToStages(warm: K6Stage | null, steps: LoadStep[], fallbackW
   return out;
 }
 
+interface StageStepRowProps {
+  step: LoadStep;
+  sIdx: number;
+  isLast: boolean;
+  hasWarm: boolean;
+  baseStepTarget: number;
+  unit: string;
+  onUpdateStep: (idx: number, patch: Partial<LoadStep>) => void;
+  onMoveStep: (idx: number, delta: -1 | 1) => void;
+  onRemoveStep: (idx: number) => void;
+  onDuplicateStep?: (idx: number) => void;
+  onCellKeyDown: (e: React.KeyboardEvent<HTMLInputElement>, idx: number, col: 0 | 1 | 2) => void;
+}
+
+const StageStepRow = React.memo(function StageStepRow({
+  step,
+  sIdx,
+  isLast,
+  hasWarm,
+  baseStepTarget,
+  unit,
+  onUpdateStep,
+  onMoveStep,
+  onRemoveStep,
+  onCellKeyDown,
+}: StageStepRowProps) {
+  const pct =
+    baseStepTarget > 0 && step.target >= 0
+      ? Math.round((step.target / baseStepTarget) * 1000) / 10
+      : null;
+
+  const isFirstWithWarm = sIdx === 0 && hasWarm;
+
+  const handleTargetKeyDown = useCallback(
+    (e: React.KeyboardEvent<HTMLInputElement>) => onCellKeyDown(e, sIdx, 0),
+    [onCellKeyDown, sIdx]
+  );
+  const handleRampKeyDown = useCallback(
+    (e: React.KeyboardEvent<HTMLInputElement>) => onCellKeyDown(e, sIdx, 1),
+    [onCellKeyDown, sIdx]
+  );
+  const handleHoldKeyDown = useCallback(
+    (e: React.KeyboardEvent<HTMLInputElement>) => onCellKeyDown(e, sIdx, 2),
+    [onCellKeyDown, sIdx]
+  );
+  const handleTargetChange = useCallback(
+    (v: number) => onUpdateStep(sIdx, { target: v }),
+    [onUpdateStep, sIdx]
+  );
+
+  return (
+    <tr className="hover:bg-slate-50/60 dark:hover:bg-[#151d2c]/60">
+      <td className="px-2.5 py-1 font-mono tabular-nums text-[11px] font-semibold text-slate-500 dark:text-slate-400">
+        #{sIdx + 1}
+      </td>
+      <td className="px-2 py-1">
+        <FormulaInput
+          value={step.target}
+          dataStepCell={`${sIdx}:0`}
+          ariaLabel={`Ступень ${sIdx + 1}: целевой уровень`}
+          onKeyDown={handleTargetKeyDown}
+          onChange={handleTargetChange}
+          suffix={unit}
+          className="w-32"
+        />
+      </td>
+      <td className="px-2 py-1">
+        <span
+          title="Доля от 1-й ступени"
+          className={cn(
+            'inline-flex rounded px-1.5 py-0.5 text-[11px] font-mono tabular-nums font-medium',
+            sIdx === 0
+              ? 'bg-slate-100 text-slate-600 dark:bg-[#1c263a] dark:text-slate-300'
+              : 'bg-indigo-50 text-indigo-700 dark:bg-indigo-500/15 dark:text-indigo-300'
+          )}
+        >
+          {pct !== null ? `${Number.isInteger(pct) ? pct : pct.toFixed(1)}%` : '—'}
+        </span>
+      </td>
+      <td className="px-2 py-1">
+        <Input
+          value={isFirstWithWarm ? '0s' : step.ramp}
+          disabled={isFirstWithWarm}
+          data-step-cell={`${sIdx}:1`}
+          aria-label={`Ступень ${sIdx + 1}: переход`}
+          onKeyDown={handleRampKeyDown}
+          onChange={(e) => onUpdateStep(sIdx, { ramp: e.target.value })}
+          placeholder="0s"
+          title={
+            isFirstWithWarm
+              ? 'Выход на 1-ю ступень выполняется стадией прогрева'
+              : 'Длительность выхода на ступень (0s — скачком, 30s — плавно; стрелки ↑↓ / Enter — переход между ступенями)'
+          }
+          className={cn(
+            'h-7.5 w-20 px-2 text-xs font-mono tabular-nums',
+            !isFirstWithWarm &&
+              isMalformedK6Duration(step.ramp) &&
+              'border-rose-400 bg-rose-50/40 dark:border-rose-500/70 dark:bg-rose-950/30'
+          )}
+        />
+      </td>
+      <td className="px-2 py-1">
+        <Input
+          value={step.hold}
+          data-step-cell={`${sIdx}:2`}
+          aria-label={`Ступень ${sIdx + 1}: полка`}
+          onKeyDown={handleHoldKeyDown}
+          onChange={(e) => onUpdateStep(sIdx, { hold: e.target.value })}
+          onBlur={() => {
+            if (!String(step.hold ?? '').trim()) {
+              onUpdateStep(sIdx, { hold: '1m' });
+            }
+          }}
+          placeholder="5m"
+          title="Длительность полки удержания (3m, 5m, 10m; стрелки ↑↓ / Enter — переход между ступенями)"
+          className={cn(
+            'h-7.5 w-20 px-2 text-xs font-mono tabular-nums',
+            (isMalformedK6Duration(step.hold) ||
+              (String(step.hold ?? '').trim() !== '' && parseDurationToSec(step.hold) <= 0)) &&
+              'border-rose-400 bg-rose-50/40 dark:border-rose-500/70 dark:bg-rose-950/30'
+          )}
+        />
+      </td>
+      <td className="px-2 py-1 text-right">
+        <div className="inline-flex items-center justify-end gap-0.5">
+          <button
+            type="button"
+            disabled={sIdx === 0}
+            title="Выше"
+            onClick={() => onMoveStep(sIdx, -1)}
+            className="rounded p-1 text-slate-400 hover:bg-slate-100 hover:text-slate-700 dark:hover:bg-[#1c263a] dark:hover:text-slate-200 disabled:opacity-30 cursor-pointer"
+          >
+            <ArrowUp className="h-3.5 w-3.5" />
+          </button>
+          <button
+            type="button"
+            disabled={isLast}
+            title="Ниже"
+            onClick={() => onMoveStep(sIdx, 1)}
+            className="rounded p-1 text-slate-400 hover:bg-slate-100 hover:text-slate-700 dark:hover:bg-[#1c263a] dark:hover:text-slate-200 disabled:opacity-30 cursor-pointer"
+          >
+            <ArrowDown className="h-3.5 w-3.5" />
+          </button>
+          <button
+            type="button"
+            title="Удалить ступень"
+            onClick={() => onRemoveStep(sIdx)}
+            className="rounded p-1 text-slate-400 hover:bg-rose-50 hover:text-rose-600 dark:hover:bg-rose-500/15 dark:hover:text-rose-400 cursor-pointer"
+          >
+            <X className="h-3.5 w-3.5" />
+          </button>
+        </div>
+      </td>
+    </tr>
+  );
+});
+
+interface StageRawRowProps {
+  stage: K6Stage;
+  sIdx: number;
+  isLast: boolean;
+  isWarmRow: boolean;
+  canMoveUp: boolean;
+  warmDisplayTarget: number;
+  unit: string;
+  onUpdateStage: (idx: number, patch: Partial<K6Stage>) => void;
+  onDuplicateStage: (idx: number) => void;
+  onMoveStage: (idx: number, delta: -1 | 1) => void;
+  onRemoveStage: (idx: number) => void;
+  onCellKeyDown: (e: React.KeyboardEvent<HTMLInputElement>, idx: number, col: 0 | 1) => void;
+}
+
+const StageRawRow = React.memo(function StageRawRow({
+  stage,
+  sIdx,
+  isLast,
+  isWarmRow,
+  canMoveUp,
+  warmDisplayTarget,
+  unit,
+  onUpdateStage,
+  onDuplicateStage,
+  onMoveStage,
+  onRemoveStage,
+  onCellKeyDown,
+}: StageRawRowProps) {
+  const handleDurKeyDown = useCallback(
+    (e: React.KeyboardEvent<HTMLInputElement>) => onCellKeyDown(e, sIdx, 0),
+    [onCellKeyDown, sIdx]
+  );
+  const handleTargetKeyDown = useCallback(
+    (e: React.KeyboardEvent<HTMLInputElement>) => onCellKeyDown(e, sIdx, 1),
+    [onCellKeyDown, sIdx]
+  );
+  const handleTargetChange = useCallback(
+    (v: number) => onUpdateStage(sIdx, { target: v }),
+    [onUpdateStage, sIdx]
+  );
+
+  return (
+    <div
+      className={cn(
+        'flex items-center gap-1.5 rounded-lg border px-2 py-1',
+        isWarmRow
+          ? 'border-amber-300 bg-amber-50/70 dark:border-amber-500/35 dark:bg-amber-500/10'
+          : 'border-slate-200 bg-slate-50/50 dark:border-[#232e44] dark:bg-[#0d1320]'
+      )}
+    >
+      <span className="inline-flex items-center gap-0.5 text-[11px] font-mono tabular-nums font-semibold text-slate-500 dark:text-slate-400 w-8 shrink-0">
+        {isWarmRow && <Flame className="h-3 w-3 text-amber-500 shrink-0" />}
+        #{sIdx + 1}
+      </span>
+      <Input
+        value={stage.duration ?? '1m'}
+        data-raw-cell={`${sIdx}:0`}
+        onKeyDown={handleDurKeyDown}
+        onChange={(e) => onUpdateStage(sIdx, { duration: e.target.value })}
+        placeholder="5m"
+        title="Длительность стадии (0s, 30s, 5m; ↑↓ / Enter — навигация)"
+        className={cn(
+          'h-7.5 w-20 px-2 text-xs font-mono tabular-nums',
+          isMalformedK6Duration(stage.duration) &&
+            'border-rose-400 bg-rose-50/40 dark:border-rose-500/70 dark:bg-rose-950/30'
+        )}
+      />
+      {isWarmRow ? (
+        <span
+          className="flex-1 min-w-[90px] rounded border border-amber-200 dark:border-amber-500/30 bg-white/80 dark:bg-[#111723] px-2 py-1 font-mono tabular-nums text-xs text-amber-900 dark:text-amber-200"
+          title="Прогрев плавно выводит нагрузку на уровень 1-й основной стадии"
+        >
+          → {warmDisplayTarget} {unit}
+        </span>
+      ) : (
+        <FormulaInput
+          value={stage.target ?? 0}
+          dataRawCell={`${sIdx}:1`}
+          onKeyDown={handleTargetKeyDown}
+          onChange={handleTargetChange}
+          suffix={unit}
+          className="flex-1 min-w-[90px]"
+        />
+      )}
+
+      {!isWarmRow && (
+        <div className="flex items-center gap-0.5">
+          <button
+            type="button"
+            title="Вставить копию ниже"
+            onClick={() => onDuplicateStage(sIdx)}
+            className="rounded p-1 text-slate-400 hover:bg-slate-100 hover:text-indigo-600 dark:hover:bg-[#1c263a] dark:hover:text-indigo-400 cursor-pointer"
+          >
+            <Plus className="h-3 w-3" />
+          </button>
+          <button
+            type="button"
+            disabled={!canMoveUp}
+            title="Выше"
+            onClick={() => onMoveStage(sIdx, -1)}
+            className="rounded p-1 text-slate-400 hover:bg-slate-100 hover:text-slate-700 dark:hover:bg-[#1c263a] dark:hover:text-slate-200 disabled:opacity-30 cursor-pointer"
+          >
+            <ArrowUp className="h-3 w-3" />
+          </button>
+          <button
+            type="button"
+            disabled={isLast}
+            title="Ниже"
+            onClick={() => onMoveStage(sIdx, 1)}
+            className="rounded p-1 text-slate-400 hover:bg-slate-100 hover:text-slate-700 dark:hover:bg-[#1c263a] dark:hover:text-slate-200 disabled:opacity-30 cursor-pointer"
+          >
+            <ArrowDown className="h-3 w-3" />
+          </button>
+          <button
+            type="button"
+            title="Удалить стадию"
+            onClick={() => onRemoveStage(sIdx)}
+            className="rounded p-1 text-slate-400 hover:bg-rose-50 hover:text-rose-600 dark:hover:bg-rose-500/15 dark:hover:text-rose-400 cursor-pointer"
+          >
+            <X className="h-3.5 w-3.5" />
+          </button>
+        </div>
+      )}
+    </div>
+  );
+});
+
 interface StageConstructorProps {
   executor: string;
   timeUnit?: string;
@@ -182,7 +471,7 @@ interface StageConstructorProps {
   onChangeStages: (stages: K6Stage[]) => void;
 }
 
-export function StageConstructor({
+export const StageConstructor = React.memo(function StageConstructor({
   executor,
   timeUnit = '1s',
   startVal,
@@ -213,6 +502,25 @@ export function StageConstructor({
   const [ladHold, setLadHold] = useState<string>('5m');
   const [ladRamp, setLadRamp] = useState<string>('0s');
 
+  const latestRef = useRef({
+    localSteps,
+    warm: parsed.warm,
+    stages,
+    warmupStagesCount,
+    globalWarmupDur,
+    isRate,
+    onChangeStages,
+  });
+  latestRef.current = {
+    localSteps,
+    warm: parsed.warm,
+    stages,
+    warmupStagesCount,
+    globalWarmupDur,
+    isRate,
+    onChangeStages,
+  };
+
   useEffect(() => {
     if (stages === lastEmittedStagesRef.current) {
       return;
@@ -221,10 +529,10 @@ export function StageConstructor({
     setMode(parsed.exact || stages.length <= warmupStagesCount ? 'steps' : 'raw');
   }, [stages, parsed.exact, parsed.steps, warmupStagesCount]);
 
-  const emitRawStages = (nextStages: K6Stage[]) => {
+  const emitRawStages = useCallback((nextStages: K6Stage[]) => {
     lastEmittedStagesRef.current = nextStages;
-    onChangeStages(nextStages);
-  };
+    latestRef.current.onChangeStages(nextStages);
+  }, []);
 
   const totalSec = useMemo(
     () => (stages || []).reduce((acc, s) => acc + parseDurationToSec(s.duration), 0),
@@ -251,12 +559,13 @@ export function StageConstructor({
     });
   }, []);
 
-  const commitSteps = (warm: K6Stage | null, nextSteps: LoadStep[]) => {
+  const commitSteps = useCallback((warm: K6Stage | null, nextSteps: LoadStep[]) => {
     setLocalSteps(nextSteps);
-    const emitted = stepsToStages(warm, nextSteps, globalWarmupDur);
+    const { globalWarmupDur: gWarmDur, onChangeStages: emit } = latestRef.current;
+    const emitted = stepsToStages(warm, nextSteps, gWarmDur);
     lastEmittedStagesRef.current = emitted;
-    onChangeStages(emitted);
-  };
+    emit(emitted);
+  }, []);
 
   const ladderPreview = useMemo(() => {
     const cnt = Math.max(1, Math.min(20, Math.round(ladCnt) || 5));
@@ -301,171 +610,283 @@ export function StageConstructor({
     setMode('steps');
   };
 
-  const addSmartStep = (forcePlus20: boolean) => {
-    const cur = localSteps;
-    const last = cur[cur.length - 1];
-    const prev = cur.length >= 2 ? cur[cur.length - 2] : null;
-    const defVal = isRate ? 100 : 20;
-    let nextTarget: number;
-    if (!last) {
-      nextTarget = defVal;
-    } else if (!forcePlus20 && prev) {
-      const delta = last.target - prev.target;
-      nextTarget =
-        delta > 0 ? Math.round((last.target + delta) * 100) / 100 : Math.max(1, Math.round(last.target * 1.2));
-    } else {
-      nextTarget = Math.max(1, Math.round(last.target * 1.2));
-    }
-    const hold = last?.hold?.trim() ? last.hold : '5m';
-    const ramp = last?.ramp?.trim() ? last.ramp : '0s';
-    const nextIdx = cur.length;
-    commitSteps(parsed.warm, [...cur, { target: nextTarget, hold, ramp }]);
-    focusCell('step', nextIdx, 0);
-  };
+  const addSmartStep = useCallback(
+    (forcePlus20: boolean) => {
+      const { localSteps: cur, warm, isRate: rateFlag } = latestRef.current;
+      const last = cur[cur.length - 1];
+      const prev = cur.length >= 2 ? cur[cur.length - 2] : null;
+      const defVal = rateFlag ? 100 : 20;
+      let nextTarget: number;
+      if (!last) {
+        nextTarget = defVal;
+      } else if (!forcePlus20 && prev) {
+        const delta = last.target - prev.target;
+        nextTarget =
+          delta > 0 ? Math.round((last.target + delta) * 100) / 100 : Math.max(1, Math.round(last.target * 1.2));
+      } else {
+        nextTarget = Math.max(1, Math.round(last.target * 1.2));
+      }
+      const hold = last?.hold?.trim() ? last.hold : '5m';
+      const ramp = last?.ramp?.trim() ? last.ramp : '0s';
+      const nextIdx = cur.length;
+      commitSteps(warm, [...cur, { target: nextTarget, hold, ramp }]);
+      focusCell('step', nextIdx, 0);
+    },
+    [commitSteps, focusCell]
+  );
 
-  const handleStepCellKeyDown = (
-    e: React.KeyboardEvent<HTMLInputElement>,
-    sIdx: number,
-    col: 0 | 1 | 2
-  ) => {
-    const el = e.currentTarget;
-    if ((e.ctrlKey || e.metaKey) && e.key === 'Enter') {
-      e.preventDefault();
-      addSmartStep(false);
-      return;
-    }
-    if (e.key === 'ArrowDown' || (e.key === 'Enter' && !e.shiftKey)) {
-      if (sIdx + 1 < localSteps.length) {
-        e.preventDefault();
-        focusCell('step', sIdx + 1, col);
+  const handleUpdateStep = useCallback(
+    (sIdx: number, patch: Partial<LoadStep>) => {
+      const { localSteps: cur, warm } = latestRef.current;
+      const existing = cur[sIdx];
+      if (!existing) return;
+      const updated = { ...existing, ...patch };
+      if (
+        updated.target === existing.target &&
+        updated.ramp === existing.ramp &&
+        updated.hold === existing.hold
+      ) {
         return;
       }
-      if (e.key === 'Enter' && col < 2) {
-        e.preventDefault();
-        const nextCol = col === 0 && sIdx === 0 && parsed.warm ? 2 : ((col + 1) as 1 | 2);
-        focusCell('step', sIdx, nextCol);
-        return;
-      }
-    }
-    if (e.key === 'ArrowUp' || (e.key === 'Enter' && e.shiftKey)) {
-      if (sIdx - 1 >= 0) {
-        e.preventDefault();
-        const targetCol = sIdx - 1 === 0 && col === 1 && parsed.warm ? 0 : col;
-        focusCell('step', sIdx - 1, targetCol);
-        return;
-      }
-    }
-    if (
-      e.key === 'ArrowRight' &&
-      !e.shiftKey &&
-      !e.ctrlKey &&
-      !e.metaKey &&
-      !e.altKey &&
-      el.selectionStart === el.value.length &&
-      el.selectionEnd === el.value.length
-    ) {
-      if (col === 0) {
-        e.preventDefault();
-        focusCell('step', sIdx, sIdx === 0 && parsed.warm ? 2 : 1);
-      } else if (col === 1) {
-        e.preventDefault();
-        focusCell('step', sIdx, 2);
-      } else if (sIdx + 1 < localSteps.length) {
-        e.preventDefault();
-        focusCell('step', sIdx + 1, 0);
-      }
-    }
-    if (
-      e.key === 'ArrowLeft' &&
-      !e.shiftKey &&
-      !e.ctrlKey &&
-      !e.metaKey &&
-      !e.altKey &&
-      el.selectionStart === 0 &&
-      el.selectionEnd === 0
-    ) {
-      if (col === 2) {
-        e.preventDefault();
-        focusCell('step', sIdx, sIdx === 0 && parsed.warm ? 0 : 1);
-      } else if (col === 1) {
-        e.preventDefault();
-        focusCell('step', sIdx, 0);
-      } else if (sIdx - 1 >= 0) {
-        e.preventDefault();
-        focusCell('step', sIdx - 1, 2);
-      }
-    }
-  };
+      const next = cur.map((x, i) => (i === sIdx ? updated : x));
+      commitSteps(warm, next);
+    },
+    [commitSteps]
+  );
 
-  const handleRawCellKeyDown = (
-    e: React.KeyboardEvent<HTMLInputElement>,
-    sIdx: number,
-    col: 0 | 1
-  ) => {
-    const el = e.currentTarget;
-    if (e.key === 'ArrowDown' || (e.key === 'Enter' && !e.shiftKey)) {
-      let nextRow = sIdx + 1;
-      while (nextRow < stages.length && col === 1 && nextRow < warmupStagesCount) {
-        nextRow += 1;
-      }
-      if (nextRow < stages.length) {
+  const handleMoveStep = useCallback(
+    (sIdx: number, delta: -1 | 1) => {
+      const { localSteps: cur, warm } = latestRef.current;
+      const targetIdx = sIdx + delta;
+      if (targetIdx < 0 || targetIdx >= cur.length) return;
+      const next = [...cur];
+      [next[targetIdx], next[sIdx]] = [next[sIdx], next[targetIdx]];
+      commitSteps(warm, next);
+    },
+    [commitSteps]
+  );
+
+  const handleRemoveStep = useCallback(
+    (sIdx: number) => {
+      const { localSteps: cur, warm } = latestRef.current;
+      commitSteps(
+        warm,
+        cur.filter((_, i) => i !== sIdx)
+      );
+    },
+    [commitSteps]
+  );
+
+  const handleDuplicateStep = useCallback(
+    (sIdx: number) => {
+      const { localSteps: cur, warm } = latestRef.current;
+      const src = cur[sIdx];
+      if (!src) return;
+      const next = [...cur.slice(0, sIdx + 1), { ...src }, ...cur.slice(sIdx + 1)];
+      commitSteps(warm, next);
+    },
+    [commitSteps]
+  );
+
+  const handleStepCellKeyDown = useCallback(
+    (e: React.KeyboardEvent<HTMLInputElement>, sIdx: number, col: 0 | 1 | 2) => {
+      const { localSteps: cur, warm } = latestRef.current;
+      const el = e.currentTarget;
+      if ((e.ctrlKey || e.metaKey) && e.key === 'Enter') {
         e.preventDefault();
-        focusCell('raw', nextRow, col);
+        addSmartStep(false);
         return;
       }
-      if (e.key === 'Enter' && col === 0 && sIdx >= warmupStagesCount) {
-        e.preventDefault();
-        focusCell('raw', sIdx, 1);
-        return;
+      if (e.key === 'ArrowDown' || (e.key === 'Enter' && !e.shiftKey)) {
+        if (sIdx + 1 < cur.length) {
+          e.preventDefault();
+          focusCell('step', sIdx + 1, col);
+          return;
+        }
+        if (e.key === 'Enter' && col < 2) {
+          e.preventDefault();
+          const nextCol = col === 0 && sIdx === 0 && warm ? 2 : ((col + 1) as 1 | 2);
+          focusCell('step', sIdx, nextCol);
+          return;
+        }
       }
-    }
-    if (e.key === 'ArrowUp' || (e.key === 'Enter' && e.shiftKey)) {
-      let prevRow = sIdx - 1;
-      if (prevRow >= 0) {
-        e.preventDefault();
-        const targetCol = col === 1 && prevRow < warmupStagesCount ? 0 : col;
-        focusCell('raw', prevRow, targetCol);
-        return;
+      if (e.key === 'ArrowUp' || (e.key === 'Enter' && e.shiftKey)) {
+        if (sIdx - 1 >= 0) {
+          e.preventDefault();
+          const targetCol = sIdx - 1 === 0 && col === 1 && warm ? 0 : col;
+          focusCell('step', sIdx - 1, targetCol);
+          return;
+        }
       }
-    }
-    if (
-      e.key === 'ArrowRight' &&
-      !e.shiftKey &&
-      !e.ctrlKey &&
-      !e.metaKey &&
-      !e.altKey &&
-      el.selectionStart === el.value.length &&
-      el.selectionEnd === el.value.length
-    ) {
-      if (col === 0 && sIdx >= warmupStagesCount) {
-        e.preventDefault();
-        focusCell('raw', sIdx, 1);
-      } else if (sIdx + 1 < stages.length) {
-        e.preventDefault();
-        focusCell('raw', sIdx + 1, 0);
+      if (
+        e.key === 'ArrowRight' &&
+        !e.shiftKey &&
+        !e.ctrlKey &&
+        !e.metaKey &&
+        !e.altKey &&
+        el.selectionStart === el.value.length &&
+        el.selectionEnd === el.value.length
+      ) {
+        if (col === 0) {
+          e.preventDefault();
+          focusCell('step', sIdx, sIdx === 0 && warm ? 2 : 1);
+        } else if (col === 1) {
+          e.preventDefault();
+          focusCell('step', sIdx, 2);
+        } else if (sIdx + 1 < cur.length) {
+          e.preventDefault();
+          focusCell('step', sIdx + 1, 0);
+        }
       }
-    }
-    if (
-      e.key === 'ArrowLeft' &&
-      !e.shiftKey &&
-      !e.ctrlKey &&
-      !e.metaKey &&
-      !e.altKey &&
-      el.selectionStart === 0 &&
-      el.selectionEnd === 0
-    ) {
-      if (col === 1) {
-        e.preventDefault();
-        focusCell('raw', sIdx, 0);
-      } else if (sIdx - 1 >= 0) {
-        e.preventDefault();
-        focusCell('raw', sIdx - 1, sIdx - 1 >= warmupStagesCount ? 1 : 0);
+      if (
+        e.key === 'ArrowLeft' &&
+        !e.shiftKey &&
+        !e.ctrlKey &&
+        !e.metaKey &&
+        !e.altKey &&
+        el.selectionStart === 0 &&
+        el.selectionEnd === 0
+      ) {
+        if (col === 2) {
+          e.preventDefault();
+          focusCell('step', sIdx, sIdx === 0 && warm ? 0 : 1);
+        } else if (col === 1) {
+          e.preventDefault();
+          focusCell('step', sIdx, 0);
+        } else if (sIdx - 1 >= 0) {
+          e.preventDefault();
+          focusCell('step', sIdx - 1, 2);
+        }
       }
-    }
-  };
+    },
+    [addSmartStep, focusCell]
+  );
+
+  const handleUpdateRawStage = useCallback(
+    (sIdx: number, patch: Partial<K6Stage>) => {
+      const { stages: cur, warmupStagesCount: warmN } = latestRef.current;
+      const existing = cur[sIdx];
+      if (!existing) return;
+      const updated = { ...existing, ...patch };
+      if (updated.duration === existing.duration && updated.target === existing.target) return;
+      const next = [...cur];
+      next[sIdx] = updated;
+      if (patch.target !== undefined && sIdx === warmN && warmN > 0) {
+        next[0] = { ...next[0], target: patch.target };
+      }
+      emitRawStages(next);
+    },
+    [emitRawStages]
+  );
+
+  const handleDuplicateRawStage = useCallback(
+    (sIdx: number) => {
+      const { stages: cur } = latestRef.current;
+      const src = cur[sIdx];
+      if (!src) return;
+      emitRawStages([...cur.slice(0, sIdx + 1), { ...src }, ...cur.slice(sIdx + 1)]);
+    },
+    [emitRawStages]
+  );
+
+  const handleMoveRawStage = useCallback(
+    (sIdx: number, delta: -1 | 1) => {
+      const { stages: cur, warmupStagesCount: warmN } = latestRef.current;
+      const targetIdx = sIdx + delta;
+      if (sIdx < warmN || targetIdx < warmN || targetIdx >= cur.length) return;
+      const next = [...cur];
+      [next[targetIdx], next[sIdx]] = [next[sIdx], next[targetIdx]];
+      emitRawStages(next);
+    },
+    [emitRawStages]
+  );
+
+  const handleRemoveRawStage = useCallback(
+    (sIdx: number) => {
+      const { stages: cur } = latestRef.current;
+      emitRawStages(cur.filter((_, i) => i !== sIdx));
+    },
+    [emitRawStages]
+  );
+
+  const handleRawCellKeyDown = useCallback(
+    (e: React.KeyboardEvent<HTMLInputElement>, sIdx: number, col: 0 | 1) => {
+      const { stages: cur, warmupStagesCount: warmN } = latestRef.current;
+      const el = e.currentTarget;
+      if (e.key === 'ArrowDown' || (e.key === 'Enter' && !e.shiftKey)) {
+        let nextRow = sIdx + 1;
+        while (nextRow < cur.length && col === 1 && nextRow < warmN) {
+          nextRow += 1;
+        }
+        if (nextRow < cur.length) {
+          e.preventDefault();
+          focusCell('raw', nextRow, col);
+          return;
+        }
+        if (e.key === 'Enter' && col === 0 && sIdx >= warmN) {
+          e.preventDefault();
+          focusCell('raw', sIdx, 1);
+          return;
+        }
+      }
+      if (e.key === 'ArrowUp' || (e.key === 'Enter' && e.shiftKey)) {
+        const prevRow = sIdx - 1;
+        if (prevRow >= 0) {
+          e.preventDefault();
+          const targetCol = col === 1 && prevRow < warmN ? 0 : col;
+          focusCell('raw', prevRow, targetCol);
+          return;
+        }
+      }
+      if (
+        e.key === 'ArrowRight' &&
+        !e.shiftKey &&
+        !e.ctrlKey &&
+        !e.metaKey &&
+        !e.altKey &&
+        el.selectionStart === el.value.length &&
+        el.selectionEnd === el.value.length
+      ) {
+        if (col === 0 && sIdx >= warmN) {
+          e.preventDefault();
+          focusCell('raw', sIdx, 1);
+        } else if (sIdx + 1 < cur.length) {
+          e.preventDefault();
+          focusCell('raw', sIdx + 1, 0);
+        }
+      }
+      if (
+        e.key === 'ArrowLeft' &&
+        !e.shiftKey &&
+        !e.ctrlKey &&
+        !e.metaKey &&
+        !e.altKey &&
+        el.selectionStart === 0 &&
+        el.selectionEnd === 0
+      ) {
+        if (col === 1) {
+          e.preventDefault();
+          focusCell('raw', sIdx, 0);
+        } else if (sIdx - 1 >= 0) {
+          e.preventDefault();
+          focusCell('raw', sIdx - 1, sIdx - 1 >= warmN ? 1 : 0);
+        }
+      }
+    },
+    [focusCell]
+  );
 
   const activeSteps = mode === 'steps' ? localSteps : parsed.steps;
   const baseStepTarget = activeSteps[0]?.target || 0;
+  const hasWarm = Boolean(parsed.warm);
+
+  const modeOptions = useMemo(
+    () => [
+      { value: 'steps' as const, label: 'Ступени', count: activeSteps.length },
+      { value: 'raw' as const, label: 'Стадии k6', count: stages.length },
+    ],
+    [activeSteps.length, stages.length]
+  );
 
   return (
     <div
@@ -488,10 +909,7 @@ export function StageConstructor({
               }
               setMode(nextMode);
             }}
-            options={[
-              { value: 'steps', label: 'Ступени', count: activeSteps.length },
-              { value: 'raw', label: 'Стадии k6', count: stages.length },
-            ]}
+            options={modeOptions}
           />
 
           {totalSec <= 0 ? (
@@ -658,8 +1076,8 @@ export function StageConstructor({
               {hasMalformedDuration
                 ? 'Некорректный формат времени стадии: используйте латинские суффиксы k6 (например, 30s, 1m, 5m, 1h).'
                 : (mode === 'steps' && localSteps.length === 0) || stages.length === 0
-                ? 'Суммарная длительность сценария — 0 с (нет активных ступеней). Добавьте хотя бы одну ступень.'
-                : 'Суммарная длительность всех стадий равна 0 с — k6 завершит сценарий мгновенно. Задайте длительность полки (например, 5m).'}
+                  ? 'Суммарная длительность сценария — 0 с (нет активных ступеней). Добавьте хотя бы одну ступень.'
+                  : 'Суммарная длительность всех стадий равна 0 с — k6 завершит сценарий мгновенно. Задайте длительность полки (например, 5m).'}
             </span>
           </span>
           {totalSec <= 0 && (
@@ -741,7 +1159,7 @@ export function StageConstructor({
                     <th className="px-2 py-1.5 text-left font-semibold">
                       <div className="inline-flex flex-wrap items-center gap-1">
                         <span>Переход</span>
-                        {['0s', '15s', '30s', '1m'].map((rv) => (
+                        {RAMP_QUICK_CHIPS.map((rv) => (
                           <button
                             key={rv}
                             type="button"
@@ -764,7 +1182,7 @@ export function StageConstructor({
                     <th className="px-2 py-1.5 text-left font-semibold">
                       <div className="inline-flex flex-wrap items-center gap-1">
                         <span>Полка</span>
-                        {['3m', '5m', '10m'].map((hv) => (
+                        {HOLD_QUICK_CHIPS.map((hv) => (
                           <button
                             key={hv}
                             type="button"
@@ -786,146 +1204,22 @@ export function StageConstructor({
                   </tr>
                 </thead>
                 <tbody className="divide-y divide-slate-100 dark:divide-[#1c2538] bg-white dark:bg-[#111723]">
-                  {localSteps.map((st, sIdx) => {
-                    const pct =
-                      baseStepTarget > 0 && st.target >= 0
-                        ? Math.round((st.target / baseStepTarget) * 1000) / 10
-                        : null;
-                    return (
-                      <tr key={sIdx} className="hover:bg-slate-50/60 dark:hover:bg-[#151d2c]/60">
-                        <td className="px-2.5 py-1 font-mono tabular-nums text-[11px] font-semibold text-slate-500 dark:text-slate-400">
-                          #{sIdx + 1}
-                        </td>
-                        <td className="px-2 py-1">
-                          <FormulaInput
-                            value={st.target}
-                            dataStepCell={`${sIdx}:0`}
-                            ariaLabel={`Ступень ${sIdx + 1}: целевой уровень`}
-                            onKeyDown={(e) => handleStepCellKeyDown(e, sIdx, 0)}
-                            onChange={(v) => {
-                              const next = localSteps.map((x, i) => (i === sIdx ? { ...x, target: v } : x));
-                              commitSteps(parsed.warm, next);
-                            }}
-                            suffix={unit}
-                            className="w-32"
-                          />
-                        </td>
-                        <td className="px-2 py-1">
-                          <span
-                            title="Доля от 1-й ступени"
-                            className={cn(
-                              'inline-flex rounded px-1.5 py-0.5 text-[11px] font-mono tabular-nums font-medium',
-                              sIdx === 0
-                                ? 'bg-slate-100 text-slate-600 dark:bg-[#1c263a] dark:text-slate-300'
-                                : 'bg-indigo-50 text-indigo-700 dark:bg-indigo-500/15 dark:text-indigo-300'
-                            )}
-                          >
-                            {pct !== null ? `${Number.isInteger(pct) ? pct : pct.toFixed(1)}%` : '—'}
-                          </span>
-                        </td>
-                        <td className="px-2 py-1">
-                          <Input
-                            value={sIdx === 0 && parsed.warm ? '0s' : st.ramp}
-                            disabled={sIdx === 0 && Boolean(parsed.warm)}
-                            data-step-cell={`${sIdx}:1`}
-                            aria-label={`Ступень ${sIdx + 1}: переход`}
-                            onKeyDown={(e) => handleStepCellKeyDown(e, sIdx, 1)}
-                            onChange={(e) => {
-                              const next = localSteps.map((x, i) =>
-                                i === sIdx ? { ...x, ramp: e.target.value } : x
-                              );
-                              commitSteps(parsed.warm, next);
-                            }}
-                            placeholder="0s"
-                            title={
-                              sIdx === 0 && parsed.warm
-                                ? 'Выход на 1-ю ступень выполняется стадией прогрева'
-                                : 'Длительность выхода на ступень (0s — скачком, 30s — плавно; стрелки ↑↓ / Enter — переход между ступенями)'
-                            }
-                            className={cn(
-                              'h-7.5 w-20 px-2 text-xs font-mono tabular-nums',
-                              !(sIdx === 0 && parsed.warm) &&
-                                isMalformedK6Duration(st.ramp) &&
-                                'border-rose-400 bg-rose-50/40 dark:border-rose-500/70 dark:bg-rose-950/30'
-                            )}
-                          />
-                        </td>
-                        <td className="px-2 py-1">
-                          <Input
-                            value={st.hold}
-                            data-step-cell={`${sIdx}:2`}
-                            aria-label={`Ступень ${sIdx + 1}: полка`}
-                            onKeyDown={(e) => handleStepCellKeyDown(e, sIdx, 2)}
-                            onChange={(e) => {
-                              const next = localSteps.map((x, i) =>
-                                i === sIdx ? { ...x, hold: e.target.value } : x
-                              );
-                              commitSteps(parsed.warm, next);
-                            }}
-                            onBlur={() => {
-                              if (!String(st.hold ?? '').trim()) {
-                                const next = localSteps.map((x, i) =>
-                                  i === sIdx ? { ...x, hold: '1m' } : x
-                                );
-                                commitSteps(parsed.warm, next);
-                              }
-                            }}
-                            placeholder="5m"
-                            title="Длительность полки удержания (3m, 5m, 10m; стрелки ↑↓ / Enter — переход между ступенями)"
-                            className={cn(
-                              'h-7.5 w-20 px-2 text-xs font-mono tabular-nums',
-                              (isMalformedK6Duration(st.hold) ||
-                                (String(st.hold ?? '').trim() !== '' && parseDurationToSec(st.hold) <= 0)) &&
-                                'border-rose-400 bg-rose-50/40 dark:border-rose-500/70 dark:bg-rose-950/30'
-                            )}
-                          />
-                        </td>
-                        <td className="px-2 py-1 text-right">
-                          <div className="inline-flex items-center justify-end gap-0.5">
-                            <button
-                              type="button"
-                              disabled={sIdx === 0}
-                              title="Выше"
-                              onClick={() => {
-                                if (sIdx === 0) return;
-                                const next = [...localSteps];
-                                [next[sIdx - 1], next[sIdx]] = [next[sIdx], next[sIdx - 1]];
-                                commitSteps(parsed.warm, next);
-                              }}
-                              className="rounded p-1 text-slate-400 hover:bg-slate-100 hover:text-slate-700 dark:hover:bg-[#1c263a] dark:hover:text-slate-200 disabled:opacity-30 cursor-pointer"
-                            >
-                              <ArrowUp className="h-3.5 w-3.5" />
-                            </button>
-                            <button
-                              type="button"
-                              disabled={sIdx >= localSteps.length - 1}
-                              title="Ниже"
-                              onClick={() => {
-                                if (sIdx >= localSteps.length - 1) return;
-                                const next = [...localSteps];
-                                [next[sIdx + 1], next[sIdx]] = [next[sIdx], next[sIdx + 1]];
-                                commitSteps(parsed.warm, next);
-                              }}
-                              className="rounded p-1 text-slate-400 hover:bg-slate-100 hover:text-slate-700 dark:hover:bg-[#1c263a] dark:hover:text-slate-200 disabled:opacity-30 cursor-pointer"
-                            >
-                              <ArrowDown className="h-3.5 w-3.5" />
-                            </button>
-                            <button
-                              type="button"
-                              title="Удалить ступень"
-                              onClick={() => {
-                                const next = localSteps.filter((_, i) => i !== sIdx);
-                                commitSteps(parsed.warm, next);
-                              }}
-                              className="rounded p-1 text-slate-400 hover:bg-rose-50 hover:text-rose-600 dark:hover:bg-rose-500/15 dark:hover:text-rose-400 cursor-pointer"
-                            >
-                              <X className="h-3.5 w-3.5" />
-                            </button>
-                          </div>
-                        </td>
-                      </tr>
-                    );
-                  })}
+                  {localSteps.map((st, sIdx) => (
+                    <StageStepRow
+                      key={sIdx}
+                      step={st}
+                      sIdx={sIdx}
+                      isLast={sIdx >= localSteps.length - 1}
+                      hasWarm={hasWarm}
+                      baseStepTarget={baseStepTarget}
+                      unit={unit}
+                      onUpdateStep={handleUpdateStep}
+                      onMoveStep={handleMoveStep}
+                      onRemoveStep={handleRemoveStep}
+                      onDuplicateStep={handleDuplicateStep}
+                      onCellKeyDown={handleStepCellKeyDown}
+                    />
+                  ))}
                 </tbody>
               </table>
             </div>
@@ -956,117 +1250,21 @@ export function StageConstructor({
             {stages.map((st, sIdx) => {
               const isWarmRow = sIdx < warmupStagesCount;
               return (
-                <div
+                <StageRawRow
                   key={sIdx}
-                  className={cn(
-                    'flex items-center gap-1.5 rounded-lg border px-2 py-1',
-                    isWarmRow
-                      ? 'border-amber-300 bg-amber-50/70 dark:border-amber-500/35 dark:bg-amber-500/10'
-                      : 'border-slate-200 bg-slate-50/50 dark:border-[#232e44] dark:bg-[#0d1320]'
-                  )}
-                >
-                  <span className="inline-flex items-center gap-0.5 text-[11px] font-mono tabular-nums font-semibold text-slate-500 dark:text-slate-400 w-8 shrink-0">
-                    {isWarmRow && <Flame className="h-3 w-3 text-amber-500 shrink-0" />}
-                    #{sIdx + 1}
-                  </span>
-                  <Input
-                    value={st.duration ?? '1m'}
-                    data-raw-cell={`${sIdx}:0`}
-                    onKeyDown={(e) => handleRawCellKeyDown(e, sIdx, 0)}
-                    onChange={(e) => {
-                      const next = [...stages];
-                      next[sIdx] = { ...next[sIdx], duration: e.target.value };
-                      emitRawStages(next);
-                    }}
-                    placeholder="5m"
-                    title="Длительность стадии (0s, 30s, 5m; ↑↓ / Enter — навигация)"
-                    className={cn(
-                      'h-7.5 w-20 px-2 text-xs font-mono tabular-nums',
-                      isMalformedK6Duration(st.duration) &&
-                        'border-rose-400 bg-rose-50/40 dark:border-rose-500/70 dark:bg-rose-950/30'
-                    )}
-                  />
-                  {isWarmRow ? (
-                    <span
-                      className="flex-1 min-w-[90px] rounded border border-amber-200 dark:border-amber-500/30 bg-white/80 dark:bg-[#111723] px-2 py-1 font-mono tabular-nums text-xs text-amber-900 dark:text-amber-200"
-                      title="Прогрев плавно выводит нагрузку на уровень 1-й основной стадии"
-                    >
-                      → {stages[1]?.target ?? st.target ?? 0} {unit}
-                    </span>
-                  ) : (
-                    <FormulaInput
-                      value={st.target ?? 0}
-                      dataRawCell={`${sIdx}:1`}
-                      onKeyDown={(e) => handleRawCellKeyDown(e, sIdx, 1)}
-                      onChange={(v) => {
-                        const next = [...stages];
-                        next[sIdx] = { ...next[sIdx], target: v };
-                        if (sIdx === warmupStagesCount && warmupStagesCount > 0) {
-                          next[0] = { ...next[0], target: v };
-                        }
-                        emitRawStages(next);
-                      }}
-                      suffix={unit}
-                      className="flex-1 min-w-[90px]"
-                    />
-                  )}
-
-                  {!isWarmRow && (
-                    <div className="flex items-center gap-0.5">
-                      <button
-                        type="button"
-                        title="Вставить копию ниже"
-                        onClick={() => {
-                          const next = [
-                            ...stages.slice(0, sIdx + 1),
-                            { ...st },
-                            ...stages.slice(sIdx + 1),
-                          ];
-                          emitRawStages(next);
-                        }}
-                        className="rounded p-1 text-slate-400 hover:bg-slate-100 hover:text-indigo-600 dark:hover:bg-[#1c263a] dark:hover:text-indigo-400 cursor-pointer"
-                      >
-                        <Plus className="h-3 w-3" />
-                      </button>
-                      <button
-                        type="button"
-                        disabled={sIdx <= warmupStagesCount}
-                        title="Выше"
-                        onClick={() => {
-                          if (sIdx <= warmupStagesCount) return;
-                          const next = [...stages];
-                          [next[sIdx - 1], next[sIdx]] = [next[sIdx], next[sIdx - 1]];
-                          emitRawStages(next);
-                        }}
-                        className="rounded p-1 text-slate-400 hover:bg-slate-100 hover:text-slate-700 dark:hover:bg-[#1c263a] dark:hover:text-slate-200 disabled:opacity-30 cursor-pointer"
-                      >
-                        <ArrowUp className="h-3 w-3" />
-                      </button>
-                      <button
-                        type="button"
-                        disabled={sIdx >= stages.length - 1}
-                        title="Ниже"
-                        onClick={() => {
-                          if (sIdx >= stages.length - 1) return;
-                          const next = [...stages];
-                          [next[sIdx + 1], next[sIdx]] = [next[sIdx], next[sIdx + 1]];
-                          emitRawStages(next);
-                        }}
-                        className="rounded p-1 text-slate-400 hover:bg-slate-100 hover:text-slate-700 dark:hover:bg-[#1c263a] dark:hover:text-slate-200 disabled:opacity-30 cursor-pointer"
-                      >
-                        <ArrowDown className="h-3 w-3" />
-                      </button>
-                      <button
-                        type="button"
-                        title="Удалить стадию"
-                        onClick={() => emitRawStages(stages.filter((_, i) => i !== sIdx))}
-                        className="rounded p-1 text-slate-400 hover:bg-rose-50 hover:text-rose-600 dark:hover:bg-rose-500/15 dark:hover:text-rose-400 cursor-pointer"
-                      >
-                        <X className="h-3.5 w-3.5" />
-                      </button>
-                    </div>
-                  )}
-                </div>
+                  stage={st}
+                  sIdx={sIdx}
+                  isLast={sIdx >= stages.length - 1}
+                  isWarmRow={isWarmRow}
+                  canMoveUp={sIdx > warmupStagesCount}
+                  warmDisplayTarget={isWarmRow ? (stages[1]?.target ?? st.target ?? 0) : 0}
+                  unit={unit}
+                  onUpdateStage={handleUpdateRawStage}
+                  onDuplicateStage={handleDuplicateRawStage}
+                  onMoveStage={handleMoveRawStage}
+                  onRemoveStage={handleRemoveRawStage}
+                  onCellKeyDown={handleRawCellKeyDown}
+                />
               );
             })}
           </div>
@@ -1077,7 +1275,7 @@ export function StageConstructor({
               size="xs"
               onClick={() => {
                 const last = stages[stages.length - 1];
-                onChangeStages([
+                emitRawStages([
                   ...stages,
                   { duration: last?.duration || '2m', target: last?.target ?? (isRate ? 50 : 20) },
                 ]);
@@ -1092,7 +1290,7 @@ export function StageConstructor({
               className="tabular-nums"
               onClick={() => {
                 const last = stages[stages.length - 1];
-                onChangeStages([
+                emitRawStages([
                   ...stages,
                   { duration: '5m', target: last?.target ?? (isRate ? 50 : 20) },
                 ]);
@@ -1108,7 +1306,7 @@ export function StageConstructor({
                 const last = stages[stages.length - 1];
                 const base = calcExpr(last?.target) || (isRate ? 50 : 20);
                 const nextT = Math.max(1, Math.round(base * 1.2));
-                onChangeStages([
+                emitRawStages([
                   ...stages,
                   { duration: '30s', target: nextT },
                   { duration: '3m', target: nextT },
@@ -1122,4 +1320,4 @@ export function StageConstructor({
       )}
     </div>
   );
-}
+});

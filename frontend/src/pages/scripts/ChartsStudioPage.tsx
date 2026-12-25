@@ -1,4 +1,4 @@
-import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
+import React, { useCallback, useDeferredValue, useEffect, useMemo, useRef, useState } from 'react';
 import { Link, useParams } from 'react-router-dom';
 import { useQuery, useQueryClient } from '@tanstack/react-query';
 import { apiFetch } from '@/lib/api';
@@ -22,6 +22,8 @@ import { useAuth } from '@/context/AuthContext';
 import { confirmDiscardIfDirty, useUnsavedChangesGuard } from '@/hooks/useUnsavedChangesGuard';
 import { PromqlEditor } from '@/components/ui/PromqlEditor';
 import {
+  PROM_SOURCES_QUERY_KEY,
+  type PromSourceOption,
   PromSourceSelect,
   normalizeSourceId,
   promSourceName,
@@ -115,12 +117,446 @@ function mkChartQuery(promql = '', legend = '', sourceId: number | null = null):
   };
 }
 
+const EMPTY_MISSING_VARS: string[] = [];
+const PREVIEW_LRU_LIMIT = 10;
+const AUTO_PREVIEW_DEBOUNCE_MS = 320;
+
+interface PreviewMeta {
+  title: string;
+  windowLabel: string;
+  seriesCount: number;
+  elapsedMs: number;
+}
+
+interface CachedPreviewEntry {
+  dataUri: string;
+  meta: PreviewMeta;
+  queriesDiagList: QueryDiag[];
+}
+
+interface ChartTemplateCardProps {
+  template: any;
+  globalIdx: number;
+  totalCount: number;
+  isExpanded: boolean;
+  isBulkOpen: boolean;
+  isChecked: boolean;
+  canEdit: boolean;
+  isListFiltered: boolean;
+  rowMissingVars: string[];
+  promSources: PromSourceOption[];
+  isDuplicating: boolean;
+  anyDuplicating: boolean;
+  copiedQueryKeyForRow: string | null;
+  activeName?: string;
+  activeUnit?: string;
+  activeEnabled?: boolean;
+  activeQueryCount?: number;
+  activeLocalVarCount?: number;
+  isDirty?: boolean;
+  previewLoading?: boolean;
+  children?: React.ReactNode;
+  onRegisterRef: (tid: number, el: HTMLDivElement | null) => void;
+  onDragStart: (tid: number) => void;
+  onDragEnd: () => void;
+  onDragOver: (tid: number, e: React.DragEvent<HTMLDivElement>) => void;
+  onDrop: (tid: number) => void;
+  onRowClick: (template: any) => void;
+  onToggleCheck: (tid: number, checked: boolean) => void;
+  onToggleEnabled: (tid: number, enabled: boolean) => void;
+  onMoveOffset: (tid: number, delta: -1 | 1) => void;
+  onOpenMissingVar: (varName: string) => void;
+  onDuplicate: (tid: number) => void;
+  onQuickPreview: (template: any) => void;
+  onCopyQueryPromql: (copyKey: string, promql: string) => void;
+  onOpenInEditor: (template: any) => void;
+}
+
+const ChartTemplateCard = React.memo(function ChartTemplateCard({
+  template: t,
+  globalIdx,
+  totalCount,
+  isExpanded,
+  isBulkOpen,
+  isChecked,
+  canEdit,
+  isListFiltered,
+  rowMissingVars,
+  promSources,
+  isDuplicating,
+  anyDuplicating,
+  copiedQueryKeyForRow,
+  activeName,
+  activeUnit,
+  activeEnabled,
+  activeQueryCount,
+  activeLocalVarCount,
+  isDirty,
+  previewLoading,
+  children,
+  onRegisterRef,
+  onDragStart,
+  onDragEnd,
+  onDragOver,
+  onDrop,
+  onRowClick,
+  onToggleCheck,
+  onToggleEnabled,
+  onMoveOffset,
+  onOpenMissingVar,
+  onDuplicate,
+  onQuickPreview,
+  onCopyQueryPromql,
+  onOpenInEditor,
+}: ChartTemplateCardProps) {
+  const isRowOpen = isExpanded || isBulkOpen;
+  const localVarCount = isExpanded
+    ? (activeLocalVarCount ?? 0)
+    : Object.keys(t.variables || {}).length;
+  const hasUndefinedVar = rowMissingVars.length > 0;
+
+  const rowSids = Array.from(
+    new Set((t.queries || []).map((q: any) => normalizeSourceId(q.sourceId)))
+  );
+  const primaryRowSid = (rowSids[0] as number | null | undefined) ?? null;
+  const sourceLabel =
+    rowSids.length > 1 ? `${rowSids.length} ист.` : promSourceName(promSources, primaryRowSid);
+  const isCustomSource = rowSids.length > 1 || primaryRowSid != null;
+  const canDragRow = canEdit && !isRowOpen && !isListFiltered;
+  const displayUnit = isExpanded ? activeUnit : t.unit;
+
+  const setCardRef = useCallback(
+    (el: HTMLDivElement | null) => {
+      onRegisterRef(t.id, el);
+    },
+    [onRegisterRef, t.id]
+  );
+
+  return (
+    <div
+      ref={setCardRef}
+      className={cn(
+        'transition-colors',
+        isExpanded
+          ? 'border-l-2 border-l-indigo-600 bg-indigo-50/20 dark:border-l-indigo-400 dark:bg-[#131b2c]'
+          : hasUndefinedVar
+            ? 'border-l-2 border-l-amber-500 bg-amber-50/40 dark:border-l-amber-400 dark:bg-amber-500/[0.07]'
+            : !t.enabled
+              ? 'opacity-65'
+              : ''
+      )}
+    >
+      {/* Компактная строка заголовка графика */}
+      <div
+        draggable={canDragRow}
+        onDragStart={() => {
+          if (canDragRow) onDragStart(t.id);
+        }}
+        onDragEnd={onDragEnd}
+        onDragOver={(e) => onDragOver(t.id, e)}
+        onDrop={() => onDrop(t.id)}
+        onClick={() => onRowClick(t)}
+        className={cn(
+          'group flex items-center gap-2 px-3 py-2 text-xs cursor-pointer select-none',
+          !isExpanded &&
+            (hasUndefinedVar
+              ? 'hover:bg-amber-50/75 dark:hover:bg-amber-500/[0.11]'
+              : 'hover:bg-slate-50/90 dark:hover:bg-[#161f31]')
+        )}
+      >
+        {canEdit && (
+          <GripVertical
+            className={cn(
+              'h-3.5 w-3.5 shrink-0 text-slate-300 dark:text-slate-600',
+              canDragRow ? 'cursor-grab hover:text-slate-500 dark:hover:text-slate-400' : 'opacity-30'
+            )}
+          />
+        )}
+
+        <input
+          type="checkbox"
+          checked={isChecked}
+          onClick={(ev) => ev.stopPropagation()}
+          onChange={(e) => onToggleCheck(t.id, e.target.checked)}
+          className="rounded border-slate-300 text-indigo-600 focus:ring-indigo-500/30 shrink-0"
+        />
+
+        <span className="w-6 text-right font-mono text-[11px] text-slate-400 dark:text-slate-500 tabular-nums shrink-0">
+          #{globalIdx + 1}
+        </span>
+
+        <div onClick={(ev) => ev.stopPropagation()} className="shrink-0 flex items-center">
+          <Switch
+            checked={isExpanded ? Boolean(activeEnabled) : !!t.enabled}
+            disabled={!canEdit}
+            onChange={(en) => onToggleEnabled(t.id, en)}
+          />
+        </div>
+
+        {isRowOpen ? (
+          <ChevronDown className="h-3.5 w-3.5 text-indigo-600 dark:text-indigo-400 shrink-0" />
+        ) : (
+          <ChevronRight className="h-3.5 w-3.5 text-slate-400 group-hover:text-slate-700 dark:group-hover:text-slate-200 shrink-0" />
+        )}
+
+        <div className="flex items-baseline gap-2.5 min-w-0 flex-1">
+          <span className="font-medium text-[13px] text-slate-900 dark:text-slate-100 truncate">
+            {isExpanded ? activeName || t.name : t.name}
+          </span>
+          {!isRowOpen && t.queries?.[0]?.promql && (
+            <span className="hidden xl:inline font-mono text-[11px] text-slate-400 dark:text-slate-500 truncate max-w-sm">
+              {t.queries[0].promql}
+            </span>
+          )}
+        </div>
+
+        <div
+          onClick={(ev) => ev.stopPropagation()}
+          className="flex items-center gap-1.5 shrink-0 ml-auto"
+        >
+          {canEdit && (
+            <div className="hidden sm:flex items-center gap-0.5 opacity-0 group-hover:opacity-100 transition-opacity">
+              <button
+                type="button"
+                disabled={globalIdx <= 0}
+                title="Выше в отчёте"
+                onClick={() => onMoveOffset(t.id, -1)}
+                className="rounded p-0.5 text-slate-400 hover:bg-slate-200/70 hover:text-slate-700 disabled:opacity-20 dark:hover:bg-[#1e283d] dark:hover:text-slate-200 cursor-pointer"
+              >
+                <ArrowUp className="h-3 w-3" />
+              </button>
+              <button
+                type="button"
+                disabled={globalIdx >= totalCount - 1}
+                title="Ниже в отчёте"
+                onClick={() => onMoveOffset(t.id, 1)}
+                className="rounded p-0.5 text-slate-400 hover:bg-slate-200/70 hover:text-slate-700 disabled:opacity-20 dark:hover:bg-[#1e283d] dark:hover:text-slate-200 cursor-pointer"
+              >
+                <ArrowDown className="h-3 w-3" />
+              </button>
+            </div>
+          )}
+
+          {isExpanded && canEdit && isDirty && (
+            <Badge variant="warning" dot>
+              Изменено
+            </Badge>
+          )}
+
+          {hasUndefinedVar && (
+            <button
+              type="button"
+              disabled={!canEdit}
+              onClick={() => onOpenMissingVar(rowMissingVars[0])}
+              title={
+                canEdit
+                  ? `Не заданы переменные: $${rowMissingVars.join(', $')} — нажмите, чтобы задать $${rowMissingVars[0]}`
+                  : `Не заданы переменные: $${rowMissingVars.join(', $')}`
+              }
+              className={cn(
+                'inline-flex items-center gap-1 rounded-md px-2 py-0.5 text-[11px] leading-4 font-medium ring-1 ring-inset bg-amber-100/90 text-amber-900 ring-amber-300/90 dark:bg-amber-500/20 dark:text-amber-200 dark:ring-amber-400/45',
+                canEdit ? 'hover:bg-amber-200/80 dark:hover:bg-amber-500/30 cursor-pointer' : 'cursor-default'
+              )}
+            >
+              <AlertTriangle className="h-3 w-3 shrink-0 text-amber-600 dark:text-amber-300" />
+              <span className="font-mono">
+                Не задана ${rowMissingVars[0]}
+                {rowMissingVars.length > 1 ? ` +${rowMissingVars.length - 1}` : ''}
+              </span>
+            </button>
+          )}
+
+          {localVarCount > 0 && <Badge variant="info">$var: {localVarCount}</Badge>}
+
+          <Badge
+            variant={isCustomSource ? 'purple' : 'default'}
+            className="hidden md:inline-flex"
+            title={`Источник Prometheus: ${sourceLabel}`}
+          >
+            <Database className="h-2.5 w-2.5" />
+            <span className="max-w-[8rem] truncate">{sourceLabel}</span>
+          </Badge>
+
+          {displayUnit && <Badge variant="neutral">{displayUnit}</Badge>}
+
+          <Badge variant="default">
+            {isExpanded ? (activeQueryCount ?? 0) : t.queries?.length || 0} запр.
+          </Badge>
+
+          {canEdit && (
+            <button
+              type="button"
+              disabled={anyDuplicating}
+              title="Дублировать график"
+              onClick={() => onDuplicate(t.id)}
+              className="inline-flex h-6 w-6 items-center justify-center rounded-md border border-transparent text-slate-400 hover:border-slate-200 hover:bg-white hover:text-indigo-600 disabled:opacity-40 dark:hover:border-[#2d3a54] dark:hover:bg-[#1a2438] dark:hover:text-indigo-300 transition-colors cursor-pointer"
+            >
+              {isDuplicating ? (
+                <Loader2 className="h-3.5 w-3.5 animate-spin text-indigo-500" />
+              ) : (
+                <Copy className="h-3.5 w-3.5" />
+              )}
+            </button>
+          )}
+
+          <button
+            type="button"
+            title="Быстрый предпросмотр графика"
+            onClick={() => onQuickPreview(t)}
+            className={cn(
+              'inline-flex h-6 w-6 items-center justify-center rounded-md border transition-colors cursor-pointer',
+              isExpanded && previewLoading
+                ? 'border-indigo-300 bg-indigo-50 text-indigo-600 dark:border-indigo-500/40 dark:bg-indigo-500/20 dark:text-indigo-300'
+                : 'border-transparent text-slate-400 hover:border-slate-200 hover:bg-white hover:text-indigo-600 dark:hover:border-[#2d3a54] dark:hover:bg-[#1a2438] dark:hover:text-indigo-300'
+            )}
+          >
+            <Eye className="h-3.5 w-3.5" />
+          </button>
+        </div>
+      </div>
+
+      {isExpanded && children}
+
+      {isBulkOpen && (
+        <div className="border-t border-slate-200/80 bg-slate-50/50 px-4 py-2.5 text-xs space-y-2 dark:border-[#1e283c] dark:bg-[#0c111b]">
+          {(Object.keys(t.variables || {}).length > 0 || rowMissingVars.length > 0) && (
+            <div className="flex flex-wrap items-center gap-1.5">
+              {Object.entries(t.variables || {}).map(([k, val]) => (
+                <span
+                  key={k}
+                  className="inline-flex items-center gap-1 rounded-md border border-slate-200 bg-white px-1.5 py-0.5 font-mono text-[11px] dark:border-[#2d3a54] dark:bg-[#111723]"
+                >
+                  <span className="font-semibold text-indigo-600 dark:text-indigo-300">${k}</span>
+                  <span className="text-slate-400">=</span>
+                  <span className="text-slate-700 dark:text-slate-200">{String(val ?? '') || '—'}</span>
+                </span>
+              ))}
+              {rowMissingVars.map((mv) => (
+                <button
+                  key={mv}
+                  type="button"
+                  disabled={!canEdit}
+                  onClick={() => onOpenMissingVar(mv)}
+                  title={canEdit ? `Нажмите, чтобы задать значение переменной $${mv}` : `Переменная $${mv} не задана`}
+                  className={cn(
+                    'inline-flex items-center gap-1 rounded-md border border-amber-300/90 bg-amber-50 px-1.5 py-0.5 font-mono text-[11px] font-medium text-amber-800 dark:border-amber-400/40 dark:bg-amber-500/15 dark:text-amber-200',
+                    canEdit ? 'hover:bg-amber-100 dark:hover:bg-amber-500/25 cursor-pointer' : 'cursor-default'
+                  )}
+                >
+                  <AlertTriangle className="h-2.5 w-2.5" />
+                  {canEdit ? `+ Задать $${mv}` : `Не задана $${mv}`}
+                </button>
+              ))}
+            </div>
+          )}
+
+          <div className="rounded-lg border border-slate-200/90 bg-white divide-y divide-slate-100 dark:border-[#232e44] dark:bg-[#111723] dark:divide-[#1e283c]">
+            {(Array.isArray(t.queries) ? t.queries : []).map((q: any, qIdx: number) => {
+              const letter = String.fromCharCode(65 + (qIdx % 26));
+              const qSid = normalizeSourceId(q.sourceId);
+              const copyKey = `${t.id}-${qIdx}`;
+              const isCopied = copiedQueryKeyForRow === copyKey;
+              return (
+                <div key={copyKey} className="px-2.5 py-2 space-y-1">
+                  <div className="flex flex-wrap items-center justify-between gap-2">
+                    <div className="flex flex-wrap items-center gap-1.5 min-w-0">
+                      <span className="inline-flex h-5 w-5 items-center justify-center rounded bg-indigo-600 font-mono text-[10.5px] font-bold text-white shrink-0">
+                        {letter}
+                      </span>
+                      {q.legend && (
+                        <span className="rounded border border-slate-200 bg-slate-50 px-1.5 py-0.2 font-mono text-[11px] text-slate-600 dark:border-[#2d3a54] dark:bg-[#0b0f18] dark:text-slate-300">
+                          Легенда: {q.legend}
+                        </span>
+                      )}
+                      {qSid != null && (
+                        <Badge variant="purple">
+                          <Database className="h-2.5 w-2.5" />
+                          <span>{promSourceName(promSources, qSid)}</span>
+                        </Badge>
+                      )}
+                    </div>
+
+                    {q.promql && (
+                      <button
+                        type="button"
+                        onClick={() => onCopyQueryPromql(copyKey, q.promql)}
+                        className={cn(
+                          'inline-flex items-center gap-1 rounded border px-1.5 py-0.5 text-[10.5px] font-medium cursor-pointer transition-colors',
+                          isCopied
+                            ? 'border-emerald-300 bg-emerald-50 text-emerald-700 dark:border-emerald-500/50 dark:bg-emerald-500/15 dark:text-emerald-300'
+                            : 'border-slate-200 bg-white text-slate-500 hover:border-slate-300 hover:text-slate-800 dark:border-[#2d3a54] dark:bg-[#151d2c] dark:text-slate-300 dark:hover:text-white'
+                        )}
+                      >
+                        {isCopied ? (
+                          <>
+                            <Check className="h-2.5 w-2.5 text-emerald-600 dark:text-emerald-400" />
+                            <span>Скопировано</span>
+                          </>
+                        ) : (
+                          <>
+                            <Copy className="h-2.5 w-2.5" />
+                            <span>Копировать PromQL</span>
+                          </>
+                        )}
+                      </button>
+                    )}
+                  </div>
+
+                  <pre
+                    onClick={() => onOpenInEditor(t)}
+                    title={canEdit ? 'Нажмите, чтобы открыть запрос в интерактивном редакторе' : 'Открыть предпросмотр'}
+                    className="whitespace-pre-wrap break-all rounded-md bg-slate-50/90 px-2.5 py-1.5 font-mono text-[12px] leading-relaxed text-slate-800 hover:bg-indigo-50/50 cursor-pointer dark:bg-[#0b0f18] dark:text-slate-100 dark:hover:bg-[#131c2e]"
+                  >
+                    {q.promql || '—'}
+                  </pre>
+                </div>
+              );
+            })}
+          </div>
+
+          <div className="flex items-center justify-end gap-1.5">
+            {canEdit && (
+              <Button
+                type="button"
+                variant="ghost"
+                size="xs"
+                loading={isDuplicating}
+                onClick={() => onDuplicate(t.id)}
+              >
+                <Copy className="h-3 w-3" />
+                Дублировать
+              </Button>
+            )}
+            <Button
+              type="button"
+              variant="outline"
+              size="xs"
+              onClick={() => onOpenInEditor(t)}
+            >
+              {canEdit ? (
+                <>
+                  <Pencil className="h-3 w-3 text-indigo-500 dark:text-indigo-400" />
+                  Редактировать
+                </>
+              ) : (
+                <>
+                  <Eye className="h-3 w-3 text-indigo-500 dark:text-indigo-400" />
+                  Открыть и предпросмотр
+                </>
+              )}
+            </Button>
+          </div>
+        </div>
+      )}
+    </div>
+  );
+});
+
 function ChartsStudioPageInner() {
   const { id } = useParams<{ id: string }>();
   const confirm = useConfirm();
   const { canEdit, isAdmin } = useAuth();
   const qc = useQueryClient();
-  const { sources: promSources } = usePromSources();
 
   const [templates, setTemplates] = useState<any[]>([]);
   const [variables, setVariables] = useState<any[]>([]);
@@ -134,8 +570,9 @@ function ChartsStudioPageInner() {
 
   // List controls
   const [searchText, setSearchText] = useState('');
+  const deferredSearchText = useDeferredValue(searchText);
   const [filterMode, setFilterMode] = useState<'all' | 'on' | 'off' | 'missing'>('all');
-  const [dragSrcId, setDragSrcId] = useState<number | null>(null);
+  const dragSrcIdRef = useRef<number | null>(null);
   const [moreMenuOpen, setMoreMenuOpen] = useState(false);
   const moreMenuRef = useRef<HTMLDivElement | null>(null);
   const moreMenuBtnRef = useRef<HTMLButtonElement | null>(null);
@@ -171,17 +608,14 @@ function ChartsStudioPageInner() {
   const [autoPreview, setAutoPreview] = useState<boolean>(true);
   const [previewImg, setPreviewImg] = useState<string | null>(null);
   const [previewErr, setPreviewErr] = useState<string | null>(null);
-  const [previewMeta, setPreviewMeta] = useState<{
-    title: string;
-    windowLabel: string;
-    seriesCount: number;
-    elapsedMs: number;
-  } | null>(null);
+  const [previewMeta, setPreviewMeta] = useState<PreviewMeta | null>(null);
   const [queryDiags, setQueryDiags] = useState<Record<string, QueryDiag>>({});
   const [expandedDiagByKey, setExpandedDiagByKey] = useState<Record<string, boolean>>({});
   const [previewLoading, setPreviewLoading] = useState(false);
   const [zoomOpen, setZoomOpen] = useState(false);
   const previewAbortRef = useRef<AbortController | null>(null);
+  const autoPreviewTimerRef = useRef<number | null>(null);
+  const previewCacheRef = useRef<Map<string, CachedPreviewEntry>>(new Map());
 
   // Modals
   const [varsOpen, setVarsOpen] = useState(false);
@@ -284,15 +718,23 @@ function ChartsStudioPageInner() {
     qc.invalidateQueries({ queryKey: ['scripts'] });
   }, [qc, id]);
 
+  const clearAutoPreviewTimer = useCallback(() => {
+    if (autoPreviewTimerRef.current !== null) {
+      window.clearTimeout(autoPreviewTimerRef.current);
+      autoPreviewTimerRef.current = null;
+    }
+  }, []);
+
   useEffect(() => {
     return () => {
+      clearAutoPreviewTimer();
       previewAbortRef.current?.abort();
       if (copiedQueryTimerRef.current !== null) {
         window.clearTimeout(copiedQueryTimerRef.current);
         copiedQueryTimerRef.current = null;
       }
     };
-  }, []);
+  }, [clearAutoPreviewTimer]);
 
   const syncSelectedBaselineEnabled = useCallback((en: boolean) => {
     setEnabled(en);
@@ -309,8 +751,27 @@ function ChartsStudioPageInner() {
 
   const { data, isLoading } = useQuery({
     queryKey: ['script-charts', id],
-    queryFn: () => apiFetch(`/api/v1/scripts/${id}/charts`),
+    queryFn: async ({ signal }) => {
+      const res = await apiFetch(`/api/v1/scripts/${id}/charts`, { signal });
+      if (Array.isArray(res?.promSources)) {
+        qc.setQueryData(PROM_SOURCES_QUERY_KEY, { items: res.promSources });
+      } else if (Array.isArray(res?.promSources?.items)) {
+        qc.setQueryData(PROM_SOURCES_QUERY_KEY, res.promSources);
+      }
+      return res;
+    },
   });
+
+  useEffect(() => {
+    if (!data?.promSources) return;
+    if (Array.isArray(data.promSources)) {
+      qc.setQueryData(PROM_SOURCES_QUERY_KEY, { items: data.promSources });
+    } else if (Array.isArray(data.promSources.items)) {
+      qc.setQueryData(PROM_SOURCES_QUERY_KEY, data.promSources);
+    }
+  }, [data?.promSources, qc]);
+
+  const { sources: promSources } = usePromSources(Boolean(data));
 
   const makeSnapshot = (
     n: string,
@@ -335,6 +796,43 @@ function ChartsStudioPageInner() {
   const isDirty = editorOpen && baselineJson !== '' && currentSnapshot !== baselineJson;
   useUnsavedChangesGuard(canEdit && isDirty);
 
+  const editorLatestRef = useRef({
+    name,
+    unit,
+    enabled,
+    queries,
+    chartVarRows,
+    previewSrc,
+    variables,
+    templates,
+    isDirty,
+    autoPreview,
+    editorOpen,
+    selectedId,
+    canEdit,
+    duplicatingId,
+    searchText,
+    filterMode,
+  });
+  editorLatestRef.current = {
+    name,
+    unit,
+    enabled,
+    queries,
+    chartVarRows,
+    previewSrc,
+    variables,
+    templates,
+    isDirty,
+    autoPreview,
+    editorOpen,
+    selectedId,
+    canEdit,
+    duplicatingId,
+    searchText,
+    filterMode,
+  };
+
   const buildChartVarsMap = useCallback((rows: { name: string; value: string }[]) => {
     const out: Record<string, string> = {};
     rows.forEach((r) => {
@@ -344,6 +842,49 @@ function ChartsStudioPageInner() {
     return out;
   }, []);
 
+  const buildPreviewSignature = useCallback(
+    (params: {
+      targetName: string;
+      targetUnit: string;
+      targetQueries: { promql: string; legend: string; sourceId?: number | null }[];
+      targetVars: { name: string; value: string }[];
+      targetSrc: string;
+      globalVars: any[];
+    }) =>
+      JSON.stringify({
+        s: String(id ?? ''),
+        n: params.targetName.trim(),
+        u: params.targetUnit.trim(),
+        src: params.targetSrc,
+        qs: params.targetQueries.map((q) => ({
+          p: q.promql.trim(),
+          l: q.legend.trim(),
+          sid: normalizeSourceId(q.sourceId),
+        })),
+        gv: params.globalVars.map((v: any) => [v.name, String(v.value ?? '')]),
+        lv: params.targetVars
+          .filter((r) => r.name.trim())
+          .map((r) => [r.name.trim().replace(/^\$/, ''), r.value]),
+      }),
+    [id]
+  );
+
+  const applyCachedPreview = useCallback(
+    (hit: CachedPreviewEntry, targetQueries: ChartQueryDraft[]) => {
+      const diagMap: Record<string, QueryDiag> = {};
+      for (const qd of hit.queriesDiagList) {
+        const qid = targetQueries[qd.index]?._qid;
+        if (qid) diagMap[qid] = qd;
+      }
+      setQueryDiags(diagMap);
+      setPreviewImg(hit.dataUri);
+      setPreviewErr(null);
+      setPreviewMeta(hit.meta);
+      setPreviewLoading(false);
+    },
+    []
+  );
+
   const triggerPreview = useCallback(
     async (override?: {
       name?: string;
@@ -351,17 +892,40 @@ function ChartsStudioPageInner() {
       queries?: ChartQueryDraft[];
       chartVars?: { name: string; value: string }[];
       src?: string;
+      forceRefresh?: boolean;
     }) => {
-      const targetName = override?.name !== undefined ? override.name : name;
-      const targetUnit = override?.unit !== undefined ? override.unit : unit;
-      const targetQueries = override?.queries !== undefined ? override.queries : queries;
-      const targetVars = override?.chartVars !== undefined ? override.chartVars : chartVarRows;
-      const targetSrc = override?.src !== undefined ? override.src : previewSrc;
+      clearAutoPreviewTimer();
+      const latest = editorLatestRef.current;
+      const targetName = override?.name !== undefined ? override.name : latest.name;
+      const targetUnit = override?.unit !== undefined ? override.unit : latest.unit;
+      const targetQueries = override?.queries !== undefined ? override.queries : latest.queries;
+      const targetVars = override?.chartVars !== undefined ? override.chartVars : latest.chartVarRows;
+      const targetSrc = override?.src !== undefined ? override.src : latest.previewSrc;
 
       if (!targetQueries.some((q) => q.promql.trim())) {
         setPreviewErr('Добавьте хотя бы один PromQL-запрос для предпросмотра');
         setPreviewImg(null);
         return;
+      }
+
+      const cacheKey = buildPreviewSignature({
+        targetName,
+        targetUnit,
+        targetQueries,
+        targetVars,
+        targetSrc,
+        globalVars: latest.variables,
+      });
+
+      if (!override?.forceRefresh) {
+        const cached = previewCacheRef.current.get(cacheKey);
+        if (cached) {
+          previewCacheRef.current.delete(cacheKey);
+          previewCacheRef.current.set(cacheKey, cached);
+          previewAbortRef.current?.abort();
+          applyCachedPreview(cached, targetQueries);
+          return;
+        }
       }
 
       if (previewAbortRef.current) {
@@ -402,22 +966,39 @@ function ChartsStudioPageInner() {
           },
         });
 
+        if (ac.signal.aborted) return;
+
+        const queriesDiagList: QueryDiag[] = Array.isArray(res.queries) ? res.queries : [];
         const diagMap: Record<string, QueryDiag> = {};
-        (res.queries || []).forEach((qd: QueryDiag) => {
+        queriesDiagList.forEach((qd: QueryDiag) => {
           const qid = qidsSnapshot[qd.index];
           if (qid) diagMap[qid] = qd;
         });
         setQueryDiags(diagMap);
 
         if (res.ok && res.dataUri) {
-          setPreviewImg(res.dataUri);
-          setPreviewErr(null);
-          setPreviewMeta({
+          const meta: PreviewMeta = {
             title: res.title || targetName,
             windowLabel: res.windowLabel || '',
             seriesCount: res.seriesCount || 0,
             elapsedMs: res.elapsedMs || 0,
+          };
+          setPreviewImg(res.dataUri);
+          setPreviewErr(null);
+          setPreviewMeta(meta);
+
+          const cache = previewCacheRef.current;
+          if (cache.has(cacheKey)) cache.delete(cacheKey);
+          cache.set(cacheKey, {
+            dataUri: res.dataUri,
+            meta,
+            queriesDiagList,
           });
+          while (cache.size > PREVIEW_LRU_LIMIT) {
+            const oldestKey = cache.keys().next().value;
+            if (oldestKey === undefined) break;
+            cache.delete(oldestKey);
+          }
         } else {
           setPreviewImg(null);
           setPreviewMeta(
@@ -433,7 +1014,7 @@ function ChartsStudioPageInner() {
           setPreviewErr(res.error || 'Нет серий данных за выбранный интервал');
         }
       } catch (err: any) {
-        if (err?.name === 'AbortError') return;
+        if (ac.signal.aborted || err?.name === 'AbortError') return;
         setPreviewErr(err.message);
       } finally {
         if (previewAbortRef.current === ac) {
@@ -441,10 +1022,11 @@ function ChartsStudioPageInner() {
         }
       }
     },
-    [id, name, unit, queries, chartVarRows, previewSrc, buildChartVarsMap]
+    [id, buildChartVarsMap, buildPreviewSignature, applyCachedPreview, clearAutoPreviewTimer]
   );
 
   const collapseEditor = useCallback(() => {
+    clearAutoPreviewTimer();
     previewAbortRef.current?.abort();
     setPreviewLoading(false);
     setPreviewImg(null);
@@ -455,7 +1037,7 @@ function ChartsStudioPageInner() {
     setEditorOpen(false);
     setSelectedId(null);
     setBaselineJson('');
-  }, []);
+  }, [clearAutoPreviewTimer]);
 
   const loadIntoEditor = useCallback(
     (
@@ -464,6 +1046,7 @@ function ChartsStudioPageInner() {
       preservePreview = false,
       focusOpts?: { focusTitle?: boolean; selectTitle?: boolean; scrollToRow?: boolean }
     ) => {
+      clearAutoPreviewTimer();
       if (!preservePreview) {
         if (previewAbortRef.current) previewAbortRef.current.abort();
         setPreviewLoading(false);
@@ -546,12 +1129,29 @@ function ChartsStudioPageInner() {
       }
 
       if (shouldAutoPreview && tQs.some((q) => q.promql.trim())) {
-        setTimeout(() => {
-          triggerPreview({ name: tName, unit: tUnit, queries: tQs, chartVars: tVars });
-        }, 25);
+        const latest = editorLatestRef.current;
+        const cacheKey = buildPreviewSignature({
+          targetName: tName,
+          targetUnit: tUnit,
+          targetQueries: tQs,
+          targetVars: tVars,
+          targetSrc: latest.previewSrc,
+          globalVars: latest.variables,
+        });
+        const cached = previewCacheRef.current.get(cacheKey);
+        if (cached) {
+          previewCacheRef.current.delete(cacheKey);
+          previewCacheRef.current.set(cacheKey, cached);
+          applyCachedPreview(cached, tQs);
+        } else {
+          autoPreviewTimerRef.current = window.setTimeout(() => {
+            autoPreviewTimerRef.current = null;
+            void triggerPreview({ name: tName, unit: tUnit, queries: tQs, chartVars: tVars });
+          }, AUTO_PREVIEW_DEBOUNCE_MS);
+        }
       }
     },
-    [triggerPreview]
+    [triggerPreview, clearAutoPreviewTimer, buildPreviewSignature, applyCachedPreview]
   );
 
   const hydratedScriptIdRef = useRef<string | null>(null);
@@ -650,53 +1250,59 @@ function ChartsStudioPageInner() {
     }
   };
 
-  const handleDuplicateChart = async (targetId: number) => {
-    if (!canEdit || duplicatingId !== null) return;
-    if (!(await confirmDiscardIfDirty(isDirty, confirm))) return;
-    setDuplicatingId(targetId);
-    try {
-      const res = await apiFetch(`/api/v1/scripts/${id}/charts/${targetId}/duplicate`, {
-        method: 'POST',
-      });
-      const nextList = res.templates || [];
-      setTemplates(nextList);
-      invalidateScriptChartCaches();
-      const newTpl = res.template;
-      if (newTpl) {
-        const qLower = searchText.trim().toLowerCase();
-        const matchesSearch =
-          !qLower ||
-          (newTpl.name || '').toLowerCase().includes(qLower) ||
-          (newTpl.queries || []).some((x: any) => (x.promql || '').toLowerCase().includes(qLower));
-        if (!matchesSearch) {
-          setSearchText('');
-        }
-        if (
-          (filterMode === 'on' && !newTpl.enabled) ||
-          (filterMode === 'off' && newTpl.enabled) ||
-          filterMode === 'missing'
-        ) {
-          setFilterMode('all');
-        }
-        loadIntoEditor(newTpl, false, false, {
-          focusTitle: true,
-          selectTitle: true,
-          scrollToRow: true,
+  const handleDuplicateChart = useCallback(
+    async (targetId: number) => {
+      const latest = editorLatestRef.current;
+      if (!latest.canEdit || latest.duplicatingId !== null) return;
+      if (!(await confirmDiscardIfDirty(latest.isDirty, confirm))) return;
+      setDuplicatingId(targetId);
+      try {
+        const res = await apiFetch(`/api/v1/scripts/${id}/charts/${targetId}/duplicate`, {
+          method: 'POST',
         });
+        const nextList = res.templates || [];
+        setTemplates(nextList);
+        invalidateScriptChartCaches();
+        const newTpl = res.template;
+        if (newTpl) {
+          const curSearch = editorLatestRef.current.searchText;
+          const curFilter = editorLatestRef.current.filterMode;
+          const qLower = curSearch.trim().toLowerCase();
+          const matchesSearch =
+            !qLower ||
+            (newTpl.name || '').toLowerCase().includes(qLower) ||
+            (newTpl.queries || []).some((x: any) => (x.promql || '').toLowerCase().includes(qLower));
+          if (!matchesSearch) {
+            setSearchText('');
+          }
+          if (
+            (curFilter === 'on' && !newTpl.enabled) ||
+            (curFilter === 'off' && newTpl.enabled) ||
+            curFilter === 'missing'
+          ) {
+            setFilterMode('all');
+          }
+          loadIntoEditor(newTpl, false, false, {
+            focusTitle: true,
+            selectTitle: true,
+            scrollToRow: true,
+          });
+        }
+        toast.success(res.message || 'Создана копия графика');
+      } catch (err: any) {
+        toast.error(err.message);
+      } finally {
+        setDuplicatingId(null);
       }
-      toast.success(res.message || 'Создана копия графика');
-    } catch (err: any) {
-      toast.error(err.message);
-    } finally {
-      setDuplicatingId(null);
-    }
-  };
+    },
+    [id, confirm, invalidateScriptChartCaches, loadIntoEditor]
+  );
 
   // Keyboard shortcuts: Ctrl+Enter -> Preview, Ctrl+S / Cmd+S -> Save (always suppresses browser Save Page As)
   const shortcutRef = useRef({ preview: () => {}, save: () => {} });
   shortcutRef.current = {
     preview: () => {
-      if (editorOpen) triggerPreview();
+      if (editorOpen) triggerPreview({ forceRefresh: true });
     },
     save: () => {
       if (!canEdit || !editorOpen || savingRef.current) return;
@@ -742,42 +1348,61 @@ function ChartsStudioPageInner() {
     return m;
   }, [variables, chartVarRows]);
 
+  const effectiveVarNames = useMemo(() => Object.keys(effectiveVarsMap), [effectiveVarsMap]);
+
   // Referenced variables in current editor
   const editorVarRefs = useMemo(
-    () => (editorOpen ? extractVarRefs([name, ...queries.map((q) => q.promql)]) : []),
+    () => (editorOpen ? extractVarRefs([name, ...queries.map((q) => q.promql)]) : EMPTY_MISSING_VARS),
     [editorOpen, name, queries]
   );
 
-  const missingEditorVars = useMemo(
-    () => editorVarRefs.filter((v) => !Object.prototype.hasOwnProperty.call(effectiveVarsMap, v)),
-    [editorVarRefs, effectiveVarsMap]
-  );
+  const prevMissingEditorVarsRef = useRef<string[]>(EMPTY_MISSING_VARS);
+  const missingEditorVars = useMemo(() => {
+    const next = editorVarRefs.filter((v) => !Object.prototype.hasOwnProperty.call(effectiveVarsMap, v));
+    if (next.length === 0) {
+      prevMissingEditorVarsRef.current = EMPTY_MISSING_VARS;
+      return EMPTY_MISSING_VARS;
+    }
+    const prev = prevMissingEditorVarsRef.current;
+    if (prev.length === next.length && prev.every((v, i) => v === next[i])) {
+      return prev;
+    }
+    prevMissingEditorVarsRef.current = next;
+    return next;
+  }, [editorVarRefs, effectiveVarsMap]);
 
   const scriptVarNamesSet = useMemo(() => new Set(variables.map((v) => v.name)), [variables]);
 
-  // Missing variables per template id (uses live editor state when template is open in editor)
-  const missingVarsByTemplateId = useMemo(() => {
+  // Decoupled missing variables across saved templates (recomputes ONLY when templates or script variables change)
+  const savedMissingVarsByTemplateId = useMemo(() => {
     const map = new Map<number, string[]>();
-    templates.forEach((t) => {
-      if (editorOpen && selectedId === t.id) {
-        map.set(t.id, missingEditorVars);
-        return;
-      }
+    for (const t of templates) {
       const localVars = t.variables || {};
       const refs = extractVarRefs([t.name || '', ...(t.queries || []).map((q: any) => q.promql || '')]);
       const missing = refs.filter(
         (r) => !scriptVarNamesSet.has(r) && !Object.prototype.hasOwnProperty.call(localVars, r)
       );
-      map.set(t.id, missing);
-    });
+      map.set(t.id, missing.length > 0 ? missing : EMPTY_MISSING_VARS);
+    }
     return map;
-  }, [templates, scriptVarNamesSet, editorOpen, selectedId, missingEditorVars]);
+  }, [templates, scriptVarNamesSet]);
+
+  // Missing variables per template id (merges live missingEditorVars for the single active template without rescanning saved templates)
+  const missingVarsByTemplateId = useMemo(() => {
+    if (!editorOpen || selectedId == null) return savedMissingVarsByTemplateId;
+    if (savedMissingVarsByTemplateId.get(selectedId) === missingEditorVars) {
+      return savedMissingVarsByTemplateId;
+    }
+    const map = new Map(savedMissingVarsByTemplateId);
+    map.set(selectedId, missingEditorVars);
+    return map;
+  }, [savedMissingVarsByTemplateId, editorOpen, selectedId, missingEditorVars]);
 
   // Missing variables across ALL saved templates
   const allMissingScriptVars = useMemo(() => {
     const missing = new Set<string>();
     templates.forEach((t) => {
-      const list = missingVarsByTemplateId.get(t.id) || [];
+      const list = missingVarsByTemplateId.get(t.id) || EMPTY_MISSING_VARS;
       list.forEach((r) => missing.add(r));
     });
     return Array.from(missing);
@@ -800,9 +1425,14 @@ function ChartsStudioPageInner() {
     return res !== name ? res : null;
   }, [name, effectiveVarsMap]);
 
+  const itemIndexById = useMemo(
+    () => new Map<number, number>(templates.map((it, i) => [it.id, i])),
+    [templates]
+  );
+
   // Filtered chart list
   const filteredTemplates = useMemo(() => {
-    const q = searchText.trim().toLowerCase();
+    const q = deferredSearchText.trim().toLowerCase();
     return templates.filter((t) => {
       if (filterMode === 'on' && !t.enabled) return false;
       if (filterMode === 'off' && t.enabled) return false;
@@ -812,7 +1442,7 @@ function ChartsStudioPageInner() {
       const inQ = (t.queries || []).some((x: any) => (x.promql || '').toLowerCase().includes(q));
       return inName || inQ;
     });
-  }, [templates, searchText, filterMode, missingVarsByTemplateId]);
+  }, [templates, deferredSearchText, filterMode, missingVarsByTemplateId]);
 
   const areAllVisibleExpanded = useMemo(
     () =>
@@ -821,28 +1451,34 @@ function ChartsStudioPageInner() {
     [filteredTemplates, expandedIds, editorOpen, selectedId]
   );
 
-  const reorderTemplates = async (nextOrderedIds: number[]) => {
-    if (!canEdit) return;
-    try {
-      const res = await apiFetch(`/api/v1/scripts/${id}/charts/reorder`, {
-        method: 'POST',
-        body: { ids: nextOrderedIds },
-      });
-      setTemplates(res.templates || []);
-      invalidateScriptChartCaches();
-    } catch (err: any) {
-      toast.error(err.message);
-    }
-  };
+  const reorderTemplates = useCallback(
+    async (nextOrderedIds: number[]) => {
+      if (!editorLatestRef.current.canEdit) return;
+      try {
+        const res = await apiFetch(`/api/v1/scripts/${id}/charts/reorder`, {
+          method: 'POST',
+          body: { ids: nextOrderedIds },
+        });
+        setTemplates(res.templates || []);
+        invalidateScriptChartCaches();
+      } catch (err: any) {
+        toast.error(err.message);
+      }
+    },
+    [id, invalidateScriptChartCaches]
+  );
 
-  const moveTemplateByOffset = (tid: number, delta: -1 | 1) => {
-    const ids = templates.map((t) => t.id);
-    const idx = ids.indexOf(tid);
-    const nextIdx = idx + delta;
-    if (idx < 0 || nextIdx < 0 || nextIdx >= ids.length) return;
-    [ids[idx], ids[nextIdx]] = [ids[nextIdx], ids[idx]];
-    reorderTemplates(ids);
-  };
+  const moveTemplateByOffset = useCallback(
+    (tid: number, delta: -1 | 1) => {
+      const ids = editorLatestRef.current.templates.map((t: any) => t.id);
+      const idx = ids.indexOf(tid);
+      const nextIdx = idx + delta;
+      if (idx < 0 || nextIdx < 0 || nextIdx >= ids.length) return;
+      [ids[idx], ids[nextIdx]] = [ids[nextIdx], ids[idx]];
+      void reorderTemplates(ids);
+    },
+    [reorderTemplates]
+  );
 
   const exportChartsJson = (subsetOnly: boolean) => {
     const srcList = subsetOnly && checkedIds.size > 0 ? templates.filter((t) => checkedIds.has(t.id)) : templates;
@@ -946,17 +1582,156 @@ function ChartsStudioPageInner() {
     }
   };
 
-  const openInlineMissingVariable = (varName: string) => {
-    if (!canEdit) return;
-    cancellingInlineVarRef.current = false;
-    setInlineVarEditId(null);
-    setInlineNewName(varName);
-    setInlineNewVal('');
-    setInlineVarAdding(true);
-    setTimeout(() => {
-      varToolbarRef.current?.scrollIntoView({ behavior: 'smooth', block: 'nearest' });
-    }, 20);
-  };
+  const openInlineMissingVariable = useCallback(
+    (varName: string) => {
+      if (!canEdit) return;
+      cancellingInlineVarRef.current = false;
+      setInlineVarEditId(null);
+      setInlineNewName(varName);
+      setInlineNewVal('');
+      setInlineVarAdding(true);
+      setTimeout(() => {
+        varToolbarRef.current?.scrollIntoView({ behavior: 'smooth', block: 'nearest' });
+      }, 20);
+    },
+    [canEdit]
+  );
+
+  const handleRowRegisterRef = useCallback((tid: number, el: HTMLDivElement | null) => {
+    chartRowRefs.current[tid] = el;
+  }, []);
+
+  const handleRowDragStart = useCallback((tid: number) => {
+    dragSrcIdRef.current = tid;
+  }, []);
+
+  const handleRowDragEnd = useCallback(() => {
+    dragSrcIdRef.current = null;
+  }, []);
+
+  const handleRowDragOver = useCallback((tid: number, e: React.DragEvent<HTMLDivElement>) => {
+    if (editorLatestRef.current.canEdit && dragSrcIdRef.current != null && dragSrcIdRef.current !== tid) {
+      e.preventDefault();
+    }
+  }, []);
+
+  const handleRowDrop = useCallback(
+    (tid: number) => {
+      const srcId = dragSrcIdRef.current;
+      const latest = editorLatestRef.current;
+      if (!latest.canEdit || srcId == null || srcId === tid) return;
+      const ids = latest.templates.map((x: any) => x.id);
+      const from = ids.indexOf(srcId);
+      const to = ids.indexOf(tid);
+      if (from < 0 || to < 0) return;
+      ids.splice(from, 1);
+      ids.splice(to, 0, srcId);
+      dragSrcIdRef.current = null;
+      void reorderTemplates(ids);
+    },
+    [reorderTemplates]
+  );
+
+  const handleRowToggleCheck = useCallback((tid: number, nextChecked: boolean) => {
+    setCheckedIds((prev) => {
+      if (prev.has(tid) === nextChecked) return prev;
+      const next = new Set(prev);
+      if (nextChecked) next.add(tid);
+      else next.delete(tid);
+      return next;
+    });
+  }, []);
+
+  const handleRowToggleEnabled = useCallback(
+    async (tid: number, en: boolean) => {
+      if (!editorLatestRef.current.canEdit) return;
+      await apiFetch(`/api/v1/scripts/${id}/charts/${tid}/toggle`, {
+        method: 'POST',
+        body: { enabled: en },
+      });
+      setTemplates((prev) => prev.map((item) => (item.id === tid ? { ...item, enabled: en } : item)));
+      if (editorLatestRef.current.selectedId === tid) syncSelectedBaselineEnabled(en);
+      invalidateScriptChartCaches();
+    },
+    [id, syncSelectedBaselineEnabled, invalidateScriptChartCaches]
+  );
+
+  const expandedIdsRef = useRef(expandedIds);
+  expandedIdsRef.current = expandedIds;
+
+  const handleRowClick = useCallback(
+    async (t: any) => {
+      const latest = editorLatestRef.current;
+      const isExpanded = latest.editorOpen && latest.selectedId === t.id;
+      const isBulkOpen = !isExpanded && expandedIdsRef.current.has(t.id);
+      if (isExpanded) {
+        const ok = await confirmDiscardIfDirty(latest.isDirty, confirm);
+        if (!ok) return;
+        setExpandedIds((prev) => {
+          if (!prev.has(t.id)) return prev;
+          const next = new Set(prev);
+          next.delete(t.id);
+          return next;
+        });
+        collapseEditor();
+      } else if (isBulkOpen) {
+        setExpandedIds((prev) => {
+          if (!prev.has(t.id)) return prev;
+          const next = new Set(prev);
+          next.delete(t.id);
+          return next;
+        });
+      } else {
+        if (latest.canEdit) {
+          const ok = await confirmDiscardIfDirty(latest.isDirty, confirm);
+          if (!ok) return;
+        }
+        loadIntoEditor(t, latest.autoPreview);
+      }
+    },
+    [confirm, collapseEditor, loadIntoEditor]
+  );
+
+  const handleRowQuickPreview = useCallback(
+    async (t: any) => {
+      const latest = editorLatestRef.current;
+      if (latest.editorOpen && latest.selectedId === t.id) {
+        void triggerPreview({ forceRefresh: true });
+      } else {
+        if (latest.canEdit) {
+          const ok = await confirmDiscardIfDirty(latest.isDirty, confirm);
+          if (!ok) return;
+        }
+        loadIntoEditor(t, true);
+      }
+    },
+    [confirm, loadIntoEditor, triggerPreview]
+  );
+
+  const handleRowCopyQueryPromql = useCallback(async (copyKey: string, promql: string) => {
+    const ok = await copyTextToClipboard(promql);
+    if (!ok) return;
+    setCopiedQueryBadgeKey(copyKey);
+    if (copiedQueryTimerRef.current !== null) {
+      window.clearTimeout(copiedQueryTimerRef.current);
+    }
+    copiedQueryTimerRef.current = window.setTimeout(() => {
+      copiedQueryTimerRef.current = null;
+      setCopiedQueryBadgeKey(null);
+    }, 1600);
+  }, []);
+
+  const handleRowOpenInEditor = useCallback(
+    async (t: any) => {
+      const latest = editorLatestRef.current;
+      if (latest.canEdit) {
+        const ok = await confirmDiscardIfDirty(latest.isDirty, confirm);
+        if (!ok) return;
+      }
+      loadIntoEditor(t, latest.autoPreview);
+    },
+    [confirm, loadIntoEditor]
+  );
 
   const handleDeleteGlobalVariable = async (varId: number) => {
     try {
@@ -1042,11 +1817,17 @@ function ChartsStudioPageInner() {
   const enabledCount = templates.filter((t) => t.enabled).length;
   const disabledCount = templates.length - enabledCount;
   const chartStyle = data.chartStyle || {};
-  const existingNamesSet = new Set(templates.map((t) => (t.name || '').trim().toLowerCase()));
-  const selectedSrcScript = otherScripts.find((s) => String(s.id) === srcScriptId);
-  const filteredSrcTemplates = (selectedSrcScript?.templates || []).filter((t: any) =>
-    (t.name || '').toLowerCase().includes(copySearch.trim().toLowerCase())
-  );
+  const existingNamesSet = copyOpen
+    ? new Set(templates.map((t) => (t.name || '').trim().toLowerCase()))
+    : null;
+  const selectedSrcScript = copyOpen ? otherScripts.find((s) => String(s.id) === srcScriptId) : null;
+  const filteredSrcTemplates = copyOpen
+    ? (selectedSrcScript?.templates || []).filter((t: any) =>
+        (t.name || '').toLowerCase().includes(copySearch.trim().toLowerCase())
+      )
+    : [];
+  const isListFiltered = Boolean(deferredSearchText.trim()) || filterMode !== 'all';
+  const activeLocalVarCount = editorOpen ? chartVarRows.filter((r) => r.name.trim()).length : 0;
 
   const editorDistinctSids = Array.from(new Set(queries.map((q) => normalizeSourceId(q.sourceId))));
   const editorPrimarySid = editorDistinctSids[0] ?? null;
@@ -1339,7 +2120,7 @@ function ChartsStudioPageInner() {
                   }
                   scriptId={id}
                   sourceId={qItem.sourceId ?? null}
-                  variables={Object.keys(effectiveVarsMap)}
+                  variables={effectiveVarNames}
                   varValues={effectiveVarsMap}
                   allowMacros={true}
                   showToolbar={true}
@@ -1371,7 +2152,7 @@ function ChartsStudioPageInner() {
               variant="outline"
               size="sm"
               loading={previewLoading}
-              onClick={() => triggerPreview()}
+              onClick={() => triggerPreview({ forceRefresh: true })}
               title="Выполнить рендер графика (Ctrl+Enter)"
             >
               <Eye className="h-3.5 w-3.5 text-indigo-500 dark:text-indigo-400" />
@@ -1578,165 +2359,6 @@ function ChartsStudioPageInner() {
       )}
     </div>
   );
-
-  const renderBulkExpandedChartOverview = (t: any, rowMissingVars: string[]) => {
-    const qs: any[] = Array.isArray(t.queries) ? t.queries : [];
-    const localVarsEntries = Object.entries(t.variables || {});
-    return (
-      <div className="border-t border-slate-200/80 bg-slate-50/50 px-4 py-2.5 text-xs space-y-2 dark:border-[#1e283c] dark:bg-[#0c111b]">
-        {(localVarsEntries.length > 0 || rowMissingVars.length > 0) && (
-          <div className="flex flex-wrap items-center gap-1.5">
-            {localVarsEntries.map(([k, val]) => (
-              <span
-                key={k}
-                className="inline-flex items-center gap-1 rounded-md border border-slate-200 bg-white px-1.5 py-0.5 font-mono text-[11px] dark:border-[#2d3a54] dark:bg-[#111723]"
-              >
-                <span className="font-semibold text-indigo-600 dark:text-indigo-300">${k}</span>
-                <span className="text-slate-400">=</span>
-                <span className="text-slate-700 dark:text-slate-200">{String(val ?? '') || '—'}</span>
-              </span>
-            ))}
-            {rowMissingVars.map((mv) => (
-              <button
-                key={mv}
-                type="button"
-                disabled={!canEdit}
-                onClick={() => openInlineMissingVariable(mv)}
-                title={canEdit ? `Нажмите, чтобы задать значение переменной $${mv}` : `Переменная $${mv} не задана`}
-                className={cn(
-                  'inline-flex items-center gap-1 rounded-md border border-amber-300/90 bg-amber-50 px-1.5 py-0.5 font-mono text-[11px] font-medium text-amber-800 dark:border-amber-400/40 dark:bg-amber-500/15 dark:text-amber-200',
-                  canEdit ? 'hover:bg-amber-100 dark:hover:bg-amber-500/25 cursor-pointer' : 'cursor-default'
-                )}
-              >
-                <AlertTriangle className="h-2.5 w-2.5" />
-                {canEdit ? `+ Задать $${mv}` : `Не задана $${mv}`}
-              </button>
-            ))}
-          </div>
-        )}
-
-        <div className="rounded-lg border border-slate-200/90 bg-white divide-y divide-slate-100 dark:border-[#232e44] dark:bg-[#111723] dark:divide-[#1e283c]">
-          {qs.map((q: any, qIdx: number) => {
-            const letter = String.fromCharCode(65 + (qIdx % 26));
-            const qSid = normalizeSourceId(q.sourceId);
-            const copyKey = `${t.id}-${qIdx}`;
-            const isCopied = copiedQueryBadgeKey === copyKey;
-            return (
-              <div key={copyKey} className="px-2.5 py-2 space-y-1">
-                <div className="flex flex-wrap items-center justify-between gap-2">
-                  <div className="flex flex-wrap items-center gap-1.5 min-w-0">
-                    <span className="inline-flex h-5 w-5 items-center justify-center rounded bg-indigo-600 font-mono text-[10.5px] font-bold text-white shrink-0">
-                      {letter}
-                    </span>
-                    {q.legend && (
-                      <span className="rounded border border-slate-200 bg-slate-50 px-1.5 py-0.2 font-mono text-[11px] text-slate-600 dark:border-[#2d3a54] dark:bg-[#0b0f18] dark:text-slate-300">
-                        Легенда: {q.legend}
-                      </span>
-                    )}
-                    {qSid != null && (
-                      <Badge variant="purple">
-                        <Database className="h-2.5 w-2.5" />
-                        <span>{promSourceName(promSources, qSid)}</span>
-                      </Badge>
-                    )}
-                  </div>
-
-                  {q.promql && (
-                    <button
-                      type="button"
-                      onClick={async () => {
-                        const ok = await copyTextToClipboard(q.promql);
-                        if (!ok) return;
-                        setCopiedQueryBadgeKey(copyKey);
-                        if (copiedQueryTimerRef.current !== null) {
-                          window.clearTimeout(copiedQueryTimerRef.current);
-                        }
-                        copiedQueryTimerRef.current = window.setTimeout(() => {
-                          copiedQueryTimerRef.current = null;
-                          setCopiedQueryBadgeKey(null);
-                        }, 1600);
-                      }}
-                      className={cn(
-                        'inline-flex items-center gap-1 rounded border px-1.5 py-0.5 text-[10.5px] font-medium cursor-pointer transition-colors',
-                        isCopied
-                          ? 'border-emerald-300 bg-emerald-50 text-emerald-700 dark:border-emerald-500/50 dark:bg-emerald-500/15 dark:text-emerald-300'
-                          : 'border-slate-200 bg-white text-slate-500 hover:border-slate-300 hover:text-slate-800 dark:border-[#2d3a54] dark:bg-[#151d2c] dark:text-slate-300 dark:hover:text-white'
-                      )}
-                    >
-                      {isCopied ? (
-                        <>
-                          <Check className="h-2.5 w-2.5 text-emerald-600 dark:text-emerald-400" />
-                          <span>Скопировано</span>
-                        </>
-                      ) : (
-                        <>
-                          <Copy className="h-2.5 w-2.5" />
-                          <span>Копировать PromQL</span>
-                        </>
-                      )}
-                    </button>
-                  )}
-                </div>
-
-                <pre
-                  onClick={async () => {
-                    if (canEdit) {
-                      const ok = await confirmDiscardIfDirty(isDirty, confirm);
-                      if (!ok) return;
-                    }
-                    loadIntoEditor(t, autoPreview);
-                  }}
-                  title={canEdit ? 'Нажмите, чтобы открыть запрос в интерактивном редакторе' : 'Открыть предпросмотр'}
-                  className="whitespace-pre-wrap break-all rounded-md bg-slate-50/90 px-2.5 py-1.5 font-mono text-[12px] leading-relaxed text-slate-800 hover:bg-indigo-50/50 cursor-pointer dark:bg-[#0b0f18] dark:text-slate-100 dark:hover:bg-[#131c2e]"
-                >
-                  {q.promql || '—'}
-                </pre>
-              </div>
-            );
-          })}
-        </div>
-
-        <div className="flex items-center justify-end gap-1.5">
-          {canEdit && (
-            <Button
-              type="button"
-              variant="ghost"
-              size="xs"
-              loading={duplicatingId === t.id}
-              onClick={() => handleDuplicateChart(t.id)}
-            >
-              <Copy className="h-3 w-3" />
-              Дублировать
-            </Button>
-          )}
-          <Button
-            type="button"
-            variant="outline"
-            size="xs"
-            onClick={async () => {
-              if (canEdit) {
-                const ok = await confirmDiscardIfDirty(isDirty, confirm);
-                if (!ok) return;
-              }
-              loadIntoEditor(t, autoPreview);
-            }}
-          >
-            {canEdit ? (
-              <>
-                <Pencil className="h-3 w-3 text-indigo-500 dark:text-indigo-400" />
-                Редактировать
-              </>
-            ) : (
-              <>
-                <Eye className="h-3 w-3 text-indigo-500 dark:text-indigo-400" />
-                Открыть и предпросмотр
-              </>
-            )}
-          </Button>
-        </div>
-      </div>
-    );
-  };
 
   return (
     <div className="space-y-3 pb-10">
@@ -2440,278 +3062,57 @@ function ChartsStudioPageInner() {
         {/* Плотные сканируемые строки графиков */}
         <div className="divide-y divide-slate-100 dark:divide-[#1e283c]">
           {filteredTemplates.map((t) => {
-            const globalIdx = templates.findIndex((x) => x.id === t.id);
+            const globalIdx = itemIndexById.get(t.id) ?? 0;
             const isExpanded = editorOpen && selectedId === t.id;
             const isBulkOpen = !isExpanded && expandedIds.has(t.id);
-            const isRowOpen = isExpanded || isBulkOpen;
-            const localVarCount = isExpanded
-              ? chartVarRows.filter((r) => r.name.trim()).length
-              : Object.keys(t.variables || {}).length;
-            const rowMissingVars = missingVarsByTemplateId.get(t.id) || [];
-            const hasUndefinedVar = rowMissingVars.length > 0;
-
-            const rowSids = Array.from(
-              new Set((t.queries || []).map((q: any) => normalizeSourceId(q.sourceId)))
-            );
-            const primaryRowSid = (rowSids[0] as number | null | undefined) ?? null;
-            const sourceLabel =
-              rowSids.length > 1 ? `${rowSids.length} ист.` : promSourceName(promSources, primaryRowSid);
-            const isCustomSource = rowSids.length > 1 || primaryRowSid != null;
-            const canDragRow = canEdit && !isRowOpen && !searchText.trim() && filterMode === 'all';
+            const rowMissingVars = isExpanded
+              ? missingEditorVars
+              : savedMissingVarsByTemplateId.get(t.id) ?? EMPTY_MISSING_VARS;
+            const copiedQueryKeyForRow =
+              copiedQueryBadgeKey && copiedQueryBadgeKey.startsWith(`${t.id}-`)
+                ? copiedQueryBadgeKey
+                : null;
 
             return (
-              <div
+              <ChartTemplateCard
                 key={t.id}
-                ref={(el) => {
-                  chartRowRefs.current[t.id] = el;
-                }}
-                className={cn(
-                  'transition-colors',
-                  isExpanded
-                    ? 'border-l-2 border-l-indigo-600 bg-indigo-50/20 dark:border-l-indigo-400 dark:bg-[#131b2c]'
-                    : hasUndefinedVar
-                      ? 'border-l-2 border-l-amber-500 bg-amber-50/40 dark:border-l-amber-400 dark:bg-amber-500/[0.07]'
-                      : !t.enabled
-                        ? 'opacity-65'
-                        : ''
-                )}
+                template={t}
+                globalIdx={globalIdx}
+                totalCount={templates.length}
+                isExpanded={isExpanded}
+                isBulkOpen={isBulkOpen}
+                isChecked={checkedIds.has(t.id)}
+                canEdit={canEdit}
+                isListFiltered={isListFiltered}
+                rowMissingVars={rowMissingVars}
+                promSources={promSources}
+                isDuplicating={duplicatingId === t.id}
+                anyDuplicating={duplicatingId !== null}
+                copiedQueryKeyForRow={copiedQueryKeyForRow}
+                activeName={isExpanded ? name : undefined}
+                activeUnit={isExpanded ? unit : undefined}
+                activeEnabled={isExpanded ? enabled : undefined}
+                activeQueryCount={isExpanded ? queries.length : undefined}
+                activeLocalVarCount={isExpanded ? activeLocalVarCount : undefined}
+                isDirty={isExpanded ? isDirty : undefined}
+                previewLoading={isExpanded ? previewLoading : undefined}
+                onRegisterRef={handleRowRegisterRef}
+                onDragStart={handleRowDragStart}
+                onDragEnd={handleRowDragEnd}
+                onDragOver={handleRowDragOver}
+                onDrop={handleRowDrop}
+                onRowClick={handleRowClick}
+                onToggleCheck={handleRowToggleCheck}
+                onToggleEnabled={handleRowToggleEnabled}
+                onMoveOffset={moveTemplateByOffset}
+                onOpenMissingVar={openInlineMissingVariable}
+                onDuplicate={handleDuplicateChart}
+                onQuickPreview={handleRowQuickPreview}
+                onCopyQueryPromql={handleRowCopyQueryPromql}
+                onOpenInEditor={handleRowOpenInEditor}
               >
-                {/* Компактная строка заголовка графика */}
-                <div
-                  draggable={canDragRow}
-                  onDragStart={() => {
-                    if (canDragRow) setDragSrcId(t.id);
-                  }}
-                  onDragEnd={() => setDragSrcId(null)}
-                  onDragOver={(e) => {
-                    if (canEdit && dragSrcId != null && dragSrcId !== t.id) e.preventDefault();
-                  }}
-                  onDrop={() => {
-                    if (!canEdit || dragSrcId == null || dragSrcId === t.id) return;
-                    const ids = templates.map((x) => x.id);
-                    const from = ids.indexOf(dragSrcId);
-                    const to = ids.indexOf(t.id);
-                    if (from < 0 || to < 0) return;
-                    ids.splice(from, 1);
-                    ids.splice(to, 0, dragSrcId);
-                    setDragSrcId(null);
-                    reorderTemplates(ids);
-                  }}
-                  onClick={async () => {
-                    if (isExpanded) {
-                      const ok = await confirmDiscardIfDirty(isDirty, confirm);
-                      if (!ok) return;
-                      setExpandedIds((prev) => {
-                        if (!prev.has(t.id)) return prev;
-                        const next = new Set(prev);
-                        next.delete(t.id);
-                        return next;
-                      });
-                      collapseEditor();
-                    } else if (isBulkOpen) {
-                      setExpandedIds((prev) => {
-                        const next = new Set(prev);
-                        next.delete(t.id);
-                        return next;
-                      });
-                    } else {
-                      if (canEdit) {
-                        const ok = await confirmDiscardIfDirty(isDirty, confirm);
-                        if (!ok) return;
-                      }
-                      loadIntoEditor(t, autoPreview);
-                    }
-                  }}
-                  className={cn(
-                    'group flex items-center gap-2 px-3 py-2 text-xs cursor-pointer select-none',
-                    !isExpanded &&
-                      (hasUndefinedVar
-                        ? 'hover:bg-amber-50/75 dark:hover:bg-amber-500/[0.11]'
-                        : 'hover:bg-slate-50/90 dark:hover:bg-[#161f31]')
-                  )}
-                >
-                  {canEdit && (
-                    <GripVertical
-                      className={cn(
-                        'h-3.5 w-3.5 shrink-0 text-slate-300 dark:text-slate-600',
-                        canDragRow ? 'cursor-grab hover:text-slate-500 dark:hover:text-slate-400' : 'opacity-30'
-                      )}
-                    />
-                  )}
-
-                  <input
-                    type="checkbox"
-                    checked={checkedIds.has(t.id)}
-                    onClick={(ev) => ev.stopPropagation()}
-                    onChange={(e) => {
-                      const next = new Set(checkedIds);
-                      if (e.target.checked) next.add(t.id);
-                      else next.delete(t.id);
-                      setCheckedIds(next);
-                    }}
-                    className="rounded border-slate-300 text-indigo-600 focus:ring-indigo-500/30 shrink-0"
-                  />
-
-                  <span className="w-6 text-right font-mono text-[11px] text-slate-400 dark:text-slate-500 tabular-nums shrink-0">
-                    #{globalIdx + 1}
-                  </span>
-
-                  <div onClick={(ev) => ev.stopPropagation()} className="shrink-0 flex items-center">
-                    <Switch
-                      checked={isExpanded ? enabled : !!t.enabled}
-                      disabled={!canEdit}
-                      onChange={async (en) => {
-                        if (!canEdit) return;
-                        await apiFetch(`/api/v1/scripts/${id}/charts/${t.id}/toggle`, {
-                          method: 'POST',
-                          body: { enabled: en },
-                        });
-                        setTemplates((prev) =>
-                          prev.map((item) => (item.id === t.id ? { ...item, enabled: en } : item))
-                        );
-                        if (selectedId === t.id) syncSelectedBaselineEnabled(en);
-                        invalidateScriptChartCaches();
-                      }}
-                    />
-                  </div>
-
-                  {isRowOpen ? (
-                    <ChevronDown className="h-3.5 w-3.5 text-indigo-600 dark:text-indigo-400 shrink-0" />
-                  ) : (
-                    <ChevronRight className="h-3.5 w-3.5 text-slate-400 group-hover:text-slate-700 dark:group-hover:text-slate-200 shrink-0" />
-                  )}
-
-                  <div className="flex items-baseline gap-2.5 min-w-0 flex-1">
-                    <span className="font-medium text-[13px] text-slate-900 dark:text-slate-100 truncate">
-                      {isExpanded ? name || t.name : t.name}
-                    </span>
-                    {!isRowOpen && t.queries?.[0]?.promql && (
-                      <span className="hidden xl:inline font-mono text-[11px] text-slate-400 dark:text-slate-500 truncate max-w-sm">
-                        {t.queries[0].promql}
-                      </span>
-                    )}
-                  </div>
-
-                  <div
-                    onClick={(ev) => ev.stopPropagation()}
-                    className="flex items-center gap-1.5 shrink-0 ml-auto"
-                  >
-                    {canEdit && (
-                      <div className="hidden sm:flex items-center gap-0.5 opacity-0 group-hover:opacity-100 transition-opacity">
-                        <button
-                          type="button"
-                          disabled={globalIdx <= 0}
-                          title="Выше в отчёте"
-                          onClick={() => moveTemplateByOffset(t.id, -1)}
-                          className="rounded p-0.5 text-slate-400 hover:bg-slate-200/70 hover:text-slate-700 disabled:opacity-20 dark:hover:bg-[#1e283d] dark:hover:text-slate-200 cursor-pointer"
-                        >
-                          <ArrowUp className="h-3 w-3" />
-                        </button>
-                        <button
-                          type="button"
-                          disabled={globalIdx >= templates.length - 1}
-                          title="Ниже в отчёте"
-                          onClick={() => moveTemplateByOffset(t.id, 1)}
-                          className="rounded p-0.5 text-slate-400 hover:bg-slate-200/70 hover:text-slate-700 disabled:opacity-20 dark:hover:bg-[#1e283d] dark:hover:text-slate-200 cursor-pointer"
-                        >
-                          <ArrowDown className="h-3 w-3" />
-                        </button>
-                      </div>
-                    )}
-
-                    {isExpanded && canEdit && isDirty && (
-                      <Badge variant="warning" dot>
-                        Изменено
-                      </Badge>
-                    )}
-
-                    {hasUndefinedVar && (
-                      <button
-                        type="button"
-                        disabled={!canEdit}
-                        onClick={() => openInlineMissingVariable(rowMissingVars[0])}
-                        title={
-                          canEdit
-                            ? `Не заданы переменные: $${rowMissingVars.join(', $')} — нажмите, чтобы задать $${rowMissingVars[0]}`
-                            : `Не заданы переменные: $${rowMissingVars.join(', $')}`
-                        }
-                        className={cn(
-                          'inline-flex items-center gap-1 rounded-md px-2 py-0.5 text-[11px] leading-4 font-medium ring-1 ring-inset bg-amber-100/90 text-amber-900 ring-amber-300/90 dark:bg-amber-500/20 dark:text-amber-200 dark:ring-amber-400/45',
-                          canEdit ? 'hover:bg-amber-200/80 dark:hover:bg-amber-500/30 cursor-pointer' : 'cursor-default'
-                        )}
-                      >
-                        <AlertTriangle className="h-3 w-3 shrink-0 text-amber-600 dark:text-amber-300" />
-                        <span className="font-mono">
-                          Не задана ${rowMissingVars[0]}
-                          {rowMissingVars.length > 1 ? ` +${rowMissingVars.length - 1}` : ''}
-                        </span>
-                      </button>
-                    )}
-
-                    {localVarCount > 0 && <Badge variant="info">$var: {localVarCount}</Badge>}
-
-                    <Badge
-                      variant={isCustomSource ? 'purple' : 'default'}
-                      className="hidden md:inline-flex"
-                      title={`Источник Prometheus: ${sourceLabel}`}
-                    >
-                      <Database className="h-2.5 w-2.5" />
-                      <span className="max-w-[8rem] truncate">{sourceLabel}</span>
-                    </Badge>
-
-                    {(isExpanded ? unit : t.unit) && (
-                      <Badge variant="neutral">{isExpanded ? unit : t.unit}</Badge>
-                    )}
-
-                    <Badge variant="default">
-                      {isExpanded ? queries.length : t.queries?.length || 0} запр.
-                    </Badge>
-
-                    {canEdit && (
-                      <button
-                        type="button"
-                        disabled={duplicatingId !== null}
-                        title="Дублировать график"
-                        onClick={() => handleDuplicateChart(t.id)}
-                        className="inline-flex h-6 w-6 items-center justify-center rounded-md border border-transparent text-slate-400 hover:border-slate-200 hover:bg-white hover:text-indigo-600 disabled:opacity-40 dark:hover:border-[#2d3a54] dark:hover:bg-[#1a2438] dark:hover:text-indigo-300 transition-colors cursor-pointer"
-                      >
-                        {duplicatingId === t.id ? (
-                          <Loader2 className="h-3.5 w-3.5 animate-spin text-indigo-500" />
-                        ) : (
-                          <Copy className="h-3.5 w-3.5" />
-                        )}
-                      </button>
-                    )}
-
-                    <button
-                      type="button"
-                      title="Быстрый предпросмотр графика"
-                      onClick={async () => {
-                        if (isExpanded) {
-                          triggerPreview();
-                        } else {
-                          if (canEdit) {
-                            const ok = await confirmDiscardIfDirty(isDirty, confirm);
-                            if (!ok) return;
-                          }
-                          loadIntoEditor(t, true);
-                        }
-                      }}
-                      className={cn(
-                        'inline-flex h-6 w-6 items-center justify-center rounded-md border transition-colors cursor-pointer',
-                        isExpanded && previewLoading
-                          ? 'border-indigo-300 bg-indigo-50 text-indigo-600 dark:border-indigo-500/40 dark:bg-indigo-500/20 dark:text-indigo-300'
-                          : 'border-transparent text-slate-400 hover:border-slate-200 hover:bg-white hover:text-indigo-600 dark:hover:border-[#2d3a54] dark:hover:bg-[#1a2438] dark:hover:text-indigo-300'
-                      )}
-                    >
-                      <Eye className="h-3.5 w-3.5" />
-                    </button>
-                  </div>
-                </div>
-
-                {isExpanded && renderExpandedChartEditor()}
-                {isBulkOpen && renderBulkExpandedChartOverview(t, rowMissingVars)}
-              </div>
+                {isExpanded ? renderExpandedChartEditor() : null}
+              </ChartTemplateCard>
             );
           })}
 
@@ -2719,10 +3120,10 @@ function ChartsStudioPageInner() {
             <div className="flex flex-col items-center justify-center gap-2.5 py-9 px-4 text-center text-xs text-slate-500 dark:text-slate-400">
               <div>
                 По текущему фильтру графики не найдены
-                {searchText.trim() ? (
+                {deferredSearchText.trim() ? (
                   <>
                     {' '}
-                    (запрос <span className="font-mono font-medium text-slate-700 dark:text-slate-200">«{searchText.trim()}»</span>)
+                    (запрос <span className="font-mono font-medium text-slate-700 dark:text-slate-200">«{deferredSearchText.trim()}»</span>)
                   </>
                 ) : null}
                 .
@@ -2774,13 +3175,13 @@ function ChartsStudioPageInner() {
       </Card>
 
       {/* Увеличенный просмотр рендера графика */}
-      <Modal
-        open={zoomOpen && !!previewImg}
-        onClose={() => setZoomOpen(false)}
-        title={previewMeta?.title || name || 'Предпросмотр графика'}
-        maxWidth="max-w-6xl"
-      >
-        {previewImg && (
+      {zoomOpen && !!previewImg && (
+        <Modal
+          open={true}
+          onClose={() => setZoomOpen(false)}
+          title={previewMeta?.title || name || 'Предпросмотр графика'}
+          maxWidth="max-w-6xl"
+        >
           <div className="space-y-3">
             <img
               src={previewImg}
@@ -2809,16 +3210,17 @@ function ChartsStudioPageInner() {
               )}
             </div>
           </div>
-        )}
-      </Modal>
+        </Modal>
+      )}
 
       {/* Модалка общих переменных скрипта */}
-      <Modal
-        open={varsOpen}
-        onClose={() => setVarsOpen(false)}
-        title="Общие переменные графиков скрипта ($var)"
-        maxWidth="max-w-2xl"
-      >
+      {varsOpen && (
+        <Modal
+          open={varsOpen}
+          onClose={() => setVarsOpen(false)}
+          title="Общие переменные графиков скрипта ($var)"
+          maxWidth="max-w-2xl"
+        >
         <div className="space-y-3 text-xs">
           {allMissingScriptVars.length > 0 && (
             <div className="flex flex-wrap items-center gap-1.5 rounded-lg border border-amber-200 bg-amber-50/80 px-3 py-2 text-amber-900 dark:border-amber-400/35 dark:bg-amber-500/10 dark:text-amber-200">
@@ -2947,10 +3349,11 @@ function ChartsStudioPageInner() {
             </Button>
           </form>
         </div>
-      </Modal>
+        </Modal>
+      )}
 
       {/* Универсальный импорт дашбордов разных версий */}
-      {id && (
+      {id && grafanaOpen && (
         <DashboardImportModal
           open={grafanaOpen}
           onClose={() => setGrafanaOpen(false)}
@@ -2968,12 +3371,13 @@ function ChartsStudioPageInner() {
       )}
 
       {/* Выборочное копирование графиков из другого скрипта */}
-      <Modal
-        open={copyOpen}
-        onClose={() => setCopyOpen(false)}
-        title="Скопировать графики из другого скрипта"
-        maxWidth="max-w-3xl"
-      >
+      {copyOpen && (
+        <Modal
+          open={copyOpen}
+          onClose={() => setCopyOpen(false)}
+          title="Скопировать графики из другого скрипта"
+          maxWidth="max-w-3xl"
+        >
         {otherScripts.length === 0 ? (
           <div className="py-6 text-center text-xs text-slate-500 dark:text-slate-400">
             У других скриптов пока нет сохранённых графиков отчёта.
@@ -3088,7 +3492,7 @@ function ChartsStudioPageInner() {
 
             <div className="max-h-64 overflow-y-auto rounded-xl border border-slate-200 divide-y divide-slate-100 dark:border-[#232e44] dark:divide-[#1e283c]">
               {filteredSrcTemplates.map((t: any) => {
-                const exists = existingNamesSet.has((t.name || '').trim().toLowerCase());
+                const exists = Boolean(existingNamesSet?.has((t.name || '').trim().toLowerCase()));
                 const vCnt = Object.keys(t.variables || {}).length;
                 return (
                   <div
@@ -3180,15 +3584,17 @@ function ChartsStudioPageInner() {
             </div>
           </form>
         )}
-      </Modal>
+        </Modal>
+      )}
 
       {/* Инлайн-настройка глобального оформления графиков отчёта */}
-      <Modal
-        open={styleOpen}
-        onClose={() => setStyleOpen(false)}
-        title="Оформление графиков в отчётах (HTML / PDF / Word)"
-        maxWidth="max-w-5xl"
-      >
+      {styleOpen && (
+        <Modal
+          open={styleOpen}
+          onClose={() => setStyleOpen(false)}
+          title="Оформление графиков в отчётах (HTML / PDF / Word)"
+          maxWidth="max-w-5xl"
+        >
         <div className="grid grid-cols-1 lg:grid-cols-12 gap-4 text-xs">
           <div className="lg:col-span-5 space-y-3">
             {!isAdmin && (
@@ -3314,10 +3720,11 @@ function ChartsStudioPageInner() {
                         await qc.invalidateQueries({ queryKey: ['script-charts', id] });
                         qc.invalidateQueries({ queryKey: ['script-load', id] });
                         qc.invalidateQueries({ queryKey: ['settings'] });
+                        previewCacheRef.current.clear();
                         setStyleOpen(false);
                         toast.success('Стиль графиков отчёта обновлён');
                         if (editorOpen && queries.some((q) => q.promql.trim())) {
-                          triggerPreview();
+                          triggerPreview({ forceRefresh: true });
                         }
                       } catch (err: any) {
                         toast.error(err.message);
@@ -3347,7 +3754,8 @@ function ChartsStudioPageInner() {
             </div>
           </div>
         </div>
-      </Modal>
+        </Modal>
+      )}
     </div>
   );
 }

@@ -22,6 +22,7 @@ import {
   X,
 } from 'lucide-react';
 import { Badge, Button, Input, Modal, Select, Switch } from '@/components/ui/primitives';
+import { fmtClockTimeSec } from '@/lib/utils';
 
 export type ExportFormat = 'docx' | 'pdf' | 'html' | 'md';
 
@@ -173,9 +174,12 @@ function fmtHumanRange(startMs: number, endMs: number): string {
   if (!startMs || !endMs) return 'Весь прогон';
   const s = new Date(startMs);
   const e = new Date(endMs);
-  const sameDay = s.toDateString() === e.toDateString();
-  const sTime = s.toLocaleTimeString('ru-RU', { hour: '2-digit', minute: '2-digit', second: '2-digit' });
-  const eTime = e.toLocaleTimeString('ru-RU', { hour: '2-digit', minute: '2-digit', second: '2-digit' });
+  const sameDay =
+    s.getFullYear() === e.getFullYear() &&
+    s.getMonth() === e.getMonth() &&
+    s.getDate() === e.getDate();
+  const sTime = fmtClockTimeSec(startMs);
+  const eTime = fmtClockTimeSec(endMs);
   const sDate = `${pad2(s.getDate())}.${pad2(s.getMonth() + 1)}`;
   const eDate = `${pad2(e.getDate())}.${pad2(e.getMonth() + 1)}`;
   return sameDay ? `${sDate} ${sTime} — ${eTime}` : `${sDate} ${sTime} — ${eDate} ${eTime}`;
@@ -191,7 +195,13 @@ function fmtHumanSpan(sec: number): string {
   return r > 0 && m < 10 ? `${m} мин ${r} с` : `${m} мин`;
 }
 
-export function ReportExportStudioModal({
+function buildSortedKey(items: string[]): string {
+  if (items.length === 0) return '';
+  if (items.length === 1) return items[0];
+  return [...items].sort().join('\u0001');
+}
+
+function ReportExportStudioModalInner({
   open,
   onClose,
   runId,
@@ -244,7 +254,7 @@ export function ReportExportStudioModal({
   const [startMs, setStartMs] = useState<number>(effBaseStart + initialStartOffsetSec * 1000);
   const [endMs, setEndMs] = useState<number>(effBaseEnd + initialEndOffsetSec * 1000);
 
-  const [previewSrc, setPreviewSrc] = useState<string>('about:blank');
+  const [previewSrc, setPreviewSrc] = useState<string>('');
   const [previewLoading, setPreviewLoading] = useState<boolean>(false);
   const [appliedPreviewSig, setAppliedPreviewSig] = useState<string>('');
   const [mdPreviewText, setMdPreviewText] = useState<string>('');
@@ -253,9 +263,11 @@ export function ReportExportStudioModal({
   const [defaultsSavedFeedback, setDefaultsSavedFeedback] = useState<boolean>(false);
   const mdCopyTimerRef = useRef<number | null>(null);
   const saveTimerRef = useRef<number | null>(null);
+  const mdAbortRef = useRef<AbortController | null>(null);
 
   useEffect(() => {
     return () => {
+      mdAbortRef.current?.abort();
       if (mdCopyTimerRef.current != null) window.clearTimeout(mdCopyTimerRef.current);
       if (saveTimerRef.current != null) window.clearTimeout(saveTimerRef.current);
     };
@@ -307,35 +319,49 @@ export function ReportExportStudioModal({
     setStartMs(initS);
     setEndMs(initE);
     setActiveRangeTag(initTag);
-    // Сразу строим стартовый URL предпросмотра
-    const firstUrl = buildExportUrlFor('html', {
-      customTitle: initialCustomTitle,
-      sections: initialSections,
-      excludedCharts: initialExcludedCharts,
-      chartCategories: [],
-      timeAxis: initialTimeAxis,
-      warmup: initialWarmup,
-      sortBy: initialSortBy,
-      sortDir: initialSortDir,
-      startMs: initS,
-      endMs: initE,
-    });
-    setPreviewSrc(firstUrl);
-    setPreviewLoading(true);
-    setAppliedPreviewSig(
-      JSON.stringify({
-        t: initialCustomTitle.trim(),
-        sec: initialSections,
-        ex: [...initialExcludedCharts].sort(),
-        cat: [],
-        ta: initialTimeAxis,
-        w: initialWarmup,
-        sb: initialSortBy,
-        sd: initialSortDir,
-        s: Math.round(initS / 1000),
-        e: Math.round(initE / 1000),
-      })
-    );
+    mdAbortRef.current?.abort();
+    const normalizedSections = {
+      summary: initialSections.summary !== false,
+      config: initialSections.config !== false,
+      env: initialSections.env !== false,
+      steps: initialSections.steps !== false,
+      charts: initialSections.charts !== false,
+      generators: initialSections.generators !== false,
+    };
+    if (initialFormat === 'html') {
+      const firstUrl = buildExportUrlFor('html', {
+        customTitle: initialCustomTitle,
+        sections: normalizedSections,
+        excludedCharts: initialExcludedCharts,
+        chartCategories: [],
+        timeAxis: initialTimeAxis,
+        warmup: initialWarmup,
+        sortBy: initialSortBy,
+        sortDir: initialSortDir,
+        startMs: initS,
+        endMs: initE,
+      });
+      setPreviewSrc(firstUrl);
+      setPreviewLoading(true);
+      setAppliedPreviewSig(
+        JSON.stringify({
+          t: initialCustomTitle.trim(),
+          sec: normalizedSections,
+          ex: buildSortedKey(initialExcludedCharts),
+          cat: '',
+          ta: initialTimeAxis,
+          w: initialWarmup,
+          sb: initialSortBy,
+          sd: initialSortDir,
+          s: Math.round(initS / 1000),
+          e: Math.round(initE / 1000),
+        })
+      );
+    } else {
+      setPreviewSrc('');
+      setPreviewLoading(false);
+      setAppliedPreviewSig('');
+    }
     setMdPreviewText('');
     setExportError(null);
     setMdCopiedFeedback(false);
@@ -406,13 +432,16 @@ export function ReportExportStudioModal({
     endMs,
   };
 
+  const sortedExcludedKey = useMemo(() => buildSortedKey(excludedCharts), [excludedCharts]);
+  const sortedCategoriesKey = useMemo(() => buildSortedKey(selectedCategories), [selectedCategories]);
+
   const currentPreviewSig = useMemo(
     () =>
       JSON.stringify({
         t: title.trim(),
         sec: sections,
-        ex: [...excludedCharts].sort(),
-        cat: [...selectedCategories].sort(),
+        ex: sortedExcludedKey,
+        cat: sortedCategoriesKey,
         ta: timeAxis,
         w: warmup,
         sb: sortBy,
@@ -420,21 +449,27 @@ export function ReportExportStudioModal({
         s: Math.round(startMs / 1000),
         e: Math.round(endMs / 1000),
       }),
-    [title, sections, excludedCharts, selectedCategories, timeAxis, warmup, sortBy, sortDir, startMs, endMs]
+    [title, sections, sortedExcludedKey, sortedCategoriesKey, timeAxis, warmup, sortBy, sortDir, startMs, endMs]
   );
 
   const previewStale = Boolean(appliedPreviewSig && currentPreviewSig !== appliedPreviewSig);
 
   const refreshPreview = async () => {
-    setAppliedPreviewSig(currentPreviewSig);
     if (format === 'md') {
+      mdAbortRef.current?.abort();
+      const ctrl = new AbortController();
+      mdAbortRef.current = ctrl;
+      setAppliedPreviewSig(currentPreviewSig);
       setPreviewLoading(true);
       try {
         const res = await fetch(buildExportUrlFor('md', currentSnap, { inline: 'true' }), {
           credentials: 'same-origin',
           headers: { Accept: 'text/markdown, text/plain, */*' },
+          signal: ctrl.signal,
         });
+        if (ctrl.signal.aborted) return;
         const txt = await res.text();
+        if (ctrl.signal.aborted) return;
         if (!res.ok) {
           let errMsg = `Не удалось загрузить предпросмотр Markdown (HTTP ${res.status}).`;
           try {
@@ -447,13 +482,22 @@ export function ReportExportStudioModal({
         } else {
           setMdPreviewText(txt);
         }
-      } catch {
+      } catch (err: any) {
+        if (ctrl.signal.aborted || err?.name === 'AbortError') return;
         setMdPreviewText('Не удалось загрузить предпросмотр Markdown.');
       } finally {
-        setPreviewLoading(false);
+        if (mdAbortRef.current === ctrl) {
+          setPreviewLoading(false);
+        }
       }
       return;
     }
+    mdAbortRef.current?.abort();
+    if (format !== 'html') {
+      setFormat('html');
+      return;
+    }
+    setAppliedPreviewSig(currentPreviewSig);
     const nextUrl = buildExportUrlFor('html', currentSnap, { _pv: String(Date.now()) });
     setPreviewLoading(true);
     setPreviewSrc(nextUrl);
@@ -461,8 +505,15 @@ export function ReportExportStudioModal({
 
   useEffect(() => {
     if (!open) return;
+    if (format !== 'md') {
+      mdAbortRef.current?.abort();
+    }
     if (format === 'md' && !mdPreviewText) {
       void refreshPreview();
+    } else if (format === 'html' && (!previewSrc || previewStale)) {
+      void refreshPreview();
+    } else if (format !== 'md' && format !== 'html') {
+      setPreviewLoading(false);
     }
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [format, open]);
@@ -501,19 +552,8 @@ export function ReportExportStudioModal({
     }).length;
   }, [charts, sections.charts, selectedCategories, excludedSet]);
 
-  const getStepBounds = (st: ExportStudioStepInfo) => {
-    const stepS =
-      stepHoldOnly && st.holdStartMs > 0
-        ? st.holdStartMs
-        : st.rampStartMs || st.holdStartMs;
-    const rawStepE = st.holdEndMs > stepS ? st.holdEndMs : effBaseEnd;
-    const stepE = isLive && rawStepE > effBaseEnd ? effBaseEnd : rawStepE;
-    return { stepS, stepE };
-  };
-
-  const coveredStepNos = useMemo(() => {
-    const set = new Set<number>();
-    if (sections.steps === false) return set;
+  const stepBounds = useMemo(() => {
+    const map = new Map<number, { stepS: number; stepE: number }>();
     for (const st of steps) {
       const stepS =
         stepHoldOnly && st.holdStartMs > 0
@@ -521,6 +561,18 @@ export function ReportExportStudioModal({
           : st.rampStartMs || st.holdStartMs;
       const rawStepE = st.holdEndMs > stepS ? st.holdEndMs : effBaseEnd;
       const stepE = isLive && rawStepE > effBaseEnd ? effBaseEnd : rawStepE;
+      map.set(st.stepNo, { stepS, stepE });
+    }
+    return map;
+  }, [steps, stepHoldOnly, effBaseEnd, isLive]);
+
+  const coveredStepNos = useMemo(() => {
+    const set = new Set<number>();
+    if (sections.steps === false) return set;
+    for (const st of steps) {
+      const bounds = stepBounds.get(st.stepNo);
+      if (!bounds) continue;
+      const { stepS, stepE } = bounds;
       const dur = Math.max(0, stepE - stepS);
       const overlap = Math.min(stepE, endMs) - Math.max(stepS, startMs);
       const minOverlap = Math.min(5_000, Math.max(1_000, Math.round(dur * 0.25)));
@@ -529,7 +581,7 @@ export function ReportExportStudioModal({
       }
     }
     return set;
-  }, [steps, sections.steps, stepHoldOnly, effBaseEnd, isLive, startMs, endMs]);
+  }, [steps, sections.steps, stepBounds, startMs, endMs]);
 
   const effectiveIncludedStepsCount = sections.steps === false ? 0 : coveredStepNos.size;
   const effectiveIncludedChartsForFormat =
@@ -547,8 +599,7 @@ export function ReportExportStudioModal({
     if (steps.length > 0 && coveredStepNos.size < steps.length) {
       let minS = effBaseStart;
       let maxE = effBaseEnd;
-      for (const st of steps) {
-        const { stepS, stepE } = getStepBounds(st);
+      for (const { stepS, stepE } of stepBounds.values()) {
         if (stepS > 0 && stepS < minS) minS = stepS;
         if (stepE > maxE) maxE = stepE;
       }
@@ -1055,7 +1106,9 @@ export function ReportExportStudioModal({
                     const tag = `step:${st.stepNo}`;
                     const exactSingle = activeRangeTag === tag && sections.steps !== false;
                     const covered = coveredStepNos.has(st.stepNo);
-                    const { stepS, stepE } = getStepBounds(st);
+                    const bounds = stepBounds.get(st.stepNo);
+                    const stepS = bounds?.stepS ?? (st.rampStartMs || st.holdStartMs);
+                    const stepE = bounds?.stepE ?? effBaseEnd;
                     const stepDurSec = Math.max(0, Math.round((stepE - stepS) / 1000));
                     return (
                       <button
@@ -1519,33 +1572,34 @@ export function ReportExportStudioModal({
                 <RefreshCw className="h-3 w-3" />
                 {previewStale ? 'Обновить предпросмотр' : 'Обновить'}
               </Button>
+              {format === 'html' && (
+                <Button
+                  variant="outline"
+                  size="xs"
+                  disabled={!previewSrc}
+                  onClick={() => {
+                    const frame = document.getElementById('export-studio-preview-frame') as HTMLIFrameElement | null;
+                    frame?.contentWindow?.print();
+                  }}
+                >
+                  <Printer className="h-3 w-3" />
+                  Печать
+                </Button>
+              )}
               {format !== 'md' && (
-                <>
-                  <Button
-                    variant="outline"
-                    size="xs"
-                    onClick={() => {
-                      const frame = document.getElementById('export-studio-preview-frame') as HTMLIFrameElement | null;
-                      frame?.contentWindow?.print();
-                    }}
-                  >
-                    <Printer className="h-3 w-3" />
-                    Печать
-                  </Button>
-                  <Button
-                    variant="outline"
-                    size="xs"
-                    onClick={() => window.open(buildExportUrlFor('html', currentSnap), '_blank', 'noopener')}
-                  >
-                    <ExternalLink className="h-3 w-3" />В новой вкладке
-                  </Button>
-                </>
+                <Button
+                  variant="outline"
+                  size="xs"
+                  onClick={() => window.open(buildExportUrlFor('html', currentSnap), '_blank', 'noopener')}
+                >
+                  <ExternalLink className="h-3 w-3" />В новой вкладке
+                </Button>
               )}
             </div>
           </div>
 
           <div className="relative flex-1 bg-slate-100 dark:bg-[#0b0f18] overflow-hidden">
-            {previewLoading && (
+            {previewLoading && (format === 'html' || format === 'md') && (
               <div className="absolute inset-0 z-10 flex items-center justify-center bg-white/75 dark:bg-slate-950/75 backdrop-blur-[1px]">
                 <div className="inline-flex items-center gap-2 rounded-xl border border-slate-200 dark:border-[#243047] bg-white dark:bg-[#131a28] px-4 py-2.5 text-xs font-medium text-slate-800 dark:text-slate-200 shadow-md">
                   <RefreshCw className="h-4 w-4 animate-spin text-indigo-600 dark:text-indigo-400" />
@@ -1558,14 +1612,42 @@ export function ReportExportStudioModal({
               <pre className="h-full w-full overflow-auto p-4 m-0 font-mono text-xs leading-relaxed text-slate-800 dark:text-slate-200 bg-white dark:bg-[#0e1420] whitespace-pre-wrap tabular-nums">
                 {mdPreviewText || 'Загрузка Markdown-отчёта…'}
               </pre>
-            ) : (
+            ) : format === 'html' ? (
               <iframe
                 id="export-studio-preview-frame"
                 title="Предпросмотр отчёта"
-                src={previewSrc}
+                src={previewSrc || 'about:blank'}
                 onLoad={() => setPreviewLoading(false)}
                 className="w-full h-full border-0 bg-white"
               />
+            ) : (
+              <div className="h-full w-full flex flex-col items-center justify-center gap-3 p-6 text-center">
+                <div className="rounded-full bg-indigo-50 dark:bg-indigo-500/15 p-3 text-indigo-600 dark:text-indigo-400">
+                  <Eye className="h-6 w-6" />
+                </div>
+                <div className="max-w-md space-y-1">
+                  <div className="text-sm font-semibold text-slate-800 dark:text-slate-100">
+                    Готово к скачиванию {activeFormatMeta.title} ({activeFormatMeta.ext})
+                  </div>
+                  <div className="text-xs text-slate-500 dark:text-slate-400 leading-relaxed">
+                    Интерактивный HTML-предпросмотр с рендерингом PNG-графиков загружается только при выборе формата{' '}
+                    <b>HTML</b>, чтобы не нагружать сервер лишней генерацией изображений перед выгрузкой документа.
+                  </div>
+                </div>
+                <div className="flex flex-wrap items-center justify-center gap-2 pt-1">
+                  <Button variant="outline" size="sm" onClick={() => setFormat('html')}>
+                    <Eye className="h-3.5 w-3.5 text-indigo-600 dark:text-indigo-400" />
+                    Открыть HTML-предпросмотр
+                  </Button>
+                  <Button
+                    variant="ghost"
+                    size="sm"
+                    onClick={() => window.open(buildExportUrlFor('html', currentSnap), '_blank', 'noopener')}
+                  >
+                    <ExternalLink className="h-3.5 w-3.5" />В новой вкладке
+                  </Button>
+                </div>
+              </div>
             )}
           </div>
         </div>
@@ -1573,3 +1655,10 @@ export function ReportExportStudioModal({
     </Modal>
   );
 }
+
+export const ReportExportStudioModal = React.memo(function ReportExportStudioModal(
+  props: ReportExportStudioModalProps
+) {
+  if (!props.open) return null;
+  return <ReportExportStudioModalInner {...props} />;
+});

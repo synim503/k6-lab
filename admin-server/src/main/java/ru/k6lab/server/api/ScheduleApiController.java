@@ -68,8 +68,30 @@ public class ScheduleApiController {
     private record CachedBaseMeta(long scriptUpdatedMs, long versionId, boolean baseOk, int baseDurSec) {
     }
 
+    private record ProfileHeader(long id, long scriptId, String name, String folder, long updatedMs) {
+    }
+
+    private static final Comparator<ProfileHeader> PROFILE_HEADER_ORDER = (a, b) -> {
+        String fa = a.folder();
+        String fb = b.folder();
+        if (fa.isEmpty() != fb.isEmpty()) {
+            return fa.isEmpty() ? -1 : 1;
+        }
+        int fc = ru.k6lab.core.util.NaturalSort.compare(fa, fb);
+        if (fc != 0) {
+            return fc;
+        }
+        return ru.k6lab.core.util.NaturalSort.compare(a.name(), b.name());
+    };
+
     private final ConcurrentHashMap<Long, CachedProfileMeta> profileMetaCache = new ConcurrentHashMap<>();
     private final ConcurrentHashMap<Long, CachedBaseMeta> baseMetaCache = new ConcurrentHashMap<>();
+    private org.springframework.jdbc.core.JdbcTemplate jdbc;
+
+    @Autowired(required = false)
+    void setJdbcTemplate(org.springframework.jdbc.core.JdbcTemplate jdbc) {
+        this.jdbc = jdbc;
+    }
 
     public ScheduleApiController(ScheduledRunService schedule, ScheduleTimelineService timeline,
                                  ScheduleImportService scheduleImport, ProfileImportService profileImport,
@@ -144,6 +166,7 @@ public class ScheduleApiController {
         allGens.forEach(g -> genNames.put(g.getId(), g.getName()));
 
         List<ScheduledRunStore.Item> recent = schedule.recent();
+        Map<Long, Integer> durationsByItem = timeline.durationsForItems(recent);
         List<Map<String, Object>> items = recent.stream().map(it -> {
             Map<String, Object> m = new LinkedHashMap<>();
             m.put("id", it.id());
@@ -167,15 +190,24 @@ public class ScheduleApiController {
             m.put("error", it.error());
             m.put("finishedAt", it.finishedAt());
             m.put("shiftForward", it.shiftForward());
-            m.put("durationSec", schedule.durationSecOf(it));
+            Integer cachedDur = durationsByItem != null ? durationsByItem.get(it.id()) : null;
+            m.put("durationSec", cachedDur != null ? cachedDur : schedule.durationSecOf(it));
             return m;
         }).toList();
 
         List<Script> allScripts = scripts.list();
         List<Long> allScriptIds = allScripts.stream().map(Script::getId).toList();
-        Map<Long, ScriptVersion> latestByScript = scripts.latestByScriptIds(allScriptIds);
-        Map<Long, List<LoadProfileStore.Profile>> profilesByScript = profiles.listByScripts(allScriptIds);
         Map<Long, Integer> usedSlots = runService.activeAndQueuedSlotsByGenerator();
+        List<Map<String, Object>> scriptDtos;
+        if (jdbc != null) {
+            scriptDtos = buildScriptScheduleDtosLite(allScripts, allScriptIds);
+        } else {
+            Map<Long, ScriptVersion> latestByScript = scripts.latestByScriptIds(allScriptIds);
+            Map<Long, List<LoadProfileStore.Profile>> profilesByScript = profiles.listByScripts(allScriptIds);
+            scriptDtos = allScripts.stream()
+                    .map(s -> toScriptScheduleDto(s, latestByScript.get(s.getId()), profilesByScript.getOrDefault(s.getId(), List.of())))
+                    .toList();
+        }
 
         Map<String, Object> out = new LinkedHashMap<>();
         out.put("paused", schedule.paused());
@@ -187,9 +219,7 @@ public class ScheduleApiController {
         out.put("items", items);
         out.put("timeline", timeline.overview());
         out.put("guards", guards.list().stream().map(g -> toGuardDto(g, isAdmin)).toList());
-        out.put("scripts", allScripts.stream()
-                .map(s -> toScriptScheduleDto(s, latestByScript.get(s.getId()), profilesByScript.getOrDefault(s.getId(), List.of())))
-                .toList());
+        out.put("scripts", scriptDtos);
         out.put("generators", allGens.stream().map(g -> {
             boolean free = runService.isGeneratorFreeNow(g, usedSlots);
             return Map.<String, Object>of(
@@ -435,6 +465,123 @@ public class ScheduleApiController {
         out.put("items", scheduledItems);
         out.put("message", "В расписание добавлено прогонов: " + res.items().size()
                 + (res.shiftedCount() > 0 ? " (сдвинуто записей очереди: " + res.shiftedCount() + ")" : ""));
+        return out;
+    }
+
+    private List<Map<String, Object>> buildScriptScheduleDtosLite(List<Script> allScripts, List<Long> allScriptIds) {
+        if (allScripts.isEmpty()) {
+            return List.of();
+        }
+        if (baseMetaCache.size() > 1024) {
+            baseMetaCache.clear();
+        }
+        if (profileMetaCache.size() > 4096) {
+            profileMetaCache.clear();
+        }
+        String marks = String.join(",", java.util.Collections.nCopies(allScriptIds.size(), "?"));
+        Object[] args = allScriptIds.toArray();
+
+        Map<Long, Long> latestVerIdByScript = new HashMap<>(allScriptIds.size());
+        jdbc.query("select distinct on (script_id) script_id, id from script_version where script_id in (" + marks
+                + ") order by script_id, number desc", rs -> {
+            latestVerIdByScript.put(rs.getLong(1), rs.getLong(2));
+        }, args);
+
+        Map<Long, List<ProfileHeader>> headersByScript = new HashMap<>();
+        jdbc.query("select id, script_id, name, folder, updated_at from load_profile where script_id in (" + marks + ")", rs -> {
+            long pid = rs.getLong("id");
+            long sid = rs.getLong("script_id");
+            String name = rs.getString("name");
+            String folder = LoadProfileStore.normalizeFolder(rs.getString("folder"));
+            java.sql.Timestamp ts = rs.getTimestamp("updated_at");
+            long updMs = ts != null ? ts.getTime() : 0L;
+            headersByScript.computeIfAbsent(sid, k -> new ArrayList<>())
+                    .add(new ProfileHeader(pid, sid, name, folder, updMs));
+        }, args);
+        headersByScript.values().forEach(list -> list.sort(PROFILE_HEADER_ORDER));
+
+        List<Map<String, Object>> out = new ArrayList<>(allScripts.size());
+        for (Script s : allScripts) {
+            long sid = s.getId();
+            long versionId = latestVerIdByScript.getOrDefault(sid, 0L);
+            long scriptUpdMs = s.getUpdatedAt() != null ? s.getUpdatedAt().toEpochMilli() : 0L;
+            int defaultGens = Math.max(1, s.getGeneratorCount());
+
+            ScriptVersion loadedLatest = null;
+            boolean latestResolved = false;
+            List<ru.k6lab.server.load.LoadOperation> baseActiveOps = null;
+
+            CachedBaseMeta baseMeta = baseMetaCache.get(sid);
+            if (baseMeta == null || baseMeta.scriptUpdatedMs() != scriptUpdMs || baseMeta.versionId() != versionId) {
+                loadedLatest = versionId > 0 ? scripts.latest(sid).orElse(null) : null;
+                latestResolved = true;
+                baseActiveOps = load.activeOf(loadedLatest, load.operations(sid)).stream()
+                        .filter(ru.k6lab.server.load.LoadOperation::isEnabled)
+                        .toList();
+                try {
+                    RunPlan bp = planner.plan(s, loadedLatest, baseActiveOps, defaultGens, null);
+                    baseMeta = new CachedBaseMeta(scriptUpdMs, versionId, bp.ok(), bp.totalSec() > 0 ? bp.totalSec() : 0);
+                } catch (RuntimeException e) {
+                    baseMeta = new CachedBaseMeta(scriptUpdMs, versionId, false, 0);
+                }
+                baseMetaCache.put(sid, baseMeta);
+            }
+
+            List<ProfileHeader> scriptProfiles = headersByScript.getOrDefault(sid, List.of());
+            List<Map<String, Object>> profDtos = new ArrayList<>(scriptProfiles.size());
+            for (ProfileHeader ph : scriptProfiles) {
+                CachedProfileMeta meta = profileMetaCache.get(ph.id());
+                if (meta == null || meta.profileUpdatedMs() != ph.updatedMs() || meta.versionId() != versionId) {
+                    if (!latestResolved) {
+                        loadedLatest = versionId > 0 ? scripts.latest(sid).orElse(null) : null;
+                        latestResolved = true;
+                        baseActiveOps = load.activeOf(loadedLatest, load.operations(sid)).stream()
+                                .filter(ru.k6lab.server.load.LoadOperation::isEnabled)
+                                .toList();
+                    }
+                    LoadProfileStore.Profile fullProf = profiles.find(sid, ph.id()).orElse(null);
+                    Integer pgc = LoadService.profileGeneratorCount(fullProf);
+                    int gens = pgc != null && pgc >= 1 ? pgc : defaultGens;
+                    if (fullProf != null) {
+                        try {
+                            var built = load.fromProfile(s, loadedLatest, fullProf);
+                            RunPlan pp = planner.plan(s, loadedLatest, baseActiveOps, gens, built);
+                            meta = new CachedProfileMeta(
+                                    ph.updatedMs(),
+                                    versionId,
+                                    pp.totalSec() > 0 ? pp.totalSec() : 0,
+                                    pgc,
+                                    pp.ok(),
+                                    pp.operations() != null ? pp.operations().size() : 0
+                            );
+                        } catch (RuntimeException e) {
+                            meta = new CachedProfileMeta(ph.updatedMs(), versionId, 0, pgc, false, 0);
+                        }
+                    } else {
+                        meta = new CachedProfileMeta(ph.updatedMs(), versionId, 0, null, false, 0);
+                    }
+                    profileMetaCache.put(ph.id(), meta);
+                }
+                Map<String, Object> pm = new LinkedHashMap<>();
+                pm.put("id", ph.id());
+                pm.put("name", ph.name());
+                pm.put("folder", ph.folder());
+                pm.put("durationSec", meta.durationSec());
+                pm.put("generatorCount", meta.generatorCount() != null ? meta.generatorCount() : defaultGens);
+                pm.put("valid", meta.valid());
+                pm.put("opsCount", meta.opsCount());
+                profDtos.add(pm);
+            }
+
+            Map<String, Object> sm = new LinkedHashMap<>();
+            sm.put("id", sid);
+            sm.put("name", s.getName());
+            sm.put("generatorCount", defaultGens);
+            sm.put("baseOk", baseMeta.baseOk());
+            sm.put("baseDurationSec", baseMeta.baseDurSec());
+            sm.put("profiles", profDtos);
+            out.add(sm);
+        }
         return out;
     }
 
