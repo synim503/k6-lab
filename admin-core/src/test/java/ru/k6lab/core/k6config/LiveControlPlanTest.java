@@ -139,6 +139,6 @@ class LiveControlPlanTest {
         int batchVus = plan.vusForRate(26.9);
         assertThat(batchVus).isGreaterThan(plan.vusFor(100.0)).isLessThanOrEqualTo(plan.maxVus());
         assertThat(plan.planJson(Map.of("sendLogBatch", 26.0)))
-                .contains("\"name\":\"sendLogBatch\",\"exec\":\"sendLogBatch\",\"rate\":26.0");
+                .contains("\"name\":\"sendLogBatch\",\"fn\":\"sendLogBatch\",\"w\":26.0");
     }
 }

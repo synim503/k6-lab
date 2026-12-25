@@ -239,7 +239,10 @@ public final class LiveControlPlan {
 
     /** Максимальный допустимый уровень в % (с учётом запаса VU под выключенные на старте операции). */
     public double maxLevelPct() {
-        return Math.max(maxPct, vusAt100 > 0 ? Math.round(maxVus / vusAt100 * 1000.0) / 10.0 : maxPct);
+        if (totalRatePerSec <= 0 || maxRatePerSec <= totalRatePerSec * maxPct / 100.0 + 1e-6) {
+            return maxPct;
+        }
+        return Math.max(maxPct, Math.round(maxRatePerSec / totalRatePerSec * 1000.0) / 10.0);
     }
 
     /** Фактический уровень, который даёт целое число VU. */
