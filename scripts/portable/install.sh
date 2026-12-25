@@ -1,6 +1,7 @@
 #!/bin/sh
-# Штатная установка или обновление портативной сборки k6-lab ОДНОЙ КОМАНДОЙ — автоматически определяет и использует sudo (либо работает полностью БЕЗ sudo).
-# Гарантированно останавливает прежние экземпляры целевого каталога перед запуском новой версии.
+# Штатная установка или обновление портативной сборки k6-lab ОДНОЙ КОМАНДОЙ — автоматически находит существующий каталог
+# установки (systemd, systemd --user, запущенный процесс, родительский каталог, /opt/k6-lab, ~/k6-lab), останавливает ВСЕ
+# старые экземпляры k6-lab-admin.jar на хосте, обновляет бинарники с сохранением config/ и data/ и запускает новую версию.
 set -eu
 
 SRC_DIR="$(cd "$(dirname "$0")" && pwd)"
@@ -21,12 +22,12 @@ JAVA_OPTS_ARG=""
 
 usage() {
   cat <<'EOF'
-Штатная установка / обновление k6-lab (автоматически видит sudo, либо работает БЕЗ sudo):
+Штатная установка / обновление k6-lab (автоматически видит существующую установку и sudo, либо работает БЕЗ sudo):
 
   ./install.sh [параметры]
 
 Параметры:
-  --dir ПУТЬ           Каталог установки (по умолчанию: существующий каталог при обновлении, /opt/k6-lab с sudo/root, ~/k6-lab без sudo)
+  --dir ПУТЬ           Каталог установки (по умолчанию: автопоиск существующей установки, /opt/k6-lab с sudo/root, ~/k6-lab без sudo)
   --in-place           Установить прямо в текущем распакованном каталоге без копирования
   --sudo               Принудительно запросить установку через sudo (системный systemd)
   --user               Принудительно пользовательский режим БЕЗ sudo / системного systemd
@@ -44,7 +45,6 @@ usage() {
 EOF
 }
 
-# Разбираем аргументы в функции, чтобы сохранить исходный массив "$@" без разбиения пробелов при перезапуске через sudo
 parse_args() {
   while [ $# -gt 0 ]; do
     case "$1" in
@@ -87,25 +87,15 @@ ORIG_USER="${K6LAB_ORIG_USER:-${SUDO_USER:-$(id -un)}}"
 ORIG_UID="${K6LAB_ORIG_UID:-${SUDO_UID:-$MY_UID}}"
 ORIG_HOME="${K6LAB_ORIG_HOME:-${HOME:-}}"
 
-systemd_escape_wd() {
-  printf '%s' "$1" | sed 's/%/%%/g'
-}
+if [ "$MY_UID" -eq 0 ] && [ -z "$ORIG_HOME" ] && [ -n "$ORIG_USER" ]; then
+  ORIG_HOME="$(awk -F: -v u="$ORIG_USER" '$1==u {print $6; exit}' /etc/passwd 2>/dev/null || true)"
+fi
 
-unit_matches_dir() {
+read_unit_wd() {
   _ufile="$1"
-  _udir="$2"
-  [ -f "$_ufile" ] || return 1
-  _esc_udir="$(systemd_escape_wd "$_udir")"
-  awk -v d1="WorkingDirectory=$_udir" \
-      -v d2="WorkingDirectory=$_esc_udir" \
-      -v d3="WorkingDirectory=\"$_udir\"" \
-      -v d4="WorkingDirectory=\"$_esc_udir\"" '
-    {
-      sub(/\r$/, "")
-      if ($0 == d1 || $0 == d2 || $0 == d3 || $0 == d4) { found = 1; exit }
-    }
-    END { exit(found ? 0 : 1) }
-  ' "$_ufile" 2>/dev/null
+  [ -f "$_ufile" ] || return 0
+  sed -n 's/^[[:space:]]*WorkingDirectory[[:space:]]*=[[:space:]]*//p' "$_ufile" 2>/dev/null |
+    head -n 1 | tr -d '\r' | sed 's/^"//; s/"$//; s/%%/%/g'
 }
 
 read_prop_val() {
@@ -137,19 +127,16 @@ read_prop_val() {
   ' "$_pfile" 2>/dev/null || true
 }
 
-filter_crontab_for_dir() {
-  _fdir="$1"
-  _fesc="$(printf '%s/ctl.sh' "$_fdir" | sed 's/\\/\\\\/g; s/"/\\"/g; s/%/\\%/g')"
-  _fprev="${_fdir}.prev/ctl.sh"
-  _fprev_esc="$(printf '%s/ctl.sh' "${_fdir}.prev" | sed 's/\\/\\\\/g; s/"/\\"/g; s/%/\\%/g')"
-  grep -Fv "$_fdir/ctl.sh" | grep -Fv "$_fesc" | grep -Fv "$_fprev" | grep -Fv "$_fprev_esc" || true
+filter_all_k6lab_crontab() {
+  grep -Ev '(# k6-lab-admin|/k6-lab[^"]*/ctl\.sh[[:space:]"]*(start|ensure))' || true
 }
 
 is_under_home() {
   _p="$1"
-  [ -n "${HOME:-}" ] && [ "$HOME" != "/" ] || return 1
+  _h="${ORIG_HOME:-${HOME:-}}"
+  [ -n "$_h" ] && [ "$_h" != "/" ] || return 1
   case "$_p" in
-    "$HOME"|"$HOME"/*|"~"|~/*) return 0 ;;
+    "$_h"|"$_h"/*|"~"|~/*) return 0 ;;
     *) return 1 ;;
   esac
 }
@@ -158,51 +145,168 @@ user_has_sudo_group() {
   id -Gn 2>/dev/null | tr ' ' '\n' | grep -Eq '^(sudo|wheel|admin)$'
 }
 
-# Определяем, устанавливается ли пакет явно внутрь $HOME (в этом случае sudo без --sudo вызывать не нужно)
-INSTALL_IN_HOME=0
-if [ -n "$TARGET_DIR" ] && is_under_home "$TARGET_DIR"; then
-  INSTALL_IN_HOME=1
-elif [ "$IN_PLACE" -eq 1 ] && is_under_home "$SRC_DIR"; then
-  INSTALL_IN_HOME=1
-elif [ -z "$TARGET_DIR" ] && { [ -f "$SRC_DIR/config/k6lab.properties" ] || [ -f "$SRC_DIR/config/env.conf" ]; } && is_under_home "$SRC_DIR"; then
-  INSTALL_IN_HOME=1
-fi
+find_all_k6lab_sys_units() {
+  for _uf in "/etc/systemd/system/$SERVICE_NAME.service" /etc/systemd/system/*.service; do
+    [ -f "$_uf" ] || continue
+    if [ "$_uf" = "/etc/systemd/system/$SERVICE_NAME.service" ] ||
+       grep -Eq '(k6-lab-admin\.jar|/k6-lab[^/]*/start\.sh)' "$_uf" 2>/dev/null; then
+      printf '%s\n' "$_uf"
+    fi
+  done | awk '!seen[$0]++'
+}
 
-NEED_ROOT_FOR_PERMS=0
-_cand_dir=""
-if [ "$IN_PLACE" -eq 1 ]; then
-  _cand_dir="$SRC_DIR"
-elif [ -n "$TARGET_DIR" ]; then
-  if [ -d "$TARGET_DIR" ]; then
-    _cand_dir="$(cd "$TARGET_DIR" && pwd)"
-  else
-    _cand_dir="${TARGET_DIR%/}"
+has_other_uid_k6lab_proc() {
+  _saw_mine=0
+  if [ -d /proc ]; then
+    for _pd in /proc/[0-9]*; do
+      _pp="${_pd#/proc/}"
+      [ -r "/proc/$_pp/cmdline" ] && [ -r "/proc/$_pp/status" ] || continue
+      _pcmd="$(tr '\0' ' ' < "/proc/$_pp/cmdline" 2>/dev/null || true)"
+      case "$_pcmd" in
+        *"k6-lab-admin.jar"*)
+          _puid="$(awk '/^Uid:/{print $2; exit}' "/proc/$_pp/status" 2>/dev/null || true)"
+          if [ -n "$_puid" ] && [ "$_puid" != "$MY_UID" ]; then
+            return 0
+          fi
+          _saw_mine=1
+          ;;
+      esac
+    done
   fi
-elif [ -f "$SRC_DIR/config/k6lab.properties" ] || [ -f "$SRC_DIR/config/env.conf" ]; then
-  _cand_dir="$SRC_DIR"
-elif [ -n "${HOME:-}" ]; then
-  _cand_dir="${HOME%/}/k6-lab"
+  if [ "$_saw_mine" -eq 0 ] && command -v curl >/dev/null 2>&1; then
+    if curl -fsS --max-time 1 "http://127.0.0.1:${K6LAB_HTTP_PORT:-8080}/api/v1/auth/me" 2>/dev/null | grep -q '"buildLabel"'; then
+      return 0
+    fi
+    if curl -kfsS --max-time 1 "https://127.0.0.1:${K6LAB_HTTPS_PORT:-8443}/api/v1/auth/me" 2>/dev/null | grep -q '"buildLabel"'; then
+      return 0
+    fi
+  fi
+  return 1
+}
+
+find_running_k6lab_dirs() {
+  [ -d /proc ] || return 0
+  for _pd in /proc/[0-9]*; do
+    _pp="${_pd#/proc/}"
+    [ -r "/proc/$_pp/cmdline" ] || continue
+    _pcmd="$(tr '\0' ' ' < "/proc/$_pp/cmdline" 2>/dev/null || true)"
+    case "$_pcmd" in
+      *"k6-lab-admin.jar"*)
+        _pdir="$(printf '%s\n' "$_pcmd" | sed -n 's|.*[[:space:]]\(/[^[:space:]]*\)/k6-lab-admin\.jar.*|\1|p' | head -n 1)"
+        if [ -z "$_pdir" ] && command -v readlink >/dev/null 2>&1; then
+          _pdir="$(readlink "/proc/$_pp/cwd" 2>/dev/null || true)"
+        fi
+        [ -n "$_pdir" ] && [ -d "$_pdir" ] && printf '%s\n' "$_pdir"
+        ;;
+    esac
+  done
+}
+
+find_cron_k6lab_dirs() {
+  command -v crontab >/dev/null 2>&1 || return 0
+  {
+    crontab -l 2>/dev/null || true
+    if [ "$MY_UID" -eq 0 ] && [ -n "$ORIG_USER" ] && [ "$ORIG_USER" != "root" ]; then
+      crontab -u "$ORIG_USER" -l 2>/dev/null || true
+    fi
+  } | sed -n 's|.*"\(/[^"]*\)/ctl\.sh".*|\1|p; s|.*[[:space:]]\(/[^[:space:]"]*\)/ctl\.sh[[:space:]].*|\1|p'
+}
+
+# Ищет уже настроенный каталог установки k6-lab на хосте (в первую очередь — активный процесс/сервис с config/k6lab.properties)
+detect_existing_install_dir() {
+  _sys_wd="$(read_unit_wd "/etc/systemd/system/$SERVICE_NAME.service")"
+  if [ -z "$_sys_wd" ]; then
+    _first_sys_u="$(find_all_k6lab_sys_units | head -n 1)"
+    [ -n "$_first_sys_u" ] && _sys_wd="$(read_unit_wd "$_first_sys_u")"
+  fi
+  _usr_wd=""
+  if [ -n "$ORIG_HOME" ] && [ -f "$ORIG_HOME/.config/systemd/user/$SERVICE_NAME.service" ]; then
+    _usr_wd="$(read_unit_wd "$ORIG_HOME/.config/systemd/user/$SERVICE_NAME.service")"
+  elif [ -n "${HOME:-}" ] && [ -f "$HOME/.config/systemd/user/$SERVICE_NAME.service" ]; then
+    _usr_wd="$(read_unit_wd "$HOME/.config/systemd/user/$SERVICE_NAME.service")"
+  fi
+  _saved_local=""
+  [ -f "$SRC_DIR/.k6lab-target-dir" ] && _saved_local="$(head -n 1 "$SRC_DIR/.k6lab-target-dir" 2>/dev/null | tr -d '\r\n' || true)"
+  _saved_tmp=""
+  [ -f "/tmp/.k6lab-last-target-${ORIG_UID:-$MY_UID}" ] && _saved_tmp="$(head -n 1 "/tmp/.k6lab-last-target-${ORIG_UID:-$MY_UID}" 2>/dev/null | tr -d '\r\n' || true)"
+  _parent_dir="$(dirname "$SRC_DIR")"
+
+  # Проход 1: каталог активного сервиса / процесса или известного стенда с реальным config/k6lab.properties
+  for _cand in "$_saved_local" $(find_running_k6lab_dirs) "$_sys_wd" "$_usr_wd" $(find_cron_k6lab_dirs) "$SRC_DIR" "$_parent_dir" "$_saved_tmp" "/opt/k6-lab" "${ORIG_HOME:+$ORIG_HOME/k6-lab}" "${HOME:+$HOME/k6-lab}" "/data/k6-lab"; do
+    [ -n "$_cand" ] && [ -d "$_cand" ] || continue
+    case "$_cand" in *.prev|*.new|*.stage.new) continue ;; esac
+    if [ -f "$_cand/config/k6lab.properties" ]; then
+      printf '%s\n' "$_cand"
+      return 0
+    fi
+  done
+
+  # Проход 2: каталог с config/env.conf или зарегистрированный в активном сервисе / процессе
+  for _cand in "$_saved_local" $(find_running_k6lab_dirs) "$_sys_wd" "$_usr_wd" $(find_cron_k6lab_dirs) "$SRC_DIR" "$_parent_dir"; do
+    [ -n "$_cand" ] && [ -d "$_cand" ] || continue
+    case "$_cand" in *.prev|*.new|*.stage.new) continue ;; esac
+    if [ -f "$_cand/config/env.conf" ]; then
+      printf '%s\n' "$_cand"
+      return 0
+    fi
+    if [ "$_cand" != "$SRC_DIR" ] && [ "$_cand" != "$_parent_dir" ] && [ -f "$_cand/k6-lab-admin.jar" ]; then
+      printf '%s\n' "$_cand"
+      return 0
+    fi
+  done
+
+  return 1
+}
+
+is_writable_target() {
+  _probe="$1"
+  while [ ! -e "$_probe" ]; do
+    _next="$(dirname "$_probe")"
+    [ "$_next" = "$_probe" ] && break
+    _probe="$_next"
+  done
+  [ -w "$_probe" ]
+}
+
+DETECTED_EXISTING_DIR=""
+if [ "$IN_PLACE" -eq 0 ] && [ -z "$TARGET_DIR" ]; then
+  DETECTED_EXISTING_DIR="$(detect_existing_install_dir || true)"
 fi
 
-if [ -e "$SRC_DIR/run" ] && [ ! -w "$SRC_DIR/run" ]; then
-  NEED_ROOT_FOR_PERMS=1
-elif [ -n "$TARGET_DIR" ] && [ -e "$TARGET_DIR" ] && [ ! -w "$TARGET_DIR" ]; then
-  NEED_ROOT_FOR_PERMS=1
-elif unit_matches_dir "/etc/systemd/system/$SERVICE_NAME.service" "$SRC_DIR" ||
-     unit_matches_dir "/etc/systemd/system/$SERVICE_NAME.service" "${SRC_DIR}.prev"; then
-  NEED_ROOT_FOR_PERMS=1
-elif [ -n "$_cand_dir" ] && { unit_matches_dir "/etc/systemd/system/$SERVICE_NAME.service" "$_cand_dir" ||
-     unit_matches_dir "/etc/systemd/system/$SERVICE_NAME.service" "${_cand_dir}.prev"; }; then
-  NEED_ROOT_FOR_PERMS=1
+_eff_cand_dir="$TARGET_DIR"
+[ "$IN_PLACE" -eq 1 ] && _eff_cand_dir="$SRC_DIR"
+[ -z "$_eff_cand_dir" ] && _eff_cand_dir="$DETECTED_EXISTING_DIR"
+
+HAS_SYS_UNIT=0
+[ -n "$(find_all_k6lab_sys_units | head -n 1)" ] && HAS_SYS_UNIT=1
+WAS_SYS_UNIT=0
+if [ -f "$SRC_DIR/.k6lab-was-sys-unit" ] || [ -f "/tmp/.k6lab-was-sys-unit-${ORIG_UID:-$MY_UID}" ]; then
+  WAS_SYS_UNIT=1
 fi
 
-# Автоматическое повышение привилегий через sudo (не вызываем sudo -v для пользователей без прав sudo или при установке в $HOME без системного юнита)
+MUST_TRY_SUDO=0
+if [ "$FORCE_SUDO" -eq 1 ] || [ "$HAS_SYS_UNIT" -eq 1 ] || [ "$WAS_SYS_UNIT" -eq 1 ] || has_other_uid_k6lab_proc; then
+  MUST_TRY_SUDO=1
+elif [ -e "$SRC_DIR/run" ] && [ ! -w "$SRC_DIR/run" ]; then
+  MUST_TRY_SUDO=1
+elif [ -n "$_eff_cand_dir" ] && ! is_writable_target "$_eff_cand_dir"; then
+  MUST_TRY_SUDO=1
+elif [ -n "$_eff_cand_dir" ] && [ -e "$_eff_cand_dir/run" ] && [ ! -w "$_eff_cand_dir/run" ]; then
+  MUST_TRY_SUDO=1
+fi
+
+# Если уже найдена пользовательская установка внутри $HOME с правами записи и не было системного systemd-юнита — обновляем её без лишнего запроса sudo
+SKIP_OPTIONAL_SUDO=0
+if [ "$MUST_TRY_SUDO" -eq 0 ] && [ -n "$_eff_cand_dir" ] && is_under_home "$_eff_cand_dir" && is_writable_target "$_eff_cand_dir"; then
+  SKIP_OPTIONAL_SUDO=1
+fi
+
 if [ "$MY_UID" -ne 0 ] && [ "$FORCE_USER" -eq 0 ] && [ "${K6LAB_NO_SUDO:-0}" != "1" ] &&
    [ "${K6LAB_SUDO_TRIED:-0}" != "1" ] && command -v sudo >/dev/null 2>&1; then
-  if [ "$FORCE_SUDO" -eq 1 ] || [ "$NEED_ROOT_FOR_PERMS" -eq 1 ] || [ "$INSTALL_IN_HOME" -eq 0 ]; then
+  if [ "$MUST_TRY_SUDO" -eq 1 ] || [ "$SKIP_OPTIONAL_SUDO" -eq 0 ]; then
     if LC_ALL=C sudo -n true >/dev/null 2>&1; then
       exec sudo K6LAB_SUDO_TRIED=1 K6LAB_SERVICE_NAME="$SERVICE_NAME" K6LAB_ORIG_USER="$ORIG_USER" K6LAB_ORIG_UID="$ORIG_UID" K6LAB_ORIG_HOME="$ORIG_HOME" "$0" "$@"
-    elif [ -t 0 ] && [ -t 1 ] && { [ "$FORCE_SUDO" -eq 1 ] || user_has_sudo_group; }; then
+    elif [ -t 0 ] && [ -t 1 ] && { [ "$MUST_TRY_SUDO" -eq 1 ] || ! is_under_home "${_eff_cand_dir:-/opt/k6-lab}" || LC_ALL=C sudo -n -l >/dev/null 2>&1 || user_has_sudo_group; }; then
       echo "== Обнаружен sudo — запрашиваем права администратора для системной установки (для режима без sudo укажите --user)..."
       if sudo -v; then
         exec sudo K6LAB_SUDO_TRIED=1 K6LAB_SERVICE_NAME="$SERVICE_NAME" K6LAB_ORIG_USER="$ORIG_USER" K6LAB_ORIG_UID="$ORIG_UID" K6LAB_ORIG_HOME="$ORIG_HOME" "$0" "$@"
@@ -226,35 +330,14 @@ if [ "$IS_ROOT" -eq 1 ] && [ -z "$ORIG_HOME" ] && [ -n "$ORIG_USER" ]; then
   ORIG_HOME="$(awk -F: -v u="$ORIG_USER" '$1==u {print $6; exit}' /etc/passwd 2>/dev/null || true)"
 fi
 
-is_writable_target() {
-  _probe="$1"
-  while [ ! -e "$_probe" ]; do
-    _next="$(dirname "$_probe")"
-    [ "$_next" = "$_probe" ] && break
-    _probe="$_next"
-  done
-  [ -w "$_probe" ]
-}
-
-# Умный выбор каталога установки/обновления:
-# 1) если архив распакован поверх уже настроенного каталога (есть config/k6lab.properties или config/env.conf) — обновляем прямо на месте ($SRC_DIR);
-# 2) если уже существует системный /etc/systemd/system/k6-lab.service — обновляем его WorkingDirectory;
-# 3) иначе для root/sudo -> /opt/k6-lab, для обычного пользователя без sudo -> ~/k6-lab.
 if [ "$IN_PLACE" -eq 1 ]; then
   TARGET_DIR="$SRC_DIR"
 elif [ -z "$TARGET_DIR" ]; then
-  if [ -f "$SRC_DIR/config/k6lab.properties" ] || [ -f "$SRC_DIR/config/env.conf" ]; then
-    TARGET_DIR="$SRC_DIR"
+  [ -z "$DETECTED_EXISTING_DIR" ] && DETECTED_EXISTING_DIR="$(detect_existing_install_dir || true)"
+  if [ -n "$DETECTED_EXISTING_DIR" ] && is_writable_target "$DETECTED_EXISTING_DIR"; then
+    TARGET_DIR="$DETECTED_EXISTING_DIR"
   elif [ "$IS_ROOT" -eq 1 ]; then
-    _sys_wd=""
-    if [ -f "/etc/systemd/system/$SERVICE_NAME.service" ]; then
-      _sys_wd="$(sed -n 's/^WorkingDirectory=//p' "/etc/systemd/system/$SERVICE_NAME.service" 2>/dev/null | head -n 1 | tr -d '\r' | sed 's/^"//; s/"$//; s/%%/%/g')"
-    fi
-    if [ -n "$_sys_wd" ] && [ -d "$_sys_wd" ]; then
-      TARGET_DIR="$_sys_wd"
-    else
-      TARGET_DIR="/opt/k6-lab"
-    fi
+    TARGET_DIR="/opt/k6-lab"
   else
     DEFAULT_HOME_DIR="${HOME:-}/k6-lab"
     if [ -n "${HOME:-}" ] && is_writable_target "$DEFAULT_HOME_DIR"; then
@@ -287,7 +370,6 @@ else
   TARGET_ABS="$(cd "$(dirname "$TARGET_DIR")" && pwd)/$(basename "$TARGET_DIR")"
 fi
 
-# Определяем пользователя, от которого будет работать сервис при установке через sudo/root
 EFF_SVC_USER=""
 if [ "$IS_ROOT" -eq 1 ]; then
   _owner_cand=""
@@ -304,7 +386,7 @@ if [ "$IS_ROOT" -eq 1 ]; then
   fi
 fi
 
-echo "== Установка k6-lab"
+echo "== Установка / обновление k6-lab"
 if [ "$IS_ROOT" -eq 1 ]; then
   if [ -n "$ORIG_USER" ] && [ "$ORIG_USER" != "root" ]; then
     echo "   Режим: системный (через sudo от $ORIG_USER, сервис работает от $EFF_SVC_USER)"
@@ -314,37 +396,53 @@ if [ "$IS_ROOT" -eq 1 ]; then
 else
   echo "   Режим: пользовательский (БЕЗ root / sudo, от пользователя $(id -un))"
 fi
-echo "   Каталог: $TARGET_ABS"
+echo "   Источник: $SRC_DIR"
+echo "   Каталог:  $TARGET_ABS"
 
-# 1. Временно убираем cron-автозапуск и останавливаем старые процессы k6-lab ТОЛЬКО целевого каталога
+# 1. Очищаем старый cron-автозапуск и останавливаем ВСЕ старые процессы k6-lab-admin.jar на хосте, чтобы освободить порты
 if command -v crontab >/dev/null 2>&1; then
-  if crontab -l 2>/dev/null | grep -Fq "$TARGET_ABS/ctl.sh"; then
-    (crontab -l 2>/dev/null | filter_crontab_for_dir "$TARGET_ABS") | crontab - 2>/dev/null || true
+  if crontab -l 2>/dev/null | grep -Eq '(# k6-lab-admin|/ctl\.sh)'; then
+    (crontab -l 2>/dev/null | filter_all_k6lab_crontab) | crontab - 2>/dev/null || true
   fi
   if [ "$IS_ROOT" -eq 1 ] && [ -n "$ORIG_USER" ] && [ "$ORIG_USER" != "root" ]; then
-    if crontab -u "$ORIG_USER" -l 2>/dev/null | grep -Fq "$TARGET_ABS/ctl.sh"; then
-      (crontab -u "$ORIG_USER" -l 2>/dev/null | filter_crontab_for_dir "$TARGET_ABS") | crontab -u "$ORIG_USER" - 2>/dev/null || true
+    if crontab -u "$ORIG_USER" -l 2>/dev/null | grep -Eq '(# k6-lab-admin|/ctl\.sh)'; then
+      (crontab -u "$ORIG_USER" -l 2>/dev/null | filter_all_k6lab_crontab) | crontab -u "$ORIG_USER" - 2>/dev/null || true
     fi
   fi
 fi
 
-K6LAB_NO_SUDO=1 K6LAB_SERVICE_NAME="$SERVICE_NAME" K6LAB_TARGET_DIR="$TARGET_ABS" K6LAB_ORIG_USER="$ORIG_USER" K6LAB_ORIG_UID="$ORIG_UID" K6LAB_ORIG_HOME="$ORIG_HOME" "$SRC_DIR/ctl.sh" stop-all
-if [ "$SRC_DIR" != "$TARGET_ABS" ]; then
-  K6LAB_NO_SUDO=1 K6LAB_SERVICE_NAME="$SERVICE_NAME" K6LAB_ORIG_USER="$ORIG_USER" K6LAB_ORIG_UID="$ORIG_UID" K6LAB_ORIG_HOME="$ORIG_HOME" "$SRC_DIR/ctl.sh" stop-all >/dev/null 2>&1 || true
-fi
+K6LAB_NO_SUDO=1 K6LAB_RAW_DIR=1 K6LAB_SERVICE_NAME="$SERVICE_NAME" K6LAB_TARGET_DIR="$TARGET_ABS" K6LAB_ORIG_USER="$ORIG_USER" K6LAB_ORIG_UID="$ORIG_UID" K6LAB_ORIG_HOME="$ORIG_HOME" "$SRC_DIR/ctl.sh" stop-host
 
 if [ "$SRC_DIR" != "$TARGET_ABS" ]; then
   TARGET_PARENT="$(dirname "$TARGET_ABS")"
+  PREV_DIR="${TARGET_ABS}.prev"
   CAN_SIBLING_SWAP=0
-  if [ -w "$TARGET_PARENT" ] && { ! command -v mountpoint >/dev/null 2>&1 || ! mountpoint -q "$TARGET_ABS" 2>/dev/null; }; then
+  if [ -w "$TARGET_PARENT" ] &&
+     { [ ! -e "$PREV_DIR" ] || [ -w "$PREV_DIR" ]; } &&
+     { ! command -v mountpoint >/dev/null 2>&1 || ! mountpoint -q "$TARGET_ABS" 2>/dev/null; }; then
     CAN_SIBLING_SWAP=1
   fi
+  # КРИТИЧЕСКАЯ ЗАЩИТА: если архив распакован ВНУТРИ целевого каталога (например /data/k6-lab/k6-lab внутри /data/k6-lab),
+  # нельзя делать mv /data/k6-lab /data/k6-lab.prev, иначе текущая shell-сессия пользователя останется внутри .prev!
+  case "$SRC_DIR/" in
+    "$TARGET_ABS/"*) CAN_SIBLING_SWAP=0 ;;
+  esac
+
   if [ "$CAN_SIBLING_SWAP" -eq 1 ]; then
     NEW_DIR="${TARGET_ABS}.new"
-    PREV_DIR="${TARGET_ABS}.prev"
     rm -rf "$NEW_DIR"
     mkdir -p "$NEW_DIR"
-    cp -a "$SRC_DIR/." "$NEW_DIR/"
+    for _src_item in "$SRC_DIR"/*; do
+      [ -e "$_src_item" ] || continue
+      _base="$(basename "$_src_item")"
+      case "$_base" in
+        run|.stage.new|.k6lab-target-dir|.k6lab-was-sys-unit|.installed-target) continue ;;
+        config|data|logs)
+          [ -d "$TARGET_ABS" ] && continue
+          ;;
+      esac
+      cp -a "$_src_item" "$NEW_DIR/$_base"
+    done
 
     if [ -d "$TARGET_ABS" ]; then
       echo "== Перенос настроек (config/) и данных (data/) из прежней установки"
@@ -362,10 +460,10 @@ if [ "$SRC_DIR" != "$TARGET_ABS" ]; then
       chmod -x "$PREV_DIR/ctl.sh" "$PREV_DIR/start.sh" 2>/dev/null || true
       echo "   Резервная копия данных сохранена в $PREV_DIR (запуск из .prev заблокирован)"
     fi
-    rm -rf "$NEW_DIR/run"
+    rm -rf "$NEW_DIR/run" "$NEW_DIR/.k6lab-target-dir" "$NEW_DIR/.k6lab-was-sys-unit" "$NEW_DIR/.installed-target" 2>/dev/null || true
     mv "$NEW_DIR" "$TARGET_ABS"
   else
-    echo "== Безопасное обновление на месте в $TARGET_ABS (сохраняются config/, data/, logs/, run/)"
+    echo "== Безопасное обновление на месте в $TARGET_ABS (сохраняются config/, data/, logs/)"
     mkdir -p "$TARGET_ABS"
     STAGE_DIR="$TARGET_ABS/.stage.new"
     rm -rf "$STAGE_DIR"
@@ -374,7 +472,7 @@ if [ "$SRC_DIR" != "$TARGET_ABS" ]; then
       [ -e "$_src_item" ] || continue
       _base="$(basename "$_src_item")"
       case "$_base" in
-        config|config.prev|data|logs|run|.stage.new) continue ;;
+        config|config.prev|data|logs|run|.stage.new|.k6lab-target-dir|.k6lab-was-sys-unit|.installed-target) continue ;;
       esac
       cp -a "$_src_item" "$STAGE_DIR/$_base"
     done
@@ -395,19 +493,32 @@ if [ "$SRC_DIR" != "$TARGET_ABS" ]; then
       mv "$_staged_item" "$TARGET_ABS/$_base"
     done
     rm -rf "$STAGE_DIR"
-    rm -f "$TARGET_ABS/run/k6-lab.pid" "$TARGET_ABS/run/supervisor.pid" "$TARGET_ABS/run/watchdog.pid" "$TARGET_ABS/run/stopped" 2>/dev/null || true
+    rm -f "$TARGET_ABS/run/k6-lab.pid" "$TARGET_ABS/run/supervisor.pid" "$TARGET_ABS/run/watchdog.pid" "$TARGET_ABS/run/stopped" "$TARGET_ABS/.k6lab-target-dir" "$TARGET_ABS/.k6lab-was-sys-unit" "$TARGET_ABS/.installed-target" 2>/dev/null || true
+  fi
+
+  # Записываем ссылку на целевой каталог в распакованную папку-источник: если пользователь следом запустит ./install-service.sh или ./ctl.sh оттуда, они сработают для $TARGET_ABS!
+  if [ -d "$SRC_DIR" ] && [ -w "$SRC_DIR" ]; then
+    rm -f "$SRC_DIR/.installed-target" "$SRC_DIR/.k6lab-target-dir" "$SRC_DIR/.k6lab-was-sys-unit" 2>/dev/null || true
+    ( printf '%s\n' "$TARGET_ABS" > "$SRC_DIR/.installed-target" ) 2>/dev/null || true
+    if [ "$IS_ROOT" -eq 1 ] && [ -n "$ORIG_USER" ] && [ "$ORIG_USER" != "root" ]; then
+      chown "$ORIG_USER" "$SRC_DIR/.installed-target" 2>/dev/null || true
+    fi
   fi
 else
-  # НИКОГДА не удаляем ctl.lock
-  rm -f "$TARGET_ABS/run/k6-lab.pid" "$TARGET_ABS/run/supervisor.pid" "$TARGET_ABS/run/watchdog.pid" "$TARGET_ABS/run/stopped" 2>/dev/null || true
+  rm -f "$TARGET_ABS/run/k6-lab.pid" "$TARGET_ABS/run/supervisor.pid" "$TARGET_ABS/run/watchdog.pid" "$TARGET_ABS/run/stopped" "$TARGET_ABS/.k6lab-target-dir" "$TARGET_ABS/.k6lab-was-sys-unit" "$TARGET_ABS/.installed-target" 2>/dev/null || true
 fi
+rm -f "/tmp/.k6lab-last-target-${ORIG_UID:-$MY_UID}" "/tmp/.k6lab-was-sys-unit-${ORIG_UID:-$MY_UID}" 2>/dev/null || true
 
+for _sd in "$TARGET_ABS/run" "$TARGET_ABS/logs"; do
+  if [ -d "$_sd" ] && [ ! -w "$_sd" ]; then
+    mv "$_sd" "${_sd}.old.$$" 2>/dev/null || true
+  fi
+done
 mkdir -p "$TARGET_ABS/config" "$TARGET_ABS/data" "$TARGET_ABS/logs" "$TARGET_ABS/run"
 chmod +x "$TARGET_ABS"/*.sh 2>/dev/null || true
 [ -d "$TARGET_ABS/jre/bin" ] && chmod +x "$TARGET_ABS/jre/bin/"* 2>/dev/null || true
 find "$TARGET_ABS/dist" -type f \( -name "k6-agent" -o -name "k6" \) -exec chmod +x {} + 2>/dev/null || true
 
-# Записываем env.conf в двойных кавычках с C-экранированием: формат совместим ОДНОВРЕМЕННО с systemd EnvironmentFile и с POSIX sh (. env.conf)
 ENV_FILE="$TARGET_ABS/config/env.conf"
 set_env_var() {
   _k="$1"
@@ -431,7 +542,6 @@ set_env_var "K6LAB_SETUP_HOST" "$SETUP_HOST"
 set_env_var "K6LAB_STORAGE_DIR" "$STORAGE_DIR"
 set_env_var "JAVA_OPTS" "$JAVA_OPTS_ARG"
 
-# Назначаем владельца каталога при установке через sudo, чтобы у пользователя не возникало Permission denied на run/ и логах
 if [ "$IS_ROOT" -eq 1 ] && [ -n "$EFF_SVC_USER" ] && [ "$EFF_SVC_USER" != "root" ]; then
   chown -R "$EFF_SVC_USER" "$TARGET_ABS" 2>/dev/null || chown -R "$EFF_SVC_USER" "$TARGET_ABS/config" "$TARGET_ABS/data" "$TARGET_ABS/logs" "$TARGET_ABS/run" 2>/dev/null || true
   [ -d "$SRC_DIR/run" ] && chown -R "$EFF_SVC_USER" "$SRC_DIR/run" 2>/dev/null || true
@@ -466,11 +576,11 @@ export K6LAB_ORIG_HOME="$ORIG_HOME"
 
 if [ "$NO_START" -eq 1 ]; then
   if [ "$FORCE_USER" -eq 1 ]; then
-    "$TARGET_ABS/install-service.sh" --user --no-start
+    "$TARGET_ABS/install-service.sh" --here --user --no-start
   elif [ "$IS_ROOT" -eq 1 ] && [ -n "$EFF_SVC_USER" ]; then
-    "$TARGET_ABS/install-service.sh" --no-start "$EFF_SVC_USER"
+    "$TARGET_ABS/install-service.sh" --here --no-start "$EFF_SVC_USER"
   else
-    "$TARGET_ABS/install-service.sh" --no-start
+    "$TARGET_ABS/install-service.sh" --here --no-start
   fi
   echo
   echo "Готово (без запуска). Для старта выполните: $TARGET_ABS/ctl.sh start"
@@ -478,31 +588,38 @@ if [ "$NO_START" -eq 1 ]; then
 fi
 
 if [ "$FORCE_USER" -eq 1 ]; then
-  "$TARGET_ABS/install-service.sh" --user
+  "$TARGET_ABS/install-service.sh" --here --user
 elif [ "$IS_ROOT" -eq 1 ] && [ -n "$EFF_SVC_USER" ]; then
-  "$TARGET_ABS/install-service.sh" "$EFF_SVC_USER"
+  "$TARGET_ABS/install-service.sh" --here "$EFF_SVC_USER"
 else
-  "$TARGET_ABS/install-service.sh"
+  "$TARGET_ABS/install-service.sh" --here
 fi
+
+LIVE_BUILD_LABEL=""
+extract_build_label() {
+  sed -n 's/.*"buildLabel"[[:space:]]*:[[:space:]]*"\([^"]*\)".*/\1/p' | head -n 1
+}
 
 if [ "$NO_WAIT" -eq 0 ] && command -v curl >/dev/null 2>&1; then
   echo "== Ожидание готовности веб-интерфейса..."
   _ok=0
   _i=0
   while [ "$_i" -lt 45 ]; do
+    # Проверяем, что жив именно наш процесс из $TARGET_ABS
+    if [ "$_i" -ge 6 ] && ! K6LAB_NO_SUDO=1 K6LAB_RAW_DIR=1 K6LAB_SERVICE_NAME="$SERVICE_NAME" "$TARGET_ABS/ctl.sh" status >/dev/null 2>&1; then
+      break
+    fi
     if [ -f "$TARGET_ABS/config/k6lab.properties" ] || [ -n "${K6LAB_DB_URL:-}" ]; then
       if [ -n "$EFF_PORT" ] && [ "$EFF_PORT" != "0" ] && [ "$EFF_PORT" != "-1" ]; then
         if curl -fsS "http://127.0.0.1:$EFF_PORT/actuator/health" 2>/dev/null | grep -q '"UP"'; then
-          _ok=1
-          break
-        fi
-        if curl -kfsS "https://127.0.0.1:$EFF_PORT/actuator/health" 2>/dev/null | grep -q '"UP"'; then
+          LIVE_BUILD_LABEL="$(curl -fsS "http://127.0.0.1:$EFF_PORT/api/v1/auth/me" 2>/dev/null | extract_build_label || true)"
           _ok=1
           break
         fi
       fi
       if [ "$EFF_HTTPS_ENABLED" != "false" ] && [ "$EFF_HTTPS_ENABLED" != "0" ] && [ -n "$EFF_HTTPS_PORT" ]; then
         if curl -kfsS "https://127.0.0.1:$EFF_HTTPS_PORT/actuator/health" 2>/dev/null | grep -q '"UP"'; then
+          LIVE_BUILD_LABEL="$(curl -kfsS "https://127.0.0.1:$EFF_HTTPS_PORT/api/v1/auth/me" 2>/dev/null | extract_build_label || true)"
           _ok=1
           break
         fi
@@ -527,16 +644,22 @@ if [ "$NO_WAIT" -eq 0 ] && command -v curl >/dev/null 2>&1; then
     _i=$((_i + 1))
   done
   if [ "$_ok" -eq 1 ]; then
-    echo "✔ Веб-сервер отвечает"
+    echo "✔ Веб-сервер отвечает${LIVE_BUILD_LABEL:+ (версия: $LIVE_BUILD_LABEL)}"
   else
-    echo "⚠ Сервер ещё запускается (проверьте лог: $TARGET_ABS/ctl.sh logs)"
+    echo "⚠ Сервер ещё не ответил или завершился с ошибкой. Последние строки лога:"
+    if [ "$IS_ROOT" -eq 1 ] && [ -f "/etc/systemd/system/$SERVICE_NAME.service" ] && command -v journalctl >/dev/null 2>&1; then
+      journalctl -u "$SERVICE_NAME" -n 25 --no-pager 2>/dev/null || true
+    elif [ -f "$TARGET_ABS/logs/k6-lab.log" ]; then
+      tail -n 25 "$TARGET_ABS/logs/k6-lab.log" 2>/dev/null || true
+    fi
   fi
 fi
 
 echo
 echo "====================================================================="
 echo " k6-lab установлен: $TARGET_ABS"
-echo " Статус процесса:   $(K6LAB_NO_SUDO=1 K6LAB_SERVICE_NAME="$SERVICE_NAME" "$TARGET_ABS/ctl.sh" status || true)"
+[ -n "$LIVE_BUILD_LABEL" ] && echo " Версия сборки:     $LIVE_BUILD_LABEL"
+echo " Статус процесса:   $(K6LAB_NO_SUDO=1 K6LAB_RAW_DIR=1 K6LAB_SERVICE_NAME="$SERVICE_NAME" "$TARGET_ABS/ctl.sh" status || true)"
 if [ "$EFF_HTTPS_ENABLED" != "false" ] && [ "$EFF_HTTPS_ENABLED" != "0" ]; then
   echo " HTTPS интерфейс:   https://127.0.0.1:$EFF_HTTPS_PORT  (MCP: https://<хост>:$EFF_HTTPS_PORT/mcp)"
   echo " Сертификат RootCA: $TARGET_ABS/config/tls/k6-lab-root-ca.crt"
