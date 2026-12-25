@@ -105,7 +105,8 @@ public class RunService {
             }
         }
         int gens = run.getRequest().get("generators") instanceof List<?> g ? Math.max(1, g.size()) : 1;
-        return ru.k6lab.core.k6config.LiveControlPlan.of(ops, num(m.get("maxPct")), (int) num(m.get("durationSec")), gens);
+        return ru.k6lab.core.k6config.LiveControlPlan.of(
+                ops, num(m.get("maxPct")), (int) num(m.get("durationSec")), gens, num(m.get("maxRatePerSec")));
     }
 
     private static double num(Object v) {
@@ -164,21 +165,40 @@ public class RunService {
             return ru.k6lab.core.k6config.LiveControlPlan.of(effectiveConfig, Map.of(), gens, startPct, maxPct);
         }
         List<ru.k6lab.core.k6config.LiveControlPlan.Op> liveOps = new ArrayList<>();
+        boolean hasPositiveRate = false;
+        double sumCapacityRate = 0.0;
         for (LoadOperation o : plan.operations()) {
-            if (o == null || !o.isEnabled()) {
+            if (o == null || o.getName() == null || o.getName().isBlank()) {
+                continue;
+            }
+            JsonNode sc = effectiveConfig == null ? null : effectiveConfig.path("scenarios").path(o.getName());
+            JsonNode origSc = plan.config() == null ? null : plan.config().path("scenarios").path(o.getName());
+            boolean hasSc = sc != null && sc.isObject();
+            String execFn = hasSc && sc.hasNonNull("exec")
+                    ? sc.get("exec").asText()
+                    : (o.getExecFn() == null || o.getExecFn().isBlank() ? "default" : o.getExecFn());
+            double effDur = o.getExpectedDurationSec() > 0 ? o.getExpectedDurationSec() : 1.0;
+            double origArr = ru.k6lab.core.k6config.LiveControlPlan.scenarioArrivalRatePerSec(origSc);
+            double ecCap = (origSc != null && origSc.isObject() && "externally-controlled".equals(origSc.path("executor").asText("")))
+                    ? Math.max(origSc.path("vus").asDouble(0), origSc.path("maxVUs").asDouble(0)) / effDur
+                    : 0.0;
+            if (!o.isEnabled() || !hasSc) {
+                // Оставляем операцию в списке ползунков со стартовой интенсивностью 0 оп/с, чтобы её можно было включить на лету
+                double disabledPotential = Math.max(0.0, Math.max(o.getRatePerSec(), origArr));
+                sumCapacityRate += Math.max(disabledPotential * (maxPct / 100.0), ecCap);
+                liveOps.add(new ru.k6lab.core.k6config.LiveControlPlan.Op(
+                        o.getName(), execFn, 0.0, o.getExpectedDurationSec()));
                 continue;
             }
             Double pctVal = intensityPct != null ? intensityPct.get(o.getName()) : null;
             double pf = pctVal == null ? 1.0 : pctVal / 100.0;
             if (pf <= 0) {
+                double zeroPotential = Math.max(0.0, Math.max(o.getRatePerSec(), origArr));
+                sumCapacityRate += Math.max(zeroPotential * (maxPct / 100.0), ecCap);
+                liveOps.add(new ru.k6lab.core.k6config.LiveControlPlan.Op(
+                        o.getName(), execFn, 0.0, o.getExpectedDurationSec()));
                 continue;
             }
-            JsonNode sc = effectiveConfig == null ? null : effectiveConfig.path("scenarios").path(o.getName());
-            if (sc == null || !sc.isObject()) {
-                continue;
-            }
-            String execFn = sc.hasNonNull("exec") ? sc.get("exec").asText()
-                    : (o.getExecFn() == null || o.getExecFn().isBlank() ? "default" : o.getExecFn());
             boolean scenarioOverridden = plan.baseConfig() == null
                     || !plan.baseConfig().path("scenarios").path(o.getName())
                     .equals(plan.config().path("scenarios").path(o.getName()));
@@ -192,21 +212,63 @@ public class RunService {
                 if (rate <= 0 && o.getRatePerSec() > 0) {
                     rate = o.getRatePerSec() * levelFactor * pf;
                 } else if (rate <= 0 && "externally-controlled".equals(sc.path("executor").asText(""))) {
-                    double vus = sc.path("vus").asDouble(0);
-                    if (vus <= 0) {
-                        vus = sc.path("maxVUs").asDouble(0);
-                    }
-                    double effDur = o.getExpectedDurationSec() > 0 ? o.getExpectedDurationSec() : 1.0;
-                    rate = vus > 0 ? (vus / effDur) : 0;
+                    double vus = Math.max(0, sc.path("vus").asDouble(0));
+                    rate = vus > 0 ? (vus / effDur) : 0.0;
                 }
             }
-            if (Double.isFinite(rate) && rate > 0) {
-                liveOps.add(new ru.k6lab.core.k6config.LiveControlPlan.Op(
-                        o.getName(), execFn, rate, o.getExpectedDurationSec()));
+            double cleanRate = Double.isFinite(rate) && rate > 0 ? rate : 0.0;
+            if (cleanRate > 0) {
+                hasPositiveRate = true;
+            }
+            double opPotential = Math.max(cleanRate, Math.max(o.getRatePerSec(), origArr));
+            sumCapacityRate += Math.max(opPotential * (maxPct / 100.0), ecCap);
+            liveOps.add(new ru.k6lab.core.k6config.LiveControlPlan.Op(
+                    o.getName(), execFn, cleanRate, o.getExpectedDurationSec()));
+        }
+        // Если в профиле externally-controlled все операции стартовали с vus=0, берём maxVUs как 100% ориентир
+        if (!hasPositiveRate && effectiveConfig != null) {
+            for (int i = 0; i < liveOps.size(); i++) {
+                var prev = liveOps.get(i);
+                JsonNode sc = effectiveConfig.path("scenarios").path(prev.name());
+                if (sc != null && sc.isObject() && "externally-controlled".equals(sc.path("executor").asText(""))) {
+                    double maxV = Math.max(0, sc.path("maxVUs").asDouble(0));
+                    double effDur = prev.expectedDurationSec() > 0 ? prev.expectedDurationSec() : 1.0;
+                    if (maxV > 0) {
+                        liveOps.set(i, new ru.k6lab.core.k6config.LiveControlPlan.Op(
+                                prev.name(), prev.execFn(), maxV / effDur, prev.expectedDurationSec()));
+                    }
+                }
             }
         }
-        int durationSec = (int) Math.max(60, ru.k6lab.core.k6config.ConfigDuration.of(effectiveConfig).totalSec());
-        return ru.k6lab.core.k6config.LiveControlPlan.of(liveOps, maxPct, durationSec, gens);
+        long cfgDurSec = ru.k6lab.core.k6config.ConfigDuration.of(effectiveConfig).totalSec();
+        int durationSec = (int) (cfgDurSec >= 10 ? cfgDurSec : 60);
+        return ru.k6lab.core.k6config.LiveControlPlan.of(liveOps, maxPct, durationSec, gens, sumCapacityRate);
+    }
+
+    /** Автоматически переводит старые профили с executor=externally-controlled в единый режим пометодных ползунков LiveControlPlan. */
+    static LiveControl autoLiveControlFromExternallyControlled(JsonNode config) {
+        double sumInitVus = 0.0;
+        double sumMaxVus = 0.0;
+        if (config != null && config.path("scenarios").isObject()) {
+            for (var it = config.path("scenarios").fields(); it.hasNext(); ) {
+                JsonNode sc = it.next().getValue();
+                if ("externally-controlled".equals(sc.path("executor").asText(""))) {
+                    double v = Math.max(0.0, sc.path("vus").asDouble(0.0));
+                    double m = Math.max(v, sc.path("maxVUs").asDouble(v));
+                    sumInitVus += v;
+                    sumMaxVus += m;
+                }
+            }
+        }
+        if (sumInitVus <= 0 && sumMaxVus > 0) {
+            return new LiveControl(1.0, 100.0);
+        }
+        double maxPct = 200.0;
+        if (sumInitVus > 0 && sumMaxVus > sumInitVus) {
+            maxPct = Math.min(ru.k6lab.core.k6config.LiveControlPlan.MAX_MAX_PCT,
+                    Math.max(200.0, Math.ceil(sumMaxVus * 100.0 / sumInitVus)));
+        }
+        return new LiveControl(100.0, maxPct);
     }
 
     /** Конфиг k6 с интенсивностью, умноженной по операциям на заданные проценты (исходный конфиг плана не меняется). */
@@ -380,10 +442,14 @@ public class RunService {
             throw new IllegalArgumentException("Все операции имеют нулевую интенсивность — нагрузки не будет");
         }
         ru.k6lab.core.k6config.LiveControlPlan live = null;
-        if (req.live() != null) {
-            // живой режим: интенсивность меняется числом VU одного управляемого сценария (k6 не меняет rate сценариев на лету)
-            double startPct = req.live().startPct();
-            live = buildLiveControlPlan(plan, ov == null ? null : ov.intensityPct(), count, startPct, req.live().maxPct());
+        LiveControl effectiveLive = req.live();
+        if (effectiveLive == null && hasExecutor(effectiveConfig, "externally-controlled")) {
+            effectiveLive = autoLiveControlFromExternallyControlled(effectiveConfig);
+        }
+        if (effectiveLive != null) {
+            // живой режим: интенсивность меняется числом VU и весами операций с ползунками по каждому методу
+            double startPct = effectiveLive.startPct();
+            live = buildLiveControlPlan(plan, ov == null ? null : ov.intensityPct(), count, startPct, effectiveLive.maxPct());
             int durationSec = live.durationSec();
             JsonNode prevConfig = effectiveConfig;
             com.fasterxml.jackson.databind.node.ObjectNode liveCfg = live.config(startPct);
@@ -451,6 +517,7 @@ public class RunService {
             Map<String, Object> lc = new LinkedHashMap<>();
             lc.put("startPct", startPct);
             lc.put("maxPct", live.maxPct());
+            lc.put("maxRatePerSec", live.maxRatePerSec());
             lc.put("durationSec", durationSec);
             lc.put("pacingMs", live.pacingMs());
             lc.put("vusAt100", live.vusAt100());
@@ -471,7 +538,7 @@ public class RunService {
         run.setScriptVersionId(plan.version().getId());
         RunSnapshot snapshot = buildSnapshot(plan, scaledEffectiveConfig, ov, built);
         if (live != null) {
-            double startLevel = live.levelFor(live.vusFor(req.live().startPct()));
+            double startLevel = live.levelFor(live.vusFor(effectiveLive.startPct()));
             List<String> warn = new ArrayList<>(snapshot.warnings() == null ? List.of() : snapshot.warnings());
             warn.add(0, String.format(java.util.Locale.ROOT,
                     "Живое управление интенсивностью: старт %s%%, потолок %s%%, итерация каждые %d мс на VU, 100%% = %.1f VU",

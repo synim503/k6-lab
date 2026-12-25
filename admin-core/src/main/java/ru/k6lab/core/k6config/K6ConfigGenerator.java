@@ -831,7 +831,9 @@ public final class K6ConfigGenerator {
             }
         } else if (gens > 1) {
             // vus - сама нагрузка (общая): меньше одного VU на генератор не делится, часть генераторов осталась бы без дела
-            if (params.get("vus") instanceof Number n && n.longValue() < gens) {
+            // (для externally-controlled vus=0 допустимо — сценарий стартует выключенным на 0 оп/с)
+            if (params.get("vus") instanceof Number n && n.longValue() < gens
+                    && !("externally-controlled".equals(op.executor()) && n.longValue() == 0L)) {
                 params.put("vus", (long) gens);
                 sc.put("vus", (long) gens);
             }

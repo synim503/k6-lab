@@ -273,6 +273,11 @@ function ScriptRunPageInner() {
     setSchHosts(restoredExplicitHosts);
 
     // 3. Resolve liveControl, liveStartPct, liveMaxPct
+    const detHasEc =
+      (det?.ops || []).some((o: any) => o?.executor === 'externally-controlled') ||
+      (typeof det?.optionsJson === 'string' && det.optionsJson.includes('externally-controlled')) ||
+      (typeof selProf?.optionsJson === 'string' && selProf.optionsJson.includes('externally-controlled')) ||
+      Boolean(detail?.run?.isExternallyControlled);
     const lcSource = rawFromRun?.liveControl ?? schedItem?.liveControl ?? detail?.run?.liveControl;
     const isLiveEnabled =
       Boolean(lcSource) && lcSource !== false && (typeof lcSource !== 'object' || lcSource.enabled !== false);
@@ -306,6 +311,8 @@ function ScriptRunPageInner() {
       setLiveMaxInput(String(safeMax));
       setLiveStartPct(safeStart);
       setLiveStartInput(String(safeStart));
+    } else if (detHasEc) {
+      setLiveControl(true);
     } else if (hasSourceRun) {
       setLiveControl(false);
     }
@@ -560,6 +567,14 @@ function ScriptRunPageInner() {
     return false;
   }, [activeDetail, selectedProfile, data]);
 
+  useEffect(() => {
+    if (hasExternallyControlled && !liveControl) {
+      setLiveControl(true);
+    }
+  }, [hasExternallyControlled, liveControl]);
+
+  const effectiveLiveEnabled = liveControl || hasExternallyControlled;
+
   const parsedMaxRaw = Number(liveMaxInput);
   const isLiveMaxInvalid =
     liveMaxInput.trim() === '' || !Number.isFinite(parsedMaxRaw) || parsedMaxRaw < 100 || parsedMaxRaw > 1000;
@@ -595,12 +610,17 @@ function ScriptRunPageInner() {
     let maxSlaSec = 1;
 
     for (const o of ops) {
-      const baseRate = Number(o?.ratePerSec) || 0;
+      const baseRate =
+        Number(o?.ratePerSec) > 0
+          ? Number(o.ratePerSec)
+          : o?.executor === 'externally-controlled'
+            ? Math.max(0, Number(o?.vus) || 0)
+            : 0;
       const opScale =
         mode === 'schedule' && pctByOp[o.name] != null && Number.isFinite(Number(pctByOp[o.name]))
           ? Number(pctByOp[o.name])
           : 100;
-      const liveScale = liveControl ? effectiveLiveStartPct : 100;
+      const liveScale = effectiveLiveEnabled ? effectiveLiveStartPct : 100;
       const combinedScale = (opScale * liveScale) / 100;
 
       baseTotalRps += baseRate * (opScale / 100);
@@ -637,7 +657,7 @@ function ScriptRunPageInner() {
       perGenCeilingVus,
       hasExplicitVus: planBaseVus > 0,
     };
-  }, [activeDetail, data, mode, pctByOp, liveControl, effectiveLiveStartPct, effectiveLiveMaxPct, effectiveGenCount]);
+  }, [activeDetail, data, mode, pctByOp, effectiveLiveEnabled, effectiveLiveStartPct, effectiveLiveMaxPct, effectiveGenCount]);
 
   if (isLoading || !data || (hasValidFromRunId && isFromRunLoading)) {
     return <Spinner label="Подготовка параметров запуска…" />;
@@ -680,7 +700,7 @@ function ScriptRunPageInner() {
     mode === 'schedule' &&
     Object.keys(pctByOp).length > 0 &&
     Object.values(pctByOp).every((v) => !Number.isFinite(Number(v)) || Number(v) <= 0);
-  const liveControlNoOpsBlocked = liveControl && planMetrics.baseTotalRps <= 0 && !hasExternallyControlled;
+  const liveControlNoOpsBlocked = effectiveLiveEnabled && planMetrics.baseTotalRps <= 0 && !hasExternallyControlled;
 
   const freeGeneratorIds = generators
     .filter((g: any) => Boolean(g.availableForRuns))
@@ -718,9 +738,9 @@ function ScriptRunPageInner() {
           generatorIds: nowHosts,
           httpDebug,
           flags: selectedFlags,
-          liveControl,
-          liveStartPct: liveControl ? effectiveLiveStartPct : null,
-          liveMaxPct: liveControl ? effectiveLiveMaxPct : null,
+          liveControl: effectiveLiveEnabled,
+          liveStartPct: effectiveLiveEnabled ? effectiveLiveStartPct : null,
+          liveMaxPct: effectiveLiveEnabled ? effectiveLiveMaxPct : null,
         },
       });
       toast.success(`Запуск #${res.runId} стартовал`);
@@ -770,9 +790,9 @@ function ScriptRunPageInner() {
           env: parseCustomEnv(),
           httpDebug,
           flags: selectedFlags,
-          liveControl,
-          liveStartPct: liveControl ? effectiveLiveStartPct : null,
-          liveMaxPct: liveControl ? effectiveLiveMaxPct : null,
+          liveControl: effectiveLiveEnabled,
+          liveStartPct: effectiveLiveEnabled ? effectiveLiveStartPct : null,
+          liveMaxPct: effectiveLiveEnabled ? effectiveLiveMaxPct : null,
         },
       });
       qc.invalidateQueries({ queryKey: ['script-run-init', id] });
@@ -1447,11 +1467,9 @@ function ScriptRunPageInner() {
           <Card
             className={cn(
               'transition-colors',
-              liveControl
+              effectiveLiveEnabled
                 ? 'border-indigo-400 bg-indigo-50/35 dark:border-indigo-500/60 dark:bg-indigo-950/20'
-                : hasExternallyControlled
-                  ? 'border-amber-300 dark:border-amber-500/45'
-                  : ''
+                : ''
             )}
           >
             <CardBody className="space-y-3">
@@ -1462,9 +1480,12 @@ function ScriptRunPageInner() {
                     <span className="text-sm font-semibold text-slate-900 dark:text-slate-100">
                       Живое управление интенсивностью по методам
                     </span>
-                    <Badge variant={liveControl ? 'info' : 'neutral'} dot={liveControl}>
-                      {liveControl ? 'Активно: оп/с + Вкл/Выкл' : 'По плану профиля'}
+                    <Badge variant={effectiveLiveEnabled ? 'info' : 'neutral'} dot={effectiveLiveEnabled}>
+                      {effectiveLiveEnabled ? 'Активно: оп/с + Вкл/Выкл' : 'По плану профиля'}
                     </Badge>
+                    {hasExternallyControlled && (
+                      <Badge variant="info">Авто для профиля</Badge>
+                    )}
                   </div>
                   <p className="text-xs text-slate-600 dark:text-slate-300 leading-relaxed">
                     Позволяет на лету менять целевой RPS (оп/с) и включать/выключать каждый метод отдельно прямо во
@@ -1472,31 +1493,15 @@ function ScriptRunPageInner() {
                   </p>
                 </div>
 
-                <Switch checked={liveControl} onChange={setLiveControl} />
+                <Switch
+                  checked={effectiveLiveEnabled}
+                  disabled={hasExternallyControlled}
+                  onChange={setLiveControl}
+                />
               </div>
 
-              {/* Умная контекстная подсказка для профилей с externally-controlled */}
-              {hasExternallyControlled && !liveControl && (
-                <div className="rounded-lg border border-amber-300/90 bg-amber-50/90 px-3 py-2.5 text-xs text-amber-950 dark:border-amber-500/40 dark:bg-amber-500/12 dark:text-amber-100 flex flex-wrap items-center justify-between gap-2.5">
-                  <div className="flex items-start gap-2 min-w-0 flex-1">
-                    <AlertTriangle className="h-4 w-4 text-amber-600 dark:text-amber-400 shrink-0 mt-0.5" />
-                    <span>
-                      В профиле обнаружен сценарий{' '}
-                      <code className="rounded bg-amber-100 px-1 py-0.5 font-mono text-[11px] dark:bg-amber-950/70">
-                        externally-controlled
-                      </code>
-                      : без этого режима k6 даёт только один общий счётчик VU, а включение «Живого управления по
-                      методам» откроет индивидуальные ползунки оп/с и переключатели Вкл/Выкл для каждой операции.
-                    </span>
-                  </div>
-                  <Button type="button" variant="warning" size="xs" onClick={() => setLiveControl(true)}>
-                    Включить управление по методам
-                  </Button>
-                </div>
-              )}
-
               {/* Раскрываемые параметры стартового уровня, потолка и расчёта пула VU */}
-              {liveControl && (
+              {effectiveLiveEnabled && (
                 <div className="rounded-lg border border-indigo-200/80 bg-white/90 p-3 dark:border-indigo-500/30 dark:bg-[#0d1320] space-y-2.5">
                   <div className="grid grid-cols-1 sm:grid-cols-12 gap-3 items-end">
                     <div className="sm:col-span-3">
@@ -2053,8 +2058,8 @@ function ScriptRunPageInner() {
                 <div className="flex items-center justify-between gap-2">
                   <dt className="text-slate-500 dark:text-slate-400">Режим управления</dt>
                   <dd>
-                    <Badge variant={liveControl ? 'info' : 'neutral'} dot={liveControl}>
-                      {liveControl
+                    <Badge variant={effectiveLiveEnabled ? 'info' : 'neutral'} dot={effectiveLiveEnabled}>
+                      {effectiveLiveEnabled
                         ? `Живое по методам (${effectiveLiveStartPct}%..${effectiveLiveMaxPct}%)`
                         : 'По плану профиля'}
                     </Badge>
@@ -2073,9 +2078,14 @@ function ScriptRunPageInner() {
                     pctByOp[o.name] != null && Number.isFinite(Number(pctByOp[o.name])) && mode === 'schedule'
                       ? Number(pctByOp[o.name])
                       : 100;
-                  const liveScalePct = liveControl ? effectiveLiveStartPct : 100;
+                  const liveScalePct = effectiveLiveEnabled ? effectiveLiveStartPct : 100;
                   const combinedScalePct = Math.round(((opScalePct * liveScalePct) / 100) * 100) / 100;
-                  const baseRate = Number(o.ratePerSec) || 0;
+                  const baseRate =
+                    Number(o.ratePerSec) > 0
+                      ? Number(o.ratePerSec)
+                      : o?.executor === 'externally-controlled'
+                        ? Math.max(0, Number(o?.vus) || 0)
+                        : 0;
                   const effectiveRate =
                     baseRate > 0 ? Math.round(baseRate * (combinedScalePct / 100) * 100) / 100 : 0;
                   return (
@@ -2089,16 +2099,16 @@ function ScriptRunPageInner() {
                           <span>
                             {baseRate > 0
                               ? `${fmtRate(effectiveRate)} оп/с`
-                              : liveControl
-                                ? 'live оп/с'
+                              : effectiveLiveEnabled
+                                ? '0 оп/с (выкл.)'
                                 : o.executor || '—'}
                           </span>
-                          {(combinedScalePct !== 100 || liveControl) && (
+                          {(combinedScalePct !== 100 || effectiveLiveEnabled) && (
                             <Badge
                               variant={combinedScalePct !== 100 ? 'warning' : 'info'}
                               className="px-1.5 py-0 text-[10px]"
                             >
-                              {liveControl ? `live ${combinedScalePct}%` : `${combinedScalePct}%`}
+                              {effectiveLiveEnabled ? `live ${combinedScalePct}%` : `${combinedScalePct}%`}
                             </Badge>
                           )}
                         </div>

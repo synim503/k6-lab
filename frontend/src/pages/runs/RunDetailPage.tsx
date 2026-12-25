@@ -1196,7 +1196,7 @@ const LiveIntensityControlCard = React.memo(function LiveIntensityControlCard({
     setLiveOpLastNonZero((prev) => ({ ...prev, ...nextNonZero }));
   }, [runId, liveCtl]);
 
-  const maxPctNum = Number(liveCtl.maxPct) || 200;
+  const maxPctNum = Math.max(Number(liveCtl.maxPct) || 200, Math.ceil(Number(liveCtl.levelPct) || 0));
   const isLevelDirty = Number(liveLevelInput) !== Number(liveCtl.levelPct);
 
   const submitLevelPct = async (rawPct: number) => {
@@ -1672,7 +1672,10 @@ const LiveIntensityControlCard = React.memo(function LiveIntensityControlCard({
                           : `${sharePct.toFixed(1)}%`;
                     const enabled = val > 0;
                     const rowDirty = Math.abs(val - cur) > 1e-4;
-                    const sliderMax = Math.max(base * (maxPctNum / 100), Math.min(maxRate, Math.max(val, base * 2)));
+                    const sliderMax =
+                      base > 0
+                        ? Math.max(base * (maxPctNum / 100), Math.min(maxRate, Math.max(val, base * 2)))
+                        : Math.max(1, maxRate, val);
                     const stepVal = sliderMax >= 100 ? 1 : sliderMax >= 10 ? 0.5 : 0.1;
                     return (
                       <div
@@ -1688,7 +1691,11 @@ const LiveIntensityControlCard = React.memo(function LiveIntensityControlCard({
                           onChange={(next) => {
                             if (applyError) setApplyError(null);
                             if (next) {
-                              const restore = liveOpLastNonZero[o.name] || base || 1;
+                              const defaultNonZero = Math.min(
+                                maxRate || 1,
+                                Math.max(0.1, Math.round(((Number(liveCtl.totalRatePerSec) || 1) * 0.25) * 10) / 10)
+                              );
+                              const restore = liveOpLastNonZero[o.name] || base || defaultNonZero;
                               setLiveOpInputs((p) => ({ ...p, [o.name]: restore }));
                             } else {
                               if (val > 0) setLiveOpLastNonZero((p) => ({ ...p, [o.name]: val }));
@@ -2228,12 +2235,7 @@ function RunDetailPageInner() {
   });
   const logBoxRef = useRef<HTMLPreElement>(null);
 
-  // Live VU control & Markdown / Copy feedback state
-  const [vuInput, setVuInput] = useState<number>(10);
-  const [vuRawInput, setVuRawInput] = useState<string>('10');
-  const [vuAppliedFeedback, setVuAppliedFeedback] = useState<boolean>(false);
-  const [vuInlineError, setVuInlineError] = useState<string | null>(null);
-  const vuHydratedRunRef = useRef<string | null>(null);
+  // Markdown / Copy feedback state
   const [copyingMd, setCopyingMd] = useState(false);
   const [linkCopied, setLinkCopied] = useState(false);
   const [logsCopied, setLogsCopied] = useState(false);
@@ -2291,7 +2293,6 @@ function RunDetailPageInner() {
     seriesAccRef.current = createEmptySeriesAccumulator(id || '');
     frozenReportTrackRef.current = null;
     reportInitRunRef.current = undefined;
-    vuHydratedRunRef.current = null;
     setChartTimeRange({ kind: 'preset', preset: 'all' });
     setChartZoomHistory([]);
   }, [id]);
@@ -3945,32 +3946,6 @@ function RunDetailPageInner() {
     [applyNextChartTimeRange]
   );
 
-  useEffect(() => {
-    if (!id || !detail?.run?.live || !isExternallyControlled) return;
-    if (vuHydratedRunRef.current === id) return;
-    const genList: any[] = detail.generators || [];
-    let hasGenVus = false;
-    let genVusSum = 0;
-    for (const g of genList) {
-      if (g?.vus != null && Number.isFinite(Number(g.vus))) {
-        hasGenVus = true;
-        genVusSum += Number(g.vus);
-      }
-    }
-    const fromMetric = parsedMetrics.lastPoint?.vus;
-    if (hasGenVus) {
-      const nextV = Math.max(0, Math.round(genVusSum));
-      setVuInput(nextV);
-      setVuRawInput(String(nextV));
-      vuHydratedRunRef.current = id;
-    } else if (fromMetric != null && Number.isFinite(Number(fromMetric))) {
-      const nextV = Math.max(0, Math.round(Number(fromMetric)));
-      setVuInput(nextV);
-      setVuRawInput(String(nextV));
-      vuHydratedRunRef.current = id;
-    }
-  }, [id, detail?.run?.live, detail?.generators, isExternallyControlled, parsedMetrics.lastPoint?.vus]);
-
   const rawLogLines: any[] = logsData?.lines || [];
   const allLogLines = useMemo<any[]>(() => {
     if (!clearedAtKey) return rawLogLines;
@@ -4821,189 +4796,23 @@ function RunDetailPageInner() {
         />
       )}
 
-      {run.live && isExternallyControlled && !liveCtl && canEdit && (() => {
-        const hasGenVusMax = generators.some((g: any) => g?.vusMax != null && Number.isFinite(Number(g.vusMax)));
-        const clusterVusMax = hasGenVusMax
-          ? generators.reduce((acc: number, g: any) => acc + (Number(g?.vusMax) || 0), 0)
-          : (lastM?.vusMax ?? null);
-        const vuOverMax = clusterVusMax != null && clusterVusMax > 0 && vuInput > Number(clusterVusMax);
-
-        const applyVuControl = async (payload: { action: 'pause' | 'resume' | 'scale'; vus?: number }) => {
-          if (controlMut.isPending) return;
-          if (payload.action === 'scale' && vuOverMax) {
-            setVuInlineError(
-              `Указанное число VU (${vuInput}) превышает выделенный пул генераторов (${clusterVusMax} VU).`
-            );
-            return;
-          }
-          setVuInlineError(null);
-          try {
-            await controlMut.mutateAsync(payload);
-            flashTransientFlag('vuApplied', setVuAppliedFeedback, 2200);
-          } catch (err: any) {
-            setVuInlineError(err?.message || 'Не удалось применить команду управления VU.');
-          }
-        };
-
-        const submitManualVuScale = () => {
-          const targetVus = Math.max(0, Math.round(Number(vuInput) || 0));
-          setVuInput(targetVus);
-          setVuRawInput(String(targetVus));
-          void applyVuControl({ action: 'scale', vus: targetVus });
-        };
-
-        return (
-          <Card className="p-3.5 border-l-3 border-l-indigo-500 space-y-2">
-            <div className="flex flex-wrap items-center justify-between gap-3">
-              <div className="flex flex-wrap items-center gap-2">
-                <span className="inline-flex items-center gap-1.5 text-xs font-semibold text-slate-900 dark:text-slate-100">
-                  <Gauge className="h-4 w-4 text-indigo-600 dark:text-indigo-400" />
-                  Управление нагрузкой (VU)
-                </span>
-                <Badge variant="info" dot pulse>
-                  externally-controlled
-                </Badge>
-                {vuAppliedFeedback && (
-                  <Badge variant="success" className="font-semibold">
-                    <Check className="h-3 w-3" />
-                    Применено
-                  </Badge>
-                )}
-                {generators.length > 1 && (
-                  <Badge variant="neutral">{generators.length} ген. (суммарно)</Badge>
-                )}
-                {activeClusterVus != null && (
-                  <span className="text-xs font-mono tabular-nums text-slate-600 dark:text-slate-300">
-                    сейчас: <b className="text-slate-900 dark:text-slate-100">{activeClusterVus}</b>
-                    {clusterVusMax != null ? ` / макс. ${clusterVusMax} VU` : ' VU'}
-                  </span>
-                )}
-              </div>
-
-              <div className="flex flex-wrap items-center gap-2">
-                <Button
-                  variant="outline"
-                  size="xs"
-                  loading={controlMut.isPending}
-                  onClick={() => void applyVuControl({ action: 'pause' })}
-                >
-                  <Pause className="h-3.5 w-3.5 text-amber-600" />
-                  Пауза
-                </Button>
-                <Button
-                  variant="outline"
-                  size="xs"
-                  loading={controlMut.isPending}
-                  onClick={() => void applyVuControl({ action: 'resume' })}
-                >
-                  <Play className="h-3.5 w-3.5 text-emerald-600 fill-emerald-600" />
-                  Продолжить
-                </Button>
-
-                <div className="h-3.5 w-px bg-slate-200 dark:bg-[#243047] mx-0.5 hidden sm:block" />
-
-                <div className="inline-flex items-center gap-1">
-                  {([-50, -10, 10, 50] as const).map((delta) => (
-                    <button
-                      key={delta}
-                      type="button"
-                      disabled={controlMut.isPending}
-                      onClick={() => {
-                        if (vuInlineError) setVuInlineError(null);
-                        setVuInput((prev) => {
-                          const rawNext = Math.max(0, (Number(prev) || 0) + delta);
-                          const clamped =
-                            clusterVusMax != null && clusterVusMax > 0
-                              ? Math.min(Number(clusterVusMax), rawNext)
-                              : rawNext;
-                          setVuRawInput(String(clamped));
-                          return clamped;
-                        });
-                      }}
-                      className="rounded-md border border-slate-200 dark:border-[#2d3a54] bg-slate-50 dark:bg-[#151d2c] px-2 py-0.5 text-[11px] font-mono tabular-nums font-medium text-slate-700 dark:text-slate-200 hover:bg-slate-100 dark:hover:bg-[#1d273b] cursor-pointer disabled:opacity-50"
-                    >
-                      {delta > 0 ? `+${delta}` : delta}
-                    </button>
-                  ))}
-                </div>
-
-                <div className="flex items-center gap-1.5">
-                  <Input
-                    type="number"
-                    min={0}
-                    max={clusterVusMax ?? undefined}
-                    value={vuRawInput}
-                    onChange={(e) => {
-                      if (vuInlineError) setVuInlineError(null);
-                      const raw = e.target.value;
-                      setVuRawInput(raw);
-                      if (raw === '') {
-                        setVuInput(0);
-                      } else {
-                        const parsed = Number(raw);
-                        if (Number.isFinite(parsed)) {
-                          setVuInput(Math.max(0, Math.round(parsed)));
-                        }
-                      }
-                    }}
-                    onBlur={() => {
-                      setVuRawInput(String(vuInput));
-                    }}
-                    onKeyDown={(e) => {
-                      if (e.key === 'Enter' && !controlMut.isPending) {
-                        e.preventDefault();
-                        submitManualVuScale();
-                      }
-                    }}
-                    aria-label="Целевое число виртуальных пользователей (VU)"
-                    className={`h-7.5 w-22 font-mono tabular-nums text-xs text-right px-2 ${
-                      vuOverMax ? 'border-rose-400 focus:border-rose-500' : ''
-                    }`}
-                  />
-                  <Button
-                    variant="primary"
-                    size="xs"
-                    loading={controlMut.isPending}
-                    disabled={vuOverMax}
-                    onClick={submitManualVuScale}
-                  >
-                    Применить VU
-                  </Button>
-                </div>
-              </div>
-            </div>
-
-            {(vuInlineError || vuOverMax) && (
-              <div
-                role="alert"
-                className="flex items-start justify-between gap-2 rounded-lg border border-rose-300 dark:border-rose-500/45 bg-rose-50/90 dark:bg-rose-950/35 px-3 py-1.5 text-xs text-rose-800 dark:text-rose-200"
-              >
-                <div className="flex items-start gap-2 min-w-0">
-                  <AlertTriangle className="h-3.5 w-3.5 text-rose-600 dark:text-rose-400 shrink-0 mt-0.5" />
-                  <span className="break-words tabular-nums">
-                    {vuInlineError ||
-                      `Число VU (${vuInput}) превышает максимум пула (${clusterVusMax} VU) — снизьте значение перед применением.`}
-                  </span>
-                </div>
-                {vuInlineError && (
-                  <button
-                    type="button"
-                    onClick={() => setVuInlineError(null)}
-                    aria-label="Скрыть ошибку"
-                    className="rounded p-0.5 text-rose-500 hover:bg-rose-100 dark:hover:bg-rose-900/50 cursor-pointer shrink-0"
-                  >
-                    <X className="h-3.5 w-3.5" />
-                  </button>
-                )}
-              </div>
-            )}
-
-            <div className="text-[11px] text-slate-500 dark:text-slate-400">
-              Профиль использует нативный executor k6 <code className="font-mono text-slate-700 dark:text-slate-300">externally-controlled</code> (общий пул VU). Для раздельных ползунков оп/с по каждому методу включайте «Живое управление по методам» при запуске.
-            </div>
-          </Card>
-        );
-      })()}
+      {run.live && isExternallyControlled && !liveCtl && canEdit && (
+        <Card className="p-3 border-l-3 border-l-amber-500 flex flex-wrap items-center justify-between gap-2.5 text-xs text-slate-700 dark:text-slate-300">
+          <span>
+            Этот процесс k6 был запущен до обновления без пометодного контроллера. Остановите его и нажмите{' '}
+            <b>«Повторить»</b> (или запустите заново) — тест автоматически стартует с ползунками и рубильниками по каждому методу.
+          </span>
+          {run.scriptId != null && (
+            <Button
+              variant="outline"
+              size="xs"
+              onClick={() => navigate(`/scripts/${run.scriptId}/run?fromRun=${run.id}`)}
+            >
+              Открыть запуск с ползунками
+            </Button>
+          )}
+        </Card>
+      )}
 
       {/* 5 вкладок с живыми контекстными индикаторами */}
       <div role="tablist" className="flex flex-wrap items-center gap-1 border-b border-slate-200 dark:border-[#26324c]">

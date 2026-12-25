@@ -1740,8 +1740,9 @@ public class RunOrchestrator implements AgentEventListener {
         String statusToPublish;
         synchronized (ctx) {
             var plan = requireLiveRunning(ctx, runId);
-            if (!Double.isFinite(levelPct) || levelPct < 0 || levelPct > plan.maxPct()) {
-                throw new IllegalArgumentException("Уровень интенсивности: от 0 до " + RunService.fmtPct(plan.maxPct())
+            double allowedMaxPct = plan.maxLevelPct();
+            if (!Double.isFinite(levelPct) || levelPct < 0 || levelPct > allowedMaxPct + 1e-6) {
+                throw new IllegalArgumentException("Уровень интенсивности: от 0 до " + RunService.fmtPct(allowedMaxPct)
                         + " % (потолок, заданный при старте)");
             }
             int vus = plan.vusFor(levelPct);

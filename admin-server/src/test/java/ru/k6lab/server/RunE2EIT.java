@@ -383,7 +383,7 @@ class RunE2EIT extends AbstractIT {
 
     @Test
     @Order(41)
-    void rawExternallyControlledRunsAndScalesAcrossTwoGenerators() throws Exception {
+    void externallyControlledProfileAutoUpgradesToPerMethodLiveControlAcrossTwoGenerators() throws Exception {
         Agent a = startAgent("e2eec1", 1);
         Agent b = startAgent("e2eec2", 1);
         Script s = scriptWithLoad("raw-ec", 20, false, "work");
@@ -392,7 +392,7 @@ class RunE2EIT extends AbstractIT {
         ec.setName("manual");
         ec.setExecFn("work");
         ec.setExecutor("externally-controlled");
-        // vus = 6 (суммарно на кластер -> по 3 VU на ген.), maxVUs = 20 / ген. -> 40 суммарно на 2 генератора
+        // vus = 6 (суммарно на кластер), maxVUs = 20 / ген. -> 40 суммарно на 2 генератора -> автоперевод в LiveControlPlan с ползунками
         ec.setScenarioJson("{\"vus\": 6, \"maxVUs\": 20, \"duration\": \"25s\"}");
         ec.setSlaThresholdMs(500.0);
         f.getOps().clear();
@@ -403,25 +403,24 @@ class RunE2EIT extends AbstractIT {
                 new RunService.GeneratorSel(a.id(), 1),
                 new RunService.GeneratorSel(b.id(), 1));
         long id = run.getId();
-        var sc = run.getK6Config().path("scenarios").path("manual");
+        var livePlan = RunService.livePlan(run);
+        assertThat(livePlan).isNotNull();
+        assertThat(livePlan.ops()).extracting(ru.k6lab.core.k6config.LiveControlPlan.Op::name).containsExactly("manual");
+        var sc = run.getK6Config().path("scenarios").path(ru.k6lab.core.k6config.LiveControlPlan.SCENARIO);
         assertThat(sc.path("executor").asText()).isEqualTo("externally-controlled");
-        assertThat(sc.path("vus").asInt()).isEqualTo(6);
-        assertThat(sc.path("maxVUs").asInt()).isEqualTo(40);
+        int initVus = sc.path("vus").asInt();
+        assertThat(initVus).isGreaterThanOrEqualTo(2);
 
         awaitStatus(id, Duration.ofSeconds(60), RunStatus.RUNNING);
         await().atMost(Duration.ofSeconds(40)).pollInterval(Duration.ofMillis(500)).until(() ->
-                orchestrator.liveGenerators(id).stream().mapToLong(RunOrchestrator.LiveGen::vus).sum() == 6
-                        && orchestrator.liveGenerators(id).stream().mapToLong(RunOrchestrator.LiveGen::vusMax).sum() == 40
+                orchestrator.liveGenerators(id).stream().mapToLong(RunOrchestrator.LiveGen::vus).sum() == initVus
                         && runService.generatorsOf(id).stream().allMatch(g -> g.getStatus() == RunGenerator.Status.RUNNING));
 
-        // Масштабируем до 24 VU на кластер (k6 поделит по 12 VU на каждый из 2 генераторов)
-        orchestrator.control(id, "SCALE", 24);
+        // Масштабируем пометодно через setOpRates на лету на 2 генераторах
+        var ch = orchestrator.setOpRates(id, java.util.Map.of("manual", 12.0), java.util.Map.of(), "it");
+        assertThat(ch.vus()).isGreaterThan(initVus);
         await().atMost(Duration.ofSeconds(20)).pollInterval(Duration.ofMillis(500)).until(() ->
-                orchestrator.liveGenerators(id).stream().mapToLong(RunOrchestrator.LiveGen::vus).sum() == 24);
-
-        // Превышение потолка maxVUs отклоняется с понятным сообщением
-        org.assertj.core.api.Assertions.assertThatThrownBy(() -> orchestrator.control(id, "SCALE", 50))
-                .hasMessageContaining("потолок maxVUs");
+                orchestrator.liveGenerators(id).stream().mapToLong(RunOrchestrator.LiveGen::vus).sum() == ch.vus());
 
         // Пауза и возобновление на обоих генераторах (без паники k6 на execution-segment)
         orchestrator.control(id, "PAUSE", null);
@@ -429,7 +428,7 @@ class RunE2EIT extends AbstractIT {
                 orchestrator.liveGenerators(id).stream().mapToLong(RunOrchestrator.LiveGen::vus).sum() == 0);
         orchestrator.control(id, "RESUME", null);
         await().atMost(Duration.ofSeconds(15)).pollInterval(Duration.ofMillis(500)).until(() ->
-                orchestrator.liveGenerators(id).stream().mapToLong(RunOrchestrator.LiveGen::vus).sum() == 24);
+                orchestrator.liveGenerators(id).stream().mapToLong(RunOrchestrator.LiveGen::vus).sum() == ch.vus());
 
         Run finished = awaitStatus(id, Duration.ofSeconds(90), RunStatus.FINISHED, RunStatus.FAILED);
         assertThat(finished.getStatus()).as(dump(id)).isEqualTo(RunStatus.FINISHED);

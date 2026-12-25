@@ -44,36 +44,49 @@ public final class LiveControlPlan {
     private final long pacingMs;
     private final double vusAt100;
     private final double maxPct;
+    private final double maxRatePerSec;
     private final int maxVus;
     private final int durationSec;
 
-    private LiveControlPlan(List<Op> ops, double totalRatePerSec, long pacingMs, double vusAt100, double maxPct, int maxVus,
-                            int durationSec) {
+    private LiveControlPlan(List<Op> ops, double totalRatePerSec, long pacingMs, double vusAt100, double maxPct,
+                            double maxRatePerSec, int maxVus, int durationSec) {
         this.ops = ops;
         this.totalRatePerSec = totalRatePerSec;
         this.pacingMs = pacingMs;
         this.vusAt100 = vusAt100;
         this.maxPct = maxPct;
+        this.maxRatePerSec = maxRatePerSec;
         this.maxVus = maxVus;
         this.durationSec = durationSec;
     }
 
     /**
-     * @param ops            операции с ненулевой плановой интенсивностью
+     * @param ops            операции живого прогона (допускаются операции с 0 оп/с на старте для включения на лету)
      * @param maxPct         потолок регулировки, % от плана (под него заранее создаются VU)
      * @param durationSec    длительность прогона
      * @param generatorCount число генераторов (минимум по VU на генератор)
      */
     public static LiveControlPlan of(List<Op> ops, double maxPct, int durationSec, int generatorCount) {
+        return of(ops, maxPct, durationSec, generatorCount, 0.0);
+    }
+
+    /**
+     * @param minMaxRatePerSec минимальный суммарный потолок оп/с (например с учётом maxVUs/базы операций, выключенных на старте)
+     */
+    public static LiveControlPlan of(List<Op> ops, double maxPct, int durationSec, int generatorCount, double minMaxRatePerSec) {
         List<Op> active = new ArrayList<>();
+        boolean hasPositive = false;
         if (ops != null) {
             for (Op o : ops) {
-                if (o != null && Double.isFinite(o.ratePerSec()) && o.ratePerSec() > 0 && o.name() != null && o.execFn() != null) {
+                if (o != null && Double.isFinite(o.ratePerSec()) && o.ratePerSec() >= 0 && o.name() != null && o.execFn() != null) {
                     active.add(o);
+                    if (o.ratePerSec() > 0) {
+                        hasPositive = true;
+                    }
                 }
             }
         }
-        if (active.isEmpty()) {
+        if (active.isEmpty() || !hasPositive) {
             throw new IllegalArgumentException("Для живого управления нужна хотя бы одна операция с интенсивностью больше 0");
         }
         if (!Double.isFinite(maxPct) || maxPct < MIN_MAX_PCT || maxPct > MAX_MAX_PCT) {
@@ -82,18 +95,27 @@ public final class LiveControlPlan {
         if (durationSec < 10) {
             throw new IllegalArgumentException("Длительность живого прогона должна быть не меньше 10 секунд");
         }
+        int gens = Math.max(1, generatorCount);
         double total = active.stream().mapToDouble(Op::ratePerSec).sum();
+        double baseMaxRate = total * maxPct / 100.0;
+        double effMaxRate = Double.isFinite(minMaxRatePerSec) && minMaxRatePerSec > baseMaxRate ? minMaxRatePerSec : baseMaxRate;
         double maxDur = active.stream()
                 .mapToDouble(o -> Double.isFinite(o.expectedDurationSec()) && o.expectedDurationSec() > 0 ? o.expectedDurationSec() : 0.3)
                 .max().orElse(0.3);
         // период итерации: с запасом в 3 ожидаемые длительности (иначе ответ не уложится и интенсивность просядет)
         // и не короче, чем нужно для MIN_VUS_AT_100 VU (иначе регулировка процентами будет слишком грубой)
-        long pacing = Math.max(MIN_PACING_MS, (long) Math.ceil(Math.max(maxDur * 3_000, MIN_VUS_AT_100 / total * 1_000) - 1e-9));
+        long minSafePacing = Math.max(MIN_PACING_MS, (long) Math.ceil(maxDur * 3_000 - 1e-9));
+        long pacing = Math.max(minSafePacing, (long) Math.ceil(MIN_VUS_AT_100 / total * 1_000 - 1e-9));
+        if (effMaxRate > baseMaxRate + 1e-6) {
+            long capVus = Math.max(500L, gens * 150L);
+            if (effMaxRate * pacing / 1000.0 > capVus) {
+                pacing = Math.max(minSafePacing, (long) Math.floor(capVus * 1000.0 / effMaxRate));
+            }
+        }
         pacing = Math.min(MAX_PACING_MS, pacing);
         double vus100 = total * pacing / 1000.0;
-        int gens = Math.max(1, generatorCount);
-        int maxVus = Math.max(gens, (int) Math.ceil(vus100 * maxPct / 100.0 - 1e-9));
-        return new LiveControlPlan(List.copyOf(active), total, pacing, vus100, maxPct, maxVus, durationSec);
+        int maxVus = Math.max(gens, (int) Math.ceil(effMaxRate * pacing / 1000.0 - 1e-9));
+        return new LiveControlPlan(List.copyOf(active), total, pacing, vus100, maxPct, effMaxRate, maxVus, durationSec);
     }
 
     /** Извлекает целевую пиковую интенсивность (оп/с) сценария arrival-rate из JSON-конфига k6 (0 для VU-исполнителей). */
@@ -145,17 +167,49 @@ public final class LiveControlPlan {
         validateBounds(startPct, maxPct);
         List<Op> ops = new ArrayList<>();
         if (config != null && config.path("scenarios").isObject()) {
+            boolean anyPos = false;
+            List<com.fasterxml.jackson.databind.JsonNode> ecNodes = new ArrayList<>();
+            List<String> ecNames = new ArrayList<>();
             config.path("scenarios").fields().forEachRemaining(entry -> {
                 String name = entry.getKey();
                 com.fasterxml.jackson.databind.JsonNode sc = entry.getValue();
                 String execFn = sc.hasNonNull("exec") ? sc.get("exec").asText() : "default";
+                Double expDur = expectedDurationByOp != null ? expectedDurationByOp.get(name) : null;
+                double dur = expDur != null && Double.isFinite(expDur) && expDur > 0 ? expDur : 0.3;
                 double rate = scenarioArrivalRatePerSec(sc);
+                if (rate <= 0 && "externally-controlled".equals(sc.path("executor").asText(""))) {
+                    double vus = Math.max(0, sc.path("vus").asDouble(0));
+                    double effDur = expDur != null && Double.isFinite(expDur) && expDur > 0 ? expDur : 1.0;
+                    rate = vus > 0 ? (vus / effDur) : 0.0;
+                    ops.add(new Op(name, execFn, rate, dur));
+                    ecNodes.add(sc);
+                    ecNames.add(name);
+                    return;
+                }
                 if (Double.isFinite(rate) && rate > 0) {
-                    Double expDur = expectedDurationByOp != null ? expectedDurationByOp.get(name) : null;
-                    double dur = expDur != null && Double.isFinite(expDur) && expDur > 0 ? expDur : 0.3;
                     ops.add(new Op(name, execFn, rate, dur));
                 }
             });
+            for (Op o : ops) {
+                if (o.ratePerSec() > 0) {
+                    anyPos = true;
+                    break;
+                }
+            }
+            if (!anyPos && !ecNodes.isEmpty()) {
+                for (int i = 0; i < ops.size(); i++) {
+                    Op prev = ops.get(i);
+                    int ecIdx = ecNames.indexOf(prev.name());
+                    if (ecIdx >= 0) {
+                        double maxV = Math.max(0, ecNodes.get(ecIdx).path("maxVUs").asDouble(0));
+                        Double expDur = expectedDurationByOp != null ? expectedDurationByOp.get(prev.name()) : null;
+                        double effDur = expDur != null && Double.isFinite(expDur) && expDur > 0 ? expDur : 1.0;
+                        if (maxV > 0) {
+                            ops.set(i, new Op(prev.name(), prev.execFn(), maxV / effDur, prev.expectedDurationSec()));
+                        }
+                    }
+                }
+            }
         }
         int durationSec = (int) Math.max(60, ConfigDuration.of(config).totalSec());
         return of(ops, maxPct, durationSec, generatorCount);
@@ -166,7 +220,7 @@ public final class LiveControlPlan {
         if (!Double.isFinite(levelPct) || levelPct <= 0) {
             return 0;
         }
-        double pct = Math.max(0, Math.min(maxPct, levelPct));
+        double pct = Math.max(0, Math.min(maxLevelPct(), levelPct));
         return (int) Math.max(0, Math.min(maxVus, Math.round(vusAt100 * pct / 100.0)));
     }
 
@@ -178,9 +232,14 @@ public final class LiveControlPlan {
         return (int) Math.max(0, Math.min(maxVus, Math.round(ratePerSec * pacingMs / 1000.0)));
     }
 
-    /** Максимальная суммарная интенсивность (оп/с), достижимая в пределах потолка maxPct. */
+    /** Максимальная суммарная интенсивность (оп/с), достижимая в пределах потолка прогона. */
     public double maxRatePerSec() {
-        return totalRatePerSec * maxPct / 100.0;
+        return maxRatePerSec;
+    }
+
+    /** Максимальный допустимый уровень в % (с учётом запаса VU под выключенные на старте операции). */
+    public double maxLevelPct() {
+        return Math.max(maxPct, vusAt100 > 0 ? Math.round(maxVus / vusAt100 * 1000.0) / 10.0 : maxPct);
     }
 
     /** Фактический уровень, который даёт целое число VU. */

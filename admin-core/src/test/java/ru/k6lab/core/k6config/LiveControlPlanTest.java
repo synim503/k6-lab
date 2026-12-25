@@ -65,6 +65,20 @@ class LiveControlPlanTest {
     }
 
     @Test
+    void zeroRateOperationsArePreservedForOnTheFlyActivation() {
+        LiveControlPlan p = LiveControlPlan.of(List.of(
+                new LiveControlPlan.Op("search", "search", 1.5, 0.3),
+                new LiveControlPlan.Op("sendLogBatch", "sendLogBatch", 0.0, 0.5)
+        ), 200, 120, 2);
+        assertThat(p.ops()).hasSize(2);
+        assertThat(p.totalRatePerSec()).isEqualTo(1.5, org.assertj.core.data.Offset.offset(1e-9));
+        // В стартовом плане нулевая операция выключена, но может быть включена на лету через opRates
+        assertThat(p.planJson()).contains("\"name\":\"search\"").doesNotContain("sendLogBatch");
+        assertThat(p.planJson(java.util.Map.of("search", 1.5, "sendLogBatch", 1.0)))
+                .contains("\"name\":\"sendLogBatch\",\"fn\":\"sendLogBatch\",\"w\":1.0");
+    }
+
+    @Test
     void wrapperReexportsUserScriptAndDispatchesOperations() {
         String src = LiveControlPlan.entrypointSource("main.js");
         assertThat(src)
@@ -107,5 +121,22 @@ class LiveControlPlanTest {
                 }}""");
         assertThatThrownBy(() -> LiveControlPlan.of(vuOnlyCfg, 1, 100, 200))
                 .hasMessageContaining("хотя бы одна операция");
+    }
+
+    @Test
+    void zeroRateOperationWithHighCapacityHeadroomCanBeActivatedOnTheFly() {
+        List<LiveControlPlan.Op> ops = List.of(
+                new LiveControlPlan.Op("searchThreadName", "searchThreadName", 0.3, 1.0),
+                new LiveControlPlan.Op("searchLike", "searchLike", 0.3, 1.0),
+                new LiveControlPlan.Op("sendLogErrors", "sendLogErrors", 0.3, 1.0),
+                new LiveControlPlan.Op("sendLogBatch", "sendLogBatch", 0.0, 1.0));
+        LiveControlPlan plan = LiveControlPlan.of(ops, 200.0, 600, 4, 35.0);
+        assertThat(plan.ops()).hasSize(4);
+        assertThat(plan.totalRatePerSec()).isCloseTo(0.9, within(1e-6));
+        assertThat(plan.maxRatePerSec()).isEqualTo(35.0);
+        int batchVus = plan.vusForRate(26.9);
+        assertThat(batchVus).isGreaterThan(plan.vusFor(100.0)).isLessThanOrEqualTo(plan.maxVus());
+        assertThat(plan.planJson(Map.of("sendLogBatch", 26.0)))
+                .contains("\"name\":\"sendLogBatch\",\"exec\":\"sendLogBatch\",\"rate\":26.0");
     }
 }

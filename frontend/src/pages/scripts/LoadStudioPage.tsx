@@ -120,7 +120,6 @@ const EXECUTORS = [
   { value: 'ramping-vus', short: 'Ступени VU', label: 'ramping-vus — VU по стадиям' },
   { value: 'per-vu-iterations', short: 'Итерации / VU', label: 'per-vu-iterations — итерации на VU' },
   { value: 'shared-iterations', short: 'Общие итерации', label: 'shared-iterations — общее число итераций' },
-  { value: 'externally-controlled', short: 'REST API k6', label: 'externally-controlled — через REST API' },
 ];
 
 const EXAMPLE_IMPORT_JSON = JSON.stringify(
@@ -844,6 +843,9 @@ const LoadOperationRow = React.memo(function LoadOperationRow({
                 {eItem.short}
               </option>
             ))}
+            {ex === 'externally-controlled' && (
+              <option value="externally-controlled">Живые ползунки (legacy)</option>
+            )}
           </Select>
         </td>
 
