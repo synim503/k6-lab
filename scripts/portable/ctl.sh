@@ -5,14 +5,39 @@
 set -u
 
 SCRIPT_SELF_DIR="$(cd "$(dirname "$0")" && pwd)"
-# Если ctl.sh запущен из временного распакованного каталога, из которого только что выполнили ./install.sh в другой каталог,
-# делегируем управление установленному каталогу (кроме служебных вызовов с явным K6LAB_TARGET_DIR / K6LAB_RAW_DIR).
+_EARLY_CMD="${1:-status}"
+
+# 1. Если внутри текущего каталога есть свежераспакованная подпапка ./k6-lab/ с новым k6-lab-admin.ja
+# (пользователь выполнил tar -xzf прямо внутри старой папки и запустил ./ctl.sh restart), применяем обновление автоматически!
 if [ -z "${K6LAB_TARGET_DIR:-}" ] && [ "${K6LAB_RAW_DIR:-0}" != "1" ] &&
-   [ ! -f "$SCRIPT_SELF_DIR/config/k6lab.properties" ] && [ -f "$SCRIPT_SELF_DIR/.installed-target" ]; then
+   { [ "$_EARLY_CMD" = "start" ] || [ "$_EARLY_CMD" = "restart" ]; } &&
+   [ -f "$SCRIPT_SELF_DIR/k6-lab/k6-lab-admin.jar" ] && [ -f "$SCRIPT_SELF_DIR/k6-lab/install.sh" ] &&
+   [ -f "$SCRIPT_SELF_DIR/k6-lab-admin.jar" ] &&
+   [ "$SCRIPT_SELF_DIR/k6-lab/k6-lab-admin.jar" -nt "$SCRIPT_SELF_DIR/k6-lab-admin.jar" ] &&
+   ! cmp -s "$SCRIPT_SELF_DIR/k6-lab/k6-lab-admin.jar" "$SCRIPT_SELF_DIR/k6-lab-admin.jar" 2>/dev/null; then
+  echo "== Обнаружена новая распакованная сборка во вложенном каталоге $SCRIPT_SELF_DIR/k6-lab — обновляем $SCRIPT_SELF_DIR и перезапускаем..."
+  chmod +x "$SCRIPT_SELF_DIR/k6-lab"/*.sh 2>/dev/null || true
+  exec "$SCRIPT_SELF_DIR/k6-lab/install.sh" --dir "$SCRIPT_SELF_DIR"
+fi
+
+# 2. Если ctl.sh запущен из временного распакованного каталога, из которого уже выполняли ./install.sh в другой каталог:
+if [ -z "${K6LAB_TARGET_DIR:-}" ] && [ "${K6LAB_RAW_DIR:-0}" != "1" ] && [ -f "$SCRIPT_SELF_DIR/.installed-target" ]; then
   _redir_dir="$(head -n 1 "$SCRIPT_SELF_DIR/.installed-target" 2>/dev/null | tr -d '\r\n' || true)"
   if [ -n "$_redir_dir" ] && [ "$_redir_dir" != "$SCRIPT_SELF_DIR" ] && [ -f "$_redir_dir/ctl.sh" ]; then
     exec "$_redir_dir/ctl.sh" "$@"
   fi
+fi
+
+# 3. Если ctl.sh start/restart запущен из вложенной распакованной подпапки (без config/k6lab.properties), а в родительском каталоге есть стенд:
+if [ -z "${K6LAB_TARGET_DIR:-}" ] && [ "${K6LAB_RAW_DIR:-0}" != "1" ] &&
+   { [ "$_EARLY_CMD" = "start" ] || [ "$_EARLY_CMD" = "restart" ]; } &&
+   [ ! -f "$SCRIPT_SELF_DIR/config/k6lab.properties" ] &&
+   [ -f "$(dirname "$SCRIPT_SELF_DIR")/config/k6lab.properties" ] &&
+   [ -f "$SCRIPT_SELF_DIR/install.sh" ]; then
+  _pstand="$(cd "$(dirname "$SCRIPT_SELF_DIR")" && pwd)"
+  echo "== Запуск из вложенной папки архива — обновляем основной стенд $_pstand и перезапускаем..."
+  chmod +x "$SCRIPT_SELF_DIR"/*.sh 2>/dev/null || true
+  exec "$SCRIPT_SELF_DIR/install.sh" --dir "$_pstand"
 fi
 
 DIR="${K6LAB_TARGET_DIR:-$SCRIPT_SELF_DIR}"
@@ -101,15 +126,20 @@ has_other_uid_k6lab_proc() {
 if [ "$MY_UID" -ne 0 ] && [ "${K6LAB_NO_SUDO:-0}" != "1" ] && [ "${K6LAB_SUDO_TRIED:-0}" != "1" ] &&
    [ "$CMD" != "watchdog-loop" ] && [ "$CMD" != "daemon-loop" ] && command -v sudo >/dev/null 2>&1; then
   _need_sudo=0
-  if [ "$CMD" = "stop-host" ]; then
-    if has_any_k6lab_sys_unit || has_other_uid_k6lab_proc; then
-      _need_sudo=1
-    fi
-  elif [ -d /run/systemd/system ] && unit_matches_dir "/etc/systemd/system/$SERVICE_NAME.service" "$DIR"; then
-    [ "$CMD" != "status" ] && _need_sudo=1
-  elif [ -e "$RUN_DIR" ] && [ ! -w "$RUN_DIR" ]; then
+  case "$CMD" in
+    stop-host|stop-all|restart|stop|start|start-watchdog|reset-tls)
+      if [ "$CMD" = "stop-host" ] && has_any_k6lab_sys_unit; then
+        _need_sudo=1
+      elif has_other_uid_k6lab_proc; then
+        _need_sudo=1
+      elif [ -d /run/systemd/system ] && unit_matches_dir "/etc/systemd/system/$SERVICE_NAME.service" "$DIR"; then
+        _need_sudo=1
+      fi
+      ;;
+  esac
+  if [ "$_need_sudo" -eq 0 ] && [ -e "$RUN_DIR" ] && [ ! -w "$RUN_DIR" ]; then
     _need_sudo=1
-  elif [ -e "$STOPFILE" ] && [ ! -w "$STOPFILE" ]; then
+  elif [ "$_need_sudo" -eq 0 ] && [ -e "$STOPFILE" ] && [ ! -w "$STOPFILE" ]; then
     _need_sudo=1
   fi
   if [ "$_need_sudo" -eq 1 ]; then
@@ -709,6 +739,37 @@ stop_all_host_instances() {
   for _ap in $_alive_apps; do
     kill_with_children KILL "$_ap"
   done
+
+  # Дополнительная зачистка по портам 8080/8443/47331 через ss -tlnp (если старый java запущен под нестандартным именем jar или юнитом)
+  if command -v ss >/dev/null 2>&1; then
+    _port_pids="$(
+      ss -tlnp 2>/dev/null | awk -v p1=":$HTTP_PORT" -v p2=":$HTTPS_PORT" -v p3=":${K6LAB_AGENT_PORT:-47331}" '
+        ($4 ~ p1"$" || $4 ~ p2"$" || $4 ~ p3"$") && $0 ~ /"java",pid=[0-9]+/ {
+          s = $0
+          while (match(s, /"java",pid=[0-9]+/)) {
+            frag = substr(s, RSTART, RLENGTH)
+            sub(/.*pid=/, "", frag)
+            print frag
+            s = substr(s, RSTART + RLENGTH)
+          }
+        }
+      ' | awk 'NF && !seen[$1]++ { print $1 }'
+    )"
+    for _lp in $_port_pids; do
+      proc_is_mine "$_lp" || continue
+      if [ "$MY_UID" -eq 0 ] && [ -r "/proc/$_lp/cgroup" ] && command -v systemctl >/dev/null 2>&1; then
+        _cg_unit="$(sed -n 's|.*/\([^/]*\.service\)$|\1|p' "/proc/$_lp/cgroup" 2>/dev/null | grep -v '^user@' | head -n 1 || true)"
+        [ -n "$_cg_unit" ] && systemctl stop "$_cg_unit" 2>/dev/null || true
+      fi
+      kill_with_children TERM "$_lp"
+    done
+    if [ -n "$_port_pids" ]; then
+      sleep 2
+      for _lp in $_port_pids; do
+        proc_is_mine "$_lp" && kill_with_children KILL "$_lp"
+      done
+    fi
+  fi
 
   stop_all_my_instances
 }

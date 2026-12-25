@@ -26,7 +26,10 @@ public class SpaController {
             "/app/{p1:[^\\.]*}/{p2:[^\\.]*}/{p3:[^\\.]*}/{p4:[^\\.]*}/{p5:[^\\.]*}/{p6:[^\\.]*}/{p7:[^\\.]*}",
             "/app/{p1:[^\\.]*}/{p2:[^\\.]*}/{p3:[^\\.]*}/{p4:[^\\.]*}/{p5:[^\\.]*}/{p6:[^\\.]*}/{p7:[^\\.]*}/{p8:[^\\.]*}"
     })
-    public String forwardSpa() {
+    public String forwardSpa(jakarta.servlet.http.HttpServletResponse response) {
+        response.setHeader("Cache-Control", "no-cache, no-store, must-revalidate");
+        response.setHeader("Pragma", "no-cache");
+        response.setDateHeader("Expires", 0L);
         return "forward:/app/index.html";
     }
 }

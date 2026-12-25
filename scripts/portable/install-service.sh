@@ -75,13 +75,13 @@ find_running_k6lab_dirs() {
 # Если пользователь выполнил "./install.sh", а следом в этой же распакованной папке выполнил "./install-service.sh"
 # (или пропустил "./install.sh" и запустил только "./install-service.sh" при наличии настроенного стенда),
 # перенаправляем операцию в настроенный каталог с config/k6lab.properties!
-if [ "$FORCE_HERE" -eq 0 ] && [ ! -f "$DIR/config/k6lab.properties" ]; then
+if [ "$FORCE_HERE" -eq 0 ]; then
   _redir_target=""
   if [ -f "$DIR/.installed-target" ]; then
     _cand="$(head -n 1 "$DIR/.installed-target" 2>/dev/null | tr -d '\r\n' || true)"
     [ -n "$_cand" ] && [ -d "$_cand" ] && [ "$_cand" != "$DIR" ] && _redir_target="$_cand"
   fi
-  if [ -z "$_redir_target" ]; then
+  if [ -z "$_redir_target" ] && [ ! -f "$DIR/config/k6lab.properties" ]; then
     _sys_wd="$(read_unit_wd "/etc/systemd/system/$SERVICE_NAME.service")"
     _usr_wd=""
     [ -n "$ORIG_HOME" ] && _usr_wd="$(read_unit_wd "$ORIG_HOME/.config/systemd/user/$SERVICE_NAME.service")"
@@ -109,7 +109,7 @@ if [ "$FORCE_HERE" -eq 0 ] && [ ! -f "$DIR/config/k6lab.properties" ]; then
     elif [ -f "$DIR/install.sh" ]; then
       echo "== Обнаружена настроенная установка в $_redir_target — обновляем файлы и перезапускаем сервис..."
       set -- --dir "$_redir_target"
-      [ "$FORCE_USER" -eq 1 ] && set -- "$@" --user
+      [ "$FORCE_USER" -eq 1 ] && set -- "$@" --use
       [ "$FORCE_SUDO" -eq 1 ] && set -- "$@" --sudo
       [ "$NO_START" -eq 1 ] && set -- "$@" --no-start
       exec "$DIR/install.sh" "$@"

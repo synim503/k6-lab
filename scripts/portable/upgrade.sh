@@ -1,34 +1,45 @@
 #!/bin/sh
-# k6-lab: перенос настроек и данных из прежней установки в новую (при переустановке из нового архива).
-# Админка хранит в своём каталоге: config/ (подключение к PostgreSQL и КЛЮЧ ШИФРОВАНИЯ секретов), data/ (файлы версий
-# скриптов, архивы запусков) и logs/. Если их не перенести, записи о скриптах в базе останутся, а файлов не будет.
+# Обновление существующей установки k6-lab до версии из текущего распакованного архива
+# с сохранением config/, data/, logs/ и автоматическим перезапуском сервиса.
 #
-#   ./upgrade.sh /путь/к/старому/k6-lab
+# Использование:
+#   ./upgrade.sh                         # автоматически найдёт активный стенд (.., systemd, процесс, /opt/k6-lab, ~/k6-lab)
+#   ./upgrade.sh /путь/к/старому/k6-lab   # явно обновить указанный каталог установки и перезапустить сервис
 set -eu
-OLD="${1:-}"
-[ -n "$OLD" ] || { echo "Использование: $0 /путь/к/старому/k6-lab"; exit 2; }
-[ -d "$OLD" ] || { echo "Каталог $OLD не найден"; exit 2; }
-OLD="$(cd "$OLD" && pwd)"
-cd "$(dirname "$0")"
-NEW="$(pwd)"
-[ "$OLD" != "$NEW" ] || { echo "Старая и новая установки - один каталог, переносить нечего"; exit 0; }
-if [ -x "$OLD/ctl.sh" ]; then
-  "$OLD/ctl.sh" stop-all || true
-elif [ -f "$OLD/ctl.sh" ]; then
-  sh "$OLD/ctl.sh" stop-all || true
+
+NEW_DIR="$(cd "$(dirname "$0")" && pwd)"
+[ -f "$NEW_DIR/install.sh" ] && [ -f "$NEW_DIR/k6-lab-admin.jar" ] || {
+  echo "✖ В каталоге $NEW_DIR не найдены install.sh и k6-lab-admin.jar. Запускайте upgrade.sh из распакованного архива k6-lab." >&2
+  exit 1
+}
+chmod +x "$NEW_DIR"/*.sh 2>/dev/null || true
+
+if [ $# -eq 0 ]; then
+  exec "$NEW_DIR/install.sh"
 fi
-if [ -f "$NEW/config/k6lab.properties" ] && [ -d "$OLD/config" ]; then
-  BAK="config.bak.$(date +%Y%m%d%H%M%S)"
-  cp -a "$NEW/config" "$NEW/$BAK"
-  echo "Внимание: существующий config/ сохранён в $BAK/"
-fi
-for d in config data logs; do
-  if [ -d "$OLD/$d" ]; then
-    mkdir -p "$d"
-    cp -a "$OLD/$d/." "$d/"
-    echo "Перенесено: $d/"
-  else
-    echo "В $OLD нет $d/ - пропускаем"
-  fi
-done
-echo "Готово. Прежний экземпляр остановлен; запустите ./install.sh --in-place или ./ctl.sh start в этом каталоге."
+
+case "$1" in
+  -h|--help)
+    cat <<'EOF'
+Обновление существующей установки k6-lab с сохранением config/, data/, logs/ и перезапуском сервиса:
+
+  ./upgrade.sh                         Автоматически найти существующий стенд и обновить его
+  ./upgrade.sh ..                      Обновить родительский каталог (при распаковке архива внутрь старой папки)
+  ./upgrade.sh /путь/к/старому/k6-lab  Обновить указанный каталог установки
+EOF
+    exit 0
+    ;;
+  -*)
+    exec "$NEW_DIR/install.sh" "$@"
+    ;;
+  *)
+    OLD_TARGET="$1"
+    shift
+    [ -d "$OLD_TARGET" ] || { echo "✖ Каталог '$OLD_TARGET' не найден." >&2; exit 2; }
+    OLD_ABS="$(cd "$OLD_TARGET" && pwd)"
+    if [ "$OLD_ABS" = "$NEW_DIR" ]; then
+      exec "$NEW_DIR/install.sh" --in-place "$@"
+    fi
+    exec "$NEW_DIR/install.sh" --dir "$OLD_ABS" "$@"
+    ;;
+esac

@@ -178,7 +178,7 @@ remember_configured_dir() {
     fi
   done
 }
-remember_configured_dir
+remember_configured_di
 
 echo "== Остановка сервисов и удаление автозапуска k6-lab"
 

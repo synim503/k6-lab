@@ -79,8 +79,18 @@ esac
   echo "✖ В каталоге $SRC_DIR не найден k6-lab-admin.jar. Запускайте install.sh из распакованного архива k6-lab." >&2
   exit 1
 }
-chmod +x "$SRC_DIR"/*.sh 2>/dev/null || true
+# Если пользователь распаковал архив прямо ВНУТРИ старого каталога (появилась вложенная папка ./k6-lab/ с более свежим jar)
+# и по привычке запустил ./install.sh в верхнем каталоге — автоматически передаём управление свежему ./k6-lab/install.sh!
+if [ "$IN_PLACE" -eq 0 ] && [ -z "$TARGET_DIR" ] &&
+   [ -f "$SRC_DIR/k6-lab/k6-lab-admin.jar" ] && [ -f "$SRC_DIR/k6-lab/install.sh" ] &&
+   [ "$SRC_DIR/k6-lab/k6-lab-admin.jar" -nt "$SRC_DIR/k6-lab-admin.jar" ] &&
+   ! cmp -s "$SRC_DIR/k6-lab/k6-lab-admin.jar" "$SRC_DIR/k6-lab-admin.jar" 2>/dev/null; then
+  echo "== Обнаружена более свежая распакованная сборка в $SRC_DIR/k6-lab — запускаем обновление $SRC_DIR..."
+  chmod +x "$SRC_DIR/k6-lab"/*.sh 2>/dev/null || true
+  exec "$SRC_DIR/k6-lab/install.sh" --dir "$SRC_DIR" "$@"
+fi
 
+chmod +x "$SRC_DIR"/*.sh 2>/dev/null || true
 MY_UID="$(id -u)"
 SERVICE_NAME="${K6LAB_SERVICE_NAME:-k6-lab}"
 ORIG_USER="${K6LAB_ORIG_USER:-${SUDO_USER:-$(id -un)}}"
@@ -413,6 +423,37 @@ fi
 
 K6LAB_NO_SUDO=1 K6LAB_RAW_DIR=1 K6LAB_SERVICE_NAME="$SERVICE_NAME" K6LAB_TARGET_DIR="$TARGET_ABS" K6LAB_ORIG_USER="$ORIG_USER" K6LAB_ORIG_UID="$ORIG_UID" K6LAB_ORIG_HOME="$ORIG_HOME" "$SRC_DIR/ctl.sh" stop-host
 
+# Проверяем, что старый экземпляр k6-lab действительно освободил порт (не остался висеть под чужим пользователем без sudo)
+check_port_still_occupied_by_k6lab() {
+  command -v curl >/dev/null 2>&1 || return 1
+  _chk_http="${HTTP_PORT:-8080}"
+  _chk_https="${HTTPS_PORT:-8443}"
+  if [ -f "$TARGET_ABS/config/k6lab.properties" ]; then
+    _p1="$(read_prop_val "$TARGET_ABS/config/k6lab.properties" "server.port")"
+    _p2="$(read_prop_val "$TARGET_ABS/config/k6lab.properties" "k6lab.https.port")"
+    [ -n "$_p1" ] && _chk_http="$_p1"
+    [ -n "$_p2" ] && _chk_https="$_p2"
+  fi
+  _stuck_resp=""
+  if [ -n "$_chk_http" ] && [ "$_chk_http" != "0" ] && [ "$_chk_http" != "-1" ]; then
+    _stuck_resp="$(curl -fsS --max-time 1 "http://127.0.0.1:$_chk_http/api/v1/auth/me" 2>/dev/null || true)"
+  fi
+  if [ -z "$_stuck_resp" ] && [ -n "$_chk_https" ]; then
+    _stuck_resp="$(curl -kfsS --max-time 1 "https://127.0.0.1:$_chk_https/api/v1/auth/me" 2>/dev/null || true)"
+  fi
+  case "$_stuck_resp" in
+    *'"buildLabel"'*)
+      _stuck_ver="$(printf '%s\n' "$_stuck_resp" | sed -n 's/.*"buildLabel"[[:space:]]*:[[:space:]]*"\([^"]*\)".*/\1/p' | head -n 1)"
+      echo "✖ Порт k6-lab ($_chk_http / $_chk_https) всё ещё занят старым запущенным процессом k6-lab${_stuck_ver:+ (версия $_stuck_ver)}!" >&2
+      echo "  Текущий пользователь ($(id -un)) не имеет прав остановить чужой процесс без sudo." >&2
+      echo "  Выполните обновление с правами администратора: sudo \"$SRC_DIR/install.sh\" --dir \"$TARGET_ABS\"" >&2
+      exit 1
+      ;;
+  esac
+  return 0
+}
+check_port_still_occupied_by_k6lab
+
 if [ "$SRC_DIR" != "$TARGET_ABS" ]; then
   TARGET_PARENT="$(dirname "$TARGET_ABS")"
   PREV_DIR="${TARGET_ABS}.prev"
@@ -588,7 +629,7 @@ if [ "$NO_START" -eq 1 ]; then
 fi
 
 if [ "$FORCE_USER" -eq 1 ]; then
-  "$TARGET_ABS/install-service.sh" --here --user
+  "$TARGET_ABS/install-service.sh" --here --use
 elif [ "$IS_ROOT" -eq 1 ] && [ -n "$EFF_SVC_USER" ]; then
   "$TARGET_ABS/install-service.sh" --here "$EFF_SVC_USER"
 else
@@ -605,9 +646,12 @@ if [ "$NO_WAIT" -eq 0 ] && command -v curl >/dev/null 2>&1; then
   _ok=0
   _i=0
   while [ "$_i" -lt 45 ]; do
-    # Проверяем, что жив именно наш процесс из $TARGET_ABS
-    if [ "$_i" -ge 6 ] && ! K6LAB_NO_SUDO=1 K6LAB_RAW_DIR=1 K6LAB_SERVICE_NAME="$SERVICE_NAME" "$TARGET_ABS/ctl.sh" status >/dev/null 2>&1; then
-      break
+    # Принимаем ответ порта ТОЛЬКО если жив именно наш процесс из $TARGET_ABS
+    if ! K6LAB_NO_SUDO=1 K6LAB_RAW_DIR=1 K6LAB_SERVICE_NAME="$SERVICE_NAME" "$TARGET_ABS/ctl.sh" status >/dev/null 2>&1; then
+      [ "$_i" -ge 8 ] && break
+      sleep 1
+      _i=$((_i + 1))
+      continue
     fi
     if [ -f "$TARGET_ABS/config/k6lab.properties" ] || [ -n "${K6LAB_DB_URL:-}" ]; then
       if [ -n "$EFF_PORT" ] && [ "$EFF_PORT" != "0" ] && [ "$EFF_PORT" != "-1" ]; then

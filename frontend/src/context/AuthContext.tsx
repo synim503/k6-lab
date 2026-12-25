@@ -1,4 +1,4 @@
-import React, { createContext, useCallback, useContext, useEffect, useMemo, useState } from 'react';
+import React, { createContext, useCallback, useContext, useEffect, useMemo, useRef, useState } from 'react';
 import { useQueryClient } from '@tanstack/react-query';
 import { ApiError, apiFetch, setCsrf } from '@/lib/api';
 import type { UserRole } from '@/types/domain';
@@ -61,6 +61,7 @@ function readCachedHttpPort(): number | null {
 
 export function AuthProvider({ children }: { children: React.ReactNode }) {
   const queryClient = useQueryClient();
+  const initialBuildLabelRef = useRef<string | null>(null);
 
   const [state, setState] = useState<Omit<AuthState, 'user' | 'isViewer' | 'canEdit'>>({
     loading: true,
@@ -88,6 +89,16 @@ export function AuthProvider({ children }: { children: React.ReactNode }) {
     } catch {
       // ignore storage errors
     }
+    const nextBuildLabel: string | null = data.buildLabel || null;
+    if (nextBuildLabel) {
+      if (initialBuildLabelRef.current === null) {
+        initialBuildLabelRef.current = nextBuildLabel;
+      } else if (initialBuildLabelRef.current !== nextBuildLabel && typeof window !== 'undefined') {
+        initialBuildLabelRef.current = nextBuildLabel;
+        window.location.reload();
+        return;
+      }
+    }
     setState({
       loading: false,
       authenticated,
@@ -95,7 +106,7 @@ export function AuthProvider({ children }: { children: React.ReactNode }) {
       role,
       isAdmin: role === 'ADMIN',
       roles: data.roles || [],
-      buildLabel: data.buildLabel || null,
+      buildLabel: nextBuildLabel,
       httpsActive: !!data.httpsActive,
       httpsPort: typeof data.httpsPort === 'number' && data.httpsPort > 0 ? data.httpsPort : null,
       httpPort,
@@ -105,7 +116,7 @@ export function AuthProvider({ children }: { children: React.ReactNode }) {
 
   const refreshAuth = useCallback(async () => {
     try {
-      const data = await apiFetch('/api/v1/auth/me', { skipAuthRedirect: true });
+      const data = await apiFetch('/api/v1/auth/me', { skipAuthRedirect: true, cache: 'no-store' });
       applyMe(data);
     } catch (err: any) {
       const isNetworkTlsOrGatewayFailure =
@@ -146,9 +157,19 @@ export function AuthProvider({ children }: { children: React.ReactNode }) {
         role: null,
         isAdmin: false,
       }));
+      void refreshAuth();
+    };
+    const onVisibility = () => {
+      if (document.visibilityState === 'visible') {
+        void refreshAuth();
+      }
     };
     window.addEventListener('k6:unauthorized', onUnauth);
-    return () => window.removeEventListener('k6:unauthorized', onUnauth);
+    document.addEventListener('visibilitychange', onVisibility);
+    return () => {
+      window.removeEventListener('k6:unauthorized', onUnauth);
+      document.removeEventListener('visibilitychange', onVisibility);
+    };
   }, [refreshAuth, queryClient]);
 
   const login = useCallback(
